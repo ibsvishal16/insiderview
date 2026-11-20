@@ -1,0 +1,244 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Eye, EyeOff, GripVertical, Settings, Trash2, X } from 'lucide-react';
+import type { IndicatorConfig } from '../../types/market';
+import { TradingViewColorPicker } from '../common/TradingViewColorPicker';
+
+export interface IndicatorQuickToolbarProps {
+  indicator: IndicatorConfig;
+  onUpdate: (partial: Partial<IndicatorConfig>) => void;
+  onOpenSettings: () => void;
+  onDelete: () => void;
+  onClose: () => void;
+}
+
+const LINE_WIDTHS: ReadonlyArray<1 | 2 | 3 | 4> = [1, 2, 3, 4];
+
+export const IndicatorQuickToolbar: React.FC<IndicatorQuickToolbarProps> = ({
+  indicator,
+  onUpdate,
+  onOpenSettings,
+  onDelete,
+  onClose,
+}) => {
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const [widthMenuOpen, setWidthMenuOpen] = useState(false);
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const widthWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setWidthMenuOpen(false);
+  }, [indicator.id]);
+
+  useEffect(() => {
+    if (!widthMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (widthWrapRef.current && !widthWrapRef.current.contains(e.target as Node)) {
+        setWidthMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [widthMenuOpen]);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!dragRef.current) return;
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      setPos({
+        x: Math.max(8, dragRef.current.origX + dx),
+        y: Math.max(8, dragRef.current.origY + dy),
+      });
+    };
+    const onUp = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
+  const effectiveWidth = indicator.lineWidth ?? 2;
+  const isHidden = indicator.enabled === false;
+
+  return (
+    <div
+      ref={barRef}
+      className="drawing-quick-toolbar"
+      data-testid="indicator-quick-toolbar"
+      style={pos ? { left: `${pos.x}px`, top: `${pos.y}px`, transform: 'none' } : undefined}
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        className="dqt-drag-grip"
+        title="Drag toolbar"
+        aria-label="Drag toolbar"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          const el = barRef.current;
+          const parent = el?.parentElement;
+          if (!el || !parent) return;
+          const r = el.getBoundingClientRect();
+          const pr = parent.getBoundingClientRect();
+          dragRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            origX: pos ? pos.x : r.left - pr.left,
+            origY: pos ? pos.y : r.top - pr.top,
+          };
+        }}
+      >
+        <GripVertical size={13} />
+      </button>
+
+      <span
+        className="dqt-tool-badge"
+        data-testid="indicator-quick-title"
+        style={{ cursor: 'grab', userSelect: 'none' }}
+        onMouseDown={(e) => {
+          e.preventDefault();
+          const r = barRef.current?.getBoundingClientRect();
+          const pr = barRef.current?.parentElement?.getBoundingClientRect();
+          if (!r || !pr) return;
+          dragRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            origX: pos ? pos.x : r.left - pr.left,
+            origY: pos ? pos.y : r.top - pr.top,
+          };
+        }}
+      >
+        {indicator.name || indicator.typeId?.toUpperCase() || 'Indicator'}
+      </span>
+
+      <div className="dqt-divider" />
+
+      {/* Primary indicator color */}
+      <TradingViewColorPicker
+        color={indicator.color || '#2962FF'}
+        testId="indicator-quick-color"
+        ariaLabel="Indicator color"
+        onApply={(color) => onUpdate({ color })}
+      />
+
+      {/* Line width dropdown */}
+      <div ref={widthWrapRef} style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className="dqt-btn"
+          data-testid="indicator-quick-width-btn"
+          title={`Line width: ${effectiveWidth}px`}
+          aria-label="Line width"
+          onClick={() => setWidthMenuOpen((v) => !v)}
+          style={{ width: 38, padding: '0 6px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+        >
+          <span style={{ fontSize: 11, fontWeight: 600 }}>{effectiveWidth}px</span>
+        </button>
+
+        {widthMenuOpen && (
+          <div
+            className="dqt-flyout"
+            data-testid="indicator-quick-width-menu"
+            style={{
+              position: 'absolute',
+              bottom: 'calc(100% + 6px)',
+              left: 0,
+              minWidth: 70,
+              background: '#1E222D',
+              border: '1px solid #2A2E39',
+              borderRadius: 4,
+              padding: 4,
+              boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+              zIndex: 30,
+            }}
+          >
+            {LINE_WIDTHS.map((w) => (
+              <button
+                key={w}
+                type="button"
+                data-testid={`indicator-width-opt-${w}`}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  width: '100%',
+                  padding: '4px 8px',
+                  background: effectiveWidth === w ? 'rgba(41, 98, 255, 0.15)' : 'none',
+                  border: 'none',
+                  color: effectiveWidth === w ? '#2962FF' : '#D1D4DC',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                  borderRadius: 3,
+                }}
+                onClick={() => {
+                  onUpdate({ lineWidth: w });
+                  setWidthMenuOpen(false);
+                }}
+              >
+                <div style={{ height: w, width: 24, background: 'currentColor', borderRadius: 1 }} />
+                <span>{w}px</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="dqt-divider" />
+
+      {/* Settings */}
+      <button
+        type="button"
+        className="dqt-btn"
+        data-testid="indicator-quick-settings-btn"
+        title="Settings"
+        aria-label="Settings"
+        onClick={onOpenSettings}
+      >
+        <Settings size={14} />
+      </button>
+
+      {/* Hide / Show */}
+      <button
+        type="button"
+        className={`dqt-btn ${isHidden ? 'active' : ''}`}
+        data-testid="indicator-quick-visibility-btn"
+        title={isHidden ? 'Show indicator' : 'Hide indicator'}
+        aria-label={isHidden ? 'Show indicator' : 'Hide indicator'}
+        onClick={() => onUpdate({ enabled: !indicator.enabled })}
+      >
+        {isHidden ? <EyeOff size={14} /> : <Eye size={14} />}
+      </button>
+
+      {/* Delete / Remove from chart */}
+      <button
+        type="button"
+        className="dqt-btn danger"
+        data-testid="indicator-quick-delete-btn"
+        title="Remove from chart"
+        aria-label="Remove from chart"
+        onClick={onDelete}
+      >
+        <Trash2 size={14} />
+      </button>
+
+      {/* Close toolbar / Deselect */}
+      <button
+        type="button"
+        className="dqt-btn"
+        data-testid="indicator-quick-close-btn"
+        title="Close"
+        aria-label="Close"
+        onClick={onClose}
+      >
+        <X size={14} />
+      </button>
+    </div>
+  );
+};

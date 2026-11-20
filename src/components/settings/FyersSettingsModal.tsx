@@ -1,0 +1,582 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Globe,
+  Loader2,
+  Unplug,
+  X,
+  Key,
+} from 'lucide-react';
+import { backendClient } from '../../services/backend-client';
+import { useAppStore } from '../../store/useAppStore';
+import type {
+  FyersConfigPayload,
+  FyersConfigView,
+  FyersConnectionTestResult,
+} from '../../types/market';
+
+export const FyersSettingsModal: React.FC = () => {
+  const isOpen = useAppStore((s) => s.isFyersSettingsModalOpen);
+  const setIsOpen = useAppStore((s) => s.setFyersSettingsModalOpen);
+
+  const [isLoading, setIsLoading] = useState(false);
+  const [isTesting, setIsTesting] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [testResult, setTestResult] = useState<FyersConnectionTestResult | null>(null);
+
+  // Form State
+  const [appId, setAppId] = useState('');
+  const [secretKey, setSecretKey] = useState('');
+  const [fyersId, setFyersId] = useState('');
+  const [pin, setPin] = useState('');
+  const [totpKey, setTotpKey] = useState('');
+  const [accessToken, setAccessToken] = useState('');
+
+  // Password visibility
+  const [showSecret, setShowSecret] = useState(false);
+  const [showPin, setShowPin] = useState(false);
+  const [showTotp, setShowTotp] = useState(false);
+
+  // Active status
+  const [configView, setConfigView] = useState<FyersConfigView | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setTestResult(null);
+      return;
+    }
+    loadConfig();
+  }, [isOpen]);
+
+  const loadConfig = async () => {
+    setIsLoading(true);
+    try {
+      const cfg = await backendClient.getFyersConfig();
+      if (cfg) {
+        setConfigView(cfg);
+        if (cfg.appId || cfg.appIdMasked) setAppId(cfg.appId || cfg.appIdMasked);
+        if (cfg.fyersId) setFyersId(cfg.fyersId);
+        if (cfg.hasSecretKey) setSecretKey('***');
+        if (cfg.hasPin) setPin('****');
+        if (cfg.hasTotpKey) setTotpKey('***');
+      }
+    } catch (err) {
+      console.error('Failed to load FYERS config:', err);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  if (!isOpen) return null;
+
+  const handleTestConnection = async () => {
+    setIsTesting(true);
+    setTestResult(null);
+    try {
+      const payload: Partial<FyersConfigPayload> = {
+        appId: appId.trim(),
+        secretKey: secretKey.trim(),
+        fyersId: fyersId.trim(),
+        pin: pin.trim(),
+        totpKey: totpKey.trim(),
+        accessToken: accessToken.trim() || undefined,
+      };
+      const res = await backendClient.testFyersConnection(payload);
+      setTestResult(res);
+      if (res.success) {
+        try {
+          const cfg = await backendClient.getFyersConfig();
+          if (cfg) setConfigView(cfg);
+        } catch {
+          // ignore
+        }
+      }
+    } catch (err) {
+      setTestResult({
+        success: false,
+        message: err instanceof Error ? err.message : 'FYERS test connection failed',
+        error: String(err),
+      });
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  const handleSave = async () => {
+    setIsSaving(true);
+    setTestResult(null);
+    try {
+      const payload: Partial<FyersConfigPayload> = {
+        enabled: true,
+        appId: appId.trim(),
+        secretKey: secretKey.trim(),
+        fyersId: fyersId.trim(),
+        pin: pin.trim(),
+        totpKey: totpKey.trim(),
+        accessToken: accessToken.trim() || undefined,
+      };
+      const updated = await backendClient.saveFyersConfig(payload);
+      if (updated) {
+        setConfigView(updated);
+      }
+      setIsOpen(false);
+    } catch (err) {
+      console.error('Failed to save FYERS config:', err);
+      setTestResult({
+        success: false,
+        message: err instanceof Error ? err.message : 'Failed to save FYERS configuration',
+        error: String(err),
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    setIsSaving(true);
+    try {
+      const res = await backendClient.disconnectFyers();
+      if (res) {
+        setConfigView(res);
+        setAppId('');
+        setSecretKey('');
+        setFyersId('');
+        setPin('');
+        setTotpKey('');
+        setAccessToken('');
+        setTestResult(null);
+      }
+    } catch (err) {
+      console.error('Failed to disconnect FYERS:', err);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const isConnected = Boolean(configView?.hasSession);
+  const isSaveEnabled = Boolean(
+    !isSaving &&
+      !isTesting &&
+      ((appId.trim() && secretKey.trim() && fyersId.trim() && pin.trim() && totpKey.trim()) || accessToken.trim() || configView?.configured)
+  );
+
+  return (
+    <div
+      className="tv-settings-backdrop"
+      data-testid="fyers-settings-modal"
+      onClick={() => setIsOpen(false)}
+    >
+      <div
+        className="tv-settings-modal"
+        style={{
+          maxWidth: '560px',
+          height: 'auto',
+          maxHeight: 'min(680px, calc(100vh - 40px))',
+          display: 'flex',
+          flexDirection: 'column',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="tv-settings-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 32,
+                height: 32,
+                borderRadius: 6,
+                background: 'rgba(59, 130, 246, 0.12)',
+                color: '#3B82F6',
+              }}
+            >
+              <Globe size={18} />
+            </div>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <h3 className="tv-settings-title" style={{ fontSize: 15 }}>
+                  FYERS API v3 Settings
+                </h3>
+                <span
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 700,
+                    padding: '2px 8px',
+                    borderRadius: 12,
+                    background: isConnected
+                      ? 'rgba(16, 185, 129, 0.15)'
+                      : configView?.configured
+                      ? 'rgba(245, 158, 11, 0.15)'
+                      : 'rgba(113, 113, 122, 0.2)',
+                    color: isConnected ? '#10B981' : configView?.configured ? '#F59E0B' : '#A1A1AA',
+                    border: `1px solid ${
+                      isConnected
+                        ? 'rgba(16, 185, 129, 0.3)'
+                        : configView?.configured
+                        ? 'rgba(245, 158, 11, 0.3)'
+                        : 'rgba(113, 113, 122, 0.3)'
+                    }`,
+                  }}
+                >
+                  {isConnected ? 'CONNECTED' : configView?.configured ? 'CONFIGURED' : 'DISCONNECTED'}
+                </span>
+              </div>
+              <div style={{ fontSize: 11, color: '#787b86', marginTop: 2 }}>
+                Indian Market &bull; NSE/BSE Equities & Benchmark Indices (High-Depth Historical + WebSocket)
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="tv-settings-close-btn"
+            onClick={() => setIsOpen(false)}
+            title="Close"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* Content Body */}
+        <div
+          style={{
+            padding: '16px 20px',
+            overflowY: 'auto',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 14,
+            flex: 1,
+          }}
+        >
+          {isLoading ? (
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '40px 0', gap: 10, color: '#787b86' }}>
+              <Loader2 className="spin-icon" size={26} color="#3B82F6" />
+              <span style={{ fontSize: 12 }}>Loading FYERS configuration...</span>
+            </div>
+          ) : (
+            <>
+              {/* Guidance Banner */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 10,
+                  padding: '10px 12px',
+                  background: isConnected ? 'rgba(16, 185, 129, 0.08)' : 'rgba(59, 130, 246, 0.08)',
+                  border: `1px solid ${isConnected ? 'rgba(16, 185, 129, 0.25)' : 'rgba(59, 130, 246, 0.25)'}`,
+                  borderRadius: 6,
+                  fontSize: 11.5,
+                  color: '#d1d4dc',
+                  lineHeight: '1.45',
+                }}
+              >
+                {isConnected ? (
+                  <CheckCircle2 size={16} color="#10B981" style={{ flexShrink: 0, marginTop: 1 }} />
+                ) : (
+                  <Globe size={16} color="#3B82F6" style={{ flexShrink: 0, marginTop: 1 }} />
+                )}
+                <div>
+                  {isConnected ? (
+                    <div>
+                      <strong style={{ color: '#10B981' }}>Active FYERS Session Connected.</strong>
+                      <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 2 }}>
+                        High-depth historical candles and live streaming active for NSE & BSE.
+                      </div>
+                    </div>
+                  ) : (
+                    <div>
+                      FYERS MyAPI dashboard se <strong style={{ color: '#fff' }}>App ID</strong> aur <strong style={{ color: '#fff' }}>Secret Key</strong> enter karein. Platform automated TOTP se bina daily manual intervention ke access token generate aur cache karta hai.
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Form Grid */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                {/* App ID & FYERS Client ID */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                      App ID (e.g. XXXXXX-100)
+                    </label>
+                    <input
+                      type="text"
+                      value={appId}
+                      onChange={(e) => setAppId(e.target.value)}
+                      placeholder="e.g. XXXXXXXX-100"
+                      className="tv-setting-input"
+                      style={{ width: '100%', height: 32, fontSize: 12 }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                      FYERS ID (User ID)
+                    </label>
+                    <input
+                      type="text"
+                      value={fyersId}
+                      onChange={(e) => setFyersId(e.target.value)}
+                      placeholder="e.g. XY12345"
+                      className="tv-setting-input"
+                      style={{ width: '100%', height: 32, fontSize: 12 }}
+                    />
+                  </div>
+                </div>
+
+                {/* Secret Key */}
+                <div>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                    App Secret Key
+                  </label>
+                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                    <input
+                      type={showSecret ? 'text' : 'password'}
+                      value={secretKey}
+                      onChange={(e) => setSecretKey(e.target.value)}
+                      placeholder="e.g. sec_xxxxxxxxxxxxxxxx"
+                      className="tv-setting-input"
+                      style={{ width: '100%', height: 32, fontSize: 12, paddingRight: 32 }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSecret(!showSecret)}
+                      style={{
+                        position: 'absolute',
+                        right: 8,
+                        background: 'none',
+                        border: 'none',
+                        color: '#787b86',
+                        cursor: 'pointer',
+                        padding: 2,
+                        display: 'flex',
+                        alignItems: 'center',
+                      }}
+                      title={showSecret ? 'Hide secret' : 'Show secret'}
+                    >
+                      {showSecret ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
+                </div>
+
+                {/* 4-Digit PIN & TOTP Key */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                      4-Digit Trading PIN
+                    </label>
+                    <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                      <input
+                        type={showPin ? 'text' : 'password'}
+                        maxLength={4}
+                        value={pin}
+                        onChange={(e) => setPin(e.target.value)}
+                        placeholder="e.g. 1234"
+                        className="tv-setting-input"
+                        style={{ width: '100%', height: 32, fontSize: 12, paddingRight: 32 }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPin(!showPin)}
+                        style={{
+                          position: 'absolute',
+                          right: 8,
+                          background: 'none',
+                          border: 'none',
+                          color: '#787b86',
+                          cursor: 'pointer',
+                          padding: 2,
+                          display: 'flex',
+                          alignItems: 'center',
+                        }}
+                      >
+                        {showPin ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                      TOTP 2FA Key
+                    </label>
+                    <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                      <input
+                        type={showTotp ? 'text' : 'password'}
+                        value={totpKey}
+                        onChange={(e) => setTotpKey(e.target.value)}
+                        placeholder="e.g. JBSWY3DPEHPK3PXP"
+                        className="tv-setting-input"
+                        style={{ width: '100%', height: 32, fontSize: 12, paddingRight: 32 }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowTotp(!showTotp)}
+                        style={{
+                          position: 'absolute',
+                          right: 8,
+                          background: 'none',
+                          border: 'none',
+                          color: '#787b86',
+                          cursor: 'pointer',
+                          padding: 2,
+                          display: 'flex',
+                          alignItems: 'center',
+                        }}
+                      >
+                        {showTotp ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Direct Access Token (Optional Alternative) */}
+                <div>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                    Direct Access Token (Optional / Manual Override)
+                  </label>
+                  <input
+                    type="password"
+                    value={accessToken}
+                    onChange={(e) => setAccessToken(e.target.value)}
+                    placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                    className="tv-setting-input"
+                    style={{ width: '100%', height: 32, fontSize: 12 }}
+                  />
+                </div>
+              </div>
+
+              {/* Test Result Message */}
+              {testResult && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    padding: '8px 12px',
+                    borderRadius: 6,
+                    fontSize: 11.5,
+                    background: testResult.success ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)',
+                    border: `1px solid ${testResult.success ? 'rgba(16, 185, 129, 0.3)' : 'rgba(239, 68, 68, 0.3)'}`,
+                    color: testResult.success ? '#10B981' : '#EF4444',
+                  }}
+                >
+                  {testResult.success ? (
+                    <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  ) : (
+                    <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  )}
+                  <div>{testResult.message}</div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div
+          className="tv-settings-footer"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '12px 20px',
+          }}
+        >
+          <div>
+            {configView?.configured && (
+              <button
+                type="button"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  background: 'transparent',
+                  border: 'none',
+                  color: '#EF4444',
+                  fontSize: 11.5,
+                  cursor: 'pointer',
+                  padding: 0,
+                }}
+                onClick={handleDisconnect}
+                disabled={isSaving}
+              >
+                <Unplug size={14} />
+                Disconnect & Clear
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button
+              type="button"
+              className="tv-btn-cancel"
+              onClick={() => setIsOpen(false)}
+            >
+              Cancel
+            </button>
+
+            <button
+              type="button"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '0 12px',
+                height: 32,
+                borderRadius: 4,
+                background: '#2A2E39',
+                border: '1px solid #363A45',
+                color: '#fff',
+                fontSize: 12,
+                fontWeight: 500,
+                cursor: 'pointer',
+              }}
+              onClick={handleTestConnection}
+              disabled={isTesting || isSaving}
+            >
+              {isTesting ? (
+                <>
+                  <Loader2 size={13} className="spin-icon" />
+                  Verifying...
+                </>
+              ) : (
+                <>
+                  <Key size={13} color="#3B82F6" />
+                  Test & Verify Token
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              className="tv-btn-ok"
+              style={{
+                background: '#3B82F6',
+                borderColor: '#3B82F6',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '0 16px',
+                height: 32,
+                borderRadius: 4,
+                fontSize: 12,
+                fontWeight: 600,
+                opacity: isSaveEnabled ? 1 : 0.6,
+                cursor: isSaveEnabled ? 'pointer' : 'not-allowed',
+                color: '#fff',
+              }}
+              onClick={handleSave}
+              disabled={!isSaveEnabled}
+            >
+              {isSaving && <Loader2 size={13} className="spin-icon" />}
+              Save & Connect
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

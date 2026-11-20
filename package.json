@@ -1,0 +1,45 @@
+{
+  "name": "insiderview-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Insiderview Desktop — Professional Windows Charting & Market Analysis Platform",
+  "author": "Insiderview Technologies <contact@insiderview.com>",
+  "license": "UNLICENSED",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:vite": "vite",
+    "build:electron": "tsc -p tsconfig.node.json",
+    "dev:electron": "npm.cmd run build:electron && electron .",
+    "build": "tsc -p tsconfig.json && vite build && npm.cmd run build:electron",
+    "build:backend": "powershell -Command \"Set-Location backend; .venv\\Scripts\\pyinstaller.exe insiderview-backend.spec --noconfirm --clean; Set-Location ..\"",
+    "pack:installer": "node scripts/verify-windows-signing.mjs && npm run build && npm run build:backend && electron-builder --win --x64 && powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows-artifact-signatures.ps1",
+    "dist": "npm run pack:installer",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.node.json --noEmit",
+    "test:frontend": "vitest run",
+    "test:backend": "backend\\.venv\\Scripts\\pytest.exe backend/tests -v",
+    "test:dpapi": "npm.cmd run build:electron && powershell -Command \"$env:ELECTRON_RUN_AS_NODE = $null; .\\node_modules\\.bin\\electron.cmd . --dpapi-test\"",
+    "test": "npm.cmd run test:frontend && npm.cmd run test:backend"
+  },
+  "dependencies": {
+    "lightweight-charts": "^5.0.0",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zustand": "^5.0.0"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.2.0",
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0",
+    "jsdom": "^26.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.7"
+  }
+}

@@ -1,0 +1,141 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { GripVertical, Settings, Trash2, X } from 'lucide-react';
+
+export interface VolumeProfileQuickToolbarProps {
+  target: 'vrvp' | 'svp' | 'pvp' | 'avp';
+  onOpenSettings: () => void;
+  onDelete: () => void;
+  onClose: () => void;
+}
+
+const TITLE_MAP: Record<'vrvp' | 'svp' | 'pvp' | 'avp', string> = {
+  vrvp: 'Visible Range Volume Profile',
+  svp: 'Session Volume Profile',
+  pvp: 'Periodic Volume Profile',
+  avp: 'Anchored Volume Profile',
+};
+
+export const VolumeProfileQuickToolbar: React.FC<VolumeProfileQuickToolbarProps> = ({
+  target,
+  onOpenSettings,
+  onDelete,
+  onClose,
+}) => {
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const barRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!dragRef.current) return;
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      setPos({
+        x: Math.max(8, dragRef.current.origX + dx),
+        y: Math.max(8, dragRef.current.origY + dy),
+      });
+    };
+    const onUp = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
+  return (
+    <div
+      ref={barRef}
+      className="drawing-quick-toolbar"
+      data-testid="volume-profile-quick-toolbar"
+      style={pos ? { left: `${pos.x}px`, top: `${pos.y}px`, transform: 'none' } : undefined}
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        className="dqt-drag-grip"
+        title="Drag toolbar"
+        aria-label="Drag toolbar"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          const el = barRef.current;
+          const parent = el?.parentElement;
+          if (!el || !parent) return;
+          const r = el.getBoundingClientRect();
+          const pr = parent.getBoundingClientRect();
+          dragRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            origX: pos ? pos.x : r.left - pr.left,
+            origY: pos ? pos.y : r.top - pr.top,
+          };
+        }}
+      >
+        <GripVertical size={13} />
+      </button>
+
+      <span
+        className="dqt-tool-badge"
+        data-testid="volume-profile-quick-title"
+        style={{ cursor: 'grab', userSelect: 'none' }}
+        onMouseDown={(e) => {
+          e.preventDefault();
+          const r = barRef.current?.getBoundingClientRect();
+          const pr = barRef.current?.parentElement?.getBoundingClientRect();
+          if (!r || !pr) return;
+          dragRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            origX: pos ? pos.x : r.left - pr.left,
+            origY: pos ? pos.y : r.top - pr.top,
+          };
+        }}
+      >
+        {TITLE_MAP[target]}
+      </span>
+
+      <div className="dqt-divider" />
+
+      {/* Settings */}
+      <button
+        type="button"
+        className="dqt-btn"
+        data-testid="volume-profile-quick-settings-btn"
+        title="Settings"
+        aria-label="Settings"
+        onClick={onOpenSettings}
+      >
+        <Settings size={14} />
+      </button>
+
+      {/* Delete / Remove from chart */}
+      <button
+        type="button"
+        className="dqt-btn danger"
+        data-testid="volume-profile-quick-delete-btn"
+        title="Remove from chart"
+        aria-label="Remove from chart"
+        onClick={onDelete}
+      >
+        <Trash2 size={14} />
+      </button>
+
+      {/* Close toolbar / Deselect */}
+      <button
+        type="button"
+        className="dqt-btn"
+        data-testid="volume-profile-quick-close-btn"
+        title="Close"
+        aria-label="Close"
+        onClick={onClose}
+      >
+        <X size={14} />
+      </button>
+    </div>
+  );
+};

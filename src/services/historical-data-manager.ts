@@ -1,0 +1,818 @@
+import type {
+  CandleCoverageMetadata,
+  CanonicalCandle,
+  DataGap,
+  FootprintAvailability,
+  FootprintCandle,
+  FootprintLiveUpdateEvent,
+  Timeframe,
+} from '../types/market';
+import { backendClient } from './backend-client';
+
+export interface HistoricalDataManagerConfig {
+  initialLimit: number;
+  pageSize: number;
+  prefetchThresholdBars: number;
+  maxActiveCandles: number;
+  maxCachedSeries: number;
+  footprintInitialLimit: number;
+  footprintPageSize: number;
+  maxActiveFootprintCandles: number;
+}
+
+export const DEFAULT_HISTORICAL_DATA_CONFIG: Readonly<HistoricalDataManagerConfig> = {
+  initialLimit: 350,
+  pageSize: 300,
+  prefetchThresholdBars: 60,
+  maxActiveCandles: 35000,
+  maxCachedSeries: 16,
+  footprintInitialLimit: 100,
+  footprintPageSize: 50,
+  maxActiveFootprintCandles: 300,
+};
+
+export interface HistoricalSeriesWindow {
+  key: string;
+  instrumentId: string;
+  symbol: string;
+  timeframe: Timeframe;
+  candles: CanonicalCandle[];
+  gaps: DataGap[];
+  coverage: CandleCoverageMetadata | null;
+  hasMoreBefore: boolean;
+  hasMoreAfter: boolean;
+  liveCandle: CanonicalCandle | null;
+  isLoadingMore: boolean;
+  maxActiveCandles?: number;
+  lastError: string | null;
+  lastAccessedAtMs: number;
+}
+
+export interface FootprintSeriesWindow {
+  key: string;
+  candles: FootprintCandle[];
+  availability: FootprintAvailability | null;
+  hasMoreBefore: boolean;
+  isLoadingMore: boolean;
+  lastAccessedAtMs: number;
+}
+
+export interface HistoricalPageResult {
+  candles: CanonicalCandle[];
+  gaps: DataGap[];
+  coverage: CandleCoverageMetadata | null;
+  hasMoreBefore: boolean;
+  hasMoreAfter: boolean;
+  addedCount: number;
+  evictedCount: number;
+  fetchDurationMs: number;
+  error: string | null;
+}
+
+function mergeSortedCandles(
+  older: readonly CanonicalCandle[],
+  newer: readonly CanonicalCandle[],
+): CanonicalCandle[] {
+  const byTime = new Map<number, CanonicalCandle>();
+  for (const c of older) {
+    if (Number.isFinite(c.openTimeMs) && c.openTimeMs > 0) {
+      byTime.set(c.openTimeMs, c);
+    }
+  }
+  for (const c of newer) {
+    if (Number.isFinite(c.openTimeMs) && c.openTimeMs > 0) {
+      byTime.set(c.openTimeMs, c);
+    }
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+}
+
+function mergeDataGaps(existing: readonly DataGap[], incoming: readonly DataGap[]): DataGap[] {
+  if (incoming.length === 0) return [...existing];
+  const byRange = new Map<string, DataGap>();
+  for (const g of existing) {
+    byRange.set(`${g.gapStartMs}:${g.gapEndMs}`, g);
+  }
+  for (const g of incoming) {
+    byRange.set(`${g.gapStartMs}:${g.gapEndMs}`, g);
+  }
+  return Array.from(byRange.values()).sort((a, b) => a.gapStartMs - b.gapStartMs);
+}
+
+/**
+ * Centralized Smart Historical Data Manager.
+ *
+ * Keeps full history on SQLite/backend while bounding active RAM per `(instrument, timeframe)`
+ * to `maxActiveCandles` with LRU eviction across series, visible-range protection,
+ * live-candle protection, and automatic backward pagination/prefetch.
+ */
+export class HistoricalDataManager {
+  private readonly config: HistoricalDataManagerConfig;
+  private readonly seriesMap = new Map<string, HistoricalSeriesWindow>();
+  private readonly footprintMap = new Map<string, FootprintSeriesWindow>();
+  private readonly inFlightCandleLoads = new Map<string, Promise<HistoricalPageResult>>();
+  private readonly inFlightFootprintLoads = new Map<string, Promise<FootprintCandle[]>>();
+  private totalEvictedCandles = 0;
+  private totalPaginationRequests = 0;
+
+  constructor(config: Partial<HistoricalDataManagerConfig> = {}) {
+    this.config = { ...DEFAULT_HISTORICAL_DATA_CONFIG, ...config };
+  }
+
+  public getConfig(): Readonly<HistoricalDataManagerConfig> {
+    return this.config;
+  }
+
+  public makeSeriesKey(instrumentIdOrSymbol: string, timeframe: string): string {
+    return `${instrumentIdOrSymbol.trim().toUpperCase()}::${timeframe}`;
+  }
+
+  public getSeriesWindow(
+    instrumentIdOrSymbol: string,
+    timeframe: string,
+  ): HistoricalSeriesWindow | null {
+    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    const entry = this.seriesMap.get(key);
+    if (!entry) return null;
+    this.touchSeries(key, entry);
+    return entry;
+  }
+
+  public getDiagnostics(): {
+    activeSeriesCount: number;
+    totalCandlesInRam: number;
+    activeFootprintSeriesCount: number;
+    totalFootprintCandlesInRam: number;
+    totalEvictedCandles: number;
+    totalPaginationRequests: number;
+  } {
+    let totalCandlesInRam = 0;
+    for (const s of this.seriesMap.values()) {
+      totalCandlesInRam += s.candles.length;
+    }
+    let totalFootprintCandlesInRam = 0;
+    for (const f of this.footprintMap.values()) {
+      totalFootprintCandlesInRam += f.candles.length;
+    }
+    return {
+      activeSeriesCount: this.seriesMap.size,
+      totalCandlesInRam,
+      activeFootprintSeriesCount: this.footprintMap.size,
+      totalFootprintCandlesInRam,
+      totalEvictedCandles: this.totalEvictedCandles,
+      totalPaginationRequests: this.totalPaginationRequests,
+    };
+  }
+
+  public clear(): void {
+    this.seriesMap.clear();
+    this.footprintMap.clear();
+    this.inFlightCandleLoads.clear();
+    this.inFlightFootprintLoads.clear();
+  }
+
+  private touchSeries(key: string, entry: HistoricalSeriesWindow): void {
+    entry.lastAccessedAtMs = Date.now();
+    this.seriesMap.delete(key);
+    this.seriesMap.set(key, entry);
+  }
+
+  private evictInactiveSeriesIfNeeded(protectedKey?: string): void {
+    while (this.seriesMap.size > this.config.maxCachedSeries) {
+      let evicted = false;
+      for (const candidateKey of this.seriesMap.keys()) {
+        if (candidateKey === protectedKey) continue;
+        const removed = this.seriesMap.get(candidateKey);
+        if (removed) {
+          this.totalEvictedCandles += removed.candles.length;
+        }
+        this.seriesMap.delete(candidateKey);
+        this.footprintMap.delete(candidateKey);
+        evicted = true;
+        break;
+      }
+      if (!evicted) break;
+    }
+  }
+
+  /**
+   * Trim active candle window to `maxActiveCandles` while protecting `visibleRange`
+   * (with a safety buffer) and preserving `liveCandle` separately if right-edge bars are trimmed.
+   */
+  private enforceWindowBudget(
+    entry: HistoricalSeriesWindow,
+    visibleRange?: { from: number; to: number } | null,
+    options?: { maxActiveCandles?: number; protectLeft?: boolean },
+  ): number {
+    if (options?.maxActiveCandles && options.maxActiveCandles > (entry.maxActiveCandles ?? 0)) {
+      entry.maxActiveCandles = options.maxActiveCandles;
+    }
+    const budget = Math.max(
+      this.config.maxActiveCandles,
+      options?.maxActiveCandles ?? entry.maxActiveCandles ?? 0,
+    );
+    const excess = entry.candles.length - budget;
+    if (excess <= 0) return 0;
+
+    const total = entry.candles.length;
+    const buffer = this.config.prefetchThresholdBars;
+    const visFrom = visibleRange ? Math.max(0, Math.floor(visibleRange.from) - buffer) : total - 1;
+    const visTo = visibleRange ? Math.min(total - 1, Math.ceil(visibleRange.to) + buffer) : total - 1;
+
+    // Trim from the side farthest from the user's visible window
+    const distFromLeft = visFrom;
+    const distFromRight = total - 1 - visTo;
+
+    let trimLeft = 0;
+    let trimRight = 0;
+
+    if (options?.protectLeft) {
+      // During backward pagination, never evict the newly prepended older candles on the left
+      // and never evict the live right edge if it is still within the protected visible window.
+      trimRight = Math.min(excess, Math.max(0, total - 1 - visTo));
+    } else if (distFromRight > distFromLeft) {
+      // User is viewing older history -> trim newest off-screen candles on the right
+      trimRight = Math.min(excess, Math.max(0, total - 1 - visTo));
+      const remaining = excess - trimRight;
+      if (remaining > 0) {
+        trimLeft = Math.min(remaining, Math.max(0, visFrom));
+      }
+    } else {
+      // User is near live tail -> trim oldest off-screen candles on the left
+      trimLeft = Math.min(excess, Math.max(0, visFrom));
+      const remaining = excess - trimLeft;
+      if (remaining > 0) {
+        trimRight = Math.min(remaining, Math.max(0, total - 1 - visTo));
+      }
+    }
+
+    if (trimLeft <= 0 && trimRight <= 0) {
+      return 0;
+    }
+
+    const startIdx = trimLeft;
+    const endIdx = total - trimRight;
+    entry.candles = entry.candles.slice(startIdx, endIdx);
+    if (trimLeft > 0) {
+      entry.hasMoreBefore = true;
+    }
+    if (trimRight > 0) {
+      entry.hasMoreAfter = true;
+    }
+    const evictedCount = trimLeft + trimRight;
+    this.totalEvictedCandles += evictedCount;
+    return evictedCount;
+  }
+
+  public async loadInitialWindow(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: Timeframe;
+    limit?: number;
+    bypassCache?: boolean;
+  }): Promise<HistoricalPageResult> {
+    const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
+    const key = this.makeSeriesKey(identity, params.timeframe);
+    // Ensure higher timeframes load at least 3 years immediately within the bounded window
+    const minThreeYearLimit =
+      params.timeframe === '1D'
+        ? 1100
+        : params.timeframe === '1W'
+          ? 160
+          : params.timeframe === '1M'
+            ? 40
+            : this.config.initialLimit;
+    const targetLimit = Math.max(
+      50,
+      params.limit ?? Math.max(this.config.initialLimit, minThreeYearLimit),
+    );
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    const resp = await backendClient.fetchCandles({
+      instrumentId: params.instrumentId,
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+      limit: targetLimit,
+      bypassCache: params.bypassCache,
+    });
+
+    const fetchDurationMs =
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    const sorted = mergeSortedCandles([], resp.candles ?? []);
+    const existing = this.seriesMap.get(key);
+    const liveCandle =
+      sorted.length > 0
+        ? sorted[sorted.length - 1]
+        : existing?.liveCandle ?? null;
+
+    const hasMoreBefore =
+      typeof resp.hasMoreBefore === 'boolean'
+        ? resp.hasMoreBefore
+        : sorted.length >= targetLimit;
+
+    const entry: HistoricalSeriesWindow = {
+      key,
+      instrumentId: identity,
+      symbol: params.symbol.toUpperCase(),
+      timeframe: params.timeframe,
+      candles: sorted,
+      gaps: resp.gaps ?? [],
+      coverage: resp.coverage ?? null,
+      hasMoreBefore,
+      hasMoreAfter: false,
+      liveCandle,
+      isLoadingMore: false,
+      lastError: resp.error ?? null,
+      lastAccessedAtMs: Date.now(),
+    };
+    this.touchSeries(key, entry);
+    this.evictInactiveSeriesIfNeeded(key);
+
+    return {
+      candles: entry.candles,
+      gaps: entry.gaps,
+      coverage: entry.coverage,
+      hasMoreBefore: entry.hasMoreBefore,
+      hasMoreAfter: entry.hasMoreAfter,
+      addedCount: sorted.length,
+      evictedCount: 0,
+      fetchDurationMs,
+      error: entry.lastError,
+    };
+  }
+
+  public shouldPrefetchOlder(
+    instrumentIdOrSymbol: string,
+    timeframe: string,
+    visibleRange: { from: number; to: number } | null,
+  ): boolean {
+    if (!visibleRange) return false;
+    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    const entry = this.seriesMap.get(key);
+    if (!entry || !entry.hasMoreBefore || entry.isLoadingMore || entry.candles.length === 0) {
+      return false;
+    }
+    return visibleRange.from <= this.config.prefetchThresholdBars;
+  }
+
+  public async loadOlderPage(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: Timeframe;
+    visibleRange?: { from: number; to: number } | null;
+    pageSize?: number;
+    maxActiveCandles?: number;
+  }): Promise<HistoricalPageResult | null> {
+    const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
+    const key = this.makeSeriesKey(identity, params.timeframe);
+    const entry = this.seriesMap.get(key);
+    if (!entry || !entry.hasMoreBefore || entry.candles.length === 0) {
+      return null;
+    }
+
+    const oldestMs = entry.candles[0].openTimeMs;
+    const inflightKey = `${key}::before::${oldestMs}`;
+    const existingPromise = this.inFlightCandleLoads.get(inflightKey);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const pageLimit = Math.max(50, params.pageSize ?? this.config.pageSize);
+    entry.isLoadingMore = true;
+    this.totalPaginationRequests += 1;
+
+    const promise = (async (): Promise<HistoricalPageResult> => {
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      try {
+        const resp = await backendClient.fetchCandles({
+          instrumentId: params.instrumentId,
+          symbol: params.symbol,
+          timeframe: params.timeframe,
+          limit: pageLimit,
+          endTimeMs: oldestMs - 1,
+          autoBackfill: true,
+        });
+        const fetchDurationMs =
+          (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+
+        const olderBars = (resp.candles ?? []).filter((c) => c.openTimeMs < oldestMs);
+        const prevLen = entry.candles.length;
+        entry.candles = mergeSortedCandles(olderBars, entry.candles);
+        const addedCount = Math.max(0, entry.candles.length - prevLen);
+        entry.gaps = mergeDataGaps(entry.gaps, resp.gaps ?? []);
+        if (resp.coverage) {
+          entry.coverage = resp.coverage;
+        }
+        entry.hasMoreBefore =
+          typeof resp.hasMoreBefore === 'boolean'
+            ? resp.hasMoreBefore
+            : olderBars.length > 0;
+        if (addedCount === 0 && !resp.hasMoreBefore) {
+          entry.hasMoreBefore = false;
+        }
+        entry.lastError = resp.error ?? null;
+
+        const evictedCount = this.enforceWindowBudget(entry, params.visibleRange, {
+          maxActiveCandles: params.maxActiveCandles,
+          protectLeft: true,
+        });
+        this.touchSeries(key, entry);
+
+        return {
+          candles: entry.candles,
+          gaps: entry.gaps,
+          coverage: entry.coverage,
+          hasMoreBefore: entry.hasMoreBefore,
+          hasMoreAfter: entry.hasMoreAfter,
+          addedCount,
+          evictedCount,
+          fetchDurationMs,
+          error: entry.lastError,
+        };
+      } catch (err: unknown) {
+        const fetchDurationMs =
+          (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+        const msg = err instanceof Error ? err.message : String(err);
+        entry.lastError = msg;
+        return {
+          candles: entry.candles,
+          gaps: entry.gaps,
+          coverage: entry.coverage,
+          hasMoreBefore: entry.hasMoreBefore,
+          hasMoreAfter: entry.hasMoreAfter,
+          addedCount: 0,
+          evictedCount: 0,
+          fetchDurationMs,
+          error: msg,
+        };
+      } finally {
+        entry.isLoadingMore = false;
+        this.inFlightCandleLoads.delete(inflightKey);
+      }
+    })();
+
+    this.inFlightCandleLoads.set(inflightKey, promise);
+    return promise;
+  }
+
+  /**
+   * Restore the latest tail window (e.g., on Reset Chart if newer bars were evicted
+   * while scrolling deep into history), preserving the live candle.
+   */
+  public async restoreLatestWindow(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: Timeframe;
+  }): Promise<HistoricalPageResult> {
+    const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
+    const key = this.makeSeriesKey(identity, params.timeframe);
+    const entry = this.seriesMap.get(key);
+    const preservedLive = entry?.liveCandle ?? null;
+
+    const result = await this.loadInitialWindow({
+      instrumentId: params.instrumentId,
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+      limit: this.config.initialLimit,
+      bypassCache: true,
+    });
+
+    const updated = this.seriesMap.get(key);
+    if (updated && preservedLive) {
+      const latestLoadedMs =
+        updated.candles.length > 0
+          ? updated.candles[updated.candles.length - 1].openTimeMs
+          : 0;
+      if (preservedLive.openTimeMs >= latestLoadedMs) {
+        updated.candles = mergeSortedCandles(updated.candles, [preservedLive]);
+        updated.liveCandle = preservedLive;
+      }
+    }
+    return {
+      ...result,
+      candles: updated?.candles ?? result.candles,
+    };
+  }
+
+  /**
+   * Apply a live WebSocket candle update without overwriting older paginated history
+   * and without evicting the live candle.
+   */
+  public applyLiveCandle(
+    instrumentIdOrSymbol: string,
+    timeframe: string,
+    candle: CanonicalCandle,
+    completedCandle?: CanonicalCandle,
+    visibleRange?: { from: number; to: number } | null,
+  ): { updatedWindow: boolean; candles: CanonicalCandle[] | null } {
+    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    const entry = this.seriesMap.get(key);
+    if (!entry) {
+      return { updatedWindow: false, candles: null };
+    }
+
+    entry.liveCandle = candle;
+    if (entry.hasMoreAfter) {
+      // User is scrolled deep in detached history; keep liveCandle protected without snapping view
+      return { updatedWindow: false, candles: null };
+    }
+
+    const incoming = completedCandle ? [completedCandle, candle] : [candle];
+    entry.candles = mergeSortedCandles(entry.candles, incoming);
+    this.enforceWindowBudget(entry, visibleRange);
+    this.touchSeries(key, entry);
+    return { updatedWindow: true, candles: entry.candles };
+  }
+
+  // ── Lazy & Paginated Footprint Support (Phase 5) ──────────────────────────
+
+  public getFootprintWindow(
+    instrumentIdOrSymbol: string,
+    timeframe: string,
+  ): FootprintSeriesWindow | null {
+    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    return this.footprintMap.get(key) ?? null;
+  }
+
+  public async loadInitialFootprint(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: Timeframe;
+    limit?: number;
+  }): Promise<FootprintSeriesWindow> {
+    const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
+    const key = this.makeSeriesKey(identity, params.timeframe);
+    const limit = Math.max(10, params.limit ?? this.config.footprintInitialLimit);
+
+    const resp = await backendClient.fetchFootprintClusters({
+      instrumentId: params.instrumentId,
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+      limit,
+    });
+
+    const byTime = new Map<number, FootprintCandle>();
+    const existing = this.footprintMap.get(key);
+    if (existing) {
+      for (const c of existing.candles) {
+        byTime.set(c.candleOpenMs, c);
+      }
+    }
+    for (const c of resp.candles ?? []) {
+      const prev = byTime.get(c.candleOpenMs);
+      if (!prev || (c.updatedAtMs ?? 0) >= (prev.updatedAtMs ?? 0)) {
+        byTime.set(c.candleOpenMs, c);
+      }
+    }
+    const sorted = Array.from(byTime.values())
+      .sort((a, b) => a.candleOpenMs - b.candleOpenMs)
+      .slice(-this.config.maxActiveFootprintCandles);
+
+    const fpWindow: FootprintSeriesWindow = {
+      key,
+      candles: sorted,
+      availability: resp.availability ?? null,
+      hasMoreBefore: (resp.candles?.length ?? 0) >= limit,
+      isLoadingMore: false,
+      lastAccessedAtMs: Date.now(),
+    };
+    this.footprintMap.set(key, fpWindow);
+    return fpWindow;
+  }
+
+  private touchInnerFootprintLru(key: string, fpWindow: FootprintSeriesWindow): void {
+    fpWindow.lastAccessedAtMs = Date.now();
+    this.footprintMap.delete(key);
+    this.footprintMap.set(key, fpWindow);
+    while (this.footprintMap.size > this.config.maxCachedSeries) {
+      const oldestKey = this.footprintMap.keys().next().value;
+      if (!oldestKey || oldestKey === key) break;
+      this.footprintMap.delete(oldestKey);
+    }
+  }
+
+  public async loadInitialInnerFootprint(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: Timeframe;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    limit?: number;
+    forceRefresh?: boolean;
+  }): Promise<FootprintSeriesWindow> {
+    const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
+    const key = `inner::${this.makeSeriesKey(identity, params.timeframe)}`;
+    const limit = Math.max(5, Math.min(200, params.limit ?? 80));
+
+    const existing = this.footprintMap.get(key);
+    if (
+      !params.forceRefresh &&
+      existing &&
+      existing.candles.length > 0 &&
+      params.startTimeMs !== undefined &&
+      params.endTimeMs !== undefined
+    ) {
+      const firstMs = existing.candles[0].candleOpenMs;
+      const lastMs = existing.candles[existing.candles.length - 1].candleOpenMs;
+      const allClosedComplete = existing.candles.every(
+        (c) => c.completenessStatus === 'COMPLETE' || c.completenessStatus === 'PARTIAL',
+      );
+      if (allClosedComplete && firstMs <= params.startTimeMs && lastMs >= params.endTimeMs - 60_000) {
+        this.touchInnerFootprintLru(key, existing);
+        return existing;
+      }
+    }
+
+    const resp = await backendClient.fetchInnerFootprintClusters({
+      instrumentId: params.instrumentId,
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+      startTimeMs: params.startTimeMs,
+      endTimeMs: params.endTimeMs,
+      limit,
+    });
+
+    const byTime = new Map<number, FootprintCandle>();
+    if (existing) {
+      for (const c of existing.candles) {
+        byTime.set(c.candleOpenMs, c);
+      }
+    }
+    for (const c of resp.candles ?? []) {
+      byTime.set(c.candleOpenMs, c);
+    }
+    const sorted = Array.from(byTime.values())
+      .sort((a, b) => a.candleOpenMs - b.candleOpenMs)
+      .slice(-this.config.maxActiveFootprintCandles);
+
+    const fpWindow: FootprintSeriesWindow = {
+      key,
+      candles: sorted,
+      availability: resp.availability ?? existing?.availability ?? null,
+      hasMoreBefore: (resp.candles?.length ?? 0) >= Math.min(limit, 5),
+      isLoadingMore: false,
+      lastAccessedAtMs: Date.now(),
+    };
+    this.touchInnerFootprintLru(key, fpWindow);
+    return fpWindow;
+  }
+
+  public async loadOlderInnerFootprintPage(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: Timeframe;
+    startTimeMs?: number;
+    endTimeMs: number;
+    limit?: number;
+  }): Promise<FootprintCandle[]> {
+    const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
+    const key = `inner::${this.makeSeriesKey(identity, params.timeframe)}`;
+    let fpWindow = this.footprintMap.get(key);
+    if (!fpWindow) {
+      fpWindow = {
+        key,
+        candles: [],
+        availability: null,
+        hasMoreBefore: true,
+        isLoadingMore: false,
+        lastAccessedAtMs: Date.now(),
+      };
+      this.touchInnerFootprintLru(key, fpWindow);
+    }
+    if (fpWindow.isLoadingMore) {
+      return fpWindow.candles;
+    }
+
+    const inflightKey = `${key}::range::${params.startTimeMs ?? 'auto'}::${params.endTimeMs}`;
+    const existingPromise = this.inFlightFootprintLoads.get(inflightKey);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const pageLimit = Math.max(10, Math.min(200, params.limit ?? 60));
+    fpWindow.isLoadingMore = true;
+
+    const promise = (async (): Promise<FootprintCandle[]> => {
+      try {
+        const resp = await backendClient.fetchInnerFootprintClusters({
+          instrumentId: params.instrumentId,
+          symbol: params.symbol,
+          timeframe: params.timeframe,
+          startTimeMs: params.startTimeMs,
+          endTimeMs: params.endTimeMs,
+          limit: pageLimit,
+        });
+
+        const byTime = new Map<number, FootprintCandle>();
+        for (const c of fpWindow.candles) {
+          byTime.set(c.candleOpenMs, c);
+        }
+        for (const c of resp.candles ?? []) {
+          byTime.set(c.candleOpenMs, c);
+        }
+        const merged = Array.from(byTime.values()).sort(
+          (a, b) => a.candleOpenMs - b.candleOpenMs,
+        );
+        fpWindow.candles =
+          merged.length > this.config.maxActiveFootprintCandles
+            ? merged.slice(0, this.config.maxActiveFootprintCandles)
+            : merged;
+        fpWindow.hasMoreBefore = (resp.candles?.length ?? 0) > 0;
+        this.touchInnerFootprintLru(key, fpWindow);
+        return fpWindow.candles;
+      } finally {
+        fpWindow.isLoadingMore = false;
+        this.inFlightFootprintLoads.delete(inflightKey);
+      }
+    })();
+
+    this.inFlightFootprintLoads.set(inflightKey, promise);
+    return promise;
+  }
+
+  public async loadOlderFootprintPage(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: Timeframe;
+    endTimeMs: number;
+    limit?: number;
+  }): Promise<FootprintCandle[]> {
+    const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
+    const key = this.makeSeriesKey(identity, params.timeframe);
+    const fpWindow = this.footprintMap.get(key);
+    if (!fpWindow || !fpWindow.hasMoreBefore || fpWindow.isLoadingMore) {
+      return fpWindow?.candles ?? [];
+    }
+
+    const inflightKey = `${key}::fp::${params.endTimeMs}`;
+    const existingPromise = this.inFlightFootprintLoads.get(inflightKey);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const pageLimit = Math.max(10, params.limit ?? this.config.footprintPageSize);
+    fpWindow.isLoadingMore = true;
+
+    const promise = (async (): Promise<FootprintCandle[]> => {
+      try {
+        const resp = await backendClient.fetchFootprintClusters({
+          instrumentId: params.instrumentId,
+          symbol: params.symbol,
+          timeframe: params.timeframe,
+          endTimeMs: params.endTimeMs,
+          limit: pageLimit,
+        });
+
+        const byTime = new Map<number, FootprintCandle>();
+        for (const c of resp.candles ?? []) {
+          byTime.set(c.candleOpenMs, c);
+        }
+        for (const c of fpWindow.candles) {
+          const prev = byTime.get(c.candleOpenMs);
+          if (!prev || (c.updatedAtMs ?? 0) >= (prev.updatedAtMs ?? 0)) {
+            byTime.set(c.candleOpenMs, c);
+          }
+        }
+        const merged = Array.from(byTime.values()).sort(
+          (a, b) => a.candleOpenMs - b.candleOpenMs,
+        );
+        fpWindow.candles =
+          merged.length > this.config.maxActiveFootprintCandles
+            ? merged.slice(0, this.config.maxActiveFootprintCandles)
+            : merged;
+        fpWindow.hasMoreBefore = (resp.candles?.length ?? 0) >= pageLimit;
+        fpWindow.lastAccessedAtMs = Date.now();
+        return fpWindow.candles;
+      } finally {
+        fpWindow.isLoadingMore = false;
+        this.inFlightFootprintLoads.delete(inflightKey);
+      }
+    })();
+
+    this.inFlightFootprintLoads.set(inflightKey, promise);
+    return promise;
+  }
+
+  public applyLiveFootprint(
+    instrumentIdOrSymbol: string,
+    timeframe: string,
+    event: FootprintLiveUpdateEvent,
+  ): void {
+    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    const fpWindow = this.footprintMap.get(key);
+    if (!fpWindow || !event?.candle) return;
+    const idx = fpWindow.candles.findIndex(
+      (c) => c.candleOpenMs === event.candle.candleOpenMs,
+    );
+    if (idx >= 0) {
+      fpWindow.candles[idx] = event.candle;
+    } else {
+      fpWindow.candles = [...fpWindow.candles, event.candle]
+        .sort((a, b) => a.candleOpenMs - b.candleOpenMs)
+        .slice(-this.config.maxActiveFootprintCandles);
+    }
+    fpWindow.lastAccessedAtMs = Date.now();
+  }
+}
+
+export const historicalDataManager = new HistoricalDataManager();

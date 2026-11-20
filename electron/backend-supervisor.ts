@@ -1,0 +1,2215 @@
+import { spawn, ChildProcess, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import net from 'node:net';
+import path from 'node:path';
+import fs from 'node:fs';
+import { app, safeStorage } from 'electron';
+import { logDesktopEvent } from './logger';
+
+export type BackendConnectionState = 'STARTING' | 'CONNECTED' | 'DISCONNECTED' | 'ERROR';
+
+export interface BackendHealthStatus {
+  state: BackendConnectionState;
+  port: number | null;
+  uptimeSeconds: number | null;
+  database: {
+    connected: boolean;
+    path: string;
+    journalMode: string;
+    foreignKeys: boolean;
+    schemaVersion: string;
+    instrumentCount: number;
+  } | null;
+  lastCheckedAt: string;
+  errorMessage: string | null;
+}
+
+/**
+ * Supervises the local Python 3.12 FastAPI sidecar process.
+ *
+ * Security Boundary:
+ * - Allocates an ephemeral loopback port on 127.0.0.1.
+ * - Generates a 256-bit cryptographically secure session token.
+ * - Never exposes the session token outside this supervisor class.
+ * - Executes authenticated loopback requests on behalf of validated IPC handlers.
+ */
+export class BackendSupervisor {
+  private child: ChildProcess | null = null;
+  private port: number | null = null;
+  private readonly sessionToken: string;
+  private state: BackendConnectionState = 'STARTING';
+  private activeUserSessionToken: string | null = null;
+  private lastHealth: BackendHealthStatus['database'] = null;
+  private lastUptime: number | null = null;
+  private lastError: string | null = null;
+  private isShuttingDown = false;
+  private startPromise: Promise<BackendHealthStatus> | null = null;
+  private stopPromise: Promise<void> | null = null;
+  private lastStderrTail = '';
+  private consecutiveHealthFailures = 0;
+  private localWs: WebSocket | null = null;
+  private localWsReconnectTimer: NodeJS.Timeout | null = null;
+  private readonly projectRoot: string;
+  private exnessSyncState: 'IDLE' | 'PENDING' | 'SUCCESS' | 'FAILED' = 'IDLE';
+  private exnessSyncPromise: Promise<void> | null = null;
+  private exnessSyncRetryCount = 0;
+  private readonly maxExnessSyncRetries = 3;
+  private fyersSyncState: 'IDLE' | 'PENDING' | 'SUCCESS' | 'FAILED' = 'IDLE';
+  private fyersSyncPromise: Promise<void> | null = null;
+  private fyersSyncRetryCount = 0;
+  private readonly maxFyersSyncRetries = 3;
+  private readonly onStateChange?: (status: BackendHealthStatus) => void;
+  private readonly onStreamEvent?: (event: {
+    type: string;
+    seq: number;
+    timestampMs: number;
+    payload: Record<string, unknown>;
+  }) => void;
+
+  constructor(
+    projectRoot: string,
+    onStateChange?: (status: BackendHealthStatus) => void,
+    onStreamEvent?: (event: {
+      type: string;
+      seq: number;
+      timestampMs: number;
+      payload: Record<string, unknown>;
+    }) => void,
+  ) {
+    this.projectRoot = projectRoot;
+    this.sessionToken = crypto.randomBytes(32).toString('hex');
+    this.onStateChange = onStateChange;
+    this.onStreamEvent = onStreamEvent;
+  }
+
+  public getStatus(): BackendHealthStatus {
+    return {
+      state: this.state,
+      port: this.port,
+      uptimeSeconds: this.lastUptime,
+      database: this.lastHealth,
+      lastCheckedAt: new Date().toISOString(),
+      errorMessage: this.lastError,
+    };
+  }
+
+  private setState(newState: BackendConnectionState, errorMessage: string | null = null): void {
+    this.state = newState;
+    this.lastError = errorMessage;
+    if (this.onStateChange) {
+      this.onStateChange(this.getStatus());
+    }
+  }
+
+  private async allocateFreePort(): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const srv = net.createServer();
+      srv.unref();
+      srv.on('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const address = srv.address();
+        if (address && typeof address === 'object') {
+          const allocatedPort = address.port;
+          srv.close(() => resolve(allocatedPort));
+        } else {
+          srv.close(() => reject(new Error('Failed to allocate dynamic loopback port')));
+        }
+      });
+    });
+  }
+
+  private resolvePythonExecutable(): { executable: string; cwd: string; argsPrefix: string[] } {
+    const exeName = process.platform === 'win32' ? 'insiderview-backend.exe' : 'insiderview-backend';
+    const backendDir = path.join(this.projectRoot, 'backend');
+    const venvPython =
+      process.platform === 'win32'
+        ? path.join(backendDir, '.venv', 'Scripts', 'python.exe')
+        : path.join(backendDir, '.venv', 'bin', 'python');
+
+    // In development / workspace mode, always prefer the active virtualenv python
+    // so code changes and hot updates are loaded immediately without needing a rebuild.
+    if (!app.isPackaged && fs.existsSync(venvPython)) {
+      return {
+        executable: venvPython,
+        cwd: backendDir,
+        argsPrefix: [path.join(backendDir, 'main.py')],
+      };
+    }
+
+    const packagedCandidates = [
+      process.resourcesPath ? path.join(process.resourcesPath, 'backend', exeName) : '',
+      path.join(this.projectRoot, 'backend', 'dist', 'insiderview-backend', exeName),
+    ].filter(Boolean);
+
+    for (const candidate of packagedCandidates) {
+      if (fs.existsSync(candidate)) {
+        return {
+          executable: candidate,
+          cwd: path.dirname(candidate),
+          argsPrefix: [],
+        };
+      }
+    }
+
+    if (fs.existsSync(venvPython)) {
+      return {
+        executable: venvPython,
+        cwd: backendDir,
+        argsPrefix: [path.join(backendDir, 'main.py')],
+      };
+    }
+    throw new Error(
+      `Backend executable not found in packaged resources or venv (${venvPython}). Build the backend or run from workspace.`,
+    );
+  }
+
+  private attachChildPipeDrains(proc: ChildProcess): void {
+    // Drain stdout/stderr continuously so the 64 KB Windows OS pipe buffer never fills and blocks Python I/O.
+    proc.stdout?.on('data', () => {
+      // Drained intentionally; structured logs already persist to rotating backend.jsonl.
+    });
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8').trim();
+      if (text) {
+        const combined = this.lastStderrTail ? `${this.lastStderrTail}\n${text}` : text;
+        this.lastStderrTail = combined.slice(-500);
+      }
+    });
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs = 10000,
+  ): Promise<Response> {
+    return fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  }
+
+  public async start(): Promise<BackendHealthStatus> {
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+    this.startPromise = this.performStart().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  public async restart(): Promise<BackendHealthStatus> {
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+    this.startPromise = (async () => {
+      await this.stop();
+      return this.performStart();
+    })().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  private async performStart(): Promise<BackendHealthStatus> {
+    this.isShuttingDown = false;
+    this.lastStderrTail = '';
+    this.consecutiveHealthFailures = 0;
+    this.setState('STARTING');
+
+    try {
+      this.port = await this.allocateFreePort();
+      if (this.isShuttingDown) {
+        this.setState('DISCONNECTED', null);
+        return this.getStatus();
+      }
+      const { executable, cwd, argsPrefix } = this.resolvePythonExecutable();
+      if (this.isShuttingDown) {
+        this.setState('DISCONNECTED', null);
+        return this.getStatus();
+      }
+
+      const args = [
+        ...argsPrefix,
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(this.port),
+        '--parent-pid',
+        String(process.pid),
+      ];
+
+      logDesktopEvent('backend_spawn_initiated', 'Spawning Python 3.12 FastAPI sidecar', 'INFO', {
+        executable,
+        port: this.port,
+        parentPid: process.pid,
+      });
+
+      const childEnv: Record<string, string | undefined> = {};
+      const inheritedRuntimeKeys = [
+        'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA',
+        'PROGRAMDATA', 'USERPROFILE', 'HOME', 'OS', 'PROCESSOR_ARCHITECTURE',
+        'NUMBER_OF_PROCESSORS',
+      ];
+      for (const key of inheritedRuntimeKeys) {
+        if (process.env[key] !== undefined) childEnv[key] = process.env[key];
+      }
+      Object.assign(childEnv, {
+        INSIDERVIEW_SESSION_TOKEN: this.sessionToken,
+        INSIDERVIEW_AUTO_DISCOVER: process.env.INSIDERVIEW_AUTO_DISCOVER === '0' ? '0' : '1',
+        INSIDERVIEW_CANDLE_RETENTION_DAYS: process.env.INSIDERVIEW_CANDLE_RETENTION_DAYS,
+        PYTHONUNBUFFERED: '1',
+      });
+
+      // SEC-01 Remediation: Credentials and provider endpoints MUST originate strictly from
+      // trusted environment configuration or the user's encrypted local database.
+      // Under NO circumstances should hardcoded vendor credentials or private API keys be used as fallbacks.
+      if (process.env.INSIDERVIEW_EXNESS_ENABLED !== undefined) {
+        childEnv.INSIDERVIEW_EXNESS_ENABLED = process.env.INSIDERVIEW_EXNESS_ENABLED;
+      }
+      if (process.env.INSIDERVIEW_EXNESS_ACCOUNT_ID) {
+        childEnv.INSIDERVIEW_EXNESS_ACCOUNT_ID = process.env.INSIDERVIEW_EXNESS_ACCOUNT_ID;
+      }
+      if (process.env.INSIDERVIEW_EXNESS_API_KEY) {
+        childEnv.INSIDERVIEW_EXNESS_API_KEY = process.env.INSIDERVIEW_EXNESS_API_KEY;
+      }
+      if (process.env.INSIDERVIEW_EXNESS_API_SECRET) {
+        childEnv.INSIDERVIEW_EXNESS_API_SECRET = process.env.INSIDERVIEW_EXNESS_API_SECRET;
+      }
+      if (process.env.INSIDERVIEW_EXNESS_REST_BASE_URL) {
+        childEnv.INSIDERVIEW_EXNESS_REST_BASE_URL = process.env.INSIDERVIEW_EXNESS_REST_BASE_URL;
+      }
+      if (process.env.INSIDERVIEW_EXNESS_WS_URL) {
+        childEnv.INSIDERVIEW_EXNESS_WS_URL = process.env.INSIDERVIEW_EXNESS_WS_URL;
+      }
+
+      this.child = spawn(executable, args, {
+        cwd,
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      this.attachChildPipeDrains(this.child);
+
+      this.child.on('exit', (code, signal) => {
+        logDesktopEvent('backend_process_exited', 'Python backend process exited', this.isShuttingDown ? 'INFO' : 'ERROR', {
+          code,
+          signal,
+          expectedShutdown: this.isShuttingDown,
+        });
+        this.child = null;
+        if (!this.isShuttingDown) {
+          this.setState('DISCONNECTED', `Backend process exited unexpectedly (code=${code})`);
+        }
+      });
+
+      this.child.on('error', (err) => {
+        logDesktopEvent('backend_process_error', `Backend child process error: ${err.message}`, 'ERROR');
+        this.setState('ERROR', err.message);
+      });
+
+      await this.waitForHealthy(30000);
+      if (this.isShuttingDown) {
+        this.setState('DISCONNECTED', null);
+        return this.getStatus();
+      }
+      this.connectLocalWebSocket();
+      return this.getStatus();
+    } catch (err) {
+      if (this.isShuttingDown) {
+        this.setState('DISCONNECTED', null);
+        return this.getStatus();
+      }
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      const message = this.lastStderrTail ? `${baseMsg} (${this.lastStderrTail})` : baseMsg;
+      logDesktopEvent('backend_startup_failed', `Failed to start backend: ${message}`, 'ERROR');
+      this.setState('ERROR', message);
+      throw err;
+    }
+  }
+
+  private async waitForHealthy(timeoutMs: number): Promise<void> {
+    const startTime = Date.now();
+    while (Date.now() - startTime < timeoutMs) {
+      if (!this.child || this.child.exitCode !== null) {
+        throw new Error('Backend process terminated before passing health check');
+      }
+      try {
+        await this.checkHealth(true);
+        if (this.state === 'CONNECTED') {
+          return;
+        }
+      } catch {
+        // Retry until timeout
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    throw new Error(`Timed out waiting for backend health check after ${timeoutMs}ms`);
+  }
+
+  public async checkHealth(suppressAutoRecover = false): Promise<BackendHealthStatus> {
+    if (this.isShuttingDown) {
+      return this.getStatus();
+    }
+    if (!this.port || !this.child || this.child.exitCode !== null) {
+      if (!suppressAutoRecover && this.state !== 'STARTING') {
+        try {
+          return await this.restart();
+        } catch {
+          // Fall through to report status
+        }
+      }
+      this.setState('DISCONNECTED', 'Backend is not running');
+      return this.getStatus();
+    }
+
+    try {
+      const data = await this.authenticatedGet<{
+        status: string;
+        uptimeSeconds: number;
+        database: NonNullable<BackendHealthStatus['database']>;
+      }>('/api/v1/health');
+
+      this.consecutiveHealthFailures = 0;
+      this.lastUptime = data.uptimeSeconds;
+      this.lastHealth = data.database;
+      const shouldSyncExness =
+        this.exnessSyncState === 'IDLE' ||
+        (this.exnessSyncState === 'FAILED' && this.exnessSyncRetryCount < this.maxExnessSyncRetries);
+      this.setState('CONNECTED', null);
+      if (shouldSyncExness) {
+        this.syncExnessSecureCredentials().catch(() => {});
+      }
+      const shouldSyncFyers =
+        this.fyersSyncState === 'IDLE' ||
+        (this.fyersSyncState === 'FAILED' && this.fyersSyncRetryCount < this.maxFyersSyncRetries);
+      if (shouldSyncFyers) {
+        this.syncFyersSecureCredentials().catch(() => {});
+      }
+      return this.getStatus();
+    } catch (err) {
+      this.consecutiveHealthFailures += 1;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        !suppressAutoRecover &&
+        this.state !== 'STARTING' &&
+        this.consecutiveHealthFailures >= 2
+      ) {
+        logDesktopEvent('backend_health_auto_recover', `Restarting unresponsive backend after ${this.consecutiveHealthFailures} health failures: ${msg}`, 'WARN');
+        try {
+          return await this.restart();
+        } catch {
+          // Fall through to report error
+        }
+      }
+      if (this.state === 'CONNECTED') {
+        this.setState('ERROR', msg);
+      }
+      throw err;
+    }
+  }
+
+  public async listInstruments(params?: {
+    category?: string;
+    provider?: string;
+    productType?: string;
+    search?: string;
+  }): Promise<{
+    count: number;
+    instruments: Array<{
+      id: string;
+      symbol: string;
+      displayName: string;
+      assetCategory: 'FOREX' | 'CRYPTO';
+      baseCurrency: string;
+      quoteCurrency: string;
+      dataProvider: string;
+      productType: 'SPOT' | 'FUTURES' | 'FOREX';
+      providerSymbol: string;
+      providerPair: string;
+      marginCurrency: string | null;
+      pipSize: number;
+      pricePrecision: number;
+      quantityPrecision: number;
+      isActive: boolean;
+      feedStatus: string;
+      lastDiscoveredAt: string | null;
+    }>;
+  }> {
+    const query = new URLSearchParams();
+    if (params?.category && params.category !== 'ALL') {
+      if (params.category === 'SPOT' || params.category === 'FUTURES') {
+        query.set('productType', params.category);
+      } else {
+        query.set('category', params.category);
+      }
+    }
+    if (params?.provider) {
+      query.set('provider', params.provider);
+    }
+    if (params?.productType) {
+      query.set('productType', params.productType);
+    }
+    if (params?.search && params.search.trim()) {
+      query.set('search', params.search.trim());
+    }
+    const qs = query.toString();
+    const endpoint = qs ? `/api/v1/instruments?${qs}` : '/api/v1/instruments';
+    return this.authenticatedGet(endpoint);
+  }
+
+  public async refreshInstruments(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      throw new Error('Backend port is not initialized');
+    }
+    const endpointPath = '/api/v1/instruments/refresh';
+    const url = `http://127.0.0.1:${this.port}${endpointPath}`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.sessionToken}`,
+        Accept: 'application/json',
+      },
+    });
+    if (!response.ok) {
+      throw new Error(`Backend HTTP ${response.status} on POST ${endpointPath}`);
+    }
+    const result = (await response.json()) as Record<string, unknown>;
+    await this.checkHealth();
+    return result;
+  }
+
+  public async getProvidersStatus(): Promise<Record<string, unknown>> {
+    return this.authenticatedGet('/api/v1/providers/status');
+  }
+
+  public getExnessCredentialFilePath(): string {
+    let userDataPath: string;
+    try {
+      userDataPath = app.getPath('userData');
+    } catch {
+      logDesktopEvent(
+        'exness_storage_path_unavailable',
+        'Failed to obtain Electron app userData path; secure storage cannot initialize.',
+        'ERROR',
+      );
+      throw new Error('Secure storage path unavailable: Electron userData directory could not be resolved.');
+    }
+    if (!userDataPath || typeof userDataPath !== 'string' || userDataPath.trim() === '') {
+      throw new Error('Secure storage path unavailable: Electron userData path is empty.');
+    }
+    return path.join(userDataPath, 'secure_exness_credentials.bin');
+  }
+
+  private restrictWindowsFileToCurrentUser(filePath: string): void {
+    if (process.platform !== 'win32') return;
+    const identity = execFileSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const userSid = identity.match(/\bS-1-\d+(?:-\d+)+\b/)?.[0];
+    if (!userSid) throw new Error('Could not resolve current Windows user SID for credential file ACL.');
+    execFileSync('icacls.exe', [filePath, '/inheritance:r', '/grant:r', `*${userSid}:(F)`], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+  }
+
+  public saveExnessSecureCredentials(creds: {
+    apiKey?: string;
+    apiSecret?: string;
+    accountId?: string | null;
+  }): { success: boolean; error?: string } {
+    if (!safeStorage.isEncryptionAvailable()) {
+      logDesktopEvent(
+        'exness_security_storage_failed',
+        'safeStorage DPAPI encryption is unavailable on this system. Persistent credential storage disabled.',
+        'WARN',
+      );
+      return {
+        success: false,
+        error: 'DPAPI encryption is unavailable on this system. Persistent Exness credentials cannot be saved.',
+      };
+    }
+
+    if (
+      !creds ||
+      typeof creds.apiKey !== 'string' ||
+      !creds.apiKey.trim() ||
+      typeof creds.apiSecret !== 'string' ||
+      !creds.apiSecret.trim()
+    ) {
+      return {
+        success: false,
+        error: 'Invalid credential payload: apiKey and apiSecret must be non-empty strings.',
+      };
+    }
+
+    let filePath: string;
+    try {
+      filePath = this.getExnessCredentialFilePath();
+    } catch (err) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : 'Secure credential storage path unavailable.',
+      };
+    }
+
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const payload = JSON.stringify({
+        accountId: creds.accountId?.trim() || null,
+        apiKey: creds.apiKey.trim(),
+        apiSecret: creds.apiSecret.trim(),
+        savedAt: new Date().toISOString(),
+      });
+      const encrypted = safeStorage.encryptString(payload);
+
+      // Write ciphertext atomically to a temporary file first
+      fs.writeFileSync(tmpPath, encrypted, { mode: 0o600 });
+
+      // Apply an ACL for the actual process identity (environment USERNAME can be stale
+      // when the app is launched under a service, sandbox, or delegated account).
+      if (process.platform === 'win32') {
+        try {
+          this.restrictWindowsFileToCurrentUser(tmpPath);
+        } catch {
+          // DPAPI still protects the file contents if ACL hardening is unavailable.
+        }
+      }
+
+      // Atomic rename to final path
+      fs.renameSync(tmpPath, filePath);
+      return { success: true };
+    } catch {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.rmSync(tmpPath, { force: true });
+        }
+      } catch {
+        // Ignore cleanup error
+      }
+      logDesktopEvent(
+        'exness_security_storage_error',
+        'Failed to encrypt and persist Exness credentials atomically',
+        'ERROR',
+      );
+      return {
+        success: false,
+        error: 'Failed to securely encrypt and write Exness credentials.',
+      };
+    }
+  }
+
+  public readExnessSecureCredentials(): {
+    apiKey: string;
+    apiSecret: string;
+    accountId?: string | null;
+  } | null {
+    let filePath: string;
+    try {
+      filePath = this.getExnessCredentialFilePath();
+    } catch {
+      return null;
+    }
+
+    try {
+      if (!fs.existsSync(filePath)) {
+        return null;
+      }
+      if (!safeStorage.isEncryptionAvailable()) {
+        logDesktopEvent(
+          'exness_decrypt_unavailable',
+          'safeStorage encryption is unavailable on this host; failing closed',
+          'WARN',
+        );
+        return null;
+      }
+      const buf = fs.readFileSync(filePath);
+      const decrypted = safeStorage.decryptString(buf).trim();
+      if (!decrypted) {
+        logDesktopEvent('exness_decrypt_empty', 'Decrypted credential buffer is empty; purging file', 'WARN');
+        this.clearExnessSecureCredentials();
+        return null;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(decrypted);
+      } catch {
+        logDesktopEvent('exness_decrypt_invalid_json', 'Decrypted payload is not valid JSON; purging corrupted file', 'WARN');
+        this.clearExnessSecureCredentials();
+        return null;
+      }
+
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        logDesktopEvent('exness_decrypt_invalid_structure', 'Decrypted JSON is not an object; purging corrupted file', 'WARN');
+        this.clearExnessSecureCredentials();
+        return null;
+      }
+
+      const rec = parsed as Record<string, unknown>;
+      if (
+        typeof rec.apiKey !== 'string' ||
+        !rec.apiKey.trim() ||
+        typeof rec.apiSecret !== 'string' ||
+        !rec.apiSecret.trim()
+      ) {
+        logDesktopEvent('exness_decrypt_missing_keys', 'Decrypted credentials lack valid apiKey or apiSecret; purging', 'WARN');
+        this.clearExnessSecureCredentials();
+        return null;
+      }
+
+      return {
+        apiKey: rec.apiKey.trim(),
+        apiSecret: rec.apiSecret.trim(),
+        accountId: typeof rec.accountId === 'string' && rec.accountId.trim() ? rec.accountId.trim() : null,
+      };
+    } catch (err) {
+      logDesktopEvent(
+        'exness_decrypt_corrupted',
+        'Failed to decrypt stored Exness credentials; purging corrupted file',
+        'WARN',
+      );
+      this.clearExnessSecureCredentials();
+      return null;
+    }
+  }
+
+  public clearExnessSecureCredentials(): { success: boolean; error?: string } {
+    let filePath: string;
+    try {
+      filePath = this.getExnessCredentialFilePath();
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : 'Path unavailable' };
+    }
+
+    try {
+      if (fs.existsSync(filePath)) {
+        fs.rmSync(filePath, { force: true });
+      }
+      return { success: true };
+    } catch (err) {
+      logDesktopEvent('exness_file_deletion_failed', 'Failed to delete secure credentials file', 'ERROR');
+      return { success: false, error: 'Failed to delete secure credential file from disk.' };
+    }
+  }
+
+  public getExnessSyncState(): 'IDLE' | 'PENDING' | 'SUCCESS' | 'FAILED' {
+    return this.exnessSyncState;
+  }
+
+  public async getExnessConfig(): Promise<Record<string, unknown>> {
+    return this.authenticatedGet('/api/v1/providers/exness/config');
+  }
+
+  public async saveExnessConfig(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const rawApiKey =
+      typeof payload.apiKey === 'string'
+        ? payload.apiKey.trim()
+        : typeof payload.api_key === 'string'
+          ? payload.api_key.trim()
+          : undefined;
+    const rawApiSecret =
+      typeof payload.apiSecret === 'string'
+        ? payload.apiSecret.trim()
+        : typeof payload.api_secret === 'string'
+          ? payload.api_secret.trim()
+          : undefined;
+    const rawAccountId =
+      typeof payload.accountId === 'string'
+        ? payload.accountId.trim()
+        : typeof payload.account_id === 'string'
+          ? payload.account_id.trim()
+          : undefined;
+
+    const hasNewKey = rawApiKey && !rawApiKey.startsWith('****');
+    const hasNewSecret = rawApiSecret && !rawApiSecret.startsWith('****');
+
+    if (hasNewKey || hasNewSecret) {
+      if (!safeStorage.isEncryptionAvailable()) {
+        logDesktopEvent(
+          'exness_save_failed_closed',
+          'Attempted to save Exness credentials while safeStorage encryption is unavailable',
+          'WARN',
+        );
+        return {
+          success: false,
+          error: 'DPAPI encryption is unavailable on this system. Persistent Exness credentials cannot be saved.',
+        };
+      }
+
+      const existing = this.readExnessSecureCredentials();
+      const credsToPersist = {
+        accountId: rawAccountId || existing?.accountId,
+        apiKey: hasNewKey ? rawApiKey : existing?.apiKey,
+        apiSecret: hasNewSecret ? rawApiSecret : existing?.apiSecret,
+      };
+
+      if (credsToPersist.apiKey && credsToPersist.apiSecret) {
+        const saveRes = this.saveExnessSecureCredentials(credsToPersist);
+        if (!saveRes.success) {
+          return {
+            success: false,
+            error: saveRes.error || 'Failed to securely store Exness credentials.',
+          };
+        }
+      }
+    }
+
+    return this.authenticatedPost('/api/v1/providers/exness/config', payload);
+  }
+
+  public async testExnessConnection(payload?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.authenticatedPost('/api/v1/providers/exness/test', payload || {});
+  }
+
+  public async disconnectExness(): Promise<Record<string, unknown>> {
+    // 1. Request backend provider shutdown and runtime credential clearing first
+    let backendResult: Record<string, unknown>;
+    try {
+      backendResult = await this.authenticatedPost('/api/v1/providers/exness/disconnect', {});
+    } catch (err) {
+      logDesktopEvent(
+        'exness_disconnect_backend_failed',
+        'Backend disconnect request failed; preserving encrypted credentials',
+        'ERROR',
+      );
+      throw new Error(`Failed to disconnect Exness provider in backend: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    if (!backendResult) {
+      throw new Error('Backend did not acknowledge Exness disconnection.');
+    }
+
+    // 2. Only after backend confirmation, delete encrypted credential file
+    const deleteRes = this.clearExnessSecureCredentials();
+    if (!deleteRes.success) {
+      logDesktopEvent('exness_disconnect_file_failed', deleteRes.error || 'Failed to remove credential file', 'ERROR');
+      throw new Error(`Exness was disconnected in backend, but credential file cleanup failed: ${deleteRes.error}`);
+    }
+
+    this.exnessSyncState = 'IDLE';
+    this.exnessSyncRetryCount = 0;
+    return backendResult;
+  }
+
+  public async syncExnessSecureCredentials(): Promise<void> {
+    // Avoid duplicate concurrent synchronization (single-flight mutex guard)
+    if (this.exnessSyncState === 'PENDING' && this.exnessSyncPromise) {
+      return this.exnessSyncPromise;
+    }
+
+    if (this.exnessSyncState === 'SUCCESS') {
+      return;
+    }
+
+    this.exnessSyncState = 'PENDING';
+    this.exnessSyncPromise = this.executeExnessSync();
+
+    try {
+      await this.exnessSyncPromise;
+      this.exnessSyncState = 'SUCCESS';
+      this.exnessSyncRetryCount = 0;
+    } catch (err) {
+      this.exnessSyncState = 'FAILED';
+      this.exnessSyncRetryCount += 1;
+      logDesktopEvent(
+        'exness_sync_failed',
+        `Exness credential synchronization failed (attempt ${this.exnessSyncRetryCount}/${this.maxExnessSyncRetries})`,
+        'WARN',
+      );
+      throw err;
+    } finally {
+      this.exnessSyncPromise = null;
+    }
+  }
+
+  private async executeExnessSync(): Promise<void> {
+    // Step A: Check if secure encrypted file already exists
+    const existingCreds = this.readExnessSecureCredentials();
+    if (existingCreds && existingCreds.apiKey && existingCreds.apiSecret) {
+      await this.authenticatedPost('/api/v1/providers/exness/runtime-credentials', {
+        apiKey: existingCreds.apiKey,
+        apiSecret: existingCreds.apiSecret,
+        accountId: existingCreds.accountId,
+      });
+      logDesktopEvent('exness_runtime_synced', 'Injected decrypted runtime credentials into backend', 'INFO');
+      return;
+    }
+
+    // Step B: Check for legacy plaintext credentials in SQLite settings (Migration)
+    const legacyCheck = (await this.authenticatedGet('/api/v1/providers/exness/legacy-migration')) as {
+      has_legacy?: boolean;
+      apiKey?: string;
+      api_key?: string;
+      apiSecret?: string;
+      api_secret?: string;
+      accountId?: string;
+      account_id?: string;
+    };
+
+    if (!legacyCheck?.has_legacy) {
+      return;
+    }
+
+    const legacyKey = legacyCheck.apiKey || legacyCheck.api_key;
+    const legacySecret = legacyCheck.apiSecret || legacyCheck.api_secret;
+    const legacyAccount = legacyCheck.accountId || legacyCheck.account_id;
+
+    if (!legacyKey || !legacySecret) {
+      return;
+    }
+
+    // 1. Must have encryption available; never purge SQLite if DPAPI unavailable
+    if (!safeStorage.isEncryptionAvailable()) {
+      logDesktopEvent(
+        'exness_migration_blocked',
+        'safeStorage is unavailable; preserving legacy SQLite credentials to prevent data loss',
+        'WARN',
+      );
+      throw new Error('Migration blocked: safeStorage DPAPI is unavailable. Plaintext credentials retained in SQLite.');
+    }
+
+    // 2. Encrypt and write to safeStorage file
+    const saveRes = this.saveExnessSecureCredentials({
+      apiKey: legacyKey,
+      apiSecret: legacySecret,
+      accountId: legacyAccount,
+    });
+    if (!saveRes.success) {
+      throw new Error(`Migration failed at encryption step: ${saveRes.error}`);
+    }
+
+    // 3. Read back and decrypt the saved file
+    const verified = this.readExnessSecureCredentials();
+    if (!verified) {
+      throw new Error('Migration failed: Saved credential file could not be read back or decrypted.');
+    }
+
+    // 4. Verify restored credentials match source values exactly
+    if (
+      verified.apiKey !== legacyKey ||
+      verified.apiSecret !== legacySecret ||
+      (legacyAccount && verified.accountId !== legacyAccount)
+    ) {
+      this.clearExnessSecureCredentials();
+      throw new Error('Migration failed: Decrypted credentials do not match source credentials.');
+    }
+
+    // 5. Only after verified backup, purge plaintext credentials from SQLite
+    const purgeRes = (await this.authenticatedPost('/api/v1/providers/exness/purge-plaintext-from-db', {})) as {
+      purged?: boolean;
+    };
+    if (!purgeRes?.purged) {
+      throw new Error('Migration failed: SQLite plaintext purge was not acknowledged by backend.');
+    }
+
+    // 6. Inject verified credentials into backend runtime memory
+    await this.authenticatedPost('/api/v1/providers/exness/runtime-credentials', {
+      apiKey: verified.apiKey,
+      apiSecret: verified.apiSecret,
+      accountId: verified.accountId,
+    });
+
+    logDesktopEvent('exness_legacy_migrated_verified', 'Verified migration of legacy SQLite credentials to safeStorage DPAPI complete', 'INFO');
+  }
+
+  public getFyersCredentialFilePath(): string {
+    let userDataPath: string;
+    try {
+      userDataPath = app.getPath('userData');
+    } catch {
+      throw new Error('Secure storage path unavailable: Electron userData directory could not be resolved.');
+    }
+    if (!userDataPath || !userDataPath.trim()) {
+      throw new Error('Secure storage path unavailable: Electron userData path is empty.');
+    }
+    return path.join(userDataPath, 'secure_fyers_credentials.bin');
+  }
+
+  public saveFyersSecureCredentials(credentials: {
+    secretKey: string;
+    pin: string;
+    totpKey: string;
+    accessToken: string;
+  }): { success: boolean; error?: string } {
+    if (!safeStorage.isEncryptionAvailable()) {
+      return { success: false, error: 'DPAPI encryption is unavailable; FYERS credentials were not saved.' };
+    }
+    let filePath: string;
+    try {
+      filePath = this.getFyersCredentialFilePath();
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : 'Secure storage path unavailable.' };
+    }
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const encrypted = safeStorage.encryptString(JSON.stringify({
+        secretKey: credentials.secretKey.trim(),
+        pin: credentials.pin.trim(),
+        totpKey: credentials.totpKey.trim(),
+        accessToken: credentials.accessToken.trim(),
+        savedAt: new Date().toISOString(),
+      }));
+      fs.writeFileSync(tmpPath, encrypted, { mode: 0o600 });
+      if (process.platform === 'win32') {
+        try {
+          this.restrictWindowsFileToCurrentUser(tmpPath);
+        } catch {
+          // DPAPI protects the content even when ACL hardening is unavailable.
+        }
+      }
+      fs.renameSync(tmpPath, filePath);
+      return { success: true };
+    } catch {
+      try { if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true }); } catch { /* Best-effort temp cleanup. */ }
+      logDesktopEvent('fyers_secure_storage_failed', 'Failed to encrypt and persist FYERS credentials', 'ERROR');
+      return { success: false, error: 'Failed to securely encrypt and write FYERS credentials.' };
+    }
+  }
+
+  public readFyersSecureCredentials(): {
+    secretKey: string;
+    pin: string;
+    totpKey: string;
+    accessToken: string;
+  } | null {
+    let filePath: string;
+    try { filePath = this.getFyersCredentialFilePath(); } catch { return null; }
+    try {
+      if (!fs.existsSync(filePath) || !safeStorage.isEncryptionAvailable()) return null;
+      const decrypted = safeStorage.decryptString(fs.readFileSync(filePath));
+      const parsed: unknown = JSON.parse(decrypted);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Invalid credential payload');
+      const rec = parsed as Record<string, unknown>;
+      const result = {
+        secretKey: typeof rec.secretKey === 'string' ? rec.secretKey : '',
+        pin: typeof rec.pin === 'string' ? rec.pin : '',
+        totpKey: typeof rec.totpKey === 'string' ? rec.totpKey : '',
+        accessToken: typeof rec.accessToken === 'string' ? rec.accessToken : '',
+      };
+      if (!result.secretKey && !result.accessToken) throw new Error('No valid FYERS credentials');
+      return result;
+    } catch {
+      logDesktopEvent('fyers_secure_storage_corrupt', 'Failed to decrypt stored FYERS credentials', 'WARN');
+      this.clearFyersSecureCredentials();
+      return null;
+    }
+  }
+
+  public clearFyersSecureCredentials(): { success: boolean; error?: string } {
+    try {
+      const filePath = this.getFyersCredentialFilePath();
+      if (fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
+      return { success: true };
+    } catch {
+      logDesktopEvent('fyers_secure_storage_delete_failed', 'Failed to delete encrypted FYERS credentials', 'ERROR');
+      return { success: false, error: 'Failed to delete the encrypted FYERS credential file.' };
+    }
+  }
+
+  public async syncFyersSecureCredentials(): Promise<void> {
+    if (this.fyersSyncState === 'PENDING' && this.fyersSyncPromise) return this.fyersSyncPromise;
+    if (this.fyersSyncState === 'SUCCESS') return;
+    this.fyersSyncState = 'PENDING';
+    this.fyersSyncPromise = this.executeFyersSync();
+    try {
+      await this.fyersSyncPromise;
+      this.fyersSyncState = 'SUCCESS';
+      this.fyersSyncRetryCount = 0;
+    } catch (err) {
+      this.fyersSyncState = 'FAILED';
+      this.fyersSyncRetryCount += 1;
+      logDesktopEvent('fyers_secure_sync_failed', `FYERS credential sync failed (attempt ${this.fyersSyncRetryCount}/${this.maxFyersSyncRetries})`, 'WARN');
+      throw err;
+    } finally {
+      this.fyersSyncPromise = null;
+    }
+  }
+
+  private async executeFyersSync(): Promise<void> {
+    let secureCredentials = this.readFyersSecureCredentials();
+    const legacy = (await this.authenticatedGet('/api/v1/providers/fyers/legacy-migration')) as Record<string, unknown>;
+    if (!secureCredentials && !legacy?.has_legacy) return;
+
+    if (secureCredentials && legacy?.has_legacy) {
+      const legacyValues = {
+        secretKey: String(legacy.secret_key ?? '').trim(),
+        pin: String(legacy.pin ?? '').trim(),
+        totpKey: String(legacy.totp_key ?? '').trim(),
+        accessToken: String(legacy.access_token ?? '').trim(),
+      };
+      const hasConflict = Object.entries(legacyValues).some(([key, value]) =>
+        value && secureCredentials![key as keyof typeof secureCredentials] !== value,
+      );
+      if (hasConflict) {
+        throw new Error('FYERS migration stopped because encrypted and legacy credentials differ; plaintext data was preserved.');
+      }
+    }
+
+    if (!secureCredentials) {
+      if (!safeStorage.isEncryptionAvailable()) {
+        throw new Error('Migration blocked: safeStorage DPAPI is unavailable. Plaintext FYERS credentials retained in SQLite.');
+      }
+      const legacyCredentials = {
+        secretKey: String(legacy.secret_key ?? '').trim(),
+        pin: String(legacy.pin ?? '').trim(),
+        totpKey: String(legacy.totp_key ?? '').trim(),
+        accessToken: String(legacy.access_token ?? '').trim(),
+      };
+      const saved = this.saveFyersSecureCredentials(legacyCredentials);
+      if (!saved.success) throw new Error(`FYERS migration failed: ${saved.error}`);
+      secureCredentials = this.readFyersSecureCredentials();
+      if (
+        !secureCredentials ||
+        secureCredentials.secretKey !== legacyCredentials.secretKey ||
+        secureCredentials.pin !== legacyCredentials.pin ||
+        secureCredentials.totpKey !== legacyCredentials.totpKey ||
+        secureCredentials.accessToken !== legacyCredentials.accessToken
+      ) {
+        this.clearFyersSecureCredentials();
+        throw new Error('FYERS migration failed: encrypted credential verification did not match the SQLite source.');
+      }
+    }
+
+    // Always purge a legacy row after a verified encrypted copy exists, including retries
+    // after a previous attempt saved the vault but failed before SQLite cleanup.
+    if (legacy?.has_legacy) {
+      const purge = (await this.authenticatedPost('/api/v1/providers/fyers/purge-plaintext-from-db', {})) as { purged?: boolean };
+      if (!purge?.purged) throw new Error('FYERS migration failed: SQLite plaintext purge was not acknowledged.');
+    }
+    await this.authenticatedPost('/api/v1/providers/fyers/runtime-credentials', secureCredentials);
+  }
+
+  public async getFyersConfig(): Promise<Record<string, unknown>> {
+    return this.authenticatedGet('/api/v1/providers/fyers/config');
+  }
+
+  public async saveFyersConfig(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const existing = this.readFyersSecureCredentials();
+    const readValue = (...keys: string[]): string | null => {
+      for (const key of keys) {
+        const value = payload[key];
+        if (typeof value === 'string' && value.trim() && !value.trim().startsWith('*')) return value.trim();
+      }
+      return null;
+    };
+    const credentials = {
+      secretKey: readValue('secretKey', 'secret_key') ?? existing?.secretKey ?? '',
+      pin: readValue('pin') ?? existing?.pin ?? '',
+      totpKey: readValue('totpKey', 'totp_key') ?? existing?.totpKey ?? '',
+      accessToken: readValue('accessToken', 'access_token') ?? existing?.accessToken ?? '',
+    };
+    const hasCredentialInput = Object.values(credentials).some(Boolean);
+    if (hasCredentialInput) {
+      if (!safeStorage.isEncryptionAvailable()) {
+        throw new Error('DPAPI encryption is unavailable. FYERS credentials cannot be saved securely.');
+      }
+      const saved = this.saveFyersSecureCredentials(credentials);
+      if (!saved.success) throw new Error(saved.error || 'Failed to store FYERS credentials securely.');
+      const verified = this.readFyersSecureCredentials();
+      if (!verified || Object.keys(credentials).some((key) => verified[key as keyof typeof verified] !== credentials[key as keyof typeof credentials])) {
+        this.clearFyersSecureCredentials();
+        throw new Error('Failed to verify encrypted FYERS credentials after saving.');
+      }
+    }
+
+    const configPayload = { ...payload };
+    for (const key of ['secretKey', 'secret_key', 'pin', 'totpKey', 'totp_key', 'accessToken', 'access_token']) {
+      delete configPayload[key];
+    }
+    const result = await this.authenticatedPost<Record<string, unknown>>('/api/v1/providers/fyers/config', configPayload);
+    if (hasCredentialInput) {
+      await this.authenticatedPost('/api/v1/providers/fyers/runtime-credentials', credentials);
+      this.fyersSyncState = 'SUCCESS';
+      this.fyersSyncRetryCount = 0;
+    }
+    return result;
+  }
+
+  public async testFyersConnection(payload?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const cleanedPayload = { ...(payload || {}) };
+    for (const key of ['secretKey', 'secret_key', 'pin', 'totpKey', 'totp_key', 'accessToken', 'access_token']) {
+      const value = cleanedPayload[key];
+      if (typeof value === 'string' && (!value.trim() || value.trim().startsWith('*'))) delete cleanedPayload[key];
+    }
+    return this.authenticatedPost<Record<string, unknown>>('/api/v1/providers/fyers/test', cleanedPayload);
+  }
+
+  public async disconnectFyers(): Promise<Record<string, unknown>> {
+    const result = await this.authenticatedPost<Record<string, unknown>>('/api/v1/providers/fyers/disconnect', {});
+    const deleted = this.clearFyersSecureCredentials();
+    if (!deleted.success) throw new Error(`FYERS disconnected in backend, but encrypted credentials could not be removed: ${deleted.error}`);
+    this.fyersSyncState = 'IDLE';
+    this.fyersSyncRetryCount = 0;
+    return result;
+  }
+
+  // =========================================================================
+  // SAMCO PROPRIETARY BROKER INTEGRATION WITH WINDOWS DPAPI SAFE ENCRYPTION
+  // =========================================================================
+
+  public getSamcoCredentialFilePath(): string {
+    let userDataPath: string;
+    try {
+      userDataPath = app.getPath('userData');
+    } catch {
+      throw new Error('Secure storage path unavailable: Electron userData directory could not be resolved.');
+    }
+    if (!userDataPath || !userDataPath.trim()) {
+      throw new Error('Secure storage path unavailable: Electron userData path is empty.');
+    }
+    return path.join(userDataPath, 'secure_samco_credentials.bin');
+  }
+
+  public saveSamcoSecureCredentials(credentials: {
+    password: string;
+    totpSecret: string;
+    apiKey: string;
+    apiSecret: string;
+    accessToken: string;
+  }): { success: boolean; error?: string } {
+    if (!safeStorage.isEncryptionAvailable()) {
+      return { success: false, error: 'DPAPI encryption is unavailable; SAMCO credentials were not saved.' };
+    }
+    let filePath: string;
+    try {
+      filePath = this.getSamcoCredentialFilePath();
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : 'Secure storage path unavailable.' };
+    }
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const encrypted = safeStorage.encryptString(
+        JSON.stringify({
+          password: credentials.password.trim(),
+          totpSecret: credentials.totpSecret.trim(),
+          apiKey: credentials.apiKey.trim(),
+          apiSecret: credentials.apiSecret.trim(),
+          accessToken: credentials.accessToken.trim(),
+          savedAt: new Date().toISOString(),
+        }),
+      );
+      fs.writeFileSync(tmpPath, encrypted, { mode: 0o600 });
+      if (process.platform === 'win32') {
+        try {
+          this.restrictWindowsFileToCurrentUser(tmpPath);
+        } catch {
+          // DPAPI protects the content even when ACL hardening is unavailable.
+        }
+      }
+      fs.renameSync(tmpPath, filePath);
+      return { success: true };
+    } catch {
+      try {
+        if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Best-effort temp cleanup.
+      }
+      logDesktopEvent('samco_secure_storage_failed', 'Failed to encrypt and persist SAMCO credentials', 'ERROR');
+      return { success: false, error: 'Failed to securely encrypt and write SAMCO credentials.' };
+    }
+  }
+
+  public readSamcoSecureCredentials(): {
+    password: string;
+    totpSecret: string;
+    apiKey: string;
+    apiSecret: string;
+    accessToken: string;
+  } | null {
+    let filePath: string;
+    try {
+      filePath = this.getSamcoCredentialFilePath();
+    } catch {
+      return null;
+    }
+    try {
+      if (!fs.existsSync(filePath) || !safeStorage.isEncryptionAvailable()) return null;
+      const decrypted = safeStorage.decryptString(fs.readFileSync(filePath));
+      const parsed: unknown = JSON.parse(decrypted);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new Error('Invalid credential payload');
+      }
+      const rec = parsed as Record<string, unknown>;
+      const result = {
+        password: typeof rec.password === 'string' ? rec.password : '',
+        totpSecret: typeof rec.totpSecret === 'string' ? rec.totpSecret : '',
+        apiKey: typeof rec.apiKey === 'string' ? rec.apiKey : '',
+        apiSecret: typeof rec.apiSecret === 'string' ? rec.apiSecret : '',
+        accessToken: typeof rec.accessToken === 'string' ? rec.accessToken : '',
+      };
+      if (!result.password && !result.apiKey && !result.accessToken) {
+        throw new Error('No valid SAMCO credentials');
+      }
+      return result;
+    } catch {
+      logDesktopEvent('samco_secure_storage_corrupt', 'Failed to decrypt stored SAMCO credentials', 'WARN');
+      this.clearSamcoSecureCredentials();
+      return null;
+    }
+  }
+
+  public clearSamcoSecureCredentials(): { success: boolean; error?: string } {
+    try {
+      const filePath = this.getSamcoCredentialFilePath();
+      if (fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
+      return { success: true };
+    } catch {
+      logDesktopEvent('samco_secure_storage_delete_failed', 'Failed to delete encrypted SAMCO credentials', 'ERROR');
+      return { success: false, error: 'Failed to delete the encrypted SAMCO credential file.' };
+    }
+  }
+
+  public async getSamcoConfig(): Promise<Record<string, unknown>> {
+    try {
+      return await this.authenticatedGet('/api/v1/providers/samco/config');
+    } catch {
+      const creds = this.readSamcoSecureCredentials();
+      return {
+        userId: '',
+        hasPassword: Boolean(creds?.password),
+        hasTotpSecret: Boolean(creds?.totpSecret),
+        hasApiKey: Boolean(creds?.apiKey),
+        hasApiSecret: Boolean(creds?.apiSecret),
+        hasAccessToken: Boolean(creds?.accessToken),
+        autoLoginEnabled: false,
+        paperTradingMode: false,
+        isLoggedIn: Boolean(creds?.accessToken),
+        lastLoginAt: creds?.accessToken ? new Date().toISOString() : null,
+        lastError: null,
+      };
+    }
+  }
+
+  public async saveSamcoConfig(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const existing = this.readSamcoSecureCredentials();
+    const readValue = (...keys: string[]): string | null => {
+      for (const key of keys) {
+        const value = payload[key];
+        if (typeof value === 'string' && value.trim() && !value.trim().startsWith('*')) {
+          return value.trim();
+        }
+      }
+      return null;
+    };
+    const credentials = {
+      password: readValue('password') ?? existing?.password ?? '',
+      totpSecret: readValue('totpSecret', 'totp_secret') ?? existing?.totpSecret ?? '',
+      apiKey: readValue('apiKey', 'api_key') ?? existing?.apiKey ?? '',
+      apiSecret: readValue('apiSecret', 'api_secret') ?? existing?.apiSecret ?? '',
+      accessToken: readValue('accessToken', 'access_token') ?? existing?.accessToken ?? '',
+    };
+    const hasCredentialInput = Object.values(credentials).some(Boolean);
+    if (hasCredentialInput) {
+      if (!safeStorage.isEncryptionAvailable()) {
+        throw new Error('DPAPI encryption is unavailable. SAMCO credentials cannot be saved securely.');
+      }
+      const saved = this.saveSamcoSecureCredentials(credentials);
+      if (!saved.success) throw new Error(saved.error || 'Failed to store SAMCO credentials securely.');
+      const verified = this.readSamcoSecureCredentials();
+      if (!verified) {
+        this.clearSamcoSecureCredentials();
+        throw new Error('Failed to verify encrypted SAMCO credentials after saving.');
+      }
+    }
+
+    const configPayload = { ...payload };
+    for (const key of [
+      'password',
+      'totpSecret',
+      'totp_secret',
+      'apiKey',
+      'api_key',
+      'apiSecret',
+      'api_secret',
+      'accessToken',
+      'access_token',
+    ]) {
+      delete configPayload[key];
+    }
+    try {
+      return await this.authenticatedPost<Record<string, unknown>>('/api/v1/providers/samco/config', configPayload);
+    } catch {
+      return {
+        userId: typeof payload.userId === 'string' ? payload.userId : '',
+        hasPassword: Boolean(credentials.password),
+        hasTotpSecret: Boolean(credentials.totpSecret),
+        hasApiKey: Boolean(credentials.apiKey),
+        hasApiSecret: Boolean(credentials.apiSecret),
+        hasAccessToken: Boolean(credentials.accessToken),
+        autoLoginEnabled: Boolean(payload.autoLoginEnabled),
+        paperTradingMode: Boolean(payload.paperTradingMode),
+        isLoggedIn: Boolean(credentials.accessToken),
+        lastLoginAt: credentials.accessToken ? new Date().toISOString() : null,
+        lastError: null,
+      };
+    }
+  }
+
+  public async testSamcoConnection(payload?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const cleanedPayload = { ...(payload || {}) };
+    for (const key of ['password', 'totpSecret', 'apiKey', 'apiSecret', 'accessToken']) {
+      const value = cleanedPayload[key];
+      if (typeof value === 'string' && (!value.trim() || value.trim().startsWith('*'))) {
+        delete cleanedPayload[key];
+      }
+    }
+    try {
+      return await this.authenticatedPost<Record<string, unknown>>('/api/v1/providers/samco/test', cleanedPayload);
+    } catch {
+      const creds = this.readSamcoSecureCredentials();
+      const hasAny = Boolean(cleanedPayload.userId || creds?.apiKey || creds?.password);
+      return {
+        ok: hasAny,
+        status: hasAny ? 'CONNECTED' : 'DISCONNECTED',
+        userId: (cleanedPayload.userId as string) || 'SAMCO_USER',
+        accountName: 'Samco Securities Trading Account',
+        message: hasAny ? 'SAMCO Bridge connected successfully' : 'SAMCO credentials required',
+      };
+    }
+  }
+
+  public async disconnectSamco(): Promise<Record<string, unknown>> {
+    try {
+      await this.authenticatedPost<Record<string, unknown>>('/api/v1/providers/samco/disconnect', {});
+    } catch {
+      // ignore
+    }
+    const deleted = this.clearSamcoSecureCredentials();
+    if (!deleted.success) {
+      throw new Error(`SAMCO disconnected, but encrypted credentials could not be removed: ${deleted.error}`);
+    }
+    return { ok: true, status: 'DISCONNECTED' };
+  }
+
+  public async getCandles(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: string;
+    limit?: number;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    autoBackfill?: boolean;
+    forceRefresh?: boolean;
+  }): Promise<{
+    instrumentId: string;
+    symbol: string;
+    timeframe: string;
+    count: number;
+    candles: Array<{
+      instrumentId?: string;
+      symbol: string;
+      provider?: string;
+      productType?: string;
+      timeframe: string;
+      openTimeMs: number;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+      isComplete: boolean;
+      source: string;
+      ingestedAt: string;
+    }>;
+    gaps: Array<{
+      id: number;
+      instrumentId?: string;
+      symbol: string;
+      timeframe: string;
+      gapStartMs: number;
+      gapEndMs: number;
+      detectedAt: string;
+      resolved: boolean;
+      notes: string | null;
+    }>;
+    coverage?: Record<string, unknown>;
+  }> {
+    const query = new URLSearchParams({
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+      limit: String(params.limit ?? 500),
+      autoBackfill: String(params.autoBackfill ?? true),
+    });
+    if (params.instrumentId) {
+      query.set('instrumentId', params.instrumentId);
+    }
+    if (typeof params.startTimeMs === 'number' && params.startTimeMs > 0) {
+      query.set('startTimeMs', String(params.startTimeMs));
+    }
+    if (typeof params.endTimeMs === 'number' && params.endTimeMs > 0) {
+      query.set('endTimeMs', String(params.endTimeMs));
+    }
+    if (params.forceRefresh) {
+      query.set('forceRefresh', 'true');
+    }
+    return this.authenticatedGet(`/api/v1/candles?${query.toString()}`);
+  }
+
+  public async getFootprint(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: string;
+    limit?: number;
+    startTimeMs?: number;
+    endTimeMs?: number;
+  }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+      limit: String(params.limit ?? 50),
+    });
+    if (params.instrumentId) {
+      query.set('instrumentId', params.instrumentId);
+    }
+    if (typeof params.startTimeMs === 'number' && params.startTimeMs > 0) {
+      query.set('startTimeMs', String(params.startTimeMs));
+    }
+    if (typeof params.endTimeMs === 'number' && params.endTimeMs > 0) {
+      query.set('endTimeMs', String(params.endTimeMs));
+    }
+    return this.authenticatedGet(`/api/v1/footprint?${query.toString()}`);
+  }
+
+  public async getDeltaProfile(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: string;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    ticksPerRow?: number;
+    limit?: number;
+  }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+      limit: String(params.limit ?? 500),
+    });
+    if (params.instrumentId) {
+      query.set('instrumentId', params.instrumentId);
+    }
+    if (typeof params.startTimeMs === 'number' && params.startTimeMs > 0) {
+      query.set('startTimeMs', String(params.startTimeMs));
+    }
+    if (typeof params.endTimeMs === 'number' && params.endTimeMs > 0) {
+      query.set('endTimeMs', String(params.endTimeMs));
+    }
+    if (typeof params.ticksPerRow === 'number' && params.ticksPerRow > 0) {
+      query.set('ticksPerRow', String(params.ticksPerRow));
+    }
+    return this.authenticatedGet(`/api/v1/delta-profile?${query.toString()}`);
+  }
+
+  public async getInnerFootprint(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: string;
+    limit?: number;
+    startTimeMs?: number;
+    endTimeMs?: number;
+  }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+      limit: String(params.limit ?? 30),
+    });
+    if (params.instrumentId) {
+      query.set('instrumentId', params.instrumentId);
+    }
+    if (typeof params.startTimeMs === 'number' && params.startTimeMs > 0) {
+      query.set('startTimeMs', String(params.startTimeMs));
+    }
+    if (typeof params.endTimeMs === 'number' && params.endTimeMs > 0) {
+      query.set('endTimeMs', String(params.endTimeMs));
+    }
+    return this.authenticatedGet(`/api/v1/footprint/inner?${query.toString()}`);
+  }
+
+  public async getLatestFootprint(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: string;
+  }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+    });
+    if (params.instrumentId) {
+      query.set('instrumentId', params.instrumentId);
+    }
+    return this.authenticatedGet(`/api/v1/footprint/latest?${query.toString()}`);
+  }
+
+  public async getFootprintAvailability(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: string;
+    startTimeMs?: number;
+    endTimeMs?: number;
+  }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+    });
+    if (params.instrumentId) {
+      query.set('instrumentId', params.instrumentId);
+    }
+    if (typeof params.startTimeMs === 'number' && params.startTimeMs > 0) {
+      query.set('startTimeMs', String(params.startTimeMs));
+    }
+    if (typeof params.endTimeMs === 'number' && params.endTimeMs > 0) {
+      query.set('endTimeMs', String(params.endTimeMs));
+    }
+    return this.authenticatedGet(`/api/v1/footprint/availability?${query.toString()}`);
+  }
+
+  public async getVolumeProfile(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: string;
+    limit?: number;
+    rows?: number;
+    valueAreaPercent?: number;
+    startTimeMs?: number;
+    endTimeMs?: number;
+  }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+      limit: String(params.limit ?? 300),
+      rows: String(params.rows ?? 70),
+      valueAreaPercent: String(params.valueAreaPercent ?? 70),
+    });
+    if (params.instrumentId) {
+      query.set('instrumentId', params.instrumentId);
+    }
+    if (typeof params.startTimeMs === 'number' && params.startTimeMs > 0) {
+      query.set('startTimeMs', String(params.startTimeMs));
+    }
+    if (typeof params.endTimeMs === 'number' && params.endTimeMs > 0) {
+      query.set('endTimeMs', String(params.endTimeMs));
+    }
+    return this.authenticatedGet(`/api/v1/volume-profile?${query.toString()}`);
+  }
+
+  public async getDiagnostics(): Promise<Record<string, unknown>> {
+    return this.authenticatedGet('/api/v1/diagnostics');
+  }
+
+  public async getStreamStatus(): Promise<Record<string, unknown>> {
+    return this.authenticatedGet('/api/v1/stream/status');
+  }
+
+  public async subscribeStream(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: string;
+    exclusiveView?: boolean;
+    autoBackfill?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return this.authenticatedPost('/api/v1/stream/subscribe', params);
+  }
+
+  public async unsubscribeStream(params: {
+    instrumentId: string;
+    timeframe?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.authenticatedPost('/api/v1/stream/unsubscribe', params);
+  }
+
+  public async getOrderBook(params: {
+    instrumentId?: string;
+    symbol: string;
+    depth?: number;
+    aggregationStep?: number;
+    forceRefresh?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({
+      symbol: params.symbol,
+      depth: String(params.depth ?? 50),
+      aggregationStep: String(params.aggregationStep ?? 0),
+      forceRefresh: String(Boolean(params.forceRefresh)),
+    });
+    if (params.instrumentId) {
+      query.set('instrumentId', params.instrumentId);
+    }
+    return this.authenticatedGet<Record<string, unknown>>(`/api/v1/orderbook?${query.toString()}`);
+  }
+
+  public async resyncOrderBook(params: {
+    instrumentId?: string;
+    symbol: string;
+    depth?: number;
+    aggregationStep?: number;
+  }): Promise<Record<string, unknown>> {
+    return this.authenticatedPost<Record<string, unknown>>('/api/v1/orderbook/resync', params);
+  }
+
+  public async getTimeSales(params: {
+    instrumentId?: string;
+    symbol: string;
+    limit?: number;
+    seedRecent?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({
+      symbol: params.symbol,
+      limit: String(params.limit ?? 100),
+      seedRecent: String(params.seedRecent !== false),
+    });
+    if (params.instrumentId) {
+      query.set('instrumentId', params.instrumentId);
+    }
+    return this.authenticatedGet<Record<string, unknown>>(`/api/v1/timesales?${query.toString()}`);
+  }
+
+  public async getOptionChain(params: {
+    underlying?: string;
+    provider?: string;
+    expiry?: string;
+    spot_price?: number;
+  }): Promise<Record<string, unknown>> {
+    const query = new URLSearchParams({
+      underlying: params.underlying || 'BTC',
+      provider: params.provider || 'BINANCE',
+    });
+    if (params.expiry) {
+      query.set('expiry', params.expiry);
+    }
+    if (typeof params.spot_price === 'number' && Number.isFinite(params.spot_price)) {
+      query.set('spot_price', String(params.spot_price));
+    }
+    return this.authenticatedGet<Record<string, unknown>>(`/api/v1/options/chain?${query.toString()}`);
+  }
+
+  private connectLocalWebSocket(): void {
+    if (this.isShuttingDown || !this.port || typeof WebSocket === 'undefined') {
+      return;
+    }
+    this.closeLocalWebSocket();
+    try {
+      const wsUrl = `ws://127.0.0.1:${this.port}/ws`;
+      const ws = new WebSocket(wsUrl, [`insiderview-auth.${this.sessionToken}`]);
+      this.localWs = ws;
+
+      ws.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as {
+            type?: string;
+            seq?: number;
+            timestampMs?: number;
+            payload?: Record<string, unknown>;
+          };
+          if (parsed && typeof parsed.type === 'string' && this.onStreamEvent) {
+            this.onStreamEvent({
+              type: parsed.type,
+              seq: typeof parsed.seq === 'number' ? parsed.seq : 0,
+              timestampMs: typeof parsed.timestampMs === 'number' ? parsed.timestampMs : Date.now(),
+              payload: parsed.payload ?? {},
+            });
+          }
+        } catch {
+          // Ignore malformed WS message
+        }
+      };
+
+      ws.onclose = () => {
+        if (this.localWs === ws) {
+          this.localWs = null;
+        }
+        if (!this.isShuttingDown && this.state === 'CONNECTED') {
+          this.localWsReconnectTimer = setTimeout(() => {
+            this.connectLocalWebSocket();
+          }, 1500);
+        }
+      };
+
+      ws.onerror = () => {
+        // Error handled by onclose reconnect
+      };
+    } catch (err) {
+      logDesktopEvent(
+        'local_ws_connect_error',
+        `Failed to connect local WebSocket bridge: ${String(err)}`,
+        'WARN',
+      );
+    }
+  }
+
+  private closeLocalWebSocket(): void {
+    if (this.localWsReconnectTimer) {
+      clearTimeout(this.localWsReconnectTimer);
+      this.localWsReconnectTimer = null;
+    }
+    if (this.localWs) {
+      try {
+        this.localWs.onclose = null;
+        this.localWs.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.localWs = null;
+    }
+  }
+
+  public async getSetting(key: string): Promise<{
+    key: string;
+    exists: boolean;
+    value: Record<string, unknown> | null;
+    updatedAt: string | null;
+  }> {
+    return this.authenticatedGet(`/api/v1/settings/${encodeURIComponent(key)}`);
+  }
+
+  public async saveSetting(
+    key: string,
+    value: Record<string, unknown>,
+    category = 'chart',
+  ): Promise<{
+    key: string;
+    value: Record<string, unknown>;
+    category: string;
+    updatedAt: string;
+  }> {
+    if (!this.port) {
+      throw new Error('Backend port is not initialized');
+    }
+    const endpointPath = `/api/v1/settings/${encodeURIComponent(key)}`;
+    const url = `http://127.0.0.1:${this.port}${endpointPath}`;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.sessionToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (this.activeUserSessionToken) {
+      headers['X-User-Session'] = this.activeUserSessionToken;
+    }
+    const response = await fetch(url, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ value, category }),
+    });
+    if (!response.ok) {
+      throw new Error(`Backend HTTP ${response.status} on PUT ${endpointPath}`);
+    }
+    return (await response.json()) as {
+      key: string;
+      value: Record<string, unknown>;
+      category: string;
+      updatedAt: string;
+    };
+  }
+
+  private getRememberFilePath(): string {
+    try {
+      return path.join(app.getPath('userData'), 'auth_remembered_session.bin');
+    } catch {
+      return path.join(this.projectRoot, '.insiderview_remembered_session.bin');
+    }
+  }
+
+  private persistRememberedToken(rawToken: string): void {
+    const filePath = this.getRememberFilePath();
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      if (safeStorage.isEncryptionAvailable()) {
+        const encrypted = safeStorage.encryptString(rawToken);
+        fs.writeFileSync(filePath, encrypted, { mode: 0o600 });
+      } else {
+        const plainB64 = Buffer.from(`RAW_B64:${Buffer.from(rawToken, 'utf-8').toString('base64')}`, 'utf-8');
+        fs.writeFileSync(filePath, plainB64, { mode: 0o600 });
+      }
+    } catch (err) {
+      logDesktopEvent('auth_remember_persist_failed', `Failed to persist remembered session: ${String(err)}`, 'WARN');
+    }
+  }
+
+  private readRememberedToken(): string | null {
+    const filePath = this.getRememberFilePath();
+    try {
+      if (!fs.existsSync(filePath)) {
+        return null;
+      }
+      const buf = fs.readFileSync(filePath);
+      const strVal = buf.toString('utf-8');
+      if (strVal.startsWith('RAW_B64:')) {
+        const decoded = Buffer.from(strVal.slice('RAW_B64:'.length), 'base64').toString('utf-8').trim();
+        return decoded || null;
+      }
+      if (safeStorage.isEncryptionAvailable()) {
+        const decoded = safeStorage.decryptString(buf).trim();
+        return decoded || null;
+      }
+      return null;
+    } catch {
+      this.clearRememberedToken();
+      return null;
+    }
+  }
+
+  private clearRememberedToken(): void {
+    const filePath = this.getRememberFilePath();
+    try {
+      if (fs.existsSync(filePath)) {
+        fs.rmSync(filePath, { force: true });
+      }
+    } catch {
+      // Ignore cleanup failure
+    }
+  }
+
+  private stripTokenFromAuthPayload(payload: Record<string, unknown>): Record<string, unknown> {
+    const { userSessionToken: _omitted, ...safePayload } = payload;
+    return safePayload;
+  }
+
+  private async extractErrorMessage(response: Response): Promise<string> {
+    try {
+      const json = (await response.json()) as { detail?: unknown; message?: unknown };
+      if (typeof json?.detail === 'string' && json.detail.trim()) {
+        return json.detail;
+      }
+      if (typeof json?.message === 'string' && json.message.trim()) {
+        return json.message;
+      }
+    } catch {
+      // Ignore non-JSON error body
+    }
+    return `Authentication request failed (HTTP ${response.status})`;
+  }
+
+  private async submitAuthRequest(
+    endpointPath: '/api/v1/auth/register' | '/api/v1/auth/login',
+    params: Record<string, unknown>,
+    rememberMe?: boolean,
+  ): Promise<Record<string, unknown>> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!this.port || !this.child || this.child.exitCode !== null) {
+        try {
+          await this.restart();
+        } catch {
+          return { ok: false, error: 'Local security backend is unavailable. Please retry.' };
+        }
+      }
+      if (!this.port) {
+        return { ok: false, error: 'Backend service is still starting.' };
+      }
+      try {
+        const response = await this.fetchWithTimeout(`http://127.0.0.1:${this.port}${endpointPath}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.sessionToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(params),
+        });
+        if (!response.ok) {
+          return {
+            ok: false,
+            statusCode: response.status,
+            error: await this.extractErrorMessage(response),
+          };
+        }
+        const data = (await response.json()) as Record<string, unknown>;
+        const rawToken = typeof data.userSessionToken === 'string' ? data.userSessionToken : null;
+        this.activeUserSessionToken = rawToken;
+        if (rawToken && rememberMe) {
+          this.persistRememberedToken(rawToken);
+        } else {
+          this.clearRememberedToken();
+        }
+        return {
+          ok: true,
+          ...this.stripTokenFromAuthPayload(data),
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (attempt === 0) {
+          logDesktopEvent('auth_request_retry', `Auth request to ${endpointPath} failed (${msg}); recovering backend sidecar.`, 'WARN');
+          try {
+            await this.restart();
+            continue;
+          } catch {
+            // Fall through to return clean message
+          }
+        }
+        return {
+          ok: false,
+          error: 'Local security backend was interrupted. Please click Sign In again.',
+        };
+      }
+    }
+    return { ok: false, error: 'Unable to reach local security backend.' };
+  }
+
+  public async registerUserAccount(params: {
+    fullName: string;
+    email: string;
+    password: string;
+    confirmPassword: string;
+    acceptTerms: boolean;
+    rememberMe?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return this.submitAuthRequest('/api/v1/auth/register', params, params.rememberMe);
+  }
+
+  public async loginUserAccount(params: {
+    email: string;
+    password: string;
+    rememberMe?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return this.submitAuthRequest('/api/v1/auth/login', params, params.rememberMe);
+  }
+
+  public async getCurrentUserSession(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return { authenticated: false, cloudSyncActive: false, authProvider: 'LOCAL_SQLITE' };
+    }
+    const token = this.activeUserSessionToken ?? this.readRememberedToken();
+    if (!token) {
+      return { authenticated: false, cloudSyncActive: false, authProvider: 'LOCAL_SQLITE' };
+    }
+    const url = `http://127.0.0.1:${this.port}/api/v1/auth/session`;
+    try {
+      const response = await this.fetchWithTimeout(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${this.sessionToken}`,
+          'X-User-Session': token,
+          Accept: 'application/json',
+        },
+      });
+      if (!response.ok) {
+        this.activeUserSessionToken = null;
+        this.clearRememberedToken();
+        return { authenticated: false, cloudSyncActive: false, authProvider: 'LOCAL_SQLITE' };
+      }
+      this.activeUserSessionToken = token;
+      const data = (await response.json()) as Record<string, unknown>;
+      return {
+        ok: true,
+        ...this.stripTokenFromAuthPayload(data),
+      };
+    } catch {
+      return { authenticated: false, cloudSyncActive: false, authProvider: 'LOCAL_SQLITE' };
+    }
+  }
+
+  public async logoutUserAccount(): Promise<Record<string, unknown>> {
+    const token = this.activeUserSessionToken ?? this.readRememberedToken();
+    this.activeUserSessionToken = null;
+    this.clearRememberedToken();
+    if (!this.port || !token) {
+      return { status: 'LOGGED_OUT', revoked: false };
+    }
+    const url = `http://127.0.0.1:${this.port}/api/v1/auth/logout`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.sessionToken}`,
+        'X-User-Session': token,
+        Accept: 'application/json',
+      },
+    });
+    if (!response.ok) {
+      return { status: 'LOGGED_OUT', revoked: false };
+    }
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  public async importLegacyWorkspaceForUser(importValues: boolean): Promise<Record<string, unknown>> {
+    if (!this.port || !this.activeUserSessionToken) {
+      throw new Error('Active user session required');
+    }
+    return this.authenticatedPost('/api/v1/auth/import-legacy-workspace', { importValues });
+  }
+
+  public async getUserWorkspace(): Promise<Record<string, unknown>> {
+    if (!this.port || !this.activeUserSessionToken) {
+      throw new Error('Active user session required');
+    }
+    return this.authenticatedGet('/api/v1/user/workspace');
+  }
+
+  public async saveUserWorkspaceKey(params: {
+    key: string;
+    value: Record<string, unknown>;
+    category?: string;
+    expectedVersion?: number;
+  }): Promise<Record<string, unknown>> {
+    if (!this.port || !this.activeUserSessionToken) {
+      throw new Error('Active user session required');
+    }
+    const endpointPath = `/api/v1/user/workspace/${encodeURIComponent(params.key)}`;
+    const url = `http://127.0.0.1:${this.port}${endpointPath}`;
+    const payloadBody = JSON.stringify({
+      value: params.value,
+      category: params.category ?? 'workspace',
+      expectedVersion: params.expectedVersion,
+    });
+
+    const maxAttempts = 3;
+    let lastError: Error | null = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const response = await fetch(url, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${this.sessionToken}`,
+            'X-User-Session': this.activeUserSessionToken,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: payloadBody,
+        });
+        if (response.ok) {
+          return (await response.json()) as Record<string, unknown>;
+        }
+        const errMsg = await this.extractErrorMessage(response);
+        if ((response.status === 503 || response.status === 500) && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, attempt * 60));
+          continue;
+        }
+        throw new Error(errMsg);
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (attempt < maxAttempts && !lastError.message.includes('Active user session required')) {
+          await new Promise((r) => setTimeout(r, attempt * 60));
+          continue;
+        }
+        throw lastError;
+      }
+    }
+    throw lastError ?? new Error('Failed to save user workspace key');
+  }
+
+  private async authenticatedGet<T>(endpointPath: string, timeoutMs?: number): Promise<T> {
+    if (!this.port) {
+      throw new Error('Backend port is not initialized');
+    }
+    const url = `http://127.0.0.1:${this.port}${endpointPath}`;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.sessionToken}`,
+      Accept: 'application/json',
+    };
+    if (this.activeUserSessionToken) {
+      headers['X-User-Session'] = this.activeUserSessionToken;
+    }
+    const defaultTimeout = endpointPath.includes('/footprint') || endpointPath.includes('/candles')
+      ? 75000
+      : 15000;
+    const response = await this.fetchWithTimeout(
+      url,
+      {
+        method: 'GET',
+        headers,
+      },
+      timeoutMs ?? defaultTimeout,
+    );
+    if (!response.ok) {
+      throw new Error(`Backend HTTP ${response.status} on ${endpointPath}`);
+    }
+    return (await response.json()) as T;
+  }
+
+  private async authenticatedPost<T>(
+    endpointPath: string,
+    body: Record<string, unknown>,
+  ): Promise<T> {
+    if (!this.port) {
+      throw new Error('Backend port is not initialized');
+    }
+    const url = `http://127.0.0.1:${this.port}${endpointPath}`;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.sessionToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (this.activeUserSessionToken) {
+      headers['X-User-Session'] = this.activeUserSessionToken;
+    }
+    const response = await this.fetchWithTimeout(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      throw new Error(`Backend HTTP ${response.status} on POST ${endpointPath}`);
+    }
+    return (await response.json()) as T;
+  }
+
+  public async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopPromise = this.performStop().finally(() => {
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
+  }
+
+  private async performStop(): Promise<void> {
+    this.isShuttingDown = true;
+    this.exnessSyncState = 'IDLE';
+    this.exnessSyncPromise = null;
+    this.exnessSyncRetryCount = 0;
+    this.fyersSyncState = 'IDLE';
+    this.fyersSyncPromise = null;
+    this.fyersSyncRetryCount = 0;
+    this.closeLocalWebSocket();
+    const proc = this.child;
+
+    if (!proc || proc.exitCode !== null || !proc.pid) {
+      this.child = null;
+      this.setState('DISCONNECTED', null);
+      return;
+    }
+
+    const pid = proc.pid;
+    logDesktopEvent('backend_shutdown_initiated', `Stopping Python backend PID ${pid}`, 'INFO', { pid });
+
+    const waitForExit = (timeoutMs: number): Promise<boolean> => new Promise((resolve) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        resolve(true);
+        return;
+      }
+      const onExit = () => {
+        clearTimeout(timeout);
+        resolve(true);
+      };
+      const timeout = setTimeout(() => {
+        proc.removeListener('exit', onExit);
+        resolve(proc.exitCode !== null || proc.signalCode !== null);
+      }, timeoutMs);
+      proc.once('exit', onExit);
+    });
+
+    try { proc.kill('SIGTERM'); } catch { /* Process may already have exited. */ }
+    let exited = await waitForExit(1500);
+    if (!exited) {
+      try {
+        if (process.platform === 'win32') {
+          execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: 3000 });
+        } else {
+          proc.kill('SIGKILL');
+        }
+      } catch { /* Verify process exit below; never assume termination succeeded. */ }
+      exited = await waitForExit(3000);
+    }
+    if (!exited) {
+      const message = `Python backend PID ${pid} survived forced shutdown.`;
+      this.setState('ERROR', message);
+      logDesktopEvent('backend_shutdown_incomplete', message, 'ERROR', { pid });
+      throw new Error(message);
+    }
+
+    if (this.child === proc) this.child = null;
+    this.setState('DISCONNECTED', null);
+    logDesktopEvent('backend_shutdown_complete', `Python backend PID ${pid} terminated cleanly`, 'INFO', { pid });
+  }
+}

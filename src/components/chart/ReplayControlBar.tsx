@@ -1,0 +1,533 @@
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import {
+  Scissors,
+  Play,
+  Pause,
+  SkipForward,
+  SkipBack,
+  X,
+  ChevronDown,
+  GripVertical,
+  TrendingUp,
+} from 'lucide-react';
+import { useAppStore } from '../../store/useAppStore';
+
+interface SpeedOption {
+  label: string;
+  ms: number;
+}
+
+const SPEED_OPTIONS: SpeedOption[] = [
+  { label: '0.1s (10x)', ms: 100 },
+  { label: '0.2s (5x)', ms: 200 },
+  { label: '0.5s (2x)', ms: 500 },
+  { label: '1s (1x)', ms: 1000 },
+  { label: '2s (0.5x)', ms: 2000 },
+  { label: '3s (0.33x)', ms: 3000 },
+];
+
+export const ReplayControlBar: React.FC = () => {
+  const isReplayActive = useAppStore((s) => s.isReplayActive);
+  const isReplaySelecting = useAppStore((s) => s.isReplaySelecting);
+  const replayCutIndex = useAppStore((s) => s.replayCutIndex);
+  const replaySpeedMs = useAppStore((s) => s.replaySpeedMs);
+  const isReplayPlaying = useAppStore((s) => s.isReplayPlaying);
+  const replayFullCandles = useAppStore((s) => s.replayFullCandles);
+  const candles = useAppStore((s) => s.candles);
+
+  const startReplaySelect = useAppStore((s) => s.startReplaySelect);
+  const cancelReplaySelect = useAppStore((s) => s.cancelReplaySelect);
+  const stepReplayForward = useAppStore((s) => s.stepReplayForward);
+  const stepReplayBackward = useAppStore((s) => s.stepReplayBackward);
+  const toggleReplayPlay = useAppStore((s) => s.toggleReplayPlay);
+  const setReplaySpeed = useAppStore((s) => s.setReplaySpeed);
+  const exitReplay = useAppStore((s) => s.exitReplay);
+
+  const paperPositions = useAppStore((s) => s.paperPositions);
+  const isPaperBottomPanelOpen = useAppStore((s) => s.isPaperBottomPanelOpen);
+  const togglePaperBottomPanel = useAppStore((s) => s.togglePaperBottomPanel);
+  const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
+
+  const replayOpenPositions = useMemo(
+    () => paperPositions.filter((p) => p.isReplay),
+    [paperPositions],
+  );
+  const replayTotalPnl = useMemo(
+    () => replayOpenPositions.reduce((acc, p) => acc + p.unrealizedPnl, 0),
+    [replayOpenPositions],
+  );
+
+  const [isSpeedMenuOpen, setIsSpeedMenuOpen] = useState(false);
+  const speedMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Position & Dragging
+  const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const dragStartRef = useRef<{ clientX: number; clientY: number; posX: number; posY: number }>({
+    clientX: 0,
+    clientY: 0,
+    posX: 0,
+    posY: 0,
+  });
+  const barRef = useRef<HTMLDivElement | null>(null);
+
+  // Close speed menu on outside click
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (speedMenuRef.current && !speedMenuRef.current.contains(e.target as Node)) {
+        setIsSpeedMenuOpen(false);
+      }
+    };
+    if (isSpeedMenuOpen) {
+      document.addEventListener('mousedown', handleOutsideClick);
+    }
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+    };
+  }, [isSpeedMenuOpen]);
+
+  // Handle Dragging
+  const handleDragStart = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    setIsDragging(true);
+    const rect = barRef.current?.getBoundingClientRect();
+    const currentX = rect ? rect.left : 0;
+    const currentY = rect ? rect.top : 0;
+    dragStartRef.current = {
+      clientX: e.clientX,
+      clientY: e.clientY,
+      posX: currentX,
+      posY: currentY,
+    };
+  };
+
+  const handleMouseMove = useCallback(
+    (e: MouseEvent) => {
+      if (!isDragging) return;
+      const dx = e.clientX - dragStartRef.current.clientX;
+      const dy = e.clientY - dragStartRef.current.clientY;
+      const nextX = Math.max(10, Math.min(window.innerWidth - 300, dragStartRef.current.posX + dx));
+      const nextY = Math.max(10, Math.min(window.innerHeight - 80, dragStartRef.current.posY + dy));
+      setPosition({ x: nextX, y: nextY });
+    },
+    [isDragging],
+  );
+
+  const handleMouseUp = useCallback(() => {
+    setIsDragging(false);
+  }, []);
+
+  useEffect(() => {
+    if (isDragging) {
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', handleMouseUp);
+    }
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [isDragging, handleMouseMove, handleMouseUp]);
+
+  // Global Keyboard Shortcuts when Replay is active
+  useEffect(() => {
+    if (!isReplayActive) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        (e.target as HTMLElement)?.isContentEditable
+      ) {
+        return;
+      }
+      if (e.code === 'Space') {
+        e.preventDefault();
+        toggleReplayPlay();
+      } else if (e.code === 'ArrowRight' || e.key === 'n' || e.key === 'N') {
+        e.preventDefault();
+        stepReplayForward();
+      } else if (e.code === 'ArrowLeft' || e.key === 'p' || e.key === 'P') {
+        e.preventDefault();
+        stepReplayBackward();
+      } else if (e.code === 'Escape') {
+        if (isReplaySelecting) {
+          cancelReplaySelect();
+        } else {
+          exitReplay();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    isReplayActive,
+    isReplaySelecting,
+    toggleReplayPlay,
+    stepReplayForward,
+    stepReplayBackward,
+    cancelReplaySelect,
+    exitReplay,
+  ]);
+
+  if (!isReplayActive) return null;
+
+  const totalBars = replayFullCandles.length > 0 ? replayFullCandles.length : candles.length;
+  const currentBarIndex = Math.min(totalBars, replayCutIndex + 1);
+  const currentCandle =
+    replayFullCandles[replayCutIndex] ?? (candles.length > 0 ? candles[candles.length - 1] : null);
+
+  const formatCandleTime = (ms: number) => {
+    const d = new Date(ms);
+    return `${d.toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    })} ${d.toLocaleTimeString(undefined, {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    })}`;
+  };
+
+  const currentSpeedObj = SPEED_OPTIONS.find((s) => s.ms === replaySpeedMs) || {
+    label: `${replaySpeedMs / 1000}s`,
+    ms: replaySpeedMs,
+  };
+
+  const canStepBack = replayCutIndex > 0;
+  const canStepForward = replayCutIndex < totalBars - 1;
+
+  const stylePosition: React.CSSProperties = position
+    ? {
+        position: 'fixed',
+        left: `${position.x}px`,
+        top: `${position.y}px`,
+        transform: 'none',
+        zIndex: 50,
+      }
+    : {
+        position: 'absolute',
+        bottom: '36px',
+        left: '50%',
+        transform: 'translateX(-50%)',
+        zIndex: 45,
+      };
+
+  return (
+    <div
+      ref={barRef}
+      className="replay-control-bar"
+      data-testid="replay-control-bar"
+      style={{
+        ...stylePosition,
+        display: 'flex',
+        alignItems: 'center',
+        background: '#1e222d',
+        border: '1px solid #363a45',
+        borderRadius: '8px',
+        boxShadow: '0 8px 24px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.25)',
+        padding: '4px 6px',
+        color: '#d1d4dc',
+        fontSize: '12px',
+        userSelect: 'none',
+      }}
+      onMouseDown={handleDragStart}
+    >
+      {/* Drag Grip */}
+      <div
+        className="replay-bar-handle"
+        title="Drag to reposition player"
+        style={{ cursor: 'grab', padding: '0 4px', display: 'flex', alignItems: 'center', color: '#787b86' }}
+      >
+        <GripVertical size={14} />
+      </div>
+
+      {/* Jump to Bar (Cut) */}
+      <button
+        type="button"
+        className={`replay-btn ${isReplaySelecting ? 'active-selecting' : ''}`}
+        data-testid="replay-jump-button"
+        title={isReplaySelecting ? 'Click any candle to cut chart (Esc to cancel)' : 'Jump to Bar: Click to select cut point'}
+        onClick={() => {
+          if (isReplaySelecting) {
+            cancelReplaySelect();
+          } else {
+            startReplaySelect();
+          }
+        }}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '4px',
+          padding: '4px 8px',
+          background: isReplaySelecting ? 'rgba(41, 98, 255, 0.25)' : 'transparent',
+          border: isReplaySelecting ? '1px solid #2962ff' : '1px solid transparent',
+          borderRadius: '4px',
+          color: isReplaySelecting ? '#2962ff' : '#d1d4dc',
+          cursor: 'pointer',
+          fontWeight: isReplaySelecting ? 600 : 500,
+        }}
+      >
+        <Scissors size={15} />
+        <span>Jump</span>
+      </button>
+
+      <div style={{ width: '1px', height: '18px', background: '#363a45', margin: '0 4px' }} />
+
+      {/* Step Backward */}
+      <button
+        type="button"
+        className="replay-btn"
+        data-testid="replay-step-backward-button"
+        title="Step Backward 1 Bar (Left Arrow / P)"
+        disabled={!canStepBack}
+        onClick={() => stepReplayBackward()}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '5px',
+          background: 'transparent',
+          border: 'none',
+          borderRadius: '4px',
+          color: canStepBack ? '#d1d4dc' : '#50535e',
+          cursor: canStepBack ? 'pointer' : 'default',
+        }}
+      >
+        <SkipBack size={15} />
+      </button>
+
+      {/* Play / Pause */}
+      <button
+        type="button"
+        className="replay-btn replay-play-btn"
+        data-testid="replay-play-pause-button"
+        title={isReplayPlaying ? 'Pause (Space)' : 'Play (Space)'}
+        onClick={() => toggleReplayPlay()}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '5px 8px',
+          background: isReplayPlaying ? '#f23645' : '#2962ff',
+          border: 'none',
+          borderRadius: '4px',
+          color: '#ffffff',
+          cursor: 'pointer',
+          margin: '0 2px',
+          transition: 'background 0.15s ease',
+        }}
+      >
+        {isReplayPlaying ? <Pause size={15} /> : <Play size={15} style={{ fill: '#ffffff' }} />}
+      </button>
+
+      {/* Step Forward */}
+      <button
+        type="button"
+        className="replay-btn"
+        data-testid="replay-step-forward-button"
+        title="Step Forward 1 Bar (Right Arrow / N)"
+        disabled={!canStepForward}
+        onClick={() => stepReplayForward()}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '5px',
+          background: 'transparent',
+          border: 'none',
+          borderRadius: '4px',
+          color: canStepForward ? '#d1d4dc' : '#50535e',
+          cursor: canStepForward ? 'pointer' : 'default',
+        }}
+      >
+        <SkipForward size={15} />
+      </button>
+
+      <div style={{ width: '1px', height: '18px', background: '#363a45', margin: '0 4px' }} />
+
+      {/* Speed Selector */}
+      <div ref={speedMenuRef} style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className="replay-btn replay-speed-trigger"
+          data-testid="replay-speed-button"
+          title="Playback Speed"
+          onClick={() => setIsSpeedMenuOpen(!isSpeedMenuOpen)}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '3px',
+            padding: '4px 6px',
+            background: 'transparent',
+            border: 'none',
+            borderRadius: '4px',
+            color: '#d1d4dc',
+            cursor: 'pointer',
+            fontSize: '11px',
+            fontWeight: 500,
+          }}
+        >
+          <span>{currentSpeedObj.label}</span>
+          <ChevronDown size={12} />
+        </button>
+
+        {isSpeedMenuOpen && (
+          <div
+            className="replay-speed-popover"
+            data-testid="replay-speed-popover"
+            style={{
+              position: 'absolute',
+              bottom: '100%',
+              left: 0,
+              marginBottom: '6px',
+              background: '#1e222d',
+              border: '1px solid #363a45',
+              borderRadius: '6px',
+              boxShadow: '0 6px 16px rgba(0, 0, 0, 0.4)',
+              minWidth: '110px',
+              zIndex: 60,
+              overflow: 'hidden',
+            }}
+          >
+            {SPEED_OPTIONS.map((opt) => (
+              <button
+                key={opt.ms}
+                type="button"
+                className={`replay-speed-item ${opt.ms === replaySpeedMs ? 'selected' : ''}`}
+                data-testid={`replay-speed-option-${opt.ms}`}
+                onClick={() => {
+                  setReplaySpeed(opt.ms);
+                  setIsSpeedMenuOpen(false);
+                }}
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  padding: '6px 10px',
+                  background: opt.ms === replaySpeedMs ? '#2962ff' : 'transparent',
+                  color: opt.ms === replaySpeedMs ? '#ffffff' : '#d1d4dc',
+                  border: 'none',
+                  textAlign: 'left',
+                  fontSize: '11px',
+                  cursor: 'pointer',
+                  fontWeight: opt.ms === replaySpeedMs ? 600 : 400,
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div style={{ width: '1px', height: '18px', background: '#363a45', margin: '0 4px' }} />
+
+      {/* Bar Counter & Timestamp */}
+      <div
+        className="replay-status-info"
+        data-testid="replay-status-bar"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'center',
+          padding: '0 8px',
+          lineHeight: '1.25',
+        }}
+      >
+        <span style={{ fontSize: '11px', fontWeight: 600, color: '#f0f3fa' }}>
+          Bar {currentBarIndex} / {totalBars}
+        </span>
+        {currentCandle && (
+          <span style={{ fontSize: '10px', color: '#787b86' }}>
+            {formatCandleTime(currentCandle.openTimeMs)}
+          </span>
+        )}
+      </div>
+
+      {/* Replay Trading Position / P&L Indicator */}
+      {replayOpenPositions.length > 0 && (
+        <>
+          <div style={{ width: '1px', height: '18px', background: '#363a45', margin: '0 4px' }} />
+          <div
+            className="replay-pnl-indicator"
+            data-testid="replay-pnl-indicator"
+            title="Replay Open Position P&L (Click to view)"
+            onClick={() => setPaperBottomPanelOpen(true)}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '2px 7px',
+              borderRadius: '4px',
+              background: replayTotalPnl >= 0 ? 'rgba(34, 197, 94, 0.18)' : 'rgba(242, 54, 69, 0.18)',
+              border: `1px solid ${replayTotalPnl >= 0 ? '#22c55e' : '#f23645'}`,
+              color: replayTotalPnl >= 0 ? '#22c55e' : '#f23645',
+              fontWeight: 700,
+              fontSize: '11px',
+              cursor: 'pointer',
+            }}
+          >
+            <span>{replayTotalPnl >= 0 ? '+' : ''}${replayTotalPnl.toFixed(2)}</span>
+          </div>
+        </>
+      )}
+
+      {/* Quick Trade Panel Toggle */}
+      <div style={{ width: '1px', height: '18px', background: '#363a45', margin: '0 4px' }} />
+      <button
+        type="button"
+        className="replay-btn replay-trade-toggle-btn"
+        data-testid="replay-trade-toggle-button"
+        title="Toggle Paper Trading Panel for Replay"
+        onClick={() => togglePaperBottomPanel()}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '4px',
+          padding: '4px 8px',
+          background: isPaperBottomPanelOpen ? 'rgba(41, 98, 255, 0.25)' : 'transparent',
+          border: isPaperBottomPanelOpen ? '1px solid #2962ff' : '1px solid transparent',
+          borderRadius: '4px',
+          color: isPaperBottomPanelOpen ? '#2962ff' : '#d1d4dc',
+          cursor: 'pointer',
+          fontSize: '11px',
+          fontWeight: 600,
+        }}
+      >
+        <TrendingUp size={13} />
+        <span>Trade</span>
+      </button>
+
+      <div style={{ width: '1px', height: '18px', background: '#363a45', margin: '0 4px' }} />
+
+      {/* Exit Button */}
+      <button
+        type="button"
+        className="replay-btn replay-exit-btn"
+        data-testid="replay-exit-button"
+        title="Exit Replay (Esc)"
+        onClick={() => exitReplay()}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '5px',
+          background: 'transparent',
+          border: 'none',
+          borderRadius: '4px',
+          color: '#787b86',
+          cursor: 'pointer',
+          transition: 'color 0.15s ease',
+        }}
+        onMouseEnter={(e) => {
+          (e.currentTarget as HTMLElement).style.color = '#f23645';
+        }}
+        onMouseLeave={(e) => {
+          (e.currentTarget as HTMLElement).style.color = '#787b86';
+        }}
+      >
+        <X size={15} />
+      </button>
+    </div>
+  );
+};

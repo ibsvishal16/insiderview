@@ -1,0 +1,63 @@
+# Node / Frontend / Electron
+node_modules/
+dist/
+dist-electron/
+release/
+*.tsbuildinfo
+
+# Python / Backend
+backend/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+backend/build/
+backend/dist/
+*.spec
+
+# Local Runtime Data & Databases
+data/
+logs/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.db
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Local backup archives
+*.zip
+
+# Audit evidence bundles
+BENCH*_BUNDLE/
+BENCH*_AUDIT/
+BENCH*_EXPORT/
+
+# Local test artifacts
+dpapi-test-results.json
+backend/.pytest-tmp/
+
+# Local directory dumps
+project_structure.txt
+
+# Certificate material
+certs/
+
+# Standalone audit evidence manifest
+/BENCH_003I_H_SOURCE_EVIDENCE_MANIFEST.json

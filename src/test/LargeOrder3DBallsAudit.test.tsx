@@ -1,0 +1,548 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, waitFor, act } from '@testing-library/react';
+import { CandlestickChartWorkspace } from '../components/chart/CandlestickChartWorkspace';
+import { useAppStore } from '../store/useAppStore';
+import { backendClient } from '../services/backend-client';
+
+const mockSpotInstrument = {
+  id: 'BINANCE:SPOT:BTCUSDT',
+  symbol: 'BTCUSDT',
+  displayName: 'BTCUSDT Spot',
+  dataProvider: 'BINANCE',
+  productType: 'SPOT' as const,
+  baseCurrency: 'BTC',
+  quoteCurrency: 'USDT',
+  pricePrecision: 2,
+  quantityPrecision: 4,
+  pipSize: 0.01,
+  isTradable: true,
+};
+
+const mockFuturesInstrument = {
+  id: 'COINDCX:FUTURES:B-BTC_USDT',
+  symbol: 'BTCUSDT',
+  displayName: 'BTCUSDT Perpetual Futures',
+  dataProvider: 'COINDCX',
+  productType: 'FUTURES' as const,
+  baseCurrency: 'BTC',
+  quoteCurrency: 'USDT',
+  pricePrecision: 2,
+  quantityPrecision: 4,
+  pipSize: 0.5,
+  isTradable: true,
+};
+
+describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    act(() => {
+      useAppStore.setState({
+        selectedSymbol: 'BTCUSDT',
+        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
+        instruments: [mockSpotInstrument, mockFuturesInstrument] as any,
+        activeTabId: 'tab-1',
+        chartTabs: [
+          {
+            id: 'tab-1',
+            symbol: 'BTCUSDT',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
+            timeframe: '30m',
+            chartType: 'candlestick',
+            title: 'BTCUSDT · 30m',
+          },
+        ],
+        chartSettings: {
+          ...useAppStore.getState().chartSettings,
+          showLargeOrderBubbles: true,
+        },
+      });
+    });
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  describe('1. Trade Data Integrity & Deduplication', () => {
+    it('prefers genuine provider trade ID over synthetic fingerprint', async () => {
+      vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'SPOT',
+        available: true,
+        reason: null,
+        count: 1,
+        trades: [
+          {
+            tradeId: 'binance-tx-999888',
+            hasExplicitTradeId: true,
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
+            symbol: 'BTCUSDT',
+            provider: 'BINANCE',
+            productType: 'SPOT',
+            timestampMs: 1795000000000,
+            receiveTimestampMs: 1795000000050,
+            price: 65000,
+            quantity: 10.5,
+            aggressorSide: 'BUY',
+            isOutOfOrder: false,
+            isDelayed: false,
+            source: 'REST',
+          },
+        ],
+      });
+
+      render(<CandlestickChartWorkspace />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+      });
+
+      // Hover tooltip shows exact unmutated trade values
+      const circle = screen.getByTestId('chart-3d-ball-buy').querySelector('circle');
+      expect(circle).toBeDefined();
+      const title = circle?.querySelector('title');
+      expect(title?.textContent).toContain('🟢 LARGE BUY');
+      expect(title?.textContent).toContain('10.50');
+      expect(title?.textContent).toContain('65,000');
+    });
+
+    it('generates deterministic fingerprint for missing trade IDs without Date.now() drift', async () => {
+      // Simulate trade without tradeId
+      const tradeWithoutId = {
+        tradeId: undefined as any,
+        hasExplicitTradeId: false,
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'SPOT',
+        timestampMs: 1795000010000,
+        receiveTimestampMs: 1795000010050,
+        price: 64900,
+        quantity: 5.0,
+        aggressorSide: 'SELL' as const,
+        isOutOfOrder: false,
+        isDelayed: false,
+        source: 'REST',
+      };
+
+      vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'SPOT',
+        available: true,
+        reason: null,
+        count: 1,
+        trades: [tradeWithoutId],
+      });
+
+      render(<CandlestickChartWorkspace />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('chart-3d-ball-sell')).toBeDefined();
+      });
+
+      // On subsequent poll with identical trade, verify no duplicate bubble is created
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 50));
+      });
+
+      const sellBalls = screen.getAllByTestId('chart-3d-ball-sell');
+      expect(sellBalls).toHaveLength(1);
+    });
+
+    it('disambiguates identical batch fills so distinct trades are not silently discarded', async () => {
+      // Two distinct genuine trades occurring at the exact same millisecond and price/qty (block fill)
+      const fill1: any = {
+        hasExplicitTradeId: false,
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'SPOT',
+        timestampMs: 1795000020000,
+        receiveTimestampMs: 1795000020050,
+        price: 64800,
+        quantity: 8.0,
+        aggressorSide: 'BUY' as const,
+        isOutOfOrder: false,
+        isDelayed: false,
+        source: 'REST',
+      };
+      const fill2: any = { ...fill1 }; // identical fill
+
+      vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'SPOT',
+        available: true,
+        reason: null,
+        count: 2,
+        trades: [fill1, fill2],
+      });
+
+      render(<CandlestickChartWorkspace />);
+
+      await waitFor(() => {
+        const buyBalls = screen.getAllByTestId('chart-3d-ball-buy');
+        expect(buyBalls).toHaveLength(2);
+      });
+    });
+  });
+
+  describe('2. Polling Overlap & Error Resilience', () => {
+    it('prevents overlapping polling requests via in-flight mutex', async () => {
+      let activeRequests = 0;
+      let maxConcurrentRequests = 0;
+
+      vi.spyOn(backendClient, 'fetchTimeSales').mockImplementation(async () => {
+        activeRequests++;
+        maxConcurrentRequests = Math.max(maxConcurrentRequests, activeRequests);
+        // Simulate network latency longer than polling tick
+        await new Promise((r) => setTimeout(r, 60));
+        activeRequests--;
+        return {
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE',
+          productType: 'SPOT',
+          available: true,
+          reason: null,
+          count: 0,
+          trades: [],
+        };
+      });
+
+      render(<CandlestickChartWorkspace />);
+
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 120));
+      });
+
+      expect(maxConcurrentRequests).toBe(1);
+    });
+
+    it('preserves existing 3D bubbles when API call encounters network error', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+      try {
+        const initialTrade = {
+          tradeId: 't-pre-error',
+          hasExplicitTradeId: true,
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE',
+          productType: 'SPOT',
+          timestampMs: 1795000030000,
+          receiveTimestampMs: 1795000030050,
+          price: 64700,
+          quantity: 15.0,
+          aggressorSide: 'BUY' as const,
+          isOutOfOrder: false,
+          isDelayed: false,
+          source: 'REST',
+        };
+
+        const fetchSpy = vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE',
+          productType: 'SPOT',
+          available: true,
+          reason: null,
+          count: 1,
+          trades: [initialTrade],
+        });
+
+        render(<CandlestickChartWorkspace />);
+
+        // Flush initial load
+        await act(async () => {
+          await Promise.resolve();
+        });
+
+        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+
+        // Subsequent fetch fails with network timeout / error
+        fetchSpy.mockRejectedValueOnce(new Error('ETIMEDOUT: Exchange gateway unreachable'));
+
+        // Advance 2100ms to trigger polling interval with error
+        await act(async () => {
+          vi.advanceTimersByTime(2100);
+          await Promise.resolve();
+        });
+
+        // Bubble MUST remain intact and visible
+        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('3. Instrument Identity & Context Switching Race Protection', () => {
+    it('isolates BTCUSDT Spot and BTCUSDT Futures, preventing cross-market bubble leakage', async () => {
+      const spotTrade = {
+        tradeId: 'spot-large-tx-1',
+        hasExplicitTradeId: true,
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'SPOT',
+        timestampMs: 1795000040000,
+        receiveTimestampMs: 1795000040050,
+        price: 64600,
+        quantity: 25.0,
+        aggressorSide: 'BUY' as const,
+        isOutOfOrder: false,
+        isDelayed: false,
+        source: 'REST',
+      };
+
+      const futuresTrade = {
+        tradeId: 'futures-large-tx-2',
+        hasExplicitTradeId: true,
+        instrumentId: 'COINDCX:FUTURES:B-BTC_USDT',
+        symbol: 'BTCUSDT',
+        provider: 'COINDCX',
+        productType: 'FUTURES',
+        timestampMs: 1795000045000,
+        receiveTimestampMs: 1795000045050,
+        price: 64750,
+        quantity: 40.0,
+        aggressorSide: 'SELL' as const,
+        isOutOfOrder: false,
+        isDelayed: false,
+        source: 'REST',
+      };
+
+      vi.spyOn(backendClient, 'fetchTimeSales').mockImplementation(async (params) => {
+        const id = (params.instrumentId || '').toUpperCase();
+        if (id.includes('FUTURES') || id.includes('B-BTC_USDT')) {
+          return {
+            instrumentId: 'COINDCX:FUTURES:B-BTC_USDT',
+            symbol: 'BTCUSDT',
+            provider: 'COINDCX',
+            productType: 'FUTURES',
+            available: true,
+            reason: null,
+            count: 1,
+            trades: [futuresTrade],
+          };
+        }
+        return {
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE',
+          productType: 'SPOT',
+          available: true,
+          reason: null,
+          count: 1,
+          trades: [spotTrade],
+        };
+      });
+
+      const { rerender } = render(<CandlestickChartWorkspace />);
+
+      // Step 1: Render on Spot
+      await waitFor(() => {
+        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+        expect(screen.queryByTestId('chart-3d-ball-sell')).toBeNull();
+      });
+
+      // Step 2: Switch to Futures (same symbol BTCUSDT, different instrument identity)
+      act(() => {
+        useAppStore.setState({
+          selectedSymbol: 'BTCUSDT',
+          selectedInstrumentId: 'COINDCX:FUTURES:B-BTC_USDT',
+        });
+      });
+
+      rerender(<CandlestickChartWorkspace />);
+
+      // Verify Spot bubbles are cleared and Futures SELL ball is rendered
+      await waitFor(() => {
+        expect(screen.getByTestId('chart-3d-ball-sell')).toBeDefined();
+        expect(screen.queryByTestId('chart-3d-ball-buy')).toBeNull();
+      });
+
+      // Step 3: Switch back to Spot
+      act(() => {
+        useAppStore.setState({
+          selectedSymbol: 'BTCUSDT',
+          selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
+        });
+      });
+
+      rerender(<CandlestickChartWorkspace />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+        expect(screen.queryByTestId('chart-3d-ball-sell')).toBeNull();
+      });
+    });
+
+    it('discards delayed in-flight response when instrument switched before response returns', async () => {
+      let resolveDelayedSpot: ((val: any) => void) | null = null;
+
+      vi.spyOn(backendClient, 'fetchTimeSales').mockImplementation(async (params) => {
+        const id = (params.instrumentId || '').toUpperCase();
+        if (id.includes('BTC')) {
+          return new Promise((resolve) => {
+            resolveDelayedSpot = resolve;
+          });
+        }
+        return {
+          instrumentId: 'BINANCE:SPOT:ETHUSDT',
+          symbol: 'ETHUSDT',
+          provider: 'BINANCE',
+          productType: 'SPOT',
+          available: true,
+          reason: null,
+          count: 1,
+          trades: [
+            {
+              tradeId: 'eth-real-trade',
+              hasExplicitTradeId: true,
+              instrumentId: 'BINANCE:SPOT:ETHUSDT',
+              symbol: 'ETHUSDT',
+              provider: 'BINANCE',
+              productType: 'SPOT',
+              timestampMs: 1795000050000,
+              receiveTimestampMs: 1795000050050,
+              price: 3500,
+              quantity: 20.0,
+              aggressorSide: 'BUY',
+              isOutOfOrder: false,
+              isDelayed: false,
+              source: 'REST',
+            },
+          ],
+        };
+      });
+
+      const { rerender } = render(<CandlestickChartWorkspace />);
+
+      // While Spot request is still pending, switch immediately to ETHUSDT
+      act(() => {
+        useAppStore.setState({
+          selectedSymbol: 'ETHUSDT',
+          selectedInstrumentId: 'BINANCE:SPOT:ETHUSDT',
+        });
+      });
+
+      rerender(<CandlestickChartWorkspace />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+      });
+
+      // Now delayed Spot response finally returns
+      act(() => {
+        if (resolveDelayedSpot) {
+          resolveDelayedSpot({
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
+            symbol: 'BTCUSDT',
+            provider: 'BINANCE',
+            productType: 'SPOT',
+            available: true,
+            reason: null,
+            count: 1,
+            trades: [
+              {
+                tradeId: 'stale-btc-trade',
+                hasExplicitTradeId: true,
+                instrumentId: 'BINANCE:SPOT:BTCUSDT',
+                symbol: 'BTCUSDT',
+                provider: 'BINANCE',
+                productType: 'SPOT',
+                timestampMs: 1795000055000,
+                price: 64000,
+                quantity: 50.0,
+                aggressorSide: 'SELL',
+              },
+            ],
+          });
+        }
+      });
+
+      // Stale Spot response MUST be rejected: SELL ball from BTCUSDT must NOT appear on ETHUSDT chart
+      expect(screen.queryByTestId('chart-3d-ball-sell')).toBeNull();
+    });
+  });
+
+  describe('4. Multi-Chart Instance-Scoped SVG IDs', () => {
+    it('generates unique scoped gradient and filter IDs per chart workspace', async () => {
+      let container: HTMLElement = document.createElement('div');
+      await act(async () => {
+        const res = render(
+          <div>
+            <div data-testid="chart-instance-1">
+              <CandlestickChartWorkspace />
+            </div>
+            <div data-testid="chart-instance-2">
+              <CandlestickChartWorkspace />
+            </div>
+          </div>
+        );
+        container = res.container;
+      });
+
+      const gradients = container.querySelectorAll('radialGradient[id^="ball-3d-green-"]');
+      expect(gradients.length).toBe(2);
+      expect(gradients[0].id).not.toBe(gradients[1].id);
+
+      const filters = container.querySelectorAll('filter[id^="ball-3d-shadow-"]');
+      expect(filters.length).toBe(2);
+      expect(filters[0].id).not.toBe(filters[1].id);
+    });
+  });
+
+  describe('5. Presentation-Only Visual Stagger & Data Immutability', () => {
+    it('preserves underlying trade price, quantity and timestamp without mutating model for staggering', async () => {
+      const originalTrade = {
+        tradeId: 'immutable-check-1',
+        hasExplicitTradeId: true,
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'SPOT',
+        timestampMs: 1795000060000,
+        receiveTimestampMs: 1795000060050,
+        price: 64321.5,
+        quantity: 18.75,
+        aggressorSide: 'BUY' as const,
+        isOutOfOrder: false,
+        isDelayed: false,
+        source: 'REST',
+      };
+
+      vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'SPOT',
+        available: true,
+        reason: null,
+        count: 1,
+        trades: [originalTrade],
+      });
+
+      render(<CandlestickChartWorkspace />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+      });
+
+      // Tooltip must contain original unrounded price and quantity
+      const tooltip = screen.getByTestId('chart-3d-ball-buy').querySelector('title')?.textContent;
+      expect(tooltip).toContain('18.75');
+      expect(tooltip).toContain('64,321.5');
+
+      // Original trade object must not have been mutated with layout fields
+      expect((originalTrade as any).x).toBeUndefined();
+      expect((originalTrade as any).y).toBeUndefined();
+    });
+  });
+});

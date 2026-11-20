@@ -1,0 +1,1484 @@
+import React, { useState, useMemo, useRef, useCallback } from 'react';
+import {
+  Wallet,
+  RotateCcw,
+  ChevronUp,
+  ChevronDown,
+  Clock,
+  Layers,
+  CheckCircle2,
+  SlidersHorizontal,
+  Coins,
+  X,
+} from 'lucide-react';
+import { useAppStore, formatPnlAmount, formatPnlPercent } from '../../store/useAppStore';
+import type { PaperOrderSide, PaperOrderType } from '../../types/market';
+
+export const BottomTradingPanel: React.FC = () => {
+  const isPaperBottomPanelOpen = useAppStore((s) => s.isPaperBottomPanelOpen);
+  const paperBottomPanelHeight = useAppStore((s) => s.paperBottomPanelHeight);
+  const togglePaperBottomPanel = useAppStore((s) => s.togglePaperBottomPanel);
+  const setPaperBottomPanelHeight = useAppStore((s) => s.setPaperBottomPanelHeight);
+  const appTheme = useAppStore((s) => s.appTheme);
+
+  const paperAccount = useAppStore((s) => s.paperAccount);
+  const paperPositions = useAppStore((s) => s.paperPositions);
+  const paperOrders = useAppStore((s) => s.paperOrders);
+  const paperTradeHistory = useAppStore((s) => s.paperTradeHistory);
+  const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+  const candles = useAppStore((s) => s.candles);
+  const currentSnap = useAppStore(
+    (s) => s.tickerSnapshots[s.selectedInstrumentId || s.selectedSymbol]
+  );
+  const isReplayActive = useAppStore((s) => s.isReplayActive);
+  const isPaperBuySellWidgetOpen = useAppStore((s) => s.isPaperBuySellWidgetOpen);
+  const togglePaperBuySellWidget = useAppStore((s) => s.togglePaperBuySellWidget);
+
+  const placePaperOrder = useAppStore((s) => s.placePaperOrder);
+  const closePaperPosition = useAppStore((s) => s.closePaperPosition);
+  const cancelPaperOrder = useAppStore((s) => s.cancelPaperOrder);
+  const resetPaperAccount = useAppStore((s) => s.resetPaperAccount);
+  const setPaperAccountBalance = useAppStore((s) => s.setPaperAccountBalance);
+
+  const [activeTab, setActiveTab] = useState<'positions' | 'orders' | 'history' | 'trade'>('positions');
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [isBalanceModalOpen, setIsBalanceModalOpen] = useState(false);
+  const [customBalanceInput, setCustomBalanceInput] = useState<string>(String(paperAccount.balance));
+
+  // Order Entry State
+  const [side, setSide] = useState<PaperOrderSide>('BUY');
+  const [orderType, setOrderType] = useState<PaperOrderType>('MARKET');
+  const [qty, setQty] = useState<number>(0.1);
+  const [customPrice, setCustomPrice] = useState<string>('');
+  const [enableSl, setEnableSl] = useState(false);
+  const [slPrice, setSlPrice] = useState<string>('');
+  const [enableTp, setEnableTp] = useState(false);
+  const [tpPrice, setTpPrice] = useState<string>('');
+  const [orderNotice, setOrderNotice] = useState<string | null>(null);
+
+  // Resize State
+  const isDraggingRef = useRef(false);
+  const startYRef = useRef(0);
+  const startHRef = useRef(paperBottomPanelHeight);
+
+  const isDark = appTheme === 'dark' || appTheme === 'midnight';
+
+  // Current Price
+  const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
+  const currentPrice = isReplayActive
+    ? (lastCandle?.close ?? 50000)
+    : (currentSnap?.lastPrice ?? lastCandle?.close ?? 50000);
+
+  const openOrders = useMemo(() => paperOrders.filter((o) => o.status === 'OPEN'), [paperOrders]);
+  const totalUnrealizedPnl = paperPositions.reduce((acc, p) => acc + p.unrealizedPnl, 0);
+  const realizedPnlSum = paperAccount.balance - paperAccount.initialBalance;
+
+  // Formatters
+  const formatCurrency = (val: number, decimals = 2) => {
+    const abs = Math.abs(val);
+    const effectiveDecimals = abs > 0 && abs < 0.01 ? 4 : decimals;
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: 'USD',
+      minimumFractionDigits: effectiveDecimals,
+      maximumFractionDigits: effectiveDecimals,
+    }).format(val);
+  };
+
+  const formatPrice = (val: number) => {
+    return val >= 1000 ? val.toFixed(2) : val >= 1 ? val.toFixed(4) : val.toFixed(6);
+  };
+
+  // Drag resizer
+  const handleMouseDown = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      isDraggingRef.current = true;
+      startYRef.current = e.clientY;
+      startHRef.current = paperBottomPanelHeight;
+
+      const handleMouseMove = (moveEvent: MouseEvent) => {
+        if (!isDraggingRef.current) return;
+        const delta = startYRef.current - moveEvent.clientY;
+        const nextHeight = Math.max(120, Math.min(500, startHRef.current + delta));
+        setPaperBottomPanelHeight(nextHeight);
+      };
+
+      const handleMouseUp = () => {
+        isDraggingRef.current = false;
+        window.removeEventListener('mousemove', handleMouseMove);
+        window.removeEventListener('mouseup', handleMouseUp);
+      };
+
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', handleMouseUp);
+    },
+    [paperBottomPanelHeight, setPaperBottomPanelHeight],
+  );
+
+  const handlePlaceOrder = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (qty <= 0) return;
+
+    let targetPrice = currentPrice;
+    if (orderType === 'LIMIT' || orderType === 'STOP') {
+      const parsed = parseFloat(customPrice);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        targetPrice = parsed;
+      }
+    }
+
+    const slVal = enableSl && slPrice ? parseFloat(slPrice) : null;
+    const tpVal = enableTp && tpPrice ? parseFloat(tpPrice) : null;
+
+    placePaperOrder({
+      side,
+      type: orderType,
+      price: targetPrice,
+      qty,
+      stopLoss: Number.isFinite(slVal) ? slVal : null,
+      takeProfit: Number.isFinite(tpVal) ? tpVal : null,
+    });
+
+    setOrderNotice(`Placed ${side} ${orderType} ${qty} ${selectedSymbol} @ ${formatPrice(targetPrice)}`);
+    setTimeout(() => setOrderNotice(null), 3500);
+
+    if (orderType === 'MARKET') {
+      setActiveTab('positions');
+    } else {
+      setActiveTab('orders');
+    }
+  };
+
+  // Theme-aware color variables
+  const colors = isDark
+    ? {
+        bg: '#131722',
+        headerBg: '#1e222d',
+        stripBg: '#181b24',
+        border: '#2a2e39',
+        borderSubtle: '#363a45',
+        text: '#f0f3fa',
+        textMuted: '#787b86',
+        textSecondary: '#b2b5be',
+        tabActiveBg: '#2a2e39',
+        tableHeaderBg: '#181b24',
+        tableRowHover: '#1e222d',
+        inputBg: '#131722',
+        inputBorder: '#363a45',
+        cardBg: '#1e222d',
+        pillBg: '#1e222d',
+        pillBorder: '#363a45',
+        pillText: '#d1d4dc',
+      }
+    : {
+        bg: '#ffffff',
+        headerBg: '#f8f9fd',
+        stripBg: '#f0f3fa',
+        border: '#e0e3eb',
+        borderSubtle: '#d1d4dc',
+        text: '#131722',
+        textMuted: '#787b86',
+        textSecondary: '#4c5261',
+        tabActiveBg: '#e0e3eb',
+        tableHeaderBg: '#f8f9fd',
+        tableRowHover: '#f1f5f9',
+        inputBg: '#ffffff',
+        inputBorder: '#d1d4dc',
+        cardBg: '#f8f9fd',
+        pillBg: '#ffffff',
+        pillBorder: '#d1d4dc',
+        pillText: '#131722',
+      };
+
+  // 1. COLLAPSED VIEW: Slim Bottom Strip with Pill Button (TradingView style)
+  if (!isPaperBottomPanelOpen) {
+    return (
+      <div
+        className="bottom-trading-strip collapsed"
+        data-testid="bottom-trading-strip-collapsed"
+        style={{
+          height: '28px',
+          background: colors.stripBg,
+          borderTop: `1px solid ${colors.border}`,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '0 12px',
+          userSelect: 'none',
+          zIndex: 20,
+          fontSize: '11px',
+        }}
+      >
+        {/* Left Side: Clickable Pill Tab to open */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <button
+            type="button"
+            className="bottom-panel-toggle-pill"
+            data-testid="bottom-panel-toggle-pill"
+            title="Open Paper Trading Panel"
+            onClick={() => togglePaperBottomPanel()}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              height: '22px',
+              padding: '0 10px',
+              background: colors.pillBg,
+              border: `1px solid ${colors.pillBorder}`,
+              borderRadius: '12px',
+              color: colors.pillText,
+              cursor: 'pointer',
+              fontWeight: 600,
+              fontSize: '11px',
+              boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
+              transition: 'all 0.15s ease',
+            }}
+          >
+            <Wallet size={13} color="#2962ff" />
+            <span>Paper Trading</span>
+            {paperPositions.length > 0 && (
+              <span
+                data-testid="bottom-panel-pill-badge"
+                style={{
+                  fontSize: '10px',
+                  padding: '1px 5px',
+                  borderRadius: '8px',
+                  background: totalUnrealizedPnl >= 0 ? 'rgba(34, 197, 94, 0.15)' : 'rgba(242, 54, 69, 0.15)',
+                  color: totalUnrealizedPnl >= 0 ? '#22c55e' : '#f23645',
+                  fontWeight: 700,
+                }}
+              >
+                {paperPositions.length} Pos ({totalUnrealizedPnl >= 0 ? '+' : ''}${totalUnrealizedPnl.toFixed(2)})
+              </span>
+            )}
+            <ChevronUp size={13} color={colors.textMuted} />
+          </button>
+        </div>
+
+        {/* Right Side: Account Equity Quick Teaser */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '14px',
+            color: colors.textSecondary,
+            fontSize: '11px',
+          }}
+        >
+          <span>
+            Equity: <strong style={{ color: colors.text }}>{formatCurrency(paperAccount.equity)}</strong>
+          </span>
+          {isReplayActive && (
+            <span
+              style={{
+                fontSize: '9px',
+                background: '#f59e0b',
+                color: '#000000',
+                padding: '1px 4px',
+                borderRadius: '3px',
+                fontWeight: 700,
+              }}
+            >
+              REPLAY
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // 2. EXPANDED VIEW: Full Horizontal Trading Panel with Drag Handle
+  return (
+    <div
+      className="bottom-trading-panel expanded"
+      data-testid="bottom-trading-panel"
+      style={{
+        height: `${paperBottomPanelHeight}px`,
+        background: colors.bg,
+        borderTop: `1px solid ${colors.border}`,
+        display: 'flex',
+        flexDirection: 'column',
+        zIndex: 20,
+        position: 'relative',
+        fontSize: '12px',
+        color: colors.text,
+        overflow: 'hidden',
+        userSelect: 'none',
+      }}
+    >
+      {/* A. Top Resizer Handle */}
+      <div
+        className="bottom-panel-resizer"
+        data-testid="bottom-panel-resizer"
+        title="Drag up/down to resize trading panel"
+        onMouseDown={handleMouseDown}
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          height: '5px',
+          cursor: 'ns-resize',
+          zIndex: 30,
+          background: 'transparent',
+        }}
+      />
+
+      {/* B. Header / Summary Bar */}
+      <div
+        className="bottom-panel-header"
+        data-testid="bottom-panel-header"
+        style={{
+          height: '36px',
+          minHeight: '36px',
+          background: colors.headerBg,
+          borderBottom: `1px solid ${colors.border}`,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '0 12px',
+        }}
+      >
+        {/* Left: Title + Mode badges + Account Metrics */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+          {/* Pill Toggle Button */}
+          <button
+            type="button"
+            data-testid="bottom-panel-minimize-btn"
+            title="Minimize Trading Panel"
+            onClick={() => togglePaperBottomPanel()}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              background: 'transparent',
+              border: 'none',
+              color: colors.text,
+              cursor: 'pointer',
+              fontWeight: 700,
+              fontSize: '12px',
+              padding: '2px 4px',
+            }}
+          >
+            <ChevronDown size={14} color={colors.textMuted} />
+            <Wallet size={15} color="#2962ff" />
+            <span>Paper Trading</span>
+          </button>
+
+          <span
+            style={{
+              fontSize: '9.5px',
+              background: 'rgba(34, 197, 94, 0.15)',
+              color: '#22c55e',
+              border: '1px solid rgba(34, 197, 94, 0.3)',
+              padding: '1px 6px',
+              borderRadius: '4px',
+              fontWeight: 700,
+              letterSpacing: '0.5px',
+            }}
+          >
+            SIMULATED
+          </span>
+
+          {isReplayActive && (
+            <span
+              style={{
+                fontSize: '9.5px',
+                background: 'rgba(245, 158, 11, 0.2)',
+                color: '#f59e0b',
+                border: '1px solid rgba(245, 158, 11, 0.4)',
+                padding: '1px 6px',
+                borderRadius: '4px',
+                fontWeight: 700,
+              }}
+            >
+              REPLAY SYNC
+            </span>
+          )}
+
+          {/* Account Key Figures */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '14px', fontSize: '11.5px', marginLeft: 8 }}>
+            <div>
+              <span style={{ color: colors.textMuted, marginRight: 4 }}>Equity:</span>
+              <strong style={{ color: colors.text }}>{formatCurrency(paperAccount.equity)}</strong>
+            </div>
+            <div
+              data-testid="paper-header-balance-clickable"
+              title="Click to set virtual balance"
+              onClick={() => {
+                setCustomBalanceInput(String(paperAccount.balance));
+                setIsBalanceModalOpen(true);
+              }}
+              style={{
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '1px 4px',
+                borderRadius: '3px',
+                background: 'rgba(41, 98, 255, 0.08)',
+              }}
+            >
+              <span style={{ color: colors.textMuted }}>Balance:</span>
+              <span style={{ color: colors.text, fontWeight: 700, textDecoration: 'underline dotted' }}>
+                {formatCurrency(paperAccount.balance)}
+              </span>
+              <Coins size={11} color="#f59e0b" />
+            </div>
+            <div>
+              <span style={{ color: colors.textMuted, marginRight: 4 }}>Unrealized P&L:</span>
+              <strong
+                data-testid="paper-stat-unrealized"
+                style={{
+                  color: totalUnrealizedPnl >= 0 ? '#22c55e' : '#f23645',
+                }}
+              >
+                {totalUnrealizedPnl >= 0 ? '+' : ''}
+                {formatCurrency(totalUnrealizedPnl)}
+              </strong>
+            </div>
+            <div>
+              <span style={{ color: colors.textMuted, marginRight: 4 }}>Realized P&L:</span>
+              <strong
+                data-testid="paper-stat-realized"
+                style={{
+                  color: realizedPnlSum >= 0 ? '#22c55e' : '#f23645',
+                }}
+              >
+                {realizedPnlSum >= 0 ? '+' : ''}
+                {formatCurrency(realizedPnlSum)}
+              </strong>
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Actions */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {/* Set Virtual Capital Button */}
+          <button
+            type="button"
+            data-testid="paper-set-balance-btn"
+            title="Set custom virtual trading balance / capital"
+            onClick={() => {
+              setCustomBalanceInput(String(paperAccount.balance));
+              setIsBalanceModalOpen(true);
+            }}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '3px 8px',
+              background: 'transparent',
+              border: `1px solid ${colors.borderSubtle}`,
+              color: colors.textSecondary,
+              borderRadius: '4px',
+              cursor: 'pointer',
+              fontSize: '11px',
+            }}
+          >
+            <Coins size={12} color="#f59e0b" />
+            <span>Set Capital</span>
+          </button>
+
+          {/* Instant Buy/Sell Buttons on Chart Toggle */}
+          <button
+            type="button"
+            data-testid="paper-toggle-chart-widget-btn"
+            title={isPaperBuySellWidgetOpen ? 'Hide Instant Buy/Sell Buttons on Chart' : 'Show Instant Buy/Sell Buttons on Chart'}
+            onClick={() => togglePaperBuySellWidget()}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '3px 8px',
+              background: isPaperBuySellWidgetOpen ? 'rgba(41, 98, 255, 0.15)' : 'transparent',
+              border: `1px solid ${isPaperBuySellWidgetOpen ? '#2962ff' : colors.borderSubtle}`,
+              color: isPaperBuySellWidgetOpen ? '#2962ff' : colors.textSecondary,
+              borderRadius: '4px',
+              cursor: 'pointer',
+              fontSize: '11px',
+            }}
+          >
+            <SlidersHorizontal size={12} />
+            <span>Chart Buttons</span>
+          </button>
+
+          {/* Reset Account Button */}
+          {!confirmReset ? (
+            <button
+              type="button"
+              data-testid="paper-reset-btn"
+              title="Reset Account to $100,000"
+              onClick={() => setConfirmReset(true)}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px',
+                padding: '3px 8px',
+                background: 'transparent',
+                border: `1px solid ${colors.borderSubtle}`,
+                color: colors.textSecondary,
+                borderRadius: '4px',
+                cursor: 'pointer',
+                fontSize: '11px',
+              }}
+            >
+              <RotateCcw size={12} />
+              <span>Reset</span>
+            </button>
+          ) : (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <button
+                type="button"
+                data-testid="paper-confirm-reset-btn"
+                onClick={() => {
+                  resetPaperAccount(100000);
+                  setConfirmReset(false);
+                }}
+                style={{
+                  padding: '2px 8px',
+                  background: '#f23645',
+                  border: 'none',
+                  color: '#ffffff',
+                  borderRadius: '3px',
+                  cursor: 'pointer',
+                  fontSize: '10.5px',
+                  fontWeight: 600,
+                }}
+              >
+                Confirm Reset
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmReset(false)}
+                style={{
+                  padding: '2px 6px',
+                  background: 'transparent',
+                  border: `1px solid ${colors.borderSubtle}`,
+                  color: colors.textMuted,
+                  borderRadius: '3px',
+                  cursor: 'pointer',
+                  fontSize: '10.5px',
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {/* Minimize Chevron */}
+          <button
+            type="button"
+            data-testid="bottom-panel-close-btn"
+            title="Minimize"
+            onClick={() => togglePaperBottomPanel()}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: colors.textMuted,
+              cursor: 'pointer',
+              padding: '4px',
+              display: 'flex',
+              alignItems: 'center',
+            }}
+          >
+            <ChevronDown size={16} />
+          </button>
+        </div>
+      </div>
+
+      {/* C. Subtabs Bar */}
+      <div
+        className="bottom-panel-nav"
+        data-testid="bottom-panel-nav"
+        style={{
+          height: '30px',
+          minHeight: '30px',
+          background: colors.headerBg,
+          borderBottom: `1px solid ${colors.border}`,
+          display: 'flex',
+          alignItems: 'center',
+          gap: '4px',
+          padding: '0 12px',
+        }}
+      >
+        {[
+          { id: 'positions' as const, label: `Positions (${paperPositions.length})` },
+          { id: 'orders' as const, label: `Orders (${openOrders.length})` },
+          { id: 'history' as const, label: `History (${paperTradeHistory.length})` },
+          { id: 'trade' as const, label: 'Order Entry' },
+        ].map((tab) => {
+          const isActive = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              data-testid={`bottom-panel-tab-${tab.id}`}
+              onClick={() => setActiveTab(tab.id)}
+              style={{
+                background: isActive ? colors.tabActiveBg : 'transparent',
+                border: 'none',
+                borderRadius: '3px',
+                color: isActive ? colors.text : colors.textSecondary,
+                fontWeight: isActive ? 600 : 400,
+                padding: '4px 10px',
+                cursor: 'pointer',
+                fontSize: '11px',
+                transition: 'all 0.15s ease',
+              }}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+
+        {orderNotice && (
+          <span
+            style={{
+              marginLeft: 'auto',
+              color: '#22c55e',
+              fontSize: '11px',
+              fontWeight: 500,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 4,
+            }}
+          >
+            <CheckCircle2 size={13} />
+            {orderNotice}
+          </span>
+        )}
+      </div>
+
+      {/* D. Main Content Area */}
+      <div
+        className="bottom-panel-content"
+        data-testid="bottom-panel-content"
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflowY: 'auto',
+          overflowX: 'auto',
+        }}
+      >
+        {/* TAB 1: POSITIONS */}
+        {activeTab === 'positions' && (
+          <div data-testid="bottom-tab-positions" style={{ minWidth: '750px', height: '100%' }}>
+            {paperPositions.length === 0 ? (
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  height: '100%',
+                  color: colors.textMuted,
+                  gap: 8,
+                  padding: 24,
+                }}
+              >
+                <Layers size={24} strokeWidth={1.5} />
+                <span>No open paper trading positions</span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('trade')}
+                  style={{
+                    background: '#2962ff',
+                    border: 'none',
+                    borderRadius: '4px',
+                    color: '#ffffff',
+                    padding: '4px 12px',
+                    fontSize: '11px',
+                    cursor: 'pointer',
+                    fontWeight: 600,
+                  }}
+                >
+                  Open a Position
+                </button>
+              </div>
+            ) : (
+              <table
+                style={{
+                  width: '100%',
+                  borderCollapse: 'collapse',
+                  textAlign: 'left',
+                  fontSize: '11.5px',
+                }}
+              >
+                <thead>
+                  <tr
+                    style={{
+                      background: colors.tableHeaderBg,
+                      borderBottom: `1px solid ${colors.border}`,
+                      color: colors.textSecondary,
+                      fontSize: '11px',
+                    }}
+                  >
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Symbol</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Side</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Qty</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Entry Price</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Current Price</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Unrealized P&L</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Take Profit</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Stop Loss</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600, textAlign: 'right' }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paperPositions.map((pos) => {
+                    const isLong = pos.side === 'BUY';
+                    const isProfitable = pos.unrealizedPnl >= 0;
+                    return (
+                      <tr
+                        key={pos.id}
+                        data-testid={`bottom-position-row-${pos.id}`}
+                        style={{
+                          borderBottom: `1px solid ${colors.border}`,
+                          transition: 'background 0.15s ease',
+                        }}
+                      >
+                        <td style={{ padding: '7px 12px', fontWeight: 600 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                            {pos.symbol}
+                            {pos.isReplay && (
+                              <span
+                                style={{
+                                  fontSize: '9px',
+                                  background: 'rgba(124, 58, 237, 0.2)',
+                                  color: '#a78bfa',
+                                  border: '1px solid rgba(124, 58, 237, 0.4)',
+                                  padding: '1px 4px',
+                                  borderRadius: '3px',
+                                  fontWeight: 700,
+                                }}
+                              >
+                                REPLAY
+                              </span>
+                            )}
+                          </span>
+                        </td>
+                        <td style={{ padding: '7px 12px' }}>
+                          <span
+                            style={{
+                              background: isLong ? 'rgba(41, 98, 255, 0.15)' : 'rgba(242, 54, 69, 0.15)',
+                              color: isLong ? '#2962ff' : '#f23645',
+                              padding: '2px 6px',
+                              borderRadius: '3px',
+                              fontWeight: 700,
+                              fontSize: '10.5px',
+                            }}
+                          >
+                            {pos.side}
+                          </span>
+                        </td>
+                        <td style={{ padding: '7px 12px' }}>{pos.qty}</td>
+                        <td style={{ padding: '7px 12px' }}>${formatPrice(pos.entryPrice)}</td>
+                        <td style={{ padding: '7px 12px' }}>${formatPrice(pos.currentPrice)}</td>
+                        <td
+                          style={{
+                            padding: '7px 12px',
+                            fontWeight: 700,
+                            color: isProfitable ? '#22c55e' : '#f23645',
+                          }}
+                        >
+                          {formatPnlAmount(pos.unrealizedPnl)} ({formatPnlPercent(pos.unrealizedPnlPercent)})
+                        </td>
+                        <td style={{ padding: '7px 12px', color: colors.textSecondary }}>
+                          {pos.takeProfit ? `$${formatPrice(pos.takeProfit)}` : '--'}
+                        </td>
+                        <td style={{ padding: '7px 12px', color: colors.textSecondary }}>
+                          {pos.stopLoss ? `$${formatPrice(pos.stopLoss)}` : '--'}
+                        </td>
+                        <td style={{ padding: '7px 12px', textAlign: 'right' }}>
+                          <button
+                            type="button"
+                            data-testid={`bottom-close-pos-btn-${pos.id}`}
+                            title="Close Order"
+                            onClick={() => closePaperPosition(pos.id)}
+                            style={{
+                              background: 'rgba(242, 54, 69, 0.15)',
+                              border: '1px solid #f23645',
+                              color: '#f23645',
+                              padding: '2px 8px',
+                              borderRadius: '3px',
+                              cursor: 'pointer',
+                              fontWeight: 600,
+                              fontSize: '10.5px',
+                            }}
+                          >
+                            Close Order
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {/* TAB 2: ORDERS */}
+        {activeTab === 'orders' && (
+          <div data-testid="bottom-tab-orders" style={{ minWidth: '700px', height: '100%' }}>
+            {openOrders.length === 0 ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  height: '100%',
+                  color: colors.textMuted,
+                  gap: 8,
+                  padding: 24,
+                }}
+              >
+                <Clock size={20} strokeWidth={1.5} />
+                <span>No active working orders</span>
+              </div>
+            ) : (
+              <table
+                style={{
+                  width: '100%',
+                  borderCollapse: 'collapse',
+                  textAlign: 'left',
+                  fontSize: '11.5px',
+                }}
+              >
+                <thead>
+                  <tr
+                    style={{
+                      background: colors.tableHeaderBg,
+                      borderBottom: `1px solid ${colors.border}`,
+                      color: colors.textSecondary,
+                      fontSize: '11px',
+                    }}
+                  >
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Order ID</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Symbol</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Type</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Side</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Price</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Qty</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Status</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600, textAlign: 'right' }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {openOrders.map((ord) => (
+                    <tr
+                      key={ord.id}
+                      data-testid={`bottom-order-row-${ord.id}`}
+                      style={{ borderBottom: `1px solid ${colors.border}` }}
+                    >
+                      <td style={{ padding: '7px 12px', color: colors.textSecondary }}>{ord.id.slice(0, 8)}</td>
+                      <td style={{ padding: '7px 12px', fontWeight: 600 }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                          {ord.symbol}
+                          {ord.isReplay && (
+                            <span
+                              style={{
+                                fontSize: '9px',
+                                background: 'rgba(124, 58, 237, 0.2)',
+                                color: '#a78bfa',
+                                border: '1px solid rgba(124, 58, 237, 0.4)',
+                                padding: '1px 4px',
+                                borderRadius: '3px',
+                                fontWeight: 700,
+                              }}
+                            >
+                              REPLAY
+                            </span>
+                          )}
+                        </span>
+                      </td>
+                      <td style={{ padding: '7px 12px' }}>{ord.type}</td>
+                      <td style={{ padding: '7px 12px' }}>
+                        <span
+                          style={{
+                            color: ord.side === 'BUY' ? '#2962ff' : '#f23645',
+                            fontWeight: 700,
+                          }}
+                        >
+                          {ord.side}
+                        </span>
+                      </td>
+                      <td style={{ padding: '7px 12px' }}>${formatPrice(ord.price)}</td>
+                      <td style={{ padding: '7px 12px' }}>{ord.qty}</td>
+                      <td style={{ padding: '7px 12px' }}>
+                        <span
+                          style={{
+                            background: 'rgba(234, 179, 8, 0.15)',
+                            color: '#eab308',
+                            padding: '1px 5px',
+                            borderRadius: '3px',
+                            fontSize: '10px',
+                            fontWeight: 700,
+                          }}
+                        >
+                          {ord.status}
+                        </span>
+                      </td>
+                      <td style={{ padding: '7px 12px', textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          data-testid={`bottom-cancel-order-btn-${ord.id}`}
+                          onClick={() => cancelPaperOrder(ord.id)}
+                          style={{
+                            background: 'transparent',
+                            border: `1px solid ${colors.borderSubtle}`,
+                            color: colors.textSecondary,
+                            padding: '2px 8px',
+                            borderRadius: '3px',
+                            cursor: 'pointer',
+                            fontSize: '10.5px',
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: TRADE HISTORY */}
+        {activeTab === 'history' && (
+          <div data-testid="bottom-tab-history" style={{ minWidth: '700px', height: '100%' }}>
+            {paperTradeHistory.length === 0 ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  height: '100%',
+                  color: colors.textMuted,
+                  gap: 8,
+                  padding: 24,
+                }}
+              >
+                <span>No trade history yet</span>
+              </div>
+            ) : (
+              <table
+                style={{
+                  width: '100%',
+                  borderCollapse: 'collapse',
+                  textAlign: 'left',
+                  fontSize: '11.5px',
+                }}
+              >
+                <thead>
+                  <tr
+                    style={{
+                      background: colors.tableHeaderBg,
+                      borderBottom: `1px solid ${colors.border}`,
+                      color: colors.textSecondary,
+                      fontSize: '11px',
+                    }}
+                  >
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Exit Time</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Symbol</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Side</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Entry Price</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Exit Price</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Qty</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Realized P&L</th>
+                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Reason</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paperTradeHistory.map((tr) => (
+                    <tr
+                      key={tr.id}
+                      data-testid={`bottom-history-row-${tr.id}`}
+                      style={{ borderBottom: `1px solid ${colors.border}` }}
+                    >
+                      <td style={{ padding: '7px 12px', color: colors.textSecondary }}>
+                        {new Date(tr.exitTimeMs).toLocaleTimeString()}
+                      </td>
+                      <td style={{ padding: '7px 12px', fontWeight: 600 }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                          {tr.symbol}
+                          {tr.isReplay && (
+                            <span
+                              style={{
+                                fontSize: '9px',
+                                background: 'rgba(124, 58, 237, 0.2)',
+                                color: '#a78bfa',
+                                border: '1px solid rgba(124, 58, 237, 0.4)',
+                                padding: '1px 4px',
+                                borderRadius: '3px',
+                                fontWeight: 700,
+                              }}
+                            >
+                              REPLAY
+                            </span>
+                          )}
+                        </span>
+                      </td>
+                      <td style={{ padding: '7px 12px' }}>
+                        <span
+                          style={{
+                            color: tr.side === 'BUY' ? '#2962ff' : '#f23645',
+                            fontWeight: 700,
+                          }}
+                        >
+                          {tr.side}
+                        </span>
+                      </td>
+                      <td style={{ padding: '7px 12px' }}>${formatPrice(tr.entryPrice)}</td>
+                      <td style={{ padding: '7px 12px' }}>${formatPrice(tr.exitPrice)}</td>
+                      <td style={{ padding: '7px 12px' }}>{tr.qty}</td>
+                      <td
+                        style={{
+                          padding: '7px 12px',
+                          fontWeight: 700,
+                          color: tr.realizedPnl >= 0 ? '#22c55e' : '#f23645',
+                        }}
+                      >
+                        {tr.realizedPnl >= 0 ? '+' : ''}${tr.realizedPnl.toFixed(2)} ({tr.realizedPnlPercent.toFixed(2)}%)
+                      </td>
+                      <td style={{ padding: '7px 12px' }}>
+                        <span
+                          style={{
+                            color: '#22c55e',
+                            background: 'rgba(34, 197, 94, 0.1)',
+                            padding: '1px 5px',
+                            borderRadius: '3px',
+                            fontSize: '10px',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {tr.reason}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {/* TAB 4: ORDER ENTRY FORM */}
+        {activeTab === 'trade' && (
+          <div data-testid="bottom-tab-trade" style={{ padding: '12px 16px' }}>
+            <form onSubmit={handlePlaceOrder} style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', alignItems: 'flex-start' }}>
+              {/* Column 1: Side and Type */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', minWidth: '160px' }}>
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  <button
+                    type="button"
+                    data-testid="bottom-form-side-buy"
+                    onClick={() => setSide('BUY')}
+                    style={{
+                      flex: 1,
+                      padding: '6px',
+                      background: side === 'BUY' ? '#2962ff' : colors.cardBg,
+                      border: `1px solid ${side === 'BUY' ? '#2962ff' : colors.borderSubtle}`,
+                      borderRadius: '4px',
+                      color: side === 'BUY' ? '#ffffff' : colors.text,
+                      cursor: 'pointer',
+                      fontWeight: 700,
+                      fontSize: '11px',
+                    }}
+                  >
+                    BUY / LONG
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="bottom-form-side-sell"
+                    onClick={() => setSide('SELL')}
+                    style={{
+                      flex: 1,
+                      padding: '6px',
+                      background: side === 'SELL' ? '#f23645' : colors.cardBg,
+                      border: `1px solid ${side === 'SELL' ? '#f23645' : colors.borderSubtle}`,
+                      borderRadius: '4px',
+                      color: side === 'SELL' ? '#ffffff' : colors.text,
+                      cursor: 'pointer',
+                      fontWeight: 700,
+                      fontSize: '11px',
+                    }}
+                  >
+                    SELL / SHORT
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  {(['MARKET', 'LIMIT', 'STOP'] as PaperOrderType[]).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      data-testid={`bottom-form-type-${t.toLowerCase()}`}
+                      onClick={() => setOrderType(t)}
+                      style={{
+                        flex: 1,
+                        padding: '4px',
+                        background: orderType === t ? (isDark ? '#2a2e39' : '#e0e3eb') : 'transparent',
+                        border: `1px solid ${colors.borderSubtle}`,
+                        borderRadius: '3px',
+                        color: colors.text,
+                        cursor: 'pointer',
+                        fontSize: '10px',
+                        fontWeight: orderType === t ? 700 : 400,
+                      }}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Column 2: Quantity & Quick presets */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '180px' }}>
+                <label style={{ fontSize: '11px', color: colors.textSecondary }}>Quantity ({selectedSymbol}):</label>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <input
+                    type="number"
+                    step="0.001"
+                    min="0.001"
+                    data-testid="bottom-form-qty-input"
+                    value={qty}
+                    onChange={(e) => setQty(Math.max(0.0001, parseFloat(e.target.value) || 0))}
+                    style={{
+                      width: '100px',
+                      padding: '4px 8px',
+                      background: colors.inputBg,
+                      border: `1px solid ${colors.inputBorder}`,
+                      borderRadius: '4px',
+                      color: colors.text,
+                      fontSize: '12px',
+                    }}
+                  />
+                  <div style={{ display: 'flex', gap: '3px' }}>
+                    {[0.01, 0.1, 0.5, 1, 5].map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        onClick={() => setQty(amt)}
+                        style={{
+                          padding: '3px 6px',
+                          background: qty === amt ? '#2962ff' : colors.cardBg,
+                          border: `1px solid ${colors.borderSubtle}`,
+                          borderRadius: '3px',
+                          color: qty === amt ? '#ffffff' : colors.textSecondary,
+                          fontSize: '10px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {amt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Column 3: Limit / Stop Price (if not market) */}
+              {orderType !== 'MARKET' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '140px' }}>
+                  <label style={{ fontSize: '11px', color: colors.textSecondary }}>{orderType} Price:</label>
+                  <input
+                    type="number"
+                    step="any"
+                    data-testid="bottom-form-price-input"
+                    placeholder={String(currentPrice)}
+                    value={customPrice}
+                    onChange={(e) => setCustomPrice(e.target.value)}
+                    style={{
+                      width: '120px',
+                      padding: '4px 8px',
+                      background: colors.inputBg,
+                      border: `1px solid ${colors.inputBorder}`,
+                      borderRadius: '4px',
+                      color: colors.text,
+                      fontSize: '12px',
+                    }}
+                  />
+                </div>
+              )}
+
+              {/* Column 4: SL and TP */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <input
+                    type="checkbox"
+                    id="bottom-enable-tp"
+                    checked={enableTp}
+                    onChange={(e) => setEnableTp(e.target.checked)}
+                  />
+                  <label htmlFor="bottom-enable-tp" style={{ fontSize: '11px', color: '#22c55e' }}>Take Profit</label>
+                  {enableTp && (
+                    <input
+                      type="number"
+                      step="any"
+                      data-testid="bottom-form-tp-input"
+                      placeholder="TP Price"
+                      value={tpPrice}
+                      onChange={(e) => setTpPrice(e.target.value)}
+                      style={{
+                        width: '90px',
+                        padding: '2px 6px',
+                        background: colors.inputBg,
+                        border: `1px solid ${colors.inputBorder}`,
+                        borderRadius: '3px',
+                        color: colors.text,
+                        fontSize: '11px',
+                      }}
+                    />
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <input
+                    type="checkbox"
+                    id="bottom-enable-sl"
+                    checked={enableSl}
+                    onChange={(e) => setEnableSl(e.target.checked)}
+                  />
+                  <label htmlFor="bottom-enable-sl" style={{ fontSize: '11px', color: '#f23645' }}>Stop Loss</label>
+                  {enableSl && (
+                    <input
+                      type="number"
+                      step="any"
+                      data-testid="bottom-form-sl-input"
+                      placeholder="SL Price"
+                      value={slPrice}
+                      onChange={(e) => setSlPrice(e.target.value)}
+                      style={{
+                        width: '90px',
+                        padding: '2px 6px',
+                        background: colors.inputBg,
+                        border: `1px solid ${colors.inputBorder}`,
+                        borderRadius: '3px',
+                        color: colors.text,
+                        fontSize: '11px',
+                      }}
+                    />
+                  )}
+                </div>
+              </div>
+
+              {/* Column 5: Submit Button */}
+              <div style={{ display: 'flex', alignItems: 'flex-end', alignSelf: 'stretch' }}>
+                <button
+                  type="submit"
+                  data-testid="bottom-form-submit-btn"
+                  style={{
+                    padding: '8px 18px',
+                    background: side === 'BUY' ? '#2962ff' : '#f23645',
+                    border: 'none',
+                    borderRadius: '4px',
+                    color: '#ffffff',
+                    fontWeight: 700,
+                    fontSize: '12px',
+                    cursor: 'pointer',
+                    boxShadow: '0 2px 6px rgba(0,0,0,0.2)',
+                  }}
+                >
+                  Place {side} ({orderType})
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </div>
+
+      {/* E. Set Virtual Capital Modal */}
+      {isBalanceModalOpen && (
+        <div
+          className="paper-balance-modal-backdrop"
+          data-testid="paper-balance-modal"
+          onClick={() => setIsBalanceModalOpen(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0, 0, 0, 0.65)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 100,
+          }}
+        >
+          <div
+            className="paper-balance-modal-card"
+            data-testid="paper-balance-modal-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '380px',
+              background: isDark ? '#1e222d' : '#ffffff',
+              border: `1px solid ${colors.border}`,
+              borderRadius: '8px',
+              padding: '18px 20px',
+              boxShadow: isDark ? '0 8px 32px rgba(0,0,0,0.6)' : '0 8px 30px rgba(0,0,0,0.15)',
+              color: colors.text,
+              fontSize: '12px',
+            }}
+          >
+            {/* Modal Header */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Coins size={18} color="#f59e0b" />
+                <strong style={{ fontSize: '13.5px' }}>Set Virtual Capital / Balance</strong>
+              </div>
+              <button
+                type="button"
+                data-testid="paper-balance-modal-close"
+                onClick={() => setIsBalanceModalOpen(false)}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: colors.textMuted,
+                  cursor: 'pointer',
+                  padding: 2,
+                  display: 'flex',
+                  alignItems: 'center',
+                }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <p style={{ fontSize: '11.5px', color: colors.textSecondary, margin: '0 0 14px 0', lineHeight: 1.4 }}>
+              Set your simulated account balance to match your desired trading size. You can update the balance or reset fresh.
+            </p>
+
+            {/* Quick Presets */}
+            <div style={{ marginBottom: 14 }}>
+              <span style={{ display: 'block', fontSize: '11px', color: colors.textSecondary, marginBottom: 6 }}>
+                Quick Presets:
+              </span>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 }}>
+                {[1000, 5000, 10000, 25000, 50000, 100000, 250000, 1000000].map((amt) => {
+                  const isSelected = parseFloat(customBalanceInput) === amt;
+                  return (
+                    <button
+                      key={amt}
+                      type="button"
+                      data-testid={`paper-preset-bal-${amt}`}
+                      onClick={() => setCustomBalanceInput(String(amt))}
+                      style={{
+                        padding: '6px 4px',
+                        background: isSelected ? 'rgba(41, 98, 255, 0.15)' : colors.cardBg,
+                        border: `1px solid ${isSelected ? '#2962ff' : colors.borderSubtle}`,
+                        borderRadius: '4px',
+                        color: isSelected ? '#2962ff' : colors.text,
+                        fontWeight: isSelected ? 700 : 500,
+                        fontSize: '11px',
+                        cursor: 'pointer',
+                        transition: 'all 0.15s ease',
+                      }}
+                    >
+                      ${amt >= 1000000 ? `${amt / 1000000}M` : `${amt / 1000}K`}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Custom Input */}
+            <div style={{ marginBottom: 18 }}>
+              <label style={{ display: 'block', fontSize: '11px', color: colors.textSecondary, marginBottom: 5 }}>
+                Custom Amount ($ USD):
+              </label>
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <span
+                  style={{
+                    position: 'absolute',
+                    left: 10,
+                    color: colors.textMuted,
+                    fontWeight: 700,
+                    fontSize: '13px',
+                  }}
+                >
+                  $
+                </span>
+                <input
+                  type="number"
+                  step="any"
+                  min="1"
+                  max="100000000"
+                  data-testid="paper-custom-balance-input"
+                  value={customBalanceInput}
+                  onChange={(e) => setCustomBalanceInput(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '8px 10px 8px 24px',
+                    background: colors.inputBg,
+                    border: `1px solid ${colors.inputBorder}`,
+                    borderRadius: '5px',
+                    color: colors.text,
+                    fontSize: '13.5px',
+                    fontWeight: 700,
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Action Buttons */}
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                data-testid="paper-apply-balance-btn"
+                title="Update virtual balance"
+                onClick={() => {
+                  const val = parseFloat(customBalanceInput);
+                  if (Number.isFinite(val) && val > 0) {
+                    setPaperAccountBalance(val);
+                  }
+                  setIsBalanceModalOpen(false);
+                }}
+                style={{
+                  flex: 1,
+                  padding: '9px',
+                  background: '#2962ff',
+                  color: '#ffffff',
+                  border: 'none',
+                  borderRadius: '4px',
+                  fontWeight: 700,
+                  fontSize: '11.5px',
+                  cursor: 'pointer',
+                  boxShadow: '0 2px 6px rgba(41, 98, 255, 0.3)',
+                }}
+              >
+                Set Balance
+              </button>
+
+              <button
+                type="button"
+                data-testid="paper-reset-with-balance-btn"
+                title="Reset account completely with this new initial balance"
+                onClick={() => {
+                  const val = parseFloat(customBalanceInput);
+                  if (Number.isFinite(val) && val > 0) {
+                    resetPaperAccount(val);
+                  }
+                  setIsBalanceModalOpen(false);
+                }}
+                style={{
+                  flex: 1,
+                  padding: '9px',
+                  background: 'transparent',
+                  border: `1px solid ${colors.borderSubtle}`,
+                  color: colors.textSecondary,
+                  borderRadius: '4px',
+                  fontWeight: 600,
+                  fontSize: '11.5px',
+                  cursor: 'pointer',
+                }}
+              >
+                Reset Fresh
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

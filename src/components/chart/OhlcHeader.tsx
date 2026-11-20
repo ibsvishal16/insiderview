@@ -1,0 +1,472 @@
+import React, { useMemo } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
+import {
+  buildChartSeriesForType,
+  computeOhlcLegendFromCandle,
+  isValidCanonicalCandle,
+} from '../../chart-engine';
+import { useAppStore } from '../../store/useAppStore';
+import type {
+  CanonicalCandle,
+  ChartSettings,
+  ChartType,
+  CrosshairLegendData,
+  StreamConnectionState,
+  Timeframe,
+} from '../../types/market';
+
+export function formatMarketClosedTimestamp(timestampMs?: number): string {
+  const date =
+    timestampMs && Number.isFinite(timestampMs) && timestampMs > 0
+      ? new Date(timestampMs)
+      : new Date();
+  try {
+    const weekday = date.toLocaleDateString('en-US', { weekday: 'short' });
+    const month = date.toLocaleDateString('en-US', { month: 'short' });
+    const day = date.getDate();
+    const hours = String(date.getHours()).padStart(2, '0');
+    const minutes = String(date.getMinutes()).padStart(2, '0');
+    const offsetMin = -date.getTimezoneOffset();
+    const sign = offsetMin >= 0 ? '+' : '-';
+    const offHours = Math.floor(Math.abs(offsetMin) / 60);
+    const offMins = Math.abs(offsetMin) % 60;
+    const tzStr =
+      offMins > 0
+        ? `GMT${sign}${offHours}:${String(offMins).padStart(2, '0')}`
+        : `GMT${sign}${offHours}`;
+    return `${weekday} ${month} ${day}, ${hours}:${minutes} ${tzStr}`;
+  } catch {
+    return date.toISOString();
+  }
+}
+
+export interface OhlcHeaderProps {
+  symbol: string;
+  displayName: string;
+  provider: string;
+  timeframe: Timeframe;
+  chartType: ChartType;
+  pricePrecision: number;
+  pipSize?: number;
+  volumeUnit?: string;
+  streamState?: StreamConnectionState;
+  streamChannel?: string | null;
+  settings?: Partial<ChartSettings>;
+  candles?: readonly CanonicalCandle[];
+  latestLiveCandle?: CanonicalCandle | null;
+  crosshairData?: CrosshairLegendData | null;
+  isCandleVisible?: boolean;
+  onToggleCandleVisibility?: () => void;
+}
+
+function extractCompactVolumeUnit(volumeUnit?: string): string {
+  if (!volumeUnit) {
+    return '';
+  }
+  return volumeUnit
+    .replace(/\s*\((?:Spot Base Asset|Futures Contract Qty)\)\s*/gi, '')
+    .trim();
+}
+
+export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
+  symbol,
+  displayName,
+  provider,
+  timeframe,
+  chartType,
+  pricePrecision,
+  pipSize = 0.01,
+  volumeUnit,
+  streamState: propStreamState,
+  streamChannel: propStreamChannel,
+  settings: propSettings,
+  candles: propCandles,
+  latestLiveCandle: propLatestLiveCandle,
+  crosshairData: propCrosshairData,
+  isCandleVisible: propIsCandleVisible,
+  onToggleCandleVisibility: propOnToggleCandleVisibility,
+}) => {
+  if (typeof window !== 'undefined' && (window as any).__componentRenderCounts) {
+    (window as any).__componentRenderCounts.ohlcHeader =
+      ((window as any).__componentRenderCounts.ohlcHeader || 0) + 1;
+  }
+
+  const storeCandles = useAppStore((s) => s.candles);
+  const storeLatestLive = useAppStore((s) => s.latestLiveCandle);
+  const storeCrosshair = useAppStore((s) => s.crosshairData);
+  const storeStreamState = useAppStore((s) => s.streamState);
+  const storeStreamChannel = useAppStore((s) => s.streamChannel);
+  const storeSettings = useAppStore((s) => s.chartSettings);
+  const storeSelectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
+  const currentInstrument = useAppStore(
+    React.useCallback(
+      (s) => s.instruments.find((i) => i.id === s.selectedInstrumentId) ?? null,
+      []
+    )
+  );
+  const storeIsCandleVisible = useAppStore((s) => s.isCandleVisible);
+  const storeToggleCandleVisibility = useAppStore((s) => s.toggleCandleVisibility);
+
+  const candles = propCandles ?? storeCandles;
+  const latestLiveCandle = propLatestLiveCandle !== undefined ? propLatestLiveCandle : storeLatestLive;
+  const crosshairData = propCrosshairData !== undefined ? propCrosshairData : storeCrosshair;
+  const streamState = propStreamState ?? storeStreamState;
+  const streamChannel = propStreamChannel !== undefined ? propStreamChannel : storeStreamChannel;
+  const settings = propSettings ?? storeSettings;
+  const isCandleVisible = propIsCandleVisible !== undefined ? propIsCandleVisible : storeIsCandleVisible;
+  const toggleCandleVisibility = propOnToggleCandleVisibility ?? storeToggleCandleVisibility;
+
+  const isDerivedMode = chartType === 'heikin-ashi' || chartType === 'renko';
+
+  const derivedSummary = useMemo(() => {
+    if (!isDerivedMode) {
+      return null;
+    }
+    let effective = candles;
+    if (latestLiveCandle && isValidCanonicalCandle(latestLiveCandle)) {
+      if (candles.length === 0) {
+        effective = [latestLiveCandle];
+      } else {
+        const last = candles[candles.length - 1];
+        if (last.openTimeMs === latestLiveCandle.openTimeMs) {
+          effective = [...candles.slice(0, -1), latestLiveCandle];
+        } else if (latestLiveCandle.openTimeMs > last.openTimeMs) {
+          effective = [...candles, latestLiveCandle];
+        }
+      }
+    }
+    return buildChartSeriesForType({
+      candles: effective,
+      chartType,
+      settings,
+      pipSize,
+    });
+  }, [isDerivedMode, candles, latestLiveCandle, chartType, settings, pipSize]);
+
+  const activeReadout = useMemo<CrosshairLegendData | null>(() => {
+    if (crosshairData) {
+      return crosshairData;
+    }
+    if (!isDerivedMode) {
+      const liveValid = latestLiveCandle && isValidCanonicalCandle(latestLiveCandle) ? latestLiveCandle : null;
+      const lastCandle = liveValid ?? (candles.length > 0 ? candles[candles.length - 1] : null);
+      if (lastCandle && isValidCanonicalCandle(lastCandle)) {
+        return computeOhlcLegendFromCandle(lastCandle);
+      }
+      return null;
+    }
+    if (!derivedSummary || derivedSummary.legendsByTimeSec.size === 0) {
+      return null;
+    }
+    let last: CrosshairLegendData | null = null;
+    for (const val of derivedSummary.legendsByTimeSec.values()) {
+      last = val;
+    }
+    return last;
+  }, [crosshairData, isDerivedMode, latestLiveCandle, candles, derivedSummary]);
+
+  const activeSourceCandle = useMemo(() => {
+    if (!activeReadout) {
+      return null;
+    }
+    if (latestLiveCandle && latestLiveCandle.openTimeMs === activeReadout.timeMs) {
+      return latestLiveCandle;
+    }
+    for (let i = candles.length - 1; i >= 0; i--) {
+      if (candles[i].openTimeMs === activeReadout.timeMs) {
+        return candles[i];
+      }
+    }
+    return candles.length > 0 ? candles[candles.length - 1] : latestLiveCandle;
+  }, [activeReadout, candles, latestLiveCandle]);
+
+  const isPartialBucket = Boolean(activeSourceCandle && activeSourceCandle.isComplete === false);
+  const compactUnit = extractCompactVolumeUnit(volumeUnit);
+
+  const showSymbol = settings?.statusShowSymbol ?? true;
+  const showDescription = settings?.statusShowDescription ?? true;
+  const showTimeframe = settings?.statusShowTimeframe ?? true;
+  const showMarketType = settings?.statusShowMarketType ?? true;
+  const showExchange = settings?.statusShowExchange ?? true;
+  const showLiveStatus = settings?.statusShowLiveStatus ?? true;
+  const showVolume = settings?.statusShowVolume ?? true;
+  const showVolumeUnit = settings?.statusShowVolumeUnit ?? true;
+  const showOhlc = settings?.statusShowOhlc ?? true;
+  const showCurrentPrice = settings?.statusShowCurrentPrice ?? true;
+  const showPriceChange = settings?.statusShowPriceChange ?? true;
+  const showPercentChange = settings?.statusShowPercentChange ?? true;
+
+  const unitSuffix = showVolumeUnit && compactUnit ? ` ${compactUnit}` : '';
+
+  const fmt = (val: number) => val.toFixed(pricePrecision);
+
+  const isChangePositive = activeReadout ? activeReadout.change > 0 : false;
+  const isChangeNegative = activeReadout ? activeReadout.change < 0 : false;
+  const changeColor = activeReadout
+    ? isChangePositive
+      ? 'var(--color-bullish)'
+      : isChangeNegative
+        ? 'var(--color-bearish)'
+        : 'var(--text-secondary)'
+    : 'var(--text-secondary)';
+
+  const isCandleBullish = activeReadout ? activeReadout.close > activeReadout.open : false;
+  const isCandleBearish = activeReadout ? activeReadout.close < activeReadout.open : false;
+  const candleColor = activeReadout
+    ? isCandleBullish
+      ? 'var(--color-bullish)'
+      : isCandleBearish
+        ? 'var(--color-bearish)'
+        : 'var(--text-secondary)'
+    : 'var(--text-secondary)';
+
+  // Backwards compatibility for existing valueColor references
+  const valueColor = candleColor;
+
+  const renkoBadge =
+    chartType === 'renko' && derivedSummary
+      ? derivedSummary.effectiveRenkoBoxSize !== null
+        ? `Box ${derivedSummary.effectiveRenkoBoxSize.toFixed(pricePrecision)} (${settings?.renkoMethod ?? 'FIXED'})`
+        : 'ATR Insufficient History'
+      : '';
+
+  const providerParts = provider
+    .split('·')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const brokerName =
+    providerParts.length >= 2
+      ? providerParts[1]
+      : providerParts[0] ?? '';
+
+  const subtitleParts = [
+    showDescription ? displayName : '',
+    showTimeframe ? timeframe : '',
+    showExchange || showMarketType ? brokerName : '',
+    renkoBadge,
+  ].filter(Boolean);
+
+  const isForexOtcUnavailable = Boolean(
+    volumeUnit && (volumeUnit.includes('Unavailable') || volumeUnit.includes('Forex OTC')),
+  );
+
+  const volumeText = isForexOtcUnavailable
+    ? ''
+    : activeReadout && activeReadout.volume !== null && Number.isFinite(activeReadout.volume)
+      ? `${activeReadout.volume.toFixed(2)}${unitSuffix}`
+      : 'N/A';
+  const volumeTooltip = [volumeUnit, isPartialBucket ? 'Partial live candle' : null]
+    .filter(Boolean)
+    .join(' · ') || undefined;
+
+  const showAnyLegendNumber = showOhlc || showCurrentPrice || showPriceChange || showPercentChange;
+  const changePrefix = activeReadout && activeReadout.change > 0 ? '+' : '';
+  const pctPrefix = activeReadout && activeReadout.changePercent > 0 ? '+' : '';
+
+  const marketStatus = useMemo(() => {
+    const lastTimestampMs =
+      activeReadout?.timeMs ||
+      latestLiveCandle?.openTimeMs ||
+      (candles.length > 0 ? candles[candles.length - 1].openTimeMs : undefined);
+
+    let isOpen = true;
+
+    const isCrypto =
+      currentInstrument?.assetCategory === 'CRYPTO' ||
+      provider.toUpperCase().includes('COINDCX') ||
+      provider.toUpperCase().includes('BINANCE') ||
+      storeSelectedInstrumentId.toUpperCase().startsWith('COINDCX:') ||
+      storeSelectedInstrumentId.toUpperCase().startsWith('BINANCE:');
+
+    if (isCrypto) {
+      isOpen = true;
+    } else {
+      const now = new Date();
+      const utcDay = now.getUTCDay();
+      const utcHour = now.getUTCHours();
+      const utcMinute = now.getUTCMinutes();
+
+      const isIndianMarket =
+        provider.toUpperCase().includes('NSE') ||
+        provider.toUpperCase().includes('BSE') ||
+        symbol.toUpperCase().includes('NIFTY') ||
+        symbol.toUpperCase().includes('SENSEX');
+
+      if (isIndianMarket) {
+        if (utcDay === 0 || utcDay === 6) {
+          isOpen = false;
+        } else {
+          const utcMin = utcHour * 60 + utcMinute;
+          isOpen = utcMin >= 225 && utcMin <= 600; // 09:15 to 15:30 IST
+        }
+      } else {
+        // Forex / CFD / Commodity (Exness, USOIL, etc.)
+        // Closes Friday 22:00 UTC, Opens Sunday 22:00 UTC
+        if (utcDay === 6) {
+          isOpen = false;
+        } else if (utcDay === 5 && (utcHour > 22 || (utcHour === 22 && utcMinute >= 0))) {
+          isOpen = false;
+        } else if (utcDay === 0 && utcHour < 22) {
+          isOpen = false;
+        } else {
+          isOpen = true;
+        }
+      }
+    }
+
+    if (isOpen) {
+      return {
+        isOpen: true,
+        tooltip: 'Market is open',
+      };
+    }
+
+    const asOnStr = formatMarketClosedTimestamp(lastTimestampMs);
+    return {
+      isOpen: false,
+      tooltip: `Market is closed as on ${asOnStr}`,
+    };
+  }, [
+    activeReadout,
+    latestLiveCandle,
+    candles,
+    currentInstrument,
+    provider,
+    storeSelectedInstrumentId,
+    symbol,
+  ]);
+
+  return (
+    <div className="chart-header-overlay" data-testid="chart-ohlc-header">
+      <div className="chart-header-left">
+        <div className="chart-symbol-meta">
+          {showSymbol && (
+            <span className="chart-symbol-title" data-testid="chart-header-symbol">
+              {symbol}
+            </span>
+          )}
+          {subtitleParts.length > 0 && (
+            <span className="chart-symbol-subtitle" data-testid="chart-header-subtitle">
+              {subtitleParts.join(' · ')}
+            </span>
+          )}
+          <div
+            className={`market-status-pill ${marketStatus.isOpen ? 'open' : 'closed'}`}
+            data-testid="market-status-pill"
+            data-status={marketStatus.isOpen ? 'open' : 'closed'}
+            title={marketStatus.tooltip}
+            aria-label={marketStatus.tooltip}
+          >
+            <span className="market-status-dot" />
+          </div>
+
+          <div
+            className={`symbol-ticker-actions ${!isCandleVisible ? 'is-hidden' : ''}`}
+            data-testid="symbol-ticker-actions"
+          >
+            <button
+              type="button"
+              className={`ticker-action-btn ${!isCandleVisible ? 'active-hidden' : ''}`}
+              data-testid="candle-visibility-toggle-btn"
+              title={isCandleVisible ? 'Hide candles' : 'Show candles'}
+              aria-label={isCandleVisible ? 'Hide candles' : 'Show candles'}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleCandleVisibility();
+              }}
+            >
+              {isCandleVisible ? <Eye size={13} /> : <EyeOff size={13} />}
+            </button>
+          </div>
+        </div>
+
+        {activeReadout ? (
+          showAnyLegendNumber ? (
+            <div
+              className="ohlc-legend-values"
+              data-testid="ohlc-legend-values"
+            >
+              {showOhlc && (
+                <>
+                  <span>
+                    <span style={{ color: 'var(--text-secondary)' }}>O </span>
+                    <span style={{ color: valueColor }} data-testid="ohlc-open">
+                      {fmt(activeReadout.open)}
+                    </span>
+                  </span>
+                  <span>
+                    <span style={{ color: 'var(--text-secondary)' }}>H </span>
+                    <span style={{ color: valueColor }} data-testid="ohlc-high">
+                      {fmt(activeReadout.high)}
+                    </span>
+                  </span>
+                  <span>
+                    <span style={{ color: 'var(--text-secondary)' }}>L </span>
+                    <span style={{ color: valueColor }} data-testid="ohlc-low">
+                      {fmt(activeReadout.low)}
+                    </span>
+                  </span>
+                </>
+              )}
+              {showCurrentPrice && (
+                <span>
+                  <span style={{ color: 'var(--text-secondary)' }}>C </span>
+                  <span style={{ color: valueColor }} data-testid="ohlc-close">
+                    {fmt(activeReadout.close)}
+                  </span>
+                </span>
+              )}
+              {(showPriceChange || showPercentChange) && (
+                <span style={{ color: changeColor }} data-testid="ohlc-change">
+                  {showPriceChange && `${changePrefix}${fmt(activeReadout.change)}`}
+                  {showPriceChange && showPercentChange && ' '}
+                  {showPercentChange && `(${pctPrefix}${activeReadout.changePercent.toFixed(2)}%)`}
+                </span>
+              )}
+            </div>
+          ) : null
+        ) : (
+          showOhlc && (
+            <div
+              style={{
+                fontSize: 11,
+                color: 'var(--text-secondary)',
+                fontFamily: 'var(--font-mono)',
+              }}
+              data-testid="ohlc-no-data-label"
+            >
+              O — · H — · L — · C — (NO HISTORICAL CANDLES IN SQLITE)
+            </div>
+          )
+        )}
+      </div>
+
+      {(showLiveStatus || (showVolume && !isForexOtcUnavailable)) && (
+        <div className="chart-status-volume-group" data-testid="chart-status-volume-group">
+          {showLiveStatus && streamState !== 'DISCONNECTED' && (
+            <span
+              data-testid="chart-stream-badge"
+              className="chart-stream-badge"
+              data-state={streamState}
+              title={streamChannel ? `Channel: ${streamChannel}` : undefined}
+            >
+              {streamState === 'CONNECTED' ? 'LIVE WS' : streamState}
+            </span>
+          )}
+          {showVolume && !isForexOtcUnavailable && (
+            <span
+              className="chart-volume-chip"
+              data-testid="chart-volume-chip"
+              title={volumeTooltip}
+            >
+              <span className="chart-vol-label">Vol</span>
+              <span className="chart-vol-value" data-testid="ohlc-volume">
+                {volumeText}
+              </span>
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});

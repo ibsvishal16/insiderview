@@ -1,0 +1,34 @@
+:root {
+  /* Clean Dark Professional Trading Terminal Palette */
+  --bg-canvas: #0c0e14;
+  --bg-panel: #121622;
+  --bg-panel-elevated: #181d2a;
+  --bg-hover: #202738;
+  --border-subtle: #1c2230;
+  --border-focus: #2962FF;
+
+  /* Brand & Market Accents */
+  --accent-primary: #2962FF;
+  --accent-primary-hover: #1E53E5;
+  --accent-primary-muted: rgba(41, 98, 255, 0.16);
+  --color-bullish: #089981;
+  --color-bearish: #F23645;
+  --color-warning: #F59E0B;
+
+  /* Typography */
+  --text-primary: #D1D4DC;
+  --text-bright: #F0F3FA;
+  --text-secondary: #868993;
+  --text-muted: #50535E;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace;
+
+  /* Layout Dimensions */
+  --titlebar-height: 32px;
+  --top-toolbar-height: 48px;
+  --left-toolbar-width: 48px;
+  --right-rail-width: 58px;
+  --right-watchlist-width: 310px;
+  --statusbar-height: 26px;
+}

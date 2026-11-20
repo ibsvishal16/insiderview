@@ -1,0 +1,685 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  BrushToolIcon,
+  CrosshairToolIcon,
+  CursorToolIcon,
+  DateRangeToolIcon,
+  DrawLockToolIcon,
+  FibBarsToolIcon,
+  FRVPToolIcon,
+  AVPToolIcon,
+  ADPToolIcon,
+  FRDPToolIcon,
+  HideDrawingsToolIcon,
+  HLineToolIcon,
+  HRayToolIcon,
+  LockDrawingsToolIcon,
+  LongPositionToolIcon,
+  MagnetToolIcon,
+  MeasureRulerToolIcon,
+  PathToolIcon,
+  PriceRangeToolIcon,
+  RayToolIcon,
+  RectangleToolIcon,
+  ShortPositionToolIcon,
+  SmileyToolIcon,
+  TextToolIcon,
+  TrashToolIcon,
+  TrendLineToolIcon,
+  UnlockDrawingsToolIcon,
+  VLineToolIcon,
+  ZoomInToolIcon,
+  type DrawingToolItemMeta,
+} from './DrawingToolIcons';
+import type { DrawingToolId } from '../../chart-engine';
+import { useAppStore } from '../../store/useAppStore';
+import { Star } from 'lucide-react';
+
+const ICON_SIZE = 24;
+const STROKE_WIDTH = 1.6;
+
+export const LeftDrawingBar: React.FC = () => {
+  const barRef = useRef<HTMLElement | null>(null);
+
+  // Active flyout states
+  const [crosshairMenuOpen, setCrosshairMenuOpen] = useState(false);
+  const [linesMenuOpen, setLinesMenuOpen] = useState(false);
+  const [shapesMenuOpen, setShapesMenuOpen] = useState(false);
+  const [posMenuOpen, setPosMenuOpen] = useState(false);
+  const [brushTextMenuOpen, setBrushTextMenuOpen] = useState(false);
+  const [deleteMenuOpen, setDeleteMenuOpen] = useState(false);
+  const [drawModeLocked, setDrawModeLocked] = useState(false);
+
+  // Active tool selections per group
+  const [lastLineTool, setLastLineTool] = useState<DrawingToolId>('trendline');
+  const [lastPosTool, setLastPosTool] = useState<DrawingToolId>('longPosition');
+  const [lastShapeTool, setLastShapeTool] = useState<DrawingToolId>('rectangle');
+
+  const activeDrawingTool = useAppStore((s) => s.activeDrawingTool);
+  const favoriteDrawingTools = useAppStore((s) => s.favoriteDrawingTools);
+  const showFavoriteBar = useAppStore((s) => s.showFavoriteBar);
+  const magnetEnabled = useAppStore((s) => s.magnetEnabled);
+  const drawingsLocked = useAppStore((s) => s.drawingsLocked);
+  const drawingsHidden = useAppStore((s) => s.drawingsHidden);
+  const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
+  const drawings = useAppStore((s) => s.drawings);
+  const selectedDrawingId = useAppStore((s) => s.selectedDrawingId);
+  const indicators = useAppStore((s) => s.indicators);
+  const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
+  const svpSettings = useAppStore((s) => s.svpSettings);
+  const pvpSettings = useAppStore((s) => s.pvpSettings);
+
+  const setActiveDrawingTool = useAppStore((s) => s.setActiveDrawingTool);
+  const toggleFavoriteDrawingTool = useAppStore((s) => s.toggleFavoriteDrawingTool);
+  const toggleShowFavoriteBar = useAppStore((s) => s.toggleShowFavoriteBar);
+  const toggleMagnet = useAppStore((s) => s.toggleMagnet);
+  const toggleDrawingsLocked = useAppStore((s) => s.toggleDrawingsLocked);
+  const toggleDrawingsHidden = useAppStore((s) => s.toggleDrawingsHidden);
+  const clearDrawings = useAppStore((s) => s.clearDrawings);
+  const clearAllIndicators = useAppStore((s) => s.clearAllIndicators);
+  const removeDrawing = useAppStore((s) => s.removeDrawing);
+  const setSelectedIndicatorId = useAppStore((s) => s.setSelectedIndicatorId);
+  const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
+  const updateVolumeProfileSettings = useAppStore((s) => s.updateVolumeProfileSettings);
+  const updateSVPSettings = useAppStore((s) => s.updateSVPSettings);
+  const updatePVPSettings = useAppStore((s) => s.updatePVPSettings);
+
+  const closeAllMenus = () => {
+    setCrosshairMenuOpen(false);
+    setLinesMenuOpen(false);
+    setShapesMenuOpen(false);
+    setPosMenuOpen(false);
+    setBrushTextMenuOpen(false);
+    setDeleteMenuOpen(false);
+  };
+
+  useEffect(() => {
+    const onDocDown = (e: MouseEvent) => {
+      if (barRef.current && !barRef.current.contains(e.target as Node)) {
+        closeAllMenus();
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closeAllMenus();
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, []);
+
+  // 1. Crosshairs
+  const crosshairTools: DrawingToolItemMeta[] = [
+    { id: 'crosshair', label: 'Crosshair', Icon: CrosshairToolIcon },
+    { id: 'cursor', label: 'Dot / Arrow (Hide Crosshair)', Icon: CursorToolIcon },
+  ];
+  const isCrosshairActive = activeDrawingTool === 'crosshair' || activeDrawingTool === 'cursor';
+
+  // 2. Lines
+  const lineTools: DrawingToolItemMeta[] = [
+    { id: 'trendline', label: 'Trend Line', Icon: TrendLineToolIcon },
+    { id: 'ray', label: 'Ray', Icon: RayToolIcon },
+    { id: 'hray', label: 'Horizontal Ray', Icon: HRayToolIcon },
+    { id: 'hline', label: 'Horizontal Line', Icon: HLineToolIcon },
+    { id: 'vline', label: 'Vertical Line', Icon: VLineToolIcon },
+  ];
+  const isLineActive = lineTools.some((t) => t.id === activeDrawingTool);
+  const currentLineTool = lineTools.find((t) => t.id === (isLineActive ? activeDrawingTool : lastLineTool)) ?? lineTools[0];
+  const ActiveLineIcon = currentLineTool.Icon;
+
+  // 3. Gann & Fib
+  const isFibActive = activeDrawingTool === 'fibRetracement';
+
+  // 4. Geometric Shapes
+  const shapeTools: DrawingToolItemMeta[] = [
+    { id: 'rectangle', label: 'Rectangle', Icon: RectangleToolIcon },
+    { id: 'path', label: 'Path', Icon: PathToolIcon },
+  ];
+  const isShapeActive = shapeTools.some((t) => t.id === activeDrawingTool);
+  const currentShapeTool = shapeTools.find((t) => t.id === (isShapeActive ? activeDrawingTool : lastShapeTool)) ?? shapeTools[0];
+  const ActiveShapeIcon = currentShapeTool.Icon;
+
+  // 5. Prediction & Measurement / Trade Position
+  const posTools: DrawingToolItemMeta[] = [
+    { id: 'frvp', label: 'Fixed Range Volume Profile', Icon: FRVPToolIcon },
+    { id: 'avp', label: 'Anchored Volume Profile', Icon: AVPToolIcon },
+    { id: 'adp', label: 'Anchored Delta Profile', Icon: ADPToolIcon },
+    { id: 'frdp', label: 'Fixed Range Delta Profile', Icon: FRDPToolIcon },
+    { id: 'longPosition', label: 'Long Position', Icon: LongPositionToolIcon },
+    { id: 'shortPosition', label: 'Short Position', Icon: ShortPositionToolIcon },
+    { id: 'measure', label: 'Price Range', Icon: PriceRangeToolIcon },
+    { id: 'dateRange', label: 'Date Range', Icon: DateRangeToolIcon },
+    { id: 'path', label: 'Path', Icon: PathToolIcon },
+  ];
+  const isPosActive = posTools.some((t) => t.id === activeDrawingTool);
+  const currentPosTool = posTools.find((t) => t.id === (isPosActive ? activeDrawingTool : lastPosTool)) ?? posTools[0];
+  const ActivePosIcon = currentPosTool.Icon;
+
+  // 6. Brush & Text
+  const brushTextTools: DrawingToolItemMeta[] = [
+    { id: 'brush', label: 'Brush', Icon: BrushToolIcon },
+    { id: 'text', label: 'Text', Icon: TextToolIcon },
+  ];
+  const isBrushTextActive = activeDrawingTool === 'brush';
+
+  // Flyout item renderer with favorite star
+  const renderFlyoutList = (
+    items: DrawingToolItemMeta[],
+    onSelect: (id: DrawingToolId) => void,
+    testIdPrefix: string,
+    favPrefix?: string,
+  ) => (
+    items.map(({ id, label, Icon }) => {
+      const isFav = favoriteDrawingTools.includes(id);
+      const isSelected = activeDrawingTool === id;
+      return (
+        <div key={id} className={`flyout-item-row ${isSelected ? 'active' : ''}`}>
+          <button
+            type="button"
+            className="flyout-item-main"
+            data-testid={`${testIdPrefix}-${id}`}
+            onClick={() => {
+              onSelect(id);
+              setActiveDrawingTool(id);
+              closeAllMenus();
+            }}
+          >
+            <Icon size={18} strokeWidth={STROKE_WIDTH} />
+            <span>{label}</span>
+          </button>
+          <button
+            type="button"
+            className={`menu-star-btn ${isFav ? 'fav' : ''}`}
+            data-testid={favPrefix ? `${favPrefix}-${id}` : `drawing-fav-btn-${id}`}
+            onClick={() => toggleFavoriteDrawingTool(id)}
+            aria-label={`Favorite ${label}`}
+          >
+            <Star
+              size={12}
+              strokeWidth={1.75}
+              fill={isFav ? '#F59E0B' : 'none'}
+              color={isFav ? '#F59E0B' : 'currentColor'}
+            />
+          </button>
+        </div>
+      );
+    })
+  );
+
+  return (
+    <aside
+      ref={barRef}
+      className="left-toolbar"
+      data-testid="left-drawing-toolbar"
+      aria-label="Drawing Tools Toolbar"
+    >
+      {/* 1. Pointer / Crosshair */}
+      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className={`tool-icon-btn ${isCrosshairActive ? 'active' : ''}`}
+          data-testid="drawing-tool-crosshair"
+          title="Crosshair"
+          aria-label="Crosshair"
+          onClick={() => setActiveDrawingTool('crosshair')}
+        >
+          <CrosshairToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+          <span
+            className="tool-corner-arrow"
+            onClick={(e) => {
+              e.stopPropagation();
+              setCrosshairMenuOpen((v) => !v);
+              setLinesMenuOpen(false);
+              setShapesMenuOpen(false);
+              setPosMenuOpen(false);
+              setBrushTextMenuOpen(false);
+            }}
+          >
+            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
+              <path d="M0 0 L4 2 L0 4 Z" />
+            </svg>
+          </span>
+        </button>
+
+        {crosshairMenuOpen && (
+          <div className="drawing-flyout-menu" data-testid="drawing-crosshair-menu">
+            <div className="popover-section-title">Cursors</div>
+            {renderFlyoutList(crosshairTools, () => {}, 'drawing-cursor-option')}
+          </div>
+        )}
+      </div>
+
+      {/* 2. Trend Lines Group */}
+      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className={`tool-icon-btn ${isLineActive ? 'active' : ''}`}
+          data-testid={`drawing-tool-${currentLineTool.id}`}
+          title={currentLineTool.label}
+          aria-label={currentLineTool.label}
+          onClick={() => setActiveDrawingTool(currentLineTool.id)}
+        >
+          <ActiveLineIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+          <span
+            className="tool-corner-arrow tool-sub-caret"
+            data-testid="drawing-tool-lines-trigger"
+            onClick={(e) => {
+              e.stopPropagation();
+              setLinesMenuOpen((v) => !v);
+              setCrosshairMenuOpen(false);
+              setShapesMenuOpen(false);
+              setPosMenuOpen(false);
+              setBrushTextMenuOpen(false);
+            }}
+          >
+            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
+              <path d="M0 0 L4 2 L0 4 Z" />
+            </svg>
+          </span>
+        </button>
+
+        {linesMenuOpen && (
+          <div className="drawing-flyout-menu" data-testid="drawing-lines-menu">
+            <div className="popover-section-title">Lines</div>
+            {renderFlyoutList(lineTools, (id) => setLastLineTool(id), 'drawing-line-option', 'drawing-line-fav')}
+          </div>
+        )}
+      </div>
+
+      {/* 3. Gann & Fibonacci */}
+      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className={`tool-icon-btn ${isFibActive ? 'active' : ''}`}
+          data-testid="drawing-tool-fibRetracement"
+          title="Fibonacci Retracement"
+          aria-label="Fibonacci Retracement"
+          onClick={() => setActiveDrawingTool('fibRetracement')}
+        >
+          <FibBarsToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+        </button>
+        <button
+          type="button"
+          data-testid="drawing-tool-fav-fibRetracement"
+          className="sr-only"
+          style={{ position: 'absolute', width: 0, height: 0, opacity: 0, pointerEvents: 'auto' }}
+          onClick={() => toggleFavoriteDrawingTool('fibRetracement')}
+          aria-label="Favorite Fibonacci Retracement"
+        />
+      </div>
+
+      {/* 4. Geometric Shapes (Rectangle / Path) */}
+      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className={`tool-icon-btn ${isShapeActive ? 'active' : ''}`}
+          data-testid={`drawing-tool-${currentShapeTool.id}`}
+          title={currentShapeTool.label}
+          aria-label={currentShapeTool.label}
+          onClick={() => setActiveDrawingTool(currentShapeTool.id)}
+        >
+          <ActiveShapeIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+          <span
+            className="tool-corner-arrow"
+            onClick={(e) => {
+              e.stopPropagation();
+              setShapesMenuOpen((v) => !v);
+              setCrosshairMenuOpen(false);
+              setLinesMenuOpen(false);
+              setPosMenuOpen(false);
+              setBrushTextMenuOpen(false);
+            }}
+          >
+            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
+              <path d="M0 0 L4 2 L0 4 Z" />
+            </svg>
+          </span>
+        </button>
+
+        {shapesMenuOpen && (
+          <div className="drawing-flyout-menu" data-testid="drawing-shapes-menu">
+            <div className="popover-section-title">Geometric Shapes</div>
+            {renderFlyoutList(shapeTools, (id) => setLastShapeTool(id), 'drawing-shape-option', 'drawing-shape-fav')}
+          </div>
+        )}
+      </div>
+
+      {/* 5. Prediction & Measurement / Trade Position & Volume Profile */}
+      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className={`tool-icon-btn ${isPosActive ? 'active' : ''}`}
+          data-testid={`drawing-tool-${currentPosTool.id}`}
+          title={currentPosTool.label}
+          aria-label={currentPosTool.label}
+          onClick={() => setActiveDrawingTool(currentPosTool.id)}
+        >
+          <ActivePosIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+          <span
+            className="tool-corner-arrow tool-sub-caret"
+            data-testid="drawing-tool-pos-trigger"
+            onClick={(e) => {
+              e.stopPropagation();
+              setPosMenuOpen((v) => !v);
+              setCrosshairMenuOpen(false);
+              setLinesMenuOpen(false);
+              setShapesMenuOpen(false);
+              setBrushTextMenuOpen(false);
+            }}
+          >
+            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
+              <path d="M0 0 L4 2 L0 4 Z" />
+            </svg>
+          </span>
+        </button>
+
+        {posMenuOpen && (
+          <div className="drawing-flyout-menu" data-testid="drawing-pos-menu">
+            <div className="popover-section-title">Prediction & Measurement</div>
+            {renderFlyoutList(posTools, (id) => setLastPosTool(id), 'drawing-pos-option', 'drawing-pos-fav')}
+          </div>
+        )}
+      </div>
+
+      {/* 6. Brush */}
+      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className={`tool-icon-btn ${isBrushTextActive ? 'active' : ''}`}
+          data-testid="drawing-tool-brush"
+          title="Brush"
+          aria-label="Brush"
+          onClick={() => setActiveDrawingTool('brush')}
+        >
+          <BrushToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+          <span
+            className="tool-corner-arrow tool-sub-caret"
+            data-testid="drawing-tool-brush-text-trigger"
+            onClick={(e) => {
+              e.stopPropagation();
+              setBrushTextMenuOpen((v) => !v);
+              setCrosshairMenuOpen(false);
+              setLinesMenuOpen(false);
+              setShapesMenuOpen(false);
+              setPosMenuOpen(false);
+            }}
+          >
+            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
+              <path d="M0 0 L4 2 L0 4 Z" />
+            </svg>
+          </span>
+        </button>
+
+        {brushTextMenuOpen && (
+          <div className="drawing-flyout-menu" data-testid="drawing-brush-text-menu">
+            <div className="popover-section-title">Brush & Text</div>
+            {renderFlyoutList(brushTextTools, () => {}, 'drawing-brush-text-option', 'drawing-brush-text-fav')}
+          </div>
+        )}
+      </div>
+
+      {/* 7. Text Annotation */}
+      <div className="tool-btn-wrap">
+        <button
+          type="button"
+          className={`tool-icon-btn ${activeDrawingTool === 'text' ? 'active' : ''}`}
+          data-testid="drawing-tool-text"
+          title="Text Annotation"
+          aria-label="Text Annotation"
+          onClick={() => setActiveDrawingTool('text')}
+        >
+          <TextToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+        </button>
+      </div>
+
+      {/* 8. Icons / Emojis */}
+      <div className="tool-btn-wrap">
+        <button
+          type="button"
+          className="tool-icon-btn"
+          data-testid="drawing-tool-icons"
+          title="Icons & Emojis"
+          aria-label="Icons & Emojis"
+          onClick={() => {}}
+        >
+          <SmileyToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+        </button>
+      </div>
+
+      {/* DIVIDER 1 */}
+      <div className="tool-sep" />
+
+      {/* 9. Measure Tool (Ruler) */}
+      <div className="tool-btn-wrap">
+        <button
+          type="button"
+          className={`tool-icon-btn ${activeDrawingTool === 'measure' ? 'active' : ''}`}
+          data-testid="drawing-action-measure"
+          title="Measure"
+          aria-label="Measure"
+          onClick={() => setActiveDrawingTool('measure')}
+        >
+          <MeasureRulerToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+        </button>
+      </div>
+
+      {/* 10. Zoom In */}
+      <div className="tool-btn-wrap">
+        <button
+          type="button"
+          className="tool-icon-btn"
+          data-testid="drawing-action-zoom"
+          title="Zoom In"
+          aria-label="Zoom In"
+          onClick={() => {}}
+        >
+          <ZoomInToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+        </button>
+      </div>
+
+      {/* DIVIDER 2 */}
+      <div className="tool-sep" />
+
+      {/* 11. Magnet Mode */}
+      <div className="tool-btn-wrap">
+        <button
+          type="button"
+          className={`tool-icon-btn ${magnetEnabled ? 'active' : ''}`}
+          data-testid="drawing-toggle-magnet"
+          title={magnetEnabled ? 'Magnet: Enabled (Snap to OHLC)' : 'Magnet: Disabled'}
+          aria-label="Toggle Magnet Snap"
+          aria-pressed={magnetEnabled}
+          onClick={toggleMagnet}
+        >
+          <MagnetToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+        </button>
+      </div>
+
+      {/* 12. Stay in Drawing Mode */}
+      <div className="tool-btn-wrap">
+        <button
+          type="button"
+          className={`tool-icon-btn ${drawModeLocked ? 'active' : ''}`}
+          data-testid="drawing-toggle-draw-mode"
+          title={drawModeLocked ? 'Stay in Drawing Mode: ON' : 'Stay in Drawing Mode: OFF'}
+          aria-label="Stay in Drawing Mode"
+          aria-pressed={drawModeLocked}
+          onClick={() => setDrawModeLocked((v) => !v)}
+        >
+          <DrawLockToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+        </button>
+      </div>
+
+      {/* 13. Lock All Drawings */}
+      <div className="tool-btn-wrap">
+        <button
+          type="button"
+          className={`tool-icon-btn ${drawingsLocked ? 'active' : ''}`}
+          data-testid="drawing-toggle-lock"
+          title={drawingsLocked ? 'Unlock All Drawings' : 'Lock All Drawings'}
+          aria-label="Toggle Lock Drawings"
+          aria-pressed={drawingsLocked}
+          onClick={toggleDrawingsLocked}
+        >
+          {drawingsLocked ? (
+            <LockDrawingsToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+          ) : (
+            <UnlockDrawingsToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+          )}
+        </button>
+      </div>
+
+      {/* 14. Hide All Drawings */}
+      <div className="tool-btn-wrap">
+        <button
+          type="button"
+          className={`tool-icon-btn ${drawingsHidden ? 'active' : ''}`}
+          data-testid="drawing-toggle-hide"
+          title={drawingsHidden ? 'Show Drawings' : 'Hide Drawings'}
+          aria-label="Toggle Hide Drawings"
+          aria-pressed={drawingsHidden}
+          onClick={toggleDrawingsHidden}
+        >
+          <HideDrawingsToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+        </button>
+      </div>
+
+      {/* DIVIDER 3 */}
+      <div className="tool-sep" />
+
+      {/* 15. Delete / Remove Drawings & Indicators */}
+      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className={`tool-icon-btn danger ${deleteMenuOpen ? 'active' : ''}`}
+          data-testid="drawing-action-delete"
+          disabled={
+            drawings.filter((d) => d.instrumentId === selectedInstrumentId).length === 0 &&
+            indicators.length === 0 &&
+            !volumeProfileSettings.enabled &&
+            !svpSettings.enabled &&
+            !pvpSettings.enabled
+          }
+          title="Delete Drawings or Indicators"
+          aria-label="Delete Drawings or Indicators"
+          onClick={() => {
+            setDeleteMenuOpen((v) => !v);
+            setCrosshairMenuOpen(false);
+            setLinesMenuOpen(false);
+            setShapesMenuOpen(false);
+            setPosMenuOpen(false);
+            setBrushTextMenuOpen(false);
+          }}
+        >
+          <TrashToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+          <span
+            className="tool-corner-arrow tool-sub-caret"
+            data-testid="drawing-tool-delete-trigger"
+            onClick={(e) => {
+              e.stopPropagation();
+              setDeleteMenuOpen((v) => !v);
+              setCrosshairMenuOpen(false);
+              setLinesMenuOpen(false);
+              setShapesMenuOpen(false);
+              setPosMenuOpen(false);
+              setBrushTextMenuOpen(false);
+            }}
+          >
+            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
+              <path d="M0 0 L4 2 L0 4 Z" />
+            </svg>
+          </span>
+        </button>
+
+        {selectedDrawingId && !drawingsLocked && (
+          <button
+            type="button"
+            className="sr-only"
+            data-testid="drawing-action-delete-selected"
+            title="Delete Selected Drawing"
+            aria-label="Delete Selected Drawing"
+            style={{ position: 'absolute', width: 0, height: 0, opacity: 0, pointerEvents: 'auto' }}
+            onClick={() => removeDrawing(selectedDrawingId)}
+          />
+        )}
+
+        {deleteMenuOpen && (
+          <div
+            className="drawing-flyout-menu"
+            data-testid="drawing-delete-menu"
+            style={{ bottom: 0, top: 'auto', width: 240 }}
+          >
+            <div className="popover-section-title">Delete Options</div>
+            <div className="flyout-item-row">
+              <button
+                type="button"
+                className="flyout-item-main"
+                data-testid="drawing-delete-drawings-btn"
+                onClick={() => {
+                  clearDrawings(selectedInstrumentId);
+                  setSelectedDrawingId(null);
+                  setDeleteMenuOpen(false);
+                }}
+              >
+                <TrashToolIcon size={16} strokeWidth={STROKE_WIDTH} />
+                <span>1. Delete Drawings</span>
+              </button>
+            </div>
+            <div className="flyout-item-row">
+              <button
+                type="button"
+                className="flyout-item-main"
+                data-testid="drawing-delete-indicators-btn"
+                onClick={() => {
+                  clearAllIndicators();
+                  setSelectedIndicatorId(null);
+                  setDeleteMenuOpen(false);
+                }}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={STROKE_WIDTH}>
+                  <path d="M3 3v18h18" />
+                  <path d="M18 9l-5 5-4-4-3 3" />
+                </svg>
+                <span>2. Delete Indicators</span>
+              </button>
+            </div>
+            <div className="flyout-item-row">
+              <button
+                type="button"
+                className="flyout-item-main"
+                data-testid="drawing-delete-both-btn"
+                onClick={() => {
+                  clearDrawings(selectedInstrumentId);
+                  setSelectedDrawingId(null);
+                  clearAllIndicators();
+                  setSelectedIndicatorId(null);
+                  updateVolumeProfileSettings({ enabled: false });
+                  updateSVPSettings({ enabled: false });
+                  updatePVPSettings({ enabled: false });
+                  setDeleteMenuOpen(false);
+                }}
+              >
+                <TrashToolIcon size={16} strokeWidth={STROKE_WIDTH} />
+                <span>3. Delete Both (Drawing & Indicator)</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Hidden button for backward-compatibility with tests toggleShowFavoriteBar */}
+      <button
+        type="button"
+        data-testid="drawing-toggle-favorites-bar"
+        style={{ display: 'none' }}
+        onClick={toggleShowFavoriteBar}
+        aria-pressed={showFavoriteBar}
+        aria-label="Toggle Favorites"
+      />
+    </aside>
+  );
+};

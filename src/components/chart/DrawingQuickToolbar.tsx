@@ -1,0 +1,428 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlarmClockPlus,
+  ArrowUpDown,
+  Eye,
+  EyeOff,
+  GripVertical,
+  Lock,
+  Settings,
+  Trash2,
+  Unlock,
+  X,
+} from 'lucide-react';
+import {
+  DRAWING_TOOLS_META,
+  getDefaultDrawingStyleForTool,
+  type ChartDrawingObject,
+  type DrawingLineStyle,
+} from '../../chart-engine';
+import { TradingViewColorPicker } from '../common/TradingViewColorPicker';
+import { useAppStore } from '../../store/useAppStore';
+
+export interface DrawingQuickToolbarProps {
+  drawing: ChartDrawingObject;
+  globalLocked: boolean;
+  onUpdate: (partial: Partial<ChartDrawingObject>) => void;
+  onOpenSettings: () => void;
+  onDelete: () => void;
+  onClose: () => void;
+}
+
+const LINE_WIDTHS: ReadonlyArray<1 | 2 | 3 | 4> = [1, 2, 3, 4];
+const LINE_STYLES: ReadonlyArray<{ id: DrawingLineStyle; label: string }> = [
+  { id: 'solid', label: 'Solid' },
+  { id: 'dashed', label: 'Dashed' },
+  { id: 'dotted', label: 'Dotted' },
+];
+
+export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
+  drawing,
+  globalLocked,
+  onUpdate,
+  onOpenSettings,
+  onDelete,
+  onClose,
+}) => {
+  const defaults = getDefaultDrawingStyleForTool(drawing.tool);
+  const effectiveLineWidth = drawing.lineWidth ?? defaults.lineWidth;
+  const effectiveLineStyle = drawing.lineStyle ?? defaults.lineStyle;
+  const effectiveOpacity = drawing.opacity ?? defaults.opacity;
+  const effectiveFillColor = drawing.fillColor ?? defaults.fillColor;
+  const effectiveFillOpacity = drawing.fillOpacity ?? defaults.fillOpacity;
+  const effectiveTextBgColor = drawing.textBgColor ?? defaults.textBgColor;
+  const effectiveTextBgOpacity = drawing.textBgOpacity ?? defaults.textBgOpacity;
+  const effectiveTargetColor = drawing.targetFillColor ?? defaults.targetFillColor;
+  const effectiveTargetOpacity = drawing.targetFillOpacity ?? defaults.targetFillOpacity;
+  const effectiveStopColor = drawing.stopFillColor ?? defaults.stopFillColor;
+  const effectiveStopOpacity = drawing.stopFillOpacity ?? defaults.stopFillOpacity;
+  const effectiveTextColor = drawing.textColor ?? defaults.textColor;
+  const isLocked = Boolean(drawing.locked || globalLocked);
+  const isHidden = drawing.visible === false;
+
+  const toolMeta = DRAWING_TOOLS_META.find((t) => t.id === drawing.tool);
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const [styleOpen, setStyleOpen] = useState(false);
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const styleWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setStyleOpen(false);
+  }, [drawing.id]);
+
+  useEffect(() => {
+    if (!styleOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (styleWrapRef.current && !styleWrapRef.current.contains(e.target as Node)) {
+        setStyleOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [styleOpen]);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!dragRef.current) return;
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      setPos({
+        x: Math.max(8, dragRef.current.origX + dx),
+        y: Math.max(8, dragRef.current.origY + dy),
+      });
+    };
+    const onUp = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
+  const isPositionTool = drawing.tool === 'longPosition' || drawing.tool === 'shortPosition';
+  const isFibTool = drawing.tool === 'fibRetracement';
+  const isHorizontalLineTool = drawing.tool === 'hline' || drawing.tool === 'hray';
+  const openCreateAlertModal = useAppStore((s) => s.openCreateAlertModal);
+  const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+  const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
+  const hasFillControl =
+    drawing.tool === 'measure' ||
+    drawing.tool === 'dateRange' ||
+    drawing.tool === 'text' ||
+    drawing.tool === 'rectangle' ||
+    drawing.tool === 'path' ||
+    isFibTool;
+  const hasTextBgControl = drawing.tool === 'measure' || drawing.tool === 'dateRange';
+  const hasLineControls = drawing.tool !== 'text' && !isPositionTool;
+  const hasTextColorControl =
+    drawing.tool === 'text' ||
+    drawing.tool === 'measure' ||
+    drawing.tool === 'dateRange' ||
+    drawing.tool === 'rectangle' ||
+    isPositionTool ||
+    isFibTool ||
+    Boolean(drawing.showText);
+
+  return (
+    <div
+      ref={barRef}
+      className="drawing-quick-toolbar"
+      data-testid="drawing-quick-toolbar"
+      style={
+        pos
+          ? { left: `${pos.x}px`, top: `${pos.y}px`, transform: 'none' }
+          : undefined
+      }
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        className="dqt-drag-grip"
+        title="Drag toolbar"
+        aria-label="Drag toolbar"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          const el = barRef.current;
+          const parent = el?.parentElement;
+          if (!el || !parent) return;
+          const r = el.getBoundingClientRect();
+          const pr = parent.getBoundingClientRect();
+          dragRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            origX: pos ? pos.x : r.left - pr.left,
+            origY: pos ? pos.y : r.top - pr.top,
+          };
+        }}
+      >
+        <GripVertical size={13} />
+      </button>
+
+      <span
+        className="dqt-tool-badge"
+        data-testid="dqt-tool-label"
+        style={{ cursor: 'grab', userSelect: 'none' }}
+        onMouseDown={(e) => {
+          e.preventDefault();
+          const r = barRef.current?.getBoundingClientRect();
+          const pr = barRef.current?.parentElement?.getBoundingClientRect();
+          if (!r || !pr) return;
+          dragRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            origX: pos ? pos.x : r.left - pr.left,
+            origY: pos ? pos.y : r.top - pr.top,
+          };
+        }}
+      >
+        {toolMeta?.label ?? drawing.tool}
+      </span>
+
+      <div className="dqt-divider" />
+
+      {/* Stroke / Primary color */}
+      <TradingViewColorPicker
+        color={drawing.color}
+        opacity={effectiveOpacity}
+        testId="dqt-stroke-color"
+        ariaLabel="Stroke color"
+        onApply={(color, opacity) => onUpdate({ color, opacity })}
+      />
+
+      {/* Target & Stop colors for Long / Short Position */}
+      {isPositionTool && (
+        <>
+          <TradingViewColorPicker
+            color={effectiveTargetColor}
+            opacity={effectiveTargetOpacity}
+            testId="dqt-target-fill-color"
+            ariaLabel="Profit target color"
+            onApply={(targetFillColor, targetFillOpacity) =>
+              onUpdate({ targetFillColor, targetFillOpacity })
+            }
+          />
+          <TradingViewColorPicker
+            color={effectiveStopColor}
+            opacity={effectiveStopOpacity}
+            testId="dqt-stop-fill-color"
+            ariaLabel="Stop loss color"
+            onApply={(stopFillColor, stopFillOpacity) =>
+              onUpdate({ stopFillColor, stopFillOpacity })
+            }
+          />
+        </>
+      )}
+
+      {/* Fill color for measure / dateRange / text / rectangle / path */}
+      {hasFillControl && (
+        <TradingViewColorPicker
+          color={effectiveFillColor}
+          opacity={effectiveFillOpacity}
+          testId="dqt-fill-color"
+          ariaLabel="Fill color"
+          onApply={(fillColor, fillOpacity) =>
+            onUpdate({ fillColor, fillOpacity, showFill: true })
+          }
+        />
+      )}
+
+      {/* Text background pill color for Price Range */}
+      {hasTextBgControl && (
+        <TradingViewColorPicker
+          color={effectiveTextBgColor}
+          opacity={effectiveTextBgOpacity}
+          testId="dqt-text-bg-color"
+          ariaLabel="Badge background color"
+          onApply={(textBgColor, textBgOpacity) =>
+            onUpdate({ textBgColor, textBgOpacity, showTextBg: true })
+          }
+        />
+      )}
+
+      {/* Text color for text tool or enabled label */}
+      {hasTextColorControl && (
+        <TradingViewColorPicker
+          color={effectiveTextColor}
+          showOpacity={false}
+          testId="dqt-text-color"
+          ariaLabel="Text color"
+          onApply={(textColor) => onUpdate({ textColor })}
+        />
+      )}
+
+      {/* Line Thickness + Dash Style dropdown */}
+      {hasLineControls && (
+        <div className="dqt-style-wrap" ref={styleWrapRef}>
+          <button
+            type="button"
+            className="dqt-btn dqt-style-trigger"
+            data-testid="dqt-line-style-btn"
+            title="Line thickness & style"
+            onClick={() => setStyleOpen((v) => !v)}
+          >
+            <span
+              className="dqt-line-preview"
+              style={{
+                borderTopWidth: Math.min(4, Math.max(1, effectiveLineWidth)),
+                borderTopStyle: effectiveLineStyle,
+                borderTopColor: drawing.color,
+              }}
+            />
+            <span className="dqt-width-tag">{effectiveLineWidth}px</span>
+          </button>
+
+          {styleOpen && (
+            <div className="dqt-style-popover" data-testid="dqt-line-style-popover">
+              <div className="dqt-style-section-label">Thickness</div>
+              <div className="dqt-style-chips">
+                {LINE_WIDTHS.map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    data-testid={`dqt-width-${w}`}
+                    className={`dqt-chip ${effectiveLineWidth === w ? 'active' : ''}`}
+                    onClick={() => onUpdate({ lineWidth: w })}
+                  >
+                    {w}px
+                  </button>
+                ))}
+              </div>
+              <div className="dqt-style-section-label">Style</div>
+              <div className="dqt-style-chips">
+                {LINE_STYLES.map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    data-testid={`dqt-dash-${st.id}`}
+                    className={`dqt-chip ${effectiveLineStyle === st.id ? 'active' : ''}`}
+                    onClick={() => onUpdate({ lineStyle: st.id })}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="dqt-divider" />
+
+      {isPositionTool && drawing.points.length >= 3 && (
+        <button
+          type="button"
+          className="dqt-btn"
+          data-testid="drawing-quick-flip"
+          title="Reverse Long / Short Position"
+          aria-label="Reverse Position"
+          onClick={() => {
+            const entry = drawing.points[0];
+            const tgt = drawing.points[1];
+            const stp = drawing.points[2];
+            const nextTool = drawing.tool === 'longPosition' ? 'shortPosition' : 'longPosition';
+            const distTgt = Math.abs(tgt.price - entry.price);
+            const distStp = Math.abs(stp.price - entry.price);
+            const nextTgtPrice =
+              nextTool === 'longPosition' ? entry.price + distTgt : entry.price - distTgt;
+            const nextStpPrice =
+              nextTool === 'longPosition' ? entry.price - distStp : entry.price + distStp;
+            onUpdate({
+              tool: nextTool,
+              points: [
+                entry,
+                { ...tgt, price: nextTgtPrice },
+                { ...stp, price: nextStpPrice },
+              ],
+            });
+          }}
+        >
+          <ArrowUpDown size={14} />
+        </button>
+      )}
+
+      {/* Create Alert button on horizontal line / ray */}
+      {isHorizontalLineTool && (
+        <button
+          type="button"
+          className="dqt-btn"
+          data-testid="drawing-quick-alert"
+          title="Create alert on this line"
+          aria-label="Create alert"
+          onClick={() => {
+            const linePrice = drawing.points[0]?.price ?? 0;
+            openCreateAlertModal({
+              symbol: selectedSymbol,
+              instrumentId: drawing.instrumentId || selectedInstrumentId,
+              price: linePrice,
+              drawingId: drawing.id,
+            });
+          }}
+        >
+          <AlarmClockPlus size={14} />
+        </button>
+      )}
+
+      <button
+        type="button"
+        className="dqt-btn"
+        data-testid="drawing-quick-settings"
+        title="Tool Settings (Double-click drawing)"
+        aria-label="Tool Settings"
+        onClick={onOpenSettings}
+      >
+        <Settings size={14} />
+      </button>
+
+      <button
+        type="button"
+        className={`dqt-btn ${isLocked ? 'active' : ''}`}
+        data-testid="drawing-quick-lock"
+        title={drawing.locked ? 'Unlock drawing' : 'Lock drawing position'}
+        aria-label={drawing.locked ? 'Unlock drawing' : 'Lock drawing'}
+        onClick={() => onUpdate({ locked: !drawing.locked })}
+      >
+        {isLocked ? <Lock size={14} /> : <Unlock size={14} />}
+      </button>
+
+      <button
+        type="button"
+        className={`dqt-btn ${isHidden ? 'active' : ''}`}
+        data-testid="drawing-quick-visibility"
+        title={isHidden ? 'Show drawing' : 'Hide drawing'}
+        aria-label={isHidden ? 'Show drawing' : 'Hide drawing'}
+        onClick={() => onUpdate({ visible: isHidden })}
+      >
+        {isHidden ? <EyeOff size={14} /> : <Eye size={14} />}
+      </button>
+
+      <button
+        type="button"
+        className="dqt-btn danger"
+        data-testid="drawing-quick-delete"
+        title={isLocked ? 'Unlock drawing to delete' : 'Delete drawing'}
+        aria-label="Delete drawing"
+        disabled={isLocked}
+        onClick={onDelete}
+      >
+        <Trash2 size={14} />
+      </button>
+
+      <button
+        type="button"
+        className="dqt-btn"
+        data-testid="drawing-quick-close"
+        title="Deselect drawing"
+        aria-label="Close toolbar"
+        onClick={onClose}
+      >
+        <X size={14} />
+      </button>
+    </div>
+  );
+};

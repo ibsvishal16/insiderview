@@ -1,0 +1,570 @@
+/**
+ * Chart Settings Validation, Sanitization, Migration, and Color Utilities.
+ */
+
+import type {
+  ChartButtonsVisibility,
+  ChartLineStyleId,
+  ChartPrecisionSetting,
+  ChartSettings,
+  ChartTimezoneId,
+  PriceScaleModeId,
+  PriceScalePosition,
+  RenkoLockedAnchor,
+} from '../types/market';
+
+export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
+  // Core / Legacy fields
+  backgroundColor: '#0C0E14',
+  bullishColor: '#089981',
+  bearishColor: '#F23645',
+  showGrid: true,
+  showHorizontalGrid: true,
+  showVerticalGrid: true,
+  gridOpacity: 0.45,
+  showCrosshair: true,
+  autoScale: true,
+  logScale: false,
+  rightPriceScaleVisible: true,
+  showVolume: false,
+  volumeOpacity: 0.38,
+  renkoMethod: 'ATR',
+  renkoSource: 'CLOSE',
+  renkoBoxSize: 100,
+  renkoAtrPeriod: 14,
+  renkoAtrMultiplier: 1.0,
+  renkoBullishColor: '#089981',
+  renkoBearishColor: '#F23645',
+  renkoLockedAtrBoxes: {},
+  renkoLockedAnchors: {},
+
+  // Section 1: Symbol
+  colorBarsBasedOnPreviousClose: false,
+  candleBodyVisible: true,
+  candleBorderVisible: true,
+  candleWickVisible: true,
+  bullishColorOpacity: 1.0,
+  bearishColorOpacity: 1.0,
+  bullishBorderColor: '#089981',
+  bearishBorderColor: '#F23645',
+  bullishWickColor: '#089981',
+  bearishWickColor: '#F23645',
+  adjustDataForDividends: false,
+  precision: 'default',
+  timezone: 'UTC',
+
+  // Section 2: Status line
+  statusShowSymbol: true,
+  statusShowExchange: true,
+  statusShowDescription: true,
+  statusShowMarketType: true,
+  statusShowTimeframe: true,
+  statusShowOhlc: true,
+  statusShowPriceChange: true,
+  statusShowPercentChange: true,
+  statusShowCurrentPrice: true,
+  statusShowLiveStatus: true,
+  statusShowVolume: true,
+  statusShowVolumeUnit: true,
+  statusShowIndicatorValues: true,
+  statusShowIndicatorTitles: true,
+  statusShowIndicatorInputs: true,
+  statusShowBidAsk: false,
+
+  // Section 3: Scales and lines
+  priceScalePosition: 'right',
+  lockPriceScale: false,
+  invertPriceScale: false,
+  priceScaleMode: 'regular',
+  scaleMarginTop: 0.06,
+  scaleMarginBottom: 0.04,
+  timeScaleVisible: true,
+  showDateLabels: true,
+  showTimeLabels: true,
+  showSecondsOnAxis: false,
+  showSessionBreaks: false,
+  showPeriodSeparators: false,
+  showOiLevels: false,
+  showGexLevels: false,
+  showLargeOrderBubbles: false,
+  showMonthVertical: true,
+  showMonthHorizontal: true,
+  showWeekVertical: true,
+  showWeekHorizontal: true,
+  showDayVertical: true,
+  showDayHorizontal: true,
+  showDayOpen: true,
+  showWeekOpen: true,
+  showMonthOpen: true,
+  daySeparatorColor: '#F23645',
+  daySeparatorWidth: 1.5,
+  daySeparatorStyle: 'solid',
+  weekSeparatorColor: '#089981',
+  weekSeparatorWidth: 1.5,
+  weekSeparatorStyle: 'solid',
+  monthSeparatorColor: '#2962FF',
+  monthSeparatorWidth: 1.5,
+  monthSeparatorStyle: 'solid',
+  showDayBreak: false,
+  dayBreakColor: '#F23645',
+  dayBreakWidth: 1,
+  dayBreakStyle: 'dashed',
+  showWeekBreak: false,
+  weekBreakColor: '#089981',
+  weekBreakWidth: 1,
+  weekBreakStyle: 'dashed',
+  showMonthBreak: false,
+  monthBreakColor: '#2962FF',
+  monthBreakWidth: 1,
+  monthBreakStyle: 'dashed',
+  gridColor: '#2A2E39',
+  gridLineStyle: 'solid',
+  showCurrentPriceLine: true,
+  showPreviousCloseLine: false,
+  crosshairLabelsVisible: true,
+  crosshairColor: '#758696',
+  crosshairLineStyle: 'dashed',
+
+  // Section 4: Canvas
+  backgroundType: 'solid',
+  backgroundGradientTopColor: '#121622',
+  backgroundGradientBottomColor: '#0C0E14',
+  watermarkVisible: false,
+  watermarkText: '',
+  watermarkColor: '#868993',
+  watermarkOpacity: 0.14,
+  scaleTextColor: '#868993',
+  scaleTextSize: 11,
+  scaleLineColor: '#2A2E39',
+  scaleLineVisible: false,
+  navButtonsVisibility: 'hidden',
+
+  // Section 5: Trading (Connected to Paper Trading & Execution)
+  tradingShowBuySellButtons: true,
+  tradingShowOpenPositions: true,
+  tradingShowPendingOrders: true,
+  tradingShowExecutedTrades: true,
+  tradingShowOrderLines: true,
+  tradingShowPositionLines: true,
+  tradingShowStopLossLines: true,
+  tradingShowTakeProfitLines: true,
+  tradingShowAvgEntryPrice: true,
+  tradingShowPositionQty: true,
+  tradingShowUnrealizedPnl: true,
+  tradingShowOrderLabels: true,
+  tradingShowExecutionMarkers: true,
+
+  // Section 6: Alerts
+  alertsShowMarkers: false,
+  alertsShowLabels: false,
+  alertsShowPriceLines: false,
+  alertsShowTriggerMarkers: false,
+  alertsShowActive: false,
+  alertsShowExpired: false,
+  alertsMarkerColor: '#F59E0B',
+  alertsLineStyle: 'dashed',
+  alertsNotificationsVisible: false,
+
+  // Section 7: Events
+  eventsShowEconomic: false,
+  eventsShowEarnings: false,
+  eventsShowDividends: false,
+  eventsShowSplits: false,
+  eventsShowOther: false,
+  eventsMarkersVisible: false,
+  eventsLabelsVisible: false,
+  eventsColor: '#2962FF',
+});
+
+const HEX_COLOR_REGEX = /^#([0-9A-Fa-f]{6})$/;
+const VALID_LINE_STYLES = new Set<ChartLineStyleId>(['solid', 'dotted', 'dashed']);
+const VALID_SCALE_POSITIONS = new Set<PriceScalePosition>(['right', 'left', 'both', 'none']);
+const VALID_SCALE_MODES = new Set<PriceScaleModeId>([
+  'regular',
+  'percentage',
+  'logarithmic',
+  'indexed100',
+]);
+const VALID_NAV_VISIBILITY = new Set<ChartButtonsVisibility>(['always', 'hover', 'hidden']);
+const VALID_PRECISIONS = new Set<ChartPrecisionSetting>([
+  'default',
+  '0',
+  '1',
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '8',
+]);
+const VALID_TIMEZONES = new Set<ChartTimezoneId>([
+  'UTC',
+  'EXCHANGE',
+  'LOCAL',
+  'Asia/Kolkata',
+  'America/New_York',
+  'Europe/London',
+  'Asia/Tokyo',
+]);
+
+const BOOLEAN_KEYS: ReadonlyArray<keyof ChartSettings> = [
+  'showGrid',
+  'showHorizontalGrid',
+  'showVerticalGrid',
+  'showCrosshair',
+  'autoScale',
+  'logScale',
+  'rightPriceScaleVisible',
+  'showVolume',
+  'colorBarsBasedOnPreviousClose',
+  'candleBodyVisible',
+  'candleBorderVisible',
+  'candleWickVisible',
+  'adjustDataForDividends',
+  'statusShowSymbol',
+  'statusShowExchange',
+  'statusShowDescription',
+  'statusShowMarketType',
+  'statusShowTimeframe',
+  'statusShowOhlc',
+  'statusShowPriceChange',
+  'statusShowPercentChange',
+  'statusShowCurrentPrice',
+  'statusShowLiveStatus',
+  'statusShowVolume',
+  'statusShowVolumeUnit',
+  'statusShowIndicatorValues',
+  'statusShowIndicatorTitles',
+  'statusShowIndicatorInputs',
+  'statusShowBidAsk',
+  'lockPriceScale',
+  'invertPriceScale',
+  'timeScaleVisible',
+  'showDateLabels',
+  'showTimeLabels',
+  'showSecondsOnAxis',
+  'showSessionBreaks',
+  'showPeriodSeparators',
+  'showOiLevels',
+  'showGexLevels',
+  'showLargeOrderBubbles',
+  'showMonthVertical',
+  'showMonthHorizontal',
+  'showWeekVertical',
+  'showWeekHorizontal',
+  'showDayVertical',
+  'showDayHorizontal',
+  'showDayOpen',
+  'showWeekOpen',
+  'showMonthOpen',
+  'showDayBreak',
+  'showWeekBreak',
+  'showMonthBreak',
+  'showCurrentPriceLine',
+  'showPreviousCloseLine',
+  'crosshairLabelsVisible',
+  'watermarkVisible',
+  'scaleLineVisible',
+  'tradingShowBuySellButtons',
+  'tradingShowOpenPositions',
+  'tradingShowPendingOrders',
+  'tradingShowExecutedTrades',
+  'tradingShowOrderLines',
+  'tradingShowPositionLines',
+  'tradingShowStopLossLines',
+  'tradingShowTakeProfitLines',
+  'tradingShowAvgEntryPrice',
+  'tradingShowPositionQty',
+  'tradingShowUnrealizedPnl',
+  'tradingShowOrderLabels',
+  'tradingShowExecutionMarkers',
+  'alertsShowMarkers',
+  'alertsShowLabels',
+  'alertsShowPriceLines',
+  'alertsShowTriggerMarkers',
+  'alertsShowActive',
+  'alertsShowExpired',
+  'alertsNotificationsVisible',
+  'eventsShowEconomic',
+  'eventsShowEarnings',
+  'eventsShowDividends',
+  'eventsShowSplits',
+  'eventsShowOther',
+  'eventsMarkersVisible',
+  'eventsLabelsVisible',
+];
+
+const HEX_COLOR_KEYS: ReadonlyArray<keyof ChartSettings> = [
+  'backgroundColor',
+  'bullishColor',
+  'bearishColor',
+  'bullishBorderColor',
+  'bearishBorderColor',
+  'bullishWickColor',
+  'bearishWickColor',
+  'renkoBullishColor',
+  'renkoBearishColor',
+  'gridColor',
+  'crosshairColor',
+  'backgroundGradientTopColor',
+  'backgroundGradientBottomColor',
+  'watermarkColor',
+  'scaleTextColor',
+  'scaleLineColor',
+  'alertsMarkerColor',
+  'eventsColor',
+  'daySeparatorColor',
+  'weekSeparatorColor',
+  'monthSeparatorColor',
+  'dayBreakColor',
+  'weekBreakColor',
+  'monthBreakColor',
+];
+
+export function isValidHexColor(value: unknown): value is string {
+  return typeof value === 'string' && HEX_COLOR_REGEX.test(value.trim());
+}
+
+export function hexToRgba(hex: string, opacity: number): string {
+  const safeHex = isValidHexColor(hex) ? hex.trim() : '#2962FF';
+  const clampedOpacity = Math.max(0, Math.min(1, Number.isFinite(opacity) ? opacity : 0.5));
+  const r = parseInt(safeHex.slice(1, 3), 16);
+  const g = parseInt(safeHex.slice(3, 5), 16);
+  const b = parseInt(safeHex.slice(5, 7), 16);
+  return `rgba(${r}, ${g}, ${b}, ${clampedOpacity.toFixed(2)})`;
+}
+
+function clampOpacity(val: unknown, fallback: number, min = 0.05): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(1.0, Number(val.toFixed(2))));
+}
+
+/**
+ * Validates, migrates, and clamps user-provided or database-loaded settings against safe bounds.
+ */
+export function sanitizeChartSettings(
+  partial: Partial<Record<keyof ChartSettings, unknown>> | null | undefined,
+  current: ChartSettings = DEFAULT_CHART_SETTINGS,
+): ChartSettings {
+  const base: ChartSettings = { ...DEFAULT_CHART_SETTINGS, ...current };
+  if (!partial || typeof partial !== 'object') {
+    return base;
+  }
+
+  const next: ChartSettings = { ...base };
+  const mutable = next as unknown as Record<string, unknown>;
+
+  for (const key of BOOLEAN_KEYS) {
+    const val = partial[key];
+    if (typeof val === 'boolean') {
+      mutable[key] = val;
+    }
+  }
+
+  for (const key of HEX_COLOR_KEYS) {
+    const val = partial[key];
+    if (isValidHexColor(val)) {
+      mutable[key] = val.trim().toUpperCase();
+    }
+  }
+
+  // Legacy migration: if partial updates bullishColor/bearishColor without explicit border/wick colors
+  // and border/wick still match the prior candle color, follow along smoothly.
+  if (
+    isValidHexColor(partial.bullishColor) &&
+    !isValidHexColor(partial.bullishBorderColor) &&
+    base.bullishBorderColor === base.bullishColor
+  ) {
+    next.bullishBorderColor = next.bullishColor;
+  }
+  if (
+    isValidHexColor(partial.bullishColor) &&
+    !isValidHexColor(partial.bullishWickColor) &&
+    base.bullishWickColor === base.bullishColor
+  ) {
+    next.bullishWickColor = next.bullishColor;
+  }
+  if (
+    isValidHexColor(partial.bearishColor) &&
+    !isValidHexColor(partial.bearishBorderColor) &&
+    base.bearishBorderColor === base.bearishColor
+  ) {
+    next.bearishBorderColor = next.bearishColor;
+  }
+  if (
+    isValidHexColor(partial.bearishColor) &&
+    !isValidHexColor(partial.bearishWickColor) &&
+    base.bearishWickColor === base.bearishColor
+  ) {
+    next.bearishWickColor = next.bearishColor;
+  }
+
+  next.gridOpacity = clampOpacity(partial.gridOpacity, base.gridOpacity, 0.05);
+  next.volumeOpacity = clampOpacity(partial.volumeOpacity, base.volumeOpacity, 0.05);
+  next.bullishColorOpacity = clampOpacity(partial.bullishColorOpacity, base.bullishColorOpacity, 0.1);
+  next.bearishColorOpacity = clampOpacity(partial.bearishColorOpacity, base.bearishColorOpacity, 0.1);
+  next.watermarkOpacity = clampOpacity(partial.watermarkOpacity, base.watermarkOpacity, 0.04);
+
+  if (typeof partial.scaleMarginTop === 'number' && Number.isFinite(partial.scaleMarginTop)) {
+    next.scaleMarginTop = Math.max(0.01, Math.min(0.35, Number(partial.scaleMarginTop.toFixed(2))));
+  }
+  if (typeof partial.scaleMarginBottom === 'number' && Number.isFinite(partial.scaleMarginBottom)) {
+    next.scaleMarginBottom = Math.max(0.01, Math.min(0.35, Number(partial.scaleMarginBottom.toFixed(2))));
+  }
+  if (typeof partial.scaleTextSize === 'number' && Number.isFinite(partial.scaleTextSize)) {
+    next.scaleTextSize = Math.max(9, Math.min(18, Math.round(partial.scaleTextSize)));
+  }
+
+  if (VALID_LINE_STYLES.has(partial.gridLineStyle as ChartLineStyleId)) {
+    next.gridLineStyle = partial.gridLineStyle as ChartLineStyleId;
+  }
+  if (VALID_LINE_STYLES.has(partial.crosshairLineStyle as ChartLineStyleId)) {
+    next.crosshairLineStyle = partial.crosshairLineStyle as ChartLineStyleId;
+  }
+  if (VALID_LINE_STYLES.has(partial.alertsLineStyle as ChartLineStyleId)) {
+    next.alertsLineStyle = partial.alertsLineStyle as ChartLineStyleId;
+  }
+  if (VALID_LINE_STYLES.has(partial.daySeparatorStyle as ChartLineStyleId)) {
+    next.daySeparatorStyle = partial.daySeparatorStyle as ChartLineStyleId;
+  }
+  if (VALID_LINE_STYLES.has(partial.weekSeparatorStyle as ChartLineStyleId)) {
+    next.weekSeparatorStyle = partial.weekSeparatorStyle as ChartLineStyleId;
+  }
+  if (VALID_LINE_STYLES.has(partial.monthSeparatorStyle as ChartLineStyleId)) {
+    next.monthSeparatorStyle = partial.monthSeparatorStyle as ChartLineStyleId;
+  }
+  if (VALID_LINE_STYLES.has(partial.dayBreakStyle as ChartLineStyleId)) {
+    next.dayBreakStyle = partial.dayBreakStyle as ChartLineStyleId;
+  }
+  if (VALID_LINE_STYLES.has(partial.weekBreakStyle as ChartLineStyleId)) {
+    next.weekBreakStyle = partial.weekBreakStyle as ChartLineStyleId;
+  }
+  if (VALID_LINE_STYLES.has(partial.monthBreakStyle as ChartLineStyleId)) {
+    next.monthBreakStyle = partial.monthBreakStyle as ChartLineStyleId;
+  }
+
+  if (typeof partial.daySeparatorWidth === 'number' && Number.isFinite(partial.daySeparatorWidth)) {
+    next.daySeparatorWidth = Math.max(1, Math.min(10, Math.round(partial.daySeparatorWidth)));
+  }
+  if (typeof partial.weekSeparatorWidth === 'number' && Number.isFinite(partial.weekSeparatorWidth)) {
+    next.weekSeparatorWidth = Math.max(1, Math.min(10, Math.round(partial.weekSeparatorWidth)));
+  }
+  if (typeof partial.monthSeparatorWidth === 'number' && Number.isFinite(partial.monthSeparatorWidth)) {
+    next.monthSeparatorWidth = Math.max(1, Math.min(10, Math.round(partial.monthSeparatorWidth)));
+  }
+  if (typeof partial.dayBreakWidth === 'number' && Number.isFinite(partial.dayBreakWidth)) {
+    next.dayBreakWidth = Math.max(1, Math.min(10, Math.round(partial.dayBreakWidth)));
+  }
+  if (typeof partial.weekBreakWidth === 'number' && Number.isFinite(partial.weekBreakWidth)) {
+    next.weekBreakWidth = Math.max(1, Math.min(10, Math.round(partial.weekBreakWidth)));
+  }
+  if (typeof partial.monthBreakWidth === 'number' && Number.isFinite(partial.monthBreakWidth)) {
+    next.monthBreakWidth = Math.max(1, Math.min(10, Math.round(partial.monthBreakWidth)));
+  }
+
+  if (partial.backgroundType === 'solid' || partial.backgroundType === 'gradient') {
+    next.backgroundType = partial.backgroundType;
+  }
+  if (typeof partial.watermarkText === 'string') {
+    next.watermarkText = partial.watermarkText.slice(0, 64);
+  }
+  if (VALID_NAV_VISIBILITY.has(partial.navButtonsVisibility as ChartButtonsVisibility)) {
+    next.navButtonsVisibility = partial.navButtonsVisibility as ChartButtonsVisibility;
+  }
+  if (VALID_PRECISIONS.has(partial.precision as ChartPrecisionSetting)) {
+    next.precision = partial.precision as ChartPrecisionSetting;
+  }
+  if (VALID_TIMEZONES.has(partial.timezone as ChartTimezoneId)) {
+    next.timezone = partial.timezone as ChartTimezoneId;
+  }
+
+  // Bidirectional sync for logScale <-> priceScaleMode
+  if (VALID_SCALE_MODES.has(partial.priceScaleMode as PriceScaleModeId)) {
+    next.priceScaleMode = partial.priceScaleMode as PriceScaleModeId;
+    next.logScale = next.priceScaleMode === 'logarithmic';
+  } else if (typeof partial.logScale === 'boolean') {
+    next.logScale = partial.logScale;
+    next.priceScaleMode = partial.logScale
+      ? 'logarithmic'
+      : base.priceScaleMode === 'logarithmic'
+        ? 'regular'
+        : base.priceScaleMode;
+  }
+
+  // Bidirectional sync for rightPriceScaleVisible <-> priceScalePosition
+  if (VALID_SCALE_POSITIONS.has(partial.priceScalePosition as PriceScalePosition)) {
+    next.priceScalePosition = partial.priceScalePosition as PriceScalePosition;
+    next.rightPriceScaleVisible =
+      next.priceScalePosition === 'right' || next.priceScalePosition === 'both';
+  } else if (typeof partial.rightPriceScaleVisible === 'boolean') {
+    next.rightPriceScaleVisible = partial.rightPriceScaleVisible;
+    if (partial.rightPriceScaleVisible && base.priceScalePosition === 'none') {
+      next.priceScalePosition = 'right';
+    } else if (!partial.rightPriceScaleVisible && base.priceScalePosition === 'right') {
+      next.priceScalePosition = 'none';
+    }
+  }
+
+  // Renko validation
+  if (partial.renkoMethod === 'FIXED' || partial.renkoMethod === 'ATR') {
+    next.renkoMethod = partial.renkoMethod;
+  }
+  if (partial.renkoSource === 'CLOSE' || partial.renkoSource === 'OHLC') {
+    next.renkoSource = partial.renkoSource;
+  }
+  if (
+    typeof partial.renkoBoxSize === 'number' &&
+    Number.isFinite(partial.renkoBoxSize) &&
+    partial.renkoBoxSize > 0
+  ) {
+    next.renkoBoxSize = partial.renkoBoxSize;
+  }
+  if (
+    typeof partial.renkoAtrPeriod === 'number' &&
+    Number.isFinite(partial.renkoAtrPeriod) &&
+    partial.renkoAtrPeriod >= 1
+  ) {
+    next.renkoAtrPeriod = Math.min(200, Math.floor(partial.renkoAtrPeriod));
+  }
+  if (
+    typeof partial.renkoAtrMultiplier === 'number' &&
+    Number.isFinite(partial.renkoAtrMultiplier) &&
+    partial.renkoAtrMultiplier > 0
+  ) {
+    next.renkoAtrMultiplier = Math.min(50, Number(partial.renkoAtrMultiplier));
+  }
+  if (partial.renkoLockedAtrBoxes && typeof partial.renkoLockedAtrBoxes === 'object') {
+    const cleanLocks: Record<string, number> = {};
+    for (const [k, v] of Object.entries(partial.renkoLockedAtrBoxes as Record<string, unknown>)) {
+      if (typeof k === 'string' && k.length > 0 && typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        cleanLocks[k] = v;
+      }
+    }
+    next.renkoLockedAtrBoxes = cleanLocks;
+  }
+  if (partial.renkoLockedAnchors && typeof partial.renkoLockedAnchors === 'object') {
+    const cleanAnchors: Record<string, RenkoLockedAnchor> = {};
+    for (const [k, v] of Object.entries(partial.renkoLockedAnchors as Record<string, unknown>)) {
+      const candidate = v as Partial<RenkoLockedAnchor> | null;
+      if (
+        typeof k === 'string' &&
+        k.length > 0 &&
+        candidate &&
+        typeof candidate === 'object' &&
+        typeof candidate.anchorTimeMs === 'number' &&
+        Number.isFinite(candidate.anchorTimeMs) &&
+        typeof candidate.anchorPrice === 'number' &&
+        Number.isFinite(candidate.anchorPrice) &&
+        candidate.anchorPrice > 0
+      ) {
+        cleanAnchors[k] = {
+          anchorTimeMs: candidate.anchorTimeMs,
+          anchorPrice: candidate.anchorPrice,
+        };
+      }
+    }
+    next.renkoLockedAnchors = cleanAnchors;
+  }
+
+  return next;
+}
