@@ -1,6 +1,26 @@
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../chart-engine/chart-settings';
 import type { ChartDrawingObject } from '../chart-engine/drawing-tools';
 import {
+  getNominalTimeframeDurationSec,
+  isCandleSeriesContinuous,
+  isForexMarketClosedAt,
+  isTickTimeframe,
+} from '../utils/timeframe';
+import { tickAggregator } from '../chart-engine/tick-aggregator';
+import {
+  extractPaperOptionDisplay,
+  generateOptionCandles,
+  getOptionStrikeIv,
+  getOptionStrikeMeta,
+  isIndianOptionSymbol,
+  isIndianOptionUnderlying,
+  isOptionSymbolLike,
+  parseOptionContract,
+  recordOptionContractMeta,
+  recordOptionStrikeMeta,
+} from './trading/OptionPricingEngine';
+import type { InstrumentTickerSnapshot, OptionPositionMeta } from '../types/market';
+import {
   DEFAULT_WORKSPACE_LAYOUT,
   sanitizeChartTemplates,
   sanitizeDrawingTemplates,
@@ -23,12 +43,10 @@ import type {
   ExnessConfigPayload,
   ExnessConfigView,
   ExnessConnectionTestResult,
-  SamcoConfigPayload,
-  SamcoConfigView,
-  SamcoConnectionTestResult,
   FootprintAvailability,
   FootprintLatestResponse,
   FootprintQueryResponse,
+  HeatmapViewResponse,
   Instrument,
   OptionChainSnapshot,
   OrderBookSnapshotView,
@@ -37,6 +55,12 @@ import type {
   UserWorkspacePreferences,
   WorkspaceLayoutSettings,
 } from '../types/market';
+import type {
+  ScannerConfig,
+  ScannerRuntimeStatus,
+  ScannerValidationResult,
+  UnifiedAlertEvent,
+} from '../types/scanner';
 
 /**
  * Frontend REST & IPC Client Service with Bounded In-Memory Tier-1 Cache.
@@ -301,23 +325,282 @@ export class BackendCommunicationClient {
   }> {
     const isRangeQuery =
       params.startTimeMs !== undefined || params.endTimeMs !== undefined;
+    const isChartSeriesQuery =
+      !isRangeQuery && !params.bypassCache && (params.limit ?? 350) >= 50;
     const identityKey = (params.instrumentId || params.symbol).trim().toUpperCase();
     const key = this.getCacheKey(identityKey, params.timeframe);
-    if (!isRangeQuery && !params.bypassCache && this.seriesCache.has(key)) {
+    if (isChartSeriesQuery && this.seriesCache.has(key)) {
       const entry = this.seriesCache.get(key)!;
-      // True LRU: refresh key position to most-recently-used on cache hit
-      this.seriesCache.delete(key);
-      this.seriesCache.set(key, entry);
-      return {
+      const tfSec = getNominalTimeframeDurationSec(params.timeframe) ?? 60;
+      const tfMs = tfSec * 1000;
+      const nowMs = Date.now();
+      const latestCandleMs =
+        entry.candles.length > 0
+          ? entry.candles[entry.candles.length - 1].openTimeMs
+          : 0;
+      const isForex = identityKey.startsWith('EXNESS') || identityKey.includes('FOREX');
+      const isFresh =
+        latestCandleMs > 0 &&
+        (latestCandleMs >= nowMs - (2 * tfMs + 60_000) ||
+          (isForex && isForexMarketClosedAt(nowMs, latestCandleMs, identityKey)));
+      const isContinuous = isCandleSeriesContinuous(entry.candles, params.timeframe, identityKey);
+
+      if (isFresh && isContinuous) {
+        // True LRU: refresh key position to most-recently-used on cache hit
+        this.seriesCache.delete(key);
+        this.seriesCache.set(key, entry);
+        return {
+          instrumentId: identityKey,
+          symbol: params.symbol.toUpperCase(),
+          timeframe: params.timeframe,
+          count: entry.candles.length,
+          candles: entry.candles,
+          gaps: entry.gaps,
+          hasMoreBefore: entry.hasMoreBefore,
+          coverage: entry.coverage,
+        };
+      } else {
+        // Evict stale or broken series from cache
+        this.seriesCache.delete(key);
+      }
+    }
+
+    if (isTickTimeframe(params.timeframe)) {
+      let tickCandles = tickAggregator.getCandles(params.symbol, params.timeframe);
+      if (tickCandles.length === 0 && window.insiderview?.candles) {
+        try {
+          const baseResp = await window.insiderview.candles.get({
+            symbol: params.symbol,
+            timeframe: '1m',
+            limit: Math.max(500, params.limit ?? 500),
+          });
+          if (baseResp?.candles && baseResp.candles.length > 0) {
+            tickAggregator.seedFromCandles(params.symbol, params.timeframe, baseResp.candles);
+            tickCandles = tickAggregator.getCandles(params.symbol, params.timeframe);
+          }
+        } catch (err) {
+          console.warn('[TickAggregator] Base seed fetch fallback:', err);
+        }
+      }
+
+      const tickResp = {
         instrumentId: identityKey,
         symbol: params.symbol.toUpperCase(),
         timeframe: params.timeframe,
-        count: entry.candles.length,
-        candles: entry.candles,
-        gaps: entry.gaps,
-        hasMoreBefore: entry.hasMoreBefore,
-        coverage: entry.coverage,
+        count: tickCandles.length,
+        candles: tickCandles,
+        gaps: [],
+        hasMoreBefore: false,
       };
+      if (!isRangeQuery && tickCandles.length > 0) {
+        this.seriesCache.set(key, {
+          candles: tickResp.candles,
+          gaps: tickResp.gaps,
+          hasMoreBefore: tickResp.hasMoreBefore,
+          cachedAtMs: Date.now(),
+        });
+      }
+      return tickResp;
+    }
+
+    const isOptionContract = isOptionSymbolLike(params.symbol, identityKey);
+
+    if (isOptionContract) {
+      const isIndianOpt = isIndianOptionSymbol(params.symbol, identityKey);
+
+      // 1a. For Indian NSE/BSE options, try genuine FYERS historical OHLCV candles first when available
+      if (isIndianOpt && window.insiderview?.candles) {
+        try {
+          const realOptResp = await window.insiderview.candles.get({
+            instrumentId: identityKey.startsWith('FYERS:OPTIONS:') ? identityKey : undefined,
+            symbol: params.symbol,
+            timeframe: params.timeframe,
+            limit: params.limit ?? 350,
+            startTimeMs: params.startTimeMs,
+            endTimeMs: params.endTimeMs,
+            forceRefresh: params.forceRefresh,
+          });
+          if (realOptResp?.candles && realOptResp.candles.length >= 3) {
+            if (!isRangeQuery && !params.bypassCache) {
+              this.seriesCache.set(key, {
+                candles: realOptResp.candles,
+                gaps: realOptResp.gaps ?? [],
+                hasMoreBefore: Boolean(realOptResp.hasMoreBefore),
+                coverage: realOptResp.coverage,
+                cachedAtMs: Date.now(),
+              });
+            }
+            return realOptResp;
+          }
+        } catch (err) {
+          console.warn('[OptionsCandles] FYERS option history fallback:', err);
+        }
+      }
+
+      // 1b. For Crypto options, attempt to fetch genuine real historical option candles from Deribit public API
+      if (!isIndianOpt) {
+        try {
+          const deribitCandles = await this.fetchDeribitOptionCandles(params.symbol, params.timeframe, params.limit ?? 350);
+          if (deribitCandles && deribitCandles.length > 0) {
+            const optResp = {
+              instrumentId: identityKey,
+              symbol: params.symbol.toUpperCase(),
+              timeframe: params.timeframe,
+              count: deribitCandles.length,
+              candles: deribitCandles as any,
+              gaps: [],
+              hasMoreBefore: false,
+            };
+            if (!isRangeQuery && !params.bypassCache) {
+              this.seriesCache.set(key, {
+                candles: optResp.candles,
+                gaps: optResp.gaps,
+                hasMoreBefore: optResp.hasMoreBefore,
+                cachedAtMs: Date.now(),
+              });
+            }
+            return optResp;
+          }
+        } catch (err) {
+          console.warn('[OptionsCandles] Deribit fetch fallback:', err);
+        }
+      }
+
+      // 2. Derive analytical Black-Scholes option premium candles from real underlying spot bars
+      const parsed = parseOptionContract(params.symbol);
+      let underlyingCandles: any[] | undefined = undefined;
+
+      if (window.insiderview?.candles) {
+        try {
+          const candidateSymbols = isIndianOpt
+            ? Array.from(
+                new Set(
+                  [
+                    parsed.underlyingLookupSymbol,
+                    parsed.underlying === 'NIFTY' ? 'NIFTY 50' : null,
+                    parsed.underlying,
+                  ].filter(Boolean) as string[],
+                ),
+              )
+            : ([
+                parsed.underlyingLookupSymbol,
+                parsed.underlying === 'XAUT' ? 'XAUUSDT' : null,
+                parsed.underlying === 'XAUT' ? 'XAUUSD' : null,
+                parsed.underlying === 'XAUT' ? 'XAUTUSDT' : null,
+                `${parsed.underlying}USDT`,
+                parsed.underlying,
+              ].filter(Boolean) as string[]);
+
+          for (const sym of candidateSymbols) {
+            const uResp = await window.insiderview.candles.get({
+              symbol: sym,
+              timeframe: params.timeframe,
+              limit: params.limit ?? 350,
+              startTimeMs: params.startTimeMs,
+              endTimeMs: params.endTimeMs,
+            });
+            if (uResp?.candles && uResp.candles.length > 0) {
+              underlyingCandles = uResp.candles;
+              break;
+            }
+          }
+
+          if (!underlyingCandles || underlyingCandles.length === 0) {
+            const tfMsMap: Record<string, number> = {
+              '2h': 7200000,
+              '4h': 14400000,
+              '6h': 21600000,
+              '8h': 28800000,
+              '12h': 43200000,
+              '1d': 86400000,
+              '1D': 86400000,
+            };
+            const targetMs = tfMsMap[params.timeframe];
+            if (targetMs) {
+              for (const sym of candidateSymbols) {
+                const u1h = await window.insiderview.candles.get({
+                  symbol: sym,
+                  timeframe: '1h',
+                  limit: 1000,
+                });
+                if (u1h?.candles && u1h.candles.length > 0) {
+                  const groups = new Map<number, any[]>();
+                  for (const c of u1h.candles) {
+                    const bucket = Math.floor(c.openTimeMs / targetMs) * targetMs;
+                    const arr = groups.get(bucket) || [];
+                    arr.push(c);
+                    groups.set(bucket, arr);
+                  }
+                  const agg = [];
+                  for (const [openTimeMs, list] of groups.entries()) {
+                    list.sort((a, b) => a.openTimeMs - b.openTimeMs);
+                    let hi = -Infinity;
+                    let lo = Infinity;
+                    let volSum = 0;
+                    for (let li = 0; li < list.length; li++) {
+                      const item = list[li];
+                      if (item.high > hi) hi = item.high;
+                      if (item.low < lo) lo = item.low;
+                      volSum += item.volume || 0;
+                    }
+                    agg.push({
+                      openTimeMs,
+                      open: list[0].open,
+                      high: hi,
+                      low: lo,
+                      close: list[list.length - 1].close,
+                      volume: volSum,
+                    });
+                  }
+                  underlyingCandles = agg.sort((a, b) => a.openTimeMs - b.openTimeMs);
+                  if (underlyingCandles.length > 0) break;
+                }
+              }
+            }
+          }
+        } catch {
+          // Fallback to deterministic continuous diffusion
+        }
+      }
+
+      const snapshots = useAppStore.getState().tickerSnapshots;
+      const optSnap =
+        snapshots[identityKey] ||
+        snapshots[params.symbol] ||
+        snapshots[params.symbol.toUpperCase()] ||
+        snapshots[`OPTION:${params.symbol.toUpperCase()}`];
+      const cachedMeta = getOptionStrikeMeta(params.symbol);
+      const baseLtp = optSnap?.lastPrice ?? cachedMeta?.ltp;
+      const strikeIv = getOptionStrikeIv(params.symbol);
+
+      const optionCandles = generateOptionCandles({
+        symbol: params.symbol,
+        timeframe: params.timeframe,
+        limit: params.limit,
+        basePrice: baseLtp,
+        iv: strikeIv,
+        underlyingCandles,
+      });
+
+      const optResp = {
+        instrumentId: identityKey,
+        symbol: params.symbol.toUpperCase(),
+        timeframe: params.timeframe,
+        count: optionCandles.length,
+        candles: optionCandles as any,
+        gaps: [],
+        hasMoreBefore: false,
+      };
+
+      if (!isRangeQuery && !params.bypassCache) {
+        this.seriesCache.set(key, {
+          candles: optResp.candles,
+          gaps: optResp.gaps,
+          hasMoreBefore: optResp.hasMoreBefore,
+          cachedAtMs: Date.now(),
+        });
+      }
+      return optResp;
     }
 
     if (!window.insiderview?.candles) {
@@ -364,7 +647,12 @@ export class BackendCommunicationClient {
 
     const resp = await window.insiderview.candles.get(reqPayload);
 
-    if (!isRangeQuery) {
+    if (
+      isChartSeriesQuery &&
+      Array.isArray(resp.candles) &&
+      resp.candles.length > 0 &&
+      isCandleSeriesContinuous(resp.candles, params.timeframe, identityKey)
+    ) {
       if (this.seriesCache.size >= this.maxCachedSeries) {
         const oldestKey = this.seriesCache.keys().next().value;
         if (oldestKey) {
@@ -385,21 +673,25 @@ export class BackendCommunicationClient {
   }
 
   public async loadChartSettings(): Promise<ChartSettings> {
+    const fallback: ChartSettings = {
+      ...DEFAULT_CHART_SETTINGS,
+      tradingShowBuySellButtons: useAppStore.getState().chartSettings.tradingShowBuySellButtons,
+    };
     if (!window.insiderview?.settings) {
-      return { ...DEFAULT_CHART_SETTINGS };
+      return fallback;
     }
     try {
       const resp = await window.insiderview.settings.get('chart_settings');
       if (resp && resp.value && typeof resp.value === 'object') {
         return sanitizeChartSettings(
           resp.value as Partial<Record<keyof ChartSettings, unknown>>,
-          DEFAULT_CHART_SETTINGS,
+          fallback,
         );
       }
     } catch {
       // Fallback to default settings if backend is unreachable
     }
-    return { ...DEFAULT_CHART_SETTINGS };
+    return fallback;
   }
 
   public async saveChartSettings(settings?: ChartSettings): Promise<boolean> {
@@ -436,6 +728,10 @@ export class BackendCommunicationClient {
   }
 
   public async loadWorkspaceLayout(): Promise<WorkspaceLayoutSettings> {
+    const fallback: WorkspaceLayoutSettings = {
+      ...DEFAULT_WORKSPACE_LAYOUT,
+      paperBuySellWidgetOpen: useAppStore.getState().isPaperBuySellWidgetOpen,
+    };
     if (window.insiderview?.settings) {
       try {
         const resp = await window.insiderview.settings.get('workspace_layout');
@@ -447,14 +743,14 @@ export class BackendCommunicationClient {
         ) {
           return sanitizeWorkspaceLayout(
             resp.value as Partial<Record<keyof WorkspaceLayoutSettings, unknown>>,
-            DEFAULT_WORKSPACE_LAYOUT,
+            fallback,
           );
         }
       } catch {
         // Fallback cleanly to default workspace layout
       }
     }
-    return { ...DEFAULT_WORKSPACE_LAYOUT };
+    return fallback;
   }
 
   public async saveWorkspaceLayout(layout?: WorkspaceLayoutSettings): Promise<boolean> {
@@ -568,6 +864,8 @@ export class BackendCommunicationClient {
       footprintSettings: s.footprintSettings,
       chartVisibleLogicalRange: s.chartVisibleLogicalRange,
       savedLogicalRanges: s.savedLogicalRanges,
+      activeWorkspace: s.activeWorkspace,
+      scannerPreferences: s.scannerPreferences,
     };
   }
 
@@ -943,6 +1241,227 @@ export class BackendCommunicationClient {
     return window.insiderview.timesales.get(params);
   }
 
+  public async fetchHeatmapSnapshots(params: {
+    instrumentId?: string;
+    symbol: string;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    priceStep?: number;
+    limit?: number;
+  }): Promise<HeatmapViewResponse> {
+    const fallbackId = (params.instrumentId || params.symbol).trim().toUpperCase();
+    if (!window.insiderview?.heatmap) {
+      // Direct HTTP fallback if IPC bridge not available in browser/test mode
+      try {
+        const port = useAppStore.getState().backendStatus?.port || 64359;
+        const query = new URLSearchParams({
+          symbol: params.symbol,
+          limit: String(params.limit ?? 600),
+        });
+        if (params.instrumentId) query.set('instrumentId', params.instrumentId);
+        if (params.startTimeMs) query.set('startTimeMs', String(params.startTimeMs));
+        if (params.endTimeMs) query.set('endTimeMs', String(params.endTimeMs));
+        if (params.priceStep) query.set('priceStep', String(params.priceStep));
+        const res = await fetch(`http://127.0.0.1:${port}/api/v1/heatmap?${query.toString()}`);
+        if (res.ok) {
+          return await res.json();
+        }
+      } catch {
+        // Fallback
+      }
+      return {
+        instrumentId: fallbackId,
+        symbol: params.symbol.toUpperCase(),
+        provider: 'UNAVAILABLE',
+        productType: 'SPOT',
+        available: false,
+        reason: 'Heatmap IPC bridge is unavailable.',
+        priceStep: params.priceStep ?? 0,
+        maxObservedQty: 0,
+        captureRange: { earliestMs: null, latestMs: null, snapshotCount: 0 },
+        gaps: [],
+        columns: [],
+        methodologyNote: 'Heatmap bridge unavailable in this runtime context.',
+      };
+    }
+    return window.insiderview.heatmap.get(params);
+  }
+
+  public async fetchDeribitOptionCandles(symbol: string, timeframe: string, limit = 350): Promise<CanonicalCandle[] | null> {
+    try {
+      const resolutionMap: Record<string, string> = {
+        '1m': '1',
+        '3m': '3',
+        '5m': '5',
+        '15m': '15',
+        '30m': '30',
+        '1h': '60',
+        '2h': '120',
+        '4h': '240',
+        '12h': '720',
+        '1d': '1D',
+      };
+      const resolution = resolutionMap[timeframe] || '1';
+      const cleanSym = symbol.replace(/^OPTION:/, '');
+      const parsed = parseOptionContract(cleanSym);
+      const instName = cleanSym;
+      const now = Date.now();
+      const intervalMs = timeframe === '1d' ? 86400000 : (timeframe === '1h' ? 3600000 : (timeframe === '15m' ? 900000 : 60000));
+      const spanMs = (limit || 350) * intervalMs;
+      const startMs = now - spanMs;
+
+      const url = `https://www.deribit.com/api/v2/public/get_tradingview_chart_data?instrument_name=${encodeURIComponent(instName)}&start_timestamp=${startMs}&end_timestamp=${now}&resolution=${resolution}`;
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const data = await res.json();
+      const result = data?.result;
+      if (result && result.status === 'ok' && Array.isArray(result.ticks) && result.ticks.length > 0) {
+        const isUsdc = instName.includes('_USDC');
+        const und = (parsed.underlying || 'BTC').toUpperCase().replace(/USDT|USD/g, '');
+        const storeSnap = useAppStore.getState().tickerSnapshots;
+
+        // 1. Check if we have an authoritative option LTP from cached metadata or store
+        const cachedMeta = getOptionStrikeMeta(cleanSym) || getOptionStrikeMeta(symbol);
+        const optLtpFromStore = storeSnap[symbol]?.lastPrice || storeSnap[`OPTION:${symbol}`]?.lastPrice || storeSnap[cleanSym]?.lastPrice;
+        const targetOptionLtp = (cachedMeta?.ltp && cachedMeta.ltp > 0) ? cachedMeta.ltp : (optLtpFromStore && optLtpFromStore > 0) ? optLtpFromStore : undefined;
+
+        // 2. Resolve underlying spot price accurately across all exchange formats
+        const spotCandidates = [
+          storeSnap[`COINDCX:SPOT:${und}USDT`]?.lastPrice,
+          storeSnap[`COINDCX:FUTURES:B-${und}_USDT`]?.lastPrice,
+          storeSnap[`BINANCE:SPOT:${und}USDT`]?.lastPrice,
+          storeSnap[`BINANCE:FUTURES:${und}USDT`]?.lastPrice,
+          storeSnap[`${und}USDT`]?.lastPrice,
+          storeSnap[`B-${und}_USDT`]?.lastPrice,
+          storeSnap[`${und}_USDT`]?.lastPrice,
+          storeSnap[und]?.lastPrice,
+        ];
+        let liveSpot = spotCandidates.find((p) => typeof p === 'number' && p > 0);
+
+        if (!liveSpot) {
+          for (const [k, v] of Object.entries(storeSnap)) {
+            if ((k.includes(und) || k.includes(`${und}USDT`)) && v?.lastPrice && v.lastPrice > 0) {
+              if (!k.includes('-C') && !k.includes('-P') && !k.startsWith('OPTION:')) {
+                liveSpot = v.lastPrice;
+                break;
+              }
+            }
+          }
+        }
+
+        const fallbackSpot = und === 'ETH' ? 3100 : (und === 'SOL' ? 140 : 61500);
+        const spotToUse = liveSpot && liveSpot > 0 ? liveSpot : fallbackSpot;
+
+        // If Deribit gives coin price (BTC), multiplier converts BTC price to USD.
+        // If targetOptionLtp is known from Option Chain, anchor multiplier directly to targetOptionLtp!
+        const lastRawCoin = result.close && result.close.length > 0 ? result.close[result.close.length - 1] : 0;
+        let multiplier = isUsdc ? 1.0 : spotToUse;
+        if (!isUsdc && targetOptionLtp && lastRawCoin > 0) {
+          multiplier = targetOptionLtp / lastRawCoin;
+        }
+
+        const candles: CanonicalCandle[] = [];
+        for (let i = 0; i < result.ticks.length; i++) {
+          const o = Number((result.open[i] * multiplier).toFixed(2));
+          const h = Number((result.high[i] * multiplier).toFixed(2));
+          const l = Number((result.low[i] * multiplier).toFixed(2));
+          const c = Number((result.close[i] * multiplier).toFixed(2));
+          const v = Number((result.volume[i] ?? 0).toFixed(4));
+          candles.push({
+            instrumentId: `OPTION:${symbol}`,
+            symbol: symbol,
+            timeframe: timeframe as any,
+            openTimeMs: result.ticks[i],
+            open: o,
+            high: Math.max(o, c, h),
+            low: Math.max(0.01, Math.min(o, c, l)),
+            close: c,
+            volume: v,
+            isComplete: true,
+            source: 'DERIBIT_PUBLIC_API',
+            ingestedAt: new Date(result.ticks[i]).toISOString(),
+          });
+        }
+
+        // Guarantee that latest candle close exactly matches targetOptionLtp
+        if (targetOptionLtp && targetOptionLtp > 0 && candles.length > 0) {
+          const lastCandle = candles[candles.length - 1];
+          lastCandle.close = Number(targetOptionLtp.toFixed(2));
+          lastCandle.high = Math.max(lastCandle.high, lastCandle.close);
+          lastCandle.low = Math.max(0.01, Math.min(lastCandle.low, lastCandle.close));
+        }
+
+        return candles;
+      }
+    } catch {
+      // Deribit public API offline or symbol not on Deribit
+    }
+    return null;
+  }
+
+  public syncOptionChainStrikesToStore(chain: OptionChainSnapshot): void {
+    if (!chain?.strikes || chain.strikes.length === 0) return;
+    const batch: Record<string, InstrumentTickerSnapshot> = {};
+    const now = chain.updatedAtMs || Date.now();
+    for (const row of chain.strikes) {
+      if (row.call && row.call.symbol && row.call.ltp > 0) {
+        const snap: InstrumentTickerSnapshot = {
+          instrumentId: row.call.symbol,
+          lastPrice: row.call.ltp,
+          changeAbs: 0,
+          changePercent: 0,
+          volume: row.call.volume || 0,
+          isPartial: false,
+          updatedAtMs: now,
+        };
+        batch[row.call.symbol] = snap;
+        batch[`OPTION:${row.call.symbol}`] = { ...snap, instrumentId: `OPTION:${row.call.symbol}` };
+        recordOptionStrikeMeta(row.call.symbol, row.call.iv || 50, row.call.ltp);
+      }
+      if (row.put && row.put.symbol && row.put.ltp > 0) {
+        const snap: InstrumentTickerSnapshot = {
+          instrumentId: row.put.symbol,
+          lastPrice: row.put.ltp,
+          changeAbs: 0,
+          changePercent: 0,
+          volume: row.put.volume || 0,
+          isPartial: false,
+          updatedAtMs: now,
+        };
+        batch[row.put.symbol] = snap;
+        batch[`OPTION:${row.put.symbol}`] = { ...snap, instrumentId: `OPTION:${row.put.symbol}` };
+        recordOptionStrikeMeta(row.put.symbol, row.put.iv || 50, row.put.ltp);
+      }
+    }
+
+    // Bridge active FYERS NSE option chart symbol (e.g. NIFTY26D0125700CE) to matching chain strike quote
+    const activeSym = (useAppStore.getState().selectedSymbol || '').trim().toUpperCase();
+    const activeInstId = useAppStore.getState().selectedInstrumentId || '';
+    if (activeSym && isOptionSymbolLike(activeSym, activeInstId)) {
+      const activeMeta = getOptionStrikeMeta(activeSym);
+      if (activeMeta?.ltp && activeMeta.ltp > 0) {
+        batch[activeSym] = {
+          instrumentId: activeInstId || activeSym,
+          lastPrice: activeMeta.ltp,
+          changeAbs: 0,
+          changePercent: 0,
+          volume: 0,
+          isPartial: false,
+          updatedAtMs: now,
+        };
+        if (activeInstId) {
+          batch[activeInstId] = batch[activeSym];
+        }
+      }
+    }
+
+    queueMicrotask(() => {
+      const store = useAppStore.getState();
+      store.setBatchTickerSnapshots(batch);
+      store.syncPaperOptionsFromChain?.(chain);
+    });
+  }
+
   public async fetchOptionChain(params: {
     underlying?: string;
     provider?: string;
@@ -950,13 +1469,17 @@ export class BackendCommunicationClient {
     spotPrice?: number;
     spot_price?: number;
   }): Promise<OptionChainSnapshot> {
-    const underlying = (params.underlying || 'BTC').toUpperCase().replace('USDT', '').replace('USD', '');
-    const provider = (params.provider || 'BINANCE').toUpperCase();
+    const underlying = (params.underlying || 'BTC').toUpperCase().replace(/(?:USDT|USD)$/i, '');
+    let provider = (params.provider || 'DERIBIT').toUpperCase();
+    if (provider === 'BINANCE') {
+      provider = 'DERIBIT';
+    }
     const passedSpot = params.spotPrice ?? params.spot_price;
 
+    let result: OptionChainSnapshot | null = null;
     if (window.insiderview?.options?.chain) {
       try {
-        return await window.insiderview.options.chain({
+        result = await window.insiderview.options.chain({
           ...params,
           underlying,
           provider,
@@ -966,19 +1489,26 @@ export class BackendCommunicationClient {
       }
     }
 
-    const port = useAppStore.getState().backendStatus?.port || 64359;
-    try {
-      const query = new URLSearchParams({ underlying, provider });
-      if (params.expiry) query.set('expiry', params.expiry);
-      if (typeof passedSpot === 'number' && Number.isFinite(passedSpot)) {
-        query.set('spot_price', String(passedSpot));
+    if (!result) {
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      try {
+        const query = new URLSearchParams({ underlying, provider });
+        if (params.expiry) query.set('expiry', params.expiry);
+        if (typeof passedSpot === 'number' && Number.isFinite(passedSpot)) {
+          query.set('spot_price', String(passedSpot));
+        }
+        const res = await fetch(`http://127.0.0.1:${port}/api/v1/options/chain?${query.toString()}`);
+        if (res.ok) {
+          result = await res.json();
+        }
+      } catch {
+        // IPC and HTTP both failed or unavailable
       }
-      const res = await fetch(`http://127.0.0.1:${port}/api/v1/options/chain?${query.toString()}`);
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch {
-      // IPC and HTTP both failed or unavailable
+    }
+
+    if (result) {
+      this.syncOptionChainStrikesToStore(result);
+      return result;
     }
 
     const spot = typeof passedSpot === 'number' && passedSpot > 0 ? passedSpot : 0;
@@ -1006,13 +1536,600 @@ export class BackendCommunicationClient {
     };
   }
 
+  public async fetchNseTopMovers(params?: {
+    universe?: string;
+    limit?: number;
+  }): Promise<import('../types/market').NseTopMoversResponse> {
+    const universe = params?.universe || 'NIFTY';
+    const limit = params?.limit ?? 10;
+    try {
+      if (window.insiderview?.scanner?.nseMovers) {
+        return await window.insiderview.scanner.nseMovers({ universe, limit });
+      }
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      const query = new URLSearchParams({
+        universe,
+        limit: String(limit),
+      });
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/nse-movers?${query.toString()}`);
+      if (res.ok) {
+        return await res.json();
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchNseTopMovers error:', err);
+    }
+    return {
+      universe,
+      limit,
+      gainers: [],
+      losers: [],
+      status: 'UNAVAILABLE',
+      source: 'NSE_PUBLIC_LIVE',
+      updatedAtMs: Date.now(),
+      error: 'Unable to fetch NSE Top 10 Gainers & Losers right now.',
+    };
+  }
+
+  public async fetchOptionWallScan(params?: {
+    market?: 'ALL' | 'NSE' | 'CRYPTO';
+    thresholdPct?: number;
+    wallFilter?: string;
+  }): Promise<import('../types/market').OptionWallScanResponse> {
+    const market = (params?.market || 'ALL') as 'ALL' | 'NSE' | 'CRYPTO';
+    const thresholdPct = Math.max(0.1, Math.min(15.0, Number(params?.thresholdPct ?? 1.0) || 1.0));
+    const wallFilter = (params?.wallFilter || 'ALL').toUpperCase();
+    try {
+      if (window.insiderview?.scanner?.optionWalls) {
+        return await window.insiderview.scanner.optionWalls({ market, thresholdPct, wallFilter });
+      }
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      const query = new URLSearchParams({
+        market,
+        thresholdPct: String(thresholdPct),
+        wallFilter,
+      });
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/option-walls?${query.toString()}`);
+      if (res.ok) {
+        return await res.json();
+      }
+    } catch {
+      // Fall back to existing options:chain IPC when Electron main / backend hasn't been restarted yet
+    }
+
+    try {
+      const nseUniverse = [
+        'NIFTY',
+        'BANKNIFTY',
+        'FINNIFTY',
+        'MIDCPNIFTY',
+        'RELIANCE',
+        'TCS',
+        'HDFCBANK',
+        'ICICIBANK',
+        'INFY',
+        'SBIN',
+      ];
+      const cryptoUniverse = ['BTC', 'ETH', 'SOL'];
+      const targets: Array<{ sym: string; provider: 'NSE' | 'DERIBIT'; mkt: 'NSE' | 'CRYPTO' }> = [];
+      if (market === 'ALL' || market === 'NSE') {
+        for (const sym of nseUniverse) targets.push({ sym, provider: 'NSE', mkt: 'NSE' });
+      }
+      if (market === 'ALL' || market === 'CRYPTO') {
+        for (const sym of cryptoUniverse) targets.push({ sym, provider: 'DERIBIT', mkt: 'CRYPTO' });
+      }
+
+      const settled: Array<import('../types/market').OptionWallScanItem> = [];
+      for (let i = 0; i < targets.length; i += 4) {
+        const chunk = targets.slice(i, i + 4);
+        const chains = await Promise.all(
+          chunk.map(async (t) => {
+            try {
+              const chain = await this.fetchOptionChain({
+                underlying: t.sym,
+                provider: t.provider,
+              });
+              return { target: t, chain };
+            } catch {
+              return null;
+            }
+          }),
+        );
+        for (const entry of chains) {
+          if (!entry?.chain || entry.chain.status === 'UNAVAILABLE') continue;
+          const { chain, target } = entry;
+          const spot = Number(chain.spotPrice);
+          if (!Number.isFinite(spot) || spot <= 0) continue;
+
+          const wallDefs: Array<{
+            type: import('../types/market').OptionWallType;
+            label: string;
+            strike: number | null | undefined;
+          }> = [
+            { type: 'OI_SUPPORT', label: 'OI Support', strike: chain.putGammaWallStrike },
+            { type: 'OI_RESISTANCE', label: 'OI Resistance', strike: chain.callGammaWallStrike },
+            { type: 'GEX_PUT_WALL', label: 'GEX Put Wall', strike: chain.putGexWallStrike },
+            { type: 'GEX_CALL_WALL', label: 'GEX Call Wall', strike: chain.callGexWallStrike },
+          ];
+          const allWalls: import('../types/market').OptionWallMatch[] = [];
+          for (const w of wallDefs) {
+            if (typeof w.strike === 'number' && Number.isFinite(w.strike) && w.strike > 0) {
+              const distPct = Math.abs(w.strike - spot) / spot * 100;
+              allWalls.push({
+                type: w.type,
+                label: w.label,
+                strike: Number(w.strike.toFixed(2)),
+                distancePct: Number(distPct.toFixed(3)),
+                signedDistancePct: Number((((w.strike - spot) / spot) * 100).toFixed(3)),
+              });
+            }
+          }
+          if (allWalls.length === 0) continue;
+          allWalls.sort((a, b) => a.distancePct - b.distancePct);
+          const matchedWalls = allWalls.filter((w) => w.distancePct <= thresholdPct);
+          const focusWall =
+            wallFilter !== 'ALL'
+              ? allWalls.find((w) => w.type === wallFilter) ?? allWalls[0]
+              : allWalls[0];
+          const proximityStatus: 'AT_WALL' | 'NEAR_WALL' | 'WATCH' =
+            focusWall.distancePct <= 0.35
+              ? 'AT_WALL'
+              : focusWall.distancePct <= thresholdPct
+                ? 'NEAR_WALL'
+                : 'WATCH';
+          settled.push({
+            underlying: chain.underlying || target.sym,
+            market: target.mkt,
+            provider: chain.provider || target.provider,
+            spotPrice: Number(spot.toFixed(2)),
+            spotChange24hPct: Number((chain.spotChange24hPct || 0).toFixed(2)),
+            selectedExpiry: chain.selectedExpiry || '',
+            dte: chain.dte,
+            pcrRatio: Number((chain.pcrRatio || 0).toFixed(2)),
+            maxPainStrike: chain.maxPainStrike,
+            oiSupportStrike: chain.putGammaWallStrike ?? null,
+            oiResistanceStrike: chain.callGammaWallStrike ?? null,
+            gexPutWallStrike: chain.putGexWallStrike ?? null,
+            gexCallWallStrike: chain.callGexWallStrike ?? null,
+            netGexUsd: Number(chain.netGexUsd || 0),
+            nearestWallType: focusWall.type,
+            nearestWallLabel: focusWall.label,
+            nearestWallStrike: focusWall.strike,
+            nearestDistancePct: focusWall.distancePct,
+            proximityStatus,
+            matchedWalls:
+              wallFilter !== 'ALL'
+                ? matchedWalls.filter((w) => w.type === wallFilter)
+                : matchedWalls,
+            allWalls,
+            dataProvenance: chain.dataProvenance || 'EXCHANGE_REAL',
+          });
+        }
+      }
+
+      settled.sort(
+        (a, b) =>
+          (a.proximityStatus !== 'WATCH' ? 0 : 1) - (b.proximityStatus !== 'WATCH' ? 0 : 1) ||
+          a.nearestDistancePct - b.nearestDistancePct,
+      );
+
+      if (settled.length > 0) {
+        return {
+          market,
+          wallFilter,
+          thresholdPct,
+          summary: {
+            scannedCount: settled.length,
+            matchedCount: settled.filter((r) => r.proximityStatus !== 'WATCH').length,
+            atOiSupport: settled.filter((r) => r.matchedWalls.some((w) => w.type === 'OI_SUPPORT')).length,
+            atOiResistance: settled.filter((r) => r.matchedWalls.some((w) => w.type === 'OI_RESISTANCE')).length,
+            atGexPutWall: settled.filter((r) => r.matchedWalls.some((w) => w.type === 'GEX_PUT_WALL')).length,
+            atGexCallWall: settled.filter((r) => r.matchedWalls.some((w) => w.type === 'GEX_CALL_WALL')).length,
+          },
+          results: settled,
+          updatedAtMs: Date.now(),
+        };
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchOptionWallScan fallback error:', err);
+    }
+
+    return {
+      market,
+      wallFilter,
+      thresholdPct,
+      summary: {
+        scannedCount: 0,
+        matchedCount: 0,
+        atOiSupport: 0,
+        atOiResistance: 0,
+        atGexPutWall: 0,
+        atGexCallWall: 0,
+      },
+      results: [],
+      updatedAtMs: Date.now(),
+      error: 'Unable to scan NSE & Crypto option chain walls right now.',
+    };
+  }
+
+  public async fetchFiiDiiFlow(params?: {
+    days?: number;
+    refresh?: boolean;
+  }): Promise<import('../types/market').FiiDiiFlowResponse> {
+    const days = Math.max(5, Math.min(60, Math.round(Number(params?.days ?? 15) || 15)));
+    const refresh = Boolean(params?.refresh);
+    try {
+      if (window.insiderview?.scanner?.fiiDii) {
+        return await window.insiderview.scanner.fiiDii({ days, refresh });
+      }
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      const query = new URLSearchParams({
+        days: String(days),
+        refresh: refresh ? 'true' : 'false',
+      });
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/fii-dii?${query.toString()}`);
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').FiiDiiFlowResponse;
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchFiiDiiFlow failed:', err);
+    }
+    return {
+      days,
+      latestCashDate: null,
+      latestFnoDate: null,
+      latestCash: null,
+      latestParticipants: [],
+      summary: {
+        cashSessionCount: 0,
+        fnoSessionCount: 0,
+        fiiIdxFutLongPct: 0,
+        fiiIdxFutBias: 'NEUTRAL',
+        fiiIdxFutNet: 0,
+        fiiIdxFutNetChange: 0,
+        diiIdxFutNet: 0,
+        clientIdxFutLongPct: 0,
+        fii5dCashNetCr: 0,
+        dii5dCashNetCr: 0,
+      },
+      history: [],
+      dataProvenance: 'EXCHANGE_REAL',
+      statusReason: 'Unable to reach NSE FII/DII data service right now.',
+      updatedAtMs: Date.now(),
+    };
+  }
+
+  public async fetchSectorRotation(params?: {
+    timeframe?: '1D' | '1W' | '1M';
+    refresh?: boolean;
+  }): Promise<import('../types/market').SectorRotationResponse> {
+    const tf = params?.timeframe || '1D';
+    const timeframe: '1D' | '1W' | '1M' = tf === '1W' || tf === '1M' ? tf : '1D';
+    const refresh = Boolean(params?.refresh);
+    try {
+      if (window.insiderview?.scanner?.sectorRotation) {
+        return await window.insiderview.scanner.sectorRotation({ timeframe, refresh });
+      }
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      const query = new URLSearchParams({
+        timeframe,
+        refresh: refresh ? 'true' : 'false',
+      });
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/v1/scanner/sector-rotation?${query.toString()}`,
+      );
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').SectorRotationResponse;
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchSectorRotation failed:', err);
+    }
+    return {
+      timeframe,
+      benchmark: {
+        index: 'NIFTY 50',
+        last: 0,
+        pct1d: 0,
+        pct1w: 0,
+        pct1m: 0,
+        pct1y: 0,
+        advances: 0,
+        declines: 0,
+      },
+      summary: {
+        totalSectors: 0,
+        inflowCount: 0,
+        outflowCount: 0,
+        topInflowSector: null,
+        topOutflowSector: null,
+      },
+      sectors: [],
+      dataProvenance: 'EXCHANGE_REAL',
+      statusReason: 'Unable to reach NSE Sector Rotation service right now.',
+      updatedAtMs: Date.now(),
+    };
+  }
+
+  public async fetchFoBuildupScan(params?: {
+    horizon?: '1D' | '5D';
+    bucketFilter?: string;
+    scope?: string;
+    refresh?: boolean;
+  }): Promise<import('../types/market').FoBuildupScanResponse> {
+    const horizon: '1D' | '5D' = params?.horizon === '5D' ? '5D' : '1D';
+    const bucketFilter = (params?.bucketFilter || 'ALL').toUpperCase();
+    const scope = (params?.scope || 'ALL').toUpperCase();
+    const refresh = Boolean(params?.refresh);
+    try {
+      if (window.insiderview?.scanner?.foBuildup) {
+        return await window.insiderview.scanner.foBuildup({
+          horizon,
+          bucketFilter,
+          scope,
+          refresh,
+        });
+      }
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      const query = new URLSearchParams({
+        horizon,
+        bucketFilter,
+        scope,
+        refresh: refresh ? 'true' : 'false',
+      });
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/v1/scanner/fo-buildup?${query.toString()}`,
+      );
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').FoBuildupScanResponse;
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchFoBuildupScan failed:', err);
+    }
+    return {
+      horizon,
+      bucketFilter,
+      scope,
+      tradeDate: null,
+      baseDate: null,
+      summary: {
+        totalCount: 0,
+        longBuildupCount: 0,
+        shortCoveringCount: 0,
+        shortBuildupCount: 0,
+        longUnwindingCount: 0,
+      },
+      items: [],
+      dataProvenance: 'EXCHANGE_REAL',
+      statusReason: 'Unable to reach NSE F&O Buildup service right now.',
+      updatedAtMs: Date.now(),
+    };
+  }
+
+  public async fetchDeliveryScan(params?: {
+    universe?: 'FO' | 'ALL';
+    minDelivPct?: number;
+    minVolRatio?: number;
+    signalFilter?: string;
+    refresh?: boolean;
+  }): Promise<import('../types/market').DeliveryScanResponse> {
+    const universe: 'FO' | 'ALL' = params?.universe === 'ALL' ? 'ALL' : 'FO';
+    const minDelivPct = Math.max(10, Math.min(99, Number(params?.minDelivPct ?? 50) || 50));
+    const minVolRatio = Math.max(0.1, Math.min(20, Number(params?.minVolRatio ?? 1.0) || 1.0));
+    const signalFilter = (params?.signalFilter || 'ALL').toUpperCase();
+    const refresh = Boolean(params?.refresh);
+    try {
+      if (window.insiderview?.scanner?.delivery) {
+        return await window.insiderview.scanner.delivery({
+          universe,
+          minDelivPct,
+          minVolRatio,
+          signalFilter,
+          refresh,
+        });
+      }
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      const query = new URLSearchParams({
+        universe,
+        minDelivPct: String(minDelivPct),
+        minVolRatio: String(minVolRatio),
+        signalFilter,
+        refresh: refresh ? 'true' : 'false',
+      });
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/v1/scanner/delivery?${query.toString()}`,
+      );
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').DeliveryScanResponse;
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchDeliveryScan failed:', err);
+    }
+    return {
+      universe,
+      minDelivPct,
+      minVolRatio,
+      signalFilter,
+      tradeDate: null,
+      baselineDays: 0,
+      summary: {
+        scannedCount: 0,
+        matchedCount: 0,
+        strongAccumulationCount: 0,
+        highDeliveryCount: 0,
+        distributionCount: 0,
+        avgDelivPct: 0,
+      },
+      items: [],
+      dataProvenance: 'EXCHANGE_REAL',
+      statusReason: 'Unable to reach NSE Delivery scanner service right now.',
+      updatedAtMs: Date.now(),
+    };
+  }
+
+  public async fetchFoBanMwpl(params?: {
+    viewFilter?: import('../types/market').FoBanViewFilter;
+    sortBy?: import('../types/market').FoBanSortBy;
+    refresh?: boolean;
+  }): Promise<import('../types/market').FoBanMwplResponse> {
+    const viewFilter = params?.viewFilter || 'ALL_WATCHLIST';
+    const sortBy: import('../types/market').FoBanSortBy =
+      params?.sortBy === 'OI_SPURT' ? 'OI_SPURT' : 'MWPL_PCT';
+    const refresh = Boolean(params?.refresh);
+    try {
+      if (window.insiderview?.scanner?.foBan) {
+        return await window.insiderview.scanner.foBan({
+          viewFilter,
+          sortBy,
+          refresh,
+        });
+      }
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      const query = new URLSearchParams({
+        viewFilter,
+        sortBy,
+        refresh: refresh ? 'true' : 'false',
+      });
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/v1/scanner/fo-ban?${query.toString()}`,
+      );
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').FoBanMwplResponse;
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchFoBanMwpl failed:', err);
+    }
+    return {
+      viewFilter,
+      sortBy,
+      banTradeDate: null,
+      mwplDate: null,
+      bannedSymbols: [],
+      summary: {
+        totalScripts: 0,
+        bannedCount: 0,
+        possibleEntrantCount: 0,
+        nearBanExitCount: 0,
+        oiSpurtsCount: 0,
+        topSpurtSymbol: null,
+        topSpurtPct: 0,
+      },
+      items: [],
+      dataProvenance: 'EXCHANGE_REAL',
+      statusReason: 'Unable to reach NSE F&O Ban & MWPL service right now.',
+      updatedAtMs: Date.now(),
+    };
+  }
+
+  public async fetchEventCalendar(params?: {
+    windowDays?: 7 | 15 | 30;
+    universe?: 'ALL' | 'FO';
+    categoryFilter?: import('../types/market').EventCalendarCategory;
+    refresh?: boolean;
+  }): Promise<import('../types/market').CorporateEventsResponse> {
+    const windowDays = params?.windowDays === 7 || params?.windowDays === 15 ? params.windowDays : 30;
+    const universe: 'ALL' | 'FO' = params?.universe === 'FO' ? 'FO' : 'ALL';
+    const categoryFilter = params?.categoryFilter || 'ALL';
+    const refresh = Boolean(params?.refresh);
+    try {
+      if (window.insiderview?.scanner?.events) {
+        return await window.insiderview.scanner.events({
+          windowDays,
+          universe,
+          categoryFilter,
+          refresh,
+        });
+      }
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      const query = new URLSearchParams({
+        windowDays: String(windowDays),
+        universe,
+        categoryFilter,
+        refresh: refresh ? 'true' : 'false',
+      });
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/v1/scanner/events?${query.toString()}`,
+      );
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').CorporateEventsResponse;
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchEventCalendar failed:', err);
+    }
+    return {
+      windowDays,
+      universe,
+      categoryFilter,
+      summary: {
+        totalCount: 0,
+        foCount: 0,
+        criticalCount: 0,
+        resultsCount: 0,
+        corpActionCount: 0,
+      },
+      items: [],
+      dataProvenance: 'EXCHANGE_REAL',
+      statusReason: 'Unable to reach NSE Event Calendar service right now.',
+      updatedAtMs: Date.now(),
+    };
+  }
+
+  public async fetchOrderflowScanner(params?: {
+    market?: 'CRYPTO' | 'NSE';
+    signalFilter?: import('../types/market').ScannerOrderflowPrefs['signalFilter'];
+    refresh?: boolean;
+  }): Promise<import('../types/market').OrderflowScannerResponse> {
+    const market = params?.market === 'NSE' ? 'NSE' : 'CRYPTO';
+    const signalFilter = params?.signalFilter || 'ALL';
+    const refresh = Boolean(params?.refresh);
+    try {
+      if (window.insiderview?.scanner?.orderflow) {
+        return await window.insiderview.scanner.orderflow({
+          market,
+          signalFilter,
+          refresh,
+        });
+      }
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      const query = new URLSearchParams({
+        market,
+        signalFilter,
+        refresh: String(refresh),
+      });
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/v1/scanner/orderflow?${query.toString()}`,
+      );
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').OrderflowScannerResponse;
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchOrderflowScanner failed:', err);
+    }
+    return {
+      market,
+      signalFilter,
+      updatedAt: new Date().toISOString(),
+      items: [],
+      summary: {
+        scannedCount: 0,
+        signalsCount: 0,
+        bullishCount: 0,
+        bearishCount: 0,
+        nseRecordedCandles: 0,
+        nseRecordedSymbols: 0,
+      },
+      status: 'EMPTY',
+    };
+  }
+
   public async fetchSupportedOptionsUnderlyings(provider?: string): Promise<{
     provider?: string;
     supportedUnderlyings: string[];
     allSupported: Record<string, string[]>;
     timestampMs: number;
   }> {
-    const prov = (provider || 'BINANCE').toUpperCase();
+    let prov = (provider || 'DERIBIT').toUpperCase();
+    if (prov === 'BINANCE') {
+      prov = 'DERIBIT';
+    }
     const port = useAppStore.getState().backendStatus?.port || 64359;
     try {
       const query = new URLSearchParams({ provider: prov });
@@ -1025,23 +2142,230 @@ export class BackendCommunicationClient {
     }
 
     const deribitUnderlyings = ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX', 'TRX', 'HYPE'];
-    const deltaUnderlyings = ['BTC', 'ETH', 'XAUT'];
+    const deltaUnderlyings = ['BTC', 'ETH', 'XAUT', 'SOL'];
+    const nseUnderlyings = [
+      'NIFTY',
+      'BANKNIFTY',
+      'FINNIFTY',
+      'MIDCPNIFTY',
+      'NIFTYNXT50',
+      'RELIANCE',
+      'TCS',
+      'HDFCBANK',
+      'ICICIBANK',
+      'INFY',
+      'SBIN',
+      'BHARTIARTL',
+      'ITC',
+      'TATAMOTORS',
+      'MARUTI',
+      'BAJFINANCE',
+      'LT',
+    ];
     const allSupported: Record<string, string[]> = {
       DERIBIT: deribitUnderlyings,
       BINANCE: deribitUnderlyings,
       COINDCX: deltaUnderlyings,
       DELTA: deltaUnderlyings,
       DELTA_INDIA: deltaUnderlyings,
+      NSE: nseUnderlyings,
+      FYERS: nseUnderlyings,
       EXNESS: [],
       EXNESS_API: [],
     };
 
+    const isNseProv = prov.includes('NSE') || prov.includes('FYERS');
     return {
       provider: prov,
-      supportedUnderlyings: allSupported[prov] || (prov.includes('COINDCX') || prov.includes('DELTA') ? deltaUnderlyings : deribitUnderlyings),
+      supportedUnderlyings:
+        allSupported[prov] ||
+        (isNseProv
+          ? nseUnderlyings
+          : prov.includes('COINDCX') || prov.includes('DELTA')
+            ? deltaUnderlyings
+            : deribitUnderlyings),
       allSupported,
       timestampMs: Date.now(),
     };
+  }
+
+  public async searchFyersOptions(params?: {
+    search?: string;
+    underlying?: string;
+    limit?: number;
+  }): Promise<{
+    totalMatches: number;
+    count: number;
+    totalCatalog: number;
+    instruments: any[];
+  }> {
+    let result: {
+      totalMatches?: number;
+      count?: number;
+      totalCatalog?: number;
+      instruments?: any[];
+    } | null = null;
+
+    if (window.insiderview?.fyers?.searchOptions) {
+      try {
+        result = await window.insiderview.fyers.searchOptions(params);
+      } catch {
+        result = null;
+      }
+    }
+
+    const items = Array.isArray(result?.instruments) ? result.instruments : [];
+    for (const item of items) {
+      if (item && item.symbol && item.strike && item.optionType) {
+        recordOptionContractMeta(item.symbol, {
+          underlying: String(item.underlying || item.baseCurrency || 'NIFTY'),
+          underlyingSpotSymbol: item.underlyingSpotSymbol
+            ? String(item.underlyingSpotSymbol)
+            : undefined,
+          strike: Number(item.strike),
+          optionType: item.optionType === 'PUT' ? 'PUT' : 'CALL',
+          expiryMs: typeof item.expiryMs === 'number' ? item.expiryMs : null,
+          provider: 'FYERS',
+        });
+      }
+    }
+
+    return {
+      totalMatches: typeof result?.totalMatches === 'number' ? result.totalMatches : items.length,
+      count: typeof result?.count === 'number' ? result.count : items.length,
+      totalCatalog: typeof result?.totalCatalog === 'number' ? result.totalCatalog : items.length,
+      instruments: items,
+    };
+  }
+
+  /**
+   * Opens (or switches to) an Option Strike chart directly from a Paper Trading
+   * / Profit & Loss row, preferring live FYERS NSE F&O contracts when available.
+   */
+  public async openOptionStrikeChart(params: {
+    symbol: string;
+    instrumentId?: string;
+    currency?: string;
+    optionDetails?: OptionPositionMeta | null;
+    referenceLtp?: number;
+  }): Promise<void> {
+    const optMeta = extractPaperOptionDisplay(params.symbol, params.optionDetails);
+    if (!optMeta.isOption || optMeta.strike === null || !optMeta.optionTag) return;
+
+    const underlying = optMeta.underlying.toUpperCase();
+    const strike = optMeta.strike;
+    const optionTag = optMeta.optionTag;
+    const optionType = optMeta.optionType || (optionTag === 'PE' ? 'PUT' : 'CALL');
+    const expiryMs = optMeta.expiryMs ?? params.optionDetails?.expiryMs ?? null;
+    const isIndian =
+      params.currency === 'INR' ||
+      isIndianOptionUnderlying(underlying) ||
+      isIndianOptionSymbol(params.optionDetails?.contractSymbol || params.symbol, params.instrumentId);
+
+    let finalSymbol = (params.optionDetails?.contractSymbol || '').trim().toUpperCase();
+    if (!finalSymbol || !isOptionSymbolLike(finalSymbol)) {
+      if (isOptionSymbolLike(params.symbol, params.instrumentId)) {
+        finalSymbol = params.symbol.trim().toUpperCase();
+      } else if (isIndian) {
+        const expDate = expiryMs ? new Date(expiryMs) : new Date(Date.now() + 7 * 86400000);
+        const dd = String(expDate.getUTCDate()).padStart(2, '0');
+        const mm = String(expDate.getUTCMonth() + 1).padStart(2, '0');
+        const yyyy = expDate.getUTCFullYear();
+        finalSymbol = `OPTIDX${underlying}${dd}-${mm}-${yyyy}${optionTag}${strike.toFixed(2)}`;
+      } else {
+        finalSymbol = params.symbol.trim().toUpperCase();
+      }
+    }
+
+    let finalInstrumentId =
+      finalSymbol.startsWith('FYERS:OPTIONS:') || finalSymbol.startsWith('OPTION:')
+        ? finalSymbol
+        : `OPTION:${finalSymbol}`;
+    let resolvedInstrument: any | null = null;
+
+    if (isIndian) {
+      try {
+        const strikeToken = Number.isInteger(strike) ? String(strike) : String(strike);
+        const searchRes = await this.searchFyersOptions({
+          search: `${underlying} ${strikeToken} ${optionTag}`,
+          underlying,
+          limit: 25,
+        });
+        if (searchRes.instruments.length > 0) {
+          const targetDay = expiryMs ? new Date(expiryMs).toISOString().slice(0, 10) : null;
+          const exactExpiryMatch = searchRes.instruments.find((inst) => {
+            if (!targetDay) return true;
+            if (typeof inst.expiryMs === 'number' && inst.expiryMs > 0) {
+              if (Math.abs(inst.expiryMs - (expiryMs || 0)) < 86_400_000) return true;
+              return new Date(inst.expiryMs).toISOString().slice(0, 10) === targetDay;
+            }
+            return false;
+          });
+          const picked = exactExpiryMatch || searchRes.instruments[0];
+          if (picked?.id && picked?.symbol) {
+            resolvedInstrument = picked;
+            finalInstrumentId = picked.id;
+            finalSymbol = picked.symbol;
+          }
+        }
+      } catch {
+        // Fallback to constructed option contract symbol cleanly
+      }
+    }
+
+    const refLtp =
+      typeof params.referenceLtp === 'number' && Number.isFinite(params.referenceLtp) && params.referenceLtp > 0
+        ? params.referenceLtp
+        : params.optionDetails?.lastExchangeQuote;
+    const refIv = params.optionDetails?.iv ?? (isIndian ? 16 : 50);
+
+    if (!resolvedInstrument) {
+      recordOptionContractMeta(finalSymbol, {
+        underlying,
+        strike,
+        optionType,
+        expiryMs,
+        provider: isIndian ? 'FYERS' : 'DERIBIT',
+      });
+    }
+    recordOptionStrikeMeta(finalSymbol, refIv, refLtp);
+
+    const store = useAppStore.getState();
+    if (resolvedInstrument && !store.instruments.some((i) => i.id === resolvedInstrument.id)) {
+      useAppStore.setState((prev) => ({
+        instruments: [...prev.instruments, resolvedInstrument],
+      }));
+    }
+
+    const curTf = store.activeTimeframe || '5m';
+    const preferredOptionTf = ['1D', '1d', '1W', '1w', '1M', '12M'].includes(curTf)
+      ? '5m'
+      : curTf;
+
+    const existingTab = useAppStore
+      .getState()
+      .chartTabs.find(
+        (t) =>
+          t.tabType !== 'option-chain' &&
+          t.tabType !== 'scanner' &&
+          (t.instrumentId === finalInstrumentId || t.symbol.toUpperCase() === finalSymbol.toUpperCase()),
+      );
+    if (existingTab) {
+      useAppStore.getState().setActiveChartTab(existingTab.id);
+      if (['1D', '1d', '1W', '1w', '1M', '12M'].includes(existingTab.timeframe)) {
+        useAppStore.getState().setActiveTimeframe('5m');
+      }
+      return;
+    }
+
+    useAppStore.getState().addChartTab({
+      symbol: finalSymbol,
+      instrumentId: finalInstrumentId,
+      title: finalSymbol,
+      timeframe: preferredOptionTf,
+      chartType: 'candlestick',
+      exchange: isIndian ? 'FYERS' : 'ALL',
+    });
   }
 
   public async getExnessConfig(): Promise<ExnessConfigView | null> {
@@ -1113,40 +2437,429 @@ export class BackendCommunicationClient {
     return window.insiderview.fyers.disconnect();
   }
 
-  public async getSamcoConfig(): Promise<SamcoConfigView | null> {
-    if (!window.insiderview?.samco?.getConfig) {
-      return null;
-    }
-    return (await window.insiderview.samco.getConfig()) as unknown as SamcoConfigView;
+  // =========================================================================
+  // Phase 6 Declarative Scanner & Unified Alert Engine Client APIs (ISTS-6.5)
+  // =========================================================================
+
+  private getBaseApiUrl(): string {
+    const port = useAppStore.getState().backendStatus?.port || 64359;
+    return `http://127.0.0.1:${port}/api/v1`;
   }
 
-  public async saveSamcoConfig(payload: Partial<SamcoConfigPayload>): Promise<SamcoConfigView | null> {
-    if (!window.insiderview?.samco?.saveConfig) {
-      return null;
-    }
-    return (await window.insiderview.samco.saveConfig(payload)) as unknown as SamcoConfigView;
+  public async fetchScanners(filter?: {
+    provider?: string;
+    product_type?: string;
+  }): Promise<ScannerConfig[]> {
+    try {
+      const url = new URL(`${this.getBaseApiUrl()}/scanners`);
+      if (filter?.provider) url.searchParams.set('provider', filter.provider);
+      if (filter?.product_type) url.searchParams.set('product_type', filter.product_type);
+      const res = await fetch(url.toString());
+      if (res.ok) {
+        return (await res.json()) as ScannerConfig[];
+      }
+    } catch {}
+    return [];
   }
 
-  public async testSamcoConnection(
-    payload?: Partial<SamcoConfigPayload>,
-  ): Promise<SamcoConnectionTestResult> {
-    if (!window.insiderview?.samco?.testConnection) {
+  public async fetchScanner(scannerId: string): Promise<ScannerConfig | null> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}`);
+      if (res.ok) {
+        return (await res.json()) as ScannerConfig;
+      }
+    } catch {}
+    return null;
+  }
+
+  public async createScanner(
+    config: ScannerConfig,
+  ): Promise<{ success: boolean; config?: ScannerConfig; error?: string }> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/scanners`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config),
+      });
+      if (res.ok) {
+        const saved = (await res.json()) as ScannerConfig;
+        return { success: true, config: saved };
+      }
+      const err = await res.json().catch(() => ({ detail: 'Creation failed' }));
+      return { success: false, error: String(err?.detail || 'Failed to create scanner') };
+    } catch (exc) {
+      return { success: false, error: String(exc) };
+    }
+  }
+
+  public async updateScanner(
+    scannerId: string,
+    config: ScannerConfig,
+  ): Promise<{ success: boolean; config?: ScannerConfig; error?: string }> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(config),
+      });
+      if (res.ok) {
+        const updated = (await res.json()) as ScannerConfig;
+        return { success: true, config: updated };
+      }
+      const err = await res.json().catch(() => ({ detail: 'Update failed' }));
+      return { success: false, error: String(err?.detail || 'Failed to update scanner') };
+    } catch (exc) {
+      return { success: false, error: String(exc) };
+    }
+  }
+
+  public async deleteScanner(scannerId: string): Promise<boolean> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}`, {
+        method: 'DELETE',
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  public async validateScanner(
+    scannerId: string,
+  ): Promise<ScannerValidationResult> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/validate`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        return (await res.json()) as ScannerValidationResult;
+      }
+    } catch {}
+    return { valid: false, status: 'NOT_SUPPORTED', message: 'Validation request failed' };
+  }
+
+  public async startScanner(scannerId: string): Promise<ScannerRuntimeStatus | null> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/start`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        return (await res.json()) as ScannerRuntimeStatus;
+      }
+    } catch {}
+    return null;
+  }
+
+  public async stopScanner(scannerId: string): Promise<ScannerRuntimeStatus | null> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/stop`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        return (await res.json()) as ScannerRuntimeStatus;
+      }
+    } catch {}
+    return null;
+  }
+
+  public async fetchScannerStatus(scannerId: string): Promise<ScannerRuntimeStatus | null> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/status`);
+      if (res.ok) {
+        return (await res.json()) as ScannerRuntimeStatus;
+      }
+    } catch {}
+    return null;
+  }
+
+  public async fetchScannerRuntimeStatuses(): Promise<ScannerRuntimeStatus[]> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/scanners/runtime/statuses`);
+      if (res.ok) {
+        return (await res.json()) as ScannerRuntimeStatus[];
+      }
+    } catch {}
+    return [];
+  }
+
+  public async fetchAlerts(params?: {
+    instrument_id?: string;
+    severity?: string;
+    category?: string;
+    source_type?: string;
+    status?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ alerts: UnifiedAlertEvent[]; count: number }> {
+    try {
+      const url = new URL(`${this.getBaseApiUrl()}/alerts`);
+      if (params?.instrument_id) url.searchParams.set('instrument_id', params.instrument_id);
+      if (params?.severity) url.searchParams.set('severity', params.severity);
+      if (params?.category) url.searchParams.set('category', params.category);
+      if (params?.source_type) url.searchParams.set('source_type', params.source_type);
+      if (params?.status) url.searchParams.set('status', params.status);
+      if (params?.limit) url.searchParams.set('limit', String(params.limit));
+      if (params?.offset) url.searchParams.set('offset', String(params.offset));
+      const res = await fetch(url.toString());
+      if (res.ok) {
+        return (await res.json()) as { alerts: UnifiedAlertEvent[]; count: number };
+      }
+    } catch {}
+    return { alerts: [], count: 0 };
+  }
+
+  public async fetchAlertStats(): Promise<Record<string, unknown>> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/alerts/stats`);
+      if (res.ok) {
+        return (await res.json()) as Record<string, unknown>;
+      }
+    } catch {}
+    return {};
+  }
+
+  public async acknowledgeAlert(alertId: string): Promise<boolean> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
+        method: 'POST',
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  public async dismissAlert(alertId: string): Promise<boolean> {
+    try {
+      const res = await fetch(`${this.getBaseApiUrl()}/alerts/${encodeURIComponent(alertId)}/dismiss`, {
+        method: 'POST',
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  public async fetchPythonScripts(): Promise<import('../types/market').PythonScriptListResponse> {
+    try {
+      if (window.insiderview?.scripts?.list) {
+        return await window.insiderview.scripts.list();
+      }
+      const res = await fetch(`${this.getBaseApiUrl()}/scripts`);
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').PythonScriptListResponse;
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchPythonScripts failed:', err);
+    }
+    return { templates: [], scripts: [] };
+  }
+
+  public async savePythonScript(payload: {
+    id?: string;
+    name: string;
+    mode: 'indicator' | 'backtest';
+    overlay?: boolean;
+    description?: string;
+    code: string;
+  }): Promise<{
+    ok: boolean;
+    script?: import('../types/market').PythonScriptDefinition;
+    scripts: import('../types/market').PythonScriptDefinition[];
+  }> {
+    try {
+      if (window.insiderview?.scripts?.save) {
+        return await window.insiderview.scripts.save(payload);
+      }
+      const res = await fetch(`${this.getBaseApiUrl()}/scripts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        return (await res.json()) as {
+          ok: boolean;
+          script?: import('../types/market').PythonScriptDefinition;
+          scripts: import('../types/market').PythonScriptDefinition[];
+        };
+      }
+    } catch (err) {
+      console.warn('[BackendClient] savePythonScript failed:', err);
+    }
+    return { ok: false, scripts: [] };
+  }
+
+  public async deletePythonScript(
+    scriptId: string,
+  ): Promise<{ ok: boolean; deletedId: string; scripts: import('../types/market').PythonScriptDefinition[] }> {
+    try {
+      if (window.insiderview?.scripts?.remove) {
+        return await window.insiderview.scripts.remove(scriptId);
+      }
+      const res = await fetch(`${this.getBaseApiUrl()}/scripts/${encodeURIComponent(scriptId)}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        return (await res.json()) as {
+          ok: boolean;
+          deletedId: string;
+          scripts: import('../types/market').PythonScriptDefinition[];
+        };
+      }
+    } catch (err) {
+      console.warn('[BackendClient] deletePythonScript failed:', err);
+    }
+    return { ok: false, deletedId: scriptId, scripts: [] };
+  }
+
+  public async runPythonScript(payload: {
+    code: string;
+    candles: Array<{
+      openTimeMs: number;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+    }>;
+    symbol?: string;
+    timeframe?: string;
+    instrumentId?: string;
+    mode?: 'indicator' | 'backtest';
+    initialCapital?: number;
+    feeBps?: number;
+    slippageBps?: number;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    lookbackDays?: number;
+  }): Promise<import('../types/market').PythonScriptRunResponse> {
+    try {
+      if (window.insiderview?.scripts?.run) {
+        return await window.insiderview.scripts.run(payload);
+      }
+      const res = await fetch(`${this.getBaseApiUrl()}/scripts/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').PythonScriptRunResponse;
+      }
+      const errText = await res.text().catch(() => '');
       return {
-        success: false,
         ok: false,
-        status: 'ERROR',
-        message: 'SAMCO contextBridge is not available',
-        error: 'Bridge unavailable',
+        error: errText || `HTTP ${res.status}`,
+        symbol: payload.symbol || 'BTCUSDT',
+        timeframe: payload.timeframe || '1h',
+        candleCount: payload.candles.length,
+        plots: [],
+        markers: [],
+        logs: [],
+        backtest: null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        symbol: payload.symbol || 'BTCUSDT',
+        timeframe: payload.timeframe || '1h',
+        candleCount: payload.candles.length,
+        plots: [],
+        markers: [],
+        logs: [],
+        backtest: null,
       };
     }
-    return (await window.insiderview.samco.testConnection(payload)) as unknown as SamcoConnectionTestResult;
   }
 
-  public async disconnectSamco(): Promise<SamcoConfigView | null> {
-    if (!window.insiderview?.samco?.disconnect) {
-      return null;
+  public async fetchAiConfig(): Promise<import('../types/market').AiConfigStatus> {
+    try {
+      if (window.insiderview?.ai?.getConfig) {
+        return await window.insiderview.ai.getConfig();
+      }
+      const res = await fetch(`${this.getBaseApiUrl()}/ai/config`);
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').AiConfigStatus;
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchAiConfig failed:', err);
     }
-    return (await window.insiderview.samco.disconnect()) as unknown as SamcoConfigView;
+    return {
+      hasApiKey: false,
+      maskedKey: '',
+      model: 'gemini-2.5-flash',
+      defaultMode: 'normal',
+      supportedModels: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+    };
+  }
+
+  public async saveAiConfig(payload: {
+    apiKey?: string;
+    clearApiKey?: boolean;
+    model?: string;
+    defaultMode?: 'api' | 'normal';
+  }): Promise<import('../types/market').AiConfigStatus & { ok?: boolean }> {
+    try {
+      if (window.insiderview?.ai?.saveConfig) {
+        return await window.insiderview.ai.saveConfig(payload);
+      }
+      const res = await fetch(`${this.getBaseApiUrl()}/ai/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').AiConfigStatus & { ok?: boolean };
+      }
+    } catch (err) {
+      console.warn('[BackendClient] saveAiConfig failed:', err);
+    }
+    return {
+      ok: false,
+      hasApiKey: false,
+      maskedKey: '',
+      model: payload.model || 'gemini-2.5-flash',
+      defaultMode: payload.defaultMode || 'normal',
+    };
+  }
+
+  public async sendAiChat(payload: {
+    message: string;
+    mode?: 'auto' | 'api' | 'normal';
+    apiKey?: string;
+    model?: string;
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    chartContext?: {
+      symbol?: string;
+      timeframe?: string;
+      chartType?: string;
+      candleCount?: number;
+      activeIndicators?: string[];
+    };
+  }): Promise<import('../types/market').AiChatResponse> {
+    try {
+      if (window.insiderview?.ai?.chat) {
+        return await window.insiderview.ai.chat(payload);
+      }
+      const res = await fetch(`${this.getBaseApiUrl()}/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        return (await res.json()) as import('../types/market').AiChatResponse;
+      }
+    } catch (err) {
+      console.warn('[BackendClient] sendAiChat failed:', err);
+    }
+    return {
+      ok: false,
+      modeUsed: 'normal',
+      reply: 'Unable to reach AI Assistant backend service right now.',
+      suggestedCode: null,
+      suggestedMode: 'indicator',
+      error: 'Network error',
+    };
   }
 }
 

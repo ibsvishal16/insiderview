@@ -1,0 +1,2630 @@
+=== INSIDERVIEW APPLICATION BENCHMARK INITIALIZED AT 2026-11-18T22:08:21.890Z ===
+[2026-11-18T22:08:21.891Z] ================================================================
+[2026-11-18T22:08:21.892Z]  INSIDERVIEW DESKTOP — APPLICATION-LEVEL HARDWARE BENCHMARK
+[2026-11-18T22:08:21.892Z] ================================================================
+[2026-11-18T22:08:21.892Z] Measurement Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-18T22:08:21.892Z] Target Baseline Constraint: Intel Core i5 (4c/8t), 8.0 GB RAM, 4 charts, 300 instruments, SSD
+[2026-11-18T22:08:21.892Z] Mode: STANDARD COMPREHENSIVE RUN
+[2026-11-18T22:08:21.893Z] 
+[PHASE 1] Initializing Electron workspace environment...
+[2026-11-18T22:08:21.894Z] Spawning native Electron binary for [Workspace Setup]...
+[2026-11-18T22:08:21.903Z] Electron Main spawned with PID: 1932
+[2026-11-18T22:08:21.903Z] Connecting to Chrome DevTools Protocol at http://127.0.0.1:9223/json...
+[2026-11-18T22:08:22.552Z] Connected to CDP page target: Insiderview Desktop (file:///E:/Insiderview-Desktop/dist/index.html)
+[2026-11-18T22:08:23.097Z] Discovered Process Tree: Main=1932, Renderer=21820, GPU=21308, PythonBackend=8236
+[2026-11-18T22:08:23.097Z] Hooking real Chromium requestAnimationFrame timing accumulator in live renderer...
+[2026-11-18T22:08:23.099Z] Waiting for local FastAPI backend engine to report CONNECTED...
+[2026-11-18T22:08:26.488Z] Backend status: CONNECTED
+[2026-11-18T22:08:26.495Z] 
+[BENCHMARK B01] Measuring Cold Startup & Initial Hydration...
+[2026-11-18T22:08:26.510Z] B01 Cold Startup Duration: 4617.15 ms (Target: <= 4,500 ms)
+[2026-11-18T22:08:27.396Z] 
+[BENCHMARK B02] Measuring Single-Chart Steady State (5 seconds real rendering)...
+[2026-11-18T22:08:32.762Z] B02 Single-Chart: Samples=601, Mean FPS=120, 1% Low=115.9, p95 FrameTime=8.5 ms, RAM=516.84 MB
+[2026-11-18T22:08:32.762Z] 
+[BENCHMARK B03] Activating 4x Quad-Grid Layout and running continuous 4-chart streaming...
+[2026-11-18T22:08:34.305Z] B03 Grid Verification: Cells=4, Canvases=28
+[2026-11-18T22:08:34.305Z] Starting continuous multi-chart streaming replay (BTCUSDT 15m, ETHUSDT 1h, SOLUSDT 4h, CADCHF 30m)...
+[2026-11-18T22:08:37.811Z] Testing chart slot selection and interactivity during live streaming...
+[2026-11-18T22:08:39.078Z] B03 Interactivity: Slot 1 Focus=true, Slot 0 Restored=true in 1267.4 ms
+[2026-11-18T22:08:42.445Z] B03 Quad-Chart (4x Continuous Streaming): Updates=516, Samples=902, Mean FPS=115.8, 1% Low=34.3, p95 FrameTime=8.5 ms, RAM=573.29 MB
+[2026-11-18T22:08:42.445Z] 
+[BENCHMARK B04] Running sustained 1Hz continuous monitoring of 300 instruments...
+[2026-11-18T22:08:43.279Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.280Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.281Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.281Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.282Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.282Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.282Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.283Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.284Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.284Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.285Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.285Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.286Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.286Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.287Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.287Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.288Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.288Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.288Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.288Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.289Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.289Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.290Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.290Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.291Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.291Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.292Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.292Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.292Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.293Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.293Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.293Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.294Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.294Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.310Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.329Z] Executing 10 sustained 1Hz cycles (300 instruments/cycle = 3000 total updates)...
+[2026-11-18T22:08:43.400Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.400Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.401Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.401Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.401Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.401Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.402Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.402Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.402Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.402Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.402Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.402Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.403Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.403Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.403Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.403Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.403Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.404Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.404Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.404Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.404Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.404Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.404Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.404Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.405Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.405Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.405Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.405Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.405Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.406Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.406Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.406Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.406Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.406Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.406Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.407Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.407Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.407Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.407Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.407Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.407Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.408Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.408Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.408Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.408Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.408Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.408Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.409Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.409Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.409Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.409Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.409Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.410Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.410Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.410Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.410Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.411Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.411Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.411Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.411Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.411Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.411Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.412Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.412Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.412Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.412Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.412Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.412Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.413Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.413Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.413Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.413Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.413Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.414Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.414Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.414Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.414Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.414Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.414Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.415Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.415Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.415Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.415Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.415Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.415Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.415Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.416Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.416Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.416Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.416Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.416Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.416Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.417Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.417Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.417Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.417Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.417Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.417Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.418Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.418Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.418Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.418Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.418Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.418Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.419Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.419Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.419Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.419Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.419Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.419Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.420Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.420Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.420Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.420Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.420Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.420Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.421Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.421Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.421Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.421Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.422Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.422Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.422Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.422Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.423Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.423Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.423Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.423Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.424Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.424Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.424Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.424Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.424Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.424Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.424Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:43.425Z] [Electron Stderr] Error occurred in handler for 'candles:get': TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async BackendSupervisor.authenticatedGet (E:\Insiderview-Desktop\dist-electron\backend-supervisor.js:1227:26)
+    at async E:\Insiderview-Desktop\dist-electron\ipc-handlers.js:185:16
+    at async WebContents.<anonymous> (node:electron/js2c/browser_init:2:89248) {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:58490
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1636:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 58490
+  }
+}
+[2026-11-18T22:08:53.422Z] B04 300-Instrument Monitoring: Processed=3000, Throughput=300 items/s, Scanner Latency=0.64 ms (p95: 1.2 ms), Event Loop Lag=2.09 ms, Dropped=0
+[2026-11-18T22:08:53.423Z] 
+[BENCHMARK B05] Measuring live Level-2 50-Level Order Book ladder processing...
+[2026-11-18T22:08:53.424Z] B05 L2 50x50 Ladder Recalculation: 0.1 ms
+[2026-11-18T22:08:53.424Z] 
+[BENCHMARK B06] Measuring Footprint 250-Trade tick delta clustering...
+[2026-11-18T22:08:53.425Z] B06 Footprint 250-Trade Clustering: 0.1 ms (20 price tiers)
+[2026-11-18T22:08:53.425Z] 
+[BENCHMARK B09] Testing real CDP mouse-wheel zoom and pointer-drag pan on active chart canvas...
+[2026-11-18T22:08:53.427Z] Canvas target located at (285, 245), dimensions: 466x258
+[2026-11-18T22:08:54.526Z] B09 Interaction Latency: Samples=11, Mean=19.87 ms, p50=18.94 ms, p95=26.62 ms, p99=26.62 ms, Failed=0
+[2026-11-18T22:08:54.527Z] 
+[BENCHMARK B10] Testing real transport status and 10,000 backlog reconciliation...
+[2026-11-18T22:08:54.535Z] Transport connection status: CONNECTED
+[2026-11-18T22:08:54.544Z] B10 Backlog Reconciliation: Ingested=10000, Recovered=8000, Duplicates=2000, ResyncDuration=6.3 ms
+[2026-11-18T22:08:54.544Z] 
+[BENCHMARK B11] Executing Memory Soak (1-HOUR CONTINUOUS SOAK): 60 samples at 60s intervals...

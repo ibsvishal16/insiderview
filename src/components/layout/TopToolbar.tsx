@@ -1,47 +1,34 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  Camera,
+  BarChart2,
   Check,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   Clock,
   Columns,
-  Copy,
-  Download,
-  Globe,
   Grid2X2,
-  LogOut,
-  Moon,
   Plus,
   RefreshCw,
   RotateCcw,
   Rows,
   Search,
-  Settings,
-  Shield,
   Square,
   Star,
-  Sun,
+  Table,
   Undo2,
   Redo2,
-  User as UserIcon,
   X,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
-import type { AppThemeId, ChartType, Instrument, Timeframe } from '../../types/market';
-import {
-  downloadChartScreenshot,
-  copyChartScreenshotToClipboard,
-} from '../../utils/chart-screenshot';
+import type { ChartType, Instrument, Timeframe } from '../../types/market';
 import {
   TIMEFRAME_UNIT_OPTIONS,
   buildCanonicalTimeframe,
   sortTimeframesAscending,
   type TimeframeUnit,
 } from '../../utils/timeframe';
+import { UserProfileMenu } from './UserProfileMenu';
 import {
   EXCHANGE_PILLS,
   getCategoryTabsForExchange,
@@ -57,6 +44,11 @@ interface TimeframeGroupDef {
 }
 
 const DEFAULT_TIMEFRAME_GROUPS: readonly TimeframeGroupDef[] = [
+  {
+    group: 'Ticks',
+    unitMatcher: (tf: string) => tf.endsWith('T'),
+    defaultItems: ['100T', '250T', '500T', '1000T'],
+  },
   {
     group: 'Seconds',
     unitMatcher: (tf: string) => tf.endsWith('s'),
@@ -133,6 +125,15 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
         <rect x="7.5" y="10" width="4" height="4.5" rx="0.4" fill="currentColor" />
         <rect x="11.5" y="5.5" width="4" height="4.5" rx="0.4" fill="currentColor" />
         <rect x="15.5" y="10" width="4" height="4.5" rx="0.4" />
+      </svg>
+    );
+  }
+  if (type === 'range-bars' || type === 'volume-bars' || type === 'delta-bars') {
+    return (
+      <svg {...common}>
+        <rect x="4" y="6" width="4.5" height="12" rx="0.5" fill="currentColor" />
+        <rect x="10" y="6" width="4.5" height="12" rx="0.5" fill={type === 'delta-bars' ? 'none' : 'currentColor'} />
+        <rect x="16" y="6" width="4.5" height="12" rx="0.5" fill="currentColor" fillOpacity="0.65" />
       </svg>
     );
   }
@@ -222,11 +223,14 @@ const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string; short: string }
   { id: 'volume-candles', label: 'Volume Candles', short: 'Vol Candles' },
   { id: 'heikin-ashi', label: 'Heikin Ashi', short: 'HA' },
   { id: 'renko', label: 'Renko', short: 'Renko' },
+  { id: 'range-bars', label: 'Range Bars', short: 'Range' },
+  { id: 'volume-bars', label: 'Volume Bars', short: 'Vol Bars' },
+  { id: 'delta-bars', label: 'Delta Bars', short: 'Delta Bars' },
   { id: 'footprint', label: 'Footprint', short: 'Footprint' },
   { id: 'footprint-inner', label: 'Footprint (Inner Candle)', short: 'Footprint (Inner)' },
 ];
 
-type OpenMenu = null | 'chartType' | 'timeframe' | 'layers' | 'profile' | 'camera' | 'layout';
+type OpenMenu = null | 'chartType' | 'timeframe' | 'layers' | 'layout';
 
 export const TopToolbar: React.FC = () => {
   const headerRef = useRef<HTMLElement | null>(null);
@@ -238,8 +242,6 @@ export const TopToolbar: React.FC = () => {
   const [customTfNumber, setCustomTfNumber] = useState('3');
   const [customTfUnit, setCustomTfUnit] = useState<TimeframeUnit>('h');
   const [customTfNotice, setCustomTfNotice] = useState<string | null>(null);
-  const [cameraToast, setCameraToast] = useState<{ message: string; type: 'success' | 'info' } | null>(null);
-  const [isCapturing, setIsCapturing] = useState<boolean>(false);
 
   const multiChartLayout = useAppStore((s) => s.multiChartLayout);
   const setMultiChartLayout = useAppStore((s) => s.setMultiChartLayout);
@@ -258,9 +260,6 @@ export const TopToolbar: React.FC = () => {
   const favoriteTimeframes = useAppStore((s) => s.favoriteTimeframes);
   const customTimeframes = useAppStore((s) => s.customTimeframes);
   const favoriteChartTypes = useAppStore((s) => s.favoriteChartTypes);
-  const isSettingsModalOpen = useAppStore((s) => s.isSettingsModalOpen);
-  const currentUser = useAppStore((s) => s.currentUser);
-  const appTheme = useAppStore((s) => s.appTheme);
 
   const setSelectedInstrument = useAppStore((s) => s.setSelectedInstrument);
   const setCategoryFilter = useAppStore((s) => s.setCategoryFilter);
@@ -276,12 +275,7 @@ export const TopToolbar: React.FC = () => {
   const toggleFavoriteChartType = useAppStore((s) => s.toggleFavoriteChartType);
   const addCustomTimeframe = useAppStore((s) => s.addCustomTimeframe);
   const removeCustomTimeframe = useAppStore((s) => s.removeCustomTimeframe);
-  const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
-  const setAppTheme = useAppStore((s) => s.setAppTheme);
-  const setRightDockTab = useAppStore((s) => s.setRightDockTab);
   const setFyersSettingsModalOpen = useAppStore((s) => s.setFyersSettingsModalOpen);
-  const setExnessSettingsModalOpen = useAppStore((s) => s.setExnessSettingsModalOpen);
-  const setWorkspaceLayout = useAppStore((s) => s.setWorkspaceLayout);
   const drawingsHistory = useAppStore((s) => s.drawingsHistory);
   const drawingsFuture = useAppStore((s) => s.drawingsFuture);
   const undoDrawings = useAppStore((s) => s.undoDrawings);
@@ -292,10 +286,8 @@ export const TopToolbar: React.FC = () => {
   const isReplayActive = useAppStore((s) => s.isReplayActive);
   const startReplaySelect = useAppStore((s) => s.startReplaySelect);
   const exitReplay = useAppStore((s) => s.exitReplay);
-
-  const clearAuthSessionAndResetWorkspace = useAppStore(
-    (s) => s.clearAuthSessionAndResetWorkspace,
-  );
+  const activeWorkspace = useAppStore((s) => s.activeWorkspace);
+  const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
 
   const anyMenuOpen = openMenu !== null || isHeaderSearchOpen;
 
@@ -334,6 +326,9 @@ export const TopToolbar: React.FC = () => {
   useEffect(() => {
     if (isHeaderSearchOpen) {
       symbolSearchInputRef.current?.focus();
+    } else {
+      setSymbolQuery('');
+      setPickerInstId(null);
     }
   }, [isHeaderSearchOpen]);
 
@@ -357,70 +352,6 @@ export const TopToolbar: React.FC = () => {
     }
   }, [categoryTabs, categoryFilter, setCategoryFilter]);
 
-  const handleDownloadChart = useCallback(async () => {
-    setIsCapturing(true);
-    setOpenMenu(null);
-    try {
-      const controller = (window as unknown as { __INSIDERVIEW_CHART_CTRL__?: unknown }).__INSIDERVIEW_CHART_CTRL__ as any;
-      const containerEl = document.querySelector('.chart-workspace') as HTMLElement | null;
-
-      const success = await downloadChartScreenshot({
-        controller,
-        containerEl,
-        symbol: activeInstrument?.symbol || selectedSymbol || 'BTCUSDT',
-        timeframe: activeTimeframe || '30m',
-        provider: activeInstrument?.dataProvider || 'EXNESS',
-      });
-
-      if (success) {
-        setCameraToast({ message: 'Chart screenshot downloaded!', type: 'success' });
-        setTimeout(() => setCameraToast(null), 2500);
-      }
-    } finally {
-      setIsCapturing(false);
-    }
-  }, [activeInstrument, selectedSymbol, activeTimeframe]);
-
-  const handleCopyChart = useCallback(async () => {
-    setIsCapturing(true);
-    setOpenMenu(null);
-    try {
-      const controller = (window as unknown as { __INSIDERVIEW_CHART_CTRL__?: unknown }).__INSIDERVIEW_CHART_CTRL__ as any;
-      const containerEl = document.querySelector('.chart-workspace') as HTMLElement | null;
-
-      const success = await copyChartScreenshotToClipboard({
-        controller,
-        containerEl,
-        symbol: activeInstrument?.symbol || selectedSymbol || 'BTCUSDT',
-        timeframe: activeTimeframe || '30m',
-        provider: activeInstrument?.dataProvider || 'EXNESS',
-      });
-
-      if (success) {
-        setCameraToast({ message: 'Chart image copied to clipboard!', type: 'success' });
-        setTimeout(() => setCameraToast(null), 2500);
-      } else {
-        setCameraToast({ message: 'Clipboard unavailable, downloading image...', type: 'info' });
-        setTimeout(() => setCameraToast(null), 2500);
-        void handleDownloadChart();
-      }
-    } finally {
-      setIsCapturing(false);
-    }
-  }, [activeInstrument, selectedSymbol, activeTimeframe, handleDownloadChart]);
-
-  // Global shortcut: Ctrl+Alt+S / Cmd+Alt+S
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.altKey && (e.key === 's' || e.key === 'S')) {
-        e.preventDefault();
-        void handleCopyChart();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [handleCopyChart]);
-
   const dynamicTimeframeGroups = useMemo(() => {
     const customSet = new Set(customTimeframes);
     return DEFAULT_TIMEFRAME_GROUPS.map((grp) => {
@@ -440,21 +371,114 @@ export const TopToolbar: React.FC = () => {
   }, [customTimeframes]);
 
   const [resultsLimit, setResultsLimit] = useState(100);
+  const [fyersOptionResults, setFyersOptionResults] = useState<Instrument[]>([]);
+  const [fyersOptionTotalMatches, setFyersOptionTotalMatches] = useState(0);
+  const [fyersOptionCatalogTotal, setFyersOptionCatalogTotal] = useState(0);
+  const [isSearchingFyersOptions, setIsSearchingFyersOptions] = useState(false);
+
+  const shouldQueryFyersOptions =
+    isHeaderSearchOpen &&
+    selectedExchange === 'FYERS' &&
+    (categoryFilter === 'OPTIONS' ||
+      (categoryFilter === 'ALL' &&
+        symbolQuery.trim().length >= 3 &&
+        /\b(?:CE|PE)\b/i.test(symbolQuery)));
 
   useEffect(() => {
     setResultsLimit(100);
   }, [symbolQuery, selectedExchange, categoryFilter, isHeaderSearchOpen]);
 
-  const discoveryResults = useMemo(
-    () =>
-      filterDiscoveryInstruments(instruments, {
-        query: symbolQuery,
-        exchange: selectedExchange,
-        category: categoryFilter,
-        limit: resultsLimit,
-      }),
-    [instruments, symbolQuery, selectedExchange, categoryFilter, resultsLimit],
-  );
+  useEffect(() => {
+    if (!shouldQueryFyersOptions) {
+      setFyersOptionResults([]);
+      setFyersOptionTotalMatches(0);
+      setIsSearchingFyersOptions(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsSearchingFyersOptions(true);
+    const timer = window.setTimeout(() => {
+      void backendClient
+        .searchFyersOptions({
+          search: symbolQuery.trim(),
+          limit: resultsLimit,
+        })
+        .then((res) => {
+          if (cancelled) return;
+          setFyersOptionResults(Array.isArray(res.instruments) ? (res.instruments as Instrument[]) : []);
+          setFyersOptionTotalMatches(res.totalMatches || 0);
+          setFyersOptionCatalogTotal(res.totalCatalog || res.totalMatches || 0);
+          setIsSearchingFyersOptions(false);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setIsSearchingFyersOptions(false);
+          }
+        });
+    }, 90);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [shouldQueryFyersOptions, symbolQuery, resultsLimit]);
+
+  const discoveryResults = useMemo(() => {
+    const base = filterDiscoveryInstruments(instruments, {
+      query: symbolQuery,
+      exchange: selectedExchange,
+      category: categoryFilter,
+      limit: resultsLimit,
+    });
+
+    if (selectedExchange === 'FYERS' && categoryFilter === 'OPTIONS') {
+      const merged: Instrument[] = [];
+      const seenIds = new Set<string>();
+      for (const opt of fyersOptionResults) {
+        if (!seenIds.has(opt.id)) {
+          seenIds.add(opt.id);
+          merged.push(opt);
+        }
+      }
+      for (const localInst of base.items) {
+        if (!seenIds.has(localInst.id)) {
+          seenIds.add(localInst.id);
+          merged.push(localInst);
+        }
+      }
+      return {
+        totalMatches: Math.max(fyersOptionTotalMatches, merged.length),
+        items: merged.slice(0, resultsLimit),
+      };
+    }
+
+    if (shouldQueryFyersOptions && fyersOptionResults.length > 0) {
+      const merged: Instrument[] = [...base.items];
+      const seenIds = new Set(merged.map((i) => i.id));
+      for (const opt of fyersOptionResults) {
+        if (!seenIds.has(opt.id)) {
+          seenIds.add(opt.id);
+          merged.push(opt);
+        }
+      }
+      return {
+        totalMatches: base.totalMatches + fyersOptionTotalMatches,
+        items: merged.slice(0, resultsLimit),
+      };
+    }
+
+    return base;
+  }, [
+    instruments,
+    symbolQuery,
+    selectedExchange,
+    categoryFilter,
+    resultsLimit,
+    fyersOptionResults,
+    fyersOptionTotalMatches,
+    shouldQueryFyersOptions,
+  ]);
 
   const targetWatchlist = useMemo(
     () =>
@@ -497,31 +521,6 @@ export const TopToolbar: React.FC = () => {
   const currentChartMeta =
     CHART_TYPES.find((c) => c.id === activeChartType) ?? CHART_TYPES[0];
 
-  const handleThemeChange = (theme: AppThemeId) => {
-    setAppTheme(theme);
-    setOpenMenu(null);
-    if (currentUser) {
-      void backendClient.saveUserWorkspaceProfile();
-    }
-  };
-
-  const handleOpenProfile = () => {
-    setRightDockTab('profile');
-    setWorkspaceLayout({ watchlistCollapsed: false });
-    setOpenMenu(null);
-  };
-
-  const handleLogout = async () => {
-    setOpenMenu(null);
-    closeHeaderSearch();
-    try {
-      await backendClient.flushAllWorkspaceState();
-      await backendClient.logoutUser();
-    } finally {
-      clearAuthSessionAndResetWorkspace();
-    }
-  };
-
   const handleAddCustomTf = (e: React.FormEvent) => {
     e.preventDefault();
     const numeric = Number(customTfNumber.trim());
@@ -538,57 +537,6 @@ export const TopToolbar: React.FC = () => {
     setCustomTfNotice(`Added & opened ${built.canonical} (${built.label})`);
   };
 
-  const tfStripRef = useRef<HTMLDivElement | null>(null);
-  const [canScrollLeft, setCanScrollLeft] = useState(false);
-  const [canScrollRight, setCanScrollRight] = useState(false);
-  const [isTfOverflowing, setIsTfOverflowing] = useState(false);
-
-  const updateTfScrollState = useCallback(() => {
-    const el = tfStripRef.current;
-    if (!el) return;
-    const overflowing = el.scrollWidth > el.clientWidth + 2;
-    setIsTfOverflowing(overflowing);
-    setCanScrollLeft(overflowing && el.scrollLeft > 2);
-    setCanScrollRight(overflowing && el.scrollLeft < el.scrollWidth - el.clientWidth - 2);
-  }, []);
-
-  useEffect(() => {
-    updateTfScrollState();
-    const handleResize = () => updateTfScrollState();
-    window.addEventListener('resize', handleResize);
-    const el = tfStripRef.current;
-    let observer: ResizeObserver | null = null;
-    if (el && typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => updateTfScrollState());
-      observer.observe(el);
-    }
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      if (observer) observer.disconnect();
-    };
-  }, [favoriteTimeframes, customTimeframes, updateTfScrollState]);
-
-  useEffect(() => {
-    const el = tfStripRef.current;
-    if (!el) return;
-    const activeBtn = el.querySelector<HTMLButtonElement>('.tf-btn.active');
-    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
-      activeBtn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
-    }
-  }, [activeTimeframe]);
-
-  const handleScrollTf = (direction: 'left' | 'right') => {
-    const el = tfStripRef.current;
-    if (!el) return;
-    const delta = direction === 'left' ? -150 : 150;
-    if (typeof el.scrollBy === 'function') {
-      el.scrollBy({ left: delta, behavior: 'smooth' });
-    } else {
-      el.scrollLeft += delta;
-    }
-    setTimeout(updateTfScrollState, 200);
-  };
-
   return (
     <nav
       ref={headerRef}
@@ -596,19 +544,77 @@ export const TopToolbar: React.FC = () => {
       data-testid="top-toolbar"
       aria-label="Primary Trading Header"
     >
-      {/* A. Company Branding (safe non-resetting click) */}
-      <div
-        className="header-brand-block"
-        data-testid="header-branding"
-        title="Insiderview Desktop Trading Terminal"
-      >
-        <Activity size={18} color="#2962FF" />
-        <span className="header-brand-name">Insiderview</span>
+      {/* Top-Level Workspace Switcher Navigation Group */}
+      <div className="workspace-nav-group" role="tablist" aria-label="Terminal Workspaces">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeWorkspace === 'chart'}
+          data-testid="workspace-nav-chart"
+          className={`workspace-nav-btn ${activeWorkspace === 'chart' ? 'active' : ''}`}
+          onClick={() => {
+            closeHeaderSearch();
+            setOpenMenu(null);
+            setActiveWorkspace('chart');
+            const state = useAppStore.getState();
+            const currentTab = state.chartTabs.find((t) => t.id === state.activeTabId);
+            if (currentTab?.tabType === 'option-chain' || currentTab?.tabType === 'scanner') {
+              const firstChartTab = state.chartTabs.find(
+                (t) => t.tabType !== 'option-chain' && t.tabType !== 'scanner',
+              );
+              if (firstChartTab) {
+                state.setActiveChartTab(firstChartTab.id);
+              } else {
+                state.addChartTab({ tabType: 'chart' });
+              }
+            }
+          }}
+          title="Interactive Candlestick Chart Workspace"
+        >
+          <BarChart2 size={14} />
+          <span>Chart</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeWorkspace === 'options'}
+          data-testid="workspace-nav-options"
+          className={`workspace-nav-btn ${activeWorkspace === 'options' ? 'active' : ''}`}
+          onClick={() => {
+            closeHeaderSearch();
+            setOpenMenu(null);
+            setActiveWorkspace('options');
+          }}
+          title="Dedicated Options Terminal & Strategy Workspace"
+        >
+          <Table size={14} />
+          <span>Options</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeWorkspace === 'scanner'}
+          data-testid="workspace-nav-scanner"
+          className={`workspace-nav-btn ${activeWorkspace === 'scanner' ? 'active' : ''}`}
+          onClick={() => {
+            closeHeaderSearch();
+            setOpenMenu(null);
+            setActiveWorkspace('scanner');
+          }}
+          title="Live Multi-Instrument Market Scanner & Alerts Workspace"
+        >
+          <Activity size={14} />
+          <span>Scanner</span>
+        </button>
       </div>
 
-      <div className="toolbar-divider" />
+      {activeWorkspace === 'chart' ? (
+        <>
+          <div className="toolbar-divider" />
 
-      {/* B. Symbol Search & Instrument Discovery */}
+          {/* B. Symbol Search & Instrument Discovery */}
       <div className="header-dropdown-wrap">
         <button
           type="button"
@@ -624,9 +630,9 @@ export const TopToolbar: React.FC = () => {
             }
           }}
         >
-          <Search size={15} className="muted-icon" />
+          <Search size={16} className="muted-icon" />
           <span className="symbol-pill-text">{selectedSymbol}</span>
-          <ChevronDown size={13} className="muted-icon" />
+          <ChevronDown size={15} className="muted-icon" />
         </button>
 
         {isHeaderSearchOpen && (
@@ -723,8 +729,8 @@ export const TopToolbar: React.FC = () => {
                     fontSize: '11px',
                   }}
                 >
-                  <span style={{ color: '#d1d4dc' }}>
-                    FYERS API v3 (NSE & BSE High-Depth Historical & Live Data)
+                  <span style={{ color: 'var(--text-primary)' }}>
+                    FYERS API v3 (NSE &amp; BSE High-Depth Historical &amp; Live Data)
                   </span>
                   <button
                     type="button"
@@ -758,7 +764,7 @@ export const TopToolbar: React.FC = () => {
                     fontSize: '11px',
                   }}
                 >
-                  <span style={{ color: '#d1d4dc' }}>
+                  <span style={{ color: 'var(--text-primary)' }}>
                     Exness Official API market data connection (Backend Managed)
                   </span>
                 </div>
@@ -787,7 +793,11 @@ export const TopToolbar: React.FC = () => {
               {/* Discovery Meta Status Row */}
               <div className="discovery-meta-row">
                 <span data-testid="header-discovery-count">
-                  {discoveryResults.totalMatches} / {instruments.length} instruments
+                  {selectedExchange === 'FYERS' &&
+                  categoryFilter === 'OPTIONS' &&
+                  fyersOptionCatalogTotal > 0
+                    ? `${discoveryResults.totalMatches} / ${fyersOptionCatalogTotal} options`
+                    : `${discoveryResults.totalMatches} / ${instruments.length} instruments`}
                 </span>
                 {targetWatchlist && (
                   <span className="discovery-target-pill" data-testid="header-target-watchlist-badge">
@@ -810,7 +820,11 @@ export const TopToolbar: React.FC = () => {
                 }}
               >
                 {discoveryResults.items.length === 0 ? (
-                  <div className="popover-empty">No matching instruments for selected filters.</div>
+                  <div className="popover-empty">
+                    {isSearchingFyersOptions
+                      ? 'Searching NSE F&O option strikes...'
+                      : 'No matching instruments for selected filters.'}
+                  </div>
                 ) : (
                   discoveryResults.items.map((inst) => {
                     const feedMeta = formatInstrumentFeedMeta(inst);
@@ -830,6 +844,14 @@ export const TopToolbar: React.FC = () => {
                             data-instrument-id={inst.id}
                             onClick={() => {
                               setSelectedInstrument(inst);
+                              if (
+                                ((inst.productType as string) === 'OPTIONS' ||
+                                  inst.assetCategory === 'OPTIONS') &&
+                                ['1D', '1d', '1W', '1w', '1M', '12M'].includes(activeTimeframe)
+                              ) {
+                                setActiveTimeframe('5m');
+                              }
+                              setSymbolQuery('');
                               closeHeaderSearch();
                             }}
                           >
@@ -1062,33 +1084,12 @@ export const TopToolbar: React.FC = () => {
           <ChevronDown size={14} />
         </button>
 
-        <div className={`tf-slider-wrapper ${isTfOverflowing ? 'has-slider' : ''}`}>
-          {isTfOverflowing && canScrollLeft && (
-            <button
-              type="button"
-              className="tf-slider-nav-btn tf-slider-nav-prev"
-              data-testid="tf-slider-prev-btn"
-              title="Scroll timeframes left"
-              aria-label="Scroll timeframes left"
-              onClick={() => handleScrollTf('left')}
-            >
-              <ChevronLeft size={13} />
-            </button>
-          )}
-
+        <div className="tf-slider-wrapper">
           <div
-            ref={tfStripRef}
-            className={`quick-access-strip tf-quick-access-strip ${isTfOverflowing ? 'overflowing' : ''}`}
+            className="quick-access-strip tf-quick-access-strip"
             data-testid="favorite-timeframes-strip"
             role="group"
             aria-label="Favorite Timeframes"
-            onScroll={updateTfScrollState}
-            onWheel={(e) => {
-              if (e.currentTarget.scrollWidth > e.currentTarget.clientWidth && Math.abs(e.deltaY) > 0) {
-                e.currentTarget.scrollLeft += e.deltaY;
-                updateTfScrollState();
-              }
-            }}
           >
             {(() => {
               const customSet = new Set(customTimeframes);
@@ -1121,19 +1122,6 @@ export const TopToolbar: React.FC = () => {
               });
             })()}
           </div>
-
-          {isTfOverflowing && canScrollRight && (
-            <button
-              type="button"
-              className="tf-slider-nav-btn tf-slider-nav-next"
-              data-testid="tf-slider-next-btn"
-              title="Scroll timeframes right"
-              aria-label="Scroll timeframes right"
-              onClick={() => handleScrollTf('right')}
-            >
-              <ChevronRight size={13} />
-            </button>
-          )}
         </div>
 
         {openMenu === 'timeframe' && (
@@ -1289,127 +1277,16 @@ export const TopToolbar: React.FC = () => {
         style={{
           display: 'flex',
           alignItems: 'center',
-          gap: '4px',
-          color: isReplayActive ? '#2962ff' : undefined,
-          background: isReplayActive ? 'rgba(41, 98, 255, 0.15)' : undefined,
+          gap: '5px',
+          color: isReplayActive ? 'var(--accent-primary)' : undefined,
+          background: isReplayActive ? 'var(--accent-primary-muted)' : undefined,
         }}
       >
-        <RotateCcw size={16} />
-        <span style={{ fontSize: '12px', fontWeight: 500 }}>Replay</span>
+        <RotateCcw size={15} />
+        <span className="toolbar-replay-label" style={{ fontSize: '12px', fontWeight: 600 }}>Replay</span>
       </button>
 
-      <div className="toolbar-separator" />
-
-      {/* Hidden test compatibility triggers for toolbar-settings-button and toolbar-camera-button */}
-      <button
-        type="button"
-        data-testid="toolbar-settings-button"
-        style={{ display: 'none' }}
-        onClick={() => setSettingsModalOpen(!isSettingsModalOpen)}
-        title="Chart Appearance & Scale Settings"
-        aria-hidden="true"
-        tabIndex={-1}
-      >
-        <Settings size={16} />
-      </button>
-
-      <button
-        type="button"
-        data-testid="toolbar-camera-button"
-        style={{ display: 'none' }}
-        onClick={() => {
-          closeHeaderSearch();
-          setOpenMenu((m) => (m === 'camera' ? null : 'camera'));
-        }}
-        title="Take a snapshot / Export chart image (Ctrl+Alt+S)"
-        disabled={isCapturing}
-        aria-hidden="true"
-        tabIndex={-1}
-      >
-        <Camera size={16} />
-      </button>
-
-      {openMenu === 'camera' && (
-        <div
-          className="header-popover camera-snapshot-popover"
-          data-testid="camera-snapshot-menu"
-          style={{
-            minWidth: '220px',
-            right: 0,
-            left: 'auto',
-            padding: '6px 0',
-            zIndex: 1000,
-          }}
-        >
-          <div
-            style={{
-              padding: '6px 12px 8px',
-              fontSize: '11px',
-              fontWeight: 700,
-              color: '#787B86',
-              borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
-              letterSpacing: '0.04em',
-              textTransform: 'uppercase',
-            }}
-          >
-            Chart Snapshot
-          </div>
-
-          <button
-            type="button"
-            className="profile-menu-item"
-            data-testid="camera-download-btn"
-            onClick={() => void handleDownloadChart()}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              width: '100%',
-              padding: '8px 12px',
-              gap: '8px',
-              background: 'transparent',
-              border: 'none',
-              color: '#d1d4dc',
-              cursor: 'pointer',
-              textAlign: 'left',
-              fontSize: '12px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Download size={15} color="#2962FF" />
-              <span>Download image</span>
-            </div>
-            <span style={{ fontSize: '10px', color: '#787B86' }}>.PNG</span>
-          </button>
-
-          <button
-            type="button"
-            className="profile-menu-item"
-            data-testid="camera-copy-btn"
-            onClick={() => void handleCopyChart()}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              width: '100%',
-              padding: '8px 12px',
-              gap: '8px',
-              background: 'transparent',
-              border: 'none',
-              color: '#d1d4dc',
-              cursor: 'pointer',
-              textAlign: 'left',
-              fontSize: '12px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Copy size={15} color="#089981" />
-              <span>Copy image</span>
-            </div>
-            <span style={{ fontSize: '10px', color: '#787B86' }}>Ctrl+Alt+S</span>
-          </button>
-        </div>
-      )}
+      <div className="toolbar-spacer" aria-hidden="true" style={{ flex: '1 1 0', minWidth: 0 }} />
 
       {/* Option 5: Multi-Chart Layouts (Split Screen 1x / 2x / 4x) */}
       <div className="header-dropdown-wrap">
@@ -1452,321 +1329,86 @@ export const TopToolbar: React.FC = () => {
               zIndex: 1000,
             }}
           >
-            <div
-              style={{
-                padding: '6px 12px 8px',
-                fontSize: '11px',
-                fontWeight: 700,
-                color: '#787B86',
-                borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
-                letterSpacing: '0.04em',
-                textTransform: 'uppercase',
-              }}
-            >
+            <div className="multichart-layout-title">
               Select Chart Layout
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', padding: '10px 12px' }}>
-              {/* 1x Single Chart */}
-              <button
-                type="button"
-                data-testid="layout-btn-1x"
-                onClick={() => {
-                  setMultiChartLayout('1x');
-                  setOpenMenu(null);
-                }}
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '8px 6px',
-                  borderRadius: '4px',
-                  background: (!multiChartLayout || multiChartLayout === '1x') ? 'rgba(41, 98, 255, 0.2)' : 'rgba(255, 255, 255, 0.04)',
-                  border: (!multiChartLayout || multiChartLayout === '1x') ? '1px solid #2962FF' : '1px solid rgba(255, 255, 255, 0.1)',
-                  color: (!multiChartLayout || multiChartLayout === '1x') ? '#2962FF' : '#D1D4DC',
-                  cursor: 'pointer',
-                  fontSize: '11px',
-                  fontWeight: 600,
-                }}
-              >
-                <div style={{ width: '28px', height: '22px', border: '1px solid currentColor', borderRadius: '2px', background: 'rgba(41, 98, 255, 0.1)' }} />
-                <span>1 Chart</span>
-              </button>
-
-              {/* 2h Horizontal (2 Columns) */}
-              <button
-                type="button"
-                data-testid="layout-btn-2h"
-                onClick={() => {
-                  setMultiChartLayout('2h');
-                  setOpenMenu(null);
-                }}
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '8px 6px',
-                  borderRadius: '4px',
-                  background: multiChartLayout === '2h' ? 'rgba(41, 98, 255, 0.2)' : 'rgba(255, 255, 255, 0.04)',
-                  border: multiChartLayout === '2h' ? '1px solid #2962FF' : '1px solid rgba(255, 255, 255, 0.1)',
-                  color: multiChartLayout === '2h' ? '#2962FF' : '#D1D4DC',
-                  cursor: 'pointer',
-                  fontSize: '11px',
-                  fontWeight: 600,
-                }}
-              >
-                <div style={{ width: '28px', height: '22px', display: 'flex', gap: '2px' }}>
-                  <div style={{ flex: 1, border: '1px solid currentColor', borderRadius: '1px', background: 'rgba(41, 98, 255, 0.1)' }} />
-                  <div style={{ flex: 1, border: '1px solid currentColor', borderRadius: '1px', background: 'rgba(41, 98, 255, 0.1)' }} />
-                </div>
-                <span>2 Side-by-Side</span>
-              </button>
-
-              {/* 2v Vertical (2 Rows) */}
-              <button
-                type="button"
-                data-testid="layout-btn-2v"
-                onClick={() => {
-                  setMultiChartLayout('2v');
-                  setOpenMenu(null);
-                }}
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '8px 6px',
-                  borderRadius: '4px',
-                  background: multiChartLayout === '2v' ? 'rgba(41, 98, 255, 0.2)' : 'rgba(255, 255, 255, 0.04)',
-                  border: multiChartLayout === '2v' ? '1px solid #2962FF' : '1px solid rgba(255, 255, 255, 0.1)',
-                  color: multiChartLayout === '2v' ? '#2962FF' : '#D1D4DC',
-                  cursor: 'pointer',
-                  fontSize: '11px',
-                  fontWeight: 600,
-                }}
-              >
-                <div style={{ width: '28px', height: '22px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                  <div style={{ flex: 1, border: '1px solid currentColor', borderRadius: '1px', background: 'rgba(41, 98, 255, 0.1)' }} />
-                  <div style={{ flex: 1, border: '1px solid currentColor', borderRadius: '1px', background: 'rgba(41, 98, 255, 0.1)' }} />
-                </div>
-                <span>2 Stacked</span>
-              </button>
-
-              {/* 4x Grid (2x2) */}
-              <button
-                type="button"
-                data-testid="layout-btn-4x"
-                onClick={() => {
-                  setMultiChartLayout('4x');
-                  setOpenMenu(null);
-                }}
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '8px 6px',
-                  borderRadius: '4px',
-                  background: multiChartLayout === '4x' ? 'rgba(41, 98, 255, 0.2)' : 'rgba(255, 255, 255, 0.04)',
-                  border: multiChartLayout === '4x' ? '1px solid #2962FF' : '1px solid rgba(255, 255, 255, 0.1)',
-                  color: multiChartLayout === '4x' ? '#2962FF' : '#D1D4DC',
-                  cursor: 'pointer',
-                  fontSize: '11px',
-                  fontWeight: 600,
-                }}
-              >
-                <div style={{ width: '28px', height: '22px', display: 'grid', gridTemplateColumns: '1fr 1fr', gridTemplateRows: '1fr 1fr', gap: '2px' }}>
-                  <div style={{ border: '1px solid currentColor', borderRadius: '1px', background: 'rgba(41, 98, 255, 0.1)' }} />
-                  <div style={{ border: '1px solid currentColor', borderRadius: '1px', background: 'rgba(41, 98, 255, 0.1)' }} />
-                  <div style={{ border: '1px solid currentColor', borderRadius: '1px', background: 'rgba(41, 98, 255, 0.1)' }} />
-                  <div style={{ border: '1px solid currentColor', borderRadius: '1px', background: 'rgba(41, 98, 255, 0.1)' }} />
-                </div>
-                <span>4 Grid (2x2)</span>
-              </button>
+            <div className="multichart-layout-grid">
+              {(
+                [
+                  { id: '1x', label: '1 Chart', paneCount: 1, previewStyle: undefined },
+                  {
+                    id: '2h',
+                    label: '2 Side-by-Side',
+                    paneCount: 2,
+                    previewStyle: { display: 'flex', gap: '2px' } as React.CSSProperties,
+                  },
+                  {
+                    id: '2v',
+                    label: '2 Stacked',
+                    paneCount: 2,
+                    previewStyle: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '2px',
+                    } as React.CSSProperties,
+                  },
+                  {
+                    id: '4x',
+                    label: '4 Grid (2x2)',
+                    paneCount: 4,
+                    previewStyle: {
+                      display: 'grid',
+                      gridTemplateColumns: '1fr 1fr',
+                      gridTemplateRows: '1fr 1fr',
+                      gap: '2px',
+                    } as React.CSSProperties,
+                  },
+                ] as const
+              ).map((opt) => {
+                const isSelected =
+                  opt.id === '1x'
+                    ? !multiChartLayout || multiChartLayout === '1x'
+                    : multiChartLayout === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`layout-btn-${opt.id}`}
+                    className={`multichart-layout-option ${isSelected ? 'active' : ''}`}
+                    onClick={() => {
+                      setMultiChartLayout(opt.id);
+                      setOpenMenu(null);
+                    }}
+                  >
+                    {opt.paneCount === 1 ? (
+                      <div className="multichart-layout-preview multichart-layout-pane" />
+                    ) : (
+                      <div className="multichart-layout-preview" style={opt.previewStyle}>
+                        {Array.from({ length: opt.paneCount }).map((_, idx) => (
+                          <div
+                            key={idx}
+                            className="multichart-layout-pane"
+                            style={opt.paneCount === 2 ? { flex: 1, borderRadius: '1px' } : { borderRadius: '1px' }}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
       </div>
-
-      {/* F. User Profile — Top Right */}
-      <div className="header-dropdown-wrap header-profile-right">
-        <button
-          type="button"
-          className={`user-profile-pill ${openMenu === 'profile' ? 'open' : ''}`}
-          data-testid="titlebar-user-badge"
-          onClick={() => {
-            closeHeaderSearch();
-            setOpenMenu((m) => (m === 'profile' ? null : 'profile'));
-          }}
-          title={currentUser ? `${currentUser.fullName} (${currentUser.email})` : 'Account'}
-        >
-          <UserIcon size={16} color="#2962FF" />
-          <span className="user-profile-name">{currentUser?.fullName ?? 'Account'}</span>
-          <ChevronDown size={13} />
-        </button>
-
-        {openMenu === 'profile' && (
-          <div className="header-popover profile-popover" data-testid="user-profile-dropdown">
-            {currentUser && (
-              <div className="profile-popover-header">
-                <div className="profile-popover-name">{currentUser.fullName}</div>
-                <div className="profile-popover-email">{currentUser.email}</div>
-              </div>
-            )}
-            <button
-              type="button"
-              className="profile-menu-item"
-              data-testid="menu-profile-btn"
-              onClick={handleOpenProfile}
-            >
-              <UserIcon size={15} />
-              <span>Profile / Account</span>
-            </button>
-
-            <button
-              type="button"
-              className="profile-menu-item"
-              data-testid="menu-chart-settings-btn"
-              onClick={() => {
-                setOpenMenu(null);
-                setSettingsModalOpen(true);
-              }}
-            >
-              <Settings size={15} color="#2962FF" />
-              <span>Chart Settings</span>
-            </button>
-
-            <div className="popover-section-title" style={{ marginTop: 6 }}>
-              Chart Snapshot
-            </div>
-            <button
-              type="button"
-              className="profile-menu-item"
-              data-testid="menu-camera-download-btn"
-              onClick={() => {
-                setOpenMenu(null);
-                void handleDownloadChart();
-              }}
-            >
-              <Download size={15} color="#2962FF" />
-              <span>Download Image (.PNG)</span>
-            </button>
-            <button
-              type="button"
-              className="profile-menu-item"
-              data-testid="menu-camera-copy-btn"
-              onClick={() => {
-                setOpenMenu(null);
-                void handleCopyChart();
-              }}
-            >
-              <Copy size={15} color="#089981" />
-              <span>Copy Image (Ctrl+Alt+S)</span>
-            </button>
-
-            <div className="popover-section-title" style={{ marginTop: 6 }}>
-              Broker Connections
-            </div>
-            <button
-              type="button"
-              className="profile-menu-item"
-              data-testid="menu-exness-settings-btn"
-              onClick={() => {
-                setOpenMenu(null);
-                setExnessSettingsModalOpen(true);
-              }}
-            >
-              <Shield size={15} color="#f59e0b" />
-              <span>Exness Forex Settings</span>
-            </button>
-
-            <button
-              type="button"
-              className="profile-menu-item"
-              data-testid="menu-fyers-settings-btn"
-              onClick={() => {
-                setOpenMenu(null);
-                setFyersSettingsModalOpen(true);
-              }}
-            >
-              <Globe size={15} color="#3b82f6" />
-              <span>FYERS Indian Market Settings</span>
-            </button>
-
-            <div className="popover-section-title" style={{ marginTop: 6 }}>
-              Workspace Theme
-            </div>
-            <button
-              type="button"
-              className={`profile-menu-item ${appTheme === 'dark' ? 'active' : ''}`}
-              data-testid="theme-option-dark"
-              onClick={() => handleThemeChange('dark')}
-            >
-              <Moon size={15} />
-              <span>Dark Theme</span>
-            </button>
-            <button
-              type="button"
-              className={`profile-menu-item ${appTheme === 'light' ? 'active' : ''}`}
-              data-testid="theme-option-light"
-              onClick={() => handleThemeChange('light')}
-            >
-              <Sun size={15} />
-              <span>Light Theme</span>
-            </button>
-            <button
-              type="button"
-              className={`profile-menu-item ${appTheme === 'midnight' ? 'active' : ''}`}
-              data-testid="theme-option-midnight"
-              onClick={() => handleThemeChange('midnight')}
-            >
-              <Moon size={15} />
-              <span>Midnight Theme</span>
-            </button>
-
-            <div className="popover-divider" />
-
-            <button
-              type="button"
-              className="profile-menu-item danger"
-              data-testid="logout-btn"
-              onClick={() => void handleLogout()}
-            >
-              <LogOut size={15} />
-              <span>Logout</span>
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Camera Snapshot Toast Notification */}
-      {cameraToast && (
-        <div
-          data-testid="camera-toast-notification"
-          style={{
-            position: 'fixed',
-            top: '52px',
-            right: '24px',
-            zIndex: 9999,
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            background: '#1E222D',
-            border: '1px solid #2962FF',
-            color: '#FFFFFF',
-            padding: '8px 14px',
-            borderRadius: '6px',
-            boxShadow: '0 4px 16px rgba(0, 0, 0, 0.4)',
-            fontSize: '12px',
-            fontWeight: 500,
-          }}
-        >
-          <Check size={14} color="#089981" />
-          <span>{cameraToast.message}</span>
-        </div>
+        </>
+      ) : (
+        <div className="toolbar-spacer" aria-hidden="true" style={{ flex: '1 1 0', minWidth: 0 }} />
       )}
+
+      {/* Right-corner User Profile Menu (includes Chart Settings & Screenshot actions) */}
+      <UserProfileMenu />
     </nav>
   );
 };

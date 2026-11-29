@@ -423,7 +423,7 @@ export const DrawingToolSettingsModal: React.FC = () => {
                             type="text"
                             inputMode="decimal"
                             className="tv-setting-input narrow"
-                            style={{ width: 76, minWidth: 76, textAlign: 'center', fontFamily: 'var(--font-mono)' }}
+                            style={{ width: 76, minWidth: 76, textAlign: 'center', fontFamily: 'var(--font-ui)' }}
                             data-testid={`fib-row-ratio-${lvl.id}`}
                             value={String(lvl.ratio)}
                             onChange={(e) => {
@@ -681,6 +681,7 @@ export const DrawingToolSettingsModal: React.FC = () => {
                       </select>
                       <select
                         className="tv-setting-select"
+                        data-custom-drawing-font="true"
                         style={{ minWidth: 165, fontFamily: resolveDrawingFontStack(fontFamily) }}
                         data-testid="drawing-appearance-font-family"
                         value={
@@ -697,6 +698,7 @@ export const DrawingToolSettingsModal: React.FC = () => {
                         {DRAWING_FONT_OPTIONS.map((opt) => (
                           <option
                             key={opt.value}
+                            data-custom-drawing-font="true"
                             value={opt.value}
                             style={{ fontFamily: opt.cssStack }}
                           >

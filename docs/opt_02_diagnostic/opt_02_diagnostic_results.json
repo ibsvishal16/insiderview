@@ -1,0 +1,853 @@
+{
+  "1_IDLE_BASELINE": {
+    "name": "1_IDLE_BASELINE",
+    "durationSec": 8.02,
+    "treeTotalCpuSec": 0,
+    "treeEffectiveCpuPct": 0,
+    "hostNormalizedCpuPct": 0,
+    "processBreakdown": [],
+    "browserMetrics": {
+      "uiRenderCommits": 0,
+      "uiBatchesScheduled": 0,
+      "eventsProcessed": 0,
+      "totalRowRenders": 0,
+      "askRowRenders": 0,
+      "bidRowRenders": 0,
+      "meanFps": 118.37,
+      "totalDomNodes": 643,
+      "renderedAsks": 0,
+      "renderedBids": 0,
+      "orderBookLadderRows": 0,
+      "spacers": {
+        "topAskSpacerH": 0,
+        "bottomAskSpacerH": 0,
+        "topBidSpacerH": 0,
+        "bottomBidSpacerH": 0
+      }
+    },
+    "v8CategoryBreakdown": {
+      "ENGINE_IDLE": {
+        "totalMs": 7270.76,
+        "pct": 89.68
+      },
+      "OTHER_JAVASCRIPT": {
+        "totalMs": 788.35,
+        "pct": 9.72
+      },
+      "GARBAGE_COLLECTION": {
+        "totalMs": 34.58,
+        "pct": 0.43
+      },
+      "CHART_ENGINE": {
+        "totalMs": 12.59,
+        "pct": 0.16
+      },
+      "BROWSER_LAYOUT_PAINT": {
+        "totalMs": 1.14,
+        "pct": 0.01
+      }
+    },
+    "topFunctions": [
+      {
+        "functionName": "(idle)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 6934.03,
+        "category": "ENGINE_IDLE",
+        "pctOfTotal": 85.53
+      },
+      {
+        "functionName": "(program)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 336.73,
+        "category": "ENGINE_IDLE",
+        "pctOfTotal": 4.15
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 87.28,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 1.08
+      },
+      {
+        "functionName": "listener",
+        "url": "(native)",
+        "line": 71,
+        "selfTimeMs": 77.63,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.96
+      },
+      {
+        "functionName": "getBoundingClientRect",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 74.26,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.92
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 68.07,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.84
+      },
+      {
+        "functionName": "s",
+        "url": "index-DJPUiktd.js",
+        "line": 513,
+        "selfTimeMs": 47.75,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.59
+      },
+      {
+        "functionName": "xi",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 38.13,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.47
+      },
+      {
+        "functionName": "(garbage collector)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 34.58,
+        "category": "GARBAGE_COLLECTION",
+        "pctOfTotal": 0.43
+      },
+      {
+        "functionName": "eC",
+        "url": "index-DJPUiktd.js",
+        "line": 48,
+        "selfTimeMs": 26.17,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.32
+      },
+      {
+        "functionName": "Jp",
+        "url": "index-DJPUiktd.js",
+        "line": 47,
+        "selfTimeMs": 17.21,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.21
+      },
+      {
+        "functionName": "Cp",
+        "url": "index-DJPUiktd.js",
+        "line": 47,
+        "selfTimeMs": 15.16,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.19
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 513,
+        "selfTimeMs": 12.72,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.16
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 63,
+        "selfTimeMs": 11.6,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.14
+      },
+      {
+        "functionName": "fillRect",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 10.67,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.13
+      }
+    ]
+  },
+  "2_CHART_ONLY": {
+    "name": "2_CHART_ONLY",
+    "durationSec": 8.06,
+    "treeTotalCpuSec": 0,
+    "treeEffectiveCpuPct": 0,
+    "hostNormalizedCpuPct": 0,
+    "processBreakdown": [],
+    "browserMetrics": {
+      "uiRenderCommits": 0,
+      "uiBatchesScheduled": 0,
+      "eventsProcessed": 0,
+      "totalRowRenders": 0,
+      "askRowRenders": 0,
+      "bidRowRenders": 0,
+      "meanFps": 116.38,
+      "totalDomNodes": 643,
+      "renderedAsks": 0,
+      "renderedBids": 0,
+      "orderBookLadderRows": 0,
+      "spacers": {
+        "topAskSpacerH": 0,
+        "bottomAskSpacerH": 0,
+        "topBidSpacerH": 0,
+        "bottomBidSpacerH": 0
+      }
+    },
+    "v8CategoryBreakdown": {
+      "ENGINE_IDLE": {
+        "totalMs": 6531.91,
+        "pct": 80.76
+      },
+      "OTHER_JAVASCRIPT": {
+        "totalMs": 1509.79,
+        "pct": 18.67
+      },
+      "GARBAGE_COLLECTION": {
+        "totalMs": 23.3,
+        "pct": 0.29
+      },
+      "CHART_ENGINE": {
+        "totalMs": 19.54,
+        "pct": 0.24
+      },
+      "BROWSER_LAYOUT_PAINT": {
+        "totalMs": 3.36,
+        "pct": 0.04
+      }
+    },
+    "topFunctions": [
+      {
+        "functionName": "(idle)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 6067.78,
+        "category": "ENGINE_IDLE",
+        "pctOfTotal": 75.02
+      },
+      {
+        "functionName": "(program)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 464.13,
+        "category": "ENGINE_IDLE",
+        "pctOfTotal": 5.74
+      },
+      {
+        "functionName": "listener",
+        "url": "(native)",
+        "line": 71,
+        "selfTimeMs": 243.89,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 3.02
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 206.71,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 2.56
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 134.01,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 1.66
+      },
+      {
+        "functionName": "getBoundingClientRect",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 117.67,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 1.45
+      },
+      {
+        "functionName": "s",
+        "url": "index-DJPUiktd.js",
+        "line": 513,
+        "selfTimeMs": 91.06,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 1.13
+      },
+      {
+        "functionName": "eC",
+        "url": "index-DJPUiktd.js",
+        "line": 48,
+        "selfTimeMs": 37.16,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.46
+      },
+      {
+        "functionName": "ZE",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 28.78,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.36
+      },
+      {
+        "functionName": "xi",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 27.01,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.33
+      },
+      {
+        "functionName": "En",
+        "url": "index-DJPUiktd.js",
+        "line": 48,
+        "selfTimeMs": 26.87,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.33
+      },
+      {
+        "functionName": "fillText",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 25.9,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.32
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 63,
+        "selfTimeMs": 25.81,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.32
+      },
+      {
+        "functionName": "Cp",
+        "url": "index-DJPUiktd.js",
+        "line": 47,
+        "selfTimeMs": 23.71,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.29
+      },
+      {
+        "functionName": "(garbage collector)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 23.3,
+        "category": "GARBAGE_COLLECTION",
+        "pctOfTotal": 0.29
+      }
+    ]
+  },
+  "3_ORDERBOOK_FULL_CHURN": {
+    "name": "3_ORDERBOOK_FULL_CHURN",
+    "durationSec": 8.02,
+    "treeTotalCpuSec": 0,
+    "treeEffectiveCpuPct": 0,
+    "hostNormalizedCpuPct": 0,
+    "processBreakdown": [],
+    "browserMetrics": {
+      "uiRenderCommits": 69,
+      "uiBatchesScheduled": 69,
+      "eventsProcessed": 207,
+      "totalRowRenders": 2079,
+      "askRowRenders": 491,
+      "bidRowRenders": 1588,
+      "meanFps": 117.34,
+      "totalDomNodes": 797,
+      "renderedAsks": 7,
+      "renderedBids": 23,
+      "orderBookLadderRows": 30,
+      "spacers": {
+        "topAskSpacerH": 946,
+        "bottomAskSpacerH": 0,
+        "topBidSpacerH": 0,
+        "bottomBidSpacerH": 594
+      }
+    },
+    "v8CategoryBreakdown": {
+      "ENGINE_IDLE": {
+        "totalMs": 6983.52,
+        "pct": 86.65
+      },
+      "OTHER_JAVASCRIPT": {
+        "totalMs": 1042.91,
+        "pct": 12.94
+      },
+      "GARBAGE_COLLECTION": {
+        "totalMs": 29.95,
+        "pct": 0.37
+      },
+      "CHART_ENGINE": {
+        "totalMs": 2.93,
+        "pct": 0.04
+      }
+    },
+    "topFunctions": [
+      {
+        "functionName": "(idle)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 6408.77,
+        "category": "ENGINE_IDLE",
+        "pctOfTotal": 79.52
+      },
+      {
+        "functionName": "(program)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 574.75,
+        "category": "ENGINE_IDLE",
+        "pctOfTotal": 7.13
+      },
+      {
+        "functionName": "listener",
+        "url": "(native)",
+        "line": 71,
+        "selfTimeMs": 351.36,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 4.36
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 225,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 2.79
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 51.75,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.64
+      },
+      {
+        "functionName": "getBoundingClientRect",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 45.1,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.56
+      },
+      {
+        "functionName": "s",
+        "url": "index-DJPUiktd.js",
+        "line": 513,
+        "selfTimeMs": 36.95,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.46
+      },
+      {
+        "functionName": "(garbage collector)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 29.95,
+        "category": "GARBAGE_COLLECTION",
+        "pctOfTotal": 0.37
+      },
+      {
+        "functionName": "ZE",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 26.81,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.33
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 63,
+        "selfTimeMs": 18.87,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.23
+      },
+      {
+        "functionName": "En",
+        "url": "index-DJPUiktd.js",
+        "line": 48,
+        "selfTimeMs": 14.14,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.18
+      },
+      {
+        "functionName": "N1",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 13.92,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.17
+      },
+      {
+        "functionName": "fillText",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 13.26,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.16
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 513,
+        "selfTimeMs": 12.34,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.15
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 47,
+        "selfTimeMs": 10.75,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.13
+      }
+    ]
+  },
+  "4_ORDERBOOK_SELECTIVE_DEPTH": {
+    "name": "4_ORDERBOOK_SELECTIVE_DEPTH",
+    "durationSec": 8.06,
+    "treeTotalCpuSec": 0,
+    "treeEffectiveCpuPct": 0,
+    "hostNormalizedCpuPct": 0,
+    "processBreakdown": [],
+    "browserMetrics": {
+      "uiRenderCommits": 68,
+      "uiBatchesScheduled": 67,
+      "eventsProcessed": 200,
+      "totalRowRenders": 720,
+      "askRowRenders": 344,
+      "bidRowRenders": 376,
+      "meanFps": 117.39,
+      "totalDomNodes": 797,
+      "renderedAsks": 7,
+      "renderedBids": 23,
+      "orderBookLadderRows": 30,
+      "spacers": {
+        "topAskSpacerH": 946,
+        "bottomAskSpacerH": 0,
+        "topBidSpacerH": 0,
+        "bottomBidSpacerH": 594
+      }
+    },
+    "v8CategoryBreakdown": {
+      "ENGINE_IDLE": {
+        "totalMs": 6452.35,
+        "pct": 79.87
+      },
+      "OTHER_JAVASCRIPT": {
+        "totalMs": 1602.39,
+        "pct": 19.83
+      },
+      "GARBAGE_COLLECTION": {
+        "totalMs": 16.4,
+        "pct": 0.2
+      },
+      "CHART_ENGINE": {
+        "totalMs": 4.68,
+        "pct": 0.06
+      },
+      "BROWSER_LAYOUT_PAINT": {
+        "totalMs": 3.09,
+        "pct": 0.04
+      }
+    },
+    "topFunctions": [
+      {
+        "functionName": "(idle)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 5960.53,
+        "category": "ENGINE_IDLE",
+        "pctOfTotal": 73.78
+      },
+      {
+        "functionName": "listener",
+        "url": "(native)",
+        "line": 71,
+        "selfTimeMs": 585.52,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 7.25
+      },
+      {
+        "functionName": "(program)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 491.81,
+        "category": "ENGINE_IDLE",
+        "pctOfTotal": 6.09
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 422.21,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 5.23
+      },
+      {
+        "functionName": "s",
+        "url": "index-DJPUiktd.js",
+        "line": 513,
+        "selfTimeMs": 61.35,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.76
+      },
+      {
+        "functionName": "getBoundingClientRect",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 59.83,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.74
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 52.42,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.65
+      },
+      {
+        "functionName": "ZE",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 26.38,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.33
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 513,
+        "selfTimeMs": 21.65,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.27
+      },
+      {
+        "functionName": "Jp",
+        "url": "index-DJPUiktd.js",
+        "line": 47,
+        "selfTimeMs": 20.7,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.26
+      },
+      {
+        "functionName": "N1",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 18.45,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.23
+      },
+      {
+        "functionName": "Cp",
+        "url": "index-DJPUiktd.js",
+        "line": 47,
+        "selfTimeMs": 17.25,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.21
+      },
+      {
+        "functionName": "eC",
+        "url": "index-DJPUiktd.js",
+        "line": 48,
+        "selfTimeMs": 16.4,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.2
+      },
+      {
+        "functionName": "(garbage collector)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 16.4,
+        "category": "GARBAGE_COLLECTION",
+        "pctOfTotal": 0.2
+      },
+      {
+        "functionName": "fillRect",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 15.98,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.2
+      }
+    ]
+  },
+  "5_COMBINED_CHART_AND_ORDERBOOK": {
+    "name": "5_COMBINED_CHART_AND_ORDERBOOK",
+    "durationSec": 8.02,
+    "treeTotalCpuSec": 0,
+    "treeEffectiveCpuPct": 0,
+    "hostNormalizedCpuPct": 0,
+    "processBreakdown": [],
+    "browserMetrics": {
+      "uiRenderCommits": 67,
+      "uiBatchesScheduled": 68,
+      "eventsProcessed": 208,
+      "totalRowRenders": 2010,
+      "askRowRenders": 469,
+      "bidRowRenders": 1541,
+      "meanFps": 117.51,
+      "totalDomNodes": 797,
+      "renderedAsks": 7,
+      "renderedBids": 23,
+      "orderBookLadderRows": 30,
+      "spacers": {
+        "topAskSpacerH": 946,
+        "bottomAskSpacerH": 0,
+        "topBidSpacerH": 0,
+        "bottomBidSpacerH": 594
+      }
+    },
+    "v8CategoryBreakdown": {
+      "ENGINE_IDLE": {
+        "totalMs": 6864.6,
+        "pct": 85.09
+      },
+      "OTHER_JAVASCRIPT": {
+        "totalMs": 1170.8,
+        "pct": 14.51
+      },
+      "GARBAGE_COLLECTION": {
+        "totalMs": 22.45,
+        "pct": 0.28
+      },
+      "CHART_ENGINE": {
+        "totalMs": 7.69,
+        "pct": 0.1
+      },
+      "BROWSER_LAYOUT_PAINT": {
+        "totalMs": 1.56,
+        "pct": 0.02
+      }
+    },
+    "topFunctions": [
+      {
+        "functionName": "(idle)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 6290.8,
+        "category": "ENGINE_IDLE",
+        "pctOfTotal": 77.98
+      },
+      {
+        "functionName": "(program)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 573.8,
+        "category": "ENGINE_IDLE",
+        "pctOfTotal": 7.11
+      },
+      {
+        "functionName": "listener",
+        "url": "(native)",
+        "line": 71,
+        "selfTimeMs": 418.5,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 5.19
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 305.64,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 3.79
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 58.7,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.73
+      },
+      {
+        "functionName": "getBoundingClientRect",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 49.75,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.62
+      },
+      {
+        "functionName": "s",
+        "url": "index-DJPUiktd.js",
+        "line": 513,
+        "selfTimeMs": 35.65,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.44
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "(native)",
+        "line": 38,
+        "selfTimeMs": 30.35,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.38
+      },
+      {
+        "functionName": "(garbage collector)",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 22.45,
+        "category": "GARBAGE_COLLECTION",
+        "pctOfTotal": 0.28
+      },
+      {
+        "functionName": "N1",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 15.42,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.19
+      },
+      {
+        "functionName": "Jp",
+        "url": "index-DJPUiktd.js",
+        "line": 47,
+        "selfTimeMs": 14.21,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.18
+      },
+      {
+        "functionName": "fillText",
+        "url": "(native)",
+        "line": -1,
+        "selfTimeMs": 13.4,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.17
+      },
+      {
+        "functionName": "px",
+        "url": "index-DJPUiktd.js",
+        "line": 47,
+        "selfTimeMs": 11.04,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.14
+      },
+      {
+        "functionName": "ZE",
+        "url": "index-DJPUiktd.js",
+        "line": 518,
+        "selfTimeMs": 11.02,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.14
+      },
+      {
+        "functionName": "(anonymous)",
+        "url": "index-DJPUiktd.js",
+        "line": 47,
+        "selfTimeMs": 10.98,
+        "category": "OTHER_JAVASCRIPT",
+        "pctOfTotal": 0.14
+      }
+    ]
+  }
+}

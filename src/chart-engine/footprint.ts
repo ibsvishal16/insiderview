@@ -11,12 +11,16 @@
 import type {
   CanonicalCandle,
   FootprintAvailability,
+  FootprintAuctionSignal,
   FootprintBlockSizeMode,
   FootprintCandle,
   FootprintClusterLevel,
   FootprintDisplaySettings,
   FootprintLiveUpdateEvent,
   FootprintTickGroupingMode,
+  StackedImbalanceZone,
+  NakedPocLine,
+  UnfinishedBusinessLevel,
 } from '../types/market';
 import { calculateWilderAtr } from './renko';
 
@@ -45,12 +49,30 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   showBidAskCells: true,
   showDelta: true,
   highlightPoc: true,
-  pocColor: '#F59E0B',
+  pocColor: '#FACC15',
   highlightImbalance: true,
   bidImbalanceColor: '#FF6B78',
   askImbalanceColor: '#2DD4BF',
   imbalanceRatio: 3.0,
   imbalanceMinVolume: 0,
+  highlightStackedImbalance: true,
+  stackedImbalanceMinLevels: 3,
+  stackedBuyColor: '#089981',
+  stackedSellColor: '#F23645',
+  extendStackedZones: true,
+  unmitigatedZonesOnly: false,
+  showNakedPoc: true,
+  nakedPocColor: '#F59E0B',
+  stackedZoneOpacity: 0.25,
+  showUnfinishedBusiness: true,
+  unfinishedBusinessColor: '#A855F7',
+  extendUnfinishedLines: true,
+  unmitigatedUnfinishedOnly: true,
+  showAbsorptionZones: true,
+  absorptionColor: '#F97316',
+  showExhaustionPrints: true,
+  exhaustionColor: '#06B6D4',
+  showSinglePrintNodes: true,
   tickMultiplier: 'auto',
   fontSize: 10,
   cellOpacity: 0.85,
@@ -63,6 +85,10 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   showBarTotalVolume: true,
   showBarCvd: true,
   showBarDeltaChange: true,
+  showBarMaxMinDelta: true,
+  showBarBuySellPct: true,
+  showBarTradeCount: false,
+  showBarDeltaPct: true,
   barStatsFontSize: 10,
 });
 
@@ -142,7 +168,7 @@ export function sanitizeFootprintSettings(
       typeof raw.showBidAskCells === 'boolean' ? raw.showBidAskCells : fallback.showBidAskCells,
     showDelta: typeof raw.showDelta === 'boolean' ? raw.showDelta : fallback.showDelta,
     highlightPoc: typeof raw.highlightPoc === 'boolean' ? raw.highlightPoc : fallback.highlightPoc,
-    pocColor: sanitizeHexColor(raw.pocColor, fallback.pocColor ?? '#F59E0B'),
+    pocColor: sanitizeHexColor(raw.pocColor, fallback.pocColor ?? '#FACC15'),
     highlightImbalance:
       typeof raw.highlightImbalance === 'boolean'
         ? raw.highlightImbalance
@@ -157,6 +183,69 @@ export function sanitizeFootprintSettings(
     ),
     imbalanceRatio: ratio,
     imbalanceMinVolume: minVol,
+    highlightStackedImbalance:
+      typeof raw.highlightStackedImbalance === 'boolean'
+        ? raw.highlightStackedImbalance
+        : fallback.highlightStackedImbalance ?? true,
+    stackedImbalanceMinLevels:
+      Number.isFinite(Number(raw.stackedImbalanceMinLevels))
+        ? Math.max(2, Math.min(10, Math.round(Number(raw.stackedImbalanceMinLevels))))
+        : fallback.stackedImbalanceMinLevels ?? 3,
+    stackedBuyColor: sanitizeHexColor(raw.stackedBuyColor, fallback.stackedBuyColor ?? '#089981'),
+    stackedSellColor: sanitizeHexColor(raw.stackedSellColor, fallback.stackedSellColor ?? '#F23645'),
+    extendStackedZones:
+      typeof raw.extendStackedZones === 'boolean'
+        ? raw.extendStackedZones
+        : fallback.extendStackedZones ?? true,
+    unmitigatedZonesOnly:
+      typeof raw.unmitigatedZonesOnly === 'boolean'
+        ? raw.unmitigatedZonesOnly
+        : fallback.unmitigatedZonesOnly ?? false,
+    showNakedPoc:
+      typeof raw.showNakedPoc === 'boolean'
+        ? raw.showNakedPoc
+        : fallback.showNakedPoc ?? true,
+    nakedPocColor: sanitizeHexColor(raw.nakedPocColor, fallback.nakedPocColor ?? '#F59E0B'),
+    stackedZoneOpacity:
+      Number.isFinite(Number(raw.stackedZoneOpacity))
+        ? Math.max(0.05, Math.min(1, Math.round(Number(raw.stackedZoneOpacity) * 100) / 100))
+        : fallback.stackedZoneOpacity ?? 0.25,
+    showUnfinishedBusiness:
+      typeof raw.showUnfinishedBusiness === 'boolean'
+        ? raw.showUnfinishedBusiness
+        : fallback.showUnfinishedBusiness ?? true,
+    unfinishedBusinessColor: sanitizeHexColor(
+      raw.unfinishedBusinessColor,
+      fallback.unfinishedBusinessColor ?? '#A855F7',
+    ),
+    extendUnfinishedLines:
+      typeof raw.extendUnfinishedLines === 'boolean'
+        ? raw.extendUnfinishedLines
+        : fallback.extendUnfinishedLines ?? true,
+    unmitigatedUnfinishedOnly:
+      typeof raw.unmitigatedUnfinishedOnly === 'boolean'
+        ? raw.unmitigatedUnfinishedOnly
+        : fallback.unmitigatedUnfinishedOnly ?? true,
+    showAbsorptionZones:
+      typeof raw.showAbsorptionZones === 'boolean'
+        ? raw.showAbsorptionZones
+        : fallback.showAbsorptionZones ?? true,
+    absorptionColor: sanitizeHexColor(
+      raw.absorptionColor,
+      fallback.absorptionColor ?? '#F97316',
+    ),
+    showExhaustionPrints:
+      typeof raw.showExhaustionPrints === 'boolean'
+        ? raw.showExhaustionPrints
+        : fallback.showExhaustionPrints ?? true,
+    exhaustionColor: sanitizeHexColor(
+      raw.exhaustionColor,
+      fallback.exhaustionColor ?? '#06B6D4',
+    ),
+    showSinglePrintNodes:
+      typeof raw.showSinglePrintNodes === 'boolean'
+        ? raw.showSinglePrintNodes
+        : fallback.showSinglePrintNodes ?? true,
     tickMultiplier,
     fontSize,
     cellOpacity,
@@ -190,6 +279,22 @@ export function sanitizeFootprintSettings(
       typeof raw.showBarDeltaChange === 'boolean'
         ? raw.showBarDeltaChange
         : fallback.showBarDeltaChange ?? true,
+    showBarMaxMinDelta:
+      typeof raw.showBarMaxMinDelta === 'boolean'
+        ? raw.showBarMaxMinDelta
+        : fallback.showBarMaxMinDelta ?? true,
+    showBarBuySellPct:
+      typeof raw.showBarBuySellPct === 'boolean'
+        ? raw.showBarBuySellPct
+        : fallback.showBarBuySellPct ?? true,
+    showBarTradeCount:
+      typeof raw.showBarTradeCount === 'boolean'
+        ? raw.showBarTradeCount
+        : fallback.showBarTradeCount ?? false,
+    showBarDeltaPct:
+      typeof raw.showBarDeltaPct === 'boolean'
+        ? raw.showBarDeltaPct
+        : fallback.showBarDeltaPct ?? true,
     barStatsFontSize:
       Number.isFinite(Number(raw.barStatsFontSize))
         ? Math.max(8, Math.min(16, Math.round(Number(raw.barStatsFontSize))))
@@ -228,6 +333,8 @@ export interface FootprintCalculatedLevel extends FootprintClusterLevel {
   isPoc: boolean;
   isBidImbalance: boolean;
   isAskImbalance: boolean;
+  isStackedImbalance?: boolean;
+  stackedSide?: 'BUY' | 'SELL';
   bidIntensity: number;
   askIntensity: number;
   unclassifiedShare: number;
@@ -237,11 +344,20 @@ export interface FootprintCandleMetrics {
   candleOpenMs: number;
   tickStep: number;
   levels: FootprintCalculatedLevel[];
+  stackedImbalanceZones: StackedImbalanceZone[];
+  unfinishedLevels: UnfinishedBusinessLevel[];
+  auctionSignals: FootprintAuctionSignal[];
   totalBidVolume: number;
   totalAskVolume: number;
   totalUnclassifiedVolume: number;
   candleDelta: number;
   totalVolume: number;
+  maxDelta: number;
+  minDelta: number;
+  buyPct: number;
+  sellPct: number;
+  deltaPct: number;
+  tradeCount: number;
   pocPriceLevel: number | null;
   maxSideVolume: number;
   buyImbalanceCount: number;
@@ -254,7 +370,7 @@ function roundQty(v: number): number {
   return Math.round(v * 1e10) / 1e10;
 }
 
-function decimalsOfStep(step: number): number {
+export function decimalsOfStep(step: number): number {
   if (!Number.isFinite(step) || step <= 0) return 2;
   const s = step.toExponential();
   if (s.includes('e-')) {
@@ -451,12 +567,394 @@ export function detectDiagonalImbalances(
   return { bidImbalancePrices, askImbalancePrices };
 }
 
+/**
+ * Detects Stacked Imbalances (contiguous runs of >= minLevels consecutive prices with buy/sell diagonal imbalances).
+ */
+export function detectStackedImbalances(
+  sortedLevels: readonly FootprintClusterLevel[],
+  tickStep: number,
+  imbalancePrices: Set<number>,
+  side: 'BUY' | 'SELL',
+  minLevels = 3,
+  candleOpenMs = 0,
+): StackedImbalanceZone[] {
+  const zones: StackedImbalanceZone[] = [];
+  if (sortedLevels.length < minLevels || !Number.isFinite(tickStep) || tickStep <= 0) {
+    return zones;
+  }
+
+  const minCount = Math.max(2, Math.round(minLevels));
+  const tol = tickStep * 1e-3;
+  let currentRun: number[] = [];
+
+  for (let i = 0; i < sortedLevels.length; i++) {
+    const lvl = sortedLevels[i];
+    const hasImbalance = imbalancePrices.has(lvl.priceLevel);
+
+    if (hasImbalance) {
+      if (currentRun.length === 0) {
+        currentRun.push(lvl.priceLevel);
+      } else {
+        const prevPrice = currentRun[currentRun.length - 1];
+        if (Math.abs(lvl.priceLevel - prevPrice - tickStep) <= tol) {
+          currentRun.push(lvl.priceLevel);
+        } else {
+          if (currentRun.length >= minCount) {
+            zones.push({
+              candleOpenMs,
+              side,
+              priceBottom: currentRun[0],
+              priceTop: currentRun[currentRun.length - 1],
+              levelsCount: currentRun.length,
+              prices: [...currentRun],
+            });
+          }
+          currentRun = [lvl.priceLevel];
+        }
+      }
+    } else {
+      if (currentRun.length >= minCount) {
+        zones.push({
+          candleOpenMs,
+          side,
+          priceBottom: currentRun[0],
+          priceTop: currentRun[currentRun.length - 1],
+          levelsCount: currentRun.length,
+          prices: [...currentRun],
+        });
+      }
+      currentRun = [];
+    }
+  }
+
+  if (currentRun.length >= minCount) {
+    zones.push({
+      candleOpenMs,
+      side,
+      priceBottom: currentRun[0],
+      priceTop: currentRun[currentRun.length - 1],
+      levelsCount: currentRun.length,
+      prices: [...currentRun],
+    });
+  }
+
+  return zones;
+}
+
+/**
+ * Detects Unfinished Business / Unfinished Auction at candle extremes:
+ * - At candle HIGH (`sortedLevels[last]`): finished auction has `bidVolume === 0`. If both `bidVolume > 0` and `askVolume > 0`, it is an Unfinished Business HIGH.
+ * - At candle LOW (`sortedLevels[0]`): finished auction has `askVolume === 0`. If both `bidVolume > 0` and `askVolume > 0`, it is an Unfinished Business LOW.
+ */
+export function detectUnfinishedBusiness(
+  sortedLevels: readonly FootprintClusterLevel[],
+  candleOpenMs = 0,
+): UnfinishedBusinessLevel[] {
+  if (sortedLevels.length < 2) return [];
+  const out: UnfinishedBusinessLevel[] = [];
+  const lowLv = sortedLevels[0];
+  const highLv = sortedLevels[sortedLevels.length - 1];
+
+  if (lowLv.bidVolume > 0 && lowLv.askVolume > 0) {
+    out.push({
+      candleOpenMs,
+      extreme: 'LOW',
+      price: lowLv.priceLevel,
+      bidVolume: lowLv.bidVolume,
+      askVolume: lowLv.askVolume,
+    });
+  }
+  if (highLv.priceLevel !== lowLv.priceLevel && highLv.bidVolume > 0 && highLv.askVolume > 0) {
+    out.push({
+      candleOpenMs,
+      extreme: 'HIGH',
+      price: highLv.priceLevel,
+      bidVolume: highLv.bidVolume,
+      askVolume: highLv.askVolume,
+    });
+  }
+  return out;
+}
+
+/**
+ * Detects institutional Absorption (high-volume passive wall resisting follow-through at extremes),
+ * Exhaustion Prints (sharp volume taper across >=3 extreme levels), and interior Single-Print LVNs.
+ */
+export function detectAuctionSignals(params: {
+  sortedLevels: readonly FootprintClusterLevel[];
+  totalVolume: number;
+  candleDelta: number;
+  candleOpenMs: number;
+  isBearishClose?: boolean;
+}): FootprintAuctionSignal[] {
+  const { sortedLevels, totalVolume, candleDelta, candleOpenMs, isBearishClose } = params;
+  const n = sortedLevels.length;
+  if (n < 3 || totalVolume <= 0) return [];
+
+  const avgVol = totalVolume / n;
+  if (!Number.isFinite(avgVol) || avgVol <= 0) return [];
+
+  const signals: FootprintAuctionSignal[] = [];
+  const topQuartileStart = Math.max(1, Math.floor(n * 0.7));
+  const botQuartileEnd = Math.min(n - 2, Math.floor(n * 0.3));
+  const bearishBar = isBearishClose !== undefined ? isBearishClose : candleDelta <= 0;
+  const bullishBar = isBearishClose !== undefined ? !isBearishClose : candleDelta >= 0;
+
+  // 1. Absorption at Top (Heavy aggressive Ask hitting passive Sell Limit wall -> bar closes weak/bearish)
+  let topAbsBest: FootprintClusterLevel | null = null;
+  for (let i = topQuartileStart; i < n; i++) {
+    const lv = sortedLevels[i];
+    if (
+      lv.totalVolume >= avgVol * 1.65 &&
+      lv.askVolume > lv.bidVolume &&
+      bearishBar &&
+      (!topAbsBest || lv.totalVolume > topAbsBest.totalVolume)
+    ) {
+      topAbsBest = lv;
+    }
+  }
+  if (topAbsBest) {
+    signals.push({
+      candleOpenMs,
+      kind: 'ABSORPTION',
+      side: 'SELL',
+      priceLevel: topAbsBest.priceLevel,
+      volume: topAbsBest.totalVolume,
+      delta: topAbsBest.delta,
+      ratio: roundQty(topAbsBest.totalVolume / avgVol),
+      label: 'ABS',
+    });
+  }
+
+  // 2. Absorption at Bottom (Heavy aggressive Bid hitting passive Buy Limit wall -> bar closes strong/bullish)
+  let botAbsBest: FootprintClusterLevel | null = null;
+  for (let i = 0; i <= botQuartileEnd; i++) {
+    const lv = sortedLevels[i];
+    if (
+      lv.totalVolume >= avgVol * 1.65 &&
+      lv.bidVolume > lv.askVolume &&
+      bullishBar &&
+      (!botAbsBest || lv.totalVolume > botAbsBest.totalVolume)
+    ) {
+      botAbsBest = lv;
+    }
+  }
+  if (botAbsBest) {
+    signals.push({
+      candleOpenMs,
+      kind: 'ABSORPTION',
+      side: 'BUY',
+      priceLevel: botAbsBest.priceLevel,
+      volume: botAbsBest.totalVolume,
+      delta: botAbsBest.delta,
+      ratio: roundQty(botAbsBest.totalVolume / avgVol),
+      label: 'ABS',
+    });
+  }
+
+  // 3. Exhaustion Prints (monotonic tapering volume into candle High or Low across 3 extreme steps)
+  const top0 = sortedLevels[n - 1];
+  const top1 = sortedLevels[n - 2];
+  const top2 = sortedLevels[n - 3];
+  if (
+    top0.totalVolume > 0 &&
+    top1.totalVolume > top0.totalVolume &&
+    top2.totalVolume > top1.totalVolume &&
+    top2.totalVolume >= top0.totalVolume * 2.2
+  ) {
+    signals.push({
+      candleOpenMs,
+      kind: 'EXHAUSTION',
+      side: 'SELL',
+      priceLevel: top0.priceLevel,
+      volume: top0.totalVolume,
+      delta: top0.delta,
+      ratio: roundQty(top2.totalVolume / top0.totalVolume),
+      label: 'EXH',
+    });
+  }
+
+  const bot0 = sortedLevels[0];
+  const bot1 = sortedLevels[1];
+  const bot2 = sortedLevels[2];
+  if (
+    bot0.totalVolume > 0 &&
+    bot1.totalVolume > bot0.totalVolume &&
+    bot2.totalVolume > bot1.totalVolume &&
+    bot2.totalVolume >= bot0.totalVolume * 2.2
+  ) {
+    signals.push({
+      candleOpenMs,
+      kind: 'EXHAUSTION',
+      side: 'BUY',
+      priceLevel: bot0.priceLevel,
+      volume: bot0.totalVolume,
+      delta: bot0.delta,
+      ratio: roundQty(bot2.totalVolume / bot0.totalVolume),
+      label: 'EXH',
+    });
+  }
+
+  // 4. Single-Print / Low-Volume Rejection Nodes (LVN) flanked by high-volume neighbors
+  for (let i = 1; i < n - 1; i++) {
+    const lv = sortedLevels[i];
+    const prev = sortedLevels[i - 1];
+    const next = sortedLevels[i + 1];
+    if (
+      lv.totalVolume > 0 &&
+      lv.totalVolume <= avgVol * 0.28 &&
+      prev.totalVolume >= avgVol * 0.85 &&
+      next.totalVolume >= avgVol * 0.85
+    ) {
+      signals.push({
+        candleOpenMs,
+        kind: 'SINGLE_PRINT',
+        side: lv.delta >= 0 ? 'BUY' : 'SELL',
+        priceLevel: lv.priceLevel,
+        volume: lv.totalVolume,
+        delta: lv.delta,
+        ratio: roundQty(lv.totalVolume / avgVol),
+        label: 'LVN',
+      });
+    }
+  }
+
+  return signals;
+}
+
+/**
+ * Evaluates whether stacked imbalance zones, Naked POCs, and Unfinished Business levels
+ * are mitigated by subsequent price action.
+ *
+ * For a Buy Stacked Imbalance:
+ * Zone is between [priceBottom, priceTop]. If a subsequent bar trades low <= priceTop,
+ * the buying support has been tested/mitigated.
+ *
+ * For a Sell Stacked Imbalance:
+ * Zone is between [priceBottom, priceTop]. If a subsequent bar trades high >= priceBottom,
+ * the selling resistance has been tested/mitigated.
+ *
+ * For a Naked POC (nPOC):
+ * If a subsequent bar covers the POC price level (low <= pocPrice && high >= pocPrice),
+ * the naked POC has been tested/mitigated.
+ *
+ * For Unfinished Business (UB):
+ * - HIGH: mitigated when a subsequent bar trades strictly higher (`bar.high > price + tol`).
+ * - LOW: mitigated when a subsequent bar trades strictly lower (`bar.low < price - tol`).
+ */
+export function evaluateMitigationAndNakedPocs(params: {
+  zones: StackedImbalanceZone[];
+  pocs: Array<{ candleOpenMs: number; price: number; volume: number }>;
+  unfinishedLevels?: UnfinishedBusinessLevel[];
+  futureBars: Array<{ openTimeMs: number; high: number; low: number }>;
+  tickStep: number;
+}): {
+  zones: StackedImbalanceZone[];
+  nakedPocs: NakedPocLine[];
+  unfinishedLevels: UnfinishedBusinessLevel[];
+} {
+  const sortedBars = [...params.futureBars].sort((a, b) => a.openTimeMs - b.openTimeMs);
+  const tol = params.tickStep * 0.1;
+
+  // 1. Evaluate mitigation for each Stacked Imbalance Zone
+  const evaluatedZones: StackedImbalanceZone[] = params.zones.map((zone) => {
+    let mitigatedAtMs: number | null = null;
+    let isMitigated = false;
+
+    for (const bar of sortedBars) {
+      if (bar.openTimeMs <= zone.candleOpenMs) continue;
+
+      if (zone.side === 'BUY') {
+        // Buy support tested when subsequent bar dips into or below the top edge
+        if (bar.low <= zone.priceTop + tol) {
+          mitigatedAtMs = bar.openTimeMs;
+          isMitigated = true;
+          break;
+        }
+      } else {
+        // Sell resistance tested when subsequent bar rallies into or above the bottom edge
+        if (bar.high >= zone.priceBottom - tol) {
+          mitigatedAtMs = bar.openTimeMs;
+          isMitigated = true;
+          break;
+        }
+      }
+    }
+
+    return {
+      ...zone,
+      mitigatedAtMs,
+      isMitigated,
+    };
+  });
+
+  // 2. Evaluate mitigation for Naked POC lines
+  const nakedPocs: NakedPocLine[] = params.pocs.map((poc) => {
+    let mitigatedAtMs: number | null = null;
+    let isMitigated = false;
+
+    for (const bar of sortedBars) {
+      if (bar.openTimeMs <= poc.candleOpenMs) continue;
+
+      // POC touched when future bar's range spans the POC price
+      if (bar.low <= poc.price + tol && bar.high >= poc.price - tol) {
+        mitigatedAtMs = bar.openTimeMs;
+        isMitigated = true;
+        break;
+      }
+    }
+
+    return {
+      candleOpenMs: poc.candleOpenMs,
+      price: poc.price,
+      volume: poc.volume,
+      mitigatedAtMs,
+      isMitigated,
+    };
+  });
+
+  // 3. Evaluate mitigation for Unfinished Business levels
+  const unfinishedLevels: UnfinishedBusinessLevel[] = (params.unfinishedLevels ?? []).map((ub) => {
+    let mitigatedAtMs: number | null = null;
+    let isMitigated = false;
+
+    for (const bar of sortedBars) {
+      if (bar.openTimeMs <= ub.candleOpenMs) continue;
+      if (ub.extreme === 'HIGH' && bar.high > ub.price + tol) {
+        mitigatedAtMs = bar.openTimeMs;
+        isMitigated = true;
+        break;
+      }
+      if (ub.extreme === 'LOW' && bar.low < ub.price - tol) {
+        mitigatedAtMs = bar.openTimeMs;
+        isMitigated = true;
+        break;
+      }
+    }
+
+    return {
+      ...ub,
+      mitigatedAtMs,
+      isMitigated,
+    };
+  });
+
+  return {
+    zones: evaluatedZones,
+    nakedPocs,
+    unfinishedLevels,
+  };
+}
+
 export function computeCandleOrderFlowMetrics(
   candle: FootprintCandle,
   options?: {
     tickStep?: number;
     imbalanceRatio?: number;
     imbalanceMinVolume?: number;
+    highlightStackedImbalance?: boolean;
+    stackedImbalanceMinLevels?: number;
+    ohlcIsBearish?: boolean;
   },
 ): FootprintCandleMetrics {
   const tickStep =
@@ -472,12 +970,14 @@ export function computeCandleOrderFlowMetrics(
   let totalAskVolume = 0;
   let totalUnclassifiedVolume = 0;
   let maxSideVolume = 0;
+  let totalTradesFromLevels = 0;
   let pocLevel: FootprintClusterLevel | null = null;
 
   for (const lv of grouped) {
     totalBidVolume += lv.bidVolume;
     totalAskVolume += lv.askVolume;
     totalUnclassifiedVolume += lv.unclassifiedVolume;
+    totalTradesFromLevels += lv.tradeCount ?? 0;
     if (lv.bidVolume > maxSideVolume) maxSideVolume = lv.bidVolume;
     if (lv.askVolume > maxSideVolume) maxSideVolume = lv.askVolume;
 
@@ -502,15 +1002,33 @@ export function computeCandleOrderFlowMetrics(
     options?.imbalanceMinVolume ?? 0,
   );
 
-  const calcLevels: FootprintCalculatedLevel[] = grouped.map((lv) => ({
-    ...lv,
-    isPoc: pocPriceLevel !== null && lv.priceLevel === pocPriceLevel,
-    isBidImbalance: bidImbalancePrices.has(lv.priceLevel),
-    isAskImbalance: askImbalancePrices.has(lv.priceLevel),
-    bidIntensity: maxSideVolume > 0 ? Math.min(1, lv.bidVolume / maxSideVolume) : 0,
-    askIntensity: maxSideVolume > 0 ? Math.min(1, lv.askVolume / maxSideVolume) : 0,
-    unclassifiedShare: lv.totalVolume > 0 ? Math.min(1, lv.unclassifiedVolume / lv.totalVolume) : 0,
-  }));
+  const minStackedLevels = options?.stackedImbalanceMinLevels ?? 3;
+  const buyStackedZones = options?.highlightStackedImbalance !== false
+    ? detectStackedImbalances(grouped, tickStep, askImbalancePrices, 'BUY', minStackedLevels, candle.candleOpenMs)
+    : [];
+  const sellStackedZones = options?.highlightStackedImbalance !== false
+    ? detectStackedImbalances(grouped, tickStep, bidImbalancePrices, 'SELL', minStackedLevels, candle.candleOpenMs)
+    : [];
+  const stackedImbalanceZones = [...buyStackedZones, ...sellStackedZones];
+
+  const stackedBuyPriceSet = new Set<number>(buyStackedZones.flatMap((z) => z.prices));
+  const stackedSellPriceSet = new Set<number>(sellStackedZones.flatMap((z) => z.prices));
+
+  const calcLevels: FootprintCalculatedLevel[] = grouped.map((lv) => {
+    const isStackedBuy = stackedBuyPriceSet.has(lv.priceLevel);
+    const isStackedSell = stackedSellPriceSet.has(lv.priceLevel);
+    return {
+      ...lv,
+      isPoc: pocPriceLevel !== null && lv.priceLevel === pocPriceLevel,
+      isBidImbalance: bidImbalancePrices.has(lv.priceLevel),
+      isAskImbalance: askImbalancePrices.has(lv.priceLevel),
+      isStackedImbalance: isStackedBuy || isStackedSell,
+      stackedSide: isStackedBuy ? 'BUY' : (isStackedSell ? 'SELL' : undefined),
+      bidIntensity: maxSideVolume > 0 ? Math.min(1, lv.bidVolume / maxSideVolume) : 0,
+      askIntensity: maxSideVolume > 0 ? Math.min(1, lv.askVolume / maxSideVolume) : 0,
+      unclassifiedShare: lv.totalVolume > 0 ? Math.min(1, lv.unclassifiedVolume / lv.totalVolume) : 0,
+    };
+  });
 
   totalBidVolume = roundQty(totalBidVolume);
   totalAskVolume = roundQty(totalAskVolume);
@@ -518,15 +1036,51 @@ export function computeCandleOrderFlowMetrics(
   const candleDelta = roundQty(totalAskVolume - totalBidVolume);
   const totalVolume = roundQty(totalBidVolume + totalAskVolume + totalUnclassifiedVolume);
 
+  // Intra-bar cumulative delta sweep excursion (low->high on bullish bar, high->low on bearish bar)
+  const isBearish = options?.ohlcIsBearish ?? candleDelta < 0;
+  const sweepLevels = isBearish ? [...grouped].reverse() : grouped;
+  let runningExcursion = 0;
+  let maxDelta = Math.max(0, candleDelta);
+  let minDelta = Math.min(0, candleDelta);
+  for (const lv of sweepLevels) {
+    runningExcursion = roundQty(runningExcursion + lv.delta);
+    if (runningExcursion > maxDelta) maxDelta = runningExcursion;
+    if (runningExcursion < minDelta) minDelta = runningExcursion;
+  }
+
+  const classifiedVol = totalBidVolume + totalAskVolume;
+  const buyPct = classifiedVol > 0 ? Math.round((totalAskVolume / classifiedVol) * 100) : 50;
+  const sellPct = classifiedVol > 0 ? 100 - buyPct : 50;
+  const deltaPct = totalVolume > 0 ? Math.round((candleDelta / totalVolume) * 100) : 0;
+  const tradeCount = Math.max(candle.tradeCount ?? 0, totalTradesFromLevels);
+
+  const unfinishedLevels = detectUnfinishedBusiness(grouped, candle.candleOpenMs);
+  const auctionSignals = detectAuctionSignals({
+    sortedLevels: grouped,
+    totalVolume,
+    candleDelta,
+    candleOpenMs: candle.candleOpenMs,
+    isBearishClose: options?.ohlcIsBearish,
+  });
+
   return {
     candleOpenMs: candle.candleOpenMs,
     tickStep,
     levels: calcLevels,
+    stackedImbalanceZones,
+    unfinishedLevels,
+    auctionSignals,
     totalBidVolume,
     totalAskVolume,
     totalUnclassifiedVolume,
     candleDelta,
     totalVolume,
+    maxDelta: roundQty(maxDelta),
+    minDelta: roundQty(minDelta),
+    buyPct,
+    sellPct,
+    deltaPct,
+    tradeCount,
     pocPriceLevel,
     maxSideVolume,
     buyImbalanceCount: askImbalancePrices.size,
@@ -537,7 +1091,9 @@ export function computeCandleOrderFlowMetrics(
         candle.completenessStatus === 'PARTIAL_RECONNECT_GAP' ||
         candle.completenessStatus === 'RECENT_TRADES_ONLY' ||
         candle.completenessStatus === 'GAP_DETECTED' ||
-        candle.completenessStatus === 'BACKFILL_UNAVAILABLE',
+        candle.completenessStatus === 'BACKFILL_UNAVAILABLE' ||
+        candle.completenessStatus === 'DEGRADED_LOCAL_OVERFLOW' ||
+        candle.completenessStatus === 'DEGRADED_UNKNOWN_ATTRIBUTION',
     ),
     hasUnclassified: totalUnclassifiedVolume > 0,
   };
@@ -607,21 +1163,41 @@ export function mergeLiveFootprintUpdate(
   return true;
 }
 
+const footprintVolumeCache = new Map<number, string>();
+const MAX_FP_VOL_CACHE = 4096;
+
 export function formatFootprintVolume(val: number): string {
   if (!Number.isFinite(val) || Math.abs(val) < 1e-9) {
     return '0';
   }
+  const cached = footprintVolumeCache.get(val);
+  if (cached !== undefined) return cached;
+
   const abs = Math.abs(val);
   const sign = val < 0 ? '-' : '';
-  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
-  if (abs >= 10_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
-  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(2)}K`;
-  if (abs >= 100) return `${sign}${abs.toFixed(0)}`;
-  if (abs >= 10) return `${sign}${abs.toFixed(1)}`;
-  if (abs >= 1) return `${sign}${abs.toFixed(2)}`;
-  if (abs >= 0.01) return `${sign}${abs.toFixed(3)}`;
-  return `${sign}${abs.toFixed(4)}`;
+  let res: string;
+  if (abs >= 1_000_000) res = `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+  else if (abs >= 10_000) res = `${sign}${(abs / 1_000).toFixed(1)}K`;
+  else if (abs >= 1_000) res = `${sign}${(abs / 1_000).toFixed(2)}K`;
+  else if (abs >= 100) res = `${sign}${abs.toFixed(0)}`;
+  else if (abs >= 10) res = `${sign}${abs.toFixed(1)}`;
+  else if (abs >= 1) res = `${sign}${abs.toFixed(2)}`;
+  else if (abs >= 0.01) res = `${sign}${abs.toFixed(3)}`;
+  else res = `${sign}${abs.toFixed(4)}`;
+
+  if (footprintVolumeCache.size >= MAX_FP_VOL_CACHE) {
+    const iter = footprintVolumeCache.keys();
+    for (let i = 0; i < 512; i++) {
+      const k = iter.next().value;
+      if (k !== undefined) footprintVolumeCache.delete(k);
+    }
+  }
+  footprintVolumeCache.set(val, res);
+  return res;
 }
+
+const footprintCellVolumeCache = new Map<number, string>();
+const MAX_FP_CELL_CACHE = 4096;
 
 /**
  * Compact numeric label for inside Volume Footprint cluster cells (omits trailing .0 for whole numbers >= 10).
@@ -630,13 +1206,28 @@ export function formatFootprintCellVolume(val: number): string {
   if (!Number.isFinite(val) || Math.abs(val) < 1e-9) {
     return '0';
   }
+  const cached = footprintCellVolumeCache.get(val);
+  if (cached !== undefined) return cached;
+
   const abs = Math.abs(val);
+  let res: string;
   if (abs >= 10 && Math.abs(abs - Math.round(abs)) < 0.05) {
-    if (abs >= 1_000_000) return `${(abs / 1_000_000).toFixed(1)}M`;
-    if (abs >= 10_000) return `${(abs / 1_000).toFixed(1)}K`;
-    return String(Math.round(abs));
+    if (abs >= 1_000_000) res = `${(abs / 1_000_000).toFixed(1)}M`;
+    else if (abs >= 10_000) res = `${(abs / 1_000).toFixed(1)}K`;
+    else res = String(Math.round(abs));
+  } else {
+    res = formatFootprintVolume(val);
   }
-  return formatFootprintVolume(val);
+
+  if (footprintCellVolumeCache.size >= MAX_FP_CELL_CACHE) {
+    const iter = footprintCellVolumeCache.keys();
+    for (let i = 0; i < 512; i++) {
+      const k = iter.next().value;
+      if (k !== undefined) footprintCellVolumeCache.delete(k);
+    }
+  }
+  footprintCellVolumeCache.set(val, res);
+  return res;
 }
 
 export function resolveFootprintAvailabilityState(params: {
@@ -656,7 +1247,7 @@ export function resolveFootprintAvailabilityState(params: {
       hasData: false,
       historicalAvailable: false,
       message:
-        'Trade Footprint unavailable for Forex OTC quotes. Use Footprint (Inner Candle) for 1m-derived intra clusters.',
+        'Trade Footprint unavailable for Forex OTC quotes. Use Footprint (Intrabar) for 1m-derived intra clusters.',
     };
   }
   if (!candles.length) {
@@ -723,4 +1314,79 @@ export function buildFootprintRenderRows(
     });
   }
   return rows;
+}
+
+/**
+ * ATAS-Grade Big Trades Micro-Window Iceberg Aggregation.
+ *
+ * Consecutive execution fills occurring within `windowMs` (default 250ms)
+ * at the same price level with the same aggressor side ('BUY' or 'SELL')
+ * represent fragmented iceberg/block executions. They are merged into a single
+ * institutional Big Trade record with accumulated volume and fill counts.
+ */
+export interface RawTradeRecord {
+  tradeId?: string;
+  timestampMs?: number;
+  price: number;
+  quantity: number;
+  aggressorSide?: string;
+}
+
+export interface AggregatedBigTrade {
+  tradeId: string;
+  timestamp: number;
+  price: number;
+  quantity: number;
+  aggressorSide: 'BUY' | 'SELL';
+  tradeCount: number;
+}
+
+export function aggregateMicroWindowTrades(
+  trades: readonly RawTradeRecord[],
+  windowMs = 250,
+  maxPriceDiff = 0.5,
+): AggregatedBigTrade[] {
+  if (!trades || trades.length === 0) return [];
+
+  // Sort chronologically
+  const sorted = [...trades].sort((a, b) => (a.timestampMs || 0) - (b.timestampMs || 0));
+  const aggregated: AggregatedBigTrade[] = [];
+
+  for (const t of sorted) {
+    if (!t.quantity || t.quantity <= 0) continue;
+    const side = t.aggressorSide === 'BUY' || t.aggressorSide === 'SELL' ? t.aggressorSide : null;
+    if (!side) continue;
+
+    const tMs = t.timestampMs && t.timestampMs > 0 ? t.timestampMs : Date.now();
+    const prev = aggregated.length > 0 ? aggregated[aggregated.length - 1] : null;
+
+    if (
+      prev &&
+      prev.aggressorSide === side &&
+      Math.abs(prev.price - t.price) <= Math.max(0.0000001, maxPriceDiff) &&
+      Math.abs(tMs - prev.timestamp) <= windowMs
+    ) {
+      // Iceberg burst merge: same side, adjacent price, within micro window
+      const totalQty = prev.quantity + t.quantity;
+      prev.price = (prev.price * prev.quantity + t.price * t.quantity) / totalQty;
+      prev.quantity = totalQty;
+      prev.timestamp = Math.max(prev.timestamp, tMs);
+      prev.tradeCount += 1;
+      prev.tradeId = `${prev.tradeId}_m${prev.tradeCount}`;
+    } else {
+      aggregated.push({
+        tradeId:
+          t.tradeId && t.tradeId.trim().length > 0
+            ? t.tradeId.trim()
+            : `agg:${tMs}:${t.price.toFixed(4)}:${t.quantity.toFixed(4)}:${side}`,
+        timestamp: tMs,
+        price: t.price,
+        quantity: t.quantity,
+        aggressorSide: side,
+        tradeCount: 1,
+      });
+    }
+  }
+
+  return aggregated;
 }

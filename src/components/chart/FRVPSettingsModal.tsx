@@ -48,7 +48,7 @@ export const FRVPSettingsModal: React.FC = () => {
             ? avpSettings
             : frvpSettings;
   const appTheme = useAppStore((s) => s.appTheme);
-  const isDark = appTheme === 'dark';
+  const isDark = appTheme !== 'light';
 
   const themeColors = {
     cardBg: isDark ? '#0B0E14' : '#FFFFFF',
@@ -259,7 +259,7 @@ export const FRVPSettingsModal: React.FC = () => {
           flexDirection: 'column',
           maxHeight: '90vh',
           color: themeColors.text,
-          fontFamily: '"Segoe UI Variable Text", "Segoe UI", "Inter", -apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, Ubuntu, sans-serif',
+          fontFamily: 'var(--font-ui)',
           overflow: 'hidden',
         }}
       >
@@ -348,7 +348,7 @@ export const FRVPSettingsModal: React.FC = () => {
                   padding: '8px 4px 10px',
                   color: isActive ? themeColors.tabActiveText : themeColors.subText,
                   fontSize: 13,
-                  fontWeight: isActive ? 600 : 500,
+                  fontWeight: 600,
                   cursor: 'pointer',
                   transition: 'color 0.15s',
                 }}
@@ -1006,7 +1006,7 @@ export const FRVPSettingsModal: React.FC = () => {
                 padding: '6px 12px',
                 color: themeColors.btnText,
                 fontSize: 13,
-                fontWeight: 500,
+                fontWeight: 600,
                 cursor: 'pointer',
                 display: 'flex',
                 alignItems: 'center',
@@ -1070,7 +1070,7 @@ export const FRVPSettingsModal: React.FC = () => {
                 padding: '6px 16px',
                 color: themeColors.btnText,
                 fontSize: 13,
-                fontWeight: 500,
+                fontWeight: 600,
                 cursor: 'pointer',
               }}
             >

@@ -141,7 +141,7 @@ export const CreateAlertDialog: React.FC = () => {
               border: 'none',
               background: 'none',
               cursor: 'pointer',
-              fontWeight: activeTab === 'settings' ? 600 : 400,
+              fontWeight: 600,
               color: activeTab === 'settings' ? '#2962ff' : 'var(--text-secondary, #787b86)',
               borderBottom: activeTab === 'settings' ? '2px solid #2962ff' : '2px solid transparent',
             }}
@@ -157,7 +157,7 @@ export const CreateAlertDialog: React.FC = () => {
               border: 'none',
               background: 'none',
               cursor: 'pointer',
-              fontWeight: activeTab === 'notifications' ? 600 : 400,
+              fontWeight: 600,
               color: activeTab === 'notifications' ? '#2962ff' : 'var(--text-secondary, #787b86)',
               borderBottom: activeTab === 'notifications' ? '2px solid #2962ff' : '2px solid transparent',
             }}
@@ -214,7 +214,7 @@ export const CreateAlertDialog: React.FC = () => {
                     padding: '8px 12px',
                     borderRadius: 4,
                     outline: 'none',
-                    fontFamily: 'var(--font-mono, monospace)',
+                    fontFamily: 'var(--font-ui)',
                   }}
                   required
                 />
@@ -276,7 +276,7 @@ export const CreateAlertDialog: React.FC = () => {
                     onChange={(e) => setShowToast(e.target.checked)}
                   />
                   <div>
-                    <div style={{ fontWeight: 500 }}>Show toast notification</div>
+                    <div style={{ fontWeight: 600 }}>Show toast notification</div>
                     <div style={{ fontSize: 11, color: 'var(--text-secondary, #787b86)' }}>
                       Displays an onsite notification in the app corner.
                     </div>
@@ -291,7 +291,7 @@ export const CreateAlertDialog: React.FC = () => {
                       onChange={(e) => setPlaySound(e.target.checked)}
                     />
                     <div>
-                      <div style={{ fontWeight: 500 }}>Play sound</div>
+                      <div style={{ fontWeight: 600 }}>Play sound</div>
                       <div style={{ fontSize: 11, color: 'var(--text-secondary, #787b86)' }}>
                         Plays an audio cue when your alert triggers.
                       </div>

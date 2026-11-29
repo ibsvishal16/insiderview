@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BrushToolIcon,
   CrosshairToolIcon,
@@ -8,8 +8,7 @@ import {
   FibBarsToolIcon,
   FRVPToolIcon,
   AVPToolIcon,
-  ADPToolIcon,
-  FRDPToolIcon,
+  AVWAPToolIcon,
   HideDrawingsToolIcon,
   HLineToolIcon,
   HRayToolIcon,
@@ -35,8 +34,23 @@ import type { DrawingToolId } from '../../chart-engine';
 import { useAppStore } from '../../store/useAppStore';
 import { Star } from 'lucide-react';
 
-const ICON_SIZE = 24;
-const STROKE_WIDTH = 1.6;
+const ICON_SIZE = 20;
+const STROKE_WIDTH = 1.2;
+
+const TRADING_STICKERS = [
+  { emoji: '🎯', label: 'Target / TP' },
+  { emoji: '🛑', label: 'Stop Loss / Invalidation' },
+  { emoji: '🚀', label: 'Breakout / Momentum' },
+  { emoji: '💰', label: 'Profit / Cash' },
+  { emoji: '🔥', label: 'High Volume Spike' },
+  { emoji: '⚠️', label: 'Warning / Risk' },
+  { emoji: '📈', label: 'Uptrend / Higher High' },
+  { emoji: '📉', label: 'Downtrend / Lower Low' },
+  { emoji: '🐂', label: 'Bullish Bias' },
+  { emoji: '🐻', label: 'Bearish Bias' },
+  { emoji: '💎', label: 'Key Support / Value' },
+  { emoji: '⚡', label: 'Fast Scalp Trigger' },
+];
 
 export const LeftDrawingBar: React.FC = () => {
   const barRef = useRef<HTMLElement | null>(null);
@@ -47,8 +61,8 @@ export const LeftDrawingBar: React.FC = () => {
   const [shapesMenuOpen, setShapesMenuOpen] = useState(false);
   const [posMenuOpen, setPosMenuOpen] = useState(false);
   const [brushTextMenuOpen, setBrushTextMenuOpen] = useState(false);
+  const [iconsMenuOpen, setIconsMenuOpen] = useState(false);
   const [deleteMenuOpen, setDeleteMenuOpen] = useState(false);
-  const [drawModeLocked, setDrawModeLocked] = useState(false);
 
   // Active tool selections per group
   const [lastLineTool, setLastLineTool] = useState<DrawingToolId>('trendline');
@@ -56,18 +70,51 @@ export const LeftDrawingBar: React.FC = () => {
   const [lastShapeTool, setLastShapeTool] = useState<DrawingToolId>('rectangle');
 
   const activeDrawingTool = useAppStore((s) => s.activeDrawingTool);
+  const drawModeLocked = useAppStore((s) => s.drawModeLocked);
+  const toggleDrawModeLocked = useAppStore((s) => s.toggleDrawModeLocked);
+  const setActiveSticker = useAppStore((s) => s.setActiveSticker);
+  const triggerChartZoom = useAppStore((s) => s.triggerChartZoom);
   const favoriteDrawingTools = useAppStore((s) => s.favoriteDrawingTools);
   const showFavoriteBar = useAppStore((s) => s.showFavoriteBar);
   const magnetEnabled = useAppStore((s) => s.magnetEnabled);
   const drawingsLocked = useAppStore((s) => s.drawingsLocked);
   const drawingsHidden = useAppStore((s) => s.drawingsHidden);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
+  const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const drawings = useAppStore((s) => s.drawings);
   const selectedDrawingId = useAppStore((s) => s.selectedDrawingId);
   const indicators = useAppStore((s) => s.indicators);
   const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
   const pvpSettings = useAppStore((s) => s.pvpSettings);
+
+  const currentInstrumentKey = selectedInstrumentId || (selectedSymbol ? `SYM:${selectedSymbol}` : undefined);
+
+  const activeChartDrawings = useMemo(() => {
+    return drawings.filter((d) => {
+      const dInst = d.instrumentId?.toUpperCase();
+      const dSym = (d as any).symbol?.toUpperCase();
+      const curInst = currentInstrumentKey?.toUpperCase();
+      const selSym = selectedSymbol?.toUpperCase();
+      const selId = selectedInstrumentId?.toUpperCase();
+
+      if (curInst && (dInst === curInst || dSym === curInst)) return true;
+      if (selSym && (dInst === selSym || dSym === selSym)) return true;
+      if (selId && (dInst === selId || dSym === selId)) return true;
+      if (selSym && dInst?.replace(/^SYM:/i, '') === selSym.replace(/^SYM:/i, '')) return true;
+      if (selId && dInst?.replace(/^SYM:/i, '') === selId.replace(/^SYM:/i, '')) return true;
+      if (selSym && dInst?.replace(/^OPTION:/i, '') === selSym.replace(/^OPTION:/i, '')) return true;
+      return false;
+    });
+  }, [drawings, currentInstrumentKey, selectedSymbol, selectedInstrumentId]);
+
+  const hasDeletableItems =
+    activeChartDrawings.length > 0 ||
+    drawings.length > 0 ||
+    indicators.length > 0 ||
+    volumeProfileSettings.enabled ||
+    svpSettings.enabled ||
+    pvpSettings.enabled;
 
   const setActiveDrawingTool = useAppStore((s) => s.setActiveDrawingTool);
   const toggleFavoriteDrawingTool = useAppStore((s) => s.toggleFavoriteDrawingTool);
@@ -90,6 +137,7 @@ export const LeftDrawingBar: React.FC = () => {
     setShapesMenuOpen(false);
     setPosMenuOpen(false);
     setBrushTextMenuOpen(false);
+    setIconsMenuOpen(false);
     setDeleteMenuOpen(false);
   };
 
@@ -145,10 +193,9 @@ export const LeftDrawingBar: React.FC = () => {
 
   // 5. Prediction & Measurement / Trade Position
   const posTools: DrawingToolItemMeta[] = [
-    { id: 'frvp', label: 'Fixed Range Volume Profile', Icon: FRVPToolIcon },
-    { id: 'avp', label: 'Anchored Volume Profile', Icon: AVPToolIcon },
-    { id: 'adp', label: 'Anchored Delta Profile', Icon: ADPToolIcon },
-    { id: 'frdp', label: 'Fixed Range Delta Profile', Icon: FRDPToolIcon },
+    { id: 'frvp', label: 'Fixed Range Profile (Volume & Delta)', Icon: FRVPToolIcon },
+    { id: 'avp', label: 'Anchored Profile (Volume & Delta)', Icon: AVPToolIcon },
+    { id: 'avwap', label: 'Anchored VWAP (±σ Bands)', Icon: AVWAPToolIcon },
     { id: 'longPosition', label: 'Long Position', Icon: LongPositionToolIcon },
     { id: 'shortPosition', label: 'Short Position', Icon: ShortPositionToolIcon },
     { id: 'measure', label: 'Price Range', Icon: PriceRangeToolIcon },
@@ -188,7 +235,7 @@ export const LeftDrawingBar: React.FC = () => {
               closeAllMenus();
             }}
           >
-            <Icon size={18} strokeWidth={STROKE_WIDTH} />
+            <Icon size={17} strokeWidth={STROKE_WIDTH} />
             <span>{label}</span>
           </button>
           <button
@@ -200,7 +247,7 @@ export const LeftDrawingBar: React.FC = () => {
           >
             <Star
               size={12}
-              strokeWidth={1.75}
+              strokeWidth={1.25}
               fill={isFav ? '#F59E0B' : 'none'}
               color={isFav ? '#F59E0B' : 'currentColor'}
             />
@@ -437,17 +484,78 @@ export const LeftDrawingBar: React.FC = () => {
       </div>
 
       {/* 8. Icons / Emojis */}
-      <div className="tool-btn-wrap">
+      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
         <button
           type="button"
-          className="tool-icon-btn"
+          className={`tool-icon-btn ${iconsMenuOpen ? 'active' : ''}`}
           data-testid="drawing-tool-icons"
           title="Icons & Emojis"
           aria-label="Icons & Emojis"
-          onClick={() => {}}
+          onClick={() => {
+            const next = !iconsMenuOpen;
+            closeAllMenus();
+            setIconsMenuOpen(next);
+          }}
         >
           <SmileyToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
         </button>
+
+        {iconsMenuOpen && (
+          <div
+            className="drawing-flyout-menu"
+            data-testid="drawing-icons-menu"
+            style={{ width: 220, padding: 8 }}
+          >
+            <div className="popover-section-title" style={{ paddingBottom: 6 }}>
+              Trader Stickers & Emojis
+            </div>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(4, 1fr)',
+                gap: 6,
+                padding: '4px 0',
+              }}
+            >
+              {TRADING_STICKERS.map((s) => (
+                <button
+                  key={s.emoji}
+                  type="button"
+                  title={s.label}
+                  aria-label={s.label}
+                  data-testid={`sticker-${s.emoji}`}
+                  style={{
+                    background: 'var(--bg-canvas)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 7,
+                    padding: '6px 4px',
+                    fontSize: 18,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    transition: 'background 0.15s, transform 0.1s',
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.background = 'var(--accent-primary-muted)';
+                    e.currentTarget.style.transform = 'scale(1.12)';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = 'var(--bg-canvas)';
+                    e.currentTarget.style.transform = 'scale(1)';
+                  }}
+                  onClick={() => {
+                    setActiveSticker(s.emoji);
+                    setActiveDrawingTool('text');
+                    closeAllMenus();
+                  }}
+                >
+                  {s.emoji}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* DIVIDER 1 */}
@@ -475,7 +583,7 @@ export const LeftDrawingBar: React.FC = () => {
           data-testid="drawing-action-zoom"
           title="Zoom In"
           aria-label="Zoom In"
-          onClick={() => {}}
+          onClick={() => triggerChartZoom('in')}
         >
           <ZoomInToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
         </button>
@@ -508,7 +616,7 @@ export const LeftDrawingBar: React.FC = () => {
           title={drawModeLocked ? 'Stay in Drawing Mode: ON' : 'Stay in Drawing Mode: OFF'}
           aria-label="Stay in Drawing Mode"
           aria-pressed={drawModeLocked}
-          onClick={() => setDrawModeLocked((v) => !v)}
+          onClick={toggleDrawModeLocked}
         >
           <DrawLockToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
         </button>
@@ -557,16 +665,15 @@ export const LeftDrawingBar: React.FC = () => {
           type="button"
           className={`tool-icon-btn danger ${deleteMenuOpen ? 'active' : ''}`}
           data-testid="drawing-action-delete"
-          disabled={
-            drawings.filter((d) => d.instrumentId === selectedInstrumentId).length === 0 &&
-            indicators.length === 0 &&
-            !volumeProfileSettings.enabled &&
-            !svpSettings.enabled &&
-            !pvpSettings.enabled
-          }
+          disabled={!hasDeletableItems}
           title="Delete Drawings or Indicators"
           aria-label="Delete Drawings or Indicators"
           onClick={() => {
+            if (selectedDrawingId && !drawingsLocked) {
+              removeDrawing(selectedDrawingId);
+              setSelectedDrawingId(null);
+              return;
+            }
             setDeleteMenuOpen((v) => !v);
             setCrosshairMenuOpen(false);
             setLinesMenuOpen(false);
@@ -620,7 +727,7 @@ export const LeftDrawingBar: React.FC = () => {
                 className="flyout-item-main"
                 data-testid="drawing-delete-drawings-btn"
                 onClick={() => {
-                  clearDrawings(selectedInstrumentId);
+                  clearDrawings(currentInstrumentKey || selectedInstrumentId, selectedSymbol);
                   setSelectedDrawingId(null);
                   setDeleteMenuOpen(false);
                 }}
@@ -653,7 +760,7 @@ export const LeftDrawingBar: React.FC = () => {
                 className="flyout-item-main"
                 data-testid="drawing-delete-both-btn"
                 onClick={() => {
-                  clearDrawings(selectedInstrumentId);
+                  clearDrawings(currentInstrumentKey || selectedInstrumentId, selectedSymbol);
                   setSelectedDrawingId(null);
                   clearAllIndicators();
                   setSelectedIndicatorId(null);

@@ -31,6 +31,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import math
 import time
 from typing import Any
 
@@ -71,6 +72,8 @@ class BucketTradeMeta:
     latest_trade_ts_ms: int | None = None
     watermark_ms: int | None = None
     has_incomplete_volume: bool = False
+    has_kline_authoritative: bool = False
+    kline_finalized: bool = False
     seen_trade_ids: OrderedDict[str, None] = field(default_factory=OrderedDict)
 
     def mark_trade_seen(self, trade_id: str, max_ids: int = 2048) -> bool:
@@ -92,6 +95,7 @@ class SeriesCandleState:
     base_currency: str
     timeframe: str
     volume_unit: str
+    provider: str = "COINDCX"
     candles_by_open_ms: OrderedDict[int, dict[str, Any]] = field(default_factory=OrderedDict)
     bucket_meta: OrderedDict[int, BucketTradeMeta] = field(default_factory=OrderedDict)
     is_transitioning: bool = False
@@ -138,14 +142,24 @@ class RealTimeCandleEngine:
         product_type: ProductTypeLiteral,
         base_currency: str,
         timeframe: str,
+        provider: str | None = None,
     ) -> SeriesCandleState:
         if not is_valid_timeframe(timeframe):
             raise ValueError(f"Unsupported timeframe: {timeframe}")
         key = (instrument_id, timeframe)
         state = self._series.get(key)
         if state is not None:
+            if provider and state.provider == "COINDCX" and provider != "COINDCX":
+                state.provider = provider
             self._series.move_to_end(key)
             return state
+
+        effective_prov = provider
+        if not effective_prov:
+            if ":" in instrument_id:
+                effective_prov = instrument_id.split(":")[0].upper()
+            else:
+                effective_prov = "COINDCX"
 
         vol_unit = resolve_volume_unit_label(product_type, base_currency)
         state = SeriesCandleState(
@@ -155,6 +169,7 @@ class RealTimeCandleEngine:
             base_currency=base_currency.upper(),
             timeframe=timeframe,
             volume_unit=vol_unit,
+            provider=effective_prov,
         )
         self._series[key] = state
         while len(self._series) > self.max_active_series:
@@ -175,6 +190,7 @@ class RealTimeCandleEngine:
         product_type: ProductTypeLiteral,
         base_currency: str,
         timeframe: str,
+        provider: str | None = None,
     ) -> SeriesCandleState:
         """Start buffering live trades for `(instrument_id, timeframe)` while historical REST data loads.
 
@@ -187,6 +203,7 @@ class RealTimeCandleEngine:
             product_type=product_type,
             base_currency=base_currency,
             timeframe=timeframe,
+            provider=provider,
         )
         state.candles_by_open_ms.clear()
         state.bucket_meta.clear()
@@ -210,6 +227,7 @@ class RealTimeCandleEngine:
         now_ms: int | None = None,
         forming_snapshot_authoritative: bool = True,
         live_capture_start_ms: int | None = None,
+        provider: str | None = None,
     ) -> list[CandleUpdateResult]:
         """Seed historical candles, set the overlap watermark, and replay buffered live trades.
 
@@ -235,6 +253,7 @@ class RealTimeCandleEngine:
             product_type=product_type,
             base_currency=base_currency,
             timeframe=timeframe,
+            provider=provider,
         )
         effective_now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         current_bucket_start = compute_utc_bucket_start_ms(effective_now_ms, timeframe)
@@ -252,11 +271,18 @@ class RealTimeCandleEngine:
             effective_complete = False if is_curr_bucket else orig_complete
 
             bucket_watermark = snapshot_watermark_ms
-            bucket_incomplete = not orig_complete
+            orig_source = str(candle.get("source") or "")
+            bucket_incomplete = (
+                (not orig_complete)
+                or ("LOCAL_OVERFLOW" in orig_source)
+                or bool(candle.get("hasIncompleteVolume", False))
+            )
             if is_curr_bucket:
                 if forming_snapshot_authoritative:
                     # A forming bar from a fresh REST snapshot is not "incomplete volume"; it is open.
-                    bucket_incomplete = False
+                    bucket_incomplete = bool(
+                        "LOCAL_OVERFLOW" in orig_source or candle.get("hasIncompleteVolume", False)
+                    )
                 else:
                     bucket_incomplete = True
                     bucket_watermark = _parse_iso_ms(candle.get("ingestedAt"))
@@ -265,7 +291,7 @@ class RealTimeCandleEngine:
                 **candle,
                 "instrumentId": instrument_id,
                 "symbol": symbol.upper(),
-                "provider": "COINDCX",
+                "provider": candle.get("provider") or state.provider,
                 "productType": product_type,
                 "timeframe": timeframe,
                 "openTimeMs": open_ms,
@@ -358,7 +384,7 @@ class RealTimeCandleEngine:
                 **rest_candle,
                 "instrumentId": instrument_id,
                 "symbol": state.symbol,
-                "provider": "COINDCX",
+                "provider": rest_candle.get("provider") or state.provider,
                 "productType": state.product_type,
                 "timeframe": timeframe,
                 "openTimeMs": open_ms,
@@ -390,6 +416,107 @@ class RealTimeCandleEngine:
             meta.watermark_ms = max(meta.watermark_ms or 0, snapshot_watermark_ms)
             meta.latest_trade_ts_ms = max(meta.latest_trade_ts_ms or 0, snapshot_watermark_ms)
 
+        return dict(merged)
+
+    def reconcile_authoritative_kline(
+        self,
+        *,
+        instrument_id: str,
+        symbol: str,
+        product_type: ProductTypeLiteral,
+        base_currency: str,
+        timeframe: str,
+        kline_bar: dict[str, Any],
+        watermark_ms: int | None = None,
+        provider: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Synchronize an exchange-authoritative WebSocket kline bar into `candle_engine`.
+
+        Prevents competing trade-formed partial bars from clobbering authoritative kline OHLCV
+        during live forming updates or at candle rollover boundaries.
+        """
+        if not is_valid_timeframe(timeframe):
+            return None
+        open_ms = int(kline_bar.get("openTimeMs") or 0)
+        if open_ms <= 0:
+            return None
+
+        state = self.get_or_create_series(
+            instrument_id=instrument_id,
+            symbol=symbol,
+            product_type=product_type,
+            base_currency=base_currency,
+            timeframe=timeframe,
+            provider=provider,
+        )
+        close_ms = compute_utc_bucket_end_ms(open_ms, timeframe)
+        effective_wm = watermark_ms if watermark_ms is not None else int(time.time() * 1000)
+        is_complete = bool(kline_bar.get("isComplete", False))
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        meta = state.bucket_meta.get(open_ms)
+        if meta is None:
+            meta = BucketTradeMeta(
+                bucket_start_ms=open_ms,
+                bucket_end_ms=close_ms,
+                earliest_trade_ts_ms=open_ms,
+            )
+            state.bucket_meta[open_ms] = meta
+
+        existing = state.candles_by_open_ms.get(open_ms)
+        if meta.kline_finalized and not is_complete and existing is not None:
+            return dict(existing)
+
+        k_open = float(kline_bar["open"])
+        k_high = float(kline_bar["high"])
+        k_low = float(kline_bar["low"])
+        k_close = float(kline_bar["close"])
+        k_vol = max(0.0, float(kline_bar["volume"]))
+
+        merged: dict[str, Any] = {
+            **(existing or {}),
+            **kline_bar,
+            "instrumentId": instrument_id,
+            "symbol": state.symbol,
+            "provider": kline_bar.get("provider") or state.provider,
+            "productType": product_type,
+            "timeframe": timeframe,
+            "openTimeMs": open_ms,
+            "closeTimeMs": int(kline_bar.get("closeTimeMs") or close_ms),
+            "open": k_open,
+            "high": k_high,
+            "low": k_low,
+            "close": k_close,
+            "volume": round(k_vol, 10),
+            "isComplete": is_complete,
+            "volumeUnit": state.volume_unit,
+            "hasIncompleteVolume": False,
+            "dataQuality": "OK",
+            "ingestedAt": now_iso,
+        }
+
+        if open_ms not in state.candles_by_open_ms:
+            state.candles_by_open_ms[open_ms] = merged
+            # Maintain ascending chronological order when an older bucket arrives out-of-order
+            if len(state.candles_by_open_ms) >= 2:
+                keys = list(state.candles_by_open_ms.keys())
+                if keys[-2] > open_ms:
+                    sorted_items = sorted(state.candles_by_open_ms.items(), key=lambda kv: kv[0])
+                    state.candles_by_open_ms = OrderedDict(sorted_items)
+        else:
+            state.candles_by_open_ms[open_ms] = merged
+
+        meta.has_kline_authoritative = True
+        meta.has_incomplete_volume = False
+        if is_complete:
+            meta.kline_finalized = True
+            meta.watermark_ms = close_ms - 1
+            meta.latest_trade_ts_ms = close_ms - 1
+        else:
+            meta.watermark_ms = max(meta.watermark_ms or 0, effective_wm)
+            meta.latest_trade_ts_ms = max(meta.latest_trade_ts_ms or 0, effective_wm)
+
+        self._trim_series(state)
         return dict(merged)
 
     def reconcile_rest_snapshot_on_reconnect(
@@ -432,7 +559,7 @@ class RealTimeCandleEngine:
                     **rest,
                     "instrumentId": instrument_id,
                     "symbol": state.symbol,
-                    "provider": "COINDCX",
+                    "provider": rest.get("provider") or state.provider,
                     "productType": state.product_type,
                     "timeframe": timeframe,
                     "openTimeMs": open_ms,
@@ -496,13 +623,70 @@ class RealTimeCandleEngine:
         latest_open_ms = next(reversed(state.candles_by_open_ms.keys()))
         candle = state.candles_by_open_ms[latest_open_ms]
         candle["isComplete"] = False
-        src = str(candle.get("source") or f"COINDCX_{state.product_type}_LIVE_WS")
+        candle["hasIncompleteVolume"] = True
+        candle["dataQuality"] = "DISCONNECT_GAP"
+        src = str(candle.get("source") or f"{state.provider}_{state.product_type}_LIVE_WS")
         if "PARTIAL" not in src:
             candle["source"] = f"{src}_PARTIAL_RECONNECT_GAP"
         meta = state.bucket_meta.get(latest_open_ms)
         if meta is not None:
             meta.has_incomplete_volume = True
         return dict(candle)
+
+    def mark_local_overflow(
+        self,
+        instrument_id: str,
+        timestamp_ms: int | None = None,
+        timeframe: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Degrade the candle bucket(s) corresponding to a dropped local trade.
+
+        Guarantees:
+        - Maps timestamp_ms to exact candle bucket across all active timeframes for the instrument.
+        - Sets hasIncompleteVolume = True and dataQuality = 'DEGRADED_LOCAL_OVERFLOW'.
+        - Preserves temporal finality: does not alter isComplete if the candle is already closed.
+        - Supports retroactive degradation of previously closed candles.
+        - Degraded state persists across rollovers and subsequent live trade arrivals.
+        - Returns list of modified candle dictionaries.
+        """
+        inst_upper = instrument_id.strip().upper()
+        if timestamp_ms is None or timestamp_ms <= 0 or not math.isfinite(timestamp_ms):
+            # Exact event-time bucket identification is impossible.
+            # Do not invent an affected bucket or arbitrarily degrade unrelated candles.
+            return []
+
+        affected: list[dict[str, Any]] = []
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        for (s_inst, s_tf), state in self._series.items():
+            if s_inst != inst_upper:
+                continue
+            if timeframe is not None and s_tf != timeframe:
+                continue
+
+            target_open_ms = compute_utc_bucket_start_ms(timestamp_ms, s_tf)
+
+            meta = state.bucket_meta.get(target_open_ms)
+            if meta is None:
+                b_end = compute_utc_bucket_end_ms(target_open_ms, s_tf)
+                meta = BucketTradeMeta(
+                    bucket_start_ms=target_open_ms,
+                    bucket_end_ms=b_end,
+                )
+                state.bucket_meta[target_open_ms] = meta
+            meta.has_incomplete_volume = True
+
+            candle = state.candles_by_open_ms.get(target_open_ms)
+            if candle is not None:
+                candle["hasIncompleteVolume"] = True
+                candle["dataQuality"] = "DEGRADED_LOCAL_OVERFLOW"
+                src = str(candle.get("source") or f"{state.provider}_{state.product_type}_LIVE_WS")
+                if "LOCAL_OVERFLOW" not in src:
+                    candle["source"] = f"{src}_DEGRADED_LOCAL_OVERFLOW"
+                candle["ingestedAt"] = now_iso
+                affected.append(dict(candle))
+
+        return affected
 
     def apply_trade(self, trade: NormalizedTradeEvent) -> list[CandleUpdateResult]:
         """Apply a validated `NormalizedTradeEvent` to all active subscribed timeframes for `trade.instrument_id`."""
@@ -573,11 +757,12 @@ class RealTimeCandleEngine:
             prev_candle = state.candles_by_open_ms[latest_open_ms]
             prev_meta = state.bucket_meta.get(latest_open_ms)
             if not prev_candle.get("isComplete", False):
-                # Keep `isComplete = False` only if the bucket suffered an unrecovered reconnect gap
+                # Temporal finality: rollover marks the candle closed
+                prev_candle["isComplete"] = True
                 if prev_meta is not None and prev_meta.has_incomplete_volume:
-                    prev_candle["isComplete"] = False
-                else:
-                    prev_candle["isComplete"] = True
+                    prev_candle["hasIncompleteVolume"] = True
+                    if "dataQuality" not in prev_candle or prev_candle["dataQuality"] == "OK":
+                        prev_candle["dataQuality"] = "DEGRADED_LOCAL_OVERFLOW"
                 prev_candle["ingestedAt"] = now_iso
                 completed_candle = dict(prev_candle)
             was_rollover = True
@@ -588,6 +773,10 @@ class RealTimeCandleEngine:
                 return None
 
         existing = state.candles_by_open_ms.get(bucket_start_ms)
+        if existing is not None and (meta.kline_finalized or existing.get("isComplete", False)):
+            # Authoritatively finalized bars must never revert to incomplete or be overwritten by late trades
+            return None
+
         if existing is None:
             # Initialize new forming candle from the first valid executed trade in the bucket
             meta.earliest_trade_ts_ms = trade.timestamp_ms
@@ -595,7 +784,7 @@ class RealTimeCandleEngine:
             new_candle: dict[str, Any] = {
                 "instrumentId": state.instrument_id,
                 "symbol": state.symbol,
-                "provider": "COINDCX",
+                "provider": trade.provider or state.provider,
                 "productType": state.product_type,
                 "timeframe": tf,
                 "openTimeMs": bucket_start_ms,
@@ -605,9 +794,11 @@ class RealTimeCandleEngine:
                 "close": trade.price,
                 "volume": round(trade.quantity, 10),
                 "isComplete": False,
-                "source": f"COINDCX_{state.product_type}_LIVE_WS",
+                "source": f"{trade.provider or state.provider}_{state.product_type}_LIVE_WS",
                 "ingestedAt": now_iso,
                 "volumeUnit": state.volume_unit,
+                "hasIncompleteVolume": meta.has_incomplete_volume,
+                "dataQuality": "DEGRADED_LOCAL_OVERFLOW" if meta.has_incomplete_volume else "OK",
             }
             state.candles_by_open_ms[bucket_start_ms] = new_candle
             self._trim_series(state)
@@ -629,8 +820,8 @@ class RealTimeCandleEngine:
         existing["low"] = min(float(existing["low"]), trade.price)
 
         if meta.earliest_trade_ts_ms is None or trade.timestamp_ms < meta.earliest_trade_ts_ms:
-            # Only override `open` if the bucket was formed purely from live trades (no prior snapshot watermark)
-            if meta.watermark_ms is None:
+            # Only override `open` if the bucket was formed purely from live trades (no prior snapshot/kline)
+            if meta.watermark_ms is None and not meta.has_kline_authoritative:
                 existing["open"] = trade.price
             meta.earliest_trade_ts_ms = trade.timestamp_ms
 
@@ -644,6 +835,10 @@ class RealTimeCandleEngine:
             state.covered_trades_skipped_count += 1
 
         existing["ingestedAt"] = now_iso
+        if meta.has_incomplete_volume:
+            existing["hasIncompleteVolume"] = True
+            if "dataQuality" not in existing or existing["dataQuality"] == "OK":
+                existing["dataQuality"] = "DEGRADED_LOCAL_OVERFLOW"
         if bucket_start_ms == latest_open_ms or latest_open_ms is None:
             existing["isComplete"] = False
 

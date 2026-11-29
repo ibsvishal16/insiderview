@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { doesPaperTradeMatchChart } from '../../services/trading/OptionPricingEngine';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 
 interface ChartPaperTradingOverlayProps {
@@ -21,6 +22,7 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
   const cancelPaperOrder = useAppStore((s) => s.cancelPaperOrder);
   const appTheme = useAppStore((s) => s.appTheme);
   const chartSettings = useAppStore((s) => s.chartSettings);
+  const [dismissedHistoryIds, setDismissedHistoryIds] = useState<Set<string>>(new Set());
 
   const isDark = appTheme === 'dark' || appTheme === 'midnight';
 
@@ -31,22 +33,25 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
 
   const currentInst = selectedInstrumentId || selectedSymbol;
 
-  // Filter positions and orders for the current symbol
+  // Filter positions and orders strictly for the current instrument (or matching Option Strike contract)
   const activePositions = chartSettings.tradingShowOpenPositions !== false
-    ? paperPositions.filter((p) => p.instrumentId === currentInst || p.symbol === selectedSymbol)
+    ? paperPositions.filter((p) => doesPaperTradeMatchChart(p, selectedSymbol, currentInst))
     : [];
 
   const activeOrders = chartSettings.tradingShowPendingOrders !== false
     ? paperOrders.filter(
-        (o) => o.status === 'OPEN' && (o.instrumentId === currentInst || o.symbol === selectedSymbol),
+        (o) => o.status === 'OPEN' && doesPaperTradeMatchChart(o, selectedSymbol, currentInst),
       )
     : [];
 
-  const showExecutions =
-    chartSettings.tradingShowExecutedTrades !== false || chartSettings.tradingShowExecutionMarkers !== false;
+  const showExecutions = Boolean(
+    chartSettings.tradingShowExecutedTrades || chartSettings.tradingShowExecutionMarkers,
+  );
 
   const activeHistory = showExecutions
-    ? paperTradeHistory.filter((t) => t.instrumentId === currentInst || t.symbol === selectedSymbol)
+    ? paperTradeHistory.filter(
+        (t) => !dismissedHistoryIds.has(t.id) && doesPaperTradeMatchChart(t, selectedSymbol, currentInst),
+      )
     : [];
 
   if (activePositions.length === 0 && activeOrders.length === 0 && activeHistory.length === 0) {
@@ -141,7 +146,7 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
                   padding: '1px 4px',
                   borderRadius: '2px',
                   fontSize: '9.5px',
-                  fontWeight: 700,
+                  fontWeight: 600,
                 }}
               >
                 {pos.side}
@@ -156,11 +161,13 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
                 <span
                   style={{
                     color: isProfitable ? '#22c55e' : '#f23645',
-                    fontWeight: 700,
+                    fontWeight: 600,
                   }}
                 >
                   {isProfitable ? '+' : ''}
-                  {pos.unrealizedPnl >= 0 ? `$${pos.unrealizedPnl.toFixed(2)}` : `-$${Math.abs(pos.unrealizedPnl).toFixed(2)}`}
+                  {pos.currency === 'INR'
+                    ? (pos.unrealizedPnl >= 0 ? `₹${pos.unrealizedPnl.toFixed(2)}` : `-₹${Math.abs(pos.unrealizedPnl).toFixed(2)}`)
+                    : (pos.unrealizedPnl >= 0 ? `$${pos.unrealizedPnl.toFixed(2)}` : `-$${Math.abs(pos.unrealizedPnl).toFixed(2)}`)}
                   {' '}({pos.unrealizedPnlPercent.toFixed(2)}%)
                 </span>
               )}
@@ -218,7 +225,7 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
                       padding: '1px 6px',
                       borderRadius: '3px',
                       fontSize: '9.5px',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       pointerEvents: 'none',
                     }}
                   >
@@ -256,7 +263,7 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
                       padding: '1px 6px',
                       borderRadius: '3px',
                       fontSize: '9.5px',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       pointerEvents: 'none',
                     }}
                   >
@@ -323,7 +330,7 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
                     padding: '1px 4px',
                     borderRadius: '2px',
                     fontSize: '9px',
-                    fontWeight: 700,
+                    fontWeight: 600,
                   }}
                 >
                   {ord.side} {ord.type}
@@ -353,11 +360,14 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
         );
       })}
 
-      {/* 3. Executed Trades Markers on Chart */}
+      {/* 3. Executed Trades Markers on Chart (anchored to execution candle X, only when enabled) */}
       {showExecutions &&
         activeHistory.slice(-8).map((tr) => {
           const y = controller.priceToCoordinate(tr.exitPrice);
           if (y === null || !Number.isFinite(y) || y < -20 || y > h + 20) return null;
+          const timeSec = Math.floor((tr.exitTimeMs || tr.entryTimeMs || Date.now()) / 1000);
+          const x = controller.timeToCoordinate(timeSec);
+          if (x === null || !Number.isFinite(x) || x < -30 || x > w + 30) return null;
           const isBuy = tr.side === 'BUY';
           return (
             <div
@@ -367,22 +377,42 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
               style={{
                 position: 'absolute',
                 top: `${y - 9}px`,
-                right: '180px',
-                display: 'flex',
+                left: `${x - 22}px`,
+                display: 'inline-flex',
                 alignItems: 'center',
                 gap: '4px',
-                background: isBuy ? 'rgba(34, 197, 94, 0.9)' : 'rgba(242, 54, 69, 0.9)',
+                background: isBuy ? 'rgba(34, 197, 94, 0.92)' : 'rgba(242, 54, 69, 0.92)',
                 color: '#ffffff',
                 borderRadius: '3px',
                 padding: '1px 5px',
                 fontSize: '9.5px',
-                fontWeight: 700,
+                fontWeight: 600,
                 boxShadow: '0 1px 4px rgba(0,0,0,0.3)',
                 pointerEvents: 'auto',
                 userSelect: 'none',
+                zIndex: 5,
               }}
             >
               <span>{isBuy ? '▲' : '▼'} {tr.side} {tr.qty}</span>
+              <button
+                type="button"
+                title="Dismiss executed trade marker"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setDismissedHistoryIds((prev) => new Set(prev).add(tr.id));
+                }}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'rgba(255,255,255,0.7)',
+                  fontSize: '9px',
+                  lineHeight: 1,
+                  padding: '0 2px',
+                  cursor: 'pointer',
+                }}
+              >
+                ×
+              </button>
             </div>
           );
         })}

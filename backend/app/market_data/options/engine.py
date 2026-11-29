@@ -18,6 +18,7 @@ from typing import Any
 from app.market_data.options.adapters import (
     DeltaOptionsAdapter,
     DeribitOptionsAdapter,
+    NseOptionsAdapter,
     UnsupportedOptionsAdapter,
 )
 from app.market_data.options.calculator import (
@@ -32,9 +33,11 @@ from app.market_data.options.models import (
 
 logger = logging.getLogger(__name__)
 
-# In-memory TTL cache to protect upstream provider rate limits (15-second TTL)
+# In-memory TTL cache & singleflight coalescing to protect upstream provider rate limits
 _OPTIONS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-CACHE_TTL_SEC: float = 15.0
+_OPTIONS_CACHE_MAX_ENTRIES: int = 64
+_INFLIGHT_OPTIONS_FETCHES: dict[str, asyncio.Task[dict[str, Any]]] = {}
+CACHE_TTL_SEC: float = 2.0
 
 # Shared reference prices for spot discovery
 UNDERLYING_REFERENCE_PRICES: dict[str, float] = {
@@ -69,7 +72,27 @@ def get_dynamic_strike_interval(spot: float, underlying: str = "BTC", provider: 
     prov = (provider or "COINDCX").upper()
     und = (underlying or "BTC").upper().replace("USDT", "").replace("USD", "")
 
-    if prov == "BINANCE":
+    if prov in ("NSE", "FYERS") or und in ("NIFTY", "NIFTY50", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"):
+        if und in ("NIFTY", "NIFTY50", "FINNIFTY"):
+            return 50.0
+        elif und in ("BANKNIFTY", "NIFTYNXT50"):
+            return 100.0
+        elif und == "MIDCPNIFTY":
+            return 25.0
+        elif spot >= 20000:
+            return 100.0
+        elif spot >= 5000:
+            return 50.0
+        elif spot >= 1000:
+            return 20.0
+        elif spot >= 500:
+            return 10.0
+        elif spot >= 100:
+            return 5.0
+        else:
+            return 1.0
+
+    if prov in ("BINANCE", "DERIBIT"):
         if und == "BTC":
             return 1000.0
         elif und == "ETH":
@@ -306,6 +329,7 @@ async def fetch_options_chain(
     spot_price: float | None = None,
     instrument_id: str | None = None,
     asset_category: str | None = None,
+    fyers_provider: Any = None,
 ) -> dict[str, Any]:
     """Authoritative Options Chain Ingestion Function.
 
@@ -335,38 +359,81 @@ async def fetch_options_chain(
         )
         return chain.to_dict()
 
-    # 2. Check 15-second TTL in-memory cache
-    cache_key = f"{mapping.underlying}:{mapping.provider}:{expiry or 'DEFAULT'}"
+    # 2. Check TTL in-memory cache
+    cache_key = f"{mapping.underlying}:{mapping.provider}:{mapping.target_options_adapter}:{expiry or 'DEFAULT'}:{bool(fyers_provider)}"
     now = time.time()
-    if cache_key in _OPTIONS_CACHE:
-        cached_ts, cached_payload = _OPTIONS_CACHE[cache_key]
+    cached_entry = _OPTIONS_CACHE.get(cache_key)
+    if cached_entry is not None:
+        cached_ts, cached_payload = cached_entry
         if (now - cached_ts) < CACHE_TTL_SEC:
-            # Return cached response (fresh)
             if spot_price and spot_price > 0:
-                cached_payload["spotPrice"] = spot_price
+                old_spot = cached_payload.get("spotPrice") or spot_price
+                d_spot = spot_price - old_spot
+                if abs(d_spot) > 0.001 and cached_payload.get("strikes"):
+                    adjusted = dict(cached_payload)
+                    adjusted["spotPrice"] = spot_price
+                    adjusted_strikes = []
+                    for row in cached_payload["strikes"]:
+                        row_copy = dict(row)
+                        call = row.get("call")
+                        if call and call.get("mark_price") is not None:
+                            c_delta = call.get("delta") if call.get("delta") is not None else 0.5
+                            c_copy = dict(call)
+                            c_copy["mark_price"] = round(max(0.01, float(call["mark_price"]) + c_delta * d_spot), 2)
+                            row_copy["call"] = c_copy
+                        put = row.get("put")
+                        if put and put.get("mark_price") is not None:
+                            p_delta = put.get("delta") if put.get("delta") is not None else -0.5
+                            p_copy = dict(put)
+                            p_copy["mark_price"] = round(max(0.01, float(put["mark_price"]) + p_delta * d_spot), 2)
+                            row_copy["put"] = p_copy
+                        adjusted_strikes.append(row_copy)
+                    adjusted["strikes"] = adjusted_strikes
+                    return adjusted
             return cached_payload
+        _OPTIONS_CACHE.pop(cache_key, None)
 
-    # 3. Route to genuine options provider adapter
-    if mapping.target_options_adapter == "DELTA_INDIA":
-        adapter = DeltaOptionsAdapter()
-    else:
-        # Deribit is the primary exchange feed for BTC and ETH options
-        adapter = DeribitOptionsAdapter()
+    # 3. Singleflight deduplication + genuine options provider adapter routing
+    async def _fetch_and_cache() -> dict[str, Any]:
+        if mapping.target_options_adapter == "NSE":
+            adapter = NseOptionsAdapter(
+                fyers_provider=fyers_provider,
+                provider_label=mapping.provider,
+            )
+        elif mapping.target_options_adapter == "DELTA_INDIA":
+            adapter = DeltaOptionsAdapter()
+        else:
+            # Deribit is the primary exchange feed for crypto options
+            adapter = DeribitOptionsAdapter()
 
-    chain = await adapter.fetch_chain(
-        underlying=mapping.underlying,
-        expiry=expiry,
-        spot_price=spot_price,
-    )
+        chain = await adapter.fetch_chain(
+            underlying=mapping.underlying or underlying,
+            expiry=expiry,
+            spot_price=spot_price,
+        )
 
-    # Update provider label to match requested mapping
-    chain.provider = mapping.provider
+        # Update provider label to match requested mapping
+        chain.provider = mapping.provider
 
-    result_dict = chain.to_dict()
-    # Store in cache
-    _OPTIONS_CACHE[cache_key] = (now, result_dict)
+        result_dict = chain.to_dict()
+        if result_dict.get("status") != "UNAVAILABLE":
+            if len(_OPTIONS_CACHE) >= _OPTIONS_CACHE_MAX_ENTRIES:
+                oldest_key = min(_OPTIONS_CACHE.keys(), key=lambda k: _OPTIONS_CACHE[k][0])
+                _OPTIONS_CACHE.pop(oldest_key, None)
+            _OPTIONS_CACHE[cache_key] = (time.time(), result_dict)
 
-    return result_dict
+        return result_dict
+
+    inflight = _INFLIGHT_OPTIONS_FETCHES.get(cache_key)
+    if inflight is None or inflight.done():
+        inflight = asyncio.create_task(_fetch_and_cache())
+        _INFLIGHT_OPTIONS_FETCHES[cache_key] = inflight
+        try:
+            return await inflight
+        finally:
+            if _INFLIGHT_OPTIONS_FETCHES.get(cache_key) is inflight:
+                _INFLIGHT_OPTIONS_FETCHES.pop(cache_key, None)
+    return await asyncio.shield(inflight)
 
 
 _DISCOVERY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -389,7 +456,26 @@ async def get_supported_options_underlyings(provider: str | None = None) -> dict
             return cached_payload
 
     deribit_underlyings = ["BTC", "ETH", "SOL", "XRP", "AVAX", "TRX", "HYPE"]
-    delta_underlyings = ["BTC", "ETH", "XAUT"]
+    delta_underlyings = ["BTC", "ETH", "XAUT", "SOL"]
+    nse_underlyings = [
+        "NIFTY",
+        "BANKNIFTY",
+        "FINNIFTY",
+        "MIDCPNIFTY",
+        "NIFTYNXT50",
+        "RELIANCE",
+        "TCS",
+        "HDFCBANK",
+        "ICICIBANK",
+        "INFY",
+        "SBIN",
+        "BHARTIARTL",
+        "ITC",
+        "TATAMOTORS",
+        "MARUTI",
+        "BAJFINANCE",
+        "LT",
+    ]
 
     all_supported: dict[str, list[str]] = {
         "DERIBIT": deribit_underlyings,
@@ -397,11 +483,18 @@ async def get_supported_options_underlyings(provider: str | None = None) -> dict
         "COINDCX": delta_underlyings,
         "DELTA": delta_underlyings,
         "DELTA_INDIA": delta_underlyings,
+        "NSE": nse_underlyings,
+        "FYERS": nse_underlyings,
         "EXNESS": [],
         "EXNESS_API": [],
     }
 
-    supported_list = all_supported.get(prov, deribit_underlyings if "BINANCE" in prov or "DERIBIT" in prov else [])
+    supported_list = all_supported.get(
+        prov,
+        nse_underlyings
+        if any(tok in prov for tok in ("NSE", "FYERS"))
+        else (deribit_underlyings if "BINANCE" in prov or "DERIBIT" in prov else []),
+    )
 
     payload = {
         "provider": prov,

@@ -85,7 +85,7 @@ describe('TimeSalesPanel & Right Rail Integration', () => {
     });
   });
 
-  it('renders Tape (Time & Sales) tab button directly on the right vertical rail below Book', () => {
+  it('renders Time and Sales tab button directly on the right vertical rail below Book', () => {
     render(<RightMarketDock />);
 
     const orderbookBtn = screen.getByTestId('right-dock-tab-orderbook');
@@ -93,7 +93,7 @@ describe('TimeSalesPanel & Right Rail Integration', () => {
 
     expect(orderbookBtn).toBeInTheDocument();
     expect(timesalesBtn).toBeInTheDocument();
-    expect(timesalesBtn).toHaveTextContent(/tape/i);
+    expect(timesalesBtn).toHaveTextContent(/time and sales/i);
   });
 
   it('clicking Tape tab expands dock and opens the live Time & Sales panel', async () => {

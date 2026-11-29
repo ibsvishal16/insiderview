@@ -11,7 +11,7 @@
 
 import type { UTCTimestamp } from 'lightweight-charts';
 import type { CanonicalCandle, IndicatorConfig, IndicatorTypeId } from '../types/market';
-import { computeCVD, type CVDDivergence } from './cvd';
+import { computeCVD, getSessionDayKey, type CVDCandlePoint, type CVDDivergence } from './cvd';
 
 export interface IndicatorCatalogItem {
   typeId: IndicatorTypeId;
@@ -177,6 +177,24 @@ export const IMPLEMENTED_INDICATORS_CATALOG: readonly IndicatorCatalogItem[] = [
     defaultParams: { resetSession: 1, detectDivergence: 0, detectHidden: 1, lookback: 5 },
     defaultColor: '#00BCD4',
   },
+  {
+    typeId: 'pace_of_tape',
+    name: 'Pace of Tape (PoT)',
+    shortLabel: 'Pace of Tape',
+    pane: 'oscillator',
+    description: 'Normalized orderflow volume & trade velocity ratio relative to rolling session median (2.0x = burst alert level).',
+    defaultParams: { lookback: 20 },
+    defaultColor: '#FACC15',
+  },
+  {
+    typeId: 'bar_statistics',
+    name: 'Bar Statistics Matrix',
+    shortLabel: 'Bar Stats',
+    pane: 'oscillator',
+    description: 'ATAS-style bottom grid showing per-bar Delta, Delta %, Max/Min Delta, Cum Delta, and Volume Pace.',
+    defaultParams: {},
+    defaultColor: '#38BDF8',
+  },
 ] as const;
 
 export interface LinePoint {
@@ -195,6 +213,12 @@ export interface ComputedIndicatorSeries {
     lineWidth: 1 | 2;
     dashed?: boolean;
     data: LinePoint[];
+  }>;
+  candles?: Array<{
+    key: string;
+    upColor: string;
+    downColor: string;
+    data: CVDCandlePoint[];
   }>;
   divergences?: CVDDivergence[];
 }
@@ -315,31 +339,40 @@ export function getPriceBySource(c: CanonicalCandle, source?: string): number {
   }
 }
 
-export function getPeriodKey(timeMs: number, period?: string): string {
-  const d = new Date(timeMs);
+export function getPeriodKey(
+  timeMs: number,
+  period?: string,
+  resetTimezone?: string,
+  provider?: string,
+): string {
+  const dayStr = getSessionDayKey(timeMs, resetTimezone, provider);
   const p = (period || 'Session').toLowerCase();
   if (p === 'weekly') {
-    const day = d.getUTCDay() || 7;
-    const mon = new Date(d);
-    mon.setUTCDate(d.getUTCDate() - day + 1);
+    const [yy, mm, dd] = dayStr.split('-').map(Number);
+    const mon = new Date(Date.UTC(yy, mm - 1, dd));
+    const day = mon.getUTCDay() || 7;
+    mon.setUTCDate(mon.getUTCDate() - day + 1);
     return `W-${mon.toISOString().slice(0, 10)}`;
   }
   if (p === 'monthly') {
-    return `M-${d.toISOString().slice(0, 7)}`;
+    return `M-${dayStr.slice(0, 7)}`;
   }
   if (p === 'quarterly') {
-    const q = Math.floor(d.getUTCMonth() / 3) + 1;
-    return `Q-${d.getUTCFullYear()}-${q}`;
+    const [yy, mm] = dayStr.split('-').map(Number);
+    const q = Math.floor((mm - 1) / 3) + 1;
+    return `Q-${yy}-${q}`;
   }
   if (p === 'yearly') {
-    return `Y-${d.getUTCFullYear()}`;
+    return `Y-${dayStr.slice(0, 4)}`;
   }
-  return d.toISOString().slice(0, 10);
+  return dayStr;
 }
 
-export function calculateVwapSeries(
+function runVwapAccumulator(
   candles: readonly CanonicalCandle[],
-  config?: Partial<IndicatorConfig>,
+  source: string,
+  bands: Partial<NonNullable<IndicatorConfig['bands']>> | undefined,
+  getKey: (c: CanonicalCandle) => string,
 ): VwapSeriesResult {
   if (candles.length === 0) return { vwap: [] };
   const vwap: LinePoint[] = [];
@@ -350,9 +383,6 @@ export function calculateVwapSeries(
   const upper3: LinePoint[] = [];
   const lower3: LinePoint[] = [];
 
-  const source = config?.source ?? 'hlc3';
-  const period = config?.period ?? 'Session';
-  const bands = config?.bands;
   const hasBands = Boolean(bands && (bands.band1Enabled || bands.band2Enabled || bands.band3Enabled));
   const mult1 = bands?.band1Mult ?? 1;
   const mult2 = bands?.band2Mult ?? 2;
@@ -364,7 +394,7 @@ export function calculateVwapSeries(
   let cumP2V = 0;
 
   for (const c of candles) {
-    const key = getPeriodKey(c.openTimeMs, period);
+    const key = getKey(c);
     if (key !== currentKey) {
       currentKey = key;
       cumPV = 0;
@@ -411,6 +441,54 @@ export function calculateVwapSeries(
     upper3: upper3.length > 0 ? upper3 : undefined,
     lower3: lower3.length > 0 ? lower3 : undefined,
   };
+}
+
+export function calculateVwapSeries(
+  candles: readonly CanonicalCandle[],
+  config?: Partial<IndicatorConfig>,
+  context?: { provider?: string },
+): VwapSeriesResult {
+  const source = config?.source ?? 'hlc3';
+  const period = config?.period ?? 'Session';
+  const resetTimezone = config?.resetTimezone;
+  return runVwapAccumulator(candles, source, config?.bands, (c) =>
+    getPeriodKey(c.openTimeMs, period, resetTimezone, context?.provider),
+  );
+}
+
+/**
+ * Computes continuous Anchored VWAP + ±1σ / ±2σ / ±3σ volume-weighted StdDev bands
+ * starting from `anchorTimeSec` (closest matching candle or first bar >= `anchorTimeSec`).
+ */
+export function calculateAnchoredVwapSeries(
+  candles: readonly CanonicalCandle[],
+  anchorTimeSec: number,
+  config?: {
+    source?: string;
+    bands?: Partial<NonNullable<IndicatorConfig['bands']>>;
+  },
+): VwapSeriesResult & { anchorCandleIndex: number } {
+  if (candles.length === 0) {
+    return { vwap: [], anchorCandleIndex: -1 };
+  }
+  let anchorIdx = candles.findIndex((c) => Math.floor(c.openTimeMs / 1000) >= anchorTimeSec);
+  if (anchorIdx === -1) {
+    anchorIdx = Math.max(0, candles.length - 1);
+  } else if (anchorIdx > 0) {
+    const tPrev = Math.floor(candles[anchorIdx - 1].openTimeMs / 1000);
+    const tNext = Math.floor(candles[anchorIdx].openTimeMs / 1000);
+    if (Math.abs(anchorTimeSec - tPrev) < Math.abs(anchorTimeSec - tNext)) {
+      anchorIdx = anchorIdx - 1;
+    }
+  }
+  const sliced = candles.slice(anchorIdx);
+  const res = runVwapAccumulator(
+    sliced,
+    config?.source ?? 'hlc3',
+    config?.bands,
+    () => 'ANCHORED',
+  );
+  return { ...res, anchorCandleIndex: anchorIdx };
 }
 
 export function calculateVwapPoints(candles: readonly CanonicalCandle[]): LinePoint[] {
@@ -1034,6 +1112,28 @@ export function calculatePivotPoints(
   return { pivot, r1, s1, r2, s2 };
 }
 
+export function calculatePaceOfTapeSeries(
+  candles: readonly CanonicalCandle[],
+  lookback = 20,
+): { main: LinePoint[]; threshold: LinePoint[] } {
+  const main: LinePoint[] = [];
+  const threshold: LinePoint[] = [];
+  if (candles.length === 0) return { main, threshold };
+  const safeLookback = Math.max(5, Math.min(100, Math.round(lookback)));
+  const vols = candles.map((c) => Math.max(0, c.volume || 0));
+
+  for (let i = 0; i < candles.length; i++) {
+    const start = Math.max(0, i - safeLookback);
+    const window = vols.slice(start, i + 1).filter((v) => v > 0).sort((a, b) => a - b);
+    const median = window.length > 0 ? window[Math.floor(window.length / 2)] : 1;
+    const ratio = median > 0 ? Math.min(10, vols[i] / median) : 0;
+    const t = toUtcSec(candles[i].openTimeMs);
+    main.push({ time: t, value: Number(ratio.toFixed(2)) });
+    threshold.push({ time: t, value: 2.0 });
+  }
+  return { main, threshold };
+}
+
 export function getIndicatorMeta(typeId: IndicatorTypeId): IndicatorCatalogItem {
   return (
     IMPLEMENTED_INDICATORS_CATALOG.find((item) => item.typeId === typeId) ??
@@ -1044,6 +1144,7 @@ export function getIndicatorMeta(typeId: IndicatorTypeId): IndicatorCatalogItem 
 export function computeIndicatorSeries(
   candles: readonly CanonicalCandle[],
   config: IndicatorConfig,
+  context?: { provider?: string },
 ): ComputedIndicatorSeries | null {
   if (!config.enabled || candles.length === 0) {
     return null;
@@ -1081,7 +1182,11 @@ export function computeIndicatorSeries(
                                 ? 'pivot'
                                 : config.id.startsWith('cvd')
                                   ? 'cvd'
-                                  : 'ema');
+                                  : config.id.startsWith('pace_of_tape')
+                                    ? 'pace_of_tape'
+                                    : config.id.startsWith('bar_statistics')
+                                      ? 'bar_statistics'
+                                      : 'ema');
 
   if (typeId === 'sma') {
     const period = config.params?.period ?? 20;
@@ -1120,7 +1225,7 @@ export function computeIndicatorSeries(
     };
   }
   if (typeId === 'vwap') {
-    const series = calculateVwapSeries(candles, config);
+    const series = calculateVwapSeries(candles, config, context);
     const lines: ComputedIndicatorSeries['lines'] = [
       {
         key: 'main',
@@ -1306,35 +1411,84 @@ export function computeIndicatorSeries(
   }
   if (typeId === 'cvd') {
     const resetOnSession = (config.params?.resetSession ?? 1) === 1;
+    const sessionTimezone = config.resetTimezone || 'UTC';
     const detectDivergence = (config.params?.detectDivergence ?? 0) === 1;
     const detectHidden = (config.params?.detectHidden ?? 1) === 1;
     const lookback = config.params?.lookback ?? 5;
+    const isCandles = config.plotType === 'candles';
+    const upColor = config.upColor || '#089981';
+    const downColor = config.downColor || '#F23645';
     const res = computeCVD(candles, undefined, {
       resetOnSession,
+      sessionTimezone,
+      provider: context?.provider,
       detectDivergence,
       detectHidden,
       lookback,
       color,
     });
+    const provenanceLabel =
+      res.deltaProvenance === 'ESTIMATED_OHLCV'
+        ? 'Estimated OHLCV Δ'
+        : res.deltaProvenance === 'MIXED'
+          ? 'Mixed OHLCV / Footprint Δ'
+          : res.deltaProvenance === 'FOOTPRINT'
+            ? 'Footprint Δ'
+            : 'Unavailable Δ';
+    const baseZero = {
+      key: 'zero',
+      color: 'rgba(120, 123, 134, 0.4)',
+      lineWidth: 1 as const,
+      dashed: true,
+      data: res.zeroLine,
+    };
     return {
       id: config.id,
       typeId,
-      label: `CVD ${resetOnSession ? '(Session)' : '(Cumulative)'} · ${
-        res.deltaProvenance === 'ESTIMATED_OHLCV'
-          ? 'Estimated OHLCV Δ'
-          : res.deltaProvenance === 'MIXED'
-            ? 'Mixed OHLCV / Footprint Δ'
-            : res.deltaProvenance === 'FOOTPRINT'
-              ? 'Footprint Δ'
-              : 'Unavailable Δ'
-      }`,
+      label: `CVD${isCandles ? ' Candles' : ''} ${resetOnSession ? '(Session)' : '(Cumulative)'} · ${provenanceLabel}`,
       pane: 'oscillator',
-      lines: [
-        { key: 'main', color, lineWidth: 2, data: res.cvdLine },
-        { key: 'zero', color: 'rgba(120, 123, 134, 0.4)', lineWidth: 1, dashed: true, data: res.zeroLine },
-      ],
+      lines: isCandles
+        ? [baseZero]
+        : [
+            {
+              key: 'main',
+              color,
+              lineWidth: ((config.lineWidth && config.lineWidth <= 2 ? config.lineWidth : 2) as 1 | 2),
+              dashed: config.lineStyle === 'dashed' || config.lineStyle === 'dotted',
+              data: res.cvdLine,
+            },
+            baseZero,
+          ],
+      candles: isCandles
+        ? [
+            {
+              key: 'main',
+              upColor,
+              downColor,
+              data: res.cvdCandles,
+            },
+          ]
+        : undefined,
       divergences: res.divergences,
     };
+  }
+  if (typeId === 'pace_of_tape') {
+    const lookback = config.params?.lookback ?? 20;
+    const res = calculatePaceOfTapeSeries(candles, lookback);
+    return {
+      id: config.id,
+      typeId,
+      label: `Pace of Tape (${lookback})`,
+      pane: 'oscillator',
+      lines: [
+        { key: 'main', color, lineWidth: 2, data: res.main },
+        { key: 'zero', color: 'rgba(245, 158, 11, 0.55)', lineWidth: 1, dashed: true, data: res.threshold },
+      ],
+    };
+  }
+  if (typeId === 'bar_statistics') {
+    // Rendered natively by BarStatsMatrixOverlay aligned below the chart plot.
+    return null;
   }
   return null;
 }

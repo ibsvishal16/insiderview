@@ -67,18 +67,61 @@ SUPPORTED_CRYPTO_UNDERLYINGS: dict[str, dict[str, str | float]] = {
     },
 }
 
-# Index options (Indian Markets: Fyers / Samco when integrated)
+    # Index & F&O Equity options (Indian NSE Markets: direct NSE / FYERS)
 SUPPORTED_INDEX_UNDERLYINGS: dict[str, dict[str, str | float]] = {
     "NIFTY": {
         "canonical": "NIFTY",
-        "multiplier": 25.0,
+        "multiplier": 75.0,
         "quote": "INR",
     },
     "BANKNIFTY": {
         "canonical": "BANKNIFTY",
-        "multiplier": 15.0,
+        "multiplier": 30.0,
         "quote": "INR",
     },
+    "FINNIFTY": {
+        "canonical": "FINNIFTY",
+        "multiplier": 65.0,
+        "quote": "INR",
+    },
+    "MIDCPNIFTY": {
+        "canonical": "MIDCPNIFTY",
+        "multiplier": 120.0,
+        "quote": "INR",
+    },
+    "NIFTYNXT50": {
+        "canonical": "NIFTYNXT50",
+        "multiplier": 25.0,
+        "quote": "INR",
+    },
+}
+
+NSE_EQUITY_MULTIPLIERS: dict[str, float] = {
+    "RELIANCE": 500.0,
+    "TCS": 175.0,
+    "HDFCBANK": 550.0,
+    "ICICIBANK": 700.0,
+    "INFY": 400.0,
+    "SBIN": 750.0,
+    "BHARTIARTL": 475.0,
+    "ITC": 1600.0,
+    "TATAMOTORS": 550.0,
+    "MARUTI": 50.0,
+    "BAJFINANCE": 125.0,
+    "LT": 150.0,
+}
+
+_NSE_INDEX_ALIASES: dict[str, str] = {
+    "NIFTY": "NIFTY",
+    "NIFTY50": "NIFTY",
+    "BANKNIFTY": "BANKNIFTY",
+    "NIFTYBANK": "BANKNIFTY",
+    "FINNIFTY": "FINNIFTY",
+    "NIFTYFINSERVICE": "FINNIFTY",
+    "MIDCPNIFTY": "MIDCPNIFTY",
+    "NIFTYMIDSELECT": "MIDCPNIFTY",
+    "NIFTYNXT50": "NIFTYNXT50",
+    "NIFTYNEXT50": "NIFTYNXT50",
 }
 
 
@@ -105,8 +148,16 @@ def resolve_underlying_mapping(
         if not sym and len(parts) >= 3:
             sym = parts[2]
 
-    # Clean symbol: strip prefixes and common suffixes
-    clean_sym = sym.replace("B-", "").replace(".PRO", "").replace("M", "")
+    # Clean symbol: strip venue/account prefixes & trailing suffixes without corrupting internal 'M'
+    # (e.g. MIDCPNIFTY, MARUTI, TATAMOTORS must keep 'M'; only trailing .PRO / Exness lowercase 'm' is stripped).
+    sym_upper = sym
+    if ":" in sym_upper and sym_upper.startswith(("NSE:", "BSE:", "MCX:", "FYERS:")):
+        sym_upper = sym_upper.rsplit(":", 1)[-1]
+    clean_sym = sym_upper.replace("B-", "").replace(".PRO", "")
+    if clean_sym.endswith(("USDT", "USDC", "BUSD", "USD")):
+        pass
+    elif symbol and symbol.strip().endswith("m") and len(clean_sym) > 5:
+        clean_sym = clean_sym[:-1]
 
     # 1. EXNESS / FOREX / CFD GUARD:
     # Exness Forex, Commodities, Stocks, and Crypto CFDs do NOT have exchange-traded options.
@@ -151,6 +202,7 @@ def resolve_underlying_mapping(
         if base_sym.endswith(suffix) and len(base_sym) > len(suffix):
             base_sym = base_sym[:-len(suffix)]
             break
+    base_sym = base_sym.rstrip("_-")
 
     # 2. Crypto & Real Options Mapping:
     crypto_underlying = None
@@ -169,7 +221,8 @@ def resolve_underlying_mapping(
 
         # Check provider-specific support
         if prov in ("COINDCX", "DELTA", "DELTA_INDIA"):
-            # Delta India supports BTC, ETH, and XAUT
+            # Delta India supports BTC, ETH, and XAUT.
+            # SOL is supported via institutional crypto options venue (Deribit).
             if crypto_underlying in ("BTC", "ETH", "XAUT"):
                 return UnderlyingMapping(
                     is_supported=True,
@@ -178,6 +231,17 @@ def resolve_underlying_mapping(
                     target_options_adapter="DELTA_INDIA",
                     contract_multiplier=float(spec["multiplier"]),
                     asset_category="CRYPTO" if crypto_underlying != "XAUT" else "COMMODITIES",
+                    quote_currency=str(spec["quote"]),
+                    rejection_reason=None,
+                )
+            elif crypto_underlying == "SOL":
+                return UnderlyingMapping(
+                    is_supported=True,
+                    underlying=str(spec["canonical"]),
+                    provider="COINDCX",
+                    target_options_adapter="DERIBIT",
+                    contract_multiplier=float(spec["multiplier"]),
+                    asset_category="CRYPTO",
                     quote_currency=str(spec["quote"]),
                     rejection_reason=None,
                 )
@@ -190,7 +254,7 @@ def resolve_underlying_mapping(
                     contract_multiplier=float(spec["multiplier"]),
                     asset_category="CRYPTO",
                     quote_currency="USD",
-                    rejection_reason=f"Options chain is not supported for {crypto_underlying} on Delta Exchange India / CoinDCX (supported: BTC, ETH, XAUT).",
+                    rejection_reason=f"Options chain is not supported for {crypto_underlying} on CoinDCX (supported: BTC, ETH, XAUT, SOL).",
                 )
         elif prov == "BINANCE":
             # Deribit is the options adapter for crypto options when chart provider is Binance
@@ -241,20 +305,58 @@ def resolve_underlying_mapping(
                     rejection_reason=f"Options chain is not supported for {crypto_underlying} on Deribit.",
                 )
 
-    # 3. Indian Index / Equity Options (Fyers / Samco when integrated)
-    for idx_key, idx_spec in SUPPORTED_INDEX_UNDERLYINGS.items():
-        if idx_key in clean_sym:
-            if prov in ("FYERS", "SAMCO"):
-                return UnderlyingMapping(
-                    is_supported=True,
-                    underlying=str(idx_spec["canonical"]),
-                    provider=prov,
-                    target_options_adapter=prov,
-                    contract_multiplier=float(idx_spec["multiplier"]),
-                    asset_category="INDEX",
-                    quote_currency=str(idx_spec["quote"]),
-                    rejection_reason=None,
-                )
+    # 3. Indian NSE Index / F&O Equity Options (NSE public v3 / FYERS)
+    nse_compact = clean_sym.replace("-EQ", "").replace("-INDEX", "").replace(" ", "").replace("_", "")
+    if nse_compact in ("SENSEX", "BANKEX") and prov != "FYERS":
+        return UnderlyingMapping(
+            is_supported=False,
+            underlying=None,
+            provider=prov or "NSE",
+            target_options_adapter=None,
+            contract_multiplier=1.0,
+            asset_category="INDEX",
+            quote_currency="INR",
+            rejection_reason=f"{nse_compact} is listed on BSE F&O. Switch to NSE indices (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY) or equities.",
+        )
+
+    nse_index_canonical = _NSE_INDEX_ALIASES.get(nse_compact)
+    if nse_index_canonical and nse_index_canonical in SUPPORTED_INDEX_UNDERLYINGS:
+        idx_spec = SUPPORTED_INDEX_UNDERLYINGS[nse_index_canonical]
+        target_prov = prov if prov in ("NSE", "FYERS") else "NSE"
+        return UnderlyingMapping(
+            is_supported=True,
+            underlying=str(idx_spec["canonical"]),
+            provider=target_prov,
+            target_options_adapter="NSE",
+            contract_multiplier=float(idx_spec["multiplier"]),
+            asset_category="INDEX",
+            quote_currency="INR",
+            rejection_reason=None,
+        )
+
+    if prov in ("NSE", "FYERS") or asset_category in ("STOCK", "INDEX"):
+        if nse_compact and prov in ("NSE", "FYERS"):
+            return UnderlyingMapping(
+                is_supported=True,
+                underlying=nse_compact,
+                provider=prov,
+                target_options_adapter="NSE",
+                contract_multiplier=float(NSE_EQUITY_MULTIPLIERS.get(nse_compact, 1.0)),
+                asset_category="STOCK" if not nse_index_canonical else "INDEX",
+                quote_currency="INR",
+                rejection_reason=None,
+            )
+        if nse_compact in NSE_EQUITY_MULTIPLIERS:
+            return UnderlyingMapping(
+                is_supported=True,
+                underlying=nse_compact,
+                provider="NSE",
+                target_options_adapter="NSE",
+                contract_multiplier=float(NSE_EQUITY_MULTIPLIERS[nse_compact]),
+                asset_category="STOCK",
+                quote_currency="INR",
+                rejection_reason=None,
+            )
 
     # 4. All other unrecognized or unsupported instruments
     return UnderlyingMapping(

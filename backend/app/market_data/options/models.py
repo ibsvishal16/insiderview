@@ -54,16 +54,25 @@ class OptionContract:
     theta: float | None = None
     vega: float | None = None
     multiplier: float = 1.0
+    oi_change: float = 0.0
+    oi_change_pct: float | None = None
+    is_itm: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        mid = (
+            round((self.bid + self.ask) / 2.0, 4)
+            if self.bid and self.bid > 0 and self.ask and self.ask > 0
+            else 0.0
+        )
+        ltp_val = self.mark_price if (self.mark_price is not None and self.mark_price > 0) else mid
+        payload: dict[str, Any] = {
             "symbol": self.symbol,
             "strike": self.strike,
             "side": self.side.value,
             "expiry": self.expiry,
             "expiryDateFormatted": self.expiry,
             "dte": round(self.dte, 1),
-            "ltp": self.mark_price or (round((self.bid + self.ask) / 2.0, 4) if self.bid and self.ask else 0.0),
+            "ltp": ltp_val,
             "bid": self.bid or 0.0,
             "ask": self.ask or 0.0,
             "iv": round(self.iv, 2) if self.iv is not None else 0.0,
@@ -72,10 +81,13 @@ class OptionContract:
             "theta": round(self.theta, 2) if self.theta is not None else 0.0,
             "vega": round(self.vega, 2) if self.vega is not None else 0.0,
             "oi": round(self.open_interest, 2),
-            "oiChange": 0.0,
-            "oiChangePct": 0.0,
+            "oiChange": round(self.oi_change, 2),
+            "oiChangePct": round(self.oi_change_pct, 2) if self.oi_change_pct is not None else 0.0,
             "volume": round(self.volume, 2),
         }
+        if self.is_itm is not None:
+            payload["isItm"] = self.is_itm
+        return payload
 
 
 @dataclass
@@ -123,6 +135,7 @@ class NormalizedOptionsChain:
     put_gamma_wall_strike: float | None = None
     net_gex_usd: float = 0.0
     contract_multiplier: float = 1.0
+    quote_currency: str = "USD"
     source: str = "REAL_EXCHANGE_FEED"
     data_provenance: DataProvenance = DataProvenance.EXCHANGE_REAL
     updated_at_ms: int = 0
@@ -131,10 +144,10 @@ class NormalizedOptionsChain:
     # Granular data freshness & methodology statuses (OC-02 requirements)
     price_status: OptionStatus = OptionStatus.UNKNOWN_FRESHNESS
     iv_status: OptionStatus = OptionStatus.UNKNOWN_FRESHNESS
-    oi_status: OptionStatus = OptionStatus.DELAYED
+    oi_status: OptionStatus = OptionStatus.LIVE
     gex_status: OptionStatus = OptionStatus.MODELLED
-    oi_freshness_policy: str = "Deribit public API publishes Open Interest with an 8-hour delay per exchange policy."
-    oi_delay_hours: float | None = 8.0
+    oi_freshness_policy: str = "Exchange publishes real-time ticker-level Open Interest."
+    oi_delay_hours: float | None = 0.0
     provider_timestamp_ms: int | None = None
     observation_time_status: str = "UNKNOWN"
     gex_methodology: dict[str, Any] = field(default_factory=dict)
@@ -184,6 +197,7 @@ class NormalizedOptionsChain:
             "putGexWallStrike": self.put_gex_wall_strike,
             "netGexUsd": round(self.net_gex_usd, 2),
             "contractMultiplier": self.contract_multiplier,
+            "quoteCurrency": self.quote_currency,
             "source": self.source,
             "dataProvenance": self.data_provenance.value,
             "updatedAtMs": self.updated_at_ms,

@@ -1,12 +1,15 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { TopToolbar } from '../components/layout/TopToolbar';
+import { TitleBar } from '../components/layout/TitleBar';
+import { ChartSettingsModal } from '../components/chart/ChartSettingsModal';
 import { useAppStore } from '../store/useAppStore';
 
 describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () => {
   beforeEach(() => {
     act(() => {
       useAppStore.setState({
+        activeWorkspace: 'chart',
         activeChartType: 'candlestick',
         activeTimeframe: '5s',
         favoriteTimeframes: ['5s', '15s', '1m', '3m', '5m', '15m', '30m', '1h', '2h', '3h', '4h', '6h', '8h', '12h', '1D'],
@@ -50,16 +53,22 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(chartTypeBtn).toHaveAttribute('title', expect.stringContaining('Volume Candles'));
   });
 
-  it('renders timeframe slider wrapper containing the favorite timeframes strip', () => {
+  it('renders all favorite timeframes directly without scroll arrows', () => {
     render(<TopToolbar />);
     const strip = screen.getByTestId('favorite-timeframes-strip');
     expect(strip).toBeInTheDocument();
     expect(strip.closest('.tf-slider-wrapper')).toBeInTheDocument();
+    expect(screen.queryByTestId('tf-slider-prev-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tf-slider-next-btn')).not.toBeInTheDocument();
 
-    // All favorite timeframes must be rendered
+    // All favorite timeframes must be rendered directly
     expect(screen.getAllByText('5s').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('15s')).toBeInTheDocument();
     expect(screen.getByText('1m')).toBeInTheDocument();
+    expect(screen.getByText('15m')).toBeInTheDocument();
+    expect(screen.getByText('1h')).toBeInTheDocument();
+    expect(screen.getByText('4h')).toBeInTheDocument();
+    expect(screen.getByText('12h')).toBeInTheDocument();
     expect(screen.getByText('1D')).toBeInTheDocument();
   });
 
@@ -72,41 +81,210 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(strip).toBeInTheDocument();
   });
 
-  it('renders Camera snapshot tool button and opens snapshot menu with download and copy options', async () => {
-    render(<TopToolbar />);
-    const cameraBtn = screen.getByTestId('toolbar-camera-button');
-    expect(cameraBtn).toBeInTheDocument();
-    expect(cameraBtn).toHaveAttribute('title', expect.stringContaining('snapshot'));
+  it('moves UserProfileMenu to TopToolbar right corner with Chart Settings and Chart Snapshot inside dropdown', () => {
+    render(
+      <>
+        <TitleBar />
+        <TopToolbar />
+      </>,
+    );
 
-    // Menu is closed initially
-    expect(screen.queryByTestId('camera-snapshot-menu')).not.toBeInTheDocument();
+    // Top-left TitleBar displays clean Insiderview branding without user profile menu
+    const titleBarBrand = screen.getByTestId('titlebar-brand');
+    expect(titleBarBrand).toHaveTextContent('Insiderview');
+    expect(screen.queryByTestId('toolbar-settings-button')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('toolbar-camera-button')).not.toBeInTheDocument();
 
-    // Click camera button to open menu
-    fireEvent.click(cameraBtn);
-    expect(screen.getByTestId('camera-snapshot-menu')).toBeInTheDocument();
-    expect(screen.getByTestId('camera-download-btn')).toBeInTheDocument();
-    expect(screen.getByTestId('camera-copy-btn')).toBeInTheDocument();
-
-    // Escape closes the menu
-    fireEvent.keyDown(document, { key: 'Escape' });
-    expect(screen.queryByTestId('camera-snapshot-menu')).not.toBeInTheDocument();
-  });
-
-  it('opens user profile dropdown and reveals Chart Settings and Chart Snapshot options', () => {
-    render(<TopToolbar />);
+    // UserProfileMenu is mounted inside TopToolbar right corner
+    const toolbar = screen.getByTestId('top-toolbar');
     const userBadge = screen.getByTestId('titlebar-user-badge');
-    expect(userBadge).toBeInTheDocument();
+    expect(toolbar.contains(userBadge)).toBe(true);
+    expect(titleBarBrand.contains(userBadge)).toBe(false);
+    expect(userBadge).not.toHaveTextContent('Insiderview');
 
-    // Click to open user dropdown
+    // Dropdown opens right-aligned and reveals Chart Settings + Chart Snapshot submenu
     fireEvent.click(userBadge);
 
-    expect(screen.getByTestId('user-profile-dropdown')).toBeInTheDocument();
+    const dropdown = screen.getByTestId('user-profile-dropdown');
+    expect(dropdown).toBeInTheDocument();
+    expect(dropdown.className).toContain('profile-popover-right');
     expect(screen.getByTestId('menu-chart-settings-btn')).toBeInTheDocument();
+
+    const snapTrigger = screen.getByTestId('profile-sub-snapshot');
+    expect(snapTrigger).not.toHaveTextContent('.PNG');
+    expect(screen.getByTestId('profile-sub-brokers')).not.toHaveTextContent('3');
+    fireEvent.click(snapTrigger);
     expect(screen.getByTestId('menu-camera-download-btn')).toBeInTheDocument();
     expect(screen.getByTestId('menu-camera-copy-btn')).toBeInTheDocument();
 
-    // Clicking Chart Settings opens settings modal
+    // Escape closes the profile menu
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('user-profile-dropdown')).not.toBeInTheDocument();
+
+    // Reopen and click Chart Settings
+    fireEvent.click(userBadge);
     fireEvent.click(screen.getByTestId('menu-chart-settings-btn'));
     expect(useAppStore.getState().isSettingsModalOpen).toBe(true);
+  });
+
+  it('renders Ticks group in timeframe dropdown with 100T, 250T, 500T, 1000T', () => {
+    render(<TopToolbar />);
+    const tfDropdownBtn = screen.getByTestId('timeframe-dropdown-btn');
+    fireEvent.click(tfDropdownBtn);
+
+    // Ticks group title and dropdown option are present
+    expect(screen.getAllByText('Ticks').length).toBeGreaterThanOrEqual(1);
+    // Default tick timeframes are present
+    expect(screen.getByText('100T')).toBeInTheDocument();
+    expect(screen.getByText('250T')).toBeInTheDocument();
+    expect(screen.getByText('500T')).toBeInTheDocument();
+    expect(screen.getByText('1000T')).toBeInTheDocument();
+
+    // Clicking 500T selects it as active timeframe
+    fireEvent.click(screen.getByText('500T'));
+    expect(useAppStore.getState().activeTimeframe).toBe('500T');
+  });
+
+  it('switches Chart and Options workspaces via standalone toolbar buttons', () => {
+    render(<TopToolbar />);
+    expect(screen.queryByTestId('workspace-dropdown-btn')).not.toBeInTheDocument();
+
+    const chartBtn = screen.getByTestId('workspace-nav-chart');
+    const optionsBtn = screen.getByTestId('workspace-nav-options');
+    expect(chartBtn).toHaveTextContent('Chart');
+    expect(chartBtn).toHaveClass('active');
+    expect(optionsBtn).toHaveTextContent('Options');
+
+    fireEvent.click(optionsBtn);
+    expect(useAppStore.getState().activeWorkspace).toBe('options');
+    const optState = useAppStore.getState();
+    const activeTab = optState.chartTabs.find((t) => t.id === optState.activeTabId);
+    expect(activeTab?.tabType).toBe('option-chain');
+    expect(optState.chartTabs.some((t) => t.tabType !== 'option-chain')).toBe(true);
+    expect(optionsBtn).toHaveClass('active');
+    expect(chartBtn).not.toHaveClass('active');
+  });
+
+  it('hides chart-only toolbar controls when Options or Scanner workspace is active', () => {
+    render(<TopToolbar />);
+
+    // Chart workspace shows symbol search, timeframe bar, replay, and layout controls
+    expect(screen.getByTestId('active-symbol-pill')).toBeInTheDocument();
+    expect(screen.getByTestId('timeframe-dropdown-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('toolbar-replay-button')).toBeInTheDocument();
+    expect(screen.getByTestId('toolbar-layout-button')).toBeInTheDocument();
+
+    // Switching to Scanner hides chart-only controls while preserving nav tabs and profile menu
+    fireEvent.click(screen.getByTestId('workspace-nav-scanner'));
+    expect(screen.queryByTestId('active-symbol-pill')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('timeframe-dropdown-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('toolbar-replay-button')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('toolbar-layout-button')).not.toBeInTheDocument();
+    expect(screen.getByTestId('workspace-nav-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('titlebar-user-badge')).toBeInTheDocument();
+
+    // Switching to Options also hides chart-only controls
+    fireEvent.click(screen.getByTestId('workspace-nav-options'));
+    expect(screen.queryByTestId('active-symbol-pill')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('timeframe-dropdown-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('toolbar-replay-button')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('toolbar-layout-button')).not.toBeInTheDocument();
+
+    // Returning to Chart brings chart controls right back
+    fireEvent.click(screen.getByTestId('workspace-nav-chart'));
+    expect(screen.getByTestId('active-symbol-pill')).toBeInTheDocument();
+    expect(screen.getByTestId('timeframe-dropdown-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('toolbar-replay-button')).toBeInTheDocument();
+    expect(screen.getByTestId('toolbar-layout-button')).toBeInTheDocument();
+  });
+
+  it('resets the symbol search input cleanly after selecting a symbol or closing the search dialog', () => {
+    act(() => {
+      useAppStore.setState({
+        selectedExchange: 'ALL',
+        categoryFilter: 'ALL',
+        instruments: [
+          {
+            id: 'BINANCE:SPOT:BTCUSDT',
+            symbol: 'BTCUSDT',
+            displayName: 'Bitcoin / TetherUS',
+            assetCategory: 'CRYPTO',
+            baseCurrency: 'BTC',
+            quoteCurrency: 'USDT',
+            dataProvider: 'BINANCE',
+            productType: 'SPOT',
+            pipSize: 0.01,
+            pricePrecision: 2,
+            isActive: true,
+            feedStatus: 'LIVE',
+          },
+        ],
+      });
+    });
+
+    render(<TopToolbar />);
+
+    // Open search dialog and type a query
+    fireEvent.click(screen.getByTestId('active-symbol-pill'));
+    const input = screen.getByTestId('header-symbol-search-input') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'BTC' } });
+    expect(input.value).toBe('BTC');
+
+    // Open matching instrument result
+    const result = screen.getByTestId('header-search-result-BINANCE:SPOT:BTCUSDT');
+    fireEvent.click(result);
+
+    // Reopening symbol search dialog must show an empty reset search box
+    fireEvent.click(screen.getByTestId('active-symbol-pill'));
+    expect((screen.getByTestId('header-symbol-search-input') as HTMLInputElement).value).toBe('');
+  });
+
+  it('keeps orderflow range/volume/delta bar settings out of TopToolbar and opens Range Bars section in Settings Modal', () => {
+    act(() => {
+      useAppStore.setState({
+        activeChartType: 'range-bars',
+        isSettingsModalOpen: false,
+        settingsModalSection: null,
+      });
+    });
+
+    render(
+      <>
+        <TitleBar />
+        <TopToolbar />
+        <ChartSettingsModal />
+      </>,
+    );
+
+    expect(screen.queryByTestId('orderflow-bar-size-controls')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('range-bar-mode-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('range-bar-wickless-btn')).not.toBeInTheDocument();
+
+    act(() => {
+      useAppStore.setState({ activeChartType: 'volume-bars' });
+    });
+    expect(screen.queryByTestId('orderflow-bar-size-controls')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('volume-bar-size-input')).not.toBeInTheDocument();
+
+    act(() => {
+      useAppStore.setState({ activeChartType: 'delta-bars' });
+    });
+    expect(screen.queryByTestId('orderflow-bar-size-controls')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('delta-bar-size-input')).not.toBeInTheDocument();
+
+    act(() => {
+      useAppStore.setState({ activeChartType: 'range-bars' });
+    });
+
+    fireEvent.click(screen.getByTestId('titlebar-user-badge'));
+    fireEvent.click(screen.getByTestId('menu-chart-settings-btn'));
+
+    expect(screen.getByTestId('chart-settings-modal')).toBeInTheDocument();
+    expect(screen.getByTestId('settings-section-range-bars')).toBeInTheDocument();
+    expect(screen.getByTestId('setting-range-bar-mode')).toBeInTheDocument();
+    expect(screen.getByTestId('setting-range-bar-wickless')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('setting-range-bar-mode'), { target: { value: 'fixed' } });
+    expect(screen.getByTestId('setting-range-bar-size')).toBeInTheDocument();
   });
 });

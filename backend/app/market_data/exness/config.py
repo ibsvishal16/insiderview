@@ -73,13 +73,20 @@ class ExnessConfig(BaseSettings):
             raise ValueError("Exness WebSocket URL must use WSS for non-loopback hosts")
         return cleaned
 
-    @field_validator("account_id", "symbol_suffix")
+    @field_validator("account_id")
     @classmethod
-    def strip_optional_str(cls, value: str | None) -> str | None:
+    def strip_optional_account_id(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
         return cleaned or None
+
+    @field_validator("symbol_suffix")
+    @classmethod
+    def strip_symbol_suffix(cls, value: str | None) -> str:
+        if value is None:
+            return ""
+        return value.strip()
 
     def has_credentials(self) -> bool:
         return bool(

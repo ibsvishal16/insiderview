@@ -1,5 +1,5 @@
-export type AssetCategory = 'FOREX' | 'CRYPTO' | 'STOCK' | 'INDEX';
-export type ProductType = 'SPOT' | 'FUTURES' | 'FOREX' | 'STOCK' | 'INDEX';
+export type AssetCategory = 'FOREX' | 'CRYPTO' | 'STOCK' | 'INDEX' | 'OPTIONS';
+export type ProductType = 'SPOT' | 'FUTURES' | 'FOREX' | 'STOCK' | 'INDEX' | 'OPTIONS';
 export type CategoryFilter = 'ALL' | 'SPOT' | 'FUTURES' | 'US_STOCKS' | 'NSE_STOCKS' | AssetCategory;
 export type BackendConnectionState = 'STARTING' | 'CONNECTED' | 'DISCONNECTED' | 'ERROR';
 export type StreamConnectionState =
@@ -52,7 +52,11 @@ export type StandardTimeframe =
   | '12h'
   | '1D'
   | '1W'
-  | '1M';
+  | '1M'
+  | '100T'
+  | '250T'
+  | '500T'
+  | '1000T';
 
 export type Timeframe = StandardTimeframe | (string & {});
 
@@ -66,6 +70,9 @@ export type ChartType =
   | 'hollow-candles'
   | 'heikin-ashi'
   | 'renko'
+  | 'range-bars'
+  | 'volume-bars'
+  | 'delta-bars'
   | 'footprint'
   | 'footprint-inner';
 
@@ -94,10 +101,14 @@ export interface ChartTabItem {
   title: string;
   instrumentId: string;
   symbol: string;
+  exchange?: ExchangeFilter;
   timeframe: Timeframe;
   chartType: ChartType;
   indicators?: IndicatorConfig[];
   visibleLogicalRange?: { from: number; to: number } | null;
+  tabType?: 'chart' | 'option-chain' | 'scanner';
+  optionChainUnderlying?: string;
+  optionChainProvider?: string;
 }
 
 export interface CandleCoverageMetadata {
@@ -123,6 +134,15 @@ export interface CandleCoverageMetadata {
   volumeComparableAcrossProducts?: boolean;
 }
 
+export type CanonicalIntegrityStatus =
+  | 'PROVIDER_COMPLETENESS_UNKNOWN'
+  | 'NO_KNOWN_LOCAL_LOSS'
+  | 'DEGRADED_LOCAL_OVERFLOW'
+  | 'DEGRADED_DISCONNECT_GAP'
+  | 'DEGRADED_UNKNOWN_ATTRIBUTION'
+  | 'UNCERTAIN_CRASH_GAP'
+  | 'RECONCILED_OHLCV_CONDITIONAL';
+
 export interface CanonicalCandle {
   instrumentId?: string;
   symbol: string;
@@ -135,9 +155,15 @@ export interface CanonicalCandle {
   low: number;
   close: number;
   volume: number;
+  volumeAvailable?: boolean;
+  volumeUnit?: string;
   isComplete: boolean;
   source: string;
   ingestedAt: string;
+  tickCount?: number;
+  hasIncompleteVolume?: boolean;
+  dataQuality?: string;
+  integrityStatus?: CanonicalIntegrityStatus | string;
 }
 
 export interface DataGap {
@@ -188,6 +214,7 @@ export interface FootprintCandle {
   provenance: string;
   aggressorClassification: FootprintAggressorClassification | string;
   completenessStatus: string;
+  integrityStatus?: CanonicalIntegrityStatus | string;
   isComplete: boolean;
   hasMissingData: boolean;
   isEstimated?: boolean;
@@ -283,6 +310,46 @@ export type FootprintStyleMode = 'volume' | 'bid-ask' | 'delta';
 
 export type FootprintBlockSizeMode = 'auto' | 'manual' | 'atr';
 
+export interface StackedImbalanceZone {
+  candleOpenMs: number;
+  side: 'BUY' | 'SELL';
+  priceTop: number;
+  priceBottom: number;
+  levelsCount: number;
+  prices: number[];
+  mitigatedAtMs?: number | null;
+  isMitigated?: boolean;
+}
+
+export interface NakedPocLine {
+  candleOpenMs: number;
+  price: number;
+  volume: number;
+  mitigatedAtMs?: number | null;
+  isMitigated?: boolean;
+}
+
+export interface UnfinishedBusinessLevel {
+  candleOpenMs: number;
+  extreme: 'HIGH' | 'LOW';
+  price: number;
+  bidVolume: number;
+  askVolume: number;
+  mitigatedAtMs?: number | null;
+  isMitigated?: boolean;
+}
+
+export interface FootprintAuctionSignal {
+  candleOpenMs: number;
+  kind: 'ABSORPTION' | 'EXHAUSTION' | 'SINGLE_PRINT';
+  side: 'BUY' | 'SELL';
+  priceLevel: number;
+  volume: number;
+  delta: number;
+  ratio: number;
+  label: string;
+}
+
 export interface FootprintDisplaySettings {
   styleMode?: FootprintStyleMode;
   blockSizeMode?: FootprintBlockSizeMode;
@@ -298,6 +365,24 @@ export interface FootprintDisplaySettings {
   askImbalanceColor?: string;
   imbalanceRatio: number;
   imbalanceMinVolume: number;
+  highlightStackedImbalance?: boolean;
+  stackedImbalanceMinLevels?: number;
+  stackedBuyColor?: string;
+  stackedSellColor?: string;
+  extendStackedZones?: boolean;
+  unmitigatedZonesOnly?: boolean;
+  showNakedPoc?: boolean;
+  nakedPocColor?: string;
+  stackedZoneOpacity?: number;
+  showUnfinishedBusiness?: boolean;
+  unfinishedBusinessColor?: string;
+  extendUnfinishedLines?: boolean;
+  unmitigatedUnfinishedOnly?: boolean;
+  showAbsorptionZones?: boolean;
+  absorptionColor?: string;
+  showExhaustionPrints?: boolean;
+  exhaustionColor?: string;
+  showSinglePrintNodes?: boolean;
   tickMultiplier: FootprintTickGroupingMode;
   fontSize: number;
   cellOpacity: number;
@@ -310,6 +395,10 @@ export interface FootprintDisplaySettings {
   showBarTotalVolume?: boolean;
   showBarCvd?: boolean;
   showBarDeltaChange?: boolean;
+  showBarMaxMinDelta?: boolean;
+  showBarBuySellPct?: boolean;
+  showBarTradeCount?: boolean;
+  showBarDeltaPct?: boolean;
   barStatsFontSize?: number;
 }
 
@@ -365,10 +454,10 @@ export interface VolumeProfileSettings {
   valColor: string; // default '#38BDF8'
   valLineStyle: 'solid' | 'dashed' | 'dotted'; // default 'dashed'
   showPoc: boolean; // default true
-  pocColor: string; // default '#F23645'
+  pocColor: string; // default '#FACC15'
   pocLineStyle: 'solid' | 'dashed' | 'dotted'; // default 'solid'
   showDevelopingPoc: boolean; // default false
-  developingPocColor: string; // default '#F23645'
+  developingPocColor: string; // default '#FACC15'
   developingPocLineStyle: 'solid' | 'dashed' | 'dotted'; // default 'solid'
   showDevelopingVa: boolean; // default false
   developingVaColor: string; // default '#00BCD4'
@@ -434,10 +523,10 @@ export const DEFAULT_VOLUME_PROFILE_SETTINGS: VolumeProfileSettings = {
   valColor: '#38BDF8',
   valLineStyle: 'dashed',
   showPoc: true,
-  pocColor: '#131722',
+  pocColor: '#FACC15',
   pocLineStyle: 'solid',
   showDevelopingPoc: false,
-  developingPocColor: '#131722',
+  developingPocColor: '#FACC15',
   developingPocLineStyle: 'solid',
   showDevelopingVa: false,
   developingVaColor: '#00BCD4',
@@ -491,6 +580,84 @@ export const DEFAULT_AVP_SETTINGS: VolumeProfileSettings = {
   widthPercent: 30,
 };
 
+export interface MarketProfileSettings {
+  enabled: boolean;
+  mode: 'merged' | 'split';
+  bracketPeriodMinutes: number;
+  valueAreaPercent: number;
+  tickSizeMultiplier: number;
+  sessionMode: 'daily' | 'visible_range';
+
+  // TPO Display
+  showLetters: boolean;
+  showTpoProfile: boolean;
+  colorScheme: 'rainbow' | 'atas_dark' | 'monochrome' | 'gradient';
+
+  // Levels
+  showTpoPoc: boolean;
+  tpoPocColor: string;
+  extendTpoPoc: boolean;
+
+  showValueArea: boolean;
+  vahColor: string;
+  valColor: string;
+  valueAreaShading: boolean;
+  valueAreaOpacity: number;
+
+  // Dual Profile (Volume Profile alongside TPO)
+  showVolumeProfile: boolean;
+  showVPoc: boolean;
+  vPocColor: string;
+  extendVPoc: boolean;
+
+  // Initial Balance (IB)
+  showInitialBalance: boolean;
+  ibColor: string;
+  showIbExtensions: boolean;
+
+  // Order Flow Advanced Signals
+  showSinglePrints: boolean;
+  singlePrintColor: string;
+  showPoorExtremes: boolean;
+  poorExtremeColor: string;
+
+  widthPercent: number;
+  placement: 'left' | 'right';
+}
+
+export const DEFAULT_MARKET_PROFILE_SETTINGS: MarketProfileSettings = {
+  enabled: false,
+  mode: 'merged',
+  bracketPeriodMinutes: 30,
+  valueAreaPercent: 70,
+  tickSizeMultiplier: 1,
+  sessionMode: 'daily',
+  showLetters: true,
+  showTpoProfile: true,
+  colorScheme: 'rainbow',
+  showTpoPoc: true,
+  tpoPocColor: '#FF9800',
+  extendTpoPoc: true,
+  showValueArea: true,
+  vahColor: '#00E5FF',
+  valColor: '#00E5FF',
+  valueAreaShading: true,
+  valueAreaOpacity: 0.18,
+  showVolumeProfile: false,
+  showVPoc: true,
+  vPocColor: '#E91E63',
+  extendVPoc: true,
+  showInitialBalance: true,
+  ibColor: '#E040FB',
+  showIbExtensions: true,
+  showSinglePrints: true,
+  singlePrintColor: '#00E676',
+  showPoorExtremes: true,
+  poorExtremeColor: '#FF5252',
+  widthPercent: 40,
+  placement: 'left',
+};
+
 export type DeltaProfileCalculationMode = 'real_volume' | 'intrabar_1m' | 'auto';
 
 export interface DeltaProfileSettings {
@@ -502,7 +669,7 @@ export interface DeltaProfileSettings {
   ticksPerRow: number; // default 1 (1, 2, 5, 10, etc.)
   showDeltaValues: boolean; // default true
   showDeltaPoc: boolean; // default true
-  pocColor: string; // default '#F59E0B'
+  pocColor: string; // default '#FACC15'
   pocLineStyle: 'solid' | 'dashed'; // default 'solid'
   showStats: boolean; // default true
   extendRight: boolean; // default false
@@ -527,7 +694,7 @@ export const DEFAULT_ADP_SETTINGS: DeltaProfileSettings = {
   ticksPerRow: 1,
   showDeltaValues: true,
   showDeltaPoc: true,
-  pocColor: '#F59E0B',
+  pocColor: '#FACC15',
   pocLineStyle: 'solid',
   showStats: true,
   extendRight: false,
@@ -691,6 +858,11 @@ export interface ChartSettings {
   renkoBearishColor: string;
   renkoLockedAtrBoxes?: Record<string, number>;
   renkoLockedAnchors?: Record<string, RenkoLockedAnchor>;
+  rangeBarMode?: 'auto' | 'fixed';
+  rangeBarSize?: number;
+  rangeBarWickless?: boolean;
+  volumeBarSize?: number;
+  deltaBarSize?: number;
 
   // Section 1: Symbol
   colorBarsBasedOnPreviousClose: boolean;
@@ -741,6 +913,9 @@ export interface ChartSettings {
   showOiLevels?: boolean;
   showGexLevels?: boolean;
   showLargeOrderBubbles?: boolean;
+  bigTradesMinQty?: number;
+  bigTradesAggregationMs?: number;
+  bigTradesAudioAlert?: boolean;
   showMonthVertical: boolean;
   showMonthHorizontal: boolean;
   showWeekVertical: boolean;
@@ -771,6 +946,22 @@ export interface ChartSettings {
   monthBreakColor: string;
   monthBreakWidth: number;
   monthBreakStyle: ChartLineStyleId;
+  showTradingSessions?: boolean;
+  showTokyoSession?: boolean;
+  showLondonSession?: boolean;
+  showNewYorkSession?: boolean;
+  showSessionHighLow?: boolean;
+  showSessionBorders?: boolean;
+  tokyoSessionColor?: string;
+  londonSessionColor?: string;
+  newYorkSessionColor?: string;
+  sessionTimezoneOffsetHours?: number;
+  tokyoStartHourUtc?: number;
+  tokyoEndHourUtc?: number;
+  londonStartHourUtc?: number;
+  londonEndHourUtc?: number;
+  newYorkStartHourUtc?: number;
+  newYorkEndHourUtc?: number;
   gridColor: string;
   gridLineStyle: ChartLineStyleId;
   showCurrentPriceLine: boolean;
@@ -839,6 +1030,7 @@ export interface ChartSettingsTemplate {
 }
 
 export type AppThemeId = 'dark' | 'light' | 'midnight';
+export type UIStyleId = 'aura' | 'cockpit' | 'zen' | 'studio' | 'command' | 'bento';
 export type RightDockTab =
   | 'watchlist'
   | 'alerts'
@@ -852,6 +1044,24 @@ export type RightDockTab =
 export type PaperOrderSide = 'BUY' | 'SELL';
 export type PaperOrderType = 'MARKET' | 'LIMIT' | 'STOP';
 export type PaperOrderStatus = 'OPEN' | 'FILLED' | 'CANCELLED' | 'REJECTED';
+
+export interface OptionPositionMeta {
+  strike: number;
+  optionType: 'CALL' | 'PUT';
+  expiryMs: number;
+  iv?: number;
+  delta?: number;
+  gamma?: number;
+  theta?: number;
+  vega?: number;
+  underlyingSymbol?: string;
+  contractSymbol?: string;
+  riskFreeRate?: number;
+  entrySpotPrice?: number;
+  lastExchangeQuote?: number;
+  lastExchangeQuoteAtMs?: number;
+  lastExchangeSpot?: number;
+}
 
 export interface PaperPosition {
   id: string;
@@ -868,6 +1078,11 @@ export interface PaperPosition {
   unrealizedPnlPercent: number;
   multiplier?: number;
   isReplay?: boolean;
+  currency?: string;
+  exchange?: string;
+  feesPaid?: number;
+  optionDetails?: OptionPositionMeta;
+  theta?: number;
 }
 
 export interface PaperOrder {
@@ -886,6 +1101,10 @@ export interface PaperOrder {
   fillPrice?: number | null;
   multiplier?: number;
   isReplay?: boolean;
+  currency?: string;
+  exchange?: string;
+  feesPaid?: number;
+  optionDetails?: OptionPositionMeta;
 }
 
 export interface PaperTradeRecord {
@@ -903,6 +1122,19 @@ export interface PaperTradeRecord {
   reason: 'CLOSE_MARKET' | 'TAKE_PROFIT' | 'STOP_LOSS' | 'MANUAL' | 'REPLAY_EXIT' | string;
   multiplier?: number;
   isReplay?: boolean;
+  currency?: string;
+  exchange?: string;
+  feesPaid?: number;
+  optionDetails?: OptionPositionMeta;
+}
+
+export interface DraftVisualOrder {
+  side: PaperOrderSide;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  qty: number;
+  activeDragHandle?: 'entry' | 'stopLoss' | 'takeProfit' | null;
 }
 
 export interface PaperAccount {
@@ -910,8 +1142,9 @@ export interface PaperAccount {
   balance: number;
   equity: number;
   currency: string;
+  totalFeesPaid?: number;
 }
-export type ExchangeFilter = 'ALL' | 'BINANCE' | 'COINDCX' | 'EXNESS_API' | 'FYERS' | 'SAMCO';
+export type ExchangeFilter = 'ALL' | 'BINANCE' | 'COINDCX' | 'EXNESS_API' | 'FYERS' | 'DERIBIT';
 export type IndicatorTypeId =
   | 'sma'
   | 'ema'
@@ -929,7 +1162,9 @@ export type IndicatorTypeId =
   | 'obv'
   | 'pivot'
   | 'volume'
-  | 'cvd';
+  | 'cvd'
+  | 'pace_of_tape'
+  | 'bar_statistics';
 
 export interface UserWatchlistCollection {
   id: string;
@@ -1001,9 +1236,11 @@ export interface IndicatorConfig {
   name: string;
   enabled: boolean;
   color?: string;
+  upColor?: string;
+  downColor?: string;
   lineWidth?: 1 | 2 | 3 | 4;
   lineStyle?: 'solid' | 'dotted' | 'dashed' | 'dashDot';
-  plotType?: 'line' | 'step' | 'histogram' | 'area';
+  plotType?: 'line' | 'candles' | 'step' | 'histogram' | 'area';
   source?: 'open' | 'high' | 'low' | 'close' | 'hl2' | 'hlc3' | 'ohlc4' | 'haOpen' | 'haHigh' | 'haLow' | 'haClose';
   period?: 'Session' | 'Daily' | 'Weekly' | 'Monthly' | 'Quarterly' | 'Yearly';
   resetTimezone?: string;
@@ -1075,6 +1312,215 @@ export interface UserWorkspacePreferences {
   frdpSettings?: DeltaProfileSettings;
   chartVisibleLogicalRange?: { from: number; to: number } | null;
   savedLogicalRanges?: Record<string, { from: number; to: number }>;
+  activeWorkspace?: 'chart' | 'options' | 'scanner';
+  scannerPreferences?: ScannerWorkspacePrefs;
+}
+
+export type ScannerToolId =
+  | 'smart-strike-picker'
+  | 'nse-movers'
+  | 'option-walls'
+  | 'fii-dii'
+  | 'sector-rotation'
+  | 'fo-buildup'
+  | 'delivery-scanner'
+  | 'fo-ban'
+  | 'event-calendar'
+  | 'strategy-payoff'
+  | 'orderflow-scanner';
+
+export type StrategyPayoffTemplateId =
+  | 'SHORT_STRANGLE'
+  | 'SHORT_STRADDLE'
+  | 'IRON_CONDOR'
+  | 'IRON_FLY'
+  | 'BULL_PUT_SPREAD'
+  | 'BEAR_CALL_SPREAD'
+  | 'BULL_CALL_DEBIT'
+  | 'BEAR_PUT_DEBIT'
+  | 'CUSTOM';
+
+export interface ScannerPayoffLegPref {
+  id: string;
+  action: 'BUY' | 'SELL';
+  side: 'CALL' | 'PUT';
+  strike: number;
+  lots: number;
+  premium: number;
+  iv: number;
+  enabled: boolean;
+}
+
+export interface SavedPayoffStrategy {
+  id: string;
+  name: string;
+  market: 'NSE' | 'CRYPTO';
+  underlying: string;
+  legs: ScannerPayoffLegPref[];
+}
+
+export interface ScannerStrategyPayoffPrefs {
+  market: 'NSE' | 'CRYPTO';
+  underlying: string;
+  selectedExpiry: string;
+  template: StrategyPayoffTemplateId;
+  customLegs?: ScannerPayoffLegPref[];
+  savedStrategies?: SavedPayoffStrategy[];
+}
+
+export type EventCalendarWindow = 7 | 15 | 30;
+export type EventCalendarUniverse = 'ALL' | 'FO';
+export type EventCalendarCategory =
+  | 'ALL'
+  | 'RESULTS'
+  | 'BONUS_SPLIT'
+  | 'DIVIDEND'
+  | 'BOARD_MEETING';
+
+export interface ScannerEventCalendarPrefs {
+  windowDays: EventCalendarWindow;
+  universe: EventCalendarUniverse;
+  categoryFilter: EventCalendarCategory;
+}
+
+export type FoBanViewFilter =
+  | 'ALL_WATCHLIST'
+  | 'BANNED'
+  | 'POSSIBLE_ENTRANT'
+  | 'OI_SPURTS'
+  | 'ALL_STOCKS';
+
+export type FoBanSortBy = 'MWPL_PCT' | 'OI_SPURT';
+
+export interface ScannerFoBanPrefs {
+  viewFilter: FoBanViewFilter;
+  sortBy: FoBanSortBy;
+}
+
+export type FoBuildupHorizon = '1D' | '5D';
+export type FoBuildupBucketFilter =
+  | 'ALL'
+  | 'LONG_BUILDUP'
+  | 'SHORT_COVERING'
+  | 'SHORT_BUILDUP'
+  | 'LONG_UNWINDING';
+export type FoBuildupScope = 'ALL' | 'STOCKS' | 'INDICES';
+
+export interface ScannerFoBuildupPrefs {
+  horizon: FoBuildupHorizon;
+  bucketFilter: FoBuildupBucketFilter;
+  scope: FoBuildupScope;
+}
+
+export type DeliveryUniverse = 'FO' | 'ALL';
+export type DeliverySignalFilter =
+  | 'ALL'
+  | 'STRONG_ACCUMULATION'
+  | 'HIGH_DELIVERY'
+  | 'DISTRIBUTION';
+
+export interface ScannerDeliveryPrefs {
+  universe: DeliveryUniverse;
+  minDelivPct: number;
+  minVolRatio: number;
+  signalFilter: DeliverySignalFilter;
+}
+
+export type SectorRotationTimeframe = '1D' | '1W' | '1M';
+export type SectorRotationFilter = 'ALL' | 'INFLOW' | 'OUTFLOW';
+
+export interface ScannerSectorRotationPrefs {
+  timeframe: SectorRotationTimeframe;
+  flowFilter: SectorRotationFilter;
+}
+
+export type FiiDiiChartMode = 'FNO_IDX_NET' | 'FNO_IDX_LONG_PCT' | 'FNO_OPT_NET' | 'CASH_NET';
+
+export interface ScannerFiiDiiPrefs {
+  days: 10 | 15 | 30;
+  chartMode: FiiDiiChartMode;
+}
+
+export interface ScannerStrikePickerPrefs {
+  market: 'NSE' | 'CRYPTO';
+  underlying: string;
+  selectedExpiry: string;
+  bias: 'BULLISH_BUY' | 'BEARISH_BUY' | 'NEUTRAL_SELL';
+  style: 'SCALP' | 'SWING' | 'SAFE_ITM' | 'LOTTO';
+  maxCapital: string;
+}
+
+export interface ScannerNseMoversPrefs {
+  universe: 'NIFTY' | 'FOSec' | 'BANKNIFTY' | 'NIFTYNEXT50';
+}
+
+export interface ScannerOptionWallsPrefs {
+  market: 'ALL' | 'NSE' | 'CRYPTO';
+  wallFilter: 'ALL' | 'OI_SUPPORT' | 'OI_RESISTANCE' | 'GEX_PUT_WALL' | 'GEX_CALL_WALL';
+  thresholdPct: number;
+  onlyMatched: boolean;
+}
+
+export interface ScannerOrderflowPrefs {
+  market: 'CRYPTO' | 'NSE';
+  signalFilter: 'ALL' | 'STACKED' | 'ABSORPTION' | 'CVD' | 'LIQUIDITY_WALL' | 'PACE_BURST';
+}
+
+export interface OrderflowSignalBadge {
+  code: string;
+  label: string;
+  side: 'BULLISH' | 'BEARISH';
+}
+
+export interface OrderflowScannerItem {
+  symbol: string;
+  instrumentId: string;
+  market: 'CRYPTO' | 'NSE';
+  lastPrice: number;
+  changePct: number;
+  barDelta: number;
+  deltaPct: number;
+  cvd: number;
+  paceRatio: number;
+  buyPct: number;
+  wallSide: string | null;
+  wallPrice: number | null;
+  wallQty: number;
+  signals: OrderflowSignalBadge[];
+  bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  score: number;
+  provenance: string;
+}
+
+export interface OrderflowScannerResponse {
+  market: 'CRYPTO' | 'NSE';
+  signalFilter: string;
+  updatedAt: string;
+  items: OrderflowScannerItem[];
+  summary: {
+    scannedCount: number;
+    signalsCount: number;
+    bullishCount: number;
+    bearishCount: number;
+    nseRecordedCandles: number;
+    nseRecordedSymbols: number;
+  };
+  status: 'OK' | 'EMPTY';
+}
+
+export interface ScannerWorkspacePrefs {
+  activeTool: ScannerToolId;
+  strikePicker: ScannerStrikePickerPrefs;
+  nseMovers: ScannerNseMoversPrefs;
+  optionWalls: ScannerOptionWallsPrefs;
+  fiiDii: ScannerFiiDiiPrefs;
+  sectorRotation: ScannerSectorRotationPrefs;
+  foBuildup: ScannerFoBuildupPrefs;
+  delivery: ScannerDeliveryPrefs;
+  foBan: ScannerFoBanPrefs;
+  eventCalendar: ScannerEventCalendarPrefs;
+  strategyPayoff: ScannerStrategyPayoffPrefs;
+  orderflow: ScannerOrderflowPrefs;
 }
 
 export interface AuthSessionResponse {
@@ -1107,6 +1553,7 @@ export interface WorkspaceLayoutSettings {
   leftPanelWidth: number;
   leftPanelCollapsed: boolean;
   multiChartLayout?: MultiChartLayoutMode;
+  paperBuySellWidgetOpen?: boolean;
 }
 
 export interface InstrumentTickerSnapshot {
@@ -1162,6 +1609,8 @@ export interface FyersConfigView {
   tokenMasked?: string | null;
   tokenExpiresAt: string | null;
   redirectUri: string;
+  lastError?: string | null;
+  cooldownRemainingSec?: number;
 }
 
 export interface FyersConfigPayload {
@@ -1178,51 +1627,6 @@ export interface FyersConnectionTestResult {
   success: boolean;
   message: string;
   authenticated?: boolean;
-  tokenExpiresAt?: string;
-  error?: string;
-}
-
-export interface SamcoConfigView {
-  enabled: boolean;
-  configured: boolean;
-  userId: string;
-  userIdMasked: string;
-  hasPassword: boolean;
-  hasYob: boolean;
-  hasTotpSecret?: boolean;
-  hasApiKey: boolean;
-  hasApiSecret?: boolean;
-  hasSession: boolean;
-  tokenMasked?: string | null;
-  tokenExpiresAt: string | null;
-  autoLoginEnabled?: boolean;
-  paperTradingMode?: boolean;
-  isLoggedIn?: boolean;
-  lastLoginAt?: string | null;
-  lastError?: string | null;
-}
-
-export interface SamcoConfigPayload {
-  userId?: string;
-  password?: string;
-  yob?: string;
-  totpSecret?: string;
-  apiKey?: string;
-  apiSecret?: string;
-  sessionToken?: string;
-  autoLoginEnabled?: boolean;
-  paperTradingMode?: boolean;
-  enabled?: boolean;
-}
-
-export interface SamcoConnectionTestResult {
-  success: boolean;
-  ok?: boolean;
-  status?: string;
-  message: string;
-  authenticated?: boolean;
-  userId?: string;
-  accountName?: string;
   tokenExpiresAt?: string;
   error?: string;
 }
@@ -1321,6 +1725,7 @@ export interface OptionChainSnapshot {
   putGexWallStrike?: number | null;
   netGexUsd?: number;
   contractMultiplier?: number;
+  quoteCurrency?: string;
   updatedAtMs: number;
   source: string;
   dataProvenance: 'EXCHANGE_REAL' | 'UNAVAILABLE' | 'SYNTHETIC_MODEL';
@@ -1334,6 +1739,390 @@ export interface OptionChainSnapshot {
   providerTimestampMs?: number | null;
   observationTimeStatus?: 'CONFIRMED' | 'UNKNOWN' | 'UNAVAILABLE';
   gexMethodology?: Record<string, unknown>;
+}
+
+export interface NseMoverRow {
+  symbol: string;
+  series: string;
+  ltp: number;
+  prevPrice: number;
+  openPrice: number;
+  highPrice: number;
+  lowPrice: number;
+  changeAbs: number;
+  perChange: number;
+  tradeQuantity: string;
+  turnover: string;
+  nearWKH?: number;
+  nearWKL?: number;
+}
+
+export interface NseTopMoversResponse {
+  universe: string;
+  limit: number;
+  gainers: NseMoverRow[];
+  losers: NseMoverRow[];
+  status: 'LIVE' | 'UNAVAILABLE';
+  source: string;
+  updatedAtMs: number;
+  error?: string | null;
+}
+
+export type OptionWallType = 'OI_SUPPORT' | 'OI_RESISTANCE' | 'GEX_PUT_WALL' | 'GEX_CALL_WALL';
+
+export interface OptionWallMatch {
+  type: OptionWallType;
+  label: string;
+  strike: number;
+  distancePct: number;
+  signedDistancePct: number;
+}
+
+export interface OptionWallScanItem {
+  underlying: string;
+  market: 'NSE' | 'CRYPTO';
+  provider: string;
+  spotPrice: number;
+  spotChange24hPct: number;
+  selectedExpiry: string;
+  dte?: number | null;
+  pcrRatio: number;
+  maxPainStrike?: number | null;
+  oiSupportStrike?: number | null;
+  oiResistanceStrike?: number | null;
+  gexPutWallStrike?: number | null;
+  gexCallWallStrike?: number | null;
+  netGexUsd: number;
+  nearestWallType: OptionWallType;
+  nearestWallLabel: string;
+  nearestWallStrike: number;
+  nearestDistancePct: number;
+  proximityStatus: 'AT_WALL' | 'NEAR_WALL' | 'WATCH';
+  matchedWalls: OptionWallMatch[];
+  allWalls: OptionWallMatch[];
+  dataProvenance: string;
+}
+
+export interface OptionWallScanResponse {
+  market: 'ALL' | 'NSE' | 'CRYPTO';
+  wallFilter: string;
+  thresholdPct: number;
+  summary: {
+    scannedCount: number;
+    matchedCount: number;
+    atOiSupport: number;
+    atOiResistance: number;
+    atGexPutWall: number;
+    atGexCallWall: number;
+  };
+  results: OptionWallScanItem[];
+  updatedAtMs: number;
+  error?: string | null;
+}
+
+export interface FiiDiiCashFlowDay {
+  date: string;
+  label: string;
+  fiiBuyCr: number;
+  fiiSellCr: number;
+  fiiNetCr: number;
+  diiBuyCr: number;
+  diiSellCr: number;
+  diiNetCr: number;
+  combinedNetCr: number;
+}
+
+export interface FiiDiiParticipantRow {
+  participant: 'FII' | 'DII' | 'Client' | 'Pro';
+  futIdxLong: number;
+  futIdxShort: number;
+  futIdxNet: number;
+  futIdxLongPct: number;
+  futStkLong: number;
+  futStkShort: number;
+  futStkNet: number;
+  optIdxCallLong: number;
+  optIdxCallShort: number;
+  optIdxCallNet: number;
+  optIdxPutLong: number;
+  optIdxPutShort: number;
+  optIdxPutNet: number;
+  totalLong: number;
+  totalShort: number;
+  totalNet: number;
+}
+
+export interface FiiDiiFnoPoint {
+  fiiFutIdxLong: number;
+  fiiFutIdxShort: number;
+  fiiFutIdxNet: number;
+  fiiFutIdxLongPct: number;
+  fiiFutStkNet: number;
+  fiiOptCallNet: number;
+  fiiOptPutNet: number;
+  diiFutIdxNet: number;
+  diiFutIdxLongPct: number;
+  clientFutIdxNet: number;
+  clientFutIdxLongPct: number;
+  proFutIdxNet: number;
+}
+
+export interface FiiDiiHistoryPoint {
+  date: string;
+  label: string;
+  cash: FiiDiiCashFlowDay | null;
+  fno: FiiDiiFnoPoint | null;
+}
+
+export interface FiiDiiFlowResponse {
+  days: number;
+  latestCashDate: string | null;
+  latestFnoDate: string | null;
+  latestCash: FiiDiiCashFlowDay | null;
+  latestParticipants: FiiDiiParticipantRow[];
+  summary: {
+    cashSessionCount: number;
+    fnoSessionCount: number;
+    fiiIdxFutLongPct: number;
+    fiiIdxFutBias: 'BULLISH' | 'NEUTRAL' | 'BEARISH';
+    fiiIdxFutNet: number;
+    fiiIdxFutNetChange: number;
+    diiIdxFutNet: number;
+    clientIdxFutLongPct: number;
+    fii5dCashNetCr: number;
+    dii5dCashNetCr: number;
+  };
+  history: FiiDiiHistoryPoint[];
+  dataProvenance: string;
+  statusReason?: string | null;
+  updatedAtMs: number;
+  cached?: boolean;
+}
+
+export type SectorRotationQuadrant =
+  | 'INFLOW_LEADING'
+  | 'IMPROVING_INFLOW'
+  | 'WEAKENING_OUTFLOW'
+  | 'OUTFLOW_LAGGING';
+
+export interface SectorRotationItem {
+  index: string;
+  shortName: string;
+  last: number;
+  pct1d: number;
+  pct1w: number;
+  pct1m: number;
+  pct1y: number;
+  activePct: number;
+  rs1d: number;
+  rs1w: number;
+  rs1m: number;
+  activeRs: number;
+  trendRs: number;
+  momentumRs: number;
+  advances: number;
+  declines: number;
+  unchanged: number;
+  breadthPct: number;
+  dist52wHighPct: number;
+  pe: number;
+  pb: number;
+  quadrant: SectorRotationQuadrant;
+  flowDirection: 'INFLOW' | 'OUTFLOW';
+  flowScore: number;
+  keyStocks: string[];
+}
+
+export interface SectorRotationResponse {
+  timeframe: SectorRotationTimeframe;
+  indiaVix?: {
+    last: number;
+    pct1d: number;
+  } | null;
+  benchmark: {
+    index: string;
+    last: number;
+    pct1d: number;
+    pct1w: number;
+    pct1m: number;
+    pct1y: number;
+    advances: number;
+    declines: number;
+  };
+  summary: {
+    totalSectors: number;
+    inflowCount: number;
+    outflowCount: number;
+    topInflowSector: string | null;
+    topOutflowSector: string | null;
+  };
+  sectors: SectorRotationItem[];
+  dataProvenance: string;
+  statusReason?: string | null;
+  updatedAtMs: number;
+  cached?: boolean;
+}
+
+export type FoBuildupBucket =
+  | 'LONG_BUILDUP'
+  | 'SHORT_COVERING'
+  | 'SHORT_BUILDUP'
+  | 'LONG_UNWINDING';
+
+export interface FoBuildupScanItem {
+  symbol: string;
+  instrumentType: 'INDEX' | 'STOCK';
+  spotPrice: number;
+  futClose: number;
+  priceChgPct: number;
+  totalFutOi: number;
+  futOiChg: number;
+  oiChgPct: number;
+  futTurnoverCr: number;
+  pcrOi: number;
+  buildupType: FoBuildupBucket;
+  convictionScore: number;
+  liveOiSpurtPct?: number | null;
+}
+
+export interface FoBuildupScanResponse {
+  horizon: FoBuildupHorizon;
+  bucketFilter: string;
+  scope: string;
+  tradeDate: string | null;
+  baseDate: string | null;
+  summary: {
+    totalCount: number;
+    longBuildupCount: number;
+    shortCoveringCount: number;
+    shortBuildupCount: number;
+    longUnwindingCount: number;
+  };
+  items: FoBuildupScanItem[];
+  dataProvenance: string;
+  statusReason?: string | null;
+  updatedAtMs: number;
+  cached?: boolean;
+}
+
+export type DeliverySignalType =
+  | 'STRONG_ACCUMULATION'
+  | 'HIGH_DELIVERY'
+  | 'DISTRIBUTION'
+  | 'NORMAL';
+
+export interface DeliveryScanItem {
+  symbol: string;
+  isFo: boolean;
+  closePrice: number;
+  priceChgPct: number;
+  delivPct: number;
+  avg5dDelivPct: number;
+  delivDeltaPct: number;
+  tradedQty: number;
+  delivQty: number;
+  volRatio: number;
+  delivValueCr: number;
+  turnoverCr: number;
+  signal: DeliverySignalType;
+  accumulationScore: number;
+}
+
+export interface DeliveryScanResponse {
+  universe: DeliveryUniverse;
+  minDelivPct: number;
+  minVolRatio: number;
+  signalFilter: string;
+  tradeDate: string | null;
+  baselineDays: number;
+  summary: {
+    scannedCount: number;
+    matchedCount: number;
+    strongAccumulationCount: number;
+    highDeliveryCount: number;
+    distributionCount: number;
+    avgDelivPct: number;
+  };
+  items: DeliveryScanItem[];
+  dataProvenance: string;
+  statusReason?: string | null;
+  updatedAtMs: number;
+  cached?: boolean;
+}
+
+export type FoBanStatusTag = 'BANNED' | 'BAN_WATCH' | 'HIGH_MWPL' | 'SAFE';
+
+export interface FoBanMwplItem {
+  symbol: string;
+  scripName: string;
+  mwplLimit: number;
+  futEqOi: number;
+  mwplPct: number;
+  limitNextDay: string;
+  isBanned: boolean;
+  nearBanExit: boolean;
+  possibleEntrant: boolean;
+  banStatus: FoBanStatusTag;
+  liveOiSpurtPct: number | null;
+  liveOiChgLots: number | null;
+  spotPrice: number;
+}
+
+export interface FoBanMwplResponse {
+  viewFilter: FoBanViewFilter;
+  sortBy: FoBanSortBy;
+  banTradeDate: string | null;
+  mwplDate: string | null;
+  bannedSymbols: string[];
+  summary: {
+    totalScripts: number;
+    bannedCount: number;
+    possibleEntrantCount: number;
+    nearBanExitCount: number;
+    oiSpurtsCount: number;
+    topSpurtSymbol: string | null;
+    topSpurtPct: number;
+  };
+  items: FoBanMwplItem[];
+  dataProvenance: string;
+  statusReason?: string | null;
+  updatedAtMs: number;
+  cached?: boolean;
+}
+
+export type CorporateEventUrgency = 'CRITICAL' | 'THIS_WEEK' | 'UPCOMING';
+
+export interface CorporateEventItem {
+  id: string;
+  symbol: string;
+  company: string;
+  isFo: boolean;
+  eventDate: string;
+  dateLabel: string;
+  daysRemaining: number;
+  sourceType: 'BOARD_MEETING' | 'CORPORATE_ACTION';
+  category: Exclude<EventCalendarCategory, 'ALL'>;
+  title: string;
+  details: string;
+  urgency: CorporateEventUrgency;
+}
+
+export interface CorporateEventsResponse {
+  windowDays: number;
+  universe: EventCalendarUniverse;
+  categoryFilter: EventCalendarCategory;
+  summary: {
+    totalCount: number;
+    foCount: number;
+    criticalCount: number;
+    resultsCount: number;
+    corpActionCount: number;
+  };
+  items: CorporateEventItem[];
+  dataProvenance: string;
+  statusReason?: string | null;
+  updatedAtMs: number;
+  cached?: boolean;
 }
 
 export interface InsiderviewBridge {
@@ -1366,12 +2155,16 @@ export interface InsiderviewBridge {
     saveConfig: (payload: Partial<FyersConfigPayload>) => Promise<FyersConfigView>;
     testConnection: (payload?: Partial<FyersConfigPayload>) => Promise<FyersConnectionTestResult>;
     disconnect: () => Promise<FyersConfigView>;
-  };
-  samco?: {
-    getConfig: () => Promise<SamcoConfigView>;
-    saveConfig: (payload: Partial<SamcoConfigPayload>) => Promise<SamcoConfigView>;
-    testConnection: (payload?: Partial<SamcoConfigPayload>) => Promise<SamcoConnectionTestResult>;
-    disconnect: () => Promise<SamcoConfigView>;
+    searchOptions?: (params?: {
+      search?: string;
+      underlying?: string;
+      limit?: number;
+    }) => Promise<{
+      totalMatches: number;
+      count: number;
+      totalCatalog?: number;
+      instruments: Instrument[];
+    }>;
   };
   candles: {
     get: (params: {
@@ -1471,6 +2264,103 @@ export interface InsiderviewBridge {
       seedRecent?: boolean;
     }) => Promise<TimeSalesResponse>;
   };
+  scanner?: {
+    nseMovers?: (params?: {
+      universe?: string;
+      limit?: number;
+    }) => Promise<NseTopMoversResponse>;
+    optionWalls?: (params?: {
+      market?: string;
+      thresholdPct?: number;
+      wallFilter?: string;
+    }) => Promise<OptionWallScanResponse>;
+    fiiDii?: (params?: {
+      days?: number;
+      refresh?: boolean;
+    }) => Promise<FiiDiiFlowResponse>;
+    sectorRotation?: (params?: {
+      timeframe?: string;
+      refresh?: boolean;
+    }) => Promise<SectorRotationResponse>;
+    foBuildup?: (params?: {
+      horizon?: string;
+      bucketFilter?: string;
+      scope?: string;
+      refresh?: boolean;
+    }) => Promise<FoBuildupScanResponse>;
+    delivery?: (params?: {
+      universe?: string;
+      minDelivPct?: number;
+      minVolRatio?: number;
+      signalFilter?: string;
+      refresh?: boolean;
+    }) => Promise<DeliveryScanResponse>;
+    foBan?: (params?: {
+      viewFilter?: string;
+      sortBy?: string;
+      refresh?: boolean;
+    }) => Promise<FoBanMwplResponse>;
+    events?: (params?: {
+      windowDays?: number;
+      universe?: string;
+      categoryFilter?: string;
+      refresh?: boolean;
+    }) => Promise<CorporateEventsResponse>;
+    orderflow?: (params?: {
+      market?: 'CRYPTO' | 'NSE' | string;
+      signalFilter?: string;
+      refresh?: boolean;
+    }) => Promise<OrderflowScannerResponse>;
+  };
+  scripts?: {
+    list?: () => Promise<PythonScriptListResponse>;
+    save?: (payload: {
+      id?: string;
+      name: string;
+      mode: 'indicator' | 'backtest';
+      overlay?: boolean;
+      description?: string;
+      code: string;
+    }) => Promise<{ ok: boolean; script?: PythonScriptDefinition; scripts: PythonScriptDefinition[] }>;
+    remove?: (scriptId: string) => Promise<{ ok: boolean; deletedId: string; scripts: PythonScriptDefinition[] }>;
+    run?: (payload: {
+      code: string;
+      candles: Array<{ openTimeMs: number; open: number; high: number; low: number; close: number; volume: number }>;
+      symbol?: string;
+      timeframe?: string;
+      instrumentId?: string;
+      mode?: 'indicator' | 'backtest';
+      initialCapital?: number;
+      feeBps?: number;
+      slippageBps?: number;
+      startTimeMs?: number;
+      endTimeMs?: number;
+      lookbackDays?: number;
+    }) => Promise<PythonScriptRunResponse>;
+  };
+  ai?: {
+    getConfig?: () => Promise<AiConfigStatus>;
+    saveConfig?: (payload: {
+      apiKey?: string;
+      clearApiKey?: boolean;
+      model?: string;
+      defaultMode?: 'api' | 'normal';
+    }) => Promise<AiConfigStatus & { ok?: boolean }>;
+    chat?: (payload: {
+      message: string;
+      mode?: 'auto' | 'api' | 'normal';
+      apiKey?: string;
+      model?: string;
+      history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+      chartContext?: {
+        symbol?: string;
+        timeframe?: string;
+        chartType?: string;
+        candleCount?: number;
+        activeIndicators?: string[];
+      };
+    }) => Promise<AiChatResponse>;
+  };
   stream?: {
     subscribe: (params: {
       instrumentId?: string;
@@ -1561,12 +2451,275 @@ export interface InsiderviewBridge {
       spot_price?: number;
     }) => Promise<OptionChainSnapshot>;
   };
+  heatmap?: {
+    get: (params: {
+      instrumentId?: string;
+      symbol: string;
+      startTimeMs?: number;
+      endTimeMs?: number;
+      priceStep?: number;
+      limit?: number;
+    }) => Promise<HeatmapViewResponse>;
+  };
   windowControls: {
     minimize: () => Promise<void>;
     toggleMaximize: () => Promise<boolean>;
     isMaximized: () => Promise<boolean>;
     close: () => Promise<void>;
+    popoutTab?: (params: Record<string, unknown>) => Promise<boolean>;
   };
+  updater?: {
+    getInfo: () => Promise<AppUpdaterState>;
+    check: () => Promise<AppUpdaterState>;
+    setGithubConfig?: (params: {
+      repoInput?: string | null;
+      token?: string | null;
+      clearToken?: boolean;
+      autoCheckGithub?: boolean;
+    }) => Promise<AppUpdaterState>;
+    checkGithub?: () => Promise<AppUpdaterState>;
+    downloadGithub?: () => Promise<AppUpdaterState>;
+    openReleaseUrl?: (url: string) => Promise<boolean>;
+    onStateChanged?: (callback: (state: AppUpdaterState) => void) => () => void;
+    selectFolder: () => Promise<AppUpdaterState>;
+    selectInstaller: () => Promise<AppUpdaterState>;
+    install: () => Promise<{ started: boolean; fileName: string; version: string | null }>;
+  };
+}
+
+export interface AppUpdateCandidate {
+  version: string | null;
+  fileName: string;
+  filePath: string;
+  fileSizeBytes: number;
+  sha512Expected: string | null;
+  sha512Verified: boolean;
+  releaseDate: string | null;
+  releaseNotes: string | null;
+  source: 'folder-manifest' | 'folder-scan' | 'manual-file' | 'github-release';
+  isNewerThanCurrent: boolean | null;
+  releaseUrl?: string | null;
+  downloadUrl?: string | null;
+  latestYmlUrl?: string | null;
+  downloaded?: boolean;
+  downloadProgress?: number | null;
+}
+
+export interface AppUpdaterState {
+  currentVersion: string;
+  appName: string;
+  platform: string;
+  isPackaged: boolean;
+  configuredFolder: string | null;
+  lastCheckedAt: string | null;
+  status:
+    | 'idle'
+    | 'checking'
+    | 'up-to-date'
+    | 'update-available'
+    | 'downloading'
+    | 'manual-ready'
+    | 'installing'
+    | 'error';
+  candidate: AppUpdateCandidate | null;
+  error: string | null;
+  githubRepo?: string | null;
+  githubOwner?: string | null;
+  githubRepoName?: string | null;
+  autoCheckGithub?: boolean;
+  hasGithubToken?: boolean;
+}
+
+export interface HeatmapColumn {
+  instrumentId: string;
+  symbol: string;
+  provider: string;
+  productType: string;
+  timestampMs: number;
+  tickSize: number;
+  bestBid: number | null;
+  bestAsk: number | null;
+  midpoint: number | null;
+  sequenceVs?: number;
+  bids: Array<[number, number]>;
+  asks: Array<[number, number]>;
+  provenance?: string;
+  completenessStatus?: string;
+  hasMissingData?: boolean;
+  gapStartMs?: number;
+  gapEndMs?: number;
+}
+
+export interface HeatmapViewResponse {
+  instrumentId: string;
+  symbol: string;
+  provider: string;
+  productType: string;
+  available: boolean;
+  reason?: string | null;
+  priceStep: number;
+  maxObservedQty: number;
+  captureRange: {
+    earliestMs: number | null;
+    latestMs: number | null;
+    snapshotCount: number;
+    captureIntervalMs?: number;
+    retentionHours?: number;
+  };
+  gaps: Array<{ startMs: number; endMs: number; reason: string }>;
+  columns: HeatmapColumn[];
+  methodologyNote?: string;
+}
+
+export interface HeatmapDisplaySettings {
+  enabled: boolean;
+  opacity: number;
+  colorScheme: 'bid-ask' | 'turbo' | 'viridis' | 'inferno' | 'classic';
+  minQuantityThreshold: number;
+  maxDepthLevels: number;
+  showBids: boolean;
+  showAsks: boolean;
+  highlightLiquidityWalls?: boolean;
+  heavyWallsOnly?: boolean;
+  rightAnchored?: boolean;
+  unfilledOnly?: boolean;
+  currentCandleOnly?: boolean;
+  priceStep?: number;
+  minWallAgeSec?: number;
+}
+
+export const DEFAULT_HEATMAP_SETTINGS: HeatmapDisplaySettings = {
+  enabled: false,
+  opacity: 0.6,
+  colorScheme: 'bid-ask',
+  minQuantityThreshold: 0.0,
+  maxDepthLevels: 500,
+  showBids: true,
+  showAsks: true,
+  highlightLiquidityWalls: true,
+  heavyWallsOnly: true,
+  rightAnchored: true,
+  unfilledOnly: true,
+  currentCandleOnly: true,
+  priceStep: 0,
+  minWallAgeSec: 0,
+};
+
+export interface PythonScriptDefinition {
+  id: string;
+  name: string;
+  mode: 'indicator' | 'backtest';
+  overlay: boolean;
+  builtin?: boolean;
+  description?: string;
+  code: string;
+  updatedAt?: string;
+}
+
+export interface PythonScriptPlotSeries {
+  key: string;
+  name: string;
+  color: string;
+  lineWidth: 1 | 2;
+  dashed: boolean;
+  overlay: boolean;
+  plotType?: 'line' | 'bar' | 'histogram';
+  upColor?: string;
+  downColor?: string;
+  data: Array<{ time: number; value: number; color?: string }>;
+}
+
+export interface PythonScriptMarker {
+  timeSec: number;
+  side: 'BUY' | 'SELL';
+  price: number;
+  label: string;
+  color?: string;
+}
+
+export interface PythonBacktestMetrics {
+  initialCapital: number;
+  finalEquity: number;
+  netProfit: number;
+  netProfitPct: number;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  winRatePct: number;
+  profitFactor: number;
+  expectancy: number;
+  grossProfit: number;
+  grossLoss: number;
+  maxDrawdown: number;
+  maxDrawdownPct: number;
+  sharpeRatio: number;
+  avgWin: number;
+  avgLoss: number;
+  avgHoldBars: number;
+}
+
+export interface PythonBacktestTrade {
+  id: number;
+  side: 'LONG' | 'SHORT';
+  entryTimeSec: number;
+  exitTimeSec: number;
+  entryPrice: number;
+  exitPrice: number;
+  qty: number;
+  pnl: number;
+  pnlPct: number;
+  exitReason: string;
+  barsHeld: number;
+}
+
+export interface PythonBacktestEquityPoint {
+  timeSec: number;
+  equity: number;
+  drawdownPct: number;
+}
+
+export interface PythonBacktestResult {
+  metrics: PythonBacktestMetrics;
+  trades: PythonBacktestTrade[];
+  equityCurve: PythonBacktestEquityPoint[];
+  markers: PythonScriptMarker[];
+}
+
+export interface PythonScriptRunResponse {
+  ok: boolean;
+  error?: string;
+  symbol: string;
+  timeframe: string;
+  candleCount: number;
+  startTimeSec?: number | null;
+  endTimeSec?: number | null;
+  elapsedMs?: number;
+  plots: PythonScriptPlotSeries[];
+  markers: PythonScriptMarker[];
+  logs: string[];
+  backtest: PythonBacktestResult | null;
+}
+
+export interface PythonScriptListResponse {
+  templates: PythonScriptDefinition[];
+  scripts: PythonScriptDefinition[];
+}
+
+export interface AiConfigStatus {
+  hasApiKey: boolean;
+  maskedKey: string;
+  model: string;
+  defaultMode: 'api' | 'normal';
+  supportedModels?: string[];
+}
+
+export interface AiChatResponse {
+  ok: boolean;
+  modeUsed: 'api' | 'normal';
+  reply: string;
+  suggestedCode: string | null;
+  suggestedMode: 'indicator' | 'backtest';
+  error?: string;
 }
 
 declare global {

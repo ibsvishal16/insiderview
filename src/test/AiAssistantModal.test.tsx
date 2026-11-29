@@ -1,0 +1,204 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { AiAssistantModal } from '../components/ai/AiAssistantModal';
+import { PythonStudioModal } from '../components/scripts/PythonStudioModal';
+import { UserProfileMenu } from '../components/layout/UserProfileMenu';
+import { BottomTradingPanel } from '../components/layout/BottomTradingPanel';
+import { backendClient } from '../services/backend-client';
+import { useAppStore } from '../store/useAppStore';
+
+describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    useAppStore.setState({
+      isAiAssistantOpen: false,
+      isPythonStudioOpen: false,
+      pythonStudioDraft: null,
+      selectedSymbol: 'SOLUSDT',
+      activeTimeframe: '30m',
+      activeChartType: 'candlestick',
+      candles: [
+        {
+          symbol: 'SOLUSDT',
+          timeframe: '30m',
+          openTimeMs: 1700000000000,
+          open: 70,
+          high: 72,
+          low: 69,
+          close: 71.5,
+          volume: 1250,
+          isComplete: true,
+          source: 'rest',
+          ingestedAt: new Date().toISOString(),
+        },
+      ],
+    });
+  });
+
+  it('opens Gemini AI Assistant from UserProfileMenu and BottomTradingPanel', async () => {
+    vi.spyOn(backendClient, 'fetchAiConfig').mockResolvedValue({
+      hasApiKey: false,
+      maskedKey: '',
+      model: 'gemini-2.5-flash',
+      defaultMode: 'normal',
+      supportedModels: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    });
+
+    render(
+      <>
+        <UserProfileMenu />
+        <BottomTradingPanel />
+        <AiAssistantModal />
+      </>,
+    );
+
+    // 1. Open from UserProfileMenu
+    fireEvent.click(screen.getByTestId('titlebar-user-badge'));
+    const menuAiBtn = await screen.findByTestId('menu-ai-assistant-btn');
+    fireEvent.click(menuAiBtn);
+    expect(useAppStore.getState().isAiAssistantOpen).toBe(true);
+    expect(await screen.findByTestId('ai-assistant-modal')).toBeInTheDocument();
+
+    // Close modal
+    fireEvent.click(screen.getByTestId('ai-assistant-close-btn'));
+    expect(useAppStore.getState().isAiAssistantOpen).toBe(false);
+
+    // 2. Open from BottomTradingPanel pill
+    fireEvent.click(screen.getByTestId('open-ai-assistant-bottom-btn'));
+    expect(useAppStore.getState().isAiAssistantOpen).toBe(true);
+    expect(await screen.findByTestId('ai-assistant-modal')).toBeInTheDocument();
+  });
+
+  it('saves Gemini API key & switches between Normal and Gemini API modes', async () => {
+    vi.spyOn(backendClient, 'fetchAiConfig').mockResolvedValue({
+      hasApiKey: false,
+      maskedKey: '',
+      model: 'gemini-2.5-flash',
+      defaultMode: 'normal',
+      supportedModels: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    });
+    const saveSpy = vi.spyOn(backendClient, 'saveAiConfig').mockResolvedValue({
+      ok: true,
+      hasApiKey: true,
+      maskedKey: 'AIza...test',
+      model: 'gemini-2.5-pro',
+      defaultMode: 'api',
+    });
+
+    useAppStore.getState().setAiAssistantOpen(true);
+    render(<AiAssistantModal />);
+
+    fireEvent.click(screen.getByTestId('ai-mode-api-btn'));
+    expect(await screen.findByTestId('ai-settings-drawer')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('ai-api-key-input'), {
+      target: { value: 'AIzaTestSecretKey123456' },
+    });
+    fireEvent.change(screen.getByTestId('ai-model-select'), {
+      target: { value: 'gemini-2.5-pro' },
+    });
+    fireEvent.click(screen.getByTestId('ai-save-config-btn'));
+
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apiKey: 'AIzaTestSecretKey123456',
+          clearApiKey: false,
+          model: 'gemini-2.5-pro',
+        }),
+      );
+    });
+    expect(await screen.findByText('API Key Ready')).toBeInTheDocument();
+  });
+
+  it('sends chat prompt, loads generated Python code into PythonStudioModal, and switches back via Ask Gemini AI', async () => {
+    vi.spyOn(backendClient, 'fetchAiConfig').mockResolvedValue({
+      hasApiKey: false,
+      maskedKey: '',
+      model: 'gemini-2.5-flash',
+      defaultMode: 'normal',
+      supportedModels: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    });
+    vi.spyOn(backendClient, 'fetchPythonScripts').mockResolvedValue({
+      templates: [],
+      scripts: [],
+    });
+    const generatedCode = 'd = delta\nplot("Delta", d, color="#22c55e", plot_type="bar")';
+    const chatSpy = vi.spyOn(backendClient, 'sendAiChat').mockResolvedValue({
+      ok: true,
+      modeUsed: 'normal',
+      reply: 'Here is a Delta Bars histogram indicator.',
+      suggestedCode: generatedCode,
+      suggestedMode: 'indicator',
+    });
+
+    useAppStore.getState().setAiAssistantOpen(true);
+    render(
+      <>
+        <AiAssistantModal />
+        <PythonStudioModal />
+      </>,
+    );
+
+    fireEvent.change(screen.getByTestId('ai-chat-input'), {
+      target: { value: 'Delta Bars indicator code' },
+    });
+    fireEvent.click(screen.getByTestId('ai-send-btn'));
+
+    await waitFor(() => {
+      expect(chatSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'Delta Bars indicator code',
+          mode: 'normal',
+          chartContext: expect.objectContaining({
+            symbol: 'SOLUSDT',
+            timeframe: '30m',
+          }),
+        }),
+      );
+    });
+
+    const loadBtn = await screen.findByTestId('ai-load-python-studio-btn');
+    fireEvent.click(loadBtn);
+
+    expect(useAppStore.getState().isAiAssistantOpen).toBe(false);
+    expect(useAppStore.getState().isPythonStudioOpen).toBe(true);
+    const editor = (await screen.findByTestId('py-code-editor')) as HTMLTextAreaElement;
+    expect(editor.value).toBe(generatedCode);
+
+    // Switch back from PythonStudioModal via Ask Gemini AI
+    fireEvent.click(screen.getByTestId('py-open-ai-btn'));
+    expect(useAppStore.getState().isPythonStudioOpen).toBe(false);
+    expect(useAppStore.getState().isAiAssistantOpen).toBe(true);
+  });
+
+  it('copies prompt and opens Gemini Web when Open Gemini Web is clicked', async () => {
+    vi.spyOn(backendClient, 'fetchAiConfig').mockResolvedValue({
+      hasApiKey: false,
+      maskedKey: '',
+      model: 'gemini-2.5-flash',
+      defaultMode: 'normal',
+    });
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+
+    useAppStore.getState().setAiAssistantOpen(true);
+    render(<AiAssistantModal />);
+
+    fireEvent.change(screen.getByTestId('ai-chat-input'), {
+      target: { value: 'EMA crossover strategy banao' },
+    });
+    fireEvent.click(screen.getByTestId('ai-open-web-btn'));
+
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledTimes(1);
+    });
+    expect(writeTextMock.mock.calls[0][0]).toContain('Symbol=SOLUSDT');
+    expect(openSpy).toHaveBeenCalledWith('https://gemini.google.com/app', '_blank', 'noopener,noreferrer');
+    expect(await screen.findByTestId('ai-toast-banner')).toHaveTextContent('Prompt copied! Paste into Gemini Web.');
+  });
+});

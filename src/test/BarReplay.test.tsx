@@ -478,31 +478,31 @@ describe('Bar Replay (Historical Simulation Engine & UI)', () => {
       vi.useFakeTimers();
       const state = useAppStore.getState();
 
-      // Buy with Take Profit set to next candle high
-      const nextCandle = state.replayFullCandles[5];
+      // Buy with Take Profit set 3 bars ahead so +$200 gross move exceeds Binance 0.20% round-trip Spot fees
+      const targetCandle = state.replayFullCandles[7];
       act(() => {
         state.placePaperOrder({
           side: 'BUY',
           type: 'MARKET',
           qty: 1,
-          takeProfit: nextCandle.high,
+          takeProfit: targetCandle.high,
         });
       });
 
       expect(useAppStore.getState().paperPositions.length).toBe(1);
 
-      // Step replay forward to bar 5
-      act(() => {
-        useAppStore.getState().stepReplayForward();
-      });
-
-      // Run pending timers (setTimeout 0 for evaluation)
-      act(() => {
-        vi.runAllTimers();
-      });
+      // Step replay forward through bars 5, 6, 7
+      for (let step = 0; step < 3; step++) {
+        act(() => {
+          useAppStore.getState().stepReplayForward();
+        });
+        act(() => {
+          vi.runAllTimers();
+        });
+      }
 
       const afterStep = useAppStore.getState();
-      // Position should have closed due to Take Profit hit on candle 5 high
+      // Position should have closed due to Take Profit hit with positive net P&L after fees
       expect(afterStep.paperPositions.length).toBe(0);
       expect(afterStep.paperTradeHistory.length).toBe(1);
       expect(afterStep.paperTradeHistory[0].reason).toBe('TAKE_PROFIT');

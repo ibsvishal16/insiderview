@@ -285,7 +285,7 @@ class ExnessAuthenticationService:
                 return self.get_status()
             expires_in = float(payload.get("expires_in", 3600))
             self._access_token = token.strip()
-            self._token_expires_epoch = time.time() + max(60.0, expires_in)
+            self._token_expires_epoch = time.time() + max(30.0, expires_in - 60.0)
             self._authenticated_at = datetime.now(timezone.utc).isoformat()
             self._state = "AUTHENTICATED"
             log_event("exness_authenticated", "Exness API session authenticated")

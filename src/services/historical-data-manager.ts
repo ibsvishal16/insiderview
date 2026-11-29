@@ -7,6 +7,11 @@ import type {
   FootprintLiveUpdateEvent,
   Timeframe,
 } from '../types/market';
+import {
+  getNominalTimeframeDurationSec,
+  isCandleSeriesContinuous,
+  isForexMarketClosedAt,
+} from '../utils/timeframe';
 import { backendClient } from './backend-client';
 
 export interface HistoricalDataManagerConfig {
@@ -45,6 +50,7 @@ export interface HistoricalSeriesWindow {
   isLoadingMore: boolean;
   maxActiveCandles?: number;
   lastError: string | null;
+  lastErrorAtMs?: number;
   lastAccessedAtMs: number;
 }
 
@@ -81,6 +87,10 @@ function mergeSortedCandles(
   }
   for (const c of newer) {
     if (Number.isFinite(c.openTimeMs) && c.openTimeMs > 0) {
+      const prev = byTime.get(c.openTimeMs);
+      if (prev && prev.isComplete && !prev.hasIncompleteVolume && c.hasIncompleteVolume) {
+        continue;
+      }
       byTime.set(c.openTimeMs, c);
     }
   }
@@ -134,6 +144,27 @@ export class HistoricalDataManager {
     const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
     const entry = this.seriesMap.get(key);
     if (!entry) return null;
+    const tfSec = getNominalTimeframeDurationSec(timeframe) ?? 60;
+    const tfMs = tfSec * 1000;
+    const nowMs = Date.now();
+    const latestCandleMs =
+      entry.candles.length > 0
+        ? entry.candles[entry.candles.length - 1].openTimeMs
+        : 0;
+    const isForex =
+      instrumentIdOrSymbol.toUpperCase().startsWith('EXNESS') ||
+      instrumentIdOrSymbol.toUpperCase().includes('FOREX');
+    const isRecentlyAccessed = nowMs - entry.lastAccessedAtMs < 60_000;
+    const isFresh =
+      isRecentlyAccessed ||
+      (latestCandleMs > 0 &&
+        (latestCandleMs >= nowMs - (2 * tfMs + 60_000) ||
+          (isForex && isForexMarketClosedAt(nowMs, latestCandleMs, instrumentIdOrSymbol))));
+    const isContinuous = isCandleSeriesContinuous(entry.candles, timeframe, instrumentIdOrSymbol);
+    if (!isFresh || !isContinuous) {
+      this.seriesMap.delete(key);
+      return null;
+    }
     this.touchSeries(key, entry);
     return entry;
   }
@@ -273,17 +304,60 @@ export class HistoricalDataManager {
   }): Promise<HistoricalPageResult> {
     const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
     const key = this.makeSeriesKey(identity, params.timeframe);
-    // Ensure higher timeframes load at least 3 years immediately within the bounded window
+
+    // Instant Cache-First Return: If the series window is already in memory and not bypassed,
+    // return it immediately (0ms latency), allowing chart and timeframe to switch instantaneously!
+    if (!params.bypassCache) {
+      const existing = this.seriesMap.get(key);
+      if (existing && existing.candles.length > 0) {
+        const tfSec = getNominalTimeframeDurationSec(params.timeframe) ?? 60;
+        const tfMs = tfSec * 1000;
+        const nowMs = Date.now();
+        const latestCandleMs =
+          existing.candles[existing.candles.length - 1].openTimeMs;
+        const isForex = identity.startsWith('EXNESS') || identity.includes('FOREX');
+        const isRecentlyAccessed = nowMs - existing.lastAccessedAtMs < 60_000;
+        const isFresh =
+          isRecentlyAccessed ||
+          (latestCandleMs > 0 &&
+            (latestCandleMs >= nowMs - (2 * tfMs + 60_000) ||
+              (isForex && isForexMarketClosedAt(nowMs, latestCandleMs, identity))));
+        const isContinuous = isCandleSeriesContinuous(existing.candles, params.timeframe, identity);
+
+        if (isFresh && isContinuous) {
+          existing.lastAccessedAtMs = Date.now();
+          this.touchSeries(key, existing);
+          return {
+            candles: existing.candles,
+            gaps: existing.gaps,
+            coverage: existing.coverage,
+            hasMoreBefore: existing.hasMoreBefore,
+            hasMoreAfter: existing.hasMoreAfter,
+            addedCount: 0,
+            evictedCount: 0,
+            fetchDurationMs: 0,
+            error: existing.lastError,
+          };
+        } else {
+          // Stale or gapped series: invalidate from seriesMap so fresh data is retrieved!
+          this.seriesMap.delete(key);
+        }
+      }
+    }
+
+    // Ensure higher timeframes load deep historical windows immediately
     const minThreeYearLimit =
       params.timeframe === '1D'
         ? 1100
         : params.timeframe === '1W'
           ? 160
           : params.timeframe === '1M'
-            ? 40
-            : this.config.initialLimit;
+            ? 48
+            : params.timeframe === '12M'
+              ? 12
+              : this.config.initialLimit;
     const targetLimit = Math.max(
-      50,
+      params.timeframe === '12M' ? 12 : 50,
       params.limit ?? Math.max(this.config.initialLimit, minThreeYearLimit),
     );
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -294,6 +368,7 @@ export class HistoricalDataManager {
       timeframe: params.timeframe,
       limit: targetLimit,
       bypassCache: params.bypassCache,
+      autoBackfill: true,
     });
 
     const fetchDurationMs =
@@ -352,6 +427,9 @@ export class HistoricalDataManager {
     if (!entry || !entry.hasMoreBefore || entry.isLoadingMore || entry.candles.length === 0) {
       return false;
     }
+    if (entry.lastError && entry.lastErrorAtMs && Date.now() - entry.lastErrorAtMs < 5000) {
+      return false;
+    }
     return visibleRange.from <= this.config.prefetchThresholdBars;
   }
 
@@ -407,10 +485,11 @@ export class HistoricalDataManager {
           typeof resp.hasMoreBefore === 'boolean'
             ? resp.hasMoreBefore
             : olderBars.length > 0;
-        if (addedCount === 0 && !resp.hasMoreBefore) {
+        if (addedCount === 0 && !resp.error) {
           entry.hasMoreBefore = false;
         }
         entry.lastError = resp.error ?? null;
+        entry.lastErrorAtMs = entry.lastError ? Date.now() : undefined;
 
         const evictedCount = this.enforceWindowBudget(entry, params.visibleRange, {
           maxActiveCandles: params.maxActiveCandles,
@@ -434,6 +513,7 @@ export class HistoricalDataManager {
           (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
         const msg = err instanceof Error ? err.message : String(err);
         entry.lastError = msg;
+        entry.lastErrorAtMs = Date.now();
         return {
           candles: entry.candles,
           gaps: entry.gaps,
@@ -506,7 +586,25 @@ export class HistoricalDataManager {
     visibleRange?: { from: number; to: number } | null,
   ): { updatedWindow: boolean; candles: CanonicalCandle[] | null } {
     const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
-    const entry = this.seriesMap.get(key);
+    let entry = this.seriesMap.get(key);
+    if (!entry) {
+      if (instrumentIdOrSymbol.includes(':')) {
+        const parts = instrumentIdOrSymbol.split(':');
+        const altKey = this.makeSeriesKey(parts[parts.length - 1], timeframe);
+        entry = this.seriesMap.get(altKey);
+      } else {
+        const tfSuffix = `::${timeframe.toUpperCase()}`;
+        for (const [k, v] of this.seriesMap.entries()) {
+          if (k.endsWith(tfSuffix)) {
+            const prefix = k.slice(0, -tfSuffix.length);
+            if (prefix === instrumentIdOrSymbol.toUpperCase() || prefix.endsWith(`:${instrumentIdOrSymbol.toUpperCase()}`)) {
+              entry = v;
+              break;
+            }
+          }
+        }
+      }
+    }
     if (!entry) {
       return { updatedWindow: false, candles: null };
     }
@@ -519,6 +617,34 @@ export class HistoricalDataManager {
 
     const incoming = completedCandle ? [completedCandle, candle] : [candle];
     entry.candles = mergeSortedCandles(entry.candles, incoming);
+    this.enforceWindowBudget(entry, visibleRange);
+    this.touchSeries(key, entry);
+    return { updatedWindow: true, candles: entry.candles };
+  }
+
+  public reconcileCandles(
+    instrumentIdOrSymbol: string,
+    timeframe: string,
+    reconciled: readonly CanonicalCandle[],
+    visibleRange?: { from: number; to: number } | null,
+  ): { updatedWindow: boolean; candles: CanonicalCandle[] | null } {
+    if (!reconciled || reconciled.length === 0) {
+      return { updatedWindow: false, candles: null };
+    }
+    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    let entry = this.seriesMap.get(key);
+    if (!entry && instrumentIdOrSymbol.includes(':')) {
+      const parts = instrumentIdOrSymbol.split(':');
+      entry = this.seriesMap.get(this.makeSeriesKey(parts[parts.length - 1], timeframe));
+    }
+    if (!entry) {
+      return { updatedWindow: false, candles: null };
+    }
+    entry.liveCandle = reconciled[reconciled.length - 1];
+    if (entry.hasMoreAfter) {
+      return { updatedWindow: false, candles: null };
+    }
+    entry.candles = mergeSortedCandles(entry.candles, reconciled);
     this.enforceWindowBudget(entry, visibleRange);
     this.touchSeries(key, entry);
     return { updatedWindow: true, candles: entry.candles };

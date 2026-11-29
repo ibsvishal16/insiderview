@@ -16,6 +16,8 @@ export const FYERS_CATEGORY_TABS: ReadonlyArray<{ id: CategoryFilter; label: str
   { id: 'ALL', label: 'All' },
   { id: 'STOCK', label: 'Stocks' },
   { id: 'INDEX', label: 'Indices' },
+  { id: 'FUTURES', label: 'Futures' },
+  { id: 'OPTIONS', label: 'Options' },
 ];
 
 export const BINANCE_CATEGORY_TABS: ReadonlyArray<{ id: CategoryFilter; label: string }> = [
@@ -102,7 +104,7 @@ export interface InstrumentFeedMeta {
   provider: string;
   product: string;
   badgeText: string;
-  chipClass: 'spot' | 'futures' | 'forex' | 'stock' | 'index';
+  chipClass: 'spot' | 'futures' | 'forex' | 'stock' | 'index' | 'options';
   isLiveSupported: boolean;
 }
 
@@ -123,7 +125,27 @@ export function formatInstrumentFeedMeta(
     };
   }
   if (inst.dataProvider === 'FYERS') {
-    const isIndex = inst.assetCategory === 'INDEX' || (inst.productType as string) === 'INDEX';
+    const prod = (inst.productType as string) || '';
+    const cat = (inst.assetCategory as string) || '';
+    if (prod === 'OPTIONS' || cat === 'OPTIONS') {
+      return {
+        provider: 'FYERS',
+        product: 'Option',
+        badgeText: 'FYERS Option',
+        chipClass: 'options',
+        isLiveSupported: true,
+      };
+    }
+    if (prod === 'FUTURES') {
+      return {
+        provider: 'FYERS',
+        product: 'Futures',
+        badgeText: 'FYERS Futures',
+        chipClass: 'futures',
+        isLiveSupported: true,
+      };
+    }
+    const isIndex = cat === 'INDEX' || prod === 'INDEX';
     return {
       provider: 'FYERS',
       product: isIndex ? 'Index' : 'Stock',
@@ -204,35 +226,49 @@ export function matchesInstrumentCategory(
   if (categoryFilter === 'FUTURES') {
     return inst.productType === 'FUTURES';
   }
+  if (categoryFilter === 'OPTIONS') {
+    return (
+      inst.assetCategory === 'OPTIONS' ||
+      (inst.productType as string) === 'OPTIONS'
+    );
+  }
   if (categoryFilter === 'CRYPTO') {
     return (
       inst.assetCategory === 'CRYPTO' ||
-      inst.productType === 'SPOT' ||
-      inst.productType === 'FUTURES'
+      (inst.dataProvider !== 'FYERS' &&
+        (inst.productType === 'SPOT' || inst.productType === 'FUTURES'))
     );
   }
+  const isDerivative =
+    inst.productType === 'FUTURES' ||
+    (inst.productType as string) === 'OPTIONS' ||
+    inst.assetCategory === 'OPTIONS';
   if (categoryFilter === 'US_STOCKS') {
     return (
+      !isDerivative &&
       inst.quoteCurrency === 'USD' &&
       (inst.assetCategory === 'STOCK' || (inst.productType as string) === 'STOCK')
     );
   }
   if (categoryFilter === 'NSE_STOCKS') {
     return (
+      !isDerivative &&
       inst.quoteCurrency !== 'USD' &&
       (inst.assetCategory === 'STOCK' || (inst.productType as string) === 'STOCK')
     );
   }
   if (categoryFilter === 'STOCK') {
     return (
-      inst.assetCategory === 'STOCK' ||
-      (inst.productType as string) === 'STOCK'
+      !isDerivative &&
+      (inst.assetCategory === 'STOCK' ||
+        (inst.productType as string) === 'STOCK')
     );
   }
   if (categoryFilter === 'INDEX') {
     return (
-      inst.assetCategory === 'INDEX' ||
-      (inst.productType as string) === 'INDEX'
+      !isDerivative &&
+      (inst.assetCategory === 'INDEX' ||
+        (inst.productType as string) === 'INDEX')
     );
   }
   return inst.assetCategory === categoryFilter || (inst.productType as string) === categoryFilter;
@@ -243,8 +279,41 @@ export function matchesInstrumentExchange(
   exchangeFilter: ExchangeFilter,
 ): boolean {
   if (exchangeFilter === 'ALL') return true;
+  if (exchangeFilter === 'EXNESS_API') {
+    return inst.dataProvider === 'EXNESS_API' || inst.dataProvider === 'EXNESS';
+  }
   return inst.dataProvider === exchangeFilter;
 }
+
+/**
+ * Preferred default display order for FYERS NSE & BSE discovery when query is empty,
+ * so major indices and liquid blue-chips appear first alongside all 3,700+ NSE stocks.
+ */
+const FYERS_PRIORITY_SYMBOLS: Readonly<Record<string, number>> = {
+  'NIFTY 50': 0,
+  BANKNIFTY: 1,
+  FINNIFTY: 2,
+  MIDCPNIFTY: 3,
+  SENSEX: 4,
+  BANKEX: 5,
+  INDIAVIX: 6,
+  'NIFTY 100': 7,
+  'NIFTY 200': 8,
+  'NIFTY 500': 9,
+  RELIANCE: 10,
+  TCS: 11,
+  HDFCBANK: 12,
+  ICICIBANK: 13,
+  INFY: 14,
+  SBIN: 15,
+  BHARTIARTL: 16,
+  ITC: 17,
+  MARUTI: 18,
+  BAJFINANCE: 19,
+  LT: 20,
+  TMPV: 21,
+  ETERNAL: 22,
+};
 
 /**
  * Filters and ranks the instrument catalog by provider, market type, and query.
@@ -259,6 +328,7 @@ export function filterDiscoveryInstruments(
   },
 ): { totalMatches: number; items: Instrument[] } {
   const q = options.query.trim().toLowerCase();
+  const qTokens = q ? q.split(/\s+/).filter(Boolean) : [];
   const filtered = instruments.filter((inst) => {
     // Purge unbacked Stock and Index instruments unless from FYERS provider
     if (
@@ -272,24 +342,51 @@ export function filterDiscoveryInstruments(
     }
     if (!matchesInstrumentCategory(inst, options.category)) return false;
     if (!matchesInstrumentExchange(inst, options.exchange)) return false;
-    if (!q) return true;
+    if (!qTokens.length) return true;
     const feedMeta = formatInstrumentFeedMeta(inst);
-    return (
-      inst.symbol.toLowerCase().includes(q) ||
-      inst.displayName.toLowerCase().includes(q) ||
-      inst.dataProvider.toLowerCase().includes(q) ||
-      (inst.productType || '').toLowerCase().includes(q) ||
-      feedMeta.badgeText.toLowerCase().includes(q)
-    );
+    const haystack = `${inst.symbol} ${inst.displayName} ${inst.dataProvider} ${inst.productType || ''} ${feedMeta.badgeText} ${inst.providerSymbol || ''}`.toLowerCase();
+    return qTokens.every((tok) => haystack.includes(tok));
   });
 
   if (q) {
+    const providerRank: Record<string, number> = {
+      FYERS: 0,
+      BINANCE: 1,
+      COINDCX: 2,
+      EXNESS_API: 3,
+    };
     filtered.sort((a, b) => {
       const aSym = a.symbol.toLowerCase();
       const bSym = b.symbol.toLowerCase();
       const aExact = aSym === q ? 0 : aSym.startsWith(q) ? 1 : 2;
       const bExact = bSym === q ? 0 : bSym.startsWith(q) ? 1 : 2;
       if (aExact !== bExact) return aExact - bExact;
+      if (aSym === bSym) {
+        const ra = providerRank[a.dataProvider] ?? 9;
+        const rb = providerRank[b.dataProvider] ?? 9;
+        if (ra !== rb) return ra - rb;
+      }
+      return aSym.localeCompare(bSym);
+    });
+  } else if (options.exchange === 'FYERS') {
+    filtered.sort((a, b) => {
+      const aSym = a.symbol.toUpperCase();
+      const bSym = b.symbol.toUpperCase();
+      const aBase = (a.baseCurrency || '').toUpperCase();
+      const bBase = (b.baseCurrency || '').toUpperCase();
+      const ap =
+        FYERS_PRIORITY_SYMBOLS[aSym] ??
+        (aBase === 'NIFTY' ? 0.5 : FYERS_PRIORITY_SYMBOLS[aBase] !== undefined ? FYERS_PRIORITY_SYMBOLS[aBase] + 0.5 : undefined);
+      const bp =
+        FYERS_PRIORITY_SYMBOLS[bSym] ??
+        (bBase === 'NIFTY' ? 0.5 : FYERS_PRIORITY_SYMBOLS[bBase] !== undefined ? FYERS_PRIORITY_SYMBOLS[bBase] + 0.5 : undefined);
+      if (ap !== undefined || bp !== undefined) {
+        if (ap !== undefined && bp !== undefined) return ap - bp;
+        return ap !== undefined ? -1 : 1;
+      }
+      const aIdx = a.assetCategory === 'INDEX' ? 0 : 1;
+      const bIdx = b.assetCategory === 'INDEX' ? 0 : 1;
+      if (aIdx !== bIdx) return aIdx - bIdx;
       return aSym.localeCompare(bSym);
     });
   }

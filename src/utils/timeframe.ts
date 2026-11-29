@@ -1,4 +1,4 @@
-export type TimeframeUnit = 's' | 'm' | 'h' | 'D' | 'W' | 'M';
+export type TimeframeUnit = 's' | 'm' | 'h' | 'D' | 'W' | 'M' | 'T';
 
 export interface ParsedTimeframe {
   canonical: string;
@@ -14,6 +14,7 @@ export const TIMEFRAME_UNIT_OPTIONS: ReadonlyArray<{
   plural: string;
   maxCount: number;
 }> = [
+  { unit: 'T', label: 'Ticks', singular: 'Tick', plural: 'Ticks', maxCount: 100000 },
   { unit: 's', label: 'Seconds', singular: 'Second', plural: 'Seconds', maxCount: 300 },
   { unit: 'm', label: 'Minutes', singular: 'Minute', plural: 'Minutes', maxCount: 1440 },
   { unit: 'h', label: 'Hours', singular: 'Hour', plural: 'Hours', maxCount: 168 },
@@ -23,6 +24,7 @@ export const TIMEFRAME_UNIT_OPTIONS: ReadonlyArray<{
 ];
 
 const MAX_BY_UNIT: Record<TimeframeUnit, number> = {
+  T: 100000,
   s: 300,
   m: 1440,
   h: 168,
@@ -32,6 +34,7 @@ const MAX_BY_UNIT: Record<TimeframeUnit, number> = {
 };
 
 const LABEL_BY_UNIT: Record<TimeframeUnit, { singular: string; plural: string }> = {
+  T: { singular: 'Tick', plural: 'Ticks' },
   s: { singular: 'Second', plural: 'Seconds' },
   m: { singular: 'Minute', plural: 'Minutes' },
   h: { singular: 'Hour', plural: 'Hours' },
@@ -40,7 +43,7 @@ const LABEL_BY_UNIT: Record<TimeframeUnit, { singular: string; plural: string }>
   M: { singular: 'Month', plural: 'Months' },
 };
 
-const CANONICAL_RE = /^([1-9][0-9]{0,2})([smhDWM])$/;
+const CANONICAL_RE = /^([1-9][0-9]{0,4})([smhDWMT])$/;
 
 export function isValidCanonicalTimeframe(tf: unknown): tf is string {
   if (typeof tf !== 'string') return false;
@@ -53,6 +56,16 @@ export function isValidCanonicalTimeframe(tf: unknown): tf is string {
 
 export function isSecondsTimeframe(tf: string): boolean {
   return isValidCanonicalTimeframe(tf) && tf.trim().endsWith('s');
+}
+
+export function isTickTimeframe(tf: string): boolean {
+  return isValidCanonicalTimeframe(tf) && tf.trim().endsWith('T');
+}
+
+export function parseTickCount(tf: string): number | null {
+  if (!isTickTimeframe(tf)) return null;
+  const match = /^([1-9][0-9]{0,4})T$/i.exec(tf.trim());
+  return match ? Number(match[1]) : null;
 }
 
 export function buildCanonicalTimeframe(
@@ -103,10 +116,14 @@ export function parseTimeframeInput(raw: string): ParsedTimeframe | null {
     unit = 'M';
   } else if (suffix === 'm') {
     unit = 'm';
+  } else if (suffix === 'T' || suffix === 't') {
+    unit = 'T';
   } else {
     const lower = suffix.toLowerCase();
     if (lower === 's' || lower === 'sec' || lower === 'secs' || lower === 'second' || lower === 'seconds') {
       unit = 's';
+    } else if (lower === 't' || lower === 'tick' || lower === 'ticks') {
+      unit = 'T';
     } else if (lower === 'min' || lower === 'mins' || lower === 'minute' || lower === 'minutes') {
       unit = 'm';
     } else if (lower === 'h' || lower === 'hr' || lower === 'hrs' || lower === 'hour' || lower === 'hours') {
@@ -125,6 +142,7 @@ export function parseTimeframeInput(raw: string): ParsedTimeframe | null {
 }
 
 const UNIT_DURATION_SEC: Record<TimeframeUnit, number> = {
+  T: 1,
   s: 1,
   m: 60,
   h: 3600,
@@ -247,6 +265,9 @@ export function formatCandleCloseCountdown(
 ): string | null {
   const parsed = parseTimeframeInput(timeframe);
   if (!parsed) return null;
+  if (parsed.unit === 'T') {
+    return `${parsed.count} T`;
+  }
 
   let nextCloseMs: number;
   if (parsed.unit === 'M') {
@@ -305,4 +326,138 @@ export function sortTimeframesAscending<T extends string>(timeframes: readonly T
     const diff = getTimeframeSortDurationSec(a) - getTimeframeSortDurationSec(b);
     return diff !== 0 ? diff : a.localeCompare(b);
   });
+}
+
+const FOREX_DAILY_BREAK_SYMBOLS = new Set([
+  'XAUUSD',
+  'XAGUSD',
+  'USOIL',
+  'UKOIL',
+  'NGAS',
+  'US500',
+  'USTEC',
+  'US30',
+  'UK100',
+  'DE40',
+  'JP225',
+]);
+const CRYPTO_247_SYMBOLS = new Set([
+  'BTCUSD',
+  'ETHUSD',
+  'SOLUSD',
+  'XRPUSD',
+  'BNBUSD',
+  'LTCUSD',
+  'DOGEUSD',
+  'ADAUSD',
+]);
+
+function extractBareSymbol(identityKey: string): string {
+  const upper = String(identityKey || '').trim().toUpperCase();
+  const parts = upper.split(':');
+  return parts[parts.length - 1] || upper;
+}
+
+export function isForexMarketClosedAt(nowMs: number, latestCandleMs: number, identityKey: string): boolean {
+  const sym = extractBareSymbol(identityKey);
+  if (CRYPTO_247_SYMBOLS.has(sym)) return false;
+  const nowDt = new Date(nowMs);
+  const latestDt = new Date(latestCandleMs);
+  const dow = nowDt.getUTCDay(); // 0=Sun, 5=Fri, 6=Sat
+  const hr = nowDt.getUTCHours();
+  const inWeekend = (dow === 5 && hr >= 21) || dow === 6 || (dow === 0 && hr < 22);
+  if (!inWeekend) return false;
+  return latestDt.getUTCDay() === 5 && latestDt.getUTCHours() >= 19 && nowMs - latestCandleMs <= 56 * 3_600_000;
+}
+
+/**
+ * Checks candle series continuity while accounting for expected Forex/CFD weekend
+ * closures and daily rollover breaks, instead of skipping gap detection entirely.
+ */
+export function isCandleSeriesContinuous(
+  candles: readonly { openTimeMs: number }[],
+  timeframe: string,
+  identityKey: string,
+): boolean {
+  if (candles.length < 2) return true;
+  const tfSec = getNominalTimeframeDurationSec(timeframe);
+  if (!tfSec || tfSec <= 0) return true;
+  const stepMs = tfSec * 1000;
+
+  const upperId = String(identityKey || '').trim().toUpperCase();
+  const isExnessOrForex = upperId.startsWith('EXNESS') || upperId.includes('FOREX');
+  const isIndianMarket =
+    !isExnessOrForex &&
+    (upperId.startsWith('FYERS:') ||
+      upperId.startsWith('NSE:') ||
+      upperId.startsWith('BSE:') ||
+      upperId.startsWith('MCX:'));
+  const bareSym = extractBareSymbol(upperId);
+  const is247 = (!isExnessOrForex && !isIndianMarket) || CRYPTO_247_SYMBOLS.has(bareSym);
+  const hasDailyBreak = FOREX_DAILY_BREAK_SYMBOLS.has(bareSym);
+
+  for (let i = 1; i < candles.length; i += 1) {
+    const prevMs = candles[i - 1].openTimeMs;
+    const currMs = candles[i].openTimeMs;
+    const diffMs = currMs - prevMs;
+    if (diffMs <= stepMs) continue;
+
+    // Calendar month / year lengths vary (1M: 28..31d, 12M: 365..366d)
+    if (timeframe === '1M' && diffMs <= 34 * 86_400_000) continue;
+    if (timeframe === '12M' && diffMs <= 370 * 86_400_000) continue;
+
+    if (is247) return false;
+
+    if (isIndianMarket) {
+      // NSE/BSE sessions close overnight (15:30 -> 09:15 IST), weekends, and exchange holidays
+      if (timeframe === '1W' && diffMs <= 14 * 86_400_000) continue;
+      const prevIst = new Date(prevMs + 330 * 60_000);
+      const currIst = new Date(currMs + 330 * 60_000);
+      if (currIst.getUTCDate() !== prevIst.getUTCDate() || currIst.getUTCMonth() !== prevIst.getUTCMonth()) {
+        if (diffMs <= 6 * 86_400_000) continue;
+      }
+      return false;
+    }
+
+    const prevDt = new Date(prevMs);
+    const currDt = new Date(currMs);
+    const prevDow = prevDt.getUTCDay();
+    const currDow = currDt.getUTCDay();
+
+    // Weekend close: Fri >=17:00 UTC -> Sun/Mon <= 56h
+    if (prevDow === 5 && prevDt.getUTCHours() >= 17 && (currDow === 0 || currDow === 1) && diffMs <= 56 * 3_600_000) {
+      continue;
+    }
+    // Daily maintenance break around 21:00-23:10 UTC
+    const prevHr = prevDt.getUTCHours();
+    const currHr = currDt.getUTCHours();
+    if (hasDailyBreak) {
+      if ((prevHr === 20 || prevHr === 21 || prevHr === 22) && (currHr === 22 || currHr === 23 || currHr === 0)) {
+        if (diffMs <= Math.max(stepMs * 2, 130 * 60_000)) continue;
+      }
+    } else if (stepMs < 3_600_000 && prevHr >= 21 && (currHr === 21 || currHr === 22 || currHr === 23)) {
+      if (diffMs <= Math.max(stepMs * 2, 25 * 60_000)) continue;
+    }
+
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Computes the inclusive millisecond cutoff timestamp for the active Replay candle bar.
+ */
+export function computeReplayCutoffTimestampMs(
+  candles: readonly { openTimeMs: number }[],
+  isReplayActive: boolean,
+): number | null {
+  if (!isReplayActive || candles.length === 0) return null;
+  const last = candles[candles.length - 1];
+  let intervalMs = 60_000;
+  if (candles.length >= 2) {
+    const diff = last.openTimeMs - candles[candles.length - 2].openTimeMs;
+    if (diff > 0) intervalMs = diff;
+  }
+  return last.openTimeMs + intervalMs - 1;
 }

@@ -1,0 +1,69 @@
+{
+  "trackedPids": [
+    25504,
+    8804,
+    10708,
+    5352,
+    22132,
+    19348,
+    19652,
+    18876,
+    9928
+  ],
+  "discoveredProcesses": [
+    {
+      "pid": 8804,
+      "name": "python.exe",
+      "role": "Python Sidecar",
+      "creationDate": "/Date(1795082138845)/"
+    },
+    {
+      "pid": 10708,
+      "name": "python.exe",
+      "role": "Python Sidecar",
+      "creationDate": "/Date(1795082138909)/"
+    },
+    {
+      "pid": 25504,
+      "name": "electron.exe",
+      "role": "Electron Main",
+      "creationDate": "/Date(1795088955235)/"
+    },
+    {
+      "pid": 5352,
+      "name": "electron.exe",
+      "role": "Electron GPU",
+      "creationDate": "/Date(1795088955405)/"
+    },
+    {
+      "pid": 22132,
+      "name": "electron.exe",
+      "role": "Electron Utility",
+      "creationDate": "/Date(1795088955430)/"
+    },
+    {
+      "pid": 19348,
+      "name": "electron.exe",
+      "role": "Electron Renderer",
+      "creationDate": "/Date(1795088955457)/"
+    },
+    {
+      "pid": 19652,
+      "name": "python.exe",
+      "role": "Python Sidecar",
+      "creationDate": "/Date(1795088955471)/"
+    },
+    {
+      "pid": 18876,
+      "name": "conhost.exe",
+      "role": "Descendant Process",
+      "creationDate": "/Date(1795088955482)/"
+    },
+    {
+      "pid": 9928,
+      "name": "python.exe",
+      "role": "Python Sidecar",
+      "creationDate": "/Date(1795088955499)/"
+    }
+  ]
+}

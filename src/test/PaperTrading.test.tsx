@@ -1,12 +1,24 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
+import { backendClient } from '../services/backend-client';
 import { useAppStore } from '../store/useAppStore';
 import { PaperTradingPanel } from '../components/layout/PaperTradingPanel';
 import { BottomTradingPanel } from '../components/layout/BottomTradingPanel';
 import { ChartBuySellWidget } from '../components/chart/ChartBuySellWidget';
 import { ChartSettingsModal } from '../components/chart/ChartSettingsModal';
 import { DEFAULT_CHART_SETTINGS } from '../chart-engine/chart-settings';
-import type { CanonicalCandle, Instrument } from '../types/market';
+import {
+  doesPaperTradeMatchChart,
+  evaluateAnchoredOptionPrice,
+  normalizeOptionUnderlyingKey,
+  parseOptionExpiryTimestampMs,
+} from '../services/trading/OptionPricingEngine';
+import {
+  calculateOrderFees,
+  getExchangeSpecification,
+} from '../services/trading/ExchangeSpecEngine';
+import { ChartTradingOverlay } from '../components/chart/ChartTradingOverlay';
+import type { CanonicalCandle, Instrument, OptionChainSnapshot } from '../types/market';
 
 const mockInstrument: Instrument = {
   id: 'BINANCE:SPOT:BTCUSDT',
@@ -102,7 +114,9 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
       expect(pos.entryPrice).toBe(60000);
       expect(pos.stopLoss).toBe(58000);
       expect(pos.takeProfit).toBe(65000);
-      expect(pos.unrealizedPnl).toBe(0);
+      // Real Binance Spot 0.10% entry fee = 0.5 * 60000 * 0.001 = $30
+      expect(pos.feesPaid).toBeCloseTo(30, 2);
+      expect(pos.unrealizedPnl).toBeCloseTo(-30, 2);
 
       // Order history records filled market order
       expect(state.paperOrders.length).toBe(1);
@@ -163,12 +177,14 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
 
       const state = useAppStore.getState();
       expect(state.paperPositions.length).toBe(0);
-      expect(state.paperAccount.balance).toBe(102000); // 100,000 + 2,000
-      expect(state.paperAccount.equity).toBe(102000);
+      // Real Binance Spot 0.10% fee on entry ($60) + exit ($62) = $122 -> Net Profit = $2,000 - $122 = $1,878
+      expect(state.paperAccount.balance).toBeCloseTo(101878, 2);
+      expect(state.paperAccount.equity).toBeCloseTo(101878, 2);
       expect(state.paperTradeHistory.length).toBe(1);
 
       const trade = state.paperTradeHistory[0];
-      expect(trade.realizedPnl).toBe(2000);
+      expect(trade.realizedPnl).toBeCloseTo(1878, 2);
+      expect(trade.feesPaid).toBeCloseTo(122, 2);
       expect(trade.exitPrice).toBe(62000);
       expect(trade.reason).toBe('CLOSE_MARKET');
     });
@@ -184,15 +200,15 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
 
       const posId = useAppStore.getState().paperPositions[0].id;
 
-      // Close at price $58,000 (+$2,000 profit on short)
+      // Close at price $58,000 (+$2,000 gross - $60 entry fee - $58 exit fee = +$1,882 net)
       act(() => {
         useAppStore.getState().closePaperPosition(posId, 58000, 'CLOSE_MARKET');
       });
 
       const state = useAppStore.getState();
       expect(state.paperPositions.length).toBe(0);
-      expect(state.paperAccount.balance).toBe(102000);
-      expect(state.paperTradeHistory[0].realizedPnl).toBe(2000);
+      expect(state.paperAccount.balance).toBeCloseTo(101882, 2);
+      expect(state.paperTradeHistory[0].realizedPnl).toBeCloseTo(1882, 2);
     });
 
     it('cancels an open working order', () => {
@@ -290,7 +306,7 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
       expect(state.paperPositions.length).toBe(0);
       expect(state.paperTradeHistory.length).toBe(1);
       expect(state.paperTradeHistory[0].reason).toBe('STOP_LOSS');
-      expect(state.paperTradeHistory[0].realizedPnl).toBe(-2000); // 58,000 - 60,000 = -2,000
+      expect(state.paperTradeHistory[0].realizedPnl).toBeCloseTo(-2118, 2); // -$2,000 gross - ($60 + $58 fees)
     });
 
     it('evaluates Take Profit and automatically closes position with profit', () => {
@@ -312,7 +328,7 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
       expect(state.paperPositions.length).toBe(0);
       expect(state.paperTradeHistory.length).toBe(1);
       expect(state.paperTradeHistory[0].reason).toBe('TAKE_PROFIT');
-      expect(state.paperTradeHistory[0].realizedPnl).toBe(5000); // 65,000 - 60,000 = +5,000
+      expect(state.paperTradeHistory[0].realizedPnl).toBeCloseTo(4875, 2); // +$5,000 gross - ($60 + $65 fees)
     });
   });
 
@@ -478,13 +494,22 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
   });
 
   describe('BottomTradingPanel Component (TradingView Bottom Panel)', () => {
-    it('renders collapsed bottom strip with Paper Trading toggle pill button by default', () => {
+    it('renders collapsed bottom strip with Paper Trading toggle pill button without extra Replay button', () => {
       useAppStore.setState({ isPaperBottomPanelOpen: false });
       render(<BottomTradingPanel />);
 
       expect(screen.getByTestId('bottom-trading-strip-collapsed')).toBeInTheDocument();
       expect(screen.getByTestId('bottom-panel-toggle-pill')).toBeInTheDocument();
+      expect(screen.queryByTestId('bottom-panel-replay-btn')).not.toBeInTheDocument();
       expect(screen.queryByTestId('bottom-trading-panel')).not.toBeInTheDocument();
+    });
+
+    it('does not render Replay button in expanded bottom trading panel header', () => {
+      useAppStore.setState({ isPaperBottomPanelOpen: true });
+      render(<BottomTradingPanel />);
+
+      expect(screen.getByTestId('bottom-trading-panel')).toBeInTheDocument();
+      expect(screen.queryByTestId('bottom-panel-replay-btn-expanded')).not.toBeInTheDocument();
     });
 
     it('expands into full bottom trading panel when toggle pill is clicked', () => {
@@ -760,6 +785,797 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
       rerender(<ChartBuySellWidget />);
 
       expect(screen.getByTestId('chart-buy-sell-widget')).toBeInTheDocument();
+    });
+  });
+
+  describe('NSE & Option Contract Paper Trading Accuracy', () => {
+    const niftyInstrument: Instrument = {
+      id: 'FYERS:INDEX:NIFTY50',
+      symbol: 'NIFTY50',
+      displayName: 'NIFTY 50 Index',
+      assetCategory: 'INDEX',
+      baseCurrency: 'NIFTY',
+      quoteCurrency: 'INR',
+      dataProvider: 'FYERS',
+      productType: 'SPOT',
+      pricePrecision: 2,
+      pipSize: 0.05,
+      isActive: true,
+      feedStatus: 'ACTIVE',
+    };
+
+    it('parses Indian NSE option expiry at 15:30 IST (10:00 UTC) matching live DTE', () => {
+      const refNowMs = Date.parse('2026-11-27T07:35:32Z');
+      const expiryMs = parseOptionExpiryTimestampMs('01-Dec-2026', {
+        isIndian: true,
+        referenceNowMs: refNowMs,
+      });
+      expect(expiryMs).toBe(Date.UTC(2026, 11, 1, 10, 0, 0));
+      const dteDays = (expiryMs - refNowMs) / 86400000;
+      expect(dteDays).toBeCloseTo(4.1, 1);
+    });
+
+    it('executes NSE Call option orders, calibrates spot ticks without false BS drop, syncs chain LTP, and closes at option price', () => {
+      const refNowMs = Date.parse('2026-11-27T07:35:32Z');
+      vi.useFakeTimers();
+      vi.setSystemTime(refNowMs);
+      try {
+      const expiryMs = parseOptionExpiryTimestampMs('01-Dec-2026', {
+        isIndian: true,
+        referenceNowMs: refNowMs,
+      });
+
+      act(() => {
+        useAppStore.setState({
+          instruments: [niftyInstrument],
+          selectedInstrumentId: niftyInstrument.id,
+          selectedSymbol: 'NIFTY50',
+          candles: [
+            {
+              ...generateMockCandle(25690.05),
+              instrumentId: niftyInstrument.id,
+              symbol: 'NIFTY50',
+              open: 25687.9,
+              high: 25697.2,
+              low: 25688.15,
+              close: 25690.05,
+              openTimeMs: refNowMs,
+            },
+          ],
+          tickerSnapshots: {
+            [niftyInstrument.id]: {
+              instrumentId: niftyInstrument.id,
+              lastPrice: 25690.05,
+              changePercent: 0.01,
+              volume: 112215,
+              isPartial: false,
+              updatedAtMs: refNowMs,
+            },
+          },
+          paperPositions: [],
+          paperOrders: [],
+          paperTradeHistory: [],
+        });
+
+        // 1. Place Limit Buy at ₹143.67 when Option LTP is ₹143.67 (must NOT compare against Spot ₹25,690!)
+        useAppStore.getState().placePaperOrder({
+          side: 'BUY',
+          type: 'LIMIT',
+          price: 143.67,
+          qty: 1,
+          symbol: 'NIFTY 25700 CE',
+          currency: 'INR',
+          exchange: 'INDIAN_MARKET',
+          optionDetails: {
+            strike: 25700,
+            optionType: 'CALL',
+            expiryMs,
+            iv: 12.83,
+            delta: 0.5145,
+            theta: -19.49,
+            underlyingSymbol: 'NIFTY',
+            contractSymbol: 'OPTIDXNIFTY01-12-2026CE25700.00',
+            riskFreeRate: 0.07,
+            entrySpotPrice: 25690.05,
+            lastExchangeQuote: 143.67,
+            lastExchangeQuoteAtMs: refNowMs,
+            lastExchangeSpot: 25690.05,
+          },
+        });
+      });
+
+      let state = useAppStore.getState();
+      expect(state.paperPositions).toHaveLength(1);
+      expect(state.paperOrders.filter((o) => o.status === 'OPEN')).toHaveLength(0);
+      expect(state.paperPositions[0].entryPrice).toBe(143.67);
+      expect(state.paperPositions[0].multiplier).toBe(75);
+      expect(state.paperPositions[0].currency).toBe('INR');
+
+      // 2. Unrelated BTCUSDT watchlist tick must NEVER overwrite or corrupt NIFTY option pricing
+      act(() => {
+        useAppStore.getState().evaluatePaperOrdersAndPositions(60744, refNowMs + 500, 'BINANCE:SPOT:BTCUSDT');
+      });
+      expect(useAppStore.getState().paperPositions[0].currentPrice).toBe(143.67);
+
+      // 3. Minor NIFTY spot tick (25690.05 -> 25688.90, -1.15 pts) must stay near ₹143, NOT drop to ₹124!
+      act(() => {
+        useAppStore.getState().evaluatePaperOrdersAndPositions(25688.9, refNowMs + 1000, niftyInstrument.id);
+      });
+      state = useAppStore.getState();
+      expect(state.paperPositions[0].currentPrice).toBeGreaterThan(141);
+      expect(state.paperPositions[0].currentPrice).toBeLessThan(144);
+
+      // Verify pure anchored helper behavior as well
+      const anchoredCheck = evaluateAnchoredOptionPrice(
+        state.paperPositions[0].optionDetails!,
+        25688.9,
+        refNowMs + 1000,
+      );
+      expect(anchoredCheck.currentMarkPrice).toBeGreaterThan(141);
+
+      // 4. Resting BUY LIMIT below current option premium (₹138.50) stays OPEN, then fills when Option Chain hits ₹138.00
+      act(() => {
+        useAppStore.getState().placePaperOrder({
+          side: 'BUY',
+          type: 'LIMIT',
+          price: 138.5,
+          qty: 1,
+          symbol: 'NIFTY 25700 CE',
+          currency: 'INR',
+          exchange: 'INDIAN_MARKET',
+          optionDetails: {
+            strike: 25700,
+            optionType: 'CALL',
+            expiryMs,
+            iv: 12.83,
+            underlyingSymbol: 'NIFTY',
+            contractSymbol: 'OPTIDXNIFTY01-12-2026CE25700.00',
+            riskFreeRate: 0.07,
+            entrySpotPrice: 25688.9,
+            lastExchangeQuote: 143.0,
+            lastExchangeQuoteAtMs: refNowMs + 1000,
+            lastExchangeSpot: 25688.9,
+          },
+        });
+      });
+      expect(useAppStore.getState().paperOrders.filter((o) => o.status === 'OPEN')).toHaveLength(1);
+
+      const mockChainUpdate: OptionChainSnapshot = {
+        underlying: 'NIFTY',
+        provider: 'NSE',
+        exchange: 'NSE',
+        spotPrice: 25688.9,
+        spotChange24hPct: 0.18,
+        status: 'LIVE',
+        statusReason: null,
+        coverageStatus: 'FULL',
+        availableExpiries: ['01-Dec-2026'],
+        selectedExpiry: '01-Dec-2026',
+        dte: 4.1,
+        totalCallOi: 4266662,
+        totalPutOi: 2981851,
+        pcrRatio: 0.699,
+        maxPainStrike: 25750,
+        updatedAtMs: refNowMs + 5000,
+        source: 'NSE_INDIA',
+        dataProvenance: 'EXCHANGE_REAL',
+        isStale: false,
+        strikes: [
+          {
+            strike: 25700,
+            isAtm: true,
+            distanceFromSpotPct: 0.04,
+            call: {
+              symbol: 'OPTIDXNIFTY01-12-2026CE25700.00',
+              strike: 25700,
+              side: 'CALL',
+              expiry: '01-Dec-2026',
+              expiryDateFormatted: '01 Dec 2026',
+              dte: 4.1,
+              ltp: 138.0,
+              bid: 137.9,
+              ask: 138.1,
+              iv: 12.83,
+              delta: 0.5145,
+              theta: -19.49,
+              oi: 151873,
+              oiChange: 1000,
+              volume: 1974764,
+              isItm: false,
+            },
+            put: {
+              symbol: 'OPTIDXNIFTY01-12-2026PE25700.00',
+              strike: 25700,
+              side: 'PUT',
+              expiry: '01-Dec-2026',
+              expiryDateFormatted: '01 Dec 2026',
+              dte: 4.1,
+              ltp: 175.66,
+              bid: 175.5,
+              ask: 175.8,
+              iv: 13.1,
+              delta: -0.4855,
+              theta: -18.2,
+              oi: 169354,
+              oiChange: 500,
+              volume: 3926275,
+              isItm: true,
+            },
+          },
+        ],
+      };
+
+      act(() => {
+        useAppStore.getState().syncPaperOptionsFromChain(mockChainUpdate);
+      });
+
+      state = useAppStore.getState();
+      // Both open order filled and open positions synced to exact exchange quote ₹138.00!
+      expect(state.paperOrders.filter((o) => o.status === 'OPEN')).toHaveLength(0);
+      expect(state.paperPositions).toHaveLength(2);
+      expect(state.paperPositions[1].currentPrice).toBe(138.0);
+      expect(state.paperPositions[1].theta).toBe(-19.49);
+
+      // 5. Closing the option position without explicit exitPrice uses option quote (~₹138), NEVER Spot (₹25,690)!
+      const posToCloseId = state.paperPositions[1].id;
+      act(() => {
+        useAppStore.getState().closePaperPosition(posToCloseId);
+      });
+      state = useAppStore.getState();
+      expect(state.paperTradeHistory[0].exitPrice).toBeCloseTo(138.0, 2);
+      expect(state.paperTradeHistory[0].exitPrice).toBeLessThan(200);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('repairs legacy saved NSE option positions without contractSymbol and renders Strike, CE/PE, Expiry and Date/Time in UI', () => {
+      const refNowMs = Date.parse('2026-11-27T07:54:04Z');
+      const staleFallbackExp = refNowMs + 7 * 86400000;
+      const frontExpMs = parseOptionExpiryTimestampMs('01-Dec-2026', {
+        isIndian: true,
+        referenceNowMs: refNowMs,
+      });
+
+      act(() => {
+        useAppStore.setState({
+          isPaperBottomPanelOpen: true,
+          instruments: [niftyInstrument],
+          selectedInstrumentId: niftyInstrument.id,
+          selectedSymbol: 'NIFTY50',
+          selectedExchange: 'FYERS',
+          paperPositions: [
+            {
+              id: 'legacy-opt-pos-1',
+              instrumentId: niftyInstrument.id,
+              symbol: 'NIFTY',
+              side: 'BUY',
+              qty: 1,
+              entryPrice: 143.67,
+              entryTimeMs: refNowMs,
+              currentPrice: 120.16,
+              unrealizedPnl: -1763.25,
+              unrealizedPnlPercent: -16.36,
+              multiplier: 75,
+              currency: 'INR',
+              exchange: 'INDIAN_MARKET',
+              optionDetails: {
+                strike: 25700,
+                optionType: 'CALL',
+                expiryMs: staleFallbackExp,
+                iv: 12.83,
+                underlyingSymbol: 'NIFTY',
+              },
+            },
+          ],
+          paperOrders: [
+            {
+              id: 'legacy-opt-ord-1',
+              instrumentId: niftyInstrument.id,
+              symbol: 'NIFTY 25400 PE',
+              side: 'BUY',
+              type: 'LIMIT',
+              price: 55.0,
+              qty: 1,
+              status: 'OPEN',
+              createdAtMs: refNowMs,
+              currency: 'INR',
+              exchange: 'INDIAN_MARKET',
+              optionDetails: {
+                strike: 25400,
+                optionType: 'PUT',
+                expiryMs: frontExpMs,
+                iv: 13.5,
+                underlyingSymbol: 'NIFTY',
+              },
+            },
+          ],
+          paperTradeHistory: [],
+        });
+
+        useAppStore.getState().syncPaperOptionsFromChain({
+          underlying: 'NIFTY',
+          provider: 'NSE',
+          exchange: 'NSE',
+          spotPrice: 25666.45,
+          spotChange24hPct: 0.06,
+          status: 'LIVE',
+          statusReason: null,
+          coverageStatus: 'FULL',
+          availableExpiries: ['01-Dec-2026', '08-Dec-2026'],
+          selectedExpiry: '01-Dec-2026',
+          dte: 4.1,
+          totalCallOi: 4266662,
+          totalPutOi: 2981851,
+          pcrRatio: 0.7,
+          maxPainStrike: 25700,
+          updatedAtMs: refNowMs + 1000,
+          source: 'NSE_INDIA',
+          dataProvenance: 'EXCHANGE_REAL',
+          isStale: false,
+          strikes: [
+            {
+              strike: 25700,
+              isAtm: true,
+              distanceFromSpotPct: 0.13,
+              call: {
+                symbol: 'OPTIDXNIFTY01-12-2026CE25700.00',
+                strike: 25700,
+                side: 'CALL',
+                expiry: '01-Dec-2026',
+                expiryDateFormatted: '01 Dec 2026',
+                dte: 4.1,
+                ltp: 132.4,
+                bid: 132.3,
+                ask: 132.5,
+                iv: 12.83,
+                delta: 0.51,
+                theta: -19.49,
+                oi: 151000,
+                oiChange: 100,
+                volume: 100000,
+                isItm: false,
+              },
+              put: {
+                symbol: 'OPTIDXNIFTY01-12-2026PE25700.00',
+                strike: 25700,
+                side: 'PUT',
+                expiry: '01-Dec-2026',
+                expiryDateFormatted: '01 Dec 2026',
+                dte: 4.1,
+                ltp: 170.0,
+                bid: 169.9,
+                ask: 170.1,
+                iv: 13.0,
+                delta: -0.49,
+                theta: -18.5,
+                oi: 160000,
+                oiChange: 100,
+                volume: 100000,
+                isItm: true,
+              },
+            },
+          ],
+        });
+      });
+
+      const repairedPos = useAppStore.getState().paperPositions[0];
+      expect(repairedPos.currentPrice).toBe(132.4);
+      expect(repairedPos.optionDetails?.contractSymbol).toBe('OPTIDXNIFTY01-12-2026CE25700.00');
+      expect(repairedPos.optionDetails?.expiryMs).toBe(frontExpMs);
+
+      const { unmount } = render(<BottomTradingPanel />);
+      expect(screen.getByText('Strike / Expiry')).toBeInTheDocument();
+      expect(screen.getAllByText('Date & Time').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText(/25,700/)).toBeInTheDocument();
+      expect(screen.getByText('CE')).toBeInTheDocument();
+      expect(screen.getByText(/01 Dec 2026/)).toBeInTheDocument();
+      expect(screen.getByText(/27 Nov/)).toBeInTheDocument();
+
+      // Switch to Orders tab and verify Strike / PE / Expiry / Date & Time render there too
+      act(() => {
+        fireEvent.click(screen.getByTestId('bottom-panel-tab-orders'));
+      });
+      expect(screen.getByText(/25,400/)).toBeInTheDocument();
+      expect(screen.getByText('PE')).toBeInTheDocument();
+      unmount();
+
+      // Verify sidebar PaperTradingPanel also displays Strike, CE/PE, Expiry and Date & Time
+      render(<PaperTradingPanel />);
+      act(() => {
+        fireEvent.click(screen.getByTestId('paper-tab-positions'));
+      });
+      expect(screen.getByText(/25,700 CE/)).toBeInTheDocument();
+      expect(screen.getByText(/Exp: 01 Dec 2026/)).toBeInTheDocument();
+    });
+
+    it('opens option strike chart when clicking strike price in BottomTradingPanel or PaperTradingPanel', async () => {
+      const refNowMs = Date.parse('2026-11-27T07:54:04Z');
+      const frontExpMs = parseOptionExpiryTimestampMs('01-Dec-2026', {
+        isIndian: true,
+        referenceNowMs: refNowMs,
+      });
+
+      const prevBridge = (window as any).insiderview;
+      (window as any).insiderview = {
+        ...(prevBridge || {}),
+        fyers: {
+          searchOptions: vi.fn().mockResolvedValue({
+            totalMatches: 1,
+            count: 1,
+            totalCatalog: 81705,
+            instruments: [
+              {
+                id: 'FYERS:OPTIONS:NIFTY26D0125650PE',
+                symbol: 'NIFTY26D0125650PE',
+                displayName: 'NIFTY 01 Dec 26 25650 PE',
+                assetCategory: 'OPTIONS',
+                dataProvider: 'FYERS',
+                productType: 'OPTIONS',
+                baseCurrency: 'NIFTY',
+                quoteCurrency: 'INR',
+                providerSymbol: 'NSE:NIFTY26D0125650PE',
+                pipSize: 0.05,
+                pricePrecision: 2,
+                isActive: true,
+                feedStatus: 'CONNECTED',
+                underlying: 'NIFTY',
+                strike: 25650,
+                optionType: 'PUT',
+                expiryMs: frontExpMs,
+              },
+            ],
+          }),
+        },
+      };
+
+      try {
+        act(() => {
+          useAppStore.setState({
+            isPaperBottomPanelOpen: true,
+            activeWorkspace: 'options',
+            activeTimeframe: '1M',
+            chartTabs: [
+              {
+                id: 'tab-1',
+                instrumentId: niftyInstrument.id,
+                symbol: 'NIFTY50',
+                title: 'NIFTY50 · 1M',
+                timeframe: '1M',
+                chartType: 'candlestick',
+                exchange: 'FYERS',
+              },
+            ],
+            activeTabId: 'tab-1',
+            paperPositions: [
+              {
+                id: 'pos-strike-click-1',
+                instrumentId: niftyInstrument.id,
+                symbol: 'NIFTY 25650 PE',
+                side: 'BUY',
+                qty: 1,
+                entryPrice: 164.75,
+                entryTimeMs: refNowMs,
+                currentPrice: 187.75,
+                unrealizedPnl: 1663.82,
+                unrealizedPnlPercent: 13.47,
+                currency: 'INR',
+                exchange: 'INDIAN_MARKET',
+                multiplier: 75,
+                optionDetails: {
+                  strike: 25650,
+                  optionType: 'PUT',
+                  expiryMs: frontExpMs,
+                  iv: 13.2,
+                  underlyingSymbol: 'NIFTY',
+                  contractSymbol: 'OPTIDXNIFTY01-12-2026PE25650.00',
+                },
+              },
+            ],
+            paperOrders: [],
+            paperTradeHistory: [],
+          });
+        });
+
+        const { unmount } = render(<BottomTradingPanel />);
+        const bottomStrikeBtn = screen.getByTestId('paper-strike-chart-btn');
+        fireEvent.click(bottomStrikeBtn);
+
+        await waitFor(() => {
+          expect(useAppStore.getState().selectedInstrumentId).toBe('FYERS:OPTIONS:NIFTY26D0125650PE');
+          expect(useAppStore.getState().selectedSymbol).toBe('NIFTY26D0125650PE');
+          expect(useAppStore.getState().activeWorkspace).toBe('chart');
+          // Inheriting coarse 1M monthly timeframe automatically switches option strike chart to 5m intraday candles
+          expect(useAppStore.getState().activeTimeframe).toBe('5m');
+        });
+        unmount();
+
+        // Verify trade overlays match NIFTY 25650 PE position onto FYERS:OPTIONS:NIFTY26D0125650PE chart
+        const openedPos = useAppStore.getState().paperPositions[0];
+        expect(
+          doesPaperTradeMatchChart(openedPos, 'NIFTY26D0125650PE', 'FYERS:OPTIONS:NIFTY26D0125650PE'),
+        ).toBe(true);
+        expect(
+          doesPaperTradeMatchChart(openedPos, 'NIFTY26D0125400PE', 'FYERS:OPTIONS:NIFTY26D0125400PE'),
+        ).toBe(false);
+
+        const fakeController = {
+          priceToCoordinate: () => 120,
+          timeToCoordinate: () => 240,
+        } as any;
+        const overlayRender = render(
+          <ChartTradingOverlay
+            controller={fakeController}
+            plotBounds={{ left: 0, top: 0, width: 800, height: 400 }}
+          />,
+        );
+        expect(screen.getByTestId(`chart-position-badge-${openedPos.id}`)).toHaveTextContent('₹164.75');
+        expect(screen.getByTestId(`chart-position-badge-${openedPos.id}`)).toHaveTextContent('+₹1663.82');
+        expect(screen.getByTestId(`chart-pos-entry-marker-${openedPos.id}`)).toBeInTheDocument();
+        overlayRender.unmount();
+
+        const openSpy = vi.spyOn(backendClient, 'openOptionStrikeChart');
+        render(<PaperTradingPanel />);
+        fireEvent.click(screen.getByTestId('paper-tab-positions'));
+        fireEvent.click(screen.getByTestId('paper-panel-strike-chart-btn'));
+        expect(openSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            symbol: 'NIFTY 25650 PE',
+            currency: 'INR',
+            referenceLtp: 187.75,
+          }),
+        );
+        openSpy.mockRestore();
+      } finally {
+        (window as any).insiderview = prevBridge;
+      }
+    });
+
+    it('calculates realistic Indian broker NSE option charges, direct FYERS option ticks, spot-up Put loss, and Theta decay', () => {
+      const refNowMs = Date.parse('2026-11-27T08:01:11Z'); // 13:31:11 IST
+      const frontExpMs = parseOptionExpiryTimestampMs('01-Dec-2026', {
+        isIndian: true,
+        referenceNowMs: refNowMs,
+      });
+      const spec = getExchangeSpecification({ dataProvider: 'FYERS' }, 'FYERS:OPTIONS:NIFTY26D0125650PE');
+      expect(spec.contractMultiplier).toBe(75);
+      expect(normalizeOptionUnderlyingKey('FYERS:OPTIONS:NIFTY26D0125650PE')).toBe('NIFTY');
+
+      // 1. Realistic Indian Broker Charges for NSE Options (₹20 flat + NSE Txn 0.03503% + SEBI/IPFT + Stamp BUY / 0.1% STT SELL + 18% GST)
+      const buyFee = calculateOrderFees(spec, 'BUY', 164.75, 1, 'FYERS:OPTIONS:NIFTY26D0125650PE');
+      const sellFee = calculateOrderFees(spec, 'SELL', 186.65, 1, 'FYERS:OPTIONS:NIFTY26D0125650PE');
+      // Buy notional = 164.75 * 75 = ₹12,356.25 -> brokerage ₹20 + NSE/SEBI ~₹4.40 + GST ~₹4.39 + stamp ~₹0.37 ≈ ₹29.16
+      expect(buyFee).toBeGreaterThan(28);
+      expect(buyFee).toBeLessThan(31);
+      // Sell includes 0.1% Option STT (~₹14) + ₹20 + NSE/SEBI + GST ≈ ₹43.9
+      expect(sellFee).toBeGreaterThan(42);
+      expect(sellFee).toBeLessThan(47);
+
+      act(() => {
+        useAppStore.getState().resetPaperAccount(100000);
+        useAppStore.setState({
+          instruments: [
+            {
+              id: 'FYERS:INDEX:NIFTY50',
+              symbol: 'NIFTY 50',
+              displayName: 'NIFTY 50',
+              assetCategory: 'INDEX',
+              baseCurrency: 'NIFTY50',
+              quoteCurrency: 'INR',
+              dataProvider: 'FYERS',
+              productType: 'SPOT',
+              pricePrecision: 2,
+              pipSize: 0.05,
+              isActive: true,
+              feedStatus: 'ACTIVE',
+            },
+            {
+              id: 'FYERS:OPTIONS:NIFTY26D0125650PE',
+              symbol: 'NIFTY26D0125650PE',
+              displayName: 'NIFTY 01 Dec 26 25650 PE',
+              assetCategory: 'OPTIONS',
+              baseCurrency: 'NIFTY',
+              quoteCurrency: 'INR',
+              dataProvider: 'FYERS',
+              productType: 'OPTIONS',
+              pricePrecision: 2,
+              pipSize: 0.05,
+              isActive: true,
+              feedStatus: 'ACTIVE',
+            },
+          ],
+          selectedInstrumentId: 'FYERS:OPTIONS:NIFTY26D0125650PE',
+          selectedSymbol: 'NIFTY26D0125650PE',
+          tickerSnapshots: {
+            'FYERS:INDEX:NIFTY50': {
+              instrumentId: 'FYERS:INDEX:NIFTY50',
+              lastPrice: 25683.4,
+              changeAbs: 0,
+              changePercent: 0,
+              volume: 1000,
+              isPartial: false,
+              updatedAtMs: refNowMs,
+            },
+            'FYERS:OPTIONS:NIFTY26D0125650PE': {
+              instrumentId: 'FYERS:OPTIONS:NIFTY26D0125650PE',
+              lastPrice: 164.75,
+              changeAbs: 0,
+              changePercent: 0,
+              volume: 1000,
+              isPartial: false,
+              updatedAtMs: refNowMs,
+            },
+          },
+          candles: [
+            {
+              instrumentId: 'FYERS:OPTIONS:NIFTY26D0125650PE',
+              symbol: 'NIFTY26D0125650PE',
+              provider: 'FYERS',
+              productType: 'OPTIONS',
+              timeframe: '5m',
+              openTimeMs: refNowMs,
+              open: 164,
+              high: 165,
+              low: 163.5,
+              close: 164.75,
+              volume: 1000,
+              volumeAvailable: true,
+              isComplete: true,
+              source: 'LIVE_STREAM',
+              ingestedAt: new Date(refNowMs).toISOString(),
+            },
+          ],
+          paperPositions: [],
+          paperOrders: [],
+          paperTradeHistory: [],
+        });
+
+        useAppStore.getState().placePaperOrder({
+          side: 'BUY',
+          type: 'MARKET',
+          price: 164.75,
+          qty: 1,
+          symbol: 'NIFTY 25650 PE',
+          currency: 'INR',
+          exchange: 'INDIAN_MARKET',
+          optionDetails: {
+            strike: 25650,
+            optionType: 'PUT',
+            expiryMs: frontExpMs,
+            iv: 13.2,
+            theta: 18.64, // upstream positive magnitude must normalize to buyer decay <= 0
+            underlyingSymbol: 'NIFTY',
+            contractSymbol: 'OPTIDXNIFTY01-12-2026PE25650.00',
+            riskFreeRate: 0.07,
+            lastExchangeQuote: 164.75,
+            lastExchangeQuoteAtMs: refNowMs,
+          },
+        });
+      });
+
+      let state = useAppStore.getState();
+      expect(state.paperPositions).toHaveLength(1);
+      // Should record real NIFTY spot (25683.40), NEVER option premium 164.75!
+      expect(state.paperPositions[0].optionDetails?.entrySpotPrice).toBeCloseTo(25683.4, 1);
+      // Theta should be negative daily decay for buyer
+      expect(state.paperPositions[0].theta).toBeLessThan(0);
+      // Initial open P&L includes entry Indian broker charges (-buyFee)
+      expect(state.paperPositions[0].unrealizedPnl).toBeCloseTo(-buyFee, 2);
+
+      // 2. When NIFTY Spot rallies UP (+60 pts -> 25743.4), PUT BUY loses value AND loses money!
+      act(() => {
+        useAppStore.getState().evaluatePaperOrdersAndPositions(25743.4, refNowMs + 60_000, 'FYERS:INDEX:NIFTY50');
+      });
+      state = useAppStore.getState();
+      expect(state.paperPositions[0].currentPrice).toBeLessThan(164.75);
+      expect(state.paperPositions[0].unrealizedPnl).toBeLessThan(0);
+
+      // 3. Passing 24 hours with NIFTY Spot returning to entry (25683.4) STILL loses value from Theta time decay!
+      act(() => {
+        useAppStore.getState().evaluatePaperOrdersAndPositions(25683.4, refNowMs + 86_400_000, 'FYERS:INDEX:NIFTY50');
+      });
+      state = useAppStore.getState();
+      expect(state.paperPositions[0].currentPrice).toBeLessThan(164.75);
+      expect(state.paperPositions[0].unrealizedPnl).toBeLessThan(-buyFee);
+
+      // 4. Direct FYERS Option Strike chart tick (FYERS:OPTIONS:NIFTY26D0125650PE @ ₹186.65) updates currentPrice & P&L directly (not BS spot!)
+      act(() => {
+        useAppStore.getState().evaluatePaperOrdersAndPositions(
+          186.65,
+          Date.parse('2026-11-27T10:00:00Z'),
+          'FYERS:OPTIONS:NIFTY26D0125650PE',
+        );
+      });
+      state = useAppStore.getState();
+      expect(state.paperPositions[0].currentPrice).toBe(186.65);
+      const expectedOpenPnl = (186.65 - 164.75) * 75 - buyFee;
+      expect(state.paperPositions[0].unrealizedPnl).toBeCloseTo(expectedOpenPnl, 2);
+      // Synced lastExchangeSpot stays valid (25683.4) for future spot moves
+      expect(state.paperPositions[0].optionDetails?.lastExchangeSpot).toBeCloseTo(25683.4, 1);
+
+      // 5. Closing deducts both Entry + Exit Indian Broker fees from Net Realized P&L
+      const posId = state.paperPositions[0].id;
+      act(() => {
+        useAppStore.getState().closePaperPosition(posId, 186.65);
+      });
+      state = useAppStore.getState();
+      expect(state.paperPositions).toHaveLength(0);
+      expect(state.paperTradeHistory[0].realizedPnl).toBeCloseTo((186.65 - 164.75) * 75 - (buyFee + sellFee), 2);
+      expect(state.paperTradeHistory[0].feesPaid).toBeCloseTo(buyFee + sellFee, 2);
+    });
+
+    it('hides historical traded markers by default on startup and toggles them ON/OFF from Paper Trading header', () => {
+      try {
+        window.localStorage.removeItem('insiderview_paper_historical_levels_visible');
+        window.localStorage.removeItem('insiderview_dismissed_exec_markers');
+      } catch {}
+
+      const nowMs = Date.now();
+      act(() => {
+        useAppStore.setState({
+          selectedSymbol: 'CHFJPY',
+          selectedInstrumentId: 'EXNESS_API:FOREX:CHFJPY',
+          isPaperBottomPanelOpen: true,
+          isHistoricalTradeLevelsVisible: false,
+          paperPositions: [],
+          paperOrders: [],
+          paperTradeHistory: [
+            {
+              id: 'hist-chfjpy-1',
+              instrumentId: 'EXNESS_API:FOREX:CHFJPY',
+              symbol: 'CHFJPY',
+              side: 'SELL',
+              qty: 0.1,
+              entryPrice: 191.0,
+              exitPrice: 190.85,
+              entryTimeMs: nowMs - 120_000,
+              exitTimeMs: nowMs - 60_000,
+              realizedPnl: 15.0,
+              realizedPnlPercent: 0.08,
+              reason: 'CLOSE_MARKET',
+              currency: 'USD',
+              exchange: 'FOREX',
+            },
+          ],
+        });
+      });
+
+      const mockController = {
+        priceToCoordinate: () => 220,
+        timeToCoordinate: () => 340,
+        setScrollAndPanDisabled: () => {},
+      } as any;
+
+      render(
+        <>
+          <ChartTradingOverlay
+            controller={mockController}
+            plotBounds={{ left: 0, top: 0, width: 900, height: 600 }}
+          />
+          <BottomTradingPanel />
+        </>,
+      );
+
+      // Default OFF on restart: historical SELL marker & level must NOT render
+      const toggleBtn = screen.getByTestId('paper-toggle-historical-levels-btn');
+      expect(toggleBtn).toHaveTextContent('Historical Levels: OFF');
+      expect(screen.queryByTestId('chart-exec-marker-hist-chfjpy-1')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('chart-exec-level-hist-chfjpy-1')).not.toBeInTheDocument();
+
+      // Toggle ON inside Paper Trading -> marker & horizontal traded level render immediately
+      fireEvent.click(toggleBtn);
+      expect(toggleBtn).toHaveTextContent('Historical Levels: ON');
+      expect(screen.getByTestId('chart-exec-marker-hist-chfjpy-1')).toHaveTextContent('SELL 0.1');
+      expect(screen.getByTestId('chart-exec-level-hist-chfjpy-1')).toBeInTheDocument();
+      expect(useAppStore.getState().isHistoricalTradeLevelsVisible).toBe(true);
+      expect(useAppStore.getState().chartSettings.tradingShowExecutedTrades).toBe(true);
+
+      // Toggle OFF -> cleanly removes from chart again & syncs OFF state
+      fireEvent.click(toggleBtn);
+      expect(toggleBtn).toHaveTextContent('Historical Levels: OFF');
+      expect(screen.queryByTestId('chart-exec-marker-hist-chfjpy-1')).not.toBeInTheDocument();
+      expect(useAppStore.getState().isHistoricalTradeLevelsVisible).toBe(false);
+      expect(useAppStore.getState().chartSettings.tradingShowExecutedTrades).toBe(false);
     });
   });
 });

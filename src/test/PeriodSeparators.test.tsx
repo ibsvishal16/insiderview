@@ -319,11 +319,15 @@ describe('Period Separators Engine & Settings', () => {
       const layersBtn = screen.getByTestId('chart-layers-dropdown-btn');
       expect(layersBtn).toBeDefined();
 
-      // Open Layers menu
+      // Open Layers menu and expand Period Separators section
       fireEvent.click(layersBtn);
 
       const popover = screen.getByTestId('chart-layers-popover');
       expect(popover).toBeDefined();
+      const periodsSectionBtn = screen.getByTestId('layers-section-periods');
+      expect(periodsSectionBtn.getAttribute('aria-expanded')).toBe('false');
+      fireEvent.click(periodsSectionBtn);
+      expect(periodsSectionBtn.getAttribute('aria-expanded')).toBe('true');
 
       const toggleRow = screen.getByTestId('layer-toggle-period-separators');
       expect(toggleRow).toBeDefined();
@@ -350,8 +354,9 @@ describe('Period Separators Engine & Settings', () => {
     it('provides V and H buttons in Layers menu to toggle vertical and horizontal lines independently', () => {
       render(<RightMarketDock />);
 
-      // Open Layers menu
+      // Open Layers menu and expand Period Separators section
       fireEvent.click(screen.getByTestId('chart-layers-dropdown-btn'));
+      fireEvent.click(screen.getByTestId('layers-section-periods'));
 
       // Initially turn master ON
       act(() => {
@@ -688,8 +693,9 @@ describe('Period Separators Engine & Settings', () => {
 
       render(<RightMarketDock />);
 
-      // Open Layers menu
+      // Open Layers menu and expand Period Separators section
       fireEvent.click(screen.getByTestId('chart-layers-dropdown-btn'));
+      fireEvent.click(screen.getByTestId('layers-section-periods'));
 
       // Original Period Separator (Current Day DO, Week WO, Month MO)
       const monthRow = screen.getByTestId('layer-row-month');

@@ -571,3 +571,44 @@ async def test_concurrent_workspace_writes_and_login_do_not_collide(
             assert ws["workspace_layout"]["value"]["watchlistWidth"] == 412
             assert ws["chart_settings"]["value"]["showGrid"] is False
             assert ws["chart_drawings"]["value"]["drawings"][0]["id"] == "d1"
+
+
+@pytest.mark.asyncio
+async def test_light_theme_preference_persists_across_db_reinitialization(
+    temp_settings: BackendSettings,
+) -> None:
+    """User selecting Light/White theme must retain 'light' after backend/SQLite restart."""
+    app = create_app(temp_settings)
+    sidecar_headers = {"Authorization": f"Bearer {temp_settings.session_token}"}
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            reg = await _register(
+                client,
+                sidecar_headers,
+                full_name="Light Theme User",
+                email="light@local.dev",
+                password="LightUser!2026",
+            )
+            assert reg.status_code in (200, 201)
+            user_headers = {**sidecar_headers, "X-User-Session": reg.json()["userSessionToken"]}
+
+            put_resp = await client.put(
+                "/api/v1/user/workspace/workspace_profile",
+                headers=user_headers,
+                json={"category": "workspace", "value": {"theme": "light"}},
+            )
+            assert put_resp.status_code == 200
+
+    # Simulate full app/backend restart (lifespan re-runs DatabaseManager.initialize())
+    app_restarted = create_app(temp_settings)
+    async with app_restarted.router.lifespan_context(app_restarted):
+        transport = httpx.ASGITransport(app=app_restarted)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            login = await client.post(
+                "/api/v1/auth/login",
+                headers=sidecar_headers,
+                json={"email": "light@local.dev", "password": "LightUser!2026"},
+            )
+            assert login.status_code == 200
+            assert login.json()["workspace"]["workspace_profile"]["value"]["theme"] == "light"

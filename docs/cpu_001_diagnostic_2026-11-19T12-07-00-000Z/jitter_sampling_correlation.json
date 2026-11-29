@@ -1,0 +1,468 @@
+{
+  "totalJitterTailEvents": 49,
+  "coincidingEventsCount": 23,
+  "coincidencePercentage": 46.94,
+  "correlationRecords": [
+    {
+      "eventIndex": 33,
+      "elapsedSec": 1.349,
+      "intervalMs": 68.5,
+      "jitterMs": 0.6,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 34,
+      "elapsedSec": 1.361,
+      "intervalMs": 11.7,
+      "jitterMs": 29.1,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 35,
+      "elapsedSec": 1.435,
+      "intervalMs": 74.8,
+      "jitterMs": 0.6,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 36,
+      "elapsedSec": 1.441,
+      "intervalMs": 5.4,
+      "jitterMs": 35.7,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 41,
+      "elapsedSec": 1.659,
+      "intervalMs": 57.1,
+      "jitterMs": 1.6,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 42,
+      "elapsedSec": 1.681,
+      "intervalMs": 22.1,
+      "jitterMs": 18.8,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 116,
+      "elapsedSec": 4.665,
+      "intervalMs": 64.5,
+      "jitterMs": 0.9,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 117,
+      "elapsedSec": 4.703,
+      "intervalMs": 38.2,
+      "jitterMs": 25.4,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 118,
+      "elapsedSec": 4.797,
+      "intervalMs": 93.4,
+      "jitterMs": 23.7,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 119,
+      "elapsedSec": 4.845,
+      "intervalMs": 48.2,
+      "jitterMs": 77.1,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 120,
+      "elapsedSec": 4.851,
+      "intervalMs": 5.8,
+      "jitterMs": 85.3,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 121,
+      "elapsedSec": 4.856,
+      "intervalMs": 5.3,
+      "jitterMs": 51.1,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 122,
+      "elapsedSec": 4.88,
+      "intervalMs": 23.7,
+      "jitterMs": 16.3,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 135,
+      "elapsedSec": 5.432,
+      "intervalMs": 64.8,
+      "jitterMs": 7.2,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 136,
+      "elapsedSec": 5.463,
+      "intervalMs": 31.8,
+      "jitterMs": 31.9,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 137,
+      "elapsedSec": 5.499,
+      "intervalMs": 35.3,
+      "jitterMs": 23.7,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 138,
+      "elapsedSec": 5.521,
+      "intervalMs": 21.8,
+      "jitterMs": 19.1,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 141,
+      "elapsedSec": 5.661,
+      "intervalMs": 61,
+      "jitterMs": 0,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 142,
+      "elapsedSec": 5.681,
+      "intervalMs": 20.3,
+      "jitterMs": 21,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 146,
+      "elapsedSec": 5.882,
+      "intervalMs": 81.1,
+      "jitterMs": 0.9,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 147,
+      "elapsedSec": 5.98,
+      "intervalMs": 98,
+      "jitterMs": 42.1,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 148,
+      "elapsedSec": 6.022,
+      "intervalMs": 42.4,
+      "jitterMs": 100.1,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 149,
+      "elapsedSec": 6.028,
+      "intervalMs": 5.9,
+      "jitterMs": 102.5,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 150,
+      "elapsedSec": 6.035,
+      "intervalMs": 6.9,
+      "jitterMs": 68.4,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 151,
+      "elapsedSec": 6.04,
+      "intervalMs": 4.9,
+      "jitterMs": 35.3,
+      "coincidingSampleIndex": 1,
+      "sampleWindowSec": [
+        5.0,
+        6.25
+      ]
+    },
+    {
+      "eventIndex": 254,
+      "elapsedSec": 10.199,
+      "intervalMs": 68.5,
+      "jitterMs": 10.5,
+      "coincidingSampleIndex": 2,
+      "sampleWindowSec": [
+        10.0,
+        11.01
+      ]
+    },
+    {
+      "eventIndex": 255,
+      "elapsedSec": 10.221,
+      "intervalMs": 22.6,
+      "jitterMs": 39,
+      "coincidingSampleIndex": 2,
+      "sampleWindowSec": [
+        10.0,
+        11.01
+      ]
+    },
+    {
+      "eventIndex": 256,
+      "elapsedSec": 10.274,
+      "intervalMs": 52.4,
+      "jitterMs": 21.6,
+      "coincidingSampleIndex": 2,
+      "sampleWindowSec": [
+        10.0,
+        11.01
+      ]
+    },
+    {
+      "eventIndex": 257,
+      "elapsedSec": 10.279,
+      "intervalMs": 5.7,
+      "jitterMs": 33.9,
+      "coincidingSampleIndex": 2,
+      "sampleWindowSec": [
+        10.0,
+        11.01
+      ]
+    },
+    {
+      "eventIndex": 288,
+      "elapsedSec": 11.521,
+      "intervalMs": 25.9,
+      "jitterMs": 15.4,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 350,
+      "elapsedSec": 14.025,
+      "intervalMs": 60.9,
+      "jitterMs": 4.2,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 351,
+      "elapsedSec": 14.042,
+      "intervalMs": 17.6,
+      "jitterMs": 25.1,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 501,
+      "elapsedSec": 20.064,
+      "intervalMs": 63.8,
+      "jitterMs": 1,
+      "coincidingSampleIndex": 4,
+      "sampleWindowSec": [
+        20.0,
+        20.98
+      ]
+    },
+    {
+      "eventIndex": 502,
+      "elapsedSec": 20.096,
+      "intervalMs": 31.9,
+      "jitterMs": 24.8,
+      "coincidingSampleIndex": 4,
+      "sampleWindowSec": [
+        20.0,
+        20.98
+      ]
+    },
+    {
+      "eventIndex": 503,
+      "elapsedSec": 20.12,
+      "intervalMs": 23.8,
+      "jitterMs": 16.7,
+      "coincidingSampleIndex": 4,
+      "sampleWindowSec": [
+        20.0,
+        20.98
+      ]
+    },
+    {
+      "eventIndex": 549,
+      "elapsedSec": 21.959,
+      "intervalMs": 23.8,
+      "jitterMs": 15.7,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 587,
+      "elapsedSec": 23.507,
+      "intervalMs": 62.6,
+      "jitterMs": 4.8,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 588,
+      "elapsedSec": 23.522,
+      "intervalMs": 14.7,
+      "jitterMs": 27.5,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 621,
+      "elapsedSec": 24.855,
+      "intervalMs": 55.3,
+      "jitterMs": -0.3,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 622,
+      "elapsedSec": 24.88,
+      "intervalMs": 25,
+      "jitterMs": 15.2,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 692,
+      "elapsedSec": 27.701,
+      "intervalMs": 60.7,
+      "jitterMs": 0.9,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 693,
+      "elapsedSec": 27.722,
+      "intervalMs": 20.5,
+      "jitterMs": 21.7,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 894,
+      "elapsedSec": 35.798,
+      "intervalMs": 77.4,
+      "jitterMs": 0.6,
+      "coincidingSampleIndex": 7,
+      "sampleWindowSec": [
+        35.01,
+        35.92
+      ]
+    },
+    {
+      "eventIndex": 895,
+      "elapsedSec": 35.859,
+      "intervalMs": 60.9,
+      "jitterMs": 38,
+      "coincidingSampleIndex": 7,
+      "sampleWindowSec": [
+        35.01,
+        35.92
+      ]
+    },
+    {
+      "eventIndex": 896,
+      "elapsedSec": 35.871,
+      "intervalMs": 12.1,
+      "jitterMs": 58.8,
+      "coincidingSampleIndex": 7,
+      "sampleWindowSec": [
+        35.01,
+        35.92
+      ]
+    },
+    {
+      "eventIndex": 897,
+      "elapsedSec": 35.881,
+      "intervalMs": 9.9,
+      "jitterMs": 31,
+      "coincidingSampleIndex": 7,
+      "sampleWindowSec": [
+        35.01,
+        35.92
+      ]
+    },
+    {
+      "eventIndex": 959,
+      "elapsedSec": 38.379,
+      "intervalMs": 59.7,
+      "jitterMs": -0.4,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 960,
+      "elapsedSec": 38.439,
+      "intervalMs": 60.5,
+      "jitterMs": 19.2,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    },
+    {
+      "eventIndex": 961,
+      "elapsedSec": 38.454,
+      "intervalMs": 14.4,
+      "jitterMs": 39.7,
+      "coincidingSampleIndex": null,
+      "sampleWindowSec": null
+    }
+  ]
+}

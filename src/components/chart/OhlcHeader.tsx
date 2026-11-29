@@ -6,6 +6,7 @@ import {
   isValidCanonicalCandle,
 } from '../../chart-engine';
 import { useAppStore } from '../../store/useAppStore';
+import { isMarketSessionOpen } from '../../utils/marketHours';
 import type {
   CanonicalCandle,
   ChartSettings,
@@ -250,12 +251,31 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     volumeUnit && (volumeUnit.includes('Unavailable') || volumeUnit.includes('Forex OTC')),
   );
 
+  const isVolumeDegraded = Boolean(
+    activeSourceCandle &&
+      (activeSourceCandle.hasIncompleteVolume === true ||
+        activeSourceCandle.dataQuality === 'DEGRADED_LOCAL_OVERFLOW' ||
+        activeSourceCandle.dataQuality === 'DEGRADED_UNKNOWN_ATTRIBUTION' ||
+        activeSourceCandle.integrityStatus === 'DEGRADED_LOCAL_OVERFLOW' ||
+        activeSourceCandle.integrityStatus === 'DEGRADED_UNKNOWN_ATTRIBUTION' ||
+        (activeSourceCandle.source && activeSourceCandle.source.includes('LOCAL_OVERFLOW'))),
+  );
+
+  const degradedReason =
+    activeSourceCandle?.integrityStatus === 'DEGRADED_UNKNOWN_ATTRIBUTION' ||
+    activeSourceCandle?.dataQuality === 'DEGRADED_UNKNOWN_ATTRIBUTION'
+      ? 'Volume Degraded (Unknown Attribution Drop)'
+      : 'Volume Degraded (Local Queue Overflow)';
+
   const volumeText = isForexOtcUnavailable
     ? ''
     : activeReadout && activeReadout.volume !== null && Number.isFinite(activeReadout.volume)
       ? `${activeReadout.volume.toFixed(2)}${unitSuffix}`
       : 'N/A';
-  const volumeTooltip = [volumeUnit, isPartialBucket ? 'Partial live candle' : null]
+  const volumeTooltip = [
+    volumeUnit,
+    isVolumeDegraded ? degradedReason : isPartialBucket ? 'Partial live candle' : null,
+  ]
     .filter(Boolean)
     .join(' · ') || undefined;
 
@@ -269,50 +289,12 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
       latestLiveCandle?.openTimeMs ||
       (candles.length > 0 ? candles[candles.length - 1].openTimeMs : undefined);
 
-    let isOpen = true;
-
-    const isCrypto =
-      currentInstrument?.assetCategory === 'CRYPTO' ||
-      provider.toUpperCase().includes('COINDCX') ||
-      provider.toUpperCase().includes('BINANCE') ||
-      storeSelectedInstrumentId.toUpperCase().startsWith('COINDCX:') ||
-      storeSelectedInstrumentId.toUpperCase().startsWith('BINANCE:');
-
-    if (isCrypto) {
-      isOpen = true;
-    } else {
-      const now = new Date();
-      const utcDay = now.getUTCDay();
-      const utcHour = now.getUTCHours();
-      const utcMinute = now.getUTCMinutes();
-
-      const isIndianMarket =
-        provider.toUpperCase().includes('NSE') ||
-        provider.toUpperCase().includes('BSE') ||
-        symbol.toUpperCase().includes('NIFTY') ||
-        symbol.toUpperCase().includes('SENSEX');
-
-      if (isIndianMarket) {
-        if (utcDay === 0 || utcDay === 6) {
-          isOpen = false;
-        } else {
-          const utcMin = utcHour * 60 + utcMinute;
-          isOpen = utcMin >= 225 && utcMin <= 600; // 09:15 to 15:30 IST
-        }
-      } else {
-        // Forex / CFD / Commodity (Exness, USOIL, etc.)
-        // Closes Friday 22:00 UTC, Opens Sunday 22:00 UTC
-        if (utcDay === 6) {
-          isOpen = false;
-        } else if (utcDay === 5 && (utcHour > 22 || (utcHour === 22 && utcMinute >= 0))) {
-          isOpen = false;
-        } else if (utcDay === 0 && utcHour < 22) {
-          isOpen = false;
-        } else {
-          isOpen = true;
-        }
-      }
-    }
+    const isOpen = isMarketSessionOpen({
+      symbol,
+      provider,
+      instrumentId: currentInstrument?.id || storeSelectedInstrumentId,
+      assetCategory: currentInstrument?.assetCategory,
+    });
 
     if (isOpen) {
       return {
@@ -336,10 +318,26 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     symbol,
   ]);
 
+  const avatarGlyph = useMemo(() => {
+    const base = symbol.slice(0, 3).toUpperCase();
+    if (base === 'EUR') return '€';
+    if (base === 'GBP') return '£';
+    if (base === 'USD') return '$';
+    if (base === 'JPY') return '¥';
+    if (base === 'BTC') return '₿';
+    if (base === 'ETH') return 'Ξ';
+    if (base === 'XAU') return 'Au';
+    if (base === 'XAG') return 'Ag';
+    return symbol.slice(0, 2).toUpperCase();
+  }, [symbol]);
+
   return (
     <div className="chart-header-overlay" data-testid="chart-ohlc-header">
       <div className="chart-header-left">
         <div className="chart-symbol-meta">
+          <span className="ohlc-avatar-chip" aria-hidden="true">
+            {avatarGlyph}
+          </span>
           {showSymbol && (
             <span className="chart-symbol-title" data-testid="chart-header-symbol">
               {symbol}
@@ -383,25 +381,25 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
         {activeReadout ? (
           showAnyLegendNumber ? (
             <div
-              className="ohlc-legend-values"
+              className="ohlc-legend-values ohlc-pill-group"
               data-testid="ohlc-legend-values"
             >
               {showOhlc && (
                 <>
-                  <span>
-                    <span style={{ color: 'var(--text-secondary)' }}>O </span>
+                  <span className="ohlc-metric-chip">
+                    <span style={{ color: 'var(--text-muted)' }}>O</span>
                     <span style={{ color: valueColor }} data-testid="ohlc-open">
                       {fmt(activeReadout.open)}
                     </span>
                   </span>
-                  <span>
-                    <span style={{ color: 'var(--text-secondary)' }}>H </span>
+                  <span className="ohlc-metric-chip">
+                    <span style={{ color: 'var(--text-muted)' }}>H</span>
                     <span style={{ color: valueColor }} data-testid="ohlc-high">
                       {fmt(activeReadout.high)}
                     </span>
                   </span>
-                  <span>
-                    <span style={{ color: 'var(--text-secondary)' }}>L </span>
+                  <span className="ohlc-metric-chip">
+                    <span style={{ color: 'var(--text-muted)' }}>L</span>
                     <span style={{ color: valueColor }} data-testid="ohlc-low">
                       {fmt(activeReadout.low)}
                     </span>
@@ -409,15 +407,15 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
                 </>
               )}
               {showCurrentPrice && (
-                <span>
-                  <span style={{ color: 'var(--text-secondary)' }}>C </span>
-                  <span style={{ color: valueColor }} data-testid="ohlc-close">
+                <span className="ohlc-metric-chip">
+                  <span style={{ color: 'var(--text-muted)' }}>C</span>
+                  <span style={{ color: valueColor, fontWeight: 600 }} data-testid="ohlc-close">
                     {fmt(activeReadout.close)}
                   </span>
                 </span>
               )}
               {(showPriceChange || showPercentChange) && (
-                <span style={{ color: changeColor }} data-testid="ohlc-change">
+                <span className="ohlc-metric-chip" style={{ color: changeColor }} data-testid="ohlc-change">
                   {showPriceChange && `${changePrefix}${fmt(activeReadout.change)}`}
                   {showPriceChange && showPercentChange && ' '}
                   {showPercentChange && `(${pctPrefix}${activeReadout.changePercent.toFixed(2)}%)`}
@@ -431,7 +429,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
               style={{
                 fontSize: 11,
                 color: 'var(--text-secondary)',
-                fontFamily: 'var(--font-mono)',
+                fontFamily: 'var(--font-ui)',
               }}
               data-testid="ohlc-no-data-label"
             >
@@ -457,6 +455,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
             <span
               className="chart-volume-chip"
               data-testid="chart-volume-chip"
+              data-degraded={isVolumeDegraded ? 'true' : undefined}
               title={volumeTooltip}
             >
               <span className="chart-vol-label">Vol</span>

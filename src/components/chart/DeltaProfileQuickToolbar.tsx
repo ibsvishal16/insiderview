@@ -4,6 +4,7 @@ import { useAppStore } from '../../store/useAppStore';
 
 export interface DeltaProfileQuickToolbarProps {
   target: 'adp' | 'frdp';
+  onSwitchTool?: (newTool: 'frvp' | 'avp') => void;
   onOpenSettings: () => void;
   onDelete: () => void;
   onClose: () => void;
@@ -16,6 +17,7 @@ const TITLE_MAP: Record<'adp' | 'frdp', string> = {
 
 export const DeltaProfileQuickToolbar: React.FC<DeltaProfileQuickToolbarProps> = ({
   target,
+  onSwitchTool,
   onOpenSettings,
   onDelete,
   onClose,
@@ -114,6 +116,58 @@ export const DeltaProfileQuickToolbar: React.FC<DeltaProfileQuickToolbarProps> =
       >
         {TITLE_MAP[target]}
       </span>
+
+      {/* 1-Click Profile Mode Toggle */}
+      <div
+        data-testid="delta-profile-mode-group"
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 2,
+          background: 'rgba(255, 255, 255, 0.08)',
+          borderRadius: 4,
+          padding: 2,
+          marginLeft: 4,
+        }}
+      >
+        <button
+          type="button"
+          data-testid="delta-profile-mode-vol"
+          title="Switch to Volume Profile"
+          onClick={() => {
+            onSwitchTool?.(target === 'frdp' ? 'frvp' : 'avp');
+          }}
+          style={{
+            background: 'transparent',
+            color: '#848E9C',
+            border: 'none',
+            borderRadius: 3,
+            padding: '2px 6px',
+            fontSize: '10px',
+            fontWeight: 600,
+            cursor: 'pointer',
+          }}
+        >
+          VOL
+        </button>
+        <button
+          type="button"
+          data-testid="delta-profile-mode-delta"
+          title="Active Delta Profile"
+          style={{
+            background: '#F23645',
+            color: '#FFFFFF',
+            border: 'none',
+            borderRadius: 3,
+            padding: '2px 6px',
+            fontSize: '10px',
+            fontWeight: 600,
+            cursor: 'default',
+          }}
+        >
+          DELTA
+        </button>
+      </div>
 
       <button
         type="button"

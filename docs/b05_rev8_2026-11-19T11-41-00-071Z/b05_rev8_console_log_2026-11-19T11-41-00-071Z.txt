@@ -1,0 +1,9 @@
+[2026-11-19T11:41:00.075Z] ================================================================
+[2026-11-19T11:41:00.076Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK (REV 6)
+[2026-11-19T11:41:00.076Z] ================================================================
+[2026-11-19T11:41:00.077Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 logical cores), 15.73 GB RAM
+[2026-11-19T11:41:00.077Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T11:41:00.078Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T11:41:00.078Z] Spawning native Electron binary...
+[2026-11-19T11:41:00.097Z] Electron Main spawned with PID: 27004
+[2026-11-19T11:41:00.097Z] Connecting to CDP at http://127.0.0.1:9225/json...

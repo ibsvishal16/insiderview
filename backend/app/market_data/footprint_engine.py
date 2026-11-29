@@ -26,6 +26,8 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
+from app.market_data.http_pool import borrowed_http_client
+
 from app.db import (
     FootprintCandleStatusInput,
     FootprintClusterInput,
@@ -36,6 +38,8 @@ from app.market_data.coindcx_candles import normalize_timestamp_ms
 from app.market_data.trade_processor import NormalizedTradeEvent, ProductTypeLiteral
 
 AggressorSideLiteral = Literal["ASK", "BID", "UNCLASSIFIED"]
+SUPPORTED_FOOTPRINT_PRODUCT_TYPES = ("SPOT", "FUTURES", "STOCK", "OPTIONS", "INDEX")
+SUPPORTED_FOOTPRINT_PROVIDERS = ("COINDCX", "BINANCE", "FYERS")
 
 COINDCX_SPOT_RECENT_TRADES_URL = "https://public.coindcx.com/market_data/trade_history"
 COINDCX_FUTURES_RECENT_TRADES_URL = (
@@ -302,8 +306,8 @@ class FootprintAggregatorEngine:
         capture_started_ms: int | None = None,
     ) -> FootprintSeriesState:
         """Initialize or retrieve a series tracker with validated instrument & tick size."""
-        if product_type not in ("SPOT", "FUTURES"):
-            raise ValueError(f"Footprint engine supports executed SPOT/FUTURES trades only, got {product_type}")
+        if product_type not in SUPPORTED_FOOTPRINT_PRODUCT_TYPES:
+            raise ValueError(f"Footprint engine supports executed Spot/Futures/Equity trades only, got {product_type}")
         if not is_valid_timeframe(timeframe):
             raise ValueError(f"Unsupported timeframe: {timeframe}")
         if not math.isfinite(tick_size) or tick_size <= 0:
@@ -312,6 +316,8 @@ class FootprintAggregatorEngine:
         key = (instrument_id.upper(), timeframe)
         existing = self._series.get(key)
         if existing is not None:
+            if capture_started_ms is not None:
+                existing.capture_started_ms = capture_started_ms
             self._series.move_to_end(key)
             return existing
 
@@ -343,9 +349,9 @@ class FootprintAggregatorEngine:
         force_missing_data: bool = False,
     ) -> list[FootprintUpdateResult]:
         """Aggregate a single validated trade into every registered timeframe for its instrument."""
-        if trade.product_type not in ("SPOT", "FUTURES"):
+        if trade.product_type not in SUPPORTED_FOOTPRINT_PRODUCT_TYPES:
             return []
-        if trade.provider.upper() != "COINDCX":
+        if trade.provider.upper() not in SUPPORTED_FOOTPRINT_PROVIDERS:
             return []
         if (
             not math.isfinite(trade.price)
@@ -385,7 +391,10 @@ class FootprintAggregatorEngine:
                 for prev_open, prev_bucket in state.buckets.items():
                     if prev_open < bucket_open_ms and not prev_bucket.is_complete:
                         prev_bucket.is_complete = True
-                        if prev_bucket.has_missing_data:
+                        if prev_bucket.completeness_status == "DEGRADED_LOCAL_OVERFLOW":
+                            # Retain DEGRADED_LOCAL_OVERFLOW explicitly across rollover!
+                            pass
+                        elif prev_bucket.has_missing_data:
                             prev_bucket.completeness_status = "PARTIAL_RECONNECT_GAP"
                         elif (
                             prev_bucket.capture_start_ms is not None
@@ -400,7 +409,7 @@ class FootprintAggregatorEngine:
                         finalized_candles.append(prev_bucket.to_dict())
 
             bucket = state.buckets.get(bucket_open_ms)
-            default_prov = provenance_override or f"COINDCX_{state.product_type}_LIVE_WS"
+            default_prov = provenance_override or f"{state.provider}_{state.product_type}_LIVE_WS"
             if bucket is None:
                 started_during_candle = state.capture_started_ms > bucket_open_ms + 1_000
                 has_missing = force_missing_data or started_during_candle
@@ -435,7 +444,10 @@ class FootprintAggregatorEngine:
                 while len(state.buckets) > self.max_candles_per_series:
                     state.buckets.popitem(last=False)
             else:
-                if (
+                if bucket.completeness_status == "DEGRADED_LOCAL_OVERFLOW":
+                    # Cannot silently revert to complete!
+                    bucket.has_missing_data = True
+                elif (
                     bucket.provenance == "COINDCX_RECENT_REST_BACKFILL"
                     and default_prov.endswith("_LIVE_WS")
                 ):
@@ -507,9 +519,76 @@ class FootprintAggregatorEngine:
                     affected.append(bucket.to_dict())
         return affected
 
+    def mark_local_overflow(
+        self,
+        instrument_id: str,
+        timestamp_ms: int | None = None,
+        timeframe: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Degrade footprint bucket(s) corresponding to a dropped local trade.
+
+        Guarantees:
+        - Maps timestamp_ms to exact candle bucket across all registered timeframes for the instrument.
+        - Sets has_missing_data = True and completeness_status = 'DEGRADED_LOCAL_OVERFLOW'.
+        - Preserves existing lifecycle: if already closed (is_complete == True), it remains closed.
+        - Supports retroactive degradation of closed buckets.
+        - Cannot revert to complete upon subsequent trade arrivals.
+        - Marks bucket and its clusters dirty for SQLite persistence.
+        - Returns list of modified footprint bucket dictionaries.
+        """
+        inst_upper = instrument_id.strip().upper()
+        if timestamp_ms is None or timestamp_ms <= 0 or not math.isfinite(timestamp_ms):
+            # Exact event-time bucket identification is impossible.
+            # Do not invent an affected bucket or arbitrarily degrade unrelated candles.
+            return []
+
+        affected: list[dict[str, Any]] = []
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+        for (s_inst, s_tf), state in self._series.items():
+            if s_inst != inst_upper:
+                continue
+            if timeframe is not None and s_tf != timeframe:
+                continue
+
+            target_open_ms = compute_utc_bucket_start_ms(timestamp_ms, s_tf)
+
+            bucket = state.buckets.get(target_open_ms)
+            if bucket is None:
+                b_end = compute_utc_bucket_end_ms(target_open_ms, s_tf)
+                bucket = FootprintCandleBucket(
+                    instrument_id=state.instrument_id,
+                    symbol=state.symbol,
+                    provider=state.provider,
+                    product_type=state.product_type,
+                    timeframe=state.timeframe,
+                    candle_open_ms=target_open_ms,
+                    tick_size=state.tick_size,
+                    provenance=f"{state.provider}_{state.product_type}_LIVE_WS",
+                    completeness_status="DEGRADED_LOCAL_OVERFLOW",
+                    capture_start_ms=target_open_ms,
+                    last_trade_ms=target_open_ms,
+                    is_complete=bool(b_end <= now_ms),
+                    has_missing_data=True,
+                    updated_at_ms=now_ms,
+                )
+                state.buckets[target_open_ms] = bucket
+                sorted_items = sorted(state.buckets.items(), key=lambda kv: kv[0])
+                state.buckets = OrderedDict(sorted_items)
+            else:
+                bucket.has_missing_data = True
+                bucket.completeness_status = "DEGRADED_LOCAL_OVERFLOW"
+                bucket.updated_at_ms = now_ms
+
+            self._mark_bucket_dirty(bucket)
+            for lv in bucket.levels.values():
+                self._mark_cluster_dirty(bucket, lv)
+            affected.append(bucket.to_dict())
+
+        return affected
+
     def get_candles(
         self,
-        *,
         instrument_id: str,
         timeframe: str,
         start_time_ms: int | None = None,
@@ -545,6 +624,21 @@ class FootprintAggregatorEngine:
         self._dirty_clusters.clear()
         self._dirty_statuses.clear()
         return clusters, statuses
+
+    def requeue_dirty_batches(
+        self,
+        clusters: list[FootprintClusterInput],
+        statuses: list[FootprintCandleStatusInput],
+    ) -> None:
+        """Restore unpersisted clusters & statuses upon database write failure to prevent lost degradation."""
+        for c in clusters:
+            key = (c.instrument_id, c.timeframe, c.candle_open_ms, c.price_level)
+            if key not in self._dirty_clusters:
+                self._dirty_clusters[key] = c
+        for s in statuses:
+            key = (s.instrument_id, s.timeframe, s.candle_open_ms)
+            if key not in self._dirty_statuses:
+                self._dirty_statuses[key] = s
 
     def pending_dirty_count(self) -> int:
         return len(self._dirty_clusters) + len(self._dirty_statuses)
@@ -707,9 +801,7 @@ async def fetch_coindcx_recent_trades(
     """Fetch only genuinely available recent executed trades from CoinDCX Spot or Futures REST."""
     if product_type not in ("SPOT", "FUTURES"):
         return []
-    own_client = client is None
-    http = client or httpx.AsyncClient(timeout=10.0)
-    try:
+    async with borrowed_http_client(client, timeout_sec=10.0) as http:
         if product_type == "SPOT":
             resp = await http.get(
                 COINDCX_SPOT_RECENT_TRADES_URL,
@@ -728,6 +820,3 @@ async def fetch_coindcx_recent_trades(
             provider_pair=provider_pair,
             product_type=product_type,
         )
-    finally:
-        if own_client:
-            await http.aclose()

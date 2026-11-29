@@ -20,6 +20,7 @@ from pydantic import BaseModel, ValidationError
 
 from app.db import CandleInput
 from app.diagnostics import log_event
+from app.market_data.http_pool import acquire_http_client
 from app.market_data.aggregator import (
     TIMEFRAME_DURATION_MS,
     DetectedGap,
@@ -47,7 +48,7 @@ class CandleCoverageMetadata(BaseModel):
     instrumentId: str
     symbol: str
     provider: str
-    productType: Literal["SPOT", "FUTURES", "FOREX", "STOCK", "INDEX"]
+    productType: Literal["SPOT", "FUTURES", "FOREX", "STOCK", "INDEX", "OPTIONS"]
     timeframe: str
     isAggregated: bool
     sourceTimeframe: str
@@ -239,8 +240,7 @@ class CoinDCXSpotCandleAdapter:
         limit: int = 500,
         client: httpx.AsyncClient | None = None,
     ) -> list[CandleInput]:
-        own_client = client is None
-        http = client or httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SEC)
+        http, own_client = acquire_http_client(client, timeout_sec=DEFAULT_TIMEOUT_SEC)
         safe_limit = max(1, min(MAX_SPOT_LIMIT, int(limit)))
 
         params: dict[str, Any] = {
@@ -277,8 +277,7 @@ class CoinDCXSpotCandleAdapter:
         client: httpx.AsyncClient | None = None,
     ) -> tuple[list[CandleInput], list[DetectedGap]]:
         """Fetch historical Spot candles with bounded pagination and failure gap recording."""
-        own_client = client is None
-        http = client or httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SEC)
+        http, own_client = acquire_http_client(client, timeout_sec=DEFAULT_TIMEOUT_SEC)
         step_ms = get_timeframe_duration_ms(timeframe)
         deduped: dict[int, CandleInput] = {}
         failed_gaps: list[DetectedGap] = []
@@ -453,8 +452,7 @@ class CoinDCXFuturesCandleAdapter:
         to_sec: int,
         client: httpx.AsyncClient | None = None,
     ) -> list[CandleInput]:
-        own_client = client is None
-        http = client or httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SEC)
+        http, own_client = acquire_http_client(client, timeout_sec=DEFAULT_TIMEOUT_SEC)
         params: dict[str, Any] = {
             "pair": pair,
             "from": int(from_sec),
@@ -488,8 +486,7 @@ class CoinDCXFuturesCandleAdapter:
         client: httpx.AsyncClient | None = None,
     ) -> tuple[list[CandleInput], list[DetectedGap]]:
         """Fetch historical Futures candles across bounded [from, to] epoch-second windows."""
-        own_client = client is None
-        http = client or httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SEC)
+        http, own_client = acquire_http_client(client, timeout_sec=DEFAULT_TIMEOUT_SEC)
         step_ms = get_timeframe_duration_ms(timeframe)
         window_span_ms = MAX_FUTURES_LIMIT * step_ms
 

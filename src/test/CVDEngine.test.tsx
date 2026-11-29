@@ -305,4 +305,72 @@ describe('Cumulative Volume Delta (CVD) Engine & Auto-Divergence Detector', () =
       expect(Number.isNaN(pt.value)).toBe(false);
     }
   });
+
+  it('builds consistent OHLC cvdCandles with session resets', () => {
+    const day0Ms = Date.UTC(2026, 10, 26, 23, 0, 0);
+    const day1Ms = Date.UTC(2026, 10, 27, 0, 0, 0);
+    const mk = (openTimeMs: number, open: number, high: number, low: number, close: number, volume: number): CanonicalCandle => ({
+      symbol: 'BTCUSDT',
+      timeframe: '1h',
+      source: 'TEST',
+      ingestedAt: '2026-11-26T00:00:00Z',
+      isComplete: true,
+      openTimeMs,
+      open,
+      high,
+      low,
+      close,
+      volume,
+    });
+
+    const candles: CanonicalCandle[] = [
+      mk(day0Ms, 100, 106, 98, 104, 1000),
+      mk(day1Ms, 104, 105, 95, 97, 800),
+      mk(day1Ms + 3600000, 97, 103, 96, 101, 500),
+    ];
+
+    const res = computeCVD(candles, undefined, { resetOnSession: true });
+    expect(res.cvdCandles).toHaveLength(3);
+    res.cvdCandles.forEach((bar, i) => {
+      expect(bar.close).toBeCloseTo(res.cvdLine[i].value, 6);
+      expect(bar.low).toBeLessThanOrEqual(Math.min(bar.open, bar.close));
+      expect(bar.high).toBeGreaterThanOrEqual(Math.max(bar.open, bar.close));
+    });
+    // Day 0 opens at 0; Day 1 resets running CVD to 0 before delta; bar 2 opens at bar 1 close
+    expect(res.cvdCandles[0].open).toBe(0);
+    expect(res.cvdCandles[1].open).toBe(0);
+    expect(res.cvdCandles[2].open).toBeCloseTo(res.cvdCandles[1].close, 6);
+  });
+
+  it('outputs candlestick series and custom colors when computeIndicatorSeries uses plotType candles', () => {
+    const baseMs = Date.UTC(2026, 10, 26, 10, 0, 0);
+    const candles: CanonicalCandle[] = [
+      makeCandle(baseMs, 100, 108, 99, 106, 1000),
+      makeCandle(baseMs + 3600000, 106, 107, 98, 100, 900),
+    ];
+
+    const config: IndicatorConfig = {
+      id: 'cvd_candles',
+      typeId: 'cvd',
+      name: 'Cumulative Volume Delta (CVD)',
+      color: '#00BCD4',
+      upColor: '#11AA77',
+      downColor: '#EE3344',
+      lineWidth: 2,
+      plotType: 'candles',
+      enabled: true,
+      params: { resetSession: 1, detectDivergence: 0, lookback: 5 },
+    };
+
+    const computed = computeIndicatorSeries(candles, config);
+    expect(computed).not.toBeNull();
+    expect(computed?.pane).toBe('oscillator');
+    expect(computed?.label).toContain('CVD Candles');
+    expect(computed?.lines.map((l) => l.key)).toEqual(['zero']);
+    expect(computed?.candles).toHaveLength(1);
+    expect(computed?.candles?.[0].key).toBe('main');
+    expect(computed?.candles?.[0].upColor).toBe('#11AA77');
+    expect(computed?.candles?.[0].downColor).toBe('#EE3344');
+    expect(computed?.candles?.[0].data).toHaveLength(2);
+  });
 });

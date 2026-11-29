@@ -12,6 +12,7 @@ import time
 from typing import Any
 import httpx
 
+from app.market_data.http_pool import borrowed_http_client
 from app.market_data.options.adapters.base import BaseOptionsAdapter
 from app.market_data.options.calculator import (
     calculate_call_wall,
@@ -77,7 +78,7 @@ class DeltaOptionsAdapter(BaseOptionsAdapter):
 
         # 1. Fetch live Delta India options tickers
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+            async with borrowed_http_client(timeout_sec=self.timeout_sec) as client:
                 res = await client.get(
                     f"{self.BASE_URL}/tickers",
                     params={"contract_types": "call_options,put_options"},

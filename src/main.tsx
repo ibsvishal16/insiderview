@@ -5,6 +5,7 @@ import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { useAppStore } from './store/useAppStore';
 import { initRendererFrameCap } from './utils/frameRateLimiter';
 import './styles/globals.css';
+import './styles/aura.css';
 
 if (typeof window !== 'undefined') {
   (window as any).useAppStore = useAppStore;

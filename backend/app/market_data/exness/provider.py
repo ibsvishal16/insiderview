@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import httpx
 
@@ -13,6 +13,9 @@ from app.market_data.exness.discovery import ExnessInstrumentDiscovery
 from app.market_data.exness.live import ExnessLiveMarketData
 from app.market_data.exness.normalizer import EXNESS_VOLUME_UNAVAILABLE_UNIT
 
+if TYPE_CHECKING:
+    from app.market_data.byte_budget import AggregateByteBudgetManager
+
 
 class ExnessProvider:
     """Isolated coordinator for direct Exness Forex market data integration."""
@@ -20,8 +23,10 @@ class ExnessProvider:
     def __init__(
         self,
         config: ExnessConfig | None = None,
+        byte_budget: AggregateByteBudgetManager | None = None,
     ) -> None:
         self.config = config or ExnessConfig()
+        self.byte_budget = byte_budget
         self.auth_service = ExnessAuthenticationService(self.config)
         self.discovery = ExnessInstrumentDiscovery(
             config=self.config,
@@ -34,6 +39,8 @@ class ExnessProvider:
         self.live_market_data = ExnessLiveMarketData(
             config=self.config,
             auth_service=self.auth_service,
+            byte_budget=self.byte_budget,
+            discovery_service=self.discovery,
         )
 
     def get_provider_status(self) -> dict[str, Any]:
@@ -81,6 +88,18 @@ class ExnessProvider:
         old_on_quote = getattr(old_live, "on_quote_callback", None) if old_live else None
         old_on_candle = getattr(old_live, "on_candle_callback", None) if old_live else None
         old_on_state = getattr(old_live, "on_state_change_callback", None) if old_live else None
+        old_on_overflow = getattr(old_live, "on_overflow_callback", None) if old_live else None
+        old_on_stale = getattr(old_live, "on_stale_callback", None) if old_live else None
+        old_byte_budget = getattr(old_live, "byte_budget", None) if old_live else self.byte_budget
+        old_subs = dict(getattr(old_live, "_active_subscriptions", {})) if old_live else {}
+        old_forming = dict(getattr(old_live, "_forming_bars", {})) if old_live else {}
+
+        if old_live is not None and getattr(old_live, "_is_running", False):
+            try:
+                import asyncio
+                asyncio.create_task(old_live.stop())
+            except Exception:
+                pass
 
         self.config = new_config
         self.auth_service = ExnessAuthenticationService(self.config)
@@ -98,7 +117,15 @@ class ExnessProvider:
             on_quote_callback=old_on_quote,
             on_candle_callback=old_on_candle,
             on_state_change_callback=old_on_state,
+            on_overflow_callback=old_on_overflow,
+            on_stale_callback=old_on_stale,
+            byte_budget=old_byte_budget,
+            discovery_service=self.discovery,
         )
+        if old_subs:
+            self.live_market_data._active_subscriptions = old_subs
+        if old_forming:
+            self.live_market_data._forming_bars = old_forming
 
     async def test_connection(
         self,

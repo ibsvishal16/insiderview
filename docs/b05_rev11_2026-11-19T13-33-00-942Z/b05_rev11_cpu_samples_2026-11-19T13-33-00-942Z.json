@@ -1,0 +1,865 @@
+{
+  "cpuSummary": {
+    "peakSampledCpuPct": 37.54,
+    "meanSampledCpuPct": 28.75,
+    "finalSampleCpuPct": 34.06,
+    "wholeRunEffectiveCpuPct": 26.35,
+    "peakNormalizedHostCpuPct": 2.35,
+    "meanNormalizedHostCpuPct": 1.8,
+    "wholeRunNormalizedHostCpuPct": 1.65,
+    "totalBenchmarkCpuSeconds": 15.81,
+    "liveConsumedCpuSeconds": 15.81,
+    "cumulativeExitedCpuSeconds": 0,
+    "elapsedSeconds": 60,
+    "logicalCores": 16
+  },
+  "timelineSnapshots": [
+    {
+      "timeMs": 1795095188659,
+      "elapsedSec": 5,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 118.8,
+          "privateBytesMB": 86.45,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.984375
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 176.03,
+          "privateBytesMB": 132.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 2.046875
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 75.96,
+          "privateBytesMB": 55.89,
+          "cpuPercent": 0,
+          "cpuSeconds": 1.75
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 49.89,
+          "privateBytesMB": 13.34,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.72,
+          "privateBytesMB": 1.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.22,
+          "privateBytesMB": 0.79,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 223.46,
+          "privateBytesMB": 200.3,
+          "cpuPercent": 0,
+          "cpuSeconds": 1.328125
+        }
+      ],
+      "totalWsMB": 656.08,
+      "totalPbMB": 490.17,
+      "totalCpuPct": 0,
+      "normalizedHostCpuPct": 0,
+      "peakSampledWorkingSetMB": 656.08
+    },
+    {
+      "timeMs": 1795095193672,
+      "elapsedSec": 10,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 117.89,
+          "privateBytesMB": 85.02,
+          "cpuPercent": 3.12,
+          "cpuSeconds": 1.140625
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 200.21,
+          "privateBytesMB": 146.79,
+          "cpuPercent": 24.31,
+          "cpuSeconds": 3.265625
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 76.11,
+          "privateBytesMB": 56.14,
+          "cpuPercent": 1.87,
+          "cpuSeconds": 1.84375
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 50.01,
+          "privateBytesMB": 13.43,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.72,
+          "privateBytesMB": 1.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.22,
+          "privateBytesMB": 0.79,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 200.08,
+          "privateBytesMB": 176.29,
+          "cpuPercent": 6.23,
+          "cpuSeconds": 1.640625
+        }
+      ],
+      "totalWsMB": 656.24,
+      "totalPbMB": 479.66,
+      "totalCpuPct": 35.53,
+      "normalizedHostCpuPct": 2.22,
+      "peakSampledWorkingSetMB": 656.24
+    },
+    {
+      "timeMs": 1795095198666,
+      "elapsedSec": 15,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 118.36,
+          "privateBytesMB": 85.42,
+          "cpuPercent": 1.56,
+          "cpuSeconds": 1.21875
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 204.47,
+          "privateBytesMB": 182.43,
+          "cpuPercent": 27.53,
+          "cpuSeconds": 4.640625
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 76.21,
+          "privateBytesMB": 56.14,
+          "cpuPercent": 2.19,
+          "cpuSeconds": 1.953125
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 50.01,
+          "privateBytesMB": 13.43,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.72,
+          "privateBytesMB": 1.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.22,
+          "privateBytesMB": 0.79,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 180.59,
+          "privateBytesMB": 156.58,
+          "cpuPercent": 6.26,
+          "cpuSeconds": 1.953125
+        }
+      ],
+      "totalWsMB": 641.58,
+      "totalPbMB": 495.99,
+      "totalCpuPct": 37.54,
+      "normalizedHostCpuPct": 2.35,
+      "peakSampledWorkingSetMB": 656.24
+    },
+    {
+      "timeMs": 1795095203666,
+      "elapsedSec": 20,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 118.3,
+          "privateBytesMB": 85.29,
+          "cpuPercent": 1.25,
+          "cpuSeconds": 1.28125
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 217.83,
+          "privateBytesMB": 184.24,
+          "cpuPercent": 24.38,
+          "cpuSeconds": 5.859375
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 76.45,
+          "privateBytesMB": 56.39,
+          "cpuPercent": 0.63,
+          "cpuSeconds": 1.984375
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 50.01,
+          "privateBytesMB": 13.43,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.72,
+          "privateBytesMB": 1.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.22,
+          "privateBytesMB": 0.79,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 179.69,
+          "privateBytesMB": 155.61,
+          "cpuPercent": 7.19,
+          "cpuSeconds": 2.3125
+        }
+      ],
+      "totalWsMB": 654.22,
+      "totalPbMB": 496.95,
+      "totalCpuPct": 33.45,
+      "normalizedHostCpuPct": 2.09,
+      "peakSampledWorkingSetMB": 656.24
+    },
+    {
+      "timeMs": 1795095208669,
+      "elapsedSec": 25,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 118.93,
+          "privateBytesMB": 86.08,
+          "cpuPercent": 0.94,
+          "cpuSeconds": 1.328125
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 233.25,
+          "privateBytesMB": 189.7,
+          "cpuPercent": 22.49,
+          "cpuSeconds": 6.984375
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 76.79,
+          "privateBytesMB": 56.91,
+          "cpuPercent": 1.25,
+          "cpuSeconds": 2.046875
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 50.01,
+          "privateBytesMB": 13.43,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.72,
+          "privateBytesMB": 1.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.22,
+          "privateBytesMB": 0.79,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 178.73,
+          "privateBytesMB": 154.65,
+          "cpuPercent": 3.44,
+          "cpuSeconds": 2.484375
+        }
+      ],
+      "totalWsMB": 669.65,
+      "totalPbMB": 502.76,
+      "totalCpuPct": 28.12,
+      "normalizedHostCpuPct": 1.76,
+      "peakSampledWorkingSetMB": 669.65
+    },
+    {
+      "timeMs": 1795095213661,
+      "elapsedSec": 30,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 118.31,
+          "privateBytesMB": 85.36,
+          "cpuPercent": 1.88,
+          "cpuSeconds": 1.421875
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 235.1,
+          "privateBytesMB": 187.13,
+          "cpuPercent": 18.78,
+          "cpuSeconds": 7.921875
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.08,
+          "privateBytesMB": 56.91,
+          "cpuPercent": 0.94,
+          "cpuSeconds": 2.09375
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 50,
+          "privateBytesMB": 13.43,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.7,
+          "privateBytesMB": 1.16,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.19,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 178.77,
+          "privateBytesMB": 154.69,
+          "cpuPercent": 4.7,
+          "cpuSeconds": 2.71875
+        }
+      ],
+      "totalWsMB": 671.15,
+      "totalPbMB": 499.41,
+      "totalCpuPct": 26.3,
+      "normalizedHostCpuPct": 1.64,
+      "peakSampledWorkingSetMB": 671.15
+    },
+    {
+      "timeMs": 1795095218656,
+      "elapsedSec": 35,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 119.02,
+          "privateBytesMB": 85.96,
+          "cpuPercent": 2.19,
+          "cpuSeconds": 1.53125
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 237.27,
+          "privateBytesMB": 189.19,
+          "cpuPercent": 23.46,
+          "cpuSeconds": 9.09375
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.09,
+          "privateBytesMB": 56.91,
+          "cpuPercent": 1.88,
+          "cpuSeconds": 2.1875
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 50,
+          "privateBytesMB": 13.43,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.7,
+          "privateBytesMB": 1.16,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.19,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 179.56,
+          "privateBytesMB": 155.73,
+          "cpuPercent": 6.26,
+          "cpuSeconds": 3.03125
+        }
+      ],
+      "totalWsMB": 674.83,
+      "totalPbMB": 503.11,
+      "totalCpuPct": 33.79,
+      "normalizedHostCpuPct": 2.11,
+      "peakSampledWorkingSetMB": 674.83
+    },
+    {
+      "timeMs": 1795095223656,
+      "elapsedSec": 40,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 118.91,
+          "privateBytesMB": 85.79,
+          "cpuPercent": 0,
+          "cpuSeconds": 1.53125
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 236.43,
+          "privateBytesMB": 188.1,
+          "cpuPercent": 21.25,
+          "cpuSeconds": 10.15625
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.11,
+          "privateBytesMB": 56.91,
+          "cpuPercent": 0.63,
+          "cpuSeconds": 2.21875
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 50,
+          "privateBytesMB": 13.43,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.7,
+          "privateBytesMB": 1.16,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.19,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 179.36,
+          "privateBytesMB": 155.49,
+          "cpuPercent": 5.31,
+          "cpuSeconds": 3.296875
+        }
+      ],
+      "totalWsMB": 673.7,
+      "totalPbMB": 501.61,
+      "totalCpuPct": 27.19,
+      "normalizedHostCpuPct": 1.7,
+      "peakSampledWorkingSetMB": 674.83
+    },
+    {
+      "timeMs": 1795095228656,
+      "elapsedSec": 45,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 118.71,
+          "privateBytesMB": 85.6,
+          "cpuPercent": 0.63,
+          "cpuSeconds": 1.5625
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 241.02,
+          "privateBytesMB": 193.11,
+          "cpuPercent": 20,
+          "cpuSeconds": 11.15625
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.13,
+          "privateBytesMB": 56.91,
+          "cpuPercent": 1.25,
+          "cpuSeconds": 2.28125
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 50,
+          "privateBytesMB": 13.43,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.7,
+          "privateBytesMB": 1.16,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.19,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 179.27,
+          "privateBytesMB": 155.18,
+          "cpuPercent": 3.75,
+          "cpuSeconds": 3.484375
+        }
+      ],
+      "totalWsMB": 678.02,
+      "totalPbMB": 506.12,
+      "totalCpuPct": 25.63,
+      "normalizedHostCpuPct": 1.6,
+      "peakSampledWorkingSetMB": 678.02
+    },
+    {
+      "timeMs": 1795095233662,
+      "elapsedSec": 50,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 119.04,
+          "privateBytesMB": 85.71,
+          "cpuPercent": 1.56,
+          "cpuSeconds": 1.640625
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 238.61,
+          "privateBytesMB": 190.08,
+          "cpuPercent": 24.97,
+          "cpuSeconds": 12.40625
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.32,
+          "privateBytesMB": 57.16,
+          "cpuPercent": 1.87,
+          "cpuSeconds": 2.375
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 50,
+          "privateBytesMB": 13.43,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.7,
+          "privateBytesMB": 1.16,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.19,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 179.25,
+          "privateBytesMB": 155.1,
+          "cpuPercent": 6.24,
+          "cpuSeconds": 3.796875
+        }
+      ],
+      "totalWsMB": 676.11,
+      "totalPbMB": 503.37,
+      "totalCpuPct": 34.64,
+      "normalizedHostCpuPct": 2.17,
+      "peakSampledWorkingSetMB": 678.02
+    },
+    {
+      "timeMs": 1795095238663,
+      "elapsedSec": 55,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 7,
+      "processes": [
+        {
+          "pid": 16668,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "workingSetMB": 119.56,
+          "privateBytesMB": 86.14,
+          "cpuPercent": 1.25,
+          "cpuSeconds": 1.703125
+        },
+        {
+          "pid": 3148,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "workingSetMB": 238.06,
+          "privateBytesMB": 189.66,
+          "cpuPercent": 25,
+          "cpuSeconds": 13.65625
+        },
+        {
+          "pid": 3460,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.59,
+          "privateBytesMB": 57.41,
+          "cpuPercent": 2.19,
+          "cpuSeconds": 2.484375
+        },
+        {
+          "pid": 5520,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "workingSetMB": 50,
+          "privateBytesMB": 13.43,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.078125
+        },
+        {
+          "pid": 5928,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "workingSetMB": 7.7,
+          "privateBytesMB": 1.16,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 8440,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.19,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 18252,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "workingSetMB": 179.2,
+          "privateBytesMB": 155.04,
+          "cpuPercent": 5.62,
+          "cpuSeconds": 4.078125
+        }
+      ],
+      "totalWsMB": 676.3,
+      "totalPbMB": 503.57,
+      "totalCpuPct": 34.06,
+      "normalizedHostCpuPct": 2.13,
+      "peakSampledWorkingSetMB": 678.02
+    }
+  ]
+}

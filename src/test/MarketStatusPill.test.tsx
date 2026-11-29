@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { OhlcHeader, formatMarketClosedTimestamp } from '../components/chart/OhlcHeader';
 import { useAppStore, DEFAULT_CHART_SETTINGS } from '../store/useAppStore';
@@ -185,5 +185,82 @@ describe('MarketStatusPill & OhlcHeader', () => {
 
     expect(screen.queryByTestId('chart-volume-chip')).toBeNull();
     expect(screen.queryByText(/Unavailable \(Forex OTC Quotes\)/i)).toBeNull();
+  });
+
+  it('marks FYERS NSE options & stocks closed outside 09:15-15:30 IST and Forex closed on weekends', async () => {
+    const { isMarketSessionOpen } = await import('../utils/marketHours');
+
+    // Friday 2026-11-27 18:54 IST (= 13:24 UTC) -> NSE closed, Forex open, Crypto open
+    const afterNseCloseMs = Date.UTC(2026, 10, 27, 13, 24, 0);
+    expect(
+      isMarketSessionOpen({
+        symbol: 'OPTSTKRELIANCE29-12-2026CE1350.00',
+        provider: 'FYERS',
+        instrumentId: 'OPTION:OPTSTKRELIANCE29-12-2026CE1350.00',
+        nowMs: afterNseCloseMs,
+      }),
+    ).toBe(false);
+    expect(
+      isMarketSessionOpen({
+        symbol: 'EURUSD',
+        provider: 'EXNESS_API',
+        instrumentId: 'EXNESS_API:FOREX:EURUSD',
+        assetCategory: 'FOREX',
+        nowMs: afterNseCloseMs,
+      }),
+    ).toBe(true);
+    expect(
+      isMarketSessionOpen({
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        assetCategory: 'CRYPTO',
+        nowMs: afterNseCloseMs,
+      }),
+    ).toBe(true);
+
+    // Friday 2026-11-27 11:00 IST (= 05:30 UTC) -> NSE open
+    const duringNseMs = Date.UTC(2026, 10, 27, 5, 30, 0);
+    expect(
+      isMarketSessionOpen({
+        symbol: 'OPTSTKRELIANCE29-12-2026CE1350.00',
+        provider: 'FYERS',
+        nowMs: duringNseMs,
+      }),
+    ).toBe(true);
+
+    // Saturday 2026-11-28 12:00 UTC -> Forex closed, NSE closed, Crypto open
+    const saturdayMs = Date.UTC(2026, 10, 28, 12, 0, 0);
+    expect(
+      isMarketSessionOpen({
+        symbol: 'EURUSD',
+        provider: 'EXNESS_API',
+        assetCategory: 'FOREX',
+        nowMs: saturdayMs,
+      }),
+    ).toBe(false);
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(afterNseCloseMs);
+      act(() => {
+        useAppStore.setState({ selectedInstrumentId: 'OPTION:OPTSTKRELIANCE29-12-2026CE1350.00' });
+      });
+      render(
+        <OhlcHeader
+          symbol="OPTSTKRELIANCE29-12-2026CE1350.00"
+          displayName="OPTSTKRELIANCE29-12-2026CE1350.00"
+          provider="FYERS"
+          timeframe="1m"
+          chartType="candlestick"
+          pricePrecision={2}
+        />,
+      );
+      const pill = screen.getByTestId('market-status-pill');
+      expect(pill).toHaveClass('closed');
+      expect(pill.getAttribute('title')).toMatch(/^Market is closed as on/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

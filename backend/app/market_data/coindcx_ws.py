@@ -15,6 +15,7 @@ Official Protocol Reference:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import time
@@ -24,6 +25,16 @@ from pydantic import BaseModel, Field
 import websockets
 
 from app.diagnostics import log_event
+from app.market_data.byte_budget import (
+    AggregateByteBudgetManager,
+    ByteReservationHandle,
+    StreamKey,
+)
+from app.market_data.subscription_scheduler import (
+    SubscriptionScheduler,
+    SubscriptionSchedulerConfig,
+    SubscriptionSchedulerMetrics,
+)
 from app.market_data.trade_processor import (
     LiveTradeProcessor,
     NormalizedTradeEvent,
@@ -43,6 +54,16 @@ COINDCX_FUTURES_SOCKETIO_WS_URL = (
 # Backward-compatible alias (Futures/legacy host).
 COINDCX_SOCKETIO_WS_URL = COINDCX_FUTURES_SOCKETIO_WS_URL
 
+# Rate-Limit & Connection Contracts (ISTS-3.3A)
+# Official documentation reference: https://docs.coindcx.com/
+# Verification Date: 2026-11-21
+# Official CoinDCX developer documentation does NOT publish a numeric WebSocket join/leave
+# message rate limit. The 10.0 msgs/sec threshold is a configurable LOCAL APPLICATION SAFETY CAP,
+# not an official CoinDCX provider limit. REST rate limits must NOT be conflated with WS join rates.
+COINDCX_LOCAL_SAFETY_CAP: float = 10.0
+COINDCX_MIN_SPACING_SEC: float = 0.05
+COINDCX_DOCS_VERIFICATION_DATE: str = "2026-11-21"
+
 StreamConnectionState = Literal[
     "DISCONNECTED",
     "CONNECTING",
@@ -50,6 +71,28 @@ StreamConnectionState = Literal[
     "RECONNECTING",
     "ERROR",
 ]
+
+
+@dataclass(frozen=True)
+class CoinDCXOverflowEvent:
+    """Out-of-band overflow incident event dispatched when an event is dropped or rejected."""
+
+    provider: str = "COINDCX"
+    product_type: str = "SPOT"  # or "FUTURES"
+    instrument_id: str | None = None
+    event_name: str = ""
+    dropped_timestamp_ms: int | None = None
+    receive_timestamp_ms: int = 0
+    queue_capacity: int = 500
+    queue_occupancy: int = 0
+    dropped_count: int = 1
+    reason: Literal[
+        "QUEUE_CAPACITY",
+        "BYTE_BUDGET_EXCEEDED",
+        "SYSTEM_QUEUE_CAPACITY",
+        "MAX_SUBSCRIPTIONS_EXCEEDED",
+    ] = "QUEUE_CAPACITY"
+    attribution_confidence: Literal["CONFIRMED", "UNKNOWN", "PARTIAL"] = "CONFIRMED"
 
 
 class ActiveSubscription(BaseModel):
@@ -80,9 +123,12 @@ class AdapterConnectionStatus(BaseModel):
     last_disconnect_ms: int | None = None
     last_error: str | None = None
     queue_size: int = 0
-    queue_max_size: int = 2000
+    queue_max_size: int = 500
     dropped_messages_count: int = 0
     stale_disconnects_count: int = 0
+    active_queues_count: int = 0
+    instrument_drop_counts: dict[str, int] = Field(default_factory=dict)
+    unattributed_drop_count: int = 0
 
 
 def parse_engineio_frame(raw_frame: str) -> tuple[str, Any]:
@@ -147,9 +193,13 @@ class CoinDCXBaseWebSocketAdapter:
         on_depth_callback: Callable[[ProductTypeLiteral, str, str, Any, int], Awaitable[None]] | None = None,
         on_state_change: Callable[[AdapterConnectionStatus], Awaitable[None]] | None = None,
         on_reconnected: Callable[[ProductTypeLiteral, list[ActiveSubscription], int | None, int], Awaitable[None]] | None = None,
+        on_overflow_callback: Callable[[CoinDCXOverflowEvent], Awaitable[None]] | None = None,
+        byte_budget: AggregateByteBudgetManager | None = None,
         ws_url: str = COINDCX_SOCKETIO_WS_URL,
         max_subscriptions: int = 32,
-        max_queue_size: int = 2000,
+        max_queue_size: int = 500,
+        max_system_queue_size: int = 100,
+        max_instrument_queues: int = 64,
         connect_timeout_sec: float = 10.0,
         base_reconnect_delay_sec: float = 1.0,
         max_reconnect_delay_sec: float = 30.0,
@@ -162,9 +212,13 @@ class CoinDCXBaseWebSocketAdapter:
         self.on_depth_callback = on_depth_callback
         self.on_state_change = on_state_change
         self.on_reconnected = on_reconnected
+        self.on_overflow_callback = on_overflow_callback
+        self.byte_budget: AggregateByteBudgetManager = byte_budget or AggregateByteBudgetManager()
         self.ws_url = ws_url
         self.max_subscriptions = max(1, max_subscriptions)
-        self.max_queue_size = max(32, max_queue_size)
+        self.max_instrument_queue_size = max(1, max_queue_size)
+        self.max_system_queue_size = max(1, min(max_queue_size, max_system_queue_size))
+        self.max_instrument_queues = max(1, max_instrument_queues)
         self.connect_timeout_sec = max(1.0, connect_timeout_sec)
         self.base_reconnect_delay_sec = max(0.05, base_reconnect_delay_sec)
         self.max_reconnect_delay_sec = max(self.base_reconnect_delay_sec, max_reconnect_delay_sec)
@@ -193,9 +247,44 @@ class CoinDCXBaseWebSocketAdapter:
         self._stop_event = asyncio.Event()
         self._runner_task: asyncio.Task[None] | None = None
         self._consumer_task: asyncio.Task[None] | None = None
-        self._raw_queue: asyncio.Queue[tuple[str, Any, int]] = asyncio.Queue(
-            maxsize=self.max_queue_size
+
+        # Bounded per-instrument and system queues
+        self._instrument_queues: dict[
+            str, asyncio.Queue[tuple[str, Any, int, ByteReservationHandle]]
+        ] = {}
+        self._system_queue: asyncio.Queue[
+            tuple[str, Any, int, ByteReservationHandle | None]
+        ] = asyncio.Queue(maxsize=self.max_system_queue_size)
+        self._instrument_drop_counts: dict[str, int] = {}
+        self._unattributed_drop_count: int = 0
+
+        # ISTS-3.3 / ISTS-3.3A: Bounded subscription replay pacing with local safety cap
+        self.application_message_rate_cap: float = COINDCX_LOCAL_SAFETY_CAP
+        self._connection_generation: int = 0
+        self._subscription_scheduler = SubscriptionScheduler(
+            config=SubscriptionSchedulerConfig(
+                provider="COINDCX",
+                product_type=self.product_type,
+                max_messages_per_second=self.application_message_rate_cap,
+                min_spacing_sec=COINDCX_MIN_SPACING_SEC,
+                max_burst=2,
+                max_queue_depth=1000,
+                reserved_control_headroom=1,
+            ),
+            send_callback=self._dispatch_subscription_frame,
         )
+
+    @property
+    def max_queue_size(self) -> int:
+        """Backward-compatible property returning the per-instrument queue capacity."""
+        return self.max_instrument_queue_size
+
+    @property
+    def _raw_queue(self) -> Any:
+        """Backward-compatible synthetic accessor for tests inspecting single queue depth."""
+        if len(self._instrument_queues) == 1:
+            return next(iter(self._instrument_queues.values()))
+        return self._system_queue
 
     def format_trade_channel(self, provider_pair: str) -> str:
         """Return the official CoinDCX trade channel name for this product."""
@@ -206,6 +295,10 @@ class CoinDCXBaseWebSocketAdapter:
         return None
 
     def get_status(self) -> AdapterConnectionStatus:
+        total_qsize = (
+            sum(q.qsize() for q in self._instrument_queues.values())
+            + self._system_queue.qsize()
+        )
         return AdapterConnectionStatus(
             product_type=self.product_type,
             state=self._state,
@@ -219,10 +312,13 @@ class CoinDCXBaseWebSocketAdapter:
             last_pong_at=self._last_pong_at,
             last_disconnect_ms=self._last_disconnect_ms,
             last_error=self._last_error,
-            queue_size=self._raw_queue.qsize(),
-            queue_max_size=self.max_queue_size,
+            queue_size=total_qsize,
+            queue_max_size=self.max_instrument_queue_size,
             dropped_messages_count=self._dropped_messages_count,
             stale_disconnects_count=self._stale_disconnects_count,
+            active_queues_count=len(self._instrument_queues),
+            instrument_drop_counts=dict(self._instrument_drop_counts),
+            unattributed_drop_count=self._unattributed_drop_count,
         )
 
     async def _set_state(
@@ -280,6 +376,14 @@ class CoinDCXBaseWebSocketAdapter:
                 oldest_id = next(iter(self._subscriptions.keys()))
                 await self._unsubscribe_unlocked(oldest_id)
 
+            if (
+                instrument_id not in self._instrument_queues
+                and len(self._instrument_queues) >= self.max_instrument_queues
+            ):
+                raise ValueError(
+                    f"Maximum active instrument queues limit ({self.max_instrument_queues}) reached on {self.product_type}"
+                )
+
             sub = ActiveSubscription(
                 instrument_id=instrument_id,
                 symbol=symbol.strip().upper(),
@@ -293,9 +397,17 @@ class CoinDCXBaseWebSocketAdapter:
             self._subscriptions[instrument_id] = sub
             self._pair_to_sub[clean_pair.upper()] = sub
 
+            if instrument_id not in self._instrument_queues:
+                self._instrument_queues[instrument_id] = asyncio.Queue(
+                    maxsize=self.max_instrument_queue_size
+                )
+            if instrument_id not in self._instrument_drop_counts:
+                self._instrument_drop_counts[instrument_id] = 0
+
             # Ensure connection worker is running when at least 1 active subscription exists
             if self._runner_task is None or self._runner_task.done():
                 self._stop_event.clear()
+                self._subscription_scheduler.start()
                 self._consumer_task = asyncio.create_task(self._consume_queue_loop())
                 self._runner_task = asyncio.create_task(self._connection_loop())
             elif not already_present and self._state == "CONNECTED" and self._ws is not None:
@@ -319,12 +431,25 @@ class CoinDCXBaseWebSocketAdapter:
             return False
         self._pair_to_sub.pop(sub.provider_pair.upper(), None)
         self.trade_processor.reset_instrument_state(instrument_id)
+
+        # Drain queue and release active reservations
+        q = self._instrument_queues.pop(instrument_id, None)
+        if q is not None:
+            while not q.empty():
+                try:
+                    _, _, _, handle = q.get_nowait()
+                    if handle is not None:
+                        await handle.release()
+                    q.task_done()
+                except asyncio.QueueEmpty:
+                    break
+
         if self._state == "CONNECTED" and self._ws is not None:
             for ch in (sub.channel_name, sub.depth_channel_name):
                 if not ch:
                     continue
                 try:
-                    await self._ws.send(encode_socketio_event("leave", {"channelName": ch}))
+                    await self._send_leave(ch)
                 except Exception:
                     pass
         return True
@@ -354,58 +479,369 @@ class CoinDCXBaseWebSocketAdapter:
         self._runner_task = None
         self._consumer_task = None
 
-        while not self._raw_queue.empty():
+        if hasattr(self, "_subscription_scheduler") and self._subscription_scheduler is not None:
             try:
-                self._raw_queue.get_nowait()
-                self._raw_queue.task_done()
+                await self._subscription_scheduler.stop()
+            except Exception:
+                pass
+
+        # Drain all per-instrument queues and release active reservations
+        for inst_id, q in list(self._instrument_queues.items()):
+            while not q.empty():
+                try:
+                    _, _, _, handle = q.get_nowait()
+                    if handle is not None:
+                        await handle.release()
+                    q.task_done()
+                except asyncio.QueueEmpty:
+                    break
+        self._instrument_queues.clear()
+
+        # Drain system queue and release active reservations
+        while not self._system_queue.empty():
+            try:
+                _, _, _, handle = self._system_queue.get_nowait()
+                if handle is not None:
+                    await handle.release()
+                self._system_queue.task_done()
             except asyncio.QueueEmpty:
                 break
 
         self._sid = None
+        await self._subscription_scheduler.stop()
         await self._set_state("DISCONNECTED", None)
+
+    async def _dispatch_subscription_frame(self, frame: str) -> None:
+        if self._ws is not None and not getattr(self._ws, "closed", False):
+            await self._ws.send(frame)
 
     async def _send_join(self, channel_name: str) -> None:
         if self._ws is None:
             return
         frame = encode_socketio_event("join", {"channelName": channel_name})
-        await self._ws.send(frame)
+        if self._subscription_scheduler.is_running:
+            fut = self._subscription_scheduler.schedule(
+                action="SUBSCRIBE",
+                channel_or_stream=channel_name,
+                payload=frame,
+                generation=self._connection_generation,
+            )
+            await fut
+        else:
+            await self._ws.send(frame)
         log_event(
             "coindcx_ws_channel_joined",
             f"Joined CoinDCX {self.product_type} channel {channel_name}",
             details={"product_type": self.product_type, "channel": channel_name},
         )
 
-    def _enqueue_event(self, event_name: str, event_payload: Any, recv_ms: int) -> None:
-        """Push a Socket.IO event into the bounded queue without blocking or leaking memory."""
-        if self._raw_queue.full():
-            try:
-                self._raw_queue.get_nowait()
-                self._raw_queue.task_done()
-                self._dropped_messages_count += 1
-            except asyncio.QueueEmpty:
-                pass
-        try:
-            self._raw_queue.put_nowait((event_name, event_payload, recv_ms))
-        except asyncio.QueueFull:
-            self._dropped_messages_count += 1
+    async def _send_leave(self, channel_name: str) -> None:
+        if self._ws is None:
+            return
+        frame = encode_socketio_event("leave", {"channelName": channel_name})
+        if self._subscription_scheduler.is_running:
+            fut = self._subscription_scheduler.schedule(
+                action="UNSUBSCRIBE",
+                channel_or_stream=channel_name,
+                payload=frame,
+                generation=self._connection_generation,
+            )
+            await fut
+        else:
+            await self._ws.send(frame)
 
-    async def _consume_queue_loop(self) -> None:
-        """Process incoming Socket.IO trade events from the bounded queue."""
-        while not self._stop_event.is_set():
+    def get_subscription_metrics(self) -> SubscriptionSchedulerMetrics:
+        """Capture live telemetry snapshot of subscription replay scheduler."""
+        return self._subscription_scheduler.get_metrics()
+
+    def _estimate_payload_bytes(self, event_payload: Any) -> int:
+        """Estimate payload size in bytes for budget reservation."""
+        if isinstance(event_payload, (dict, list)):
             try:
-                event_name, event_payload, recv_ms = await self._raw_queue.get()
-            except asyncio.CancelledError:
-                return
+                return max(
+                    len(json.dumps(event_payload, separators=(",", ":")).encode("utf-8")),
+                    256,
+                )
+            except Exception:
+                return 256
+        elif isinstance(event_payload, str):
+            return max(len(event_payload.encode("utf-8")), 256)
+        return 256
+
+    def _extract_event_timestamp(self, event_payload: Any) -> int | None:
+        """Extract trade or event timestamp in ms if present in payload."""
+        if isinstance(event_payload, dict):
+            for k in ("T", "timestamp", "time", "t"):
+                if k in event_payload:
+                    try:
+                        return int(event_payload[k])
+                    except (ValueError, TypeError):
+                        pass
+            raw_data = event_payload.get("data")
+            if isinstance(raw_data, str):
+                try:
+                    parsed = json.loads(raw_data)
+                    if isinstance(parsed, dict):
+                        for k in ("T", "timestamp", "time", "t"):
+                            if k in parsed:
+                                return int(parsed[k])
+                except (ValueError, TypeError):
+                    pass
+            elif isinstance(raw_data, dict):
+                for k in ("T", "timestamp", "time", "t"):
+                    if k in raw_data:
+                        try:
+                            return int(raw_data[k])
+                        except (ValueError, TypeError):
+                            pass
+            elif isinstance(raw_data, list) and raw_data:
+                first = raw_data[0]
+                if isinstance(first, dict):
+                    for k in ("T", "timestamp", "time", "t"):
+                        if k in first:
+                            try:
+                                return int(first[k])
+                            except (ValueError, TypeError):
+                                pass
+        return None
+
+    def _dispatch_overflow_event(self, event: CoinDCXOverflowEvent) -> None:
+        """Dispatch out-of-band overflow event safely without throwing."""
+        self._dropped_messages_count += event.dropped_count
+        if event.instrument_id:
+            self._instrument_drop_counts[event.instrument_id] = (
+                self._instrument_drop_counts.get(event.instrument_id, 0)
+                + event.dropped_count
+            )
+        else:
+            self._unattributed_drop_count += event.dropped_count
+
+        if self.on_overflow_callback is not None:
             try:
-                await self._handle_queued_event(event_name, event_payload, recv_ms)
+                res = self.on_overflow_callback(event)
+                if asyncio.iscoroutine(res):
+                    try:
+                        loop = asyncio.get_running_loop()
+                        task = loop.create_task(res)
+                        task.add_done_callback(self._on_overflow_task_done)
+                    except RuntimeError:
+                        try:
+                            asyncio.run(res)
+                        except Exception as exc:
+                            log_event(
+                                "coindcx_ws_overflow_callback_error",
+                                f"Overflow callback execution error: {exc}",
+                                level=30,
+                            )
             except Exception as exc:
                 log_event(
-                    "coindcx_ws_consumer_error",
-                    f"Error processing {self.product_type} trade event: {exc}",
+                    "coindcx_ws_overflow_callback_error",
+                    f"Overflow callback invocation error: {exc}",
                     level=30,
                 )
-            finally:
-                self._raw_queue.task_done()
+
+    def _on_overflow_task_done(self, task: asyncio.Task[None]) -> None:
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            log_event(
+                "coindcx_ws_overflow_task_error",
+                f"Overflow callback task failed: {exc}",
+                level=30,
+            )
+
+    def _enqueue_event(self, event_name: str, event_payload: Any, recv_ms: int) -> None:
+        """Push a Socket.IO event into the bounded per-instrument or system queue."""
+        target_sub = None
+        if event_name in ("new-trade", "depth-snapshot", "depth-update"):
+            target_sub = self._match_subscription(event_payload)
+        est_bytes = self._estimate_payload_bytes(event_payload)
+        ts_ms = self._extract_event_timestamp(event_payload)
+
+        if target_sub is not None:
+            inst_id = target_sub.instrument_id
+            q = self._instrument_queues.get(inst_id)
+            if q is None:
+                q = asyncio.Queue(maxsize=self.max_instrument_queue_size)
+                self._instrument_queues[inst_id] = q
+
+            stream_key = StreamKey("COINDCX", self.product_type, inst_id)
+            res = self.byte_budget.try_reserve_sync(stream_key, est_bytes)
+
+            if not res.success:
+                self._dispatch_overflow_event(
+                    CoinDCXOverflowEvent(
+                        provider="COINDCX",
+                        product_type=self.product_type,
+                        instrument_id=inst_id,
+                        event_name=event_name,
+                        dropped_timestamp_ms=ts_ms,
+                        receive_timestamp_ms=recv_ms,
+                        queue_capacity=self.max_instrument_queue_size,
+                        queue_occupancy=q.qsize(),
+                        dropped_count=1,
+                        reason="BYTE_BUDGET_EXCEEDED",
+                        attribution_confidence="CONFIRMED",
+                    )
+                )
+                return
+
+            if q.full():
+                try:
+                    ev_name, ev_payload, ev_recv_ms, ev_handle = q.get_nowait()
+                    q.task_done()
+                    if ev_handle is not None:
+                        ev_handle.release_sync()
+                    ev_ts = self._extract_event_timestamp(ev_payload)
+                    self._dispatch_overflow_event(
+                        CoinDCXOverflowEvent(
+                            provider="COINDCX",
+                            product_type=self.product_type,
+                            instrument_id=inst_id,
+                            event_name=ev_name,
+                            dropped_timestamp_ms=ev_ts,
+                            receive_timestamp_ms=ev_recv_ms,
+                            queue_capacity=self.max_instrument_queue_size,
+                            queue_occupancy=q.qsize(),
+                            dropped_count=1,
+                            reason="QUEUE_CAPACITY",
+                            attribution_confidence="CONFIRMED",
+                        )
+                    )
+                except asyncio.QueueEmpty:
+                    pass
+
+            try:
+                q.put_nowait((event_name, event_payload, recv_ms, res.handle))
+            except asyncio.QueueFull:
+                if res.handle is not None:
+                    res.handle.release_sync()
+                self._dispatch_overflow_event(
+                    CoinDCXOverflowEvent(
+                        provider="COINDCX",
+                        product_type=self.product_type,
+                        instrument_id=inst_id,
+                        event_name=event_name,
+                        dropped_timestamp_ms=ts_ms,
+                        receive_timestamp_ms=recv_ms,
+                        queue_capacity=self.max_instrument_queue_size,
+                        queue_occupancy=q.qsize(),
+                        dropped_count=1,
+                        reason="QUEUE_CAPACITY",
+                        attribution_confidence="CONFIRMED",
+                    )
+                )
+        else:
+            # Unattributed or system frame
+            stream_key = StreamKey("COINDCX", self.product_type, "SYSTEM")
+            res = self.byte_budget.try_reserve_sync(stream_key, est_bytes)
+            handle = res.handle if res.success else None
+
+            if self._system_queue.full():
+                try:
+                    ev_name, ev_payload, ev_recv_ms, ev_handle = self._system_queue.get_nowait()
+                    self._system_queue.task_done()
+                    if ev_handle is not None:
+                        ev_handle.release_sync()
+                    ev_ts = self._extract_event_timestamp(ev_payload)
+                    self._dispatch_overflow_event(
+                        CoinDCXOverflowEvent(
+                            provider="COINDCX",
+                            product_type=self.product_type,
+                            instrument_id=None,
+                            event_name=ev_name,
+                            dropped_timestamp_ms=ev_ts,
+                            receive_timestamp_ms=ev_recv_ms,
+                            queue_capacity=self.max_system_queue_size,
+                            queue_occupancy=self._system_queue.qsize(),
+                            dropped_count=1,
+                            reason="SYSTEM_QUEUE_CAPACITY",
+                            attribution_confidence="UNKNOWN",
+                        )
+                    )
+                except asyncio.QueueEmpty:
+                    pass
+
+            try:
+                self._system_queue.put_nowait((event_name, event_payload, recv_ms, handle))
+            except asyncio.QueueFull:
+                if handle is not None:
+                    handle.release_sync()
+                self._dispatch_overflow_event(
+                    CoinDCXOverflowEvent(
+                        provider="COINDCX",
+                        product_type=self.product_type,
+                        instrument_id=None,
+                        event_name=event_name,
+                        dropped_timestamp_ms=ts_ms,
+                        receive_timestamp_ms=recv_ms,
+                        queue_capacity=self.max_system_queue_size,
+                        queue_occupancy=self._system_queue.qsize(),
+                        dropped_count=1,
+                        reason="SYSTEM_QUEUE_CAPACITY",
+                        attribution_confidence="UNKNOWN",
+                    )
+                )
+
+    async def _consume_queue_loop(self) -> None:
+        """Process incoming Socket.IO events using fair round-robin scheduling across instrument queues."""
+        while not self._stop_event.is_set():
+            had_work = False
+
+            # 1. Round-robin over instrument queues (at most 16 items per queue per cycle)
+            for inst_id, q in list(self._instrument_queues.items()):
+                count = 0
+                while not q.empty() and count < 16:
+                    try:
+                        event_name, event_payload, recv_ms, handle = q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    had_work = True
+                    count += 1
+                    try:
+                        await self._handle_queued_event(event_name, event_payload, recv_ms)
+                    except Exception as exc:
+                        log_event(
+                            "coindcx_ws_consumer_error",
+                            f"Error processing {self.product_type} trade event for {inst_id}: {exc}",
+                            level=30,
+                        )
+                    finally:
+                        if handle is not None:
+                            await handle.release()
+                        q.task_done()
+
+            # 2. System queue (at most 16 items per cycle)
+            sys_count = 0
+            while not self._system_queue.empty() and sys_count < 16:
+                try:
+                    event_name, event_payload, recv_ms, handle = self._system_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                had_work = True
+                sys_count += 1
+                try:
+                    await self._handle_queued_event(event_name, event_payload, recv_ms)
+                except Exception as exc:
+                    log_event(
+                        "coindcx_ws_system_consumer_error",
+                        f"Error processing {self.product_type} system event: {exc}",
+                        level=30,
+                    )
+                finally:
+                    if handle is not None:
+                        await handle.release()
+                    self._system_queue.task_done()
+
+            if not had_work:
+                try:
+                    await asyncio.sleep(0.01)
+                except asyncio.CancelledError:
+                    return
+            else:
+                await asyncio.sleep(0)
 
     async def _handle_queued_event(
         self,
@@ -512,6 +948,9 @@ class CoinDCXBaseWebSocketAdapter:
                     self._last_message_at = now_iso
                     self._last_message_monotonic = time.monotonic()
                     self._last_disconnect_ms = None
+                    self._connection_generation += 1
+                    self._subscription_scheduler.advance_generation(self._connection_generation)
+                    self._subscription_scheduler.start()
                     await self._set_state("CONNECTED", None)
 
                     # Subscribe / Resubscribe to all active instrument trade + depth channels
@@ -599,6 +1038,7 @@ class CoinDCXBaseWebSocketAdapter:
                 got_sio_connect = True
             elif ftype == "ping":
                 await ws.send("3")
+                self._subscription_scheduler.record_control_frame()
 
         if not got_open:
             raise TimeoutError(f"CoinDCX {self.product_type} Engine.IO handshake timed out")
@@ -624,6 +1064,7 @@ class CoinDCXBaseWebSocketAdapter:
             # 2. Send scheduled Engine.IO heartbeat ping ("2")
             if now_mono >= next_ping_at:
                 await ws.send("2")
+                self._subscription_scheduler.record_control_frame()
                 next_ping_at = time.monotonic() + self._ping_interval_sec
 
             wait_timeout = max(
@@ -649,6 +1090,7 @@ class CoinDCXBaseWebSocketAdapter:
             ftype, payload = parse_engineio_frame(raw)
             if ftype == "ping":
                 await ws.send("3")
+                self._subscription_scheduler.record_control_frame()
             elif ftype == "pong":
                 self._last_pong_at = self._last_message_at
             elif ftype in ("close", "sio_disconnect"):

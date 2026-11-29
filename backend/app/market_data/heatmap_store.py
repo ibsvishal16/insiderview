@@ -2,8 +2,8 @@
 
 Responsibilities:
 - Sample synchronized `InstrumentOrderBook` depth at bounded intervals (default 2000ms)
-  with strict per-instrument Spot (`COINDCX:SPOT:*`) vs Futures (`COINDCX:FUTURES:*`)
-  isolation.
+  with strict per-instrument Spot (`COINDCX:SPOT:*`, `BINANCE:SPOT:*`) vs Futures
+  (`COINDCX:FUTURES:*`, `BINANCE:FUTURES:*`) isolation.
 - Never fabricate historical liquidity prior to capture start or across disconnects.
 - Record explicit `RECONNECT_GAP` / `STALE_GAP` markers when sequence gaps or
   WebSocket disconnects interrupt L2 depth continuity.
@@ -29,7 +29,7 @@ from app.market_data.trade_processor import ProductTypeLiteral
 from decimal import ROUND_CEILING, ROUND_FLOOR
 
 DEFAULT_HEATMAP_CAPTURE_INTERVAL_MS = 2_000
-DEFAULT_HEATMAP_MAX_LEVELS_PER_SIDE = 100
+DEFAULT_HEATMAP_MAX_LEVELS_PER_SIDE = 500
 MAX_PENDING_HEATMAP_SNAPSHOTS = 1_500
 
 
@@ -66,7 +66,7 @@ class HeatmapSnapshotCollector:
         retention_hours: int = HEATMAP_RETENTION_HOURS,
     ) -> None:
         self.capture_interval_ms = max(250, int(capture_interval_ms))
-        self.max_levels_per_side = max(10, min(200, int(max_levels_per_side)))
+        self.max_levels_per_side = max(10, min(1000, int(max_levels_per_side)))
         self.retention_hours = max(1, int(retention_hours))
 
         self._last_capture_ms: dict[str, int] = {}
@@ -93,12 +93,19 @@ class HeatmapSnapshotCollector:
         books: list[InstrumentOrderBook],
         product_type: ProductTypeLiteral,
         *,
+        provider: str | None = None,
         ts_ms: int | None = None,
     ) -> None:
         now_ms = int(ts_ms) if ts_ms is not None else int(time.time() * 1000)
+        target_provider = provider.strip().upper() if provider else None
         for bk in books:
+            if target_provider and bk.provider != target_provider:
+                continue
             if bk.product_type == product_type:
                 self.record_gap_start(bk.instrument_id, ts_ms=now_ms)
+
+    def pending_count(self) -> int:
+        return len(self._pending)
 
     def _enqueue(self, item: HeatmapSnapshotInput) -> None:
         k = (item.instrument_id, item.timestamp_ms)
@@ -140,7 +147,7 @@ class HeatmapSnapshotCollector:
                 sequence_vs=book.last_vs,
                 bids=[],
                 asks=[],
-                provenance=f"COINDCX_{book.product_type}_RECONNECT_GAP",
+                provenance=f"{book.provider}_{book.product_type}_RECONNECT_GAP",
                 completeness_status="RECONNECT_GAP",
                 has_missing_data=True,
                 gap_start_ms=gap_started,
@@ -189,7 +196,7 @@ class HeatmapSnapshotCollector:
             sequence_vs=book.last_vs,
             bids=bids_slice,
             asks=asks_slice,
-            provenance=f"COINDCX_{book.product_type}_L2_SNAPSHOT",
+            provenance=f"{book.provider}_{book.product_type}_L2_SNAPSHOT",
             completeness_status="PARTIAL_DEPTH_CAPPED" if was_capped else "COMPLETE",
             has_missing_data=False,
         )
@@ -349,14 +356,14 @@ class HeatmapSnapshotCollector:
             "provider": provider,
             "productType": product_type,
             "available": True,
-            "reason": None if columns else "Collecting live CoinDCX L2 heatmap history...",
+            "reason": None if columns else f"Collecting live {provider} L2 heatmap history...",
             "priceStep": price_step,
             "maxObservedQty": round(max_qty, 8),
             "captureRange": cap_range,
             "gaps": gaps,
             "columns": columns,
             "methodologyNote": (
-                "Heatmap renders genuinely captured CoinDCX Level-2 snapshots. Time ranges prior to capture start "
+                f"Heatmap renders genuinely captured {provider} Level-2 snapshots. Time ranges prior to capture start "
                 "or during reconnect/stale gaps remain visibly unavailable and are never interpolated."
             ),
         }

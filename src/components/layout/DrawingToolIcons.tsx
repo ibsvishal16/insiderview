@@ -13,7 +13,7 @@ export interface DrawingToolItemMeta {
   Icon: React.ComponentType<ToolIconProps>;
 }
 
-const baseSvgProps = (size = 20, strokeWidth = 1.5, className?: string) => ({
+const baseSvgProps = (size = 20, strokeWidth = 1.2, className?: string) => ({
   width: size,
   height: size,
   viewBox: '0 0 24 24',
@@ -150,24 +150,35 @@ export const AVPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 
   </svg>
 );
 
+/* Anchored VWAP (±StdDev Bands) Icon */
+export const AVWAPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+  <svg {...baseSvgProps(size, strokeWidth, className)}>
+    <circle cx="5" cy="17.5" r="1.8" />
+    <line x1="5" y1="4.5" x2="5" y2="15.7" opacity="0.65" />
+    <path d="M5 14 Q11 10 20 8" />
+    <path d="M5 14 Q12 6.5 20 4.5" strokeDasharray="2 2" opacity="0.7" />
+    <path d="M5 14 Q12 13.5 20 12" strokeDasharray="2 2" opacity="0.7" />
+  </svg>
+);
+
 /* Anchored Delta Profile Icon (Center-based bidirectional Net Delta with Anchor Pin) */
-export const ADPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const ADPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.2, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <circle cx="5" cy="17.5" r="1.8" />
     <line x1="5" y1="4" x2="5" y2="15.7" />
     {/* Center zero axis */}
     <line x1="14" y1="4" x2="14" y2="20" strokeDasharray="1.5 1.5" opacity="0.6" />
     {/* Negative delta bars (left from axis) */}
-    <line x1="9" y1="7" x2="14" y2="7" stroke="#EF4444" strokeWidth="2" />
-    <line x1="11" y1="14" x2="14" y2="14" stroke="#EF4444" strokeWidth="2" />
+    <line x1="9" y1="7" x2="14" y2="7" stroke="#EF4444" strokeWidth={strokeWidth} />
+    <line x1="11" y1="14" x2="14" y2="14" stroke="#EF4444" strokeWidth={strokeWidth} />
     {/* Positive delta bars (right from axis) */}
-    <line x1="14" y1="10" x2="20" y2="10" stroke="#22C55E" strokeWidth="2" />
-    <line x1="14" y1="17" x2="18" y2="17" stroke="#22C55E" strokeWidth="2" />
+    <line x1="14" y1="10" x2="20" y2="10" stroke="#22C55E" strokeWidth={strokeWidth} />
+    <line x1="14" y1="17" x2="18" y2="17" stroke="#22C55E" strokeWidth={strokeWidth} />
   </svg>
 );
 
 /* Fixed Range Delta Profile Icon (Boundaries with Center-based Bidirectional Delta) */
-export const FRDPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const FRDPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.2, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     {/* Left boundary with bottom pin */}
     <line x1="4" y1="4" x2="4" y2="17.5" stroke="#22C55E" opacity="0.7" />
@@ -178,14 +189,14 @@ export const FRDPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth =
     {/* Center zero axis */}
     <line x1="12" y1="4" x2="12" y2="20" strokeDasharray="1.5 1.5" opacity="0.5" />
     {/* Delta bars */}
-    <line x1="7" y1="8" x2="12" y2="8" stroke="#EF4444" strokeWidth="2" />
-    <line x1="12" y1="12" x2="18" y2="12" stroke="#22C55E" strokeWidth="2" />
-    <line x1="9" y1="16" x2="12" y2="16" stroke="#EF4444" strokeWidth="2" />
+    <line x1="7" y1="8" x2="12" y2="8" stroke="#EF4444" strokeWidth={strokeWidth} />
+    <line x1="12" y1="12" x2="18" y2="12" stroke="#22C55E" strokeWidth={strokeWidth} />
+    <line x1="9" y1="16" x2="12" y2="16" stroke="#EF4444" strokeWidth={strokeWidth} />
   </svg>
 );
 
 /* 11. Short Position (2 lines with left circles and letter S) */
-export const ShortPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const ShortPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.2, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="8" y1="6" x2="21" y2="6" />
     <circle cx="6" cy="6" r="1.8" />
@@ -194,9 +205,9 @@ export const ShortPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, stro
     <text
       x="14"
       y="14.5"
-      fontSize="9.5"
-      fontWeight="700"
-      fontFamily="sans-serif"
+      fontSize="9"
+      fontWeight={400}
+      fontFamily="var(--font-ui)"
       textAnchor="middle"
       fill="currentColor"
       stroke="none"
@@ -207,7 +218,7 @@ export const ShortPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, stro
 );
 
 /* 12. Long Position (2 lines with left circles and letter L) */
-export const LongPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const LongPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.2, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="8" y1="6" x2="21" y2="6" />
     <circle cx="6" cy="6" r="1.8" />
@@ -216,9 +227,9 @@ export const LongPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, strok
     <text
       x="14"
       y="14.5"
-      fontSize="9.5"
-      fontWeight="700"
-      fontFamily="sans-serif"
+      fontSize="9"
+      fontWeight={400}
+      fontFamily="var(--font-ui)"
       textAnchor="middle"
       fill="currentColor"
       stroke="none"
@@ -383,6 +394,7 @@ export const POSITION_DRAWING_TOOLS: readonly DrawingToolItemMeta[] = [
   { id: 'path', label: 'Path', Icon: PathToolIcon },
   { id: 'frvp', label: 'Fixed Range Volume Profile', Icon: FRVPToolIcon },
   { id: 'avp', label: 'Anchored Volume Profile', Icon: AVPToolIcon },
+  { id: 'avwap', label: 'Anchored VWAP (±σ Bands)', Icon: AVWAPToolIcon },
   { id: 'adp', label: 'Anchored Delta Profile', Icon: ADPToolIcon },
   { id: 'frdp', label: 'Fixed Range Delta Profile', Icon: FRDPToolIcon },
 ];

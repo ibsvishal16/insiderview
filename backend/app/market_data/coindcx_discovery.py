@@ -20,6 +20,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.diagnostics import log_event
+from app.market_data.http_pool import acquire_http_client
 
 COINDCX_API_BASE_URL = "https://api.coindcx.com"
 DEFAULT_HTTP_TIMEOUT_SEC = 15.0
@@ -178,8 +179,7 @@ class CoinDCXSpotAdapter:
         include_ticker: bool = False,
         allowed_symbols: frozenset[str] | set[str] | None = None,
     ) -> list[NormalizedInstrument]:
-        own_client = client is None
-        http = client or httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SEC)
+        http, own_client = acquire_http_client(client, timeout_sec=DEFAULT_HTTP_TIMEOUT_SEC)
         now_iso = datetime.now(timezone.utc).isoformat()
         try:
             markets_url = f"{self.base_url}/exchange/v1/markets"
@@ -344,8 +344,7 @@ class CoinDCXFuturesAdapter:
         margin_currency: str = "USDT",
         client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any] | None:
-        own_client = client is None
-        http = client or httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SEC)
+        http, own_client = acquire_http_client(client, timeout_sec=DEFAULT_HTTP_TIMEOUT_SEC)
         try:
             url = f"{self.base_url}/exchange/v1/derivatives/futures/data/instrument"
             payload = await _fetch_json_with_retries(
@@ -377,8 +376,7 @@ class CoinDCXFuturesAdapter:
 
         Returns `(instruments, counts_by_margin_query)`.
         """
-        own_client = client is None
-        http = client or httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_SEC)
+        http, own_client = acquire_http_client(client, timeout_sec=DEFAULT_HTTP_TIMEOUT_SEC)
         now_iso = datetime.now(timezone.utc).isoformat()
         active_url = f"{self.base_url}/exchange/v1/derivatives/futures/data/active_instruments"
 

@@ -483,6 +483,10 @@ describe('Fixed Range Volume Profile (FRVP) & Settings Modal', () => {
     const layersBtn = screen.getByTestId('chart-layers-dropdown-btn');
     fireEvent.click(layersBtn);
 
+    // Sections start collapsed by default with down-arrow trigger
+    expect(screen.queryByTestId('layer-toggle-volume-profile')).toBeNull();
+    fireEvent.click(screen.getByTestId('layers-section-volumeProfile'));
+
     const vrvpToggle = screen.getByTestId('layer-toggle-volume-profile');
     expect(vrvpToggle).toBeInTheDocument();
     expect(vrvpToggle).toHaveTextContent('Visible Range Volume Profile');

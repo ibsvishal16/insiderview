@@ -175,4 +175,69 @@ describe('Indicators, metrics, and strategies Modal', () => {
     // No "+ Add" text in rows
     expect(screen.queryByText('+ Add')).not.toBeInTheDocument();
   });
+
+  it('renders a settings icon next to each indicator and profile and opens respective configuration', () => {
+    useAppStore.setState({
+      isIndicatorsModalOpen: true,
+      isMarketProfileSettingsOpen: false,
+      isIndicatorSettingsModalOpen: false,
+    });
+    render(<IndicatorsModal />);
+
+    // In default Profiles tab, Market Profile (TPO) settings button exists
+    const mpSettingsBtn = screen.getByTestId('script-settings-btn-market_profile_tpo');
+    expect(mpSettingsBtn).toBeInTheDocument();
+
+    // Click MP settings button
+    fireEvent.click(mpSettingsBtn);
+    expect(useAppStore.getState().isMarketProfileSettingsOpen).toBe(true);
+
+    // Switch to Indicators tab
+    const indTab = screen.getByTestId('indicators-pill-indicators');
+    fireEvent.click(indTab);
+
+    // SMA settings button exists
+    const smaSettingsBtn = screen.getByTestId('script-settings-btn-sma');
+    expect(smaSettingsBtn).toBeInTheDocument();
+
+    // Click SMA settings button
+    fireEvent.click(smaSettingsBtn);
+    expect(useAppStore.getState().isIndicatorSettingsModalOpen).toBe(true);
+  });
+
+  it('toggles Big Trades (ATAS Whale Tracker) from Indicators Modal', () => {
+    useAppStore.setState({
+      isIndicatorsModalOpen: true,
+      chartSettings: {
+        ...useAppStore.getState().chartSettings,
+        showLargeOrderBubbles: false,
+      },
+    });
+    render(<IndicatorsModal />);
+
+    // Big Trades should be completely removed from Profiles
+    const bigTradesRow = screen.queryByText('Big Trades (ATAS Whale Tracker)');
+    expect(bigTradesRow).toBeNull();
+  });
+
+  it('uses dark theme palette in both dark and midnight modes instead of white light background', () => {
+    useAppStore.setState({
+      isIndicatorsModalOpen: true,
+      appTheme: 'midnight',
+    });
+    const { rerender } = render(<IndicatorsModal />);
+
+    const modalMidnight = screen.getByTestId('indicators-modal');
+    const sidebarMidnight = screen.getByTestId('indicators-pill-row');
+    expect(modalMidnight.style.background).toBe('rgb(11, 16, 29)');
+    expect(sidebarMidnight.style.background).toBe('rgb(8, 12, 21)');
+
+    useAppStore.setState({ appTheme: 'dark' });
+    rerender(<IndicatorsModal />);
+
+    const modalDark = screen.getByTestId('indicators-modal');
+    const sidebarDark = screen.getByTestId('indicators-pill-row');
+    expect(modalDark.style.background).toBe('rgb(30, 34, 45)');
+    expect(sidebarDark.style.background).toBe('rgb(20, 24, 36)');
+  });
 });

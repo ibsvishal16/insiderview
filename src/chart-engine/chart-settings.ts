@@ -37,6 +37,11 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   renkoBearishColor: '#F23645',
   renkoLockedAtrBoxes: {},
   renkoLockedAnchors: {},
+  rangeBarMode: 'auto',
+  rangeBarSize: 0,
+  rangeBarWickless: true,
+  volumeBarSize: 0,
+  deltaBarSize: 0,
 
   // Section 1: Symbol
   colorBarsBasedOnPreviousClose: false,
@@ -87,6 +92,9 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   showOiLevels: false,
   showGexLevels: false,
   showLargeOrderBubbles: false,
+  bigTradesMinQty: 0,
+  bigTradesAggregationMs: 0,
+  bigTradesAudioAlert: false,
   showMonthVertical: true,
   showMonthHorizontal: true,
   showWeekVertical: true,
@@ -117,6 +125,22 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   monthBreakColor: '#2962FF',
   monthBreakWidth: 1,
   monthBreakStyle: 'dashed',
+  showTradingSessions: false,
+  showTokyoSession: true,
+  showLondonSession: true,
+  showNewYorkSession: true,
+  showSessionHighLow: true,
+  showSessionBorders: true,
+  tokyoSessionColor: '#00E5FF',
+  londonSessionColor: '#2962FF',
+  newYorkSessionColor: '#F59E0B',
+  sessionTimezoneOffsetHours: 0,
+  tokyoStartHourUtc: 0,
+  tokyoEndHourUtc: 9,
+  londonStartHourUtc: 7,
+  londonEndHourUtc: 16,
+  newYorkStartHourUtc: 12,
+  newYorkEndHourUtc: 21,
   gridColor: '#2A2E39',
   gridLineStyle: 'solid',
   showCurrentPriceLine: true,
@@ -143,7 +167,7 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   tradingShowBuySellButtons: true,
   tradingShowOpenPositions: true,
   tradingShowPendingOrders: true,
-  tradingShowExecutedTrades: true,
+  tradingShowExecutedTrades: false,
   tradingShowOrderLines: true,
   tradingShowPositionLines: true,
   tradingShowStopLossLines: true,
@@ -152,7 +176,7 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   tradingShowPositionQty: true,
   tradingShowUnrealizedPnl: true,
   tradingShowOrderLabels: true,
-  tradingShowExecutionMarkers: true,
+  tradingShowExecutionMarkers: false,
 
   // Section 6: Alerts
   alertsShowMarkers: false,
@@ -248,6 +272,7 @@ const BOOLEAN_KEYS: ReadonlyArray<keyof ChartSettings> = [
   'showOiLevels',
   'showGexLevels',
   'showLargeOrderBubbles',
+  'bigTradesAudioAlert',
   'showMonthVertical',
   'showMonthHorizontal',
   'showWeekVertical',
@@ -260,6 +285,12 @@ const BOOLEAN_KEYS: ReadonlyArray<keyof ChartSettings> = [
   'showDayBreak',
   'showWeekBreak',
   'showMonthBreak',
+  'showTradingSessions',
+  'showTokyoSession',
+  'showLondonSession',
+  'showNewYorkSession',
+  'showSessionHighLow',
+  'showSessionBorders',
   'showCurrentPriceLine',
   'showPreviousCloseLine',
   'crosshairLabelsVisible',
@@ -319,6 +350,9 @@ const HEX_COLOR_KEYS: ReadonlyArray<keyof ChartSettings> = [
   'dayBreakColor',
   'weekBreakColor',
   'monthBreakColor',
+  'tokyoSessionColor',
+  'londonSessionColor',
+  'newYorkSessionColor',
 ];
 
 export function isValidHexColor(value: unknown): value is string {
@@ -415,6 +449,24 @@ export function sanitizeChartSettings(
     next.scaleTextSize = Math.max(9, Math.min(18, Math.round(partial.scaleTextSize)));
   }
 
+  if (typeof partial.sessionTimezoneOffsetHours === 'number' && Number.isFinite(partial.sessionTimezoneOffsetHours)) {
+    next.sessionTimezoneOffsetHours = Math.max(-12, Math.min(14, Number(partial.sessionTimezoneOffsetHours.toFixed(2))));
+  }
+  const sessionHourKeys = [
+    'tokyoStartHourUtc',
+    'tokyoEndHourUtc',
+    'londonStartHourUtc',
+    'londonEndHourUtc',
+    'newYorkStartHourUtc',
+    'newYorkEndHourUtc',
+  ] as const;
+  for (const hk of sessionHourKeys) {
+    const val = partial[hk];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      next[hk] = ((Math.round(val) % 24) + 24) % 24;
+    }
+  }
+
   if (VALID_LINE_STYLES.has(partial.gridLineStyle as ChartLineStyleId)) {
     next.gridLineStyle = partial.gridLineStyle as ChartLineStyleId;
   }
@@ -509,6 +561,21 @@ export function sanitizeChartSettings(
   if (partial.renkoMethod === 'FIXED' || partial.renkoMethod === 'ATR') {
     next.renkoMethod = partial.renkoMethod;
   }
+  if (partial.rangeBarMode === 'auto' || partial.rangeBarMode === 'fixed') {
+    next.rangeBarMode = partial.rangeBarMode;
+  }
+  if (typeof partial.rangeBarSize === 'number' && Number.isFinite(partial.rangeBarSize) && partial.rangeBarSize >= 0) {
+    next.rangeBarSize = partial.rangeBarSize;
+  }
+  if (typeof partial.rangeBarWickless === 'boolean') {
+    next.rangeBarWickless = partial.rangeBarWickless;
+  }
+  if (typeof partial.volumeBarSize === 'number' && Number.isFinite(partial.volumeBarSize) && partial.volumeBarSize >= 0) {
+    next.volumeBarSize = partial.volumeBarSize;
+  }
+  if (typeof partial.deltaBarSize === 'number' && Number.isFinite(partial.deltaBarSize) && partial.deltaBarSize >= 0) {
+    next.deltaBarSize = partial.deltaBarSize;
+  }
   if (partial.renkoSource === 'CLOSE' || partial.renkoSource === 'OHLC') {
     next.renkoSource = partial.renkoSource;
   }
@@ -564,6 +631,17 @@ export function sanitizeChartSettings(
       }
     }
     next.renkoLockedAnchors = cleanAnchors;
+  }
+
+  // Big Trades (Iceberg micro-aggregation & threshold filters)
+  if (typeof partial.bigTradesMinQty === 'number' && Number.isFinite(partial.bigTradesMinQty)) {
+    next.bigTradesMinQty = Math.max(0, Math.min(1000000, partial.bigTradesMinQty));
+  }
+  if (typeof partial.bigTradesAggregationMs === 'number' && Number.isFinite(partial.bigTradesAggregationMs)) {
+    next.bigTradesAggregationMs = Math.max(0, Math.min(2000, Math.round(partial.bigTradesAggregationMs)));
+  }
+  if (typeof partial.bigTradesAudioAlert === 'boolean') {
+    next.bigTradesAudioAlert = partial.bigTradesAudioAlert;
   }
 
   return next;

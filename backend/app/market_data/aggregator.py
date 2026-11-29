@@ -20,8 +20,8 @@ Rules:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Literal
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal
 
 from app.db import CandleInput, parse_timeframe
 
@@ -426,3 +426,197 @@ def aggregate_candles(
         unique_gaps[(g.gap_start_ms, g.gap_end_ms)] = g
 
     return aggregated, list(unique_gaps.values())
+
+
+_EXNESS_BREAK_SYMBOLS = frozenset({"XAUUSD", "XAGUSD", "USOIL", "UKOIL", "NGAS", "US500", "USTEC", "US30", "UK100", "DE40", "JP225"})
+_CRYPTO_24_7_SYMBOLS = frozenset({"BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "LTCUSD", "DOGEUSD", "ADAUSD"})
+
+
+def is_expected_forex_closure(prev_ms: int, curr_ms: int, step_ms: int, symbol: str = "") -> bool:
+    """Return True if a delta > step_ms corresponds to a genuine market closure (weekend/daily break)."""
+    diff_ms = curr_ms - prev_ms
+    if diff_ms <= step_ms:
+        return True
+
+    norm_sym = str(symbol or "").split(":")[-1].upper()
+    if norm_sym in _CRYPTO_24_7_SYMBOLS:
+        return False
+
+    prev_dt = datetime.fromtimestamp(prev_ms / 1000.0, tz=timezone.utc)
+    curr_dt = datetime.fromtimestamp(curr_ms / 1000.0, tz=timezone.utc)
+
+    # Calendar month lengths vary 28..31 days
+    if step_ms >= 28 * 86_400_000 and diff_ms <= 33 * 86_400_000:
+        return True
+
+    # Weekend market closure: Fri >= 17:00 UTC -> Sun/Mon (up to 56h)
+    if prev_dt.weekday() == 4 and prev_dt.hour >= 17 and curr_dt.weekday() in (6, 0) and diff_ms <= 56 * 3_600_000:
+        return True
+
+    # Daily rollover maintenance break around 21:00 - 23:10 UTC
+    if norm_sym in _EXNESS_BREAK_SYMBOLS:
+        if prev_dt.hour in (20, 21, 22) and curr_dt.hour in (22, 23, 0):
+            return diff_ms <= max(step_ms * 2, 130 * 60_000)
+    else:
+        # FX currency pairs: brief ~5-20m rollover pause around 21:55-22:15 UTC on sub-1h bars
+        if step_ms < 3_600_000 and prev_dt.hour >= 21 and curr_dt.hour in (21, 22, 23):
+            return diff_ms <= max(step_ms * 2, 25 * 60_000)
+
+    return False
+
+
+def find_earliest_unexplained_gap_ms(
+    candles: list[dict[str, Any]] | list[CandleInput],
+    timeframe: str,
+    symbol: str = "",
+) -> int | None:
+    """Return the start timestamp (ms) of the earliest unexpected trading-hour gap in `candles`, or None."""
+    if len(candles) < 2:
+        return None
+    try:
+        step_ms = get_timeframe_duration_ms(timeframe)
+    except ValueError:
+        return None
+    if step_ms <= 0:
+        return None
+
+    for i in range(1, len(candles)):
+        prev_c = candles[i - 1]
+        curr_c = candles[i]
+        prev_ms = int(prev_c["openTimeMs"] if isinstance(prev_c, dict) else prev_c.open_time_ms)
+        curr_ms = int(curr_c["openTimeMs"] if isinstance(curr_c, dict) else curr_c.open_time_ms)
+        if curr_ms - prev_ms > step_ms and not is_expected_forex_closure(prev_ms, curr_ms, step_ms, symbol):
+            return prev_ms
+    return None
+
+
+def has_unexplained_forex_gap(
+    candles: list[dict[str, Any]] | list[CandleInput],
+    timeframe: str,
+    symbol: str = "",
+) -> bool:
+    """Return True if Forex/CFD candle series has missing bars outside normal market closures."""
+    return find_earliest_unexplained_gap_ms(candles, timeframe, symbol) is not None
+
+
+def is_forex_weekend_closed(now_ms: int, latest_candle_ms: int, symbol: str = "") -> bool:
+    """Return True when `now_ms` falls in the weekend close after a fresh Friday close bar."""
+    norm_sym = str(symbol or "").split(":")[-1].upper()
+    if norm_sym in _CRYPTO_24_7_SYMBOLS:
+        return False
+    now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
+    latest_dt = datetime.fromtimestamp(latest_candle_ms / 1000.0, tz=timezone.utc)
+    in_weekend_now = (
+        (now_dt.weekday() == 4 and now_dt.hour >= 21)
+        or now_dt.weekday() == 5
+        or (now_dt.weekday() == 6 and now_dt.hour < 22)
+    )
+    if not in_weekend_now:
+        return False
+    return latest_dt.weekday() == 4 and latest_dt.hour >= 19 and (now_ms - latest_candle_ms) <= 56 * 3_600_000
+
+
+_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def is_expected_indian_closure(prev_ms: int, curr_ms: int, step_ms: int) -> bool:
+    """Return True if delta > step_ms on NSE/BSE reflects overnight, weekend, or holiday closure."""
+    diff_ms = curr_ms - prev_ms
+    if diff_ms <= step_ms:
+        return True
+    if step_ms >= 360 * 86_400_000 and diff_ms <= 370 * 86_400_000:
+        return True
+    if step_ms >= 28 * 86_400_000 and diff_ms <= 34 * 86_400_000:
+        return True
+    if step_ms >= 7 * 86_400_000 and diff_ms <= 14 * 86_400_000:
+        return True
+
+    prev_ist = datetime.fromtimestamp(prev_ms / 1000.0, tz=_IST_TZ)
+    curr_ist = datetime.fromtimestamp(curr_ms / 1000.0, tz=_IST_TZ)
+    if curr_ist.date() > prev_ist.date() and diff_ms <= 6 * 86_400_000:
+        # Overnight / weekend / market holiday between distinct trading dates (1..5 calendar days)
+        return True
+    # Brief intraday auction/halt tolerance (< 2 bars slack only during open hours)
+    return False
+
+
+def has_unexplained_indian_gap(
+    candles: list[dict[str, Any]] | list[CandleInput],
+    timeframe: str,
+) -> bool:
+    """Return True if NSE/BSE candle series has missing bars during regular trading hours."""
+    if len(candles) < 2:
+        return False
+    try:
+        step_ms = get_timeframe_duration_ms(timeframe)
+    except ValueError:
+        return False
+    if step_ms <= 0:
+        return False
+
+    for i in range(1, len(candles)):
+        prev_c = candles[i - 1]
+        curr_c = candles[i]
+        prev_ms = int(prev_c["openTimeMs"] if isinstance(prev_c, dict) else prev_c.open_time_ms)
+        curr_ms = int(curr_c["openTimeMs"] if isinstance(curr_c, dict) else curr_c.open_time_ms)
+        if curr_ms - prev_ms > step_ms and not is_expected_indian_closure(prev_ms, curr_ms, step_ms):
+            return True
+    return False
+
+
+def is_indian_market_closed(
+    now_ms: int,
+    latest_candle_ms: int,
+    timeframe: str = "1D",
+    latest_ingested_at_iso: str | None = None,
+) -> bool:
+    """Return True when NSE/BSE market is closed and cached data actually covers up to session close (15:30 IST)."""
+    if latest_candle_ms <= 0 or now_ms <= latest_candle_ms:
+        return False
+    now_ist = datetime.fromtimestamp(now_ms / 1000.0, tz=_IST_TZ)
+    latest_ist = datetime.fromtimestamp(latest_candle_ms / 1000.0, tz=_IST_TZ)
+
+    # Check if NSE/BSE session is currently open (Mon-Fri 09:15..15:35 IST)
+    is_weekday = now_ist.weekday() < 5
+    minute_of_day = now_ist.hour * 60 + now_ist.minute
+    if is_weekday and (9 * 60 + 15) <= minute_of_day < (15 * 60 + 35):
+        return False
+
+    # Find most recent completed session trading day in IST
+    ref_day = now_ist.date()
+    if is_weekday and minute_of_day < (9 * 60 + 15):
+        ref_day = ref_day - timedelta(days=1)
+    while ref_day.weekday() >= 5:
+        ref_day = ref_day - timedelta(days=1)
+
+    if latest_ist.date() > ref_day:
+        return True
+    if latest_ist.date() < ref_day:
+        return False
+
+    session_close_ist = datetime(ref_day.year, ref_day.month, ref_day.day, 15, 30, 0, tzinfo=_IST_TZ)
+    session_close_ms = int(session_close_ist.timestamp() * 1000)
+
+    try:
+        tf_ms = get_timeframe_duration_ms(timeframe)
+    except ValueError:
+        tf_ms = 86_400_000
+
+    # For intraday timeframes (< 1D), ensure the latest bar reaches 15:30 IST close
+    # so a morning/midday fetch (e.g. 15:14) does NOT block backfilling 15:15..15:30 after close.
+    if tf_ms < 86_400_000:
+        return latest_candle_ms + max(tf_ms, 5 * 60_000) >= session_close_ms
+
+    # For 1D/1W/1M/12M, if we know when the bar was ingested and it was fetched mid-session before 15:30 IST,
+    # allow one post-close refresh so EOD close/volume matches intraday bars.
+    if latest_ingested_at_iso:
+        try:
+            ingested_dt = datetime.fromisoformat(latest_ingested_at_iso.replace("Z", "+00:00"))
+            if ingested_dt.tzinfo is None:
+                ingested_dt = ingested_dt.replace(tzinfo=timezone.utc)
+            if int(ingested_dt.timestamp() * 1000) < session_close_ms:
+                return False
+        except Exception:
+            pass
+
+    return True

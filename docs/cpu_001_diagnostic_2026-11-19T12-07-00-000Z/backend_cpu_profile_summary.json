@@ -1,0 +1,1406 @@
+{
+  "diagnosticTimestamp": "2026-11-19T12-07-00-000Z",
+  "subsystems": {
+    "orderbookIngestion": {
+      "eventCount": 1500,
+      "unprofiledWallSec": 0.010199000011198223,
+      "unprofiledPerEventUs": 6.799333340798816,
+      "profiledWallSec": 0.03293740001390688,
+      "profilerOverheadPct": 222.94734756096202,
+      "topFunctions": [
+        {
+          "function": "apply_ws_event",
+          "filename": "orderbook_engine.py",
+          "line": 654,
+          "callCount": 1500,
+          "selfTimeSec": 0.001003,
+          "cumTimeSec": 0.032421,
+          "perCallSelfUs": 0.67,
+          "perCallCumUs": 21.61
+        },
+        {
+          "function": "apply_ws_event",
+          "filename": "orderbook_engine.py",
+          "line": 296,
+          "callCount": 1500,
+          "selfTimeSec": 0.006104,
+          "cumTimeSec": 0.029846,
+          "perCallSelfUs": 4.07,
+          "perCallCumUs": 19.9
+        },
+        {
+          "function": "_unwrap_coindcx_depth_payload",
+          "filename": "orderbook_engine.py",
+          "line": 82,
+          "callCount": 1500,
+          "selfTimeSec": 0.0011,
+          "cumTimeSec": 0.007891,
+          "perCallSelfUs": 0.73,
+          "perCallCumUs": 5.26
+        },
+        {
+          "function": "_extract_side_updates",
+          "filename": "orderbook_engine.py",
+          "line": 97,
+          "callCount": 3000,
+          "selfTimeSec": 0.003024,
+          "cumTimeSec": 0.006955,
+          "perCallSelfUs": 1.01,
+          "perCallCumUs": 2.32
+        },
+        {
+          "function": "loads",
+          "filename": "__init__.py",
+          "line": 299,
+          "callCount": 1500,
+          "selfTimeSec": 0.000898,
+          "cumTimeSec": 0.006399,
+          "perCallSelfUs": 0.6,
+          "perCallCumUs": 4.27
+        },
+        {
+          "function": "decode",
+          "filename": "decoder.py",
+          "line": 333,
+          "callCount": 1500,
+          "selfTimeSec": 0.001743,
+          "cumTimeSec": 0.005129,
+          "perCallSelfUs": 1.16,
+          "perCallCumUs": 3.42
+        },
+        {
+          "function": "_is_crossed",
+          "filename": "orderbook_engine.py",
+          "line": 224,
+          "callCount": 1500,
+          "selfTimeSec": 0.001078,
+          "cumTimeSec": 0.003404,
+          "perCallSelfUs": 0.72,
+          "perCallCumUs": 2.27
+        },
+        {
+          "function": "<method 'get' of 'dict' objects>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 13500,
+          "selfTimeSec": 0.001958,
+          "cumTimeSec": 0.001958,
+          "perCallSelfUs": 0.15,
+          "perCallCumUs": 0.15
+        },
+        {
+          "function": "raw_decode",
+          "filename": "decoder.py",
+          "line": 344,
+          "callCount": 1500,
+          "selfTimeSec": 0.001938,
+          "cumTimeSec": 0.001938,
+          "perCallSelfUs": 1.29,
+          "perCallCumUs": 1.29
+        },
+        {
+          "function": "_check_product_flag_match",
+          "filename": "orderbook_engine.py",
+          "line": 119,
+          "callCount": 1500,
+          "selfTimeSec": 0.001201,
+          "cumTimeSec": 0.001829,
+          "perCallSelfUs": 0.8,
+          "perCallCumUs": 1.22
+        },
+        {
+          "function": "get_book",
+          "filename": "orderbook_engine.py",
+          "line": 609,
+          "callCount": 1500,
+          "selfTimeSec": 0.000888,
+          "cumTimeSec": 0.001572,
+          "perCallSelfUs": 0.59,
+          "perCallCumUs": 1.05
+        },
+        {
+          "function": "_parse_positive_float",
+          "filename": "orderbook_engine.py",
+          "line": 48,
+          "callCount": 3000,
+          "selfTimeSec": 0.001233,
+          "cumTimeSec": 0.001526,
+          "perCallSelfUs": 0.41,
+          "perCallCumUs": 0.51
+        },
+        {
+          "function": "_parse_non_negative_float",
+          "filename": "orderbook_engine.py",
+          "line": 56,
+          "callCount": 3000,
+          "selfTimeSec": 0.001079,
+          "cumTimeSec": 0.001327,
+          "perCallSelfUs": 0.36,
+          "perCallCumUs": 0.44
+        },
+        {
+          "function": "<built-in method builtins.max>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 1500,
+          "selfTimeSec": 0.00098,
+          "cumTimeSec": 0.00098,
+          "perCallSelfUs": 0.65,
+          "perCallCumUs": 0.65
+        },
+        {
+          "function": "normalize_timestamp_ms",
+          "filename": "coindcx_candles.py",
+          "line": 82,
+          "callCount": 1500,
+          "selfTimeSec": 0.000801,
+          "cumTimeSec": 0.000973,
+          "perCallSelfUs": 0.53,
+          "perCallCumUs": 0.65
+        },
+        {
+          "function": "<built-in method builtins.min>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 1500,
+          "selfTimeSec": 0.000951,
+          "cumTimeSec": 0.000951,
+          "perCallSelfUs": 0.63,
+          "perCallCumUs": 0.63
+        },
+        {
+          "function": "<built-in method builtins.isinstance>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 10500,
+          "selfTimeSec": 0.000934,
+          "cumTimeSec": 0.000934,
+          "perCallSelfUs": 0.09,
+          "perCallCumUs": 0.09
+        },
+        {
+          "function": "<method 'match' of 're.Pattern' objects>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 3000,
+          "selfTimeSec": 0.000898,
+          "cumTimeSec": 0.000898,
+          "perCallSelfUs": 0.3,
+          "perCallCumUs": 0.3
+        },
+        {
+          "function": "_trim_tail_levels",
+          "filename": "orderbook_engine.py",
+          "line": 214,
+          "callCount": 1500,
+          "selfTimeSec": 0.000556,
+          "cumTimeSec": 0.000873,
+          "perCallSelfUs": 0.37,
+          "perCallCumUs": 0.58
+        },
+        {
+          "function": "<built-in method math.isfinite>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 6000,
+          "selfTimeSec": 0.00054,
+          "cumTimeSec": 0.00054,
+          "perCallSelfUs": 0.09,
+          "perCallCumUs": 0.09
+        },
+        {
+          "function": "<built-in method builtins.len>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 4500,
+          "selfTimeSec": 0.000478,
+          "cumTimeSec": 0.000478,
+          "perCallSelfUs": 0.11,
+          "perCallCumUs": 0.11
+        },
+        {
+          "function": "<method 'append' of 'list' objects>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 3000,
+          "selfTimeSec": 0.000423,
+          "cumTimeSec": 0.000423,
+          "perCallSelfUs": 0.14,
+          "perCallCumUs": 0.14
+        },
+        {
+          "function": "<method 'strip' of 'str' objects>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 3000,
+          "selfTimeSec": 0.000409,
+          "cumTimeSec": 0.000409,
+          "perCallSelfUs": 0.14,
+          "perCallCumUs": 0.14
+        },
+        {
+          "function": "<method 'items' of 'dict' objects>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 3000,
+          "selfTimeSec": 0.0004,
+          "cumTimeSec": 0.0004,
+          "perCallSelfUs": 0.13,
+          "perCallCumUs": 0.13
+        },
+        {
+          "function": "<method 'keys' of 'dict' objects>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 3000,
+          "selfTimeSec": 0.000395,
+          "cumTimeSec": 0.000395,
+          "perCallSelfUs": 0.13,
+          "perCallCumUs": 0.13
+        }
+      ]
+    },
+    "viewTransformations": {
+      "depth_50": {
+        "depth": 50,
+        "callCount": 150,
+        "viewWallSec": 0.013127699989126995,
+        "perCallViewUs": 87.5179999275133,
+        "jsonWallSec": 0.012618500011740252,
+        "perCallJsonUs": 84.12333341160168,
+        "combinedPerCallUs": 171.641333339115,
+        "averagePayloadSizeBytes": 5849,
+        "topFunctions": [
+          {
+            "function": "to_view",
+            "filename": "orderbook_engine.py",
+            "line": 463,
+            "callCount": 150,
+            "selfTimeSec": 0.008053,
+            "cumTimeSec": 0.025542,
+            "perCallSelfUs": 53.69,
+            "perCallCumUs": 170.28
+          },
+          {
+            "function": "<built-in method builtins.round>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 30450,
+            "selfTimeSec": 0.012876,
+            "cumTimeSec": 0.012876,
+            "perCallSelfUs": 0.42,
+            "perCallCumUs": 0.42
+          },
+          {
+            "function": "<built-in method builtins.sorted>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 0.001647,
+            "cumTimeSec": 0.002475,
+            "perCallSelfUs": 5.49,
+            "perCallCumUs": 8.25
+          },
+          {
+            "function": "<method 'append' of 'list' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 15000,
+            "selfTimeSec": 0.001954,
+            "cumTimeSec": 0.001954,
+            "perCallSelfUs": 0.13,
+            "perCallCumUs": 0.13
+          },
+          {
+            "function": "<lambda>",
+            "filename": "orderbook_engine.py",
+            "line": 498,
+            "callCount": 7500,
+            "selfTimeSec": 0.000421,
+            "cumTimeSec": 0.000421,
+            "perCallSelfUs": 0.06,
+            "perCallCumUs": 0.06
+          },
+          {
+            "function": "<lambda>",
+            "filename": "orderbook_engine.py",
+            "line": 499,
+            "callCount": 7500,
+            "selfTimeSec": 0.000406,
+            "cumTimeSec": 0.000406,
+            "perCallSelfUs": 0.05,
+            "perCallCumUs": 0.05
+          },
+          {
+            "function": "<method 'items' of 'dict' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 4.9e-05,
+            "cumTimeSec": 4.9e-05,
+            "perCallSelfUs": 0.16,
+            "perCallCumUs": 0.16
+          },
+          {
+            "function": "<built-in method builtins.len>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 3.5e-05,
+            "cumTimeSec": 3.5e-05,
+            "perCallSelfUs": 0.12,
+            "perCallCumUs": 0.12
+          },
+          {
+            "function": "<built-in method builtins.min>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 3.3e-05,
+            "cumTimeSec": 3.3e-05,
+            "perCallSelfUs": 0.22,
+            "perCallCumUs": 0.22
+          },
+          {
+            "function": "<built-in method builtins.max>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 2.7e-05,
+            "cumTimeSec": 2.7e-05,
+            "perCallSelfUs": 0.18,
+            "perCallCumUs": 0.18
+          },
+          {
+            "function": "<method 'disable' of '_lsprof.Profiler' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 1,
+            "selfTimeSec": 2.2e-05,
+            "cumTimeSec": 2.2e-05,
+            "perCallSelfUs": 22.1,
+            "perCallCumUs": 22.1
+          },
+          {
+            "function": "supported_max_depth",
+            "filename": "orderbook_engine.py",
+            "line": 204,
+            "callCount": 150,
+            "selfTimeSec": 2.1e-05,
+            "cumTimeSec": 2.1e-05,
+            "perCallSelfUs": 0.14,
+            "perCallCumUs": 0.14
+          },
+          {
+            "function": "<built-in method math.isfinite>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 2e-05,
+            "cumTimeSec": 2e-05,
+            "perCallSelfUs": 0.13,
+            "perCallCumUs": 0.13
+          }
+        ]
+      },
+      "depth_200": {
+        "depth": 200,
+        "callCount": 150,
+        "viewWallSec": 0.06265290000010282,
+        "perCallViewUs": 417.68600000068545,
+        "jsonWallSec": 0.05507900001248345,
+        "perCallJsonUs": 367.19333341655636,
+        "combinedPerCallUs": 784.8793334172418,
+        "averagePayloadSizeBytes": 22094,
+        "topFunctions": [
+          {
+            "function": "to_view",
+            "filename": "orderbook_engine.py",
+            "line": 463,
+            "callCount": 150,
+            "selfTimeSec": 0.032138,
+            "cumTimeSec": 0.105146,
+            "perCallSelfUs": 214.25,
+            "perCallCumUs": 700.97
+          },
+          {
+            "function": "<built-in method builtins.round>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 120450,
+            "selfTimeSec": 0.055086,
+            "cumTimeSec": 0.055086,
+            "perCallSelfUs": 0.46,
+            "perCallCumUs": 0.46
+          },
+          {
+            "function": "<built-in method builtins.sorted>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 0.006228,
+            "cumTimeSec": 0.00956,
+            "perCallSelfUs": 20.76,
+            "perCallCumUs": 31.87
+          },
+          {
+            "function": "<method 'append' of 'list' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 60000,
+            "selfTimeSec": 0.008122,
+            "cumTimeSec": 0.008122,
+            "perCallSelfUs": 0.14,
+            "perCallCumUs": 0.14
+          },
+          {
+            "function": "<lambda>",
+            "filename": "orderbook_engine.py",
+            "line": 498,
+            "callCount": 30000,
+            "selfTimeSec": 0.001695,
+            "cumTimeSec": 0.001695,
+            "perCallSelfUs": 0.06,
+            "perCallCumUs": 0.06
+          },
+          {
+            "function": "<lambda>",
+            "filename": "orderbook_engine.py",
+            "line": 499,
+            "callCount": 30000,
+            "selfTimeSec": 0.001637,
+            "cumTimeSec": 0.001637,
+            "perCallSelfUs": 0.05,
+            "perCallCumUs": 0.05
+          },
+          {
+            "function": "<method 'items' of 'dict' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 6e-05,
+            "cumTimeSec": 6e-05,
+            "perCallSelfUs": 0.2,
+            "perCallCumUs": 0.2
+          },
+          {
+            "function": "<built-in method builtins.min>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 5.6e-05,
+            "cumTimeSec": 5.6e-05,
+            "perCallSelfUs": 0.38,
+            "perCallCumUs": 0.38
+          },
+          {
+            "function": "<built-in method builtins.len>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 4.2e-05,
+            "cumTimeSec": 4.2e-05,
+            "perCallSelfUs": 0.14,
+            "perCallCumUs": 0.14
+          },
+          {
+            "function": "<method 'disable' of '_lsprof.Profiler' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 1,
+            "selfTimeSec": 3e-05,
+            "cumTimeSec": 3e-05,
+            "perCallSelfUs": 30.2,
+            "perCallCumUs": 30.2
+          },
+          {
+            "function": "supported_max_depth",
+            "filename": "orderbook_engine.py",
+            "line": 204,
+            "callCount": 150,
+            "selfTimeSec": 2.9e-05,
+            "cumTimeSec": 2.9e-05,
+            "perCallSelfUs": 0.19,
+            "perCallCumUs": 0.19
+          },
+          {
+            "function": "<built-in method builtins.max>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 2.9e-05,
+            "cumTimeSec": 2.9e-05,
+            "perCallSelfUs": 0.19,
+            "perCallCumUs": 0.19
+          },
+          {
+            "function": "<built-in method math.isfinite>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 2.4e-05,
+            "cumTimeSec": 2.4e-05,
+            "perCallSelfUs": 0.16,
+            "perCallCumUs": 0.16
+          }
+        ]
+      },
+      "depth_1000": {
+        "depth": 1000,
+        "callCount": 150,
+        "viewWallSec": 0.30637399997795,
+        "perCallViewUs": 2042.4933331863333,
+        "jsonWallSec": 0.2662047000194434,
+        "perCallJsonUs": 1774.6980001296229,
+        "combinedPerCallUs": 3817.191333315956,
+        "averagePayloadSizeBytes": 111229,
+        "topFunctions": [
+          {
+            "function": "to_view",
+            "filename": "orderbook_engine.py",
+            "line": 463,
+            "callCount": 150,
+            "selfTimeSec": 0.153618,
+            "cumTimeSec": 0.520639,
+            "perCallSelfUs": 1024.12,
+            "perCallCumUs": 3470.93
+          },
+          {
+            "function": "<built-in method builtins.round>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 600450,
+            "selfTimeSec": 0.284452,
+            "cumTimeSec": 0.284452,
+            "perCallSelfUs": 0.47,
+            "perCallCumUs": 0.47
+          },
+          {
+            "function": "<built-in method builtins.sorted>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 0.028755,
+            "cumTimeSec": 0.044615,
+            "perCallSelfUs": 95.85,
+            "perCallCumUs": 148.72
+          },
+          {
+            "function": "<method 'append' of 'list' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300000,
+            "selfTimeSec": 0.037679,
+            "cumTimeSec": 0.037679,
+            "perCallSelfUs": 0.13,
+            "perCallCumUs": 0.13
+          },
+          {
+            "function": "<lambda>",
+            "filename": "orderbook_engine.py",
+            "line": 498,
+            "callCount": 150000,
+            "selfTimeSec": 0.008018,
+            "cumTimeSec": 0.008018,
+            "perCallSelfUs": 0.05,
+            "perCallCumUs": 0.05
+          },
+          {
+            "function": "<lambda>",
+            "filename": "orderbook_engine.py",
+            "line": 499,
+            "callCount": 150000,
+            "selfTimeSec": 0.007842,
+            "cumTimeSec": 0.007842,
+            "perCallSelfUs": 0.05,
+            "perCallCumUs": 0.05
+          },
+          {
+            "function": "<built-in method builtins.min>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 7.3e-05,
+            "cumTimeSec": 7.3e-05,
+            "perCallSelfUs": 0.48,
+            "perCallCumUs": 0.48
+          },
+          {
+            "function": "<method 'items' of 'dict' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 5.7e-05,
+            "cumTimeSec": 5.7e-05,
+            "perCallSelfUs": 0.19,
+            "perCallCumUs": 0.19
+          },
+          {
+            "function": "<built-in method builtins.len>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 5.1e-05,
+            "cumTimeSec": 5.1e-05,
+            "perCallSelfUs": 0.17,
+            "perCallCumUs": 0.17
+          },
+          {
+            "function": "supported_max_depth",
+            "filename": "orderbook_engine.py",
+            "line": 204,
+            "callCount": 150,
+            "selfTimeSec": 3.2e-05,
+            "cumTimeSec": 3.2e-05,
+            "perCallSelfUs": 0.21,
+            "perCallCumUs": 0.21
+          },
+          {
+            "function": "<built-in method builtins.max>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 3.1e-05,
+            "cumTimeSec": 3.1e-05,
+            "perCallSelfUs": 0.21,
+            "perCallCumUs": 0.21
+          },
+          {
+            "function": "<built-in method math.isfinite>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 3.1e-05,
+            "cumTimeSec": 3.1e-05,
+            "perCallSelfUs": 0.21,
+            "perCallCumUs": 0.21
+          },
+          {
+            "function": "<method 'disable' of '_lsprof.Profiler' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 1,
+            "selfTimeSec": 2.9e-05,
+            "cumTimeSec": 2.9e-05,
+            "perCallSelfUs": 28.6,
+            "perCallCumUs": 28.6
+          }
+        ]
+      }
+    },
+    "websocketBroadcast": {
+      "clients_1": {
+        "clientCount": 1,
+        "callCount": 150,
+        "totalMessagesSent": 150,
+        "totalBytesSent": 890442,
+        "elapsedSec": 0.013158400019165128,
+        "perBroadcastUs": 87.72266679443419,
+        "topFunctions": [
+          {
+            "function": "broadcast",
+            "filename": "__init__.py",
+            "line": 46,
+            "callCount": 150,
+            "selfTimeSec": 0.000159,
+            "cumTimeSec": 0.013108,
+            "perCallSelfUs": 1.06,
+            "perCallCumUs": 87.39
+          },
+          {
+            "function": "send_json",
+            "filename": "diagnose_backend_cpu.py",
+            "line": 85,
+            "callCount": 150,
+            "selfTimeSec": 0.000145,
+            "cumTimeSec": 0.012917,
+            "perCallSelfUs": 0.97,
+            "perCallCumUs": 86.12
+          },
+          {
+            "function": "dumps",
+            "filename": "__init__.py",
+            "line": 183,
+            "callCount": 150,
+            "selfTimeSec": 4.7e-05,
+            "cumTimeSec": 0.012681,
+            "perCallSelfUs": 0.31,
+            "perCallCumUs": 84.54
+          },
+          {
+            "function": "encode",
+            "filename": "encoder.py",
+            "line": 183,
+            "callCount": 150,
+            "selfTimeSec": 0.000129,
+            "cumTimeSec": 0.012634,
+            "perCallSelfUs": 0.86,
+            "perCallCumUs": 84.23
+          },
+          {
+            "function": "iterencode",
+            "filename": "encoder.py",
+            "line": 205,
+            "callCount": 150,
+            "selfTimeSec": 0.01245,
+            "cumTimeSec": 0.01245,
+            "perCallSelfUs": 83.0,
+            "perCallCumUs": 83.0
+          },
+          {
+            "function": "<method 'encode' of 'str' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 5.2e-05,
+            "cumTimeSec": 5.2e-05,
+            "perCallSelfUs": 0.35,
+            "perCallCumUs": 0.35
+          },
+          {
+            "function": "<built-in method builtins.isinstance>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 3.6e-05,
+            "cumTimeSec": 3.6e-05,
+            "perCallSelfUs": 0.12,
+            "perCallCumUs": 0.12
+          },
+          {
+            "function": "<method 'disable' of '_lsprof.Profiler' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 1,
+            "selfTimeSec": 2.7e-05,
+            "cumTimeSec": 2.7e-05,
+            "perCallSelfUs": 26.5,
+            "perCallCumUs": 26.5
+          },
+          {
+            "function": "<method 'append' of 'list' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 2.4e-05,
+            "cumTimeSec": 2.4e-05,
+            "perCallSelfUs": 0.16,
+            "perCallCumUs": 0.16
+          },
+          {
+            "function": "<method 'join' of 'str' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 2e-05,
+            "cumTimeSec": 2e-05,
+            "perCallSelfUs": 0.13,
+            "perCallCumUs": 0.13
+          },
+          {
+            "function": "<built-in method time.time>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 1.6e-05,
+            "cumTimeSec": 1.6e-05,
+            "perCallSelfUs": 0.11,
+            "perCallCumUs": 0.11
+          },
+          {
+            "function": "next_sequence",
+            "filename": "__init__.py",
+            "line": 25,
+            "callCount": 150,
+            "selfTimeSec": 1.6e-05,
+            "cumTimeSec": 1.6e-05,
+            "perCallSelfUs": 0.1,
+            "perCallCumUs": 0.1
+          },
+          {
+            "function": "<built-in method builtins.len>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 1.5e-05,
+            "cumTimeSec": 1.5e-05,
+            "perCallSelfUs": 0.1,
+            "perCallCumUs": 0.1
+          },
+          {
+            "function": "<built-in method time.perf_counter>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 2,
+            "selfTimeSec": 1e-06,
+            "cumTimeSec": 1e-06,
+            "perCallSelfUs": 0.4,
+            "perCallCumUs": 0.4
+          }
+        ]
+      },
+      "clients_2": {
+        "clientCount": 2,
+        "callCount": 150,
+        "totalMessagesSent": 300,
+        "totalBytesSent": 1780884,
+        "elapsedSec": 0.025191399996401742,
+        "perBroadcastUs": 167.9426666426783,
+        "topFunctions": [
+          {
+            "function": "broadcast",
+            "filename": "__init__.py",
+            "line": 46,
+            "callCount": 150,
+            "selfTimeSec": 0.00019,
+            "cumTimeSec": 0.025146,
+            "perCallSelfUs": 1.27,
+            "perCallCumUs": 167.64
+          },
+          {
+            "function": "send_json",
+            "filename": "diagnose_backend_cpu.py",
+            "line": 85,
+            "callCount": 300,
+            "selfTimeSec": 0.000275,
+            "cumTimeSec": 0.024922,
+            "perCallSelfUs": 0.92,
+            "perCallCumUs": 83.07
+          },
+          {
+            "function": "dumps",
+            "filename": "__init__.py",
+            "line": 183,
+            "callCount": 300,
+            "selfTimeSec": 8.8e-05,
+            "cumTimeSec": 0.024488,
+            "perCallSelfUs": 0.29,
+            "perCallCumUs": 81.63
+          },
+          {
+            "function": "encode",
+            "filename": "encoder.py",
+            "line": 183,
+            "callCount": 300,
+            "selfTimeSec": 0.000238,
+            "cumTimeSec": 0.0244,
+            "perCallSelfUs": 0.79,
+            "perCallCumUs": 81.33
+          },
+          {
+            "function": "iterencode",
+            "filename": "encoder.py",
+            "line": 205,
+            "callCount": 300,
+            "selfTimeSec": 0.024059,
+            "cumTimeSec": 0.024059,
+            "perCallSelfUs": 80.2,
+            "perCallCumUs": 80.2
+          },
+          {
+            "function": "<method 'encode' of 'str' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 8.7e-05,
+            "cumTimeSec": 8.7e-05,
+            "perCallSelfUs": 0.29,
+            "perCallCumUs": 0.29
+          },
+          {
+            "function": "<built-in method builtins.isinstance>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 600,
+            "selfTimeSec": 6.6e-05,
+            "cumTimeSec": 6.6e-05,
+            "perCallSelfUs": 0.11,
+            "perCallCumUs": 0.11
+          },
+          {
+            "function": "<method 'append' of 'list' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 4.3e-05,
+            "cumTimeSec": 4.3e-05,
+            "perCallSelfUs": 0.14,
+            "perCallCumUs": 0.14
+          },
+          {
+            "function": "<method 'join' of 'str' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 3.7e-05,
+            "cumTimeSec": 3.7e-05,
+            "perCallSelfUs": 0.12,
+            "perCallCumUs": 0.12
+          },
+          {
+            "function": "<built-in method builtins.len>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 300,
+            "selfTimeSec": 2.9e-05,
+            "cumTimeSec": 2.9e-05,
+            "perCallSelfUs": 0.1,
+            "perCallCumUs": 0.1
+          },
+          {
+            "function": "<method 'disable' of '_lsprof.Profiler' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 1,
+            "selfTimeSec": 2.1e-05,
+            "cumTimeSec": 2.1e-05,
+            "perCallSelfUs": 21.4,
+            "perCallCumUs": 21.4
+          },
+          {
+            "function": "next_sequence",
+            "filename": "__init__.py",
+            "line": 25,
+            "callCount": 150,
+            "selfTimeSec": 1.7e-05,
+            "cumTimeSec": 1.7e-05,
+            "perCallSelfUs": 0.12,
+            "perCallCumUs": 0.12
+          },
+          {
+            "function": "<built-in method time.time>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 1.6e-05,
+            "cumTimeSec": 1.6e-05,
+            "perCallSelfUs": 0.11,
+            "perCallCumUs": 0.11
+          },
+          {
+            "function": "<built-in method time.perf_counter>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 2,
+            "selfTimeSec": 1e-06,
+            "cumTimeSec": 1e-06,
+            "perCallSelfUs": 0.3,
+            "perCallCumUs": 0.3
+          }
+        ]
+      },
+      "clients_5": {
+        "clientCount": 5,
+        "callCount": 150,
+        "totalMessagesSent": 750,
+        "totalBytesSent": 4452210,
+        "elapsedSec": 0.06554250000044703,
+        "perBroadcastUs": 436.95000000298023,
+        "topFunctions": [
+          {
+            "function": "broadcast",
+            "filename": "__init__.py",
+            "line": 46,
+            "callCount": 150,
+            "selfTimeSec": 0.000371,
+            "cumTimeSec": 0.065487,
+            "perCallSelfUs": 2.48,
+            "perCallCumUs": 436.58
+          },
+          {
+            "function": "send_json",
+            "filename": "diagnose_backend_cpu.py",
+            "line": 85,
+            "callCount": 750,
+            "selfTimeSec": 0.000668,
+            "cumTimeSec": 0.065075,
+            "perCallSelfUs": 0.89,
+            "perCallCumUs": 86.77
+          },
+          {
+            "function": "dumps",
+            "filename": "__init__.py",
+            "line": 183,
+            "callCount": 750,
+            "selfTimeSec": 0.00022,
+            "cumTimeSec": 0.063941,
+            "perCallSelfUs": 0.29,
+            "perCallCumUs": 85.26
+          },
+          {
+            "function": "encode",
+            "filename": "encoder.py",
+            "line": 183,
+            "callCount": 750,
+            "selfTimeSec": 0.000625,
+            "cumTimeSec": 0.063722,
+            "perCallSelfUs": 0.83,
+            "perCallCumUs": 84.96
+          },
+          {
+            "function": "iterencode",
+            "filename": "encoder.py",
+            "line": 205,
+            "callCount": 750,
+            "selfTimeSec": 0.062818,
+            "cumTimeSec": 0.062818,
+            "perCallSelfUs": 83.76,
+            "perCallCumUs": 83.76
+          },
+          {
+            "function": "<method 'encode' of 'str' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 750,
+            "selfTimeSec": 0.000257,
+            "cumTimeSec": 0.000257,
+            "perCallSelfUs": 0.34,
+            "perCallCumUs": 0.34
+          },
+          {
+            "function": "<built-in method builtins.isinstance>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 1500,
+            "selfTimeSec": 0.000176,
+            "cumTimeSec": 0.000176,
+            "perCallSelfUs": 0.12,
+            "perCallCumUs": 0.12
+          },
+          {
+            "function": "<method 'append' of 'list' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 750,
+            "selfTimeSec": 0.000113,
+            "cumTimeSec": 0.000113,
+            "perCallSelfUs": 0.15,
+            "perCallCumUs": 0.15
+          },
+          {
+            "function": "<method 'join' of 'str' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 750,
+            "selfTimeSec": 0.000102,
+            "cumTimeSec": 0.000102,
+            "perCallSelfUs": 0.14,
+            "perCallCumUs": 0.14
+          },
+          {
+            "function": "<built-in method builtins.len>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 750,
+            "selfTimeSec": 9.6e-05,
+            "cumTimeSec": 9.6e-05,
+            "perCallSelfUs": 0.13,
+            "perCallCumUs": 0.13
+          },
+          {
+            "function": "<method 'disable' of '_lsprof.Profiler' objects>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 1,
+            "selfTimeSec": 2.9e-05,
+            "cumTimeSec": 2.9e-05,
+            "perCallSelfUs": 28.7,
+            "perCallCumUs": 28.7
+          },
+          {
+            "function": "<built-in method time.time>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 150,
+            "selfTimeSec": 2.2e-05,
+            "cumTimeSec": 2.2e-05,
+            "perCallSelfUs": 0.15,
+            "perCallCumUs": 0.15
+          },
+          {
+            "function": "next_sequence",
+            "filename": "__init__.py",
+            "line": 25,
+            "callCount": 150,
+            "selfTimeSec": 1.8e-05,
+            "cumTimeSec": 1.8e-05,
+            "perCallSelfUs": 0.12,
+            "perCallCumUs": 0.12
+          },
+          {
+            "function": "<built-in method time.perf_counter>",
+            "filename": "~",
+            "line": 0,
+            "callCount": 2,
+            "selfTimeSec": 1e-06,
+            "cumTimeSec": 1e-06,
+            "perCallSelfUs": 0.4,
+            "perCallCumUs": 0.4
+          }
+        ]
+      }
+    },
+    "endToEndPipeline": {
+      "eventCount": 1500,
+      "streamRateHz": 25,
+      "totalWallSec": 0.17469970000092871,
+      "perEventTotalUs": 116.4664666672858,
+      "broadcastCount": 499,
+      "totalWebSocketMessages": 499,
+      "totalWebSocketBytes": 2985119,
+      "eventAmplificationFactor": 0.333,
+      "topFunctions": [
+        {
+          "function": "to_view",
+          "filename": "orderbook_engine.py",
+          "line": 463,
+          "callCount": 499,
+          "selfTimeSec": 0.0276,
+          "cumTimeSec": 0.08446,
+          "perCallSelfUs": 55.31,
+          "perCallCumUs": 169.26
+        },
+        {
+          "function": "broadcast",
+          "filename": "__init__.py",
+          "line": 46,
+          "callCount": 499,
+          "selfTimeSec": 0.000782,
+          "cumTimeSec": 0.046477,
+          "perCallSelfUs": 1.57,
+          "perCallCumUs": 93.14
+        },
+        {
+          "function": "send_json",
+          "filename": "diagnose_backend_cpu.py",
+          "line": 85,
+          "callCount": 499,
+          "selfTimeSec": 0.000638,
+          "cumTimeSec": 0.045522,
+          "perCallSelfUs": 1.28,
+          "perCallCumUs": 91.23
+        },
+        {
+          "function": "dumps",
+          "filename": "__init__.py",
+          "line": 183,
+          "callCount": 499,
+          "selfTimeSec": 0.000227,
+          "cumTimeSec": 0.043897,
+          "perCallSelfUs": 0.46,
+          "perCallCumUs": 87.97
+        },
+        {
+          "function": "encode",
+          "filename": "encoder.py",
+          "line": 183,
+          "callCount": 499,
+          "selfTimeSec": 0.000609,
+          "cumTimeSec": 0.04367,
+          "perCallSelfUs": 1.22,
+          "perCallCumUs": 87.51
+        },
+        {
+          "function": "iterencode",
+          "filename": "encoder.py",
+          "line": 205,
+          "callCount": 499,
+          "selfTimeSec": 0.042786,
+          "cumTimeSec": 0.042786,
+          "perCallSelfUs": 85.74,
+          "perCallCumUs": 85.74
+        },
+        {
+          "function": "<built-in method builtins.round>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 101297,
+          "selfTimeSec": 0.041479,
+          "cumTimeSec": 0.041479,
+          "perCallSelfUs": 0.41,
+          "perCallCumUs": 0.41
+        },
+        {
+          "function": "apply_ws_event",
+          "filename": "orderbook_engine.py",
+          "line": 654,
+          "callCount": 1500,
+          "selfTimeSec": 0.001186,
+          "cumTimeSec": 0.036306,
+          "perCallSelfUs": 0.79,
+          "perCallCumUs": 24.2
+        },
+        {
+          "function": "apply_ws_event",
+          "filename": "orderbook_engine.py",
+          "line": 296,
+          "callCount": 1500,
+          "selfTimeSec": 0.00723,
+          "cumTimeSec": 0.033388,
+          "perCallSelfUs": 4.82,
+          "perCallCumUs": 22.26
+        },
+        {
+          "function": "_unwrap_coindcx_depth_payload",
+          "filename": "orderbook_engine.py",
+          "line": 82,
+          "callCount": 1500,
+          "selfTimeSec": 0.001421,
+          "cumTimeSec": 0.009108,
+          "perCallSelfUs": 0.95,
+          "perCallCumUs": 6.07
+        },
+        {
+          "function": "<built-in method builtins.sorted>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 998,
+          "selfTimeSec": 0.005593,
+          "cumTimeSec": 0.00835,
+          "perCallSelfUs": 5.6,
+          "perCallCumUs": 8.37
+        },
+        {
+          "function": "_extract_side_updates",
+          "filename": "orderbook_engine.py",
+          "line": 97,
+          "callCount": 3000,
+          "selfTimeSec": 0.003187,
+          "cumTimeSec": 0.007347,
+          "perCallSelfUs": 1.06,
+          "perCallCumUs": 2.45
+        },
+        {
+          "function": "loads",
+          "filename": "__init__.py",
+          "line": 299,
+          "callCount": 1500,
+          "selfTimeSec": 0.000997,
+          "cumTimeSec": 0.007248,
+          "perCallSelfUs": 0.66,
+          "perCallCumUs": 4.83
+        },
+        {
+          "function": "<method 'append' of 'list' objects>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 53399,
+          "selfTimeSec": 0.006778,
+          "cumTimeSec": 0.006778,
+          "perCallSelfUs": 0.13,
+          "perCallCumUs": 0.13
+        },
+        {
+          "function": "decode",
+          "filename": "decoder.py",
+          "line": 333,
+          "callCount": 1500,
+          "selfTimeSec": 0.001919,
+          "cumTimeSec": 0.00582,
+          "perCallSelfUs": 1.28,
+          "perCallCumUs": 3.88
+        },
+        {
+          "function": "_is_crossed",
+          "filename": "orderbook_engine.py",
+          "line": 224,
+          "callCount": 1500,
+          "selfTimeSec": 0.001213,
+          "cumTimeSec": 0.003676,
+          "perCallSelfUs": 0.81,
+          "perCallCumUs": 2.45
+        },
+        {
+          "function": "raw_decode",
+          "filename": "decoder.py",
+          "line": 344,
+          "callCount": 1500,
+          "selfTimeSec": 0.002316,
+          "cumTimeSec": 0.002316,
+          "perCallSelfUs": 1.54,
+          "perCallCumUs": 1.54
+        },
+        {
+          "function": "get_book",
+          "filename": "orderbook_engine.py",
+          "line": 609,
+          "callCount": 1999,
+          "selfTimeSec": 0.001252,
+          "cumTimeSec": 0.00227,
+          "perCallSelfUs": 0.63,
+          "perCallCumUs": 1.14
+        },
+        {
+          "function": "<method 'get' of 'dict' objects>",
+          "filename": "~",
+          "line": 0,
+          "callCount": 13999,
+          "selfTimeSec": 0.002114,
+          "cumTimeSec": 0.002114,
+          "perCallSelfUs": 0.15,
+          "perCallCumUs": 0.15
+        },
+        {
+          "function": "_check_product_flag_match",
+          "filename": "orderbook_engine.py",
+          "line": 119,
+          "callCount": 1500,
+          "selfTimeSec": 0.001362,
+          "cumTimeSec": 0.002044,
+          "perCallSelfUs": 0.91,
+          "perCallCumUs": 1.36
+        },
+        {
+          "function": "_parse_positive_float",
+          "filename": "orderbook_engine.py",
+          "line": 48,
+          "callCount": 3000,
+          "selfTimeSec": 0.001324,
+          "cumTimeSec": 0.001657,
+          "perCallSelfUs": 0.44,
+          "perCallCumUs": 0.55
+        },
+        {
+          "function": "apply_trade",
+          "filename": "footprint_engine.py",
+          "line": 337,
+          "callCount": 250,
+          "selfTimeSec": 0.000834,
+          "cumTimeSec": 0.001445,
+          "perCallSelfUs": 3.34,
+          "perCallCumUs": 5.78
+        },
+        {
+          "function": "<lambda>",
+          "filename": "orderbook_engine.py",
+          "line": 498,
+          "callCount": 24950,
+          "selfTimeSec": 0.001426,
+          "cumTimeSec": 0.001426,
+          "perCallSelfUs": 0.06,
+          "perCallCumUs": 0.06
+        },
+        {
+          "function": "_parse_non_negative_float",
+          "filename": "orderbook_engine.py",
+          "line": 56,
+          "callCount": 3000,
+          "selfTimeSec": 0.001126,
+          "cumTimeSec": 0.00139,
+          "perCallSelfUs": 0.38,
+          "perCallCumUs": 0.46
+        },
+        {
+          "function": "<lambda>",
+          "filename": "orderbook_engine.py",
+          "line": 499,
+          "callCount": 24950,
+          "selfTimeSec": 0.001332,
+          "cumTimeSec": 0.001332,
+          "perCallSelfUs": 0.05,
+          "perCallCumUs": 0.05
+        }
+      ]
+    }
+  }
+}

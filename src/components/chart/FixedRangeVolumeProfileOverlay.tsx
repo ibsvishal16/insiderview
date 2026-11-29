@@ -104,8 +104,9 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
     }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
 
     if (!candles || candles.length === 0) {
       setProfileResult(null);
@@ -282,7 +283,7 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
         const lineEndX = extendRight ? w : maxX;
 
         ctx.save();
-        ctx.strokeStyle = settings.pocColor || '#F23645';
+        ctx.strokeStyle = settings.pocColor || '#FACC15';
         ctx.lineWidth = 1.75;
         ctx.setLineDash(settings.pocLineStyle === 'dashed' ? [4, 4] : []);
         ctx.beginPath();
@@ -290,7 +291,7 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
         ctx.lineTo(lineEndX, yPoc);
         ctx.stroke();
 
-        ctx.fillStyle = settings.pocColor || '#F23645';
+        ctx.fillStyle = settings.pocColor || '#FACC15';
         ctx.font = 'bold 10px "Inter", -apple-system, system-ui, sans-serif';
         ctx.fillText(`POC ${res.pocPrice.toFixed(instrument?.pricePrecision ?? 2)}`, minX + 6, yPoc - 4);
         ctx.restore();
@@ -447,7 +448,7 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
             alignItems: 'center',
             gap: 8,
             fontSize: 11,
-            fontWeight: 500,
+            fontWeight: 600,
             color: badgeText,
             boxShadow: '0 2px 6px rgba(0, 0, 0, 0.2)',
             pointerEvents: 'auto',

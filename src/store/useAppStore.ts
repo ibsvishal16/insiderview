@@ -1,8 +1,35 @@
 import { create } from 'zustand';
 import { getCategoryTabsForExchange } from '../utils/instrument-discovery';
 import { alertAudioManager } from '../utils/alert-audio';
+import {
+  type ExchangeSpecification,
+  getExchangeSpecification,
+  getForexQuoteToUsdRate,
+  calculateOrderFees,
+  calculatePnL,
+} from '../services/trading/ExchangeSpecEngine';
+import {
+  doesPaperTradeMatchChart,
+  evaluateOptionWithDecay,
+  evaluateAnchoredOptionPrice,
+  isIndianOptionSymbol,
+  isIndianOptionUnderlying,
+  isOptionSymbolLike,
+  isSameOptionExpiryWindow,
+  normalizeOptionUnderlyingKey,
+  normalizeSignedOptionTheta,
+  parseOptionContract,
+  parseOptionExpiryTimestampMs,
+} from '../services/trading/OptionPricingEngine';
+import type {
+  ScannerConfig,
+  ScannerRuntimeStatus,
+  UnifiedAlertEvent,
+} from '../types/scanner';
 import type {
   AppThemeId,
+  AppUpdaterState,
+  UIStyleId,
   AuthSessionResponse,
   BackendConnectionState,
   BackendStatus,
@@ -16,20 +43,56 @@ import type {
   ChartVisiblePriceRange,
   CrosshairLegendData,
   DataGap,
+  DraftVisualOrder,
   ExchangeFilter,
   FootprintDisplaySettings,
+  HeatmapDisplaySettings,
   IndicatorConfig,
   IndicatorTypeId,
   Instrument,
   InstrumentTickerSnapshot,
+  OptionChainSnapshot,
+  OptionContractQuote,
+  OptionPositionMeta,
   PriceAlertItem,
   RightDockTab,
+  SavedPayoffStrategy,
+  DeliverySignalFilter,
+  DeliveryUniverse,
+  EventCalendarCategory,
+  EventCalendarUniverse,
+  EventCalendarWindow,
+  FiiDiiChartMode,
+  FoBanSortBy,
+  FoBanViewFilter,
+  FoBuildupBucketFilter,
+  FoBuildupHorizon,
+  FoBuildupScope,
+  ScannerDeliveryPrefs,
+  ScannerEventCalendarPrefs,
+  ScannerFiiDiiPrefs,
+  ScannerFoBanPrefs,
+  ScannerFoBuildupPrefs,
+  ScannerNseMoversPrefs,
+  ScannerOptionWallsPrefs,
+  ScannerOrderflowPrefs,
+  ScannerPayoffLegPref,
+  ScannerSectorRotationPrefs,
+  ScannerStrategyPayoffPrefs,
+  ScannerStrikePickerPrefs,
+  ScannerToolId,
+  ScannerWorkspacePrefs,
+  SectorRotationFilter,
+  SectorRotationTimeframe,
+  StrategyPayoffTemplateId,
   PaperAccount,
   PaperOrder,
   PaperOrderSide,
   PaperOrderType,
   PaperPosition,
   PaperTradeRecord,
+  PythonScriptMarker,
+  PythonScriptPlotSeries,
   StreamConnectionState,
   Timeframe,
   UserProfile,
@@ -49,6 +112,8 @@ import {
   DEFAULT_ADP_SETTINGS,
   DEFAULT_FRDP_SETTINGS,
   DeltaProfileSettings,
+  DEFAULT_MARKET_PROFILE_SETTINGS,
+  MarketProfileSettings,
 } from '../types/market';
 import {
   snapshotsNearlyEqual,
@@ -88,10 +153,27 @@ import {
 
 export { DEFAULT_CHART_SETTINGS };
 
-export const WATCHLIST_MIN_WIDTH = 220;
+export const DEFAULT_HEATMAP_SETTINGS: HeatmapDisplaySettings = {
+  enabled: false,
+  opacity: 0.6,
+  colorScheme: 'bid-ask',
+  minQuantityThreshold: 0,
+  maxDepthLevels: 500,
+  showBids: true,
+  showAsks: true,
+  highlightLiquidityWalls: true,
+  heavyWallsOnly: true,
+  rightAnchored: true,
+  unfilledOnly: true,
+  currentCandleOnly: true,
+  priceStep: 0,
+  minWallAgeSec: 0,
+};
+
+export const WATCHLIST_MIN_WIDTH = 190;
 export const WATCHLIST_MAX_WIDTH = 520;
 export const WATCHLIST_DEFAULT_WIDTH = 310;
-export const WATCHLIST_COLLAPSED_WIDTH = 48;
+export const WATCHLIST_COLLAPSED_WIDTH = 44;
 
 export const LEFT_PANEL_MIN_WIDTH = 185;
 export const LEFT_PANEL_MAX_WIDTH = 360;
@@ -103,10 +185,45 @@ export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayoutSettings = {
   leftPanelWidth: LEFT_PANEL_DEFAULT_WIDTH,
   leftPanelCollapsed: false,
   multiChartLayout: '1x',
+  paperBuySellWidgetOpen: true,
 };
 
 function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId: string } {
   try {
+    if (typeof window !== 'undefined' && window.location?.search) {
+      const searchParams = new URLSearchParams(window.location.search);
+      if (searchParams.get('popout') === '1') {
+        const viewParam = searchParams.get('view');
+        const isOpt = viewParam === 'option-chain';
+        const isScanner = viewParam === 'scanner';
+        const instId = searchParams.get('instrumentId') || '';
+        const sym = isScanner
+          ? 'SCANNER'
+          : searchParams.get('symbol') ||
+            (instId.includes(':') ? instId.split(':').pop()! : instId) ||
+            'BTCUSDT';
+        const finalInstId = isScanner ? 'SCANNER' : instId || sym;
+        const exchangeParam =
+          searchParams.get('exchange') ||
+          deriveExchangeFromInstrumentId(finalInstId, sym);
+        const tf = (searchParams.get('timeframe') || '1m') as Timeframe;
+        const ct = (searchParams.get('chartType') || 'candlestick') as ChartType;
+        const popoutTab: ChartTabItem = {
+          id: `tab-popout-${Date.now()}`,
+          title: isScanner ? 'Scanner' : isOpt ? `Option Chain · ${sym}` : `${sym} · ${tf}`,
+          instrumentId: finalInstId,
+          symbol: sym,
+          exchange: exchangeParam as ExchangeFilter,
+          timeframe: tf,
+          chartType: ct,
+          tabType: isScanner ? 'scanner' : isOpt ? 'option-chain' : 'chart',
+          optionChainUnderlying: searchParams.get('underlying') || sym,
+          optionChainProvider: searchParams.get('provider') || 'DERIBIT',
+        };
+        return { chartTabs: [popoutTab], activeTabId: popoutTab.id };
+      }
+    }
+
     const raw =
       typeof window !== 'undefined'
         ? window.localStorage?.getItem('insiderview_chart_tabs')
@@ -142,6 +259,9 @@ function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId: strin
 function persistChartTabs(tabs: ChartTabItem[], activeTabId: string) {
   try {
     if (typeof window !== 'undefined') {
+      if (window.location?.search && new URLSearchParams(window.location.search).get('popout') === '1') {
+        return;
+      }
       window.localStorage?.setItem(
         'insiderview_chart_tabs',
         JSON.stringify({ tabs, activeTabId }),
@@ -256,6 +376,70 @@ function persistPaperTrading(
   } catch {}
 }
 
+const PAPER_BUYSELL_WIDGET_STORAGE_KEY = 'insiderview_paper_buysell_widget_open';
+const PAPER_HISTORICAL_LEVELS_STORAGE_KEY = 'insiderview_paper_historical_levels_visible';
+const TRADING_SHOW_BUYSELL_STORAGE_KEY = 'insiderview_trading_show_buysell';
+
+interface UserScopedBoolPref {
+  userId: string | null;
+  value: boolean;
+}
+
+function readUserScopedBoolPref(storageKey: string): UserScopedBoolPref | null {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
+      const raw = window.localStorage.getItem(storageKey);
+      if (raw === 'true' || raw === 'false') {
+        return { userId: null, value: raw === 'true' };
+      }
+      if (raw && raw.startsWith('{')) {
+        const parsed = JSON.parse(raw) as { userId?: unknown; value?: unknown };
+        if (parsed && typeof parsed === 'object' && typeof parsed.value === 'boolean') {
+          return {
+            userId: typeof parsed.userId === 'string' && parsed.userId.trim() ? parsed.userId : null,
+            value: parsed.value,
+          };
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function persistUserScopedBoolPref(
+  storageKey: string,
+  value: boolean,
+  userId: string | null = null,
+): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      const payload: UserScopedBoolPref = { userId, value };
+      window.localStorage.setItem(storageKey, JSON.stringify(payload));
+    }
+  } catch {}
+}
+
+function clearUserScopedBoolPref(storageKey: string): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.removeItem === 'function') {
+      window.localStorage.removeItem(storageKey);
+    }
+  } catch {}
+}
+
+function resolveUserScopedBoolFallback(
+  storageKey: string,
+  userId: string | null | undefined,
+  defaultValue: boolean,
+): boolean {
+  if (!userId) return defaultValue;
+  const saved = readUserScopedBoolPref(storageKey);
+  if (saved && saved.userId === userId) {
+    return saved.value;
+  }
+  return defaultValue;
+}
+
 export const DEFAULT_WATCHLISTS: UserWatchlistCollection[] = [
   {
     id: 'default',
@@ -265,11 +449,11 @@ export const DEFAULT_WATCHLISTS: UserWatchlistCollection[] = [
 ];
 
 export const DEFAULT_WATCHLIST_VIEW_PREFS: WatchlistViewPrefs = {
-  tableView: true,
+  tableView: false,
   showLast: true,
   showChange: false,
   showChangePct: true,
-  showVolume: true,
+  showVolume: false,
   showLogo: true,
   symbolDisplay: 'ticker',
 };
@@ -278,6 +462,552 @@ export const DEFAULT_INDICATORS: IndicatorConfig[] = [
   { id: 'ema20', typeId: 'ema', name: 'EMA (20)', enabled: false, params: { period: 20 }, color: '#2962ff' },
   { id: 'rsi14', typeId: 'rsi', name: 'RSI (14)', enabled: false, params: { period: 14 }, color: '#ab47bc' },
 ];
+
+const SCANNER_PREFS_STORAGE_KEY = 'insiderview_scanner_prefs';
+
+export const DEFAULT_SCANNER_PREFERENCES: ScannerWorkspacePrefs = {
+  activeTool: 'smart-strike-picker',
+  strikePicker: {
+    market: 'NSE',
+    underlying: 'NIFTY',
+    selectedExpiry: '',
+    bias: 'BULLISH_BUY',
+    style: 'SCALP',
+    maxCapital: '',
+  },
+  nseMovers: {
+    universe: 'NIFTY',
+  },
+  optionWalls: {
+    market: 'ALL',
+    wallFilter: 'ALL',
+    thresholdPct: 1.0,
+    onlyMatched: false,
+  },
+  fiiDii: {
+    days: 15,
+    chartMode: 'FNO_IDX_NET',
+  },
+  sectorRotation: {
+    timeframe: '1D',
+    flowFilter: 'ALL',
+  },
+  foBuildup: {
+    horizon: '1D',
+    bucketFilter: 'ALL',
+    scope: 'ALL',
+  },
+  delivery: {
+    universe: 'FO',
+    minDelivPct: 50,
+    minVolRatio: 1.0,
+    signalFilter: 'ALL',
+  },
+  foBan: {
+    viewFilter: 'ALL_WATCHLIST',
+    sortBy: 'MWPL_PCT',
+  },
+  eventCalendar: {
+    windowDays: 30,
+    universe: 'ALL',
+    categoryFilter: 'ALL',
+  },
+  strategyPayoff: {
+    market: 'NSE',
+    underlying: 'NIFTY',
+    selectedExpiry: '',
+    template: 'IRON_CONDOR',
+    customLegs: [],
+    savedStrategies: [],
+  },
+  orderflow: {
+    market: 'CRYPTO',
+    signalFilter: 'ALL',
+  },
+};
+
+export function cloneScannerPreferences(prefs: ScannerWorkspacePrefs): ScannerWorkspacePrefs {
+  return {
+    activeTool: prefs.activeTool,
+    strikePicker: { ...prefs.strikePicker },
+    nseMovers: { ...prefs.nseMovers },
+    optionWalls: { ...prefs.optionWalls },
+    fiiDii: { ...prefs.fiiDii },
+    sectorRotation: { ...prefs.sectorRotation },
+    foBuildup: { ...prefs.foBuildup },
+    delivery: { ...prefs.delivery },
+    foBan: { ...prefs.foBan },
+    eventCalendar: { ...prefs.eventCalendar },
+    strategyPayoff: {
+      ...prefs.strategyPayoff,
+      customLegs: (prefs.strategyPayoff.customLegs ?? []).map((leg) => ({ ...leg })),
+      savedStrategies: (prefs.strategyPayoff.savedStrategies ?? []).map((s) => ({
+        ...s,
+        legs: s.legs.map((leg) => ({ ...leg })),
+      })),
+    },
+    orderflow: { ...prefs.orderflow },
+  };
+}
+
+function sanitizePayoffLegs(raw: unknown): ScannerPayoffLegPref[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ScannerPayoffLegPref[] = [];
+  for (let i = 0; i < raw.length && out.length < 20; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const leg = item as Record<string, unknown>;
+    const action = leg.action === 'BUY' || leg.action === 'SELL' ? leg.action : null;
+    const side = leg.side === 'CALL' || leg.side === 'PUT' ? leg.side : null;
+    const strike = typeof leg.strike === 'number' && Number.isFinite(leg.strike) && leg.strike > 0 ? leg.strike : null;
+    if (!action || !side || strike === null) continue;
+    const lotsRaw = typeof leg.lots === 'number' && Number.isFinite(leg.lots) ? Math.round(leg.lots) : 1;
+    const lots = Math.max(1, Math.min(100, lotsRaw));
+    const premiumRaw = typeof leg.premium === 'number' && Number.isFinite(leg.premium) && leg.premium >= 0 ? leg.premium : 0;
+    const ivRaw = typeof leg.iv === 'number' && Number.isFinite(leg.iv) && leg.iv > 0 ? leg.iv : 20;
+    const id =
+      typeof leg.id === 'string' && leg.id.trim()
+        ? leg.id.trim().slice(0, 64)
+        : `leg-${i}-${strike}-${side}`;
+    out.push({
+      id,
+      action,
+      side,
+      strike,
+      lots,
+      premium: Number(premiumRaw.toFixed(2)),
+      iv: Number(ivRaw.toFixed(2)),
+      enabled: leg.enabled !== false,
+    });
+  }
+  return out;
+}
+
+function sanitizeSavedPayoffStrategies(raw: unknown): SavedPayoffStrategy[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SavedPayoffStrategy[] = [];
+  for (let i = 0; i < raw.length && out.length < 20; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const s = item as Record<string, unknown>;
+    const name = typeof s.name === 'string' ? s.name.trim().slice(0, 40) : '';
+    const legs = sanitizePayoffLegs(s.legs);
+    if (!name || legs.length === 0) continue;
+    const market = s.market === 'CRYPTO' || s.market === 'NSE' ? s.market : 'NSE';
+    const underlying =
+      typeof s.underlying === 'string' && s.underlying.trim()
+        ? s.underlying.trim().toUpperCase().slice(0, 32)
+        : market === 'NSE'
+          ? 'NIFTY'
+          : 'BTC';
+    const id =
+      typeof s.id === 'string' && s.id.trim()
+        ? s.id.trim().slice(0, 64)
+        : `strat-${i}-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+    out.push({ id, name, market, underlying, legs });
+  }
+  return out;
+}
+
+export function sanitizeScannerPreferences(
+  raw: unknown,
+  fallback: ScannerWorkspacePrefs = DEFAULT_SCANNER_PREFERENCES,
+): ScannerWorkspacePrefs {
+  if (!raw || typeof raw !== 'object') {
+    return cloneScannerPreferences(fallback);
+  }
+  const r = raw as Record<string, unknown>;
+  const activeTool: ScannerToolId =
+    r.activeTool === 'nse-movers' ||
+    r.activeTool === 'option-walls' ||
+    r.activeTool === 'fii-dii' ||
+    r.activeTool === 'sector-rotation' ||
+    r.activeTool === 'fo-buildup' ||
+    r.activeTool === 'delivery-scanner' ||
+    r.activeTool === 'fo-ban' ||
+    r.activeTool === 'event-calendar' ||
+    r.activeTool === 'strategy-payoff' ||
+    r.activeTool === 'orderflow-scanner' ||
+    r.activeTool === 'smart-strike-picker'
+      ? r.activeTool
+      : fallback.activeTool;
+
+  const spRaw =
+    r.strikePicker && typeof r.strikePicker === 'object'
+      ? (r.strikePicker as Record<string, unknown>)
+      : {};
+  const spMarket: ScannerStrikePickerPrefs['market'] =
+    spRaw.market === 'CRYPTO' || spRaw.market === 'NSE'
+      ? spRaw.market
+      : fallback.strikePicker.market;
+  const spUnderlyingRaw =
+    typeof spRaw.underlying === 'string' && spRaw.underlying.trim()
+      ? spRaw.underlying.trim().toUpperCase().slice(0, 32)
+      : fallback.strikePicker.underlying;
+  const spSelectedExpiry =
+    typeof spRaw.selectedExpiry === 'string'
+      ? spRaw.selectedExpiry.trim().slice(0, 24)
+      : fallback.strikePicker.selectedExpiry;
+  const spBias: ScannerStrikePickerPrefs['bias'] =
+    spRaw.bias === 'BEARISH_BUY' || spRaw.bias === 'NEUTRAL_SELL' || spRaw.bias === 'BULLISH_BUY'
+      ? spRaw.bias
+      : fallback.strikePicker.bias;
+  const spStyle: ScannerStrikePickerPrefs['style'] =
+    spRaw.style === 'SWING' ||
+    spRaw.style === 'SAFE_ITM' ||
+    spRaw.style === 'LOTTO' ||
+    spRaw.style === 'SCALP'
+      ? spRaw.style
+      : fallback.strikePicker.style;
+  const spMaxCapital =
+    typeof spRaw.maxCapital === 'string'
+      ? spRaw.maxCapital.slice(0, 20)
+      : fallback.strikePicker.maxCapital;
+
+  const nmRaw =
+    r.nseMovers && typeof r.nseMovers === 'object'
+      ? (r.nseMovers as Record<string, unknown>)
+      : {};
+  const nmUniverse: ScannerNseMoversPrefs['universe'] =
+    nmRaw.universe === 'FOSec' ||
+    nmRaw.universe === 'BANKNIFTY' ||
+    nmRaw.universe === 'NIFTYNEXT50' ||
+    nmRaw.universe === 'NIFTY'
+      ? nmRaw.universe
+      : fallback.nseMovers.universe;
+
+  const owRaw =
+    r.optionWalls && typeof r.optionWalls === 'object'
+      ? (r.optionWalls as Record<string, unknown>)
+      : {};
+  const owMarket: ScannerOptionWallsPrefs['market'] =
+    owRaw.market === 'NSE' || owRaw.market === 'CRYPTO' || owRaw.market === 'ALL'
+      ? owRaw.market
+      : fallback.optionWalls.market;
+  const owFilter: ScannerOptionWallsPrefs['wallFilter'] =
+    owRaw.wallFilter === 'OI_SUPPORT' ||
+    owRaw.wallFilter === 'OI_RESISTANCE' ||
+    owRaw.wallFilter === 'GEX_PUT_WALL' ||
+    owRaw.wallFilter === 'GEX_CALL_WALL' ||
+    owRaw.wallFilter === 'ALL'
+      ? owRaw.wallFilter
+      : fallback.optionWalls.wallFilter;
+  const owThreshold =
+    typeof owRaw.thresholdPct === 'number' &&
+    Number.isFinite(owRaw.thresholdPct) &&
+    owRaw.thresholdPct > 0 &&
+    owRaw.thresholdPct <= 25
+      ? owRaw.thresholdPct
+      : fallback.optionWalls.thresholdPct;
+  const owOnlyMatched =
+    typeof owRaw.onlyMatched === 'boolean'
+      ? owRaw.onlyMatched
+      : fallback.optionWalls.onlyMatched;
+
+  const fdRaw =
+    r.fiiDii && typeof r.fiiDii === 'object'
+      ? (r.fiiDii as Record<string, unknown>)
+      : {};
+  const fdDays: ScannerFiiDiiPrefs['days'] =
+    fdRaw.days === 10 || fdRaw.days === 15 || fdRaw.days === 30
+      ? fdRaw.days
+      : fallback.fiiDii.days;
+  const fdChartMode: FiiDiiChartMode =
+    fdRaw.chartMode === 'FNO_IDX_NET' ||
+    fdRaw.chartMode === 'FNO_IDX_LONG_PCT' ||
+    fdRaw.chartMode === 'FNO_OPT_NET' ||
+    fdRaw.chartMode === 'CASH_NET'
+      ? fdRaw.chartMode
+      : fallback.fiiDii.chartMode;
+
+  const srRaw =
+    r.sectorRotation && typeof r.sectorRotation === 'object'
+      ? (r.sectorRotation as Record<string, unknown>)
+      : {};
+  const srTf: SectorRotationTimeframe =
+    srRaw.timeframe === '1W' || srRaw.timeframe === '1M' || srRaw.timeframe === '1D'
+      ? srRaw.timeframe
+      : fallback.sectorRotation.timeframe;
+  const srFilter: SectorRotationFilter =
+    srRaw.flowFilter === 'INFLOW' || srRaw.flowFilter === 'OUTFLOW' || srRaw.flowFilter === 'ALL'
+      ? srRaw.flowFilter
+      : fallback.sectorRotation.flowFilter;
+
+  const fbRaw =
+    r.foBuildup && typeof r.foBuildup === 'object'
+      ? (r.foBuildup as Record<string, unknown>)
+      : {};
+  const fbHorizon: FoBuildupHorizon =
+    fbRaw.horizon === '5D' || fbRaw.horizon === '1D'
+      ? fbRaw.horizon
+      : fallback.foBuildup.horizon;
+  const fbBucket: FoBuildupBucketFilter =
+    fbRaw.bucketFilter === 'LONG_BUILDUP' ||
+    fbRaw.bucketFilter === 'SHORT_COVERING' ||
+    fbRaw.bucketFilter === 'SHORT_BUILDUP' ||
+    fbRaw.bucketFilter === 'LONG_UNWINDING' ||
+    fbRaw.bucketFilter === 'ALL'
+      ? fbRaw.bucketFilter
+      : fallback.foBuildup.bucketFilter;
+  const fbScope: FoBuildupScope =
+    fbRaw.scope === 'STOCKS' || fbRaw.scope === 'INDICES' || fbRaw.scope === 'ALL'
+      ? fbRaw.scope
+      : fallback.foBuildup.scope;
+
+  const dlRaw =
+    r.delivery && typeof r.delivery === 'object'
+      ? (r.delivery as Record<string, unknown>)
+      : {};
+  const dlUniv: DeliveryUniverse =
+    dlRaw.universe === 'ALL' || dlRaw.universe === 'FO'
+      ? dlRaw.universe
+      : fallback.delivery.universe;
+  const dlMinPct =
+    typeof dlRaw.minDelivPct === 'number' &&
+    Number.isFinite(dlRaw.minDelivPct) &&
+    dlRaw.minDelivPct >= 10 &&
+    dlRaw.minDelivPct <= 99
+      ? dlRaw.minDelivPct
+      : fallback.delivery.minDelivPct;
+  const dlMinVol =
+    typeof dlRaw.minVolRatio === 'number' &&
+    Number.isFinite(dlRaw.minVolRatio) &&
+    dlRaw.minVolRatio >= 0.1 &&
+    dlRaw.minVolRatio <= 20
+      ? dlRaw.minVolRatio
+      : fallback.delivery.minVolRatio;
+  const dlSignal: DeliverySignalFilter =
+    dlRaw.signalFilter === 'STRONG_ACCUMULATION' ||
+    dlRaw.signalFilter === 'HIGH_DELIVERY' ||
+    dlRaw.signalFilter === 'DISTRIBUTION' ||
+    dlRaw.signalFilter === 'ALL'
+      ? dlRaw.signalFilter
+      : fallback.delivery.signalFilter;
+
+  const fbanRaw =
+    r.foBan && typeof r.foBan === 'object'
+      ? (r.foBan as Record<string, unknown>)
+      : {};
+  const fbanFilter: FoBanViewFilter =
+    fbanRaw.viewFilter === 'BANNED' ||
+    fbanRaw.viewFilter === 'POSSIBLE_ENTRANT' ||
+    fbanRaw.viewFilter === 'OI_SPURTS' ||
+    fbanRaw.viewFilter === 'ALL_STOCKS' ||
+    fbanRaw.viewFilter === 'ALL_WATCHLIST'
+      ? fbanRaw.viewFilter
+      : fallback.foBan.viewFilter;
+  const fbanSort: FoBanSortBy =
+    fbanRaw.sortBy === 'OI_SPURT' || fbanRaw.sortBy === 'MWPL_PCT'
+      ? fbanRaw.sortBy
+      : fallback.foBan.sortBy;
+
+  const ecRaw =
+    r.eventCalendar && typeof r.eventCalendar === 'object'
+      ? (r.eventCalendar as Record<string, unknown>)
+      : {};
+  const ecWin: EventCalendarWindow =
+    ecRaw.windowDays === 7 || ecRaw.windowDays === 15 || ecRaw.windowDays === 30
+      ? ecRaw.windowDays
+      : fallback.eventCalendar.windowDays;
+  const ecUniv: EventCalendarUniverse =
+    ecRaw.universe === 'FO' || ecRaw.universe === 'ALL'
+      ? ecRaw.universe
+      : fallback.eventCalendar.universe;
+  const ecCat: EventCalendarCategory =
+    ecRaw.categoryFilter === 'RESULTS' ||
+    ecRaw.categoryFilter === 'BONUS_SPLIT' ||
+    ecRaw.categoryFilter === 'DIVIDEND' ||
+    ecRaw.categoryFilter === 'BOARD_MEETING' ||
+    ecRaw.categoryFilter === 'ALL'
+      ? ecRaw.categoryFilter
+      : fallback.eventCalendar.categoryFilter;
+
+  const payRaw =
+    r.strategyPayoff && typeof r.strategyPayoff === 'object'
+      ? (r.strategyPayoff as Record<string, unknown>)
+      : {};
+  const payMarket: ScannerStrategyPayoffPrefs['market'] =
+    payRaw.market === 'CRYPTO' || payRaw.market === 'NSE'
+      ? payRaw.market
+      : fallback.strategyPayoff.market;
+  const payUnd =
+    typeof payRaw.underlying === 'string' && payRaw.underlying.trim()
+      ? payRaw.underlying.trim().toUpperCase().slice(0, 32)
+      : fallback.strategyPayoff.underlying;
+  const payExp =
+    typeof payRaw.selectedExpiry === 'string'
+      ? payRaw.selectedExpiry.trim().slice(0, 24)
+      : fallback.strategyPayoff.selectedExpiry;
+  const payTpl: StrategyPayoffTemplateId =
+    payRaw.template === 'SHORT_STRANGLE' ||
+    payRaw.template === 'SHORT_STRADDLE' ||
+    payRaw.template === 'IRON_CONDOR' ||
+    payRaw.template === 'IRON_FLY' ||
+    payRaw.template === 'BULL_PUT_SPREAD' ||
+    payRaw.template === 'BEAR_CALL_SPREAD' ||
+    payRaw.template === 'BULL_CALL_DEBIT' ||
+    payRaw.template === 'BEAR_PUT_DEBIT' ||
+    payRaw.template === 'CUSTOM'
+      ? payRaw.template
+      : fallback.strategyPayoff.template;
+  const payCustomLegs =
+    payRaw.customLegs !== undefined
+      ? sanitizePayoffLegs(payRaw.customLegs)
+      : sanitizePayoffLegs(fallback.strategyPayoff.customLegs);
+  const paySavedStrategies =
+    payRaw.savedStrategies !== undefined
+      ? sanitizeSavedPayoffStrategies(payRaw.savedStrategies)
+      : sanitizeSavedPayoffStrategies(fallback.strategyPayoff.savedStrategies);
+
+  return {
+    activeTool,
+    strikePicker: {
+      market: spMarket,
+      underlying: spUnderlyingRaw,
+      selectedExpiry: spSelectedExpiry,
+      bias: spBias,
+      style: spStyle,
+      maxCapital: spMaxCapital,
+    },
+    nseMovers: {
+      universe: nmUniverse,
+    },
+    optionWalls: {
+      market: owMarket,
+      wallFilter: owFilter,
+      thresholdPct: owThreshold,
+      onlyMatched: owOnlyMatched,
+    },
+    fiiDii: {
+      days: fdDays,
+      chartMode: fdChartMode,
+    },
+    sectorRotation: {
+      timeframe: srTf,
+      flowFilter: srFilter,
+    },
+    foBuildup: {
+      horizon: fbHorizon,
+      bucketFilter: fbBucket,
+      scope: fbScope,
+    },
+    delivery: {
+      universe: dlUniv,
+      minDelivPct: dlMinPct,
+      minVolRatio: dlMinVol,
+      signalFilter: dlSignal,
+    },
+    foBan: {
+      viewFilter: fbanFilter,
+      sortBy: fbanSort,
+    },
+    eventCalendar: {
+      windowDays: ecWin,
+      universe: ecUniv,
+      categoryFilter: ecCat,
+    },
+    strategyPayoff: {
+      market: payMarket,
+      underlying: payUnd,
+      selectedExpiry: payExp,
+      template: payTpl,
+      customLegs: payCustomLegs,
+      savedStrategies: paySavedStrategies,
+    },
+    orderflow: (() => {
+      const ofRaw =
+        r.orderflow && typeof r.orderflow === 'object'
+          ? (r.orderflow as Record<string, unknown>)
+          : {};
+      const ofMkt: ScannerOrderflowPrefs['market'] =
+        ofRaw.market === 'NSE' || ofRaw.market === 'CRYPTO'
+          ? ofRaw.market
+          : fallback.orderflow.market;
+      const ofFilter: ScannerOrderflowPrefs['signalFilter'] =
+        ofRaw.signalFilter === 'ALL' ||
+        ofRaw.signalFilter === 'STACKED' ||
+        ofRaw.signalFilter === 'ABSORPTION' ||
+        ofRaw.signalFilter === 'CVD' ||
+        ofRaw.signalFilter === 'LIQUIDITY_WALL' ||
+        ofRaw.signalFilter === 'PACE_BURST'
+          ? ofRaw.signalFilter
+          : fallback.orderflow.signalFilter;
+      return { market: ofMkt, signalFilter: ofFilter };
+    })(),
+  };
+}
+
+function loadInitialScannerPreferences(): ScannerWorkspacePrefs {
+  try {
+    const raw =
+      typeof window !== 'undefined'
+        ? window.localStorage?.getItem(SCANNER_PREFS_STORAGE_KEY)
+        : null;
+    if (raw) {
+      return sanitizeScannerPreferences(JSON.parse(raw), DEFAULT_SCANNER_PREFERENCES);
+    }
+  } catch {}
+  return cloneScannerPreferences(DEFAULT_SCANNER_PREFERENCES);
+}
+
+function persistScannerPreferences(prefs: ScannerWorkspacePrefs) {
+  try {
+    if (typeof window !== 'undefined') {
+      if (window.location?.search && new URLSearchParams(window.location.search).get('popout') === '1') {
+        return;
+      }
+      window.localStorage?.setItem(SCANNER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    }
+  } catch {}
+}
+
+function mergeHydratedScannerAndWorkspace(
+  prev: AppState,
+  profile: UserWorkspacePreferences,
+): Partial<AppState> {
+  const scannerPreferences = sanitizeScannerPreferences(
+    profile.scannerPreferences,
+    loadInitialScannerPreferences(),
+  );
+  persistScannerPreferences(scannerPreferences);
+  let hasStoredTabs = false;
+  try {
+    hasStoredTabs = Boolean(
+      typeof window !== 'undefined' && window.localStorage?.getItem('insiderview_chart_tabs'),
+    );
+  } catch {}
+  if (!hasStoredTabs && profile.activeWorkspace === 'scanner' && prev.activeWorkspace !== 'scanner') {
+    const existingScannerTab = prev.chartTabs.find((t) => t.tabType === 'scanner');
+    if (existingScannerTab) {
+      persistChartTabs(prev.chartTabs, existingScannerTab.id);
+      return {
+        scannerPreferences,
+        activeWorkspace: 'scanner',
+        activeTabId: existingScannerTab.id,
+      };
+    }
+    const scannerCount = prev.chartTabs.filter((t) => t.tabType === 'scanner').length + 1;
+    const newId = `tab-scan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newTab: ChartTabItem = {
+      id: newId,
+      title: scannerCount === 1 ? 'Scanner' : `Scanner #${scannerCount}`,
+      instrumentId: 'SCANNER',
+      symbol: 'SCANNER',
+      timeframe: '1m',
+      chartType: 'candlestick',
+      tabType: 'scanner',
+    };
+    const nextTabs = [...prev.chartTabs, newTab];
+    persistChartTabs(nextTabs, newId);
+    return {
+      scannerPreferences,
+      activeWorkspace: 'scanner',
+      chartTabs: nextTabs,
+      activeTabId: newId,
+    };
+  }
+  return { scannerPreferences };
+}
 
 export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   theme: 'dark',
@@ -322,6 +1052,7 @@ export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   frdpSettings: { ...DEFAULT_FRDP_SETTINGS },
   chartVisibleLogicalRange: null,
   savedLogicalRanges: {},
+  scannerPreferences: cloneScannerPreferences(DEFAULT_SCANNER_PREFERENCES),
 };
 
 const ALLOWED_CHART_TYPES_SET = new Set<ChartType>([
@@ -334,6 +1065,9 @@ const ALLOWED_CHART_TYPES_SET = new Set<ChartType>([
   'hollow-candles',
   'heikin-ashi',
   'renko',
+  'range-bars',
+  'volume-bars',
+  'delta-bars',
   'footprint',
   'footprint-inner',
 ]);
@@ -367,6 +1101,8 @@ function inferIndicatorTypeId(rawId: unknown, rawTypeId: unknown): IndicatorType
     'pivot',
     'volume',
     'cvd',
+    'pace_of_tape',
+    'bar_statistics',
   ];
   if (typeof rawTypeId === 'string' && validTypes.includes(rawTypeId as IndicatorTypeId)) {
     return rawTypeId as IndicatorTypeId;
@@ -388,6 +1124,8 @@ function inferIndicatorTypeId(rawId: unknown, rawTypeId: unknown): IndicatorType
   if (s.startsWith('pivot')) return 'pivot';
   if (s.startsWith('volume')) return 'volume';
   if (s.startsWith('cvd')) return 'cvd';
+  if (s.startsWith('pace_of_tape')) return 'pace_of_tape';
+  if (s.startsWith('bar_statistics')) return 'bar_statistics';
   return 'ema';
 }
 
@@ -696,6 +1434,27 @@ export function sanitizeChartTemplates(raw: unknown): ChartSettingsTemplate[] {
   return out;
 }
 
+export function normalizeVolumeProfilePocColor(
+  settings?: VolumeProfileSettings | null,
+  defaultSettings: VolumeProfileSettings = DEFAULT_VOLUME_PROFILE_SETTINGS,
+): VolumeProfileSettings {
+  if (!settings || typeof settings !== 'object') return { ...defaultSettings };
+  const merged: VolumeProfileSettings = { ...defaultSettings, ...settings };
+  const poc = merged.pocColor;
+  if (!poc || poc === '#131722' || poc === '#E0E3EB' || poc === '#F23645') {
+    merged.pocColor = '#FACC15';
+  }
+  if (
+    !merged.developingPocColor ||
+    merged.developingPocColor === '#131722' ||
+    merged.developingPocColor === '#E0E3EB' ||
+    merged.developingPocColor === '#F23645'
+  ) {
+    merged.developingPocColor = '#FACC15';
+  }
+  return merged;
+}
+
 export function sanitizeUserWorkspacePreferences(
   raw: Record<string, unknown> | null | undefined,
 ): UserWorkspacePreferences {
@@ -706,6 +1465,7 @@ export function sanitizeUserWorkspacePreferences(
       watchlists: d.watchlists.map((w) => ({ ...w, symbols: [...w.symbols] })),
       watchlistViewPrefs: { ...DEFAULT_WATCHLIST_VIEW_PREFS },
       indicators: d.indicators.map((ind) => ({ ...ind, params: { ...ind.params } })),
+      scannerPreferences: loadInitialScannerPreferences(),
     };
   }
 
@@ -796,6 +1556,15 @@ export function sanitizeUserWorkspacePreferences(
             name: typeof ind.name === 'string' && ind.name.trim() ? ind.name : meta.name,
             enabled: Boolean(ind.enabled),
             color: typeof ind.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(ind.color) ? ind.color : meta.defaultColor,
+            ...(ind.plotType === 'candles' || ind.plotType === 'line'
+              ? { plotType: ind.plotType }
+              : {}),
+            ...(typeof ind.upColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(ind.upColor)
+              ? { upColor: ind.upColor }
+              : {}),
+            ...(typeof ind.downColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(ind.downColor)
+              ? { downColor: ind.downColor }
+              : {}),
             params:
               ind.params && typeof ind.params === 'object' && !Array.isArray(ind.params)
                 ? Object.fromEntries(
@@ -853,14 +1622,14 @@ export function sanitizeUserWorkspacePreferences(
       (raw.footprintSettings ?? null) as Partial<Record<keyof FootprintDisplaySettings, unknown>>,
       DEFAULT_FOOTPRINT_SETTINGS,
     ),
-    volumeProfileSettings:
-      raw.volumeProfileSettings && typeof raw.volumeProfileSettings === 'object'
-        ? { ...DEFAULT_VOLUME_PROFILE_SETTINGS, ...raw.volumeProfileSettings }
-        : { ...DEFAULT_VOLUME_PROFILE_SETTINGS },
-    frvpSettings:
-      raw.frvpSettings && typeof raw.frvpSettings === 'object'
-        ? { ...DEFAULT_FRVP_SETTINGS, ...raw.frvpSettings }
-        : { ...DEFAULT_FRVP_SETTINGS },
+    volumeProfileSettings: normalizeVolumeProfilePocColor(
+      raw.volumeProfileSettings as VolumeProfileSettings | undefined,
+      DEFAULT_VOLUME_PROFILE_SETTINGS,
+    ),
+    frvpSettings: normalizeVolumeProfilePocColor(
+      raw.frvpSettings as VolumeProfileSettings | undefined,
+      DEFAULT_FRVP_SETTINGS,
+    ),
     adpSettings:
       raw.adpSettings && typeof raw.adpSettings === 'object'
         ? { ...DEFAULT_ADP_SETTINGS, ...raw.adpSettings }
@@ -896,6 +1665,15 @@ export function sanitizeUserWorkspacePreferences(
             ) as [string, { from: number; to: number }][],
           )
         : {},
+    activeWorkspace:
+      raw.activeWorkspace === 'scanner' ||
+      raw.activeWorkspace === 'options' ||
+      raw.activeWorkspace === 'chart'
+        ? raw.activeWorkspace
+        : undefined,
+    scannerPreferences: raw.scannerPreferences
+      ? sanitizeScannerPreferences(raw.scannerPreferences, DEFAULT_SCANNER_PREFERENCES)
+      : loadInitialScannerPreferences(),
   };
 }
 
@@ -933,6 +1711,78 @@ export function sanitizeWorkspaceLayout(
     multiChartLayout: (['1x', '2h', '2v', '4x'].includes(raw?.multiChartLayout as string)
       ? raw?.multiChartLayout
       : fallback.multiChartLayout || '1x') as MultiChartLayoutMode,
+    paperBuySellWidgetOpen:
+      typeof raw?.paperBuySellWidgetOpen === 'boolean'
+        ? raw.paperBuySellWidgetOpen
+        : (fallback.paperBuySellWidgetOpen ?? true),
+  };
+}
+
+function hydrateChartAndLayoutWithBuySellPersistence(
+  chartRaw: unknown,
+  layoutRaw: unknown,
+  userId: string | null | undefined,
+): {
+  chartSettings: ChartSettings;
+  workspaceLayout: WorkspaceLayoutSettings;
+  isPaperBuySellWidgetOpen: boolean;
+  isHistoricalTradeLevelsVisible: boolean;
+} {
+  const fallbackShowBuySell = resolveUserScopedBoolFallback(
+    TRADING_SHOW_BUYSELL_STORAGE_KEY,
+    userId,
+    DEFAULT_CHART_SETTINGS.tradingShowBuySellButtons,
+  );
+  const fallbackHistoricalLevels = resolveUserScopedBoolFallback(
+    PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
+    userId,
+    false,
+  );
+  const chartSettings: ChartSettings = {
+    ...sanitizeChartSettings(
+      chartRaw as Partial<Record<keyof ChartSettings, unknown>>,
+      {
+        ...DEFAULT_CHART_SETTINGS,
+        tradingShowBuySellButtons: fallbackShowBuySell,
+      },
+    ),
+    showVolume: false,
+    tradingShowExecutedTrades: fallbackHistoricalLevels,
+    tradingShowExecutionMarkers: fallbackHistoricalLevels,
+  };
+  const fallbackWidgetOpen = resolveUserScopedBoolFallback(
+    PAPER_BUYSELL_WIDGET_STORAGE_KEY,
+    userId,
+    DEFAULT_WORKSPACE_LAYOUT.paperBuySellWidgetOpen ?? true,
+  );
+  const workspaceLayout = sanitizeWorkspaceLayout(
+    layoutRaw as Partial<Record<keyof WorkspaceLayoutSettings, unknown>>,
+    {
+      ...DEFAULT_WORKSPACE_LAYOUT,
+      paperBuySellWidgetOpen: fallbackWidgetOpen,
+    },
+  );
+  const isPaperBuySellWidgetOpen = workspaceLayout.paperBuySellWidgetOpen ?? true;
+  persistUserScopedBoolPref(
+    TRADING_SHOW_BUYSELL_STORAGE_KEY,
+    chartSettings.tradingShowBuySellButtons,
+    userId ?? null,
+  );
+  persistUserScopedBoolPref(
+    PAPER_BUYSELL_WIDGET_STORAGE_KEY,
+    isPaperBuySellWidgetOpen,
+    userId ?? null,
+  );
+  persistUserScopedBoolPref(
+    PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
+    fallbackHistoricalLevels,
+    userId ?? null,
+  );
+  return {
+    chartSettings,
+    workspaceLayout,
+    isPaperBuySellWidgetOpen,
+    isHistoricalTradeLevelsVisible: fallbackHistoricalLevels,
   };
 }
 
@@ -974,6 +1824,7 @@ interface AppState {
 
   // Personal workspace & Watchlist preferences
   appTheme: AppThemeId;
+  uiStyle: UIStyleId;
   watchlists: UserWatchlistCollection[];
   activeWatchlistId: string;
   watchlistViewPrefs: WatchlistViewPrefs;
@@ -985,6 +1836,9 @@ interface AppState {
   favoriteDrawingTools: string[];
   showFavoriteBar: boolean;
   activeDrawingTool: string;
+  drawModeLocked: boolean;
+  activeSticker: string | null;
+  chartZoomTrigger: { direction: 'in' | 'out'; timestamp: number } | null;
   magnetEnabled: boolean;
   drawingsLocked: boolean;
   drawingsHidden: boolean;
@@ -1025,6 +1879,16 @@ interface AppState {
   savedLogicalRanges: Record<string, { from: number; to: number }>;
   chartPriceCoordinateSnapshot: PriceCoordinateSnapshot | null;
   chartSettings: ChartSettings;
+  isHeatmapActive: boolean;
+  heatmapSettings: HeatmapDisplaySettings;
+  isMarketProfileActive: boolean;
+  marketProfileSettings: MarketProfileSettings;
+  isMarketProfileSettingsOpen: boolean;
+  updateMarketProfileSettings: (partial: Partial<MarketProfileSettings>) => void;
+  resetMarketProfileSettings: () => void;
+  toggleMarketProfile: () => void;
+  openMarketProfileSettingsModal: () => void;
+  closeMarketProfileSettingsModal: () => void;
   footprintSettings: FootprintDisplaySettings;
   volumeProfileSettings: VolumeProfileSettings;
   frvpSettings: VolumeProfileSettings;
@@ -1054,8 +1918,33 @@ interface AppState {
   isExnessSettingsModalOpen: boolean;
   isFyersSettingsModalOpen: boolean;
   setFyersSettingsModalOpen: (open: boolean) => void;
-  isSamcoSettingsModalOpen: boolean;
-  setSamcoSettingsModalOpen: (open: boolean) => void;
+  isUpdateModalOpen: boolean;
+  setUpdateModalOpen: (open: boolean) => void;
+  updaterState: AppUpdaterState | null;
+  setUpdaterState: (state: AppUpdaterState | null) => void;
+  dismissedUpdateVersion: string | null;
+  dismissUpdateBanner: (version: string) => void;
+  isUserManualModalOpen: boolean;
+  setUserManualModalOpen: (open: boolean) => void;
+  isPythonStudioOpen: boolean;
+  pythonStudioInitialMode: 'indicator' | 'backtest';
+  setPythonStudioOpen: (open: boolean, mode?: 'indicator' | 'backtest') => void;
+  pythonStudioDraft: { code: string; mode: 'indicator' | 'backtest'; name?: string; nonce: number } | null;
+  openPythonStudioWithDraft: (draft: { code: string; mode: 'indicator' | 'backtest'; name?: string }) => void;
+  isAiAssistantOpen: boolean;
+  setAiAssistantOpen: (open: boolean) => void;
+  activePythonOverlays: Array<{ scriptId: string; scriptName: string; plots: PythonScriptPlotSeries[] }>;
+  activePythonMarkers: PythonScriptMarker[];
+  setActivePythonOverlay: (
+    scriptId: string,
+    scriptName: string,
+    plots: PythonScriptPlotSeries[],
+    markers?: PythonScriptMarker[],
+  ) => void;
+  removeActivePythonOverlay: (scriptId: string) => void;
+  clearActivePythonOverlays: () => void;
+  providerConfigVersion: number;
+  bumpProviderConfigVersion: () => void;
   settingsModalSection: string | null;
   isSymbolSearchModalOpen: boolean;
   isHeaderSearchOpen: boolean;
@@ -1088,6 +1977,7 @@ interface AppState {
   paperOrders: PaperOrder[];
   paperTradeHistory: PaperTradeRecord[];
   isPaperBuySellWidgetOpen: boolean;
+  isHistoricalTradeLevelsVisible: boolean;
   paperDefaultQty: number;
   isPaperBottomPanelOpen: boolean;
   paperBottomPanelHeight: number;
@@ -1101,6 +1991,8 @@ interface AppState {
   togglePaperBottomPanel: () => void;
   setPaperBottomPanelOpen: (open: boolean) => void;
   setPaperBottomPanelHeight: (height: number) => void;
+  toggleHistoricalTradeLevels: () => void;
+  setHistoricalTradeLevelsVisible: (visible: boolean) => void;
 
   placePaperOrder: (order: {
     side: PaperOrderSide;
@@ -1109,11 +2001,17 @@ interface AppState {
     qty: number;
     stopLoss?: number | null;
     takeProfit?: number | null;
+    currency?: string;
+    exchange?: string;
+    instrumentId?: string;
+    symbol?: string;
+    multiplier?: number;
+    optionDetails?: OptionPositionMeta;
   }) => void;
   closePaperPosition: (
     positionId: string,
     exitPrice?: number,
-    reason?: 'CLOSE_MARKET' | 'TAKE_PROFIT' | 'STOP_LOSS' | 'MANUAL',
+    reason?: 'CLOSE_MARKET' | 'TAKE_PROFIT' | 'STOP_LOSS' | 'MANUAL' | 'EXPIRED',
   ) => void;
   cancelPaperOrder: (orderId: string) => void;
   updatePaperOrderPrice: (orderId: string, newPrice: number) => void;
@@ -1131,10 +2029,19 @@ interface AppState {
   setPaperAccountBalance: (newBalance: number) => void;
   setPaperDefaultQty: (qty: number) => void;
   togglePaperBuySellWidget: () => void;
+  setPaperBuySellWidgetOpen: (open: boolean) => void;
   evaluatePaperOrdersAndPositions: (
     priceOrCandle: number | { high: number; low: number; close: number; open?: number },
     timeMs?: number,
+    targetKey?: string,
   ) => void;
+  syncPaperOptionsFromChain: (chain: OptionChainSnapshot) => void;
+
+  // Pre-Order Visual Drag Tool (Interactive Bracket Order Ticket)
+  isVisualOrderActive: boolean;
+  draftVisualOrder: DraftVisualOrder | null;
+  toggleVisualOrder: () => void;
+  setDraftVisualOrder: (draft: DraftVisualOrder | null) => void;
 
   // Price Alerts State
   alerts: PriceAlertItem[];
@@ -1146,6 +2053,10 @@ interface AppState {
     drawingId?: string;
   } | null;
   activeTriggeredAlertToast: PriceAlertItem | null;
+
+  // Unified Alert Engine State (ISTS-6.4)
+  unifiedAlerts: UnifiedAlertEvent[];
+  activeUnifiedAlertToast: UnifiedAlertEvent | null;
 
   // Live WebSocket stream state (Phase 3.2)
   streamState: StreamConnectionState;
@@ -1190,6 +2101,10 @@ interface AppState {
   setChartPriceCoordinateSnapshot: (snapshot: PriceCoordinateSnapshot | null) => void;
   updateChartSettings: (partial: Partial<ChartSettings>) => void;
   resetChartSettings: () => void;
+  setIsHeatmapActive: (active: boolean) => void;
+  updateHeatmapSettings: (partial: Partial<HeatmapDisplaySettings>) => void;
+  resetHeatmapSettings: () => void;
+  toggleHeatmapOverlay: () => void;
   updateFootprintSettings: (partial: Partial<FootprintDisplaySettings>) => void;
   resetFootprintSettings: () => void;
   toggleFootprintMode: () => void;
@@ -1241,6 +2156,7 @@ interface AppState {
   setLegacyImportAvailable: (available: boolean) => void;
   clearAuthSessionAndResetWorkspace: () => void;
   setAppTheme: (theme: AppThemeId) => void;
+  setUiStyle: (style: UIStyleId) => void;
   setRightDockTab: (tab: RightDockTab) => void;
   setSelectedExchange: (exchange: ExchangeFilter) => void;
   setActiveWatchlistId: (id: string) => void;
@@ -1262,14 +2178,20 @@ interface AppState {
   toggleShowFavoriteBar: () => void;
   setShowFavoriteBar: (show: boolean) => void;
   setActiveDrawingTool: (toolId: string) => void;
+  toggleDrawModeLocked: () => void;
+  setDrawModeLocked: (locked: boolean) => void;
+  setActiveSticker: (sticker: string | null) => void;
+  triggerChartZoom: (direction: 'in' | 'out') => void;
   toggleMagnet: () => void;
   toggleDrawingsLocked: () => void;
   toggleDrawingsHidden: () => void;
 
   // Multi-Tab Chart Workspace actions
   addChartTab: (tab?: Partial<ChartTabItem>) => void;
+  openOptionChainTab: (underlying?: string, provider?: string) => void;
   closeChartTab: (tabId: string) => void;
   setActiveChartTab: (tabId: string) => void;
+  reorderChartTabs: (fromIndex: number, toIndex: number) => void;
   updateActiveTabInfo: (updates: Partial<ChartTabItem>) => void;
 
   // Price Alerts actions
@@ -1287,6 +2209,47 @@ interface AppState {
   dismissAlertToast: () => void;
   evaluatePriceAlerts: (instrumentId: string, currentPrice: number) => void;
 
+  // Unified Alert Actions (ISTS-6.4)
+  addUnifiedAlert: (alert: UnifiedAlertEvent) => void;
+  dismissUnifiedAlert: (alertId: string) => void;
+  acknowledgeUnifiedAlert: (alertId: string) => void;
+  clearAllUnifiedAlerts: () => void;
+  navigateToAlertChart: (alert: UnifiedAlertEvent) => void;
+
+  // Top-Level Workspace Navigation
+  activeWorkspace: 'chart' | 'options' | 'scanner';
+  setActiveWorkspace: (ws: 'chart' | 'options' | 'scanner') => void;
+  scannerPreferences: ScannerWorkspacePrefs;
+  updateScannerPreferences: (partial: {
+    activeTool?: ScannerToolId;
+    strikePicker?: Partial<ScannerStrikePickerPrefs>;
+    nseMovers?: Partial<ScannerNseMoversPrefs>;
+    optionWalls?: Partial<ScannerOptionWallsPrefs>;
+    fiiDii?: Partial<ScannerFiiDiiPrefs>;
+    sectorRotation?: Partial<ScannerSectorRotationPrefs>;
+    foBuildup?: Partial<ScannerFoBuildupPrefs>;
+    delivery?: Partial<ScannerDeliveryPrefs>;
+    foBan?: Partial<ScannerFoBanPrefs>;
+    eventCalendar?: Partial<ScannerEventCalendarPrefs>;
+    strategyPayoff?: Partial<ScannerStrategyPayoffPrefs>;
+    orderflow?: Partial<ScannerOrderflowPrefs>;
+  }) => void;
+
+  // Scanner Workspace State (ISTS-6.5)
+  scanners: ScannerConfig[];
+  setScanners: (scanners: ScannerConfig[]) => void;
+  scannerStatuses: Record<string, ScannerRuntimeStatus>;
+  setScannerStatus: (status: ScannerRuntimeStatus) => void;
+  setAllScannerStatuses: (statuses: ScannerRuntimeStatus[]) => void;
+  selectedScannerId: string | null;
+  setSelectedScannerId: (id: string | null) => void;
+  isScannerConfigModalOpen: boolean;
+  setScannerConfigModalOpen: (open: boolean) => void;
+  scannerConfigToEdit: ScannerConfig | null;
+  setScannerConfigToEdit: (config: ScannerConfig | null) => void;
+  inspectedAlertEvent: UnifiedAlertEvent | null;
+  setInspectedAlertEvent: (alert: UnifiedAlertEvent | null) => void;
+
   addDrawing: (drawing: ChartDrawingObject) => void;
   setSelectedDrawingId: (drawingId: string | null) => void;
   setEditingDrawingId: (drawingId: string | null) => void;
@@ -1301,7 +2264,7 @@ interface AppState {
   renameDrawingTemplate: (templateId: string, name: string) => void;
   deleteDrawingTemplate: (templateId: string) => void;
   removeDrawing: (drawingId: string) => void;
-  clearDrawings: (instrumentId?: string) => void;
+  clearDrawings: (targetIdOrSymbol?: string, secondaryKey?: string) => void;
   toggleIndicator: (indicatorId: string) => void;
   setSelectedIndicatorId: (indicatorId: string | null) => void;
   setSelectedVolumeProfileId: (id: 'vrvp' | 'svp' | 'pvp' | 'avp' | null) => void;
@@ -1316,29 +2279,18 @@ interface AppState {
 }
 
 export const getInstrumentMultiplier = (
-  instrument?: { assetCategory?: string; dataProvider?: string } | null,
+  instrument?: Partial<Instrument> | null,
   symbol?: string,
-): number => {
-  if (instrument?.assetCategory === 'FOREX') return 100000;
-  if (instrument?.dataProvider === 'EXNESS_API') {
-    if (symbol && /^[A-Z]{6}$/.test(symbol) && !symbol.endsWith('USDT')) {
-      return 100000;
-    }
-  }
-  if (symbol && /^(EUR|GBP|USD|AUD|NZD|CAD|CHF|JPY)[A-Z]{3}$/.test(symbol)) {
-    return 100000;
-  }
-  return 1;
-};
+): number => getExchangeSpecification(instrument, symbol).contractMultiplier;
 
-export const formatPnlAmount = (val: number): string => {
-  if (val === 0) return '$0.00';
+export const formatPnlAmount = (val: number, currencySymbol = '$'): string => {
+  if (val === 0) return `${currencySymbol}0.00`;
   const abs = Math.abs(val);
   const sign = val > 0 ? '+' : '-';
   if (abs >= 0.01) {
-    return `${sign}$${abs.toFixed(2)}`;
+    return `${sign}${currencySymbol}${abs.toFixed(2)}`;
   }
-  return `${sign}$${abs.toFixed(4)}`;
+  return `${sign}${currencySymbol}${abs.toFixed(4)}`;
 };
 
 export const formatPnlPercent = (pct: number): string => {
@@ -1351,11 +2303,246 @@ export const formatPnlPercent = (pct: number): string => {
   return `${sign}${abs.toFixed(4)}%`;
 };
 
+export function deriveExchangeFromInstrumentId(instrumentId?: string, symbol?: string): ExchangeFilter {
+  if (!instrumentId && !symbol) return 'ALL';
+  const idUpper = (instrumentId || '').toUpperCase();
+  const symUpper = (symbol || '').toUpperCase();
+  if (idUpper.startsWith('COINDCX:') || symUpper.startsWith('B-')) return 'COINDCX';
+  if (idUpper.startsWith('BINANCE:') || symUpper.includes('BINANCE')) return 'BINANCE';
+  if (idUpper.startsWith('EXNESS:') || idUpper.startsWith('EXNESS_API:')) return 'EXNESS_API';
+  if (idUpper.startsWith('FYERS:')) return 'FYERS';
+  if (idUpper.startsWith('DERIBIT:') || idUpper.startsWith('OPTION:') || symUpper.startsWith('C-') || symUpper.startsWith('P-') || symUpper.includes('-C') || symUpper.includes('-P') || symUpper.includes('-CE') || symUpper.includes('-PE')) return 'DERIBIT';
+  return 'ALL';
+}
+
+const UI_STYLE_STORAGE_KEY = 'insiderview_ui_style';
+
+function resolveOptionQuoteSnapshot(
+  snapshots: Record<string, InstrumentTickerSnapshot>,
+  details?: OptionPositionMeta | null,
+): InstrumentTickerSnapshot | undefined {
+  const cs = details?.contractSymbol;
+  if (!cs) return undefined;
+  const fyersOpt = snapshots[`FYERS:OPTIONS:${cs}`];
+  if (fyersOpt && fyersOpt.lastPrice > 0) return fyersOpt;
+  const exactOpt = snapshots[`OPTION:${cs}`];
+  if (exactOpt && exactOpt.lastPrice > 0) return exactOpt;
+  const bare = snapshots[cs];
+  return bare && bare.lastPrice > 0 ? bare : undefined;
+}
+
+function resolveUnderlyingSpotFromSnapshots(
+  snapshots: Record<string, InstrumentTickerSnapshot>,
+  instruments: Instrument[],
+  instrumentId: string,
+  symbol: string,
+  optionDetails?: OptionPositionMeta | null,
+): number | undefined {
+  const trySnap = (key?: string): number | undefined => {
+    if (!key || isOptionSymbolLike(key)) return undefined;
+    const val = snapshots[key]?.lastPrice;
+    return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : undefined;
+  };
+
+  const direct = trySnap(instrumentId) ?? trySnap(symbol);
+  if (direct !== undefined) return direct;
+
+  const targetUnd = normalizeOptionUnderlyingKey(optionDetails?.underlyingSymbol || symbol || instrumentId);
+  if (!targetUnd) return undefined;
+
+  for (const inst of instruments) {
+    if (isOptionSymbolLike(inst.symbol, inst.id)) continue;
+    const instUnd = normalizeOptionUnderlyingKey(inst.symbol || inst.baseCurrency || inst.id);
+    if (instUnd === targetUnd) {
+      const s = trySnap(inst.id) ?? trySnap(inst.symbol);
+      if (s !== undefined) return s;
+    }
+  }
+
+  for (const [key, snap] of Object.entries(snapshots)) {
+    if (!snap || !Number.isFinite(snap.lastPrice) || snap.lastPrice <= 0) continue;
+    if (isOptionSymbolLike(key)) continue;
+    if (normalizeOptionUnderlyingKey(key) === targetUnd) {
+      return snap.lastPrice;
+    }
+  }
+  return undefined;
+}
+
+function resolveOptionUnderlyingInstrument(
+  instruments: Instrument[],
+  selectedInstrumentId: string,
+  selectedSymbol: string,
+  optionDetails?: OptionPositionMeta | null,
+  fallbackSymbol?: string,
+): Instrument | undefined {
+  const targetUnd = normalizeOptionUnderlyingKey(optionDetails?.underlyingSymbol || fallbackSymbol);
+  const current = instruments.find((i) => i.id === selectedInstrumentId || i.symbol === selectedSymbol);
+  if (!targetUnd) return current;
+  if (
+    current &&
+    !isOptionSymbolLike(current.symbol, current.id) &&
+    normalizeOptionUnderlyingKey(current.symbol || current.baseCurrency) === targetUnd
+  ) {
+    return current;
+  }
+  return instruments.find(
+    (i) =>
+      !isOptionSymbolLike(i.symbol, i.id) &&
+      (normalizeOptionUnderlyingKey(i.symbol) === targetUnd ||
+        normalizeOptionUnderlyingKey(i.baseCurrency) === targetUnd),
+  );
+}
+
+function doesPaperItemMatchTickTarget(
+  targetKey: string | undefined,
+  itemInstrumentId: string,
+  itemSymbol: string,
+  optionDetails: OptionPositionMeta | undefined,
+  selectedInstrumentId: string,
+  selectedSymbol: string,
+): boolean {
+  const effTarget = targetKey || selectedInstrumentId || selectedSymbol;
+  if (!effTarget) return false;
+
+  if (isOptionSymbolLike(effTarget)) {
+    return doesPaperTradeMatchChart(
+      { instrumentId: itemInstrumentId, symbol: itemSymbol, optionDetails },
+      effTarget,
+      effTarget,
+    );
+  }
+  if (!targetKey) {
+    const currentInst = selectedInstrumentId || selectedSymbol;
+    return itemInstrumentId === currentInst || itemSymbol === selectedSymbol;
+  }
+  if (itemInstrumentId === targetKey || itemSymbol === targetKey) return true;
+  if (optionDetails) {
+    const itemUnd = normalizeOptionUnderlyingKey(optionDetails.underlyingSymbol || itemSymbol || itemInstrumentId);
+    const tickUnd = normalizeOptionUnderlyingKey(targetKey);
+    return Boolean(itemUnd && tickUnd && itemUnd === tickUnd);
+  }
+  return false;
+}
+
+function computePositionPnLMetrics(
+  spec: ExchangeSpecification,
+  symbol: string,
+  side: PaperOrderSide,
+  qty: number,
+  mult: number,
+  entryPrice: number,
+  currentPrice: number,
+  feesPaid: number,
+  snapshots?: Record<string, InstrumentTickerSnapshot>,
+): { grossPnl: number; netPnl: number; pnlPercent: number } {
+  const points = side === 'BUY' ? currentPrice - entryPrice : entryPrice - currentPrice;
+  const fxExit = spec.exchangeType === 'EXNESS' ? getForexQuoteToUsdRate(symbol, currentPrice, snapshots) : 1;
+  const fxEntry = spec.exchangeType === 'EXNESS' ? getForexQuoteToUsdRate(symbol, entryPrice, snapshots) : 1;
+  const grossPnl = points * qty * mult * fxExit;
+  const netPnl = grossPnl - feesPaid;
+  const notionalEntry = entryPrice * qty * mult * fxEntry;
+  const pnlPercent = notionalEntry > 0 ? (netPnl / notionalEntry) * 100 : 0;
+  return { grossPnl, netPnl, pnlPercent };
+}
+
+function buildCalibratedOptionDetails(
+  details: OptionPositionMeta,
+  spotPrice: number,
+  quotePrice: number,
+  nowMs: number,
+  currency?: string,
+  preserveExistingAnchor = false,
+): OptionPositionMeta {
+  const isInd = currency === 'INR' || isIndianOptionUnderlying(details.underlyingSymbol || details.contractSymbol);
+  const riskFreeRate = details.riskFreeRate ?? (isInd ? 0.07 : 0.045);
+  const entrySpot = details.entrySpotPrice && details.entrySpotPrice > 0 ? details.entrySpotPrice : spotPrice;
+  let nextTheta = normalizeSignedOptionTheta(details.theta);
+  const effectiveSpot = spotPrice > 0 ? spotPrice : entrySpot;
+  if (effectiveSpot > 0 && details.strike > 0 && details.expiryMs > nowMs) {
+    const bs = evaluateOptionWithDecay(
+      { ...details, riskFreeRate },
+      effectiveSpot,
+      nowMs,
+    );
+    if (Number.isFinite(bs.greeks.theta) && nextTheta === undefined) {
+      nextTheta = bs.greeks.theta;
+    }
+  }
+  return {
+    ...details,
+    riskFreeRate,
+    theta: nextTheta,
+    entrySpotPrice: entrySpot > 0 ? entrySpot : details.entrySpotPrice,
+    lastExchangeQuote:
+      preserveExistingAnchor && details.lastExchangeQuote && details.lastExchangeQuote > 0
+        ? details.lastExchangeQuote
+        : quotePrice > 0
+          ? quotePrice
+          : details.lastExchangeQuote,
+    lastExchangeQuoteAtMs:
+      preserveExistingAnchor && details.lastExchangeQuoteAtMs ? details.lastExchangeQuoteAtMs : nowMs,
+    lastExchangeSpot:
+      preserveExistingAnchor && details.lastExchangeSpot && details.lastExchangeSpot > 0
+        ? details.lastExchangeSpot
+        : spotPrice > 0
+          ? spotPrice
+          : entrySpot > 0
+            ? entrySpot
+            : details.lastExchangeSpot,
+  };
+}
+
+function evaluateOptionSlTpTrigger(
+  side: PaperOrderSide,
+  stopLoss: number | null | undefined,
+  takeProfit: number | null | undefined,
+  currentOptPrice: number,
+): { reason: 'STOP_LOSS' | 'TAKE_PROFIT'; exitPrice: number } | null {
+  if (side === 'BUY') {
+    if (stopLoss && currentOptPrice <= stopLoss) return { reason: 'STOP_LOSS', exitPrice: stopLoss };
+    if (takeProfit && currentOptPrice >= takeProfit) return { reason: 'TAKE_PROFIT', exitPrice: takeProfit };
+  } else {
+    if (stopLoss && currentOptPrice >= stopLoss) return { reason: 'STOP_LOSS', exitPrice: stopLoss };
+    if (takeProfit && currentOptPrice <= takeProfit) return { reason: 'TAKE_PROFIT', exitPrice: takeProfit };
+  }
+  return null;
+}
+
+function readSavedUiStyle(): UIStyleId {
+  try {
+    const saved =
+      typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function'
+        ? window.localStorage.getItem(UI_STYLE_STORAGE_KEY)
+        : null;
+    if (
+      saved === 'aura' ||
+      saved === 'cockpit' ||
+      saved === 'zen' ||
+      saved === 'studio' ||
+      saved === 'command' ||
+      saved === 'bento'
+    ) {
+      return saved;
+    }
+  } catch {}
+  return 'aura';
+}
+
 export const useAppStore = create<AppState>((set) => {
   const initialTabsState = loadInitialChartTabs();
   const initialActiveTab = initialTabsState.chartTabs.find(
     (t) => t.id === initialTabsState.activeTabId,
   ) ?? initialTabsState.chartTabs[0];
+  const initialPaperBuySellWidgetOpen =
+    readUserScopedBoolPref(PAPER_BUYSELL_WIDGET_STORAGE_KEY)?.value ??
+    DEFAULT_WORKSPACE_LAYOUT.paperBuySellWidgetOpen ??
+    true;
+  const initialHistoricalTradeLevelsVisible =
+    readUserScopedBoolPref(PAPER_HISTORICAL_LEVELS_STORAGE_KEY)?.value ?? false;
+  const initialTradingShowBuySellButtons =
+    readUserScopedBoolPref(TRADING_SHOW_BUYSELL_STORAGE_KEY)?.value ??
+    DEFAULT_CHART_SETTINGS.tradingShowBuySellButtons;
 
   return {
   authState: 'CHECKING',
@@ -1364,6 +2551,7 @@ export const useAppStore = create<AppState>((set) => {
   authSessionExpiresAt: null,
   legacyImportAvailable: false,
   cloudSyncActive: false,
+  scannerPreferences: loadInitialScannerPreferences(),
 
   connectionState: 'STARTING',
   backendStatus: {
@@ -1375,6 +2563,7 @@ export const useAppStore = create<AppState>((set) => {
     errorMessage: null,
   },
   appTheme: DEFAULT_USER_WORKSPACE_PREFERENCES.theme,
+  uiStyle: readSavedUiStyle(),
   watchlists: DEFAULT_WATCHLISTS.map((w) => ({ ...w, symbols: [...w.symbols] })),
   activeWatchlistId: DEFAULT_USER_WORKSPACE_PREFERENCES.activeWatchlistId,
   watchlistViewPrefs: { ...DEFAULT_WATCHLIST_VIEW_PREFS },
@@ -1386,6 +2575,9 @@ export const useAppStore = create<AppState>((set) => {
   favoriteDrawingTools: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteDrawingTools],
   showFavoriteBar: true,
   activeDrawingTool: DEFAULT_USER_WORKSPACE_PREFERENCES.activeDrawingTool,
+  drawModeLocked: false,
+  activeSticker: null,
+  chartZoomTrigger: null,
   magnetEnabled: false,
   drawingsLocked: false,
   drawingsHidden: false,
@@ -1411,6 +2603,8 @@ export const useAppStore = create<AppState>((set) => {
   isCreateAlertModalOpen: false,
   createAlertTarget: null,
   activeTriggeredAlertToast: null,
+  unifiedAlerts: [],
+  activeUnifiedAlertToast: null,
 
   instruments: [],
   selectedInstrumentId: initialActiveTab?.instrumentId || 'COINDCX:SPOT:BTCUSDT',
@@ -1431,7 +2625,15 @@ export const useAppStore = create<AppState>((set) => {
   chartVisibleLogicalRange: null,
   savedLogicalRanges: {},
   chartPriceCoordinateSnapshot: null,
-  chartSettings: { ...DEFAULT_CHART_SETTINGS },
+  chartSettings: {
+    ...DEFAULT_CHART_SETTINGS,
+    tradingShowBuySellButtons: initialTradingShowBuySellButtons,
+  },
+  isHeatmapActive: false,
+  heatmapSettings: { ...DEFAULT_HEATMAP_SETTINGS },
+  isMarketProfileActive: false,
+  marketProfileSettings: { ...DEFAULT_MARKET_PROFILE_SETTINGS },
+  isMarketProfileSettingsOpen: false,
   footprintSettings: { ...DEFAULT_FOOTPRINT_SETTINGS },
   volumeProfileSettings: { ...DEFAULT_VOLUME_PROFILE_SETTINGS },
   frvpSettings: { ...DEFAULT_FRVP_SETTINGS },
@@ -1451,10 +2653,20 @@ export const useAppStore = create<AppState>((set) => {
   isOptionChainOpen: false,
   optionChainUnderlying: 'BTC',
   optionChainExpiry: '',
-  optionChainProvider: 'BINANCE',
+  optionChainProvider: 'DERIBIT',
   isExnessSettingsModalOpen: false,
   isFyersSettingsModalOpen: false,
-  isSamcoSettingsModalOpen: false,
+  isUpdateModalOpen: false,
+  updaterState: null,
+  dismissedUpdateVersion: null,
+  isUserManualModalOpen: false,
+  isPythonStudioOpen: false,
+  pythonStudioInitialMode: 'indicator',
+  pythonStudioDraft: null,
+  isAiAssistantOpen: false,
+  activePythonOverlays: [],
+  activePythonMarkers: [],
+  providerConfigVersion: 0,
   settingsModalSection: null,
   isSymbolSearchModalOpen: false,
   isHeaderSearchOpen: false,
@@ -1465,7 +2677,10 @@ export const useAppStore = create<AppState>((set) => {
   liveUpdatesCount: 0,
   latestLiveCandle: null,
   tickerSnapshots: {},
-  workspaceLayout: { ...DEFAULT_WORKSPACE_LAYOUT },
+  workspaceLayout: {
+    ...DEFAULT_WORKSPACE_LAYOUT,
+    paperBuySellWidgetOpen: initialPaperBuySellWidgetOpen,
+  },
   multiChartLayout: '1x',
 
   // Bar Replay Initial State
@@ -1481,12 +2696,15 @@ export const useAppStore = create<AppState>((set) => {
   paperPositions: (() => loadInitialPaperTrading().positions)(),
   paperOrders: (() => loadInitialPaperTrading().orders)(),
   paperTradeHistory: (() => loadInitialPaperTrading().history)(),
-  isPaperBuySellWidgetOpen: true,
+  isPaperBuySellWidgetOpen: initialPaperBuySellWidgetOpen,
+  isHistoricalTradeLevelsVisible: initialHistoricalTradeLevelsVisible,
   paperDefaultQty: 0.1,
   isPaperBottomPanelOpen: false,
   paperBottomPanelHeight: 230,
   isOrderBookEnabled: true,
   isTimeSalesEnabled: true,
+  isVisualOrderActive: false,
+  draftVisualOrder: null,
 
   setBackendStatus: (status) =>
     set({
@@ -1511,16 +2729,81 @@ export const useAppStore = create<AppState>((set) => {
 
   setInstruments: (instruments) =>
     set((prev) => {
-      // Ensure selectedInstrumentId stays aligned with available catalog if needed
+      // Preserve any dynamically added OPTION instruments from prev.instruments
+      const dynamicOptions = prev.instruments.filter(
+        (i) => i.id?.startsWith('OPTION:') || i.assetCategory === 'OPTIONS' || i.productType === 'OPTIONS',
+      );
+      const merged = [...instruments];
+      for (const opt of dynamicOptions) {
+        if (!merged.some((i) => i.id === opt.id || i.symbol === opt.symbol)) {
+          merged.push(opt);
+        }
+      }
+
+      const activeTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
+      const targetId = activeTab?.instrumentId || prev.selectedInstrumentId;
+      const targetSym = activeTab?.symbol || prev.selectedSymbol;
+
       const currentMatch =
-        instruments.find((i) => i.id && i.id === prev.selectedInstrumentId) ||
-        instruments.find((i) => i.symbol === prev.selectedSymbol) ||
-        instruments[0];
+        merged.find((i) => i.id && i.id === targetId) ||
+        merged.find((i) => i.symbol === targetSym) ||
+        merged.find((i) => i.id && i.id === prev.selectedInstrumentId) ||
+        merged.find((i) => i.symbol === prev.selectedSymbol);
+
+      // If the current tab or selection is an Option contract or has a valid symbol, PRESERVE IT and NEVER fall back to instruments[0]!
+      const isOptionOrDerived =
+        isOptionSymbolLike(targetSym, targetId) ||
+        targetSym?.includes('-');
+      if ((isOptionOrDerived || currentMatch) && targetSym) {
+        const nextInstId = currentMatch?.id ?? targetId ?? prev.selectedInstrumentId;
+        const nextSym = currentMatch?.symbol ?? targetSym;
+        const sameList =
+          merged.length === prev.instruments.length &&
+          merged.every((inst, idx) => {
+            const old = prev.instruments[idx];
+            return (
+              old &&
+              old.id === inst.id &&
+              old.symbol === inst.symbol &&
+              old.feedStatus === inst.feedStatus &&
+              old.isActive === inst.isActive &&
+              old.pipSize === inst.pipSize
+            );
+          });
+        if (sameList && prev.selectedInstrumentId === nextInstId && prev.selectedSymbol === nextSym) {
+          return prev;
+        }
+        return {
+          instruments: sameList ? prev.instruments : merged,
+          selectedInstrumentId: nextInstId,
+          selectedSymbol: nextSym,
+        };
+      }
+
+      const fallback = currentMatch ?? (prev.selectedSymbol ? null : merged[0]);
+      const nextInstId =
+        currentMatch?.id ?? currentMatch?.symbol ?? prev.selectedInstrumentId ?? fallback?.id;
+      const nextSym = currentMatch ? currentMatch.symbol : (prev.selectedSymbol || fallback?.symbol || 'BTCUSDT');
+      const sameList =
+        merged.length === prev.instruments.length &&
+        merged.every((inst, idx) => {
+          const old = prev.instruments[idx];
+          return (
+            old &&
+            old.id === inst.id &&
+            old.symbol === inst.symbol &&
+            old.feedStatus === inst.feedStatus &&
+            old.isActive === inst.isActive
+          );
+        });
+      if (sameList && prev.selectedInstrumentId === nextInstId && prev.selectedSymbol === nextSym) {
+        return prev;
+      }
+
       return {
-        instruments,
-        selectedInstrumentId:
-          currentMatch?.id ?? currentMatch?.symbol ?? prev.selectedInstrumentId,
-        selectedSymbol: currentMatch ? currentMatch.symbol : prev.selectedSymbol,
+        instruments: sameList ? prev.instruments : merged,
+        selectedInstrumentId: nextInstId,
+        selectedSymbol: nextSym,
       };
     }),
 
@@ -1528,21 +2811,41 @@ export const useAppStore = create<AppState>((set) => {
     set((prev) => {
       const instId = instrument.id ?? instrument.symbol;
       const symb = instrument.symbol;
+      const rawProvider = (instrument.dataProvider || '').toUpperCase();
+      const mappedExchange: ExchangeFilter =
+        rawProvider === 'BINANCE'
+          ? 'BINANCE'
+          : rawProvider === 'COINDCX'
+            ? 'COINDCX'
+            : rawProvider === 'EXNESS' || rawProvider === 'EXNESS_API'
+              ? 'EXNESS_API'
+              : rawProvider === 'FYERS'
+                ? 'FYERS'
+                : prev.selectedExchange;
+
       const updatedTabs = prev.chartTabs.map((t) =>
-        t.id === prev.activeTabId
+        t.id === prev.activeTabId && t.tabType !== 'option-chain' && t.tabType !== 'scanner'
           ? {
               ...t,
               instrumentId: instId,
               symbol: symb,
+              exchange: mappedExchange,
               title: `${symb} · ${t.timeframe}`,
             }
           : t,
       );
       persistChartTabs(updatedTabs, prev.activeTabId);
+      const instrumentChanged = prev.selectedInstrumentId !== instId;
+      const shouldRegisterInstrument = !prev.instruments.some(
+        (i) => i.id === instId || i.symbol === symb,
+      );
       return {
+        instruments: shouldRegisterInstrument ? [...prev.instruments, instrument] : prev.instruments,
         selectedInstrumentId: instId,
         selectedSymbol: symb,
+        selectedExchange: mappedExchange !== 'ALL' ? mappedExchange : prev.selectedExchange,
         chartTabs: updatedTabs,
+        candles: instrumentChanged ? [] : prev.candles,
         candleLoadError: null,
         crosshairData: null,
         latestLiveCandle: null,
@@ -1563,13 +2866,16 @@ export const useAppStore = create<AppState>((set) => {
       const matched =
         prev.instruments.find((i) => (i.id ?? '').toUpperCase() === normalized) ||
         prev.instruments.find(
+          (i) => i.symbol.toUpperCase() === normalized && i.dataProvider === 'FYERS',
+        ) ||
+        prev.instruments.find(
           (i) => i.symbol.toUpperCase() === normalized && i.productType !== 'FUTURES',
         ) ||
         prev.instruments.find((i) => i.symbol.toUpperCase() === normalized);
       const nextInstId = matched ? (matched.id ?? matched.symbol) : normalized;
       const nextSymb = matched ? matched.symbol : normalized;
       const updatedTabs = prev.chartTabs.map((t) =>
-        t.id === prev.activeTabId
+        t.id === prev.activeTabId && t.tabType !== 'option-chain' && t.tabType !== 'scanner'
           ? {
               ...t,
               instrumentId: nextInstId,
@@ -1602,7 +2908,7 @@ export const useAppStore = create<AppState>((set) => {
   setActiveTimeframe: (activeTimeframe) =>
     set((prev) => {
       const updatedTabs = prev.chartTabs.map((t) =>
-        t.id === prev.activeTabId
+        t.id === prev.activeTabId && t.tabType !== 'option-chain' && t.tabType !== 'scanner'
           ? {
               ...t,
               timeframe: activeTimeframe,
@@ -1781,7 +3087,37 @@ export const useAppStore = create<AppState>((set) => {
     set({ paperDefaultQty: Math.max(0.0001, paperDefaultQty) }),
 
   togglePaperBuySellWidget: () =>
-    set((prev) => ({ isPaperBuySellWidgetOpen: !prev.isPaperBuySellWidgetOpen })),
+    set((prev) => {
+      const nextOpen = !prev.isPaperBuySellWidgetOpen;
+      persistUserScopedBoolPref(
+        PAPER_BUYSELL_WIDGET_STORAGE_KEY,
+        nextOpen,
+        prev.currentUser?.id ?? null,
+      );
+      return {
+        isPaperBuySellWidgetOpen: nextOpen,
+        workspaceLayout: {
+          ...prev.workspaceLayout,
+          paperBuySellWidgetOpen: nextOpen,
+        },
+      };
+    }),
+
+  setPaperBuySellWidgetOpen: (isPaperBuySellWidgetOpen) =>
+    set((prev) => {
+      persistUserScopedBoolPref(
+        PAPER_BUYSELL_WIDGET_STORAGE_KEY,
+        isPaperBuySellWidgetOpen,
+        prev.currentUser?.id ?? null,
+      );
+      return {
+        isPaperBuySellWidgetOpen,
+        workspaceLayout: {
+          ...prev.workspaceLayout,
+          paperBuySellWidgetOpen: isPaperBuySellWidgetOpen,
+        },
+      };
+    }),
 
   togglePaperBottomPanel: () =>
     set((prev) => ({ isPaperBottomPanelOpen: !prev.isPaperBottomPanelOpen })),
@@ -1792,6 +3128,41 @@ export const useAppStore = create<AppState>((set) => {
   setPaperBottomPanelHeight: (paperBottomPanelHeight) =>
     set({ paperBottomPanelHeight: Math.max(120, Math.min(600, paperBottomPanelHeight)) }),
 
+  toggleHistoricalTradeLevels: () =>
+    set((prev) => {
+      const nextVisible = !prev.isHistoricalTradeLevelsVisible;
+      persistUserScopedBoolPref(
+        PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
+        nextVisible,
+        prev.currentUser?.id ?? null,
+      );
+      return {
+        isHistoricalTradeLevelsVisible: nextVisible,
+        chartSettings: {
+          ...prev.chartSettings,
+          tradingShowExecutedTrades: nextVisible,
+          tradingShowExecutionMarkers: nextVisible,
+        },
+      };
+    }),
+
+  setHistoricalTradeLevelsVisible: (visible) =>
+    set((prev) => {
+      persistUserScopedBoolPref(
+        PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
+        visible,
+        prev.currentUser?.id ?? null,
+      );
+      return {
+        isHistoricalTradeLevelsVisible: visible,
+        chartSettings: {
+          ...prev.chartSettings,
+          tradingShowExecutedTrades: visible,
+          tradingShowExecutionMarkers: visible,
+        },
+      };
+    }),
+
   setIsOrderBookEnabled: (isOrderBookEnabled) => set({ isOrderBookEnabled }),
   setIsTimeSalesEnabled: (isTimeSalesEnabled) => set({ isTimeSalesEnabled }),
   toggleOrderBookEnabled: () => set((prev) => ({ isOrderBookEnabled: !prev.isOrderBookEnabled })),
@@ -1799,18 +3170,144 @@ export const useAppStore = create<AppState>((set) => {
 
   placePaperOrder: (order) =>
     set((prev) => {
-      const instrumentId = prev.selectedInstrumentId || prev.selectedSymbol;
-      const symbol = prev.selectedSymbol;
-      const inst = prev.instruments.find((i) => i.id === instrumentId || i.symbol === symbol);
-      const multiplier = getInstrumentMultiplier(inst, symbol);
+      let resolvedOptionDetails = order.optionDetails;
+      const targetSymHint = order.symbol || prev.selectedSymbol;
+      const targetIdHint = order.instrumentId || prev.selectedInstrumentId;
+      if (!resolvedOptionDetails && isOptionSymbolLike(targetSymHint, targetIdHint)) {
+        const parsedOpt = parseOptionContract(targetSymHint || targetIdHint);
+        const rawChartLtp =
+          prev.tickerSnapshots[targetIdHint]?.lastPrice ??
+          prev.tickerSnapshots[targetSymHint]?.lastPrice ??
+          prev.candles[prev.candles.length - 1]?.close;
+        const autoSpot = resolveUnderlyingSpotFromSnapshots(
+          prev.tickerSnapshots,
+          prev.instruments,
+          targetIdHint,
+          parsedOpt.underlyingLookupSymbol || parsedOpt.underlying,
+          {
+            strike: parsedOpt.strike,
+            optionType: parsedOpt.optionType,
+            expiryMs: parsedOpt.expiryMs,
+            underlyingSymbol: parsedOpt.underlying,
+            contractSymbol: targetSymHint,
+          },
+        );
+        resolvedOptionDetails = {
+          strike: parsedOpt.strike,
+          optionType: parsedOpt.optionType,
+          expiryMs: parsedOpt.expiryMs,
+          iv: isIndianOptionSymbol(targetSymHint, targetIdHint) ? 15 : 50,
+          underlyingSymbol: parsedOpt.underlying,
+          contractSymbol: targetSymHint.replace(/^(?:FYERS:OPTIONS:|OPTION:|NSE:|BSE:)/i, ''),
+          entrySpotPrice: autoSpot && autoSpot > 0 ? autoSpot : undefined,
+          lastExchangeQuote: rawChartLtp && rawChartLtp > 0 ? rawChartLtp : undefined,
+          lastExchangeQuoteAtMs: rawChartLtp && rawChartLtp > 0 ? Date.now() : undefined,
+          lastExchangeSpot: autoSpot && autoSpot > 0 ? autoSpot : undefined,
+        };
+      }
+
+      const underlyingInst = resolveOptionUnderlyingInstrument(
+        prev.instruments,
+        prev.selectedInstrumentId,
+        prev.selectedSymbol,
+        resolvedOptionDetails,
+        order.symbol,
+      );
+      const fallbackIndianInstId =
+        resolvedOptionDetails && isIndianOptionUnderlying(resolvedOptionDetails.underlyingSymbol || order.symbol)
+          ? `FYERS:INDEX:${normalizeOptionUnderlyingKey(resolvedOptionDetails.underlyingSymbol) === 'NIFTY' ? 'NIFTY50' : normalizeOptionUnderlyingKey(resolvedOptionDetails.underlyingSymbol)}`
+          : '';
+      const instrumentId =
+        order.instrumentId ||
+        (resolvedOptionDetails
+          ? underlyingInst?.id || fallbackIndianInstId || prev.selectedInstrumentId || prev.selectedSymbol
+          : prev.selectedInstrumentId || prev.selectedSymbol);
+      const symbol =
+        order.symbol ||
+        (resolvedOptionDetails
+          ? `${normalizeOptionUnderlyingKey(resolvedOptionDetails.underlyingSymbol || prev.selectedSymbol) || prev.selectedSymbol} ${resolvedOptionDetails.strike} ${resolvedOptionDetails.optionType === 'CALL' ? 'CE' : 'PE'}`
+          : prev.selectedSymbol);
+      const inst =
+        prev.instruments.find((i) => i.id === instrumentId || i.symbol === symbol) ??
+        prev.instruments.find((i) => i.id === prev.selectedInstrumentId || i.symbol === prev.selectedSymbol) ??
+        underlyingInst;
+      const specInstrumentHint = resolvedOptionDetails
+        ? {
+            ...(inst || {}),
+            productType: 'OPTIONS' as const,
+            dataProvider:
+              order.exchange === 'INDIAN_MARKET'
+                ? (inst?.dataProvider || 'FYERS')
+                : (order.exchange || inst?.dataProvider),
+          }
+        : inst;
+      const specSymbolHint = resolvedOptionDetails
+        ? (order.instrumentId || resolvedOptionDetails.contractSymbol || symbol || prev.selectedInstrumentId)
+        : symbol;
+      const spec = getExchangeSpecification(specInstrumentHint, specSymbolHint);
+      const multiplier =
+        (typeof order.multiplier === 'number' && Number.isFinite(order.multiplier) && order.multiplier > 0
+          ? order.multiplier
+          : undefined) ||
+        spec.contractMultiplier ||
+        getInstrumentMultiplier(inst, symbol);
+      const effectiveSpec =
+        multiplier !== spec.contractMultiplier ? { ...spec, contractMultiplier: multiplier } : spec;
       const lastCandle = prev.candles.length > 0 ? prev.candles[prev.candles.length - 1] : null;
-      const snap = prev.tickerSnapshots[instrumentId];
-      const marketPrice = prev.isReplayActive
-        ? (lastCandle ? lastCandle.close : 50000)
-        : (snap?.lastPrice ?? lastCandle?.close ?? 50000);
-      const targetPrice = order.price && order.price > 0 ? order.price : marketPrice;
-      const qty = Math.max(0.0001, order.qty);
+      const nonOptionCandleClose =
+        lastCandle && !isOptionSymbolLike(prev.selectedSymbol, prev.selectedInstrumentId)
+          ? lastCandle.close
+          : undefined;
+      const snap = !isOptionSymbolLike(instrumentId)
+        ? prev.tickerSnapshots[instrumentId]
+        : !isOptionSymbolLike(prev.selectedInstrumentId)
+          ? prev.tickerSnapshots[prev.selectedInstrumentId]
+          : undefined;
+      const resolvedSpot =
+        resolveUnderlyingSpotFromSnapshots(
+          prev.tickerSnapshots,
+          prev.instruments,
+          instrumentId,
+          symbol,
+          resolvedOptionDetails,
+        ) ??
+        snap?.lastPrice ??
+        nonOptionCandleClose;
+      const underlyingSpot = prev.isReplayActive
+        ? (nonOptionCandleClose ?? resolvedSpot ?? 50000)
+        : (resolvedSpot ?? 50000);
       const now = prev.isReplayActive && lastCandle ? lastCandle.openTimeMs : Date.now();
+
+      let marketPrice = underlyingSpot;
+      const resolvedCurrency = order.currency ?? spec.currency;
+      const resolvedExchange = order.exchange ?? spec.exchangeType;
+      if (resolvedOptionDetails) {
+        const optSnap = resolveOptionQuoteSnapshot(prev.tickerSnapshots, resolvedOptionDetails);
+        const effSpot =
+          resolvedOptionDetails.entrySpotPrice && resolvedOptionDetails.entrySpotPrice > 0
+            ? resolvedOptionDetails.entrySpotPrice
+            : resolvedSpot && resolvedSpot > 0
+              ? resolvedSpot
+              : underlyingSpot;
+        if (resolvedOptionDetails.lastExchangeQuote && resolvedOptionDetails.lastExchangeQuote > 0) {
+          marketPrice = resolvedOptionDetails.lastExchangeQuote;
+        } else if (optSnap?.lastPrice && optSnap.lastPrice > 0) {
+          marketPrice = optSnap.lastPrice;
+        } else {
+          marketPrice = evaluateAnchoredOptionPrice(
+            {
+              ...resolvedOptionDetails,
+              riskFreeRate:
+                resolvedOptionDetails.riskFreeRate ?? (resolvedCurrency === 'INR' ? 0.07 : 0.045),
+            },
+            effSpot,
+            now,
+          ).currentMarkPrice;
+        }
+      }
+
+      const targetPrice = order.price && order.price > 0 ? order.price : marketPrice;
+      const qty = Math.max(spec.minStep, order.qty);
 
       const isMarket = order.type === 'MARKET';
       const isExecutableLimit =
@@ -1819,7 +3316,46 @@ export const useAppStore = create<AppState>((set) => {
           (order.side === 'SELL' && targetPrice <= marketPrice));
 
       if (isMarket || isExecutableLimit) {
-        const fillPrice = isMarket ? marketPrice : targetPrice;
+        let fillPrice: number;
+        if (order.price && order.price > 0) {
+          fillPrice = order.price;
+        } else if (!resolvedOptionDetails && order.side === 'BUY' && snap && typeof (snap as any).askPrice === 'number') {
+          fillPrice = (snap as any).askPrice;
+        } else if (!resolvedOptionDetails && order.side === 'SELL' && snap && typeof (snap as any).bidPrice === 'number') {
+          fillPrice = (snap as any).bidPrice;
+        } else {
+          fillPrice = marketPrice;
+        }
+
+        const effSpotForAnchor =
+          resolvedOptionDetails?.entrySpotPrice && resolvedOptionDetails.entrySpotPrice > 0
+            ? resolvedOptionDetails.entrySpotPrice
+            : resolvedSpot && resolvedSpot > 0
+              ? resolvedSpot
+              : resolvedOptionDetails?.strike || underlyingSpot;
+        const entryFee = calculateOrderFees(effectiveSpec, order.side, fillPrice, qty, symbol, effSpotForAnchor);
+        const normalizedOptionDetails = resolvedOptionDetails
+          ? buildCalibratedOptionDetails(
+              resolvedOptionDetails,
+              effSpotForAnchor,
+              fillPrice,
+              now,
+              resolvedCurrency,
+              false,
+            )
+          : undefined;
+        const initialMetrics = computePositionPnLMetrics(
+          effectiveSpec,
+          symbol,
+          order.side,
+          qty,
+          multiplier,
+          fillPrice,
+          fillPrice,
+          entryFee,
+          prev.tickerSnapshots,
+        );
+
         const newPos: PaperPosition = {
           id: `pos-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           instrumentId,
@@ -1831,10 +3367,15 @@ export const useAppStore = create<AppState>((set) => {
           stopLoss: order.stopLoss ?? null,
           takeProfit: order.takeProfit ?? null,
           currentPrice: fillPrice,
-          unrealizedPnl: 0,
-          unrealizedPnlPercent: 0,
+          unrealizedPnl: initialMetrics.netPnl,
+          unrealizedPnlPercent: initialMetrics.pnlPercent,
           multiplier,
           isReplay: prev.isReplayActive,
+          currency: resolvedCurrency,
+          exchange: resolvedExchange,
+          feesPaid: entryFee,
+          optionDetails: normalizedOptionDetails,
+          theta: normalizedOptionDetails?.theta,
         };
 
         const filledOrder: PaperOrder = {
@@ -1853,17 +3394,39 @@ export const useAppStore = create<AppState>((set) => {
           fillPrice,
           multiplier,
           isReplay: prev.isReplayActive,
+          currency: resolvedCurrency,
+          exchange: resolvedExchange,
+          feesPaid: entryFee,
+          optionDetails: normalizedOptionDetails,
         };
 
         const nextPositions = [newPos, ...prev.paperPositions];
         const nextOrders = [filledOrder, ...prev.paperOrders];
-        persistPaperTrading(prev.paperAccount, nextPositions, nextOrders, prev.paperTradeHistory);
+        const nextAccount = {
+          ...prev.paperAccount,
+          totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + entryFee,
+        };
+        persistPaperTrading(nextAccount, nextPositions, nextOrders, prev.paperTradeHistory);
 
         return {
           paperPositions: nextPositions,
           paperOrders: nextOrders,
+          paperAccount: nextAccount,
         };
       }
+
+      const restingOptionDetails = resolvedOptionDetails
+        ? buildCalibratedOptionDetails(
+            resolvedOptionDetails,
+            resolvedOptionDetails.entrySpotPrice && resolvedOptionDetails.entrySpotPrice > 0
+              ? resolvedOptionDetails.entrySpotPrice
+              : underlyingSpot,
+            marketPrice,
+            now,
+            resolvedCurrency,
+            true,
+          )
+        : undefined;
 
       const newOrder: PaperOrder = {
         id: `ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1879,6 +3442,9 @@ export const useAppStore = create<AppState>((set) => {
         createdAtMs: now,
         multiplier,
         isReplay: prev.isReplayActive,
+        currency: resolvedCurrency,
+        exchange: resolvedExchange,
+        optionDetails: restingOptionDetails,
       };
 
       const nextOrders = [newOrder, ...prev.paperOrders];
@@ -1896,24 +3462,68 @@ export const useAppStore = create<AppState>((set) => {
 
       const lastCandle = prev.candles.length > 0 ? prev.candles[prev.candles.length - 1] : null;
       const snap = prev.tickerSnapshots[pos.instrumentId];
-      const exitPrice =
-        exitPriceOverride && exitPriceOverride > 0
-          ? exitPriceOverride
-          : (prev.isReplayActive ? (lastCandle?.close ?? pos.currentPrice) : (snap?.lastPrice ?? lastCandle?.close ?? pos.currentPrice));
       const now = prev.isReplayActive && lastCandle ? lastCandle.openTimeMs : Date.now();
 
       const inst = prev.instruments.find((i) => i.id === pos.instrumentId || i.symbol === pos.symbol);
-      const mult = pos.multiplier ?? getInstrumentMultiplier(inst, pos.symbol);
+      const spec = getExchangeSpecification(inst, pos.symbol);
+      const mult = pos.multiplier ?? spec.contractMultiplier ?? getInstrumentMultiplier(inst, pos.symbol);
+      const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
 
-      const realizedPnl =
-        pos.side === 'BUY'
-          ? (exitPrice - pos.entryPrice) * pos.qty * mult
-          : (pos.entryPrice - exitPrice) * pos.qty * mult;
+      let exitPrice: number;
+      if (exitPriceOverride && exitPriceOverride > 0) {
+        exitPrice = exitPriceOverride;
+      } else if (pos.optionDetails) {
+        const optSnap = resolveOptionQuoteSnapshot(prev.tickerSnapshots, pos.optionDetails);
+        const liveOptFallback =
+          optSnap?.lastPrice && optSnap.lastPrice > 0
+            ? optSnap.lastPrice
+            : pos.currentPrice > 0
+              ? pos.currentPrice
+              : pos.entryPrice;
+        if (exitSide === 'BUY' && optSnap && typeof (optSnap as any).askPrice === 'number') {
+          exitPrice = (optSnap as any).askPrice;
+        } else if (exitSide === 'SELL' && optSnap && typeof (optSnap as any).bidPrice === 'number') {
+          exitPrice = (optSnap as any).bidPrice;
+        } else {
+          exitPrice = liveOptFallback;
+        }
+      } else {
+        const rawExit = prev.isReplayActive
+          ? (lastCandle?.close ?? pos.currentPrice)
+          : (snap?.lastPrice ?? lastCandle?.close ?? pos.currentPrice);
+        if (exitSide === 'BUY' && snap && typeof (snap as any).askPrice === 'number') {
+          exitPrice = (snap as any).askPrice;
+        } else if (exitSide === 'SELL' && snap && typeof (snap as any).bidPrice === 'number') {
+          exitPrice = (snap as any).bidPrice;
+        } else {
+          exitPrice = rawExit;
+        }
+      }
+      const underlyingSpotForFee = pos.optionDetails
+        ? resolveUnderlyingSpotFromSnapshots(
+            prev.tickerSnapshots,
+            prev.instruments,
+            pos.instrumentId,
+            pos.symbol,
+            pos.optionDetails,
+          ) ?? pos.optionDetails.lastExchangeSpot ?? pos.optionDetails.entrySpotPrice
+        : undefined;
+      const exitFee = calculateOrderFees(spec, exitSide, exitPrice, pos.qty, pos.symbol, underlyingSpotForFee);
+      const totalFees = (pos.feesPaid ?? 0) + exitFee;
 
-      const realizedPnlPercent =
-        pos.entryPrice > 0
-          ? (((pos.side === 'BUY' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice) / pos.entryPrice) * 100)
-          : 0;
+      const closeMetrics = computePositionPnLMetrics(
+        spec,
+        pos.symbol,
+        pos.side,
+        pos.qty,
+        mult,
+        pos.entryPrice,
+        exitPrice,
+        totalFees,
+        prev.tickerSnapshots,
+      );
+      const realizedPnl = closeMetrics.netPnl;
+      const realizedPnlPercent = closeMetrics.pnlPercent;
 
       const tradeRecord: PaperTradeRecord = {
         id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1930,6 +3540,10 @@ export const useAppStore = create<AppState>((set) => {
         reason,
         multiplier: mult,
         isReplay: pos.isReplay ?? prev.isReplayActive,
+        currency: pos.currency ?? spec.currency,
+        exchange: pos.exchange ?? spec.exchangeType,
+        feesPaid: totalFees,
+        optionDetails: pos.optionDetails,
       };
 
       const nextPositions = prev.paperPositions.filter((p) => p.id !== positionId);
@@ -1940,6 +3554,7 @@ export const useAppStore = create<AppState>((set) => {
         ...prev.paperAccount,
         balance: nextBalance,
         equity: nextBalance + totalUnrealized,
+        totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + exitFee,
       };
 
       persistPaperTrading(nextAccount, nextPositions, prev.paperOrders, nextHistory);
@@ -2031,7 +3646,7 @@ export const useAppStore = create<AppState>((set) => {
       return { paperAccount: nextAccount };
     }),
 
-  evaluatePaperOrdersAndPositions: (priceOrCandle, timeMs) =>
+  evaluatePaperOrdersAndPositions: (priceOrCandle, timeMs, targetKey) =>
     set((prev) => {
       let closePrice: number;
       let highPrice: number;
@@ -2051,8 +3666,9 @@ export const useAppStore = create<AppState>((set) => {
         return {};
       }
 
-      const currentInst = prev.selectedInstrumentId || prev.selectedSymbol;
       const now = timeMs ?? Date.now();
+      const effectiveTickTarget = targetKey || prev.selectedInstrumentId || prev.selectedSymbol;
+      const isDirectOptionTick = Boolean(effectiveTickTarget && isOptionSymbolLike(effectiveTickTarget));
 
       let positionsChanged = false;
       let ordersChanged = false;
@@ -2065,15 +3681,62 @@ export const useAppStore = create<AppState>((set) => {
       for (let i = 0; i < updatedOrders.length; i++) {
         const order = updatedOrders[i];
         if (order.status !== 'OPEN') continue;
-        if (order.instrumentId !== currentInst && order.symbol !== prev.selectedSymbol) continue;
+        if (
+          !doesPaperItemMatchTickTarget(
+            targetKey,
+            order.instrumentId,
+            order.symbol,
+            order.optionDetails,
+            prev.selectedInstrumentId,
+            prev.selectedSymbol,
+          )
+        ) {
+          continue;
+        }
+
+        let evalClose = closePrice;
+        let evalHigh = highPrice;
+        let evalLow = lowPrice;
+        if (order.optionDetails && !isDirectOptionTick) {
+          const optAtClose = evaluateAnchoredOptionPrice(
+            order.optionDetails,
+            closePrice,
+            now,
+            order.optionDetails.lastExchangeQuote,
+            order.createdAtMs,
+          ).currentMarkPrice;
+          const optAtLow =
+            lowPrice === closePrice
+              ? optAtClose
+              : evaluateAnchoredOptionPrice(
+                  order.optionDetails,
+                  lowPrice,
+                  now,
+                  order.optionDetails.lastExchangeQuote,
+                  order.createdAtMs,
+                ).currentMarkPrice;
+          const optAtHigh =
+            highPrice === closePrice
+              ? optAtClose
+              : evaluateAnchoredOptionPrice(
+                  order.optionDetails,
+                  highPrice,
+                  now,
+                  order.optionDetails.lastExchangeQuote,
+                  order.createdAtMs,
+                ).currentMarkPrice;
+          evalClose = optAtClose;
+          evalLow = Math.min(optAtClose, optAtLow, optAtHigh);
+          evalHigh = Math.max(optAtClose, optAtLow, optAtHigh);
+        }
 
         let shouldFill = false;
         if (order.type === 'LIMIT') {
-          if (order.side === 'BUY' && lowPrice <= order.price) shouldFill = true;
-          if (order.side === 'SELL' && highPrice >= order.price) shouldFill = true;
+          if (order.side === 'BUY' && evalLow <= order.price) shouldFill = true;
+          if (order.side === 'SELL' && evalHigh >= order.price) shouldFill = true;
         } else if (order.type === 'STOP') {
-          if (order.side === 'BUY' && highPrice >= order.price) shouldFill = true;
-          if (order.side === 'SELL' && lowPrice <= order.price) shouldFill = true;
+          if (order.side === 'BUY' && evalHigh >= order.price) shouldFill = true;
+          if (order.side === 'SELL' && evalLow <= order.price) shouldFill = true;
         }
 
         if (shouldFill) {
@@ -2085,15 +3748,44 @@ export const useAppStore = create<AppState>((set) => {
             fillPrice: order.price,
           };
           const inst = prev.instruments.find((ins) => ins.id === order.instrumentId || ins.symbol === order.symbol);
-          const mult = order.multiplier ?? getInstrumentMultiplier(inst, order.symbol);
-          const pnl =
-            order.side === 'BUY'
-              ? (closePrice - order.price) * order.qty * mult
-              : (order.price - closePrice) * order.qty * mult;
-          const pnlPct =
-            order.price > 0
-              ? (((order.side === 'BUY' ? closePrice - order.price : order.price - closePrice) / order.price) * 100)
-              : 0;
+          const spec = getExchangeSpecification(inst, order.symbol);
+          const mult = order.multiplier ?? spec.contractMultiplier ?? getInstrumentMultiplier(inst, order.symbol);
+          const entryFee = calculateOrderFees(spec, order.side, order.price, order.qty, order.symbol);
+          const fillCurrency = order.currency ?? spec.currency;
+          let pnl: number;
+          let pnlPct: number;
+          if (order.optionDetails) {
+            pnl =
+              order.side === 'BUY'
+                ? (evalClose - order.price) * order.qty * mult - entryFee
+                : (order.price - evalClose) * order.qty * mult - entryFee;
+            pnlPct = order.price > 0 ? (pnl / (order.price * order.qty * mult)) * 100 : 0;
+          } else {
+            const pnlCalc = calculatePnL(order.price, evalClose, order.side, order.qty, spec, order.symbol);
+            pnl = pnlCalc.netPnl;
+            pnlPct = pnlCalc.pnlPercent;
+          }
+          const knownUndSpot = order.optionDetails
+            ? resolveUnderlyingSpotFromSnapshots(
+                prev.tickerSnapshots,
+                prev.instruments,
+                order.instrumentId,
+                order.symbol,
+                order.optionDetails,
+              )
+            : undefined;
+          const enrichedOptionDetails = order.optionDetails
+            ? buildCalibratedOptionDetails(
+                order.optionDetails,
+                isDirectOptionTick
+                  ? (knownUndSpot ?? order.optionDetails.lastExchangeSpot ?? order.optionDetails.entrySpotPrice ?? 0)
+                  : closePrice,
+                evalClose,
+                now,
+                fillCurrency,
+                false,
+              )
+            : undefined;
 
           remainingPositions.push({
             id: `pos-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -2105,11 +3797,16 @@ export const useAppStore = create<AppState>((set) => {
             entryTimeMs: now,
             stopLoss: order.stopLoss ?? null,
             takeProfit: order.takeProfit ?? null,
-            currentPrice: closePrice,
+            currentPrice: evalClose,
             unrealizedPnl: pnl,
             unrealizedPnlPercent: pnlPct,
             multiplier: mult,
             isReplay: order.isReplay ?? prev.isReplayActive,
+            currency: fillCurrency,
+            exchange: order.exchange ?? spec.exchangeType,
+            feesPaid: entryFee,
+            optionDetails: enrichedOptionDetails,
+            theta: enrichedOptionDetails?.theta,
           });
           positionsChanged = true;
         }
@@ -2117,13 +3814,159 @@ export const useAppStore = create<AppState>((set) => {
 
       // 2. Evaluate existing positions
       for (const pos of prev.paperPositions) {
-        if (pos.instrumentId !== currentInst && pos.symbol !== prev.selectedSymbol) {
+        if (
+          !doesPaperItemMatchTickTarget(
+            targetKey,
+            pos.instrumentId,
+            pos.symbol,
+            pos.optionDetails,
+            prev.selectedInstrumentId,
+            prev.selectedSymbol,
+          )
+        ) {
           remainingPositions.push(pos);
           continue;
         }
 
         const inst = prev.instruments.find((ins) => ins.id === pos.instrumentId || ins.symbol === pos.symbol);
-        const mult = pos.multiplier ?? getInstrumentMultiplier(inst, pos.symbol);
+        const spec = getExchangeSpecification(inst, pos.symbol);
+        const mult = pos.multiplier ?? spec.contractMultiplier ?? getInstrumentMultiplier(inst, pos.symbol);
+
+        // Check Options Theta Decay & Dynamic Pricing
+        if (pos.optionDetails) {
+          let currentOptPrice: number;
+          let nextTheta = pos.theta;
+          let isExpired = now >= pos.optionDetails.expiryMs;
+          let nextOptDetails = pos.optionDetails;
+
+          if (isDirectOptionTick) {
+            currentOptPrice = closePrice;
+            const liveUndSpot = resolveUnderlyingSpotFromSnapshots(
+              prev.tickerSnapshots,
+              prev.instruments,
+              pos.instrumentId,
+              pos.symbol,
+              pos.optionDetails,
+            );
+            const effectiveSpot = liveUndSpot ?? pos.optionDetails.lastExchangeSpot ?? pos.optionDetails.entrySpotPrice;
+            if (isExpired) {
+              if (effectiveSpot && effectiveSpot > 0) {
+                const intrinsicRes = evaluateOptionWithDecay(pos.optionDetails, effectiveSpot, now);
+                currentOptPrice = intrinsicRes.currentMarkPrice;
+              }
+            } else {
+              if (effectiveSpot && effectiveSpot > 0) {
+                const bsAtOptionTick = evaluateOptionWithDecay(
+                  {
+                    ...pos.optionDetails,
+                    riskFreeRate: pos.optionDetails.riskFreeRate ?? (pos.currency === 'INR' ? 0.07 : 0.045),
+                  },
+                  effectiveSpot,
+                  now,
+                );
+                if (Number.isFinite(bsAtOptionTick.greeks.theta)) {
+                  nextTheta = bsAtOptionTick.greeks.theta;
+                }
+              } else if (nextTheta !== undefined) {
+                nextTheta = normalizeSignedOptionTheta(nextTheta);
+              }
+              nextOptDetails = {
+                ...pos.optionDetails,
+                lastExchangeQuote: closePrice,
+                lastExchangeQuoteAtMs: now,
+                lastExchangeSpot:
+                  liveUndSpot && liveUndSpot > 0 ? liveUndSpot : pos.optionDetails.lastExchangeSpot,
+                theta: nextTheta ?? pos.optionDetails.theta,
+              };
+            }
+          } else {
+            const optResult = evaluateAnchoredOptionPrice(
+              {
+                ...pos.optionDetails,
+                riskFreeRate: pos.optionDetails.riskFreeRate ?? (pos.currency === 'INR' ? 0.07 : 0.045),
+              },
+              closePrice,
+              now,
+              pos.entryPrice,
+              pos.entryTimeMs,
+            );
+            currentOptPrice = optResult.currentMarkPrice;
+            isExpired = optResult.isExpired;
+            nextTheta = optResult.greeks.theta;
+          }
+
+          const optSlTp = !isExpired
+            ? evaluateOptionSlTpTrigger(pos.side, pos.stopLoss, pos.takeProfit, currentOptPrice)
+            : null;
+
+          if (isExpired || optSlTp) {
+            const settlePrice = optSlTp ? optSlTp.exitPrice : currentOptPrice;
+            const settleReason = optSlTp ? optSlTp.reason : ('EXPIRED' as const);
+            const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
+            const exitFee = isExpired && settlePrice <= 0.05
+              ? 0
+              : calculateOrderFees(spec, exitSide, settlePrice, pos.qty, pos.symbol);
+            const totalFees = (pos.feesPaid ?? 0) + exitFee;
+            const settledPnl =
+              pos.side === 'BUY'
+                ? (settlePrice - pos.entryPrice) * pos.qty * mult - totalFees
+                : (pos.entryPrice - settlePrice) * pos.qty * mult - totalFees;
+            const settledPnlPct =
+              pos.entryPrice > 0 ? (settledPnl / (pos.entryPrice * pos.qty * mult)) * 100 : 0;
+
+            positionsChanged = true;
+            accountBalance += settledPnl;
+            newHistory.push({
+              id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              instrumentId: pos.instrumentId,
+              symbol: pos.symbol,
+              side: pos.side,
+              qty: pos.qty,
+              entryPrice: pos.entryPrice,
+              exitPrice: settlePrice,
+              entryTimeMs: pos.entryTimeMs,
+              exitTimeMs: now,
+              realizedPnl: settledPnl,
+              realizedPnlPercent: settledPnlPct,
+              reason: settleReason,
+              multiplier: mult,
+              isReplay: pos.isReplay ?? prev.isReplayActive,
+              currency: pos.currency ?? spec.currency,
+              exchange: pos.exchange ?? spec.exchangeType,
+              feesPaid: totalFees,
+              optionDetails: nextOptDetails,
+            });
+            continue;
+          }
+
+          const optPnl =
+            pos.side === 'BUY'
+              ? (currentOptPrice - pos.entryPrice) * pos.qty * mult - (pos.feesPaid ?? 0)
+              : (pos.entryPrice - currentOptPrice) * pos.qty * mult - (pos.feesPaid ?? 0);
+          const optPnlPct =
+            pos.entryPrice > 0 ? (optPnl / (pos.entryPrice * pos.qty * mult)) * 100 : 0;
+
+          if (
+            pos.currentPrice !== currentOptPrice ||
+            pos.unrealizedPnl !== optPnl ||
+            pos.multiplier !== mult ||
+            pos.theta !== nextTheta ||
+            pos.optionDetails.lastExchangeQuote !== nextOptDetails.lastExchangeQuote ||
+            pos.optionDetails.lastExchangeSpot !== nextOptDetails.lastExchangeSpot
+          ) {
+            positionsChanged = true;
+          }
+          remainingPositions.push({
+            ...pos,
+            currentPrice: currentOptPrice,
+            unrealizedPnl: optPnl,
+            unrealizedPnlPercent: optPnlPct,
+            multiplier: mult,
+            theta: nextTheta,
+            optionDetails: nextOptDetails,
+          });
+          continue;
+        }
 
         let closedReason: 'STOP_LOSS' | 'TAKE_PROFIT' | null = null;
         let exitPrice = closePrice;
@@ -2148,15 +3991,21 @@ export const useAppStore = create<AppState>((set) => {
 
         if (closedReason) {
           positionsChanged = true;
-          const pnl =
-            pos.side === 'BUY'
-              ? (exitPrice - pos.entryPrice) * pos.qty * mult
-              : (pos.entryPrice - exitPrice) * pos.qty * mult;
-          const pnlPct =
-            pos.entryPrice > 0
-              ? (((pos.side === 'BUY' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice) / pos.entryPrice) * 100)
-              : 0;
-          accountBalance += pnl;
+          const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
+          const exitFee = calculateOrderFees(spec, exitSide, exitPrice, pos.qty, pos.symbol);
+          const totalFees = (pos.feesPaid ?? 0) + exitFee;
+          const settledMetrics = computePositionPnLMetrics(
+            spec,
+            pos.symbol,
+            pos.side,
+            pos.qty,
+            mult,
+            pos.entryPrice,
+            exitPrice,
+            totalFees,
+            prev.tickerSnapshots,
+          );
+          accountBalance += settledMetrics.netPnl;
 
           newHistory.push({
             id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -2168,29 +4017,36 @@ export const useAppStore = create<AppState>((set) => {
             exitPrice,
             entryTimeMs: pos.entryTimeMs,
             exitTimeMs: now,
-            realizedPnl: pnl,
-            realizedPnlPercent: pnlPct,
+            realizedPnl: settledMetrics.netPnl,
+            realizedPnlPercent: settledMetrics.pnlPercent,
             reason: closedReason,
             multiplier: mult,
             isReplay: pos.isReplay ?? prev.isReplayActive,
+            currency: pos.currency ?? spec.currency,
+            exchange: pos.exchange ?? spec.exchangeType,
+            feesPaid: totalFees,
+            optionDetails: pos.optionDetails,
           });
         } else {
-          const pnl =
-            pos.side === 'BUY'
-              ? (closePrice - pos.entryPrice) * pos.qty * mult
-              : (pos.entryPrice - closePrice) * pos.qty * mult;
-          const pnlPct =
-            pos.entryPrice > 0
-              ? (((pos.side === 'BUY' ? closePrice - pos.entryPrice : pos.entryPrice - closePrice) / pos.entryPrice) * 100)
-              : 0;
-          if (pos.currentPrice !== closePrice || pos.unrealizedPnl !== pnl || pos.multiplier !== mult) {
+          const openMetrics = computePositionPnLMetrics(
+            spec,
+            pos.symbol,
+            pos.side,
+            pos.qty,
+            mult,
+            pos.entryPrice,
+            closePrice,
+            pos.feesPaid ?? 0,
+            prev.tickerSnapshots,
+          );
+          if (pos.currentPrice !== closePrice || pos.unrealizedPnl !== openMetrics.netPnl || pos.multiplier !== mult) {
             positionsChanged = true;
           }
           remainingPositions.push({
             ...pos,
             currentPrice: closePrice,
-            unrealizedPnl: pnl,
-            unrealizedPnlPercent: pnlPct,
+            unrealizedPnl: openMetrics.netPnl,
+            unrealizedPnlPercent: openMetrics.pnlPercent,
             multiplier: mult,
           });
         }
@@ -2218,6 +4074,277 @@ export const useAppStore = create<AppState>((set) => {
         paperAccount: nextAccount,
       };
     }),
+
+  syncPaperOptionsFromChain: (chain) =>
+    set((prev) => {
+      if (!chain?.strikes?.length) return {};
+      const hasOptionOrders = prev.paperOrders.some((o) => o.status === 'OPEN' && o.optionDetails);
+      const hasOptionPositions = prev.paperPositions.some((p) => p.optionDetails);
+      if (!hasOptionOrders && !hasOptionPositions) return {};
+
+      const chainUnd = normalizeOptionUnderlyingKey(chain.underlying);
+      const chainProviderUpper = (chain.provider || '').toUpperCase();
+      const isIndianChain =
+        isIndianOptionUnderlying(chain.underlying) ||
+        chainProviderUpper === 'NSE' ||
+        chainProviderUpper === 'FYERS';
+      const chainNow = chain.updatedAtMs || Date.now();
+      const chainExpMs = parseOptionExpiryTimestampMs(chain.selectedExpiry, {
+        isIndian: isIndianChain,
+        fallbackDteDays: chain.dte,
+        referenceNowMs: chainNow,
+      });
+
+      const byContractSymbol = new Map<string, OptionContractQuote>();
+      const byStrikeSide = new Map<string, OptionContractQuote>();
+      for (const row of chain.strikes) {
+        if (row.call && row.call.ltp > 0) {
+          if (row.call.symbol) byContractSymbol.set(row.call.symbol.toUpperCase(), row.call);
+          byStrikeSide.set(`${row.strike}:CALL`, row.call);
+        }
+        if (row.put && row.put.ltp > 0) {
+          if (row.put.symbol) byContractSymbol.set(row.put.symbol.toUpperCase(), row.put);
+          byStrikeSide.set(`${row.strike}:PUT`, row.put);
+        }
+      }
+
+      const isPrimaryChainExpiry =
+        !chain.availableExpiries?.length || chain.availableExpiries[0] === chain.selectedExpiry;
+
+      const matchChainQuote = (
+        details: OptionPositionMeta,
+        fallbackSym: string,
+      ): OptionContractQuote | undefined => {
+        if (details.contractSymbol) {
+          const exact = byContractSymbol.get(details.contractSymbol.toUpperCase());
+          if (exact) return exact;
+        }
+        const optUnd = normalizeOptionUnderlyingKey(details.underlyingSymbol || fallbackSym);
+        if (optUnd && chainUnd && optUnd !== chainUnd) return undefined;
+        const expiryMatches =
+          isSameOptionExpiryWindow(details.expiryMs, chainExpMs) ||
+          (!details.contractSymbol && isPrimaryChainExpiry && details.expiryMs > chainNow - 86400000);
+        if (!expiryMatches) return undefined;
+        return byStrikeSide.get(`${details.strike}:${details.optionType}`);
+      };
+
+      let positionsChanged = false;
+      let ordersChanged = false;
+      let accountBalance = prev.paperAccount.balance;
+      const newHistory: PaperTradeRecord[] = [];
+      const remainingPositions: PaperPosition[] = [];
+      const updatedOrders = [...prev.paperOrders];
+
+      for (let i = 0; i < updatedOrders.length; i++) {
+        const order = updatedOrders[i];
+        if (order.status !== 'OPEN' || !order.optionDetails) continue;
+        const quote = matchChainQuote(order.optionDetails, order.symbol);
+        if (!quote || quote.ltp <= 0) continue;
+
+        let shouldFill = false;
+        if (order.type === 'LIMIT') {
+          if (order.side === 'BUY' && quote.ltp <= order.price) shouldFill = true;
+          if (order.side === 'SELL' && quote.ltp >= order.price) shouldFill = true;
+        } else if (order.type === 'STOP') {
+          if (order.side === 'BUY' && quote.ltp >= order.price) shouldFill = true;
+          if (order.side === 'SELL' && quote.ltp <= order.price) shouldFill = true;
+        }
+
+        const normalizedQuoteTheta = normalizeSignedOptionTheta(quote.theta);
+        const refreshedDetails: OptionPositionMeta = {
+          ...order.optionDetails,
+          contractSymbol: quote.symbol || order.optionDetails.contractSymbol,
+          expiryMs: chainExpMs,
+          iv: quote.iv ?? order.optionDetails.iv,
+          delta: quote.delta ?? order.optionDetails.delta,
+          gamma: quote.gamma ?? order.optionDetails.gamma,
+          theta: normalizedQuoteTheta ?? normalizeSignedOptionTheta(order.optionDetails.theta),
+          vega: quote.vega ?? order.optionDetails.vega,
+          riskFreeRate: isIndianChain ? 0.07 : (order.optionDetails.riskFreeRate ?? 0.045),
+          lastExchangeQuote: quote.ltp,
+          lastExchangeQuoteAtMs: chainNow,
+          lastExchangeSpot: chain.spotPrice > 0 ? chain.spotPrice : order.optionDetails.lastExchangeSpot,
+        };
+
+        if (shouldFill) {
+          ordersChanged = true;
+          updatedOrders[i] = {
+            ...order,
+            status: 'FILLED',
+            filledAtMs: chainNow,
+            fillPrice: order.price,
+            optionDetails: refreshedDetails,
+          };
+          const inst = prev.instruments.find((ins) => ins.id === order.instrumentId || ins.symbol === order.symbol);
+          const spec = getExchangeSpecification(inst, order.symbol);
+          const mult = order.multiplier ?? spec.contractMultiplier ?? getInstrumentMultiplier(inst, order.symbol);
+          const entryFee = calculateOrderFees(spec, order.side, order.price, order.qty, order.symbol);
+          const optPnl =
+            order.side === 'BUY'
+              ? (quote.ltp - order.price) * order.qty * mult - entryFee
+              : (order.price - quote.ltp) * order.qty * mult - entryFee;
+          const optPnlPct =
+            order.price > 0 ? (optPnl / (order.price * order.qty * mult)) * 100 : 0;
+
+          remainingPositions.push({
+            id: `pos-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            instrumentId: order.instrumentId,
+            symbol: order.symbol,
+            side: order.side,
+            qty: order.qty,
+            entryPrice: order.price,
+            entryTimeMs: chainNow,
+            stopLoss: order.stopLoss ?? null,
+            takeProfit: order.takeProfit ?? null,
+            currentPrice: quote.ltp,
+            unrealizedPnl: optPnl,
+            unrealizedPnlPercent: optPnlPct,
+            multiplier: mult,
+            isReplay: order.isReplay ?? prev.isReplayActive,
+            currency: order.currency ?? spec.currency,
+            exchange: order.exchange ?? spec.exchangeType,
+            feesPaid: entryFee,
+            optionDetails: refreshedDetails,
+            theta: normalizedQuoteTheta,
+          });
+          positionsChanged = true;
+        } else if (order.optionDetails.lastExchangeQuote !== quote.ltp || order.optionDetails.contractSymbol !== quote.symbol) {
+          ordersChanged = true;
+          updatedOrders[i] = {
+            ...order,
+            optionDetails: refreshedDetails,
+          };
+        }
+      }
+
+      for (const pos of prev.paperPositions) {
+        if (!pos.optionDetails) {
+          remainingPositions.push(pos);
+          continue;
+        }
+        const quote = matchChainQuote(pos.optionDetails, pos.symbol);
+        if (!quote || quote.ltp <= 0) {
+          remainingPositions.push(pos);
+          continue;
+        }
+
+        const inst = prev.instruments.find((ins) => ins.id === pos.instrumentId || ins.symbol === pos.symbol);
+        const spec = getExchangeSpecification(inst, pos.symbol);
+        const mult = pos.multiplier ?? spec.contractMultiplier ?? getInstrumentMultiplier(inst, pos.symbol);
+        const currentOptPrice = quote.ltp;
+
+        const slTp = evaluateOptionSlTpTrigger(pos.side, pos.stopLoss, pos.takeProfit, currentOptPrice);
+        if (slTp) {
+          const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
+          const exitFee = calculateOrderFees(spec, exitSide, slTp.exitPrice, pos.qty, pos.symbol);
+          const totalFees = (pos.feesPaid ?? 0) + exitFee;
+          const settledPnl =
+            pos.side === 'BUY'
+              ? (slTp.exitPrice - pos.entryPrice) * pos.qty * mult - totalFees
+              : (pos.entryPrice - slTp.exitPrice) * pos.qty * mult - totalFees;
+          const settledPnlPct =
+            pos.entryPrice > 0 ? (settledPnl / (pos.entryPrice * pos.qty * mult)) * 100 : 0;
+          positionsChanged = true;
+          accountBalance += settledPnl;
+          newHistory.push({
+            id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            instrumentId: pos.instrumentId,
+            symbol: pos.symbol,
+            side: pos.side,
+            qty: pos.qty,
+            entryPrice: pos.entryPrice,
+            exitPrice: slTp.exitPrice,
+            entryTimeMs: pos.entryTimeMs,
+            exitTimeMs: chainNow,
+            realizedPnl: settledPnl,
+            realizedPnlPercent: settledPnlPct,
+            reason: slTp.reason,
+            multiplier: mult,
+            isReplay: pos.isReplay ?? prev.isReplayActive,
+            currency: pos.currency ?? spec.currency,
+            exchange: pos.exchange ?? spec.exchangeType,
+            feesPaid: totalFees,
+            optionDetails: pos.optionDetails,
+          });
+          continue;
+        }
+
+        const optPnl =
+          pos.side === 'BUY'
+            ? (currentOptPrice - pos.entryPrice) * pos.qty * mult - (pos.feesPaid ?? 0)
+            : (pos.entryPrice - currentOptPrice) * pos.qty * mult - (pos.feesPaid ?? 0);
+        const optPnlPct =
+          pos.entryPrice > 0 ? (optPnl / (pos.entryPrice * pos.qty * mult)) * 100 : 0;
+        const nextTheta = normalizeSignedOptionTheta(quote.theta) ?? normalizeSignedOptionTheta(pos.theta);
+        const nextDetails: OptionPositionMeta = {
+          ...pos.optionDetails,
+          contractSymbol: quote.symbol || pos.optionDetails.contractSymbol,
+          expiryMs: chainExpMs,
+          iv: quote.iv ?? pos.optionDetails.iv,
+          delta: quote.delta ?? pos.optionDetails.delta,
+          gamma: quote.gamma ?? pos.optionDetails.gamma,
+          theta: nextTheta ?? normalizeSignedOptionTheta(pos.optionDetails.theta),
+          vega: quote.vega ?? pos.optionDetails.vega,
+          riskFreeRate: isIndianChain ? 0.07 : (pos.optionDetails.riskFreeRate ?? 0.045),
+          lastExchangeQuote: currentOptPrice,
+          lastExchangeQuoteAtMs: chainNow,
+          lastExchangeSpot: chain.spotPrice > 0 ? chain.spotPrice : pos.optionDetails.lastExchangeSpot,
+        };
+
+        if (
+          pos.currentPrice !== currentOptPrice ||
+          pos.unrealizedPnl !== optPnl ||
+          pos.theta !== nextTheta ||
+          pos.optionDetails.contractSymbol !== nextDetails.contractSymbol ||
+          pos.optionDetails.expiryMs !== nextDetails.expiryMs
+        ) {
+          positionsChanged = true;
+        }
+
+        remainingPositions.push({
+          ...pos,
+          currentPrice: currentOptPrice,
+          unrealizedPnl: optPnl,
+          unrealizedPnlPercent: optPnlPct,
+          multiplier: mult,
+          theta: nextTheta,
+          optionDetails: nextDetails,
+        });
+      }
+
+      if (!positionsChanged && !ordersChanged && newHistory.length === 0) {
+        return {};
+      }
+
+      const totalUnrealized = remainingPositions.reduce((acc, p) => acc + p.unrealizedPnl, 0);
+      const nextHistory =
+        newHistory.length > 0 ? [...newHistory, ...prev.paperTradeHistory] : prev.paperTradeHistory;
+      const nextAccount: PaperAccount = {
+        ...prev.paperAccount,
+        balance: accountBalance,
+        equity: accountBalance + totalUnrealized,
+      };
+
+      persistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+
+      return {
+        paperPositions: remainingPositions,
+        paperOrders: updatedOrders,
+        paperTradeHistory: nextHistory,
+        paperAccount: nextAccount,
+      };
+    }),
+
+  toggleVisualOrder: () =>
+    set((prev) => {
+      const nextActive = !prev.isVisualOrderActive;
+      return {
+        isVisualOrderActive: nextActive,
+        draftVisualOrder: nextActive ? prev.draftVisualOrder : null,
+      };
+    }),
+
+  setDraftVisualOrder: (draftVisualOrder) => set({ draftVisualOrder }),
   setCrosshairData: (crosshairData) => set({ crosshairData }),
   setChartVisiblePriceRange: (next) =>
     set((prev) => {
@@ -2310,13 +4437,67 @@ export const useAppStore = create<AppState>((set) => {
       };
     }),
   updateChartSettings: (partial) =>
-    set((prev) => ({
-      chartSettings: sanitizeChartSettings(partial, prev.chartSettings),
-    })),
-  resetChartSettings: () =>
-    set({
-      chartSettings: { ...DEFAULT_CHART_SETTINGS },
+    set((prev) => {
+      const nextSettings = sanitizeChartSettings(partial, prev.chartSettings);
+      if (
+        typeof partial?.tradingShowBuySellButtons === 'boolean' ||
+        nextSettings.tradingShowBuySellButtons !== prev.chartSettings.tradingShowBuySellButtons
+      ) {
+        persistUserScopedBoolPref(
+          TRADING_SHOW_BUYSELL_STORAGE_KEY,
+          nextSettings.tradingShowBuySellButtons,
+          prev.currentUser?.id ?? null,
+        );
+      }
+      return {
+        chartSettings: nextSettings,
+      };
     }),
+  resetChartSettings: () =>
+    set((prev) => {
+      persistUserScopedBoolPref(
+        TRADING_SHOW_BUYSELL_STORAGE_KEY,
+        DEFAULT_CHART_SETTINGS.tradingShowBuySellButtons,
+        prev.currentUser?.id ?? null,
+      );
+      return {
+        chartSettings: { ...DEFAULT_CHART_SETTINGS },
+      };
+    }),
+  setIsHeatmapActive: (active: boolean) => set({ isHeatmapActive: active }),
+  updateHeatmapSettings: (partial) =>
+    set((prev) => ({
+      heatmapSettings: { ...prev.heatmapSettings, ...partial },
+    })),
+  resetHeatmapSettings: () =>
+    set({
+      heatmapSettings: { ...DEFAULT_HEATMAP_SETTINGS },
+    }),
+  toggleHeatmapOverlay: () =>
+    set((prev) => ({
+      isHeatmapActive: !prev.isHeatmapActive,
+    })),
+  updateMarketProfileSettings: (partial) =>
+    set((prev) => ({
+      marketProfileSettings: { ...prev.marketProfileSettings, ...partial },
+    })),
+  resetMarketProfileSettings: () =>
+    set({
+      marketProfileSettings: { ...DEFAULT_MARKET_PROFILE_SETTINGS },
+    }),
+  toggleMarketProfile: () =>
+    set((prev) => {
+      const nextActive = !prev.isMarketProfileActive;
+      return {
+        isMarketProfileActive: nextActive,
+        marketProfileSettings: {
+          ...prev.marketProfileSettings,
+          enabled: nextActive,
+        },
+      };
+    }),
+  openMarketProfileSettingsModal: () => set({ isMarketProfileSettingsOpen: true }),
+  closeMarketProfileSettingsModal: () => set({ isMarketProfileSettingsOpen: false }),
   updateFootprintSettings: (partial) =>
     set((prev) => ({
       footprintSettings: sanitizeFootprintSettings(partial, prev.footprintSettings),
@@ -2488,19 +4669,62 @@ export const useAppStore = create<AppState>((set) => {
     }),
   setIndicatorsModalOpen: (isIndicatorsModalOpen) => set({ isIndicatorsModalOpen }),
   openOptionChain: (underlying = 'BTC', provider?: string) =>
-    set((prev) => ({
-      isOptionChainOpen: true,
-      optionChainUnderlying: underlying.toUpperCase().replace('USDT', '').replace('USD', ''),
-      optionChainProvider: provider ? (provider.toUpperCase().includes('COINDCX') ? 'COINDCX' : 'BINANCE') : prev.optionChainProvider,
-    })),
-  closeOptionChain: () => set({ isOptionChainOpen: false }),
+    set((prev) => {
+      const provUp = (provider || '').toUpperCase();
+      const nextProv = provider
+        ? provUp.includes('COINDCX') || provUp.includes('DELTA')
+          ? 'DELTA'
+          : provUp.includes('NSE') || provUp.includes('FYERS')
+            ? 'NSE'
+            : 'DERIBIT'
+        : prev.optionChainProvider === 'BINANCE'
+          ? 'DERIBIT'
+          : prev.optionChainProvider || 'DERIBIT';
+      return {
+        activeWorkspace: 'options',
+        isOptionChainOpen: true,
+        optionChainUnderlying: underlying.toUpperCase().replace(/(?:USDT|USD)$/i, ''),
+        optionChainProvider: nextProv,
+      };
+    }),
+  closeOptionChain: () => set({ isOptionChainOpen: false, activeWorkspace: 'chart' }),
   setOptionChainUnderlying: (underlying) =>
-    set({ optionChainUnderlying: underlying.toUpperCase().replace('USDT', '') }),
+    set({ optionChainUnderlying: underlying.toUpperCase().replace(/(?:USDT|USD)$/i, '') }),
   setOptionChainExpiry: (expiry) => set({ optionChainExpiry: expiry }),
   setOptionChainProvider: (provider) => set({ optionChainProvider: provider }),
   setExnessSettingsModalOpen: (isExnessSettingsModalOpen) => set({ isExnessSettingsModalOpen }),
   setFyersSettingsModalOpen: (isFyersSettingsModalOpen) => set({ isFyersSettingsModalOpen }),
-  setSamcoSettingsModalOpen: (isSamcoSettingsModalOpen) => set({ isSamcoSettingsModalOpen }),
+  setUpdateModalOpen: (isUpdateModalOpen) => set({ isUpdateModalOpen }),
+  setUpdaterState: (updaterState) => set({ updaterState }),
+  dismissUpdateBanner: (version) => set({ dismissedUpdateVersion: version }),
+  setUserManualModalOpen: (isUserManualModalOpen) => set({ isUserManualModalOpen }),
+  setPythonStudioOpen: (isPythonStudioOpen, mode) =>
+    set((prev) => ({
+      isPythonStudioOpen,
+      pythonStudioInitialMode: mode ?? prev.pythonStudioInitialMode,
+    })),
+  openPythonStudioWithDraft: (draft) =>
+    set({
+      isAiAssistantOpen: false,
+      isPythonStudioOpen: true,
+      pythonStudioInitialMode: draft.mode,
+      pythonStudioDraft: { ...draft, nonce: Date.now() },
+    }),
+  setAiAssistantOpen: (isAiAssistantOpen) => set({ isAiAssistantOpen }),
+  setActivePythonOverlay: (scriptId, scriptName, plots, markers = []) =>
+    set((prev) => ({
+      activePythonOverlays: [
+        ...prev.activePythonOverlays.filter((o) => o.scriptId !== scriptId),
+        { scriptId, scriptName, plots },
+      ],
+      activePythonMarkers: markers,
+    })),
+  removeActivePythonOverlay: (scriptId) =>
+    set((prev) => ({
+      activePythonOverlays: prev.activePythonOverlays.filter((o) => o.scriptId !== scriptId),
+    })),
+  clearActivePythonOverlays: () => set({ activePythonOverlays: [], activePythonMarkers: [] }),
+  bumpProviderConfigVersion: () => set((prev) => ({ providerConfigVersion: prev.providerConfigVersion + 1 })),
   setSymbolSearchModalOpen: (isSymbolSearchModalOpen) => set({ isSymbolSearchModalOpen }),
   openHeaderSearch: (targetWatchlistId = null) =>
     set({
@@ -2534,31 +4758,64 @@ export const useAppStore = create<AppState>((set) => {
     const targetKey = candle.instrumentId || candle.symbol;
     if (targetKey && candle.close > 0) {
       useAppStore.getState().evaluatePriceAlerts(targetKey, candle.close);
-      useAppStore.getState().evaluatePaperOrdersAndPositions(candle, candle.openTimeMs);
+      useAppStore.getState().evaluatePaperOrdersAndPositions(candle, candle.openTimeMs, targetKey);
     }
   },
   setTickerSnapshot: (key, snapshot) => {
-    set((prev) => ({
-      tickerSnapshots: {
-        ...prev.tickerSnapshots,
-        [key]: snapshot,
-      },
-    }));
+    if (!key || !snapshot) return;
+    const prevSnap = useAppStore.getState().tickerSnapshots[key];
+    const unchanged =
+      prevSnap &&
+      prevSnap.lastPrice === snapshot.lastPrice &&
+      prevSnap.changeAbs === snapshot.changeAbs &&
+      prevSnap.changePercent === snapshot.changePercent &&
+      prevSnap.volume === snapshot.volume &&
+      prevSnap.isPartial === snapshot.isPartial;
+    if (!unchanged) {
+      set((prev) => ({
+        tickerSnapshots: {
+          ...prev.tickerSnapshots,
+          [key]: snapshot,
+        },
+      }));
+    }
     // Also evaluate price alerts and paper orders/positions for watchlist ticker updates
-    if (snapshot.lastPrice > 0) {
+    if (typeof snapshot.lastPrice === 'number' && snapshot.lastPrice > 0) {
       useAppStore.getState().evaluatePriceAlerts(key, snapshot.lastPrice);
-      useAppStore.getState().evaluatePaperOrdersAndPositions(snapshot.lastPrice, snapshot.updatedAtMs);
+      useAppStore.getState().evaluatePaperOrdersAndPositions(snapshot.lastPrice, snapshot.updatedAtMs || Date.now(), key);
     }
   },
   setBatchTickerSnapshots: (batch) => {
-    set((prev) => ({
-      tickerSnapshots: {
-        ...prev.tickerSnapshots,
-        ...batch,
-      },
-    }));
+    const entries = Object.entries(batch);
+    if (entries.length === 0) return;
+    const prevSnaps = useAppStore.getState().tickerSnapshots;
+    let changed = false;
+    for (let i = 0; i < entries.length; i++) {
+      const [key, nextSnap] = entries[i];
+      const oldSnap = prevSnaps[key];
+      if (
+        !oldSnap ||
+        oldSnap.lastPrice !== nextSnap.lastPrice ||
+        oldSnap.changeAbs !== nextSnap.changeAbs ||
+        oldSnap.changePercent !== nextSnap.changePercent ||
+        oldSnap.volume !== nextSnap.volume ||
+        oldSnap.isPartial !== nextSnap.isPartial
+      ) {
+        changed = true;
+        break;
+      }
+    }
+    if (changed) {
+      set((prev) => ({
+        tickerSnapshots: {
+          ...prev.tickerSnapshots,
+          ...batch,
+        },
+      }));
+    }
     const state = useAppStore.getState();
-    for (const [key, snap] of Object.entries(batch)) {
+    for (let i = 0; i < entries.length; i++) {
+      const [key, snap] = entries[i];
       if (snap.lastPrice > 0) {
         state.evaluatePriceAlerts(key, snap.lastPrice);
       }
@@ -2567,9 +4824,18 @@ export const useAppStore = create<AppState>((set) => {
   setWorkspaceLayout: (partial) =>
     set((prev) => {
       const nextLayout = sanitizeWorkspaceLayout(partial, prev.workspaceLayout);
+      const nextOpen = nextLayout.paperBuySellWidgetOpen ?? prev.isPaperBuySellWidgetOpen;
+      if (typeof partial?.paperBuySellWidgetOpen === 'boolean') {
+        persistUserScopedBoolPref(
+          PAPER_BUYSELL_WIDGET_STORAGE_KEY,
+          nextOpen,
+          prev.currentUser?.id ?? null,
+        );
+      }
       return {
         workspaceLayout: nextLayout,
         multiChartLayout: nextLayout.multiChartLayout || prev.multiChartLayout,
+        isPaperBuySellWidgetOpen: nextOpen,
       };
     }),
   setMultiChartLayout: (layout) => {
@@ -2670,17 +4936,12 @@ export const useAppStore = create<AppState>((set) => {
       const templatesRaw =
         (workspace?.chart_templates?.value as { templates?: unknown } | undefined)?.templates ?? null;
       const profile = sanitizeUserWorkspacePreferences(profileRaw);
-      const chartSettings = {
-        ...sanitizeChartSettings(
-          chartRaw as Partial<Record<keyof ChartSettings, unknown>>,
-          DEFAULT_CHART_SETTINGS,
-        ),
-        showVolume: false,
-      };
-      const workspaceLayout = sanitizeWorkspaceLayout(
-        layoutRaw as Partial<Record<keyof WorkspaceLayoutSettings, unknown>>,
-        DEFAULT_WORKSPACE_LAYOUT,
-      );
+      const { chartSettings, workspaceLayout, isPaperBuySellWidgetOpen, isHistoricalTradeLevelsVisible } =
+        hydrateChartAndLayoutWithBuySellPersistence(
+          chartRaw,
+          layoutRaw,
+          prev.currentUser?.id ?? null,
+        );
       const matchingInst =
         prev.instruments.find((i) => i.id === profile.selectedInstrumentId) ||
         prev.instruments.find((i) => i.symbol === profile.selectedSymbol);
@@ -2712,11 +4973,11 @@ export const useAppStore = create<AppState>((set) => {
         indicators: profile.indicators,
         chartSettings,
         footprintSettings: profile.footprintSettings ?? { ...DEFAULT_FOOTPRINT_SETTINGS },
-        volumeProfileSettings: profile.volumeProfileSettings ?? { ...DEFAULT_VOLUME_PROFILE_SETTINGS },
-        frvpSettings: profile.frvpSettings ?? { ...DEFAULT_FRVP_SETTINGS },
-        svpSettings: profile.svpSettings ?? { ...DEFAULT_SVP_SETTINGS },
-        pvpSettings: profile.pvpSettings ?? { ...DEFAULT_PVP_SETTINGS },
-        avpSettings: profile.avpSettings ?? { ...DEFAULT_AVP_SETTINGS },
+        volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
+        frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
+        svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
+        pvpSettings: normalizeVolumeProfilePocColor(profile.pvpSettings, DEFAULT_PVP_SETTINGS),
+        avpSettings: normalizeVolumeProfilePocColor(profile.avpSettings, DEFAULT_AVP_SETTINGS),
         isFRVPSettingsModalOpen: false,
         frvpSettingsModalTarget: 'frvp',
         chartVisibleLogicalRange: profile.chartVisibleLogicalRange ?? null,
@@ -2726,6 +4987,9 @@ export const useAppStore = create<AppState>((set) => {
         },
         chartTemplates: sanitizeChartTemplates(templatesRaw),
         workspaceLayout,
+        isPaperBuySellWidgetOpen,
+        isHistoricalTradeLevelsVisible,
+        ...mergeHydratedScannerAndWorkspace(prev, profile),
         candles: [],
         dataGaps: [],
         candleCoverage: null,
@@ -2748,17 +5012,12 @@ export const useAppStore = create<AppState>((set) => {
       const drawingTemplatesRaw = drawingsObj?.templates ?? null;
       const templatesRaw =
         (ws.chart_templates?.value as { templates?: unknown } | undefined)?.templates ?? null;
-      const chartSettings = {
-        ...sanitizeChartSettings(
-          (ws.chart_settings?.value ?? null) as Partial<Record<keyof ChartSettings, unknown>>,
-          DEFAULT_CHART_SETTINGS,
-        ),
-        showVolume: false,
-      };
-      const workspaceLayout = sanitizeWorkspaceLayout(
-        (ws.workspace_layout?.value ?? null) as Partial<Record<keyof WorkspaceLayoutSettings, unknown>>,
-        DEFAULT_WORKSPACE_LAYOUT,
-      );
+      const { chartSettings, workspaceLayout, isPaperBuySellWidgetOpen, isHistoricalTradeLevelsVisible } =
+        hydrateChartAndLayoutWithBuySellPersistence(
+          ws.chart_settings?.value ?? null,
+          ws.workspace_layout?.value ?? null,
+          session.user?.id ?? null,
+        );
       const matchingInst =
         prev.instruments.find((i) => i.id === profile.selectedInstrumentId) ||
         prev.instruments.find((i) => i.symbol === profile.selectedSymbol);
@@ -2797,11 +5056,11 @@ export const useAppStore = create<AppState>((set) => {
         indicators: profile.indicators,
         chartSettings,
         footprintSettings: profile.footprintSettings ?? { ...DEFAULT_FOOTPRINT_SETTINGS },
-        volumeProfileSettings: profile.volumeProfileSettings ?? { ...DEFAULT_VOLUME_PROFILE_SETTINGS },
-        frvpSettings: profile.frvpSettings ?? { ...DEFAULT_FRVP_SETTINGS },
-        svpSettings: profile.svpSettings ?? { ...DEFAULT_SVP_SETTINGS },
-        pvpSettings: profile.pvpSettings ?? { ...DEFAULT_PVP_SETTINGS },
-        avpSettings: profile.avpSettings ?? { ...DEFAULT_AVP_SETTINGS },
+        volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
+        frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
+        svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
+        pvpSettings: normalizeVolumeProfilePocColor(profile.pvpSettings, DEFAULT_PVP_SETTINGS),
+        avpSettings: normalizeVolumeProfilePocColor(profile.avpSettings, DEFAULT_AVP_SETTINGS),
         isFRVPSettingsModalOpen: false,
         frvpSettingsModalTarget: 'frvp',
         chartVisibleLogicalRange: profile.chartVisibleLogicalRange ?? null,
@@ -2811,6 +5070,9 @@ export const useAppStore = create<AppState>((set) => {
         },
         chartTemplates: sanitizeChartTemplates(templatesRaw),
         workspaceLayout,
+        isPaperBuySellWidgetOpen,
+        isHistoricalTradeLevelsVisible,
+        ...mergeHydratedScannerAndWorkspace(prev, profile),
         candles: [],
         dataGaps: [],
         candleCoverage: null,
@@ -2824,7 +5086,10 @@ export const useAppStore = create<AppState>((set) => {
 
   setLegacyImportAvailable: (legacyImportAvailable) => set({ legacyImportAvailable }),
 
-  clearAuthSessionAndResetWorkspace: () =>
+  clearAuthSessionAndResetWorkspace: () => {
+    clearUserScopedBoolPref(PAPER_BUYSELL_WIDGET_STORAGE_KEY);
+    clearUserScopedBoolPref(PAPER_HISTORICAL_LEVELS_STORAGE_KEY);
+    clearUserScopedBoolPref(TRADING_SHOW_BUYSELL_STORAGE_KEY);
     set({
       authState: 'UNAUTHENTICATED',
       currentUser: null,
@@ -2833,6 +5098,7 @@ export const useAppStore = create<AppState>((set) => {
       legacyImportAvailable: false,
       cloudSyncActive: false,
       appTheme: DEFAULT_USER_WORKSPACE_PREFERENCES.theme,
+  uiStyle: readSavedUiStyle(),
       watchlists: DEFAULT_WATCHLISTS.map((w) => ({ ...w, symbols: [...w.symbols] })),
       activeWatchlistId: DEFAULT_USER_WORKSPACE_PREFERENCES.activeWatchlistId,
       watchlistViewPrefs: { ...DEFAULT_WATCHLIST_VIEW_PREFS },
@@ -2877,6 +5143,10 @@ export const useAppStore = create<AppState>((set) => {
   selectedDeltaProfileDrawingId: null,
       chartTemplates: [],
       workspaceLayout: { ...DEFAULT_WORKSPACE_LAYOUT },
+      isPaperBuySellWidgetOpen: DEFAULT_WORKSPACE_LAYOUT.paperBuySellWidgetOpen ?? true,
+      isHistoricalTradeLevelsVisible: false,
+      activeWorkspace: 'chart',
+      scannerPreferences: cloneScannerPreferences(DEFAULT_SCANNER_PREFERENCES),
   multiChartLayout: '1x',
       candles: [],
       dataGaps: [],
@@ -2891,7 +5161,13 @@ export const useAppStore = create<AppState>((set) => {
       isIndicatorsModalOpen: false,
       isExnessSettingsModalOpen: false,
       isFyersSettingsModalOpen: false,
-      isSamcoSettingsModalOpen: false,
+      isUpdateModalOpen: false,
+      isUserManualModalOpen: false,
+      isPythonStudioOpen: false,
+      isAiAssistantOpen: false,
+      pythonStudioDraft: null,
+      activePythonOverlays: [],
+      activePythonMarkers: [],
       settingsModalSection: null,
       isHeaderSearchOpen: false,
       headerSearchTargetWatchlistId: null,
@@ -2901,9 +5177,18 @@ export const useAppStore = create<AppState>((set) => {
       liveUpdatesCount: 0,
       latestLiveCandle: null,
       tickerSnapshots: {},
-    }),
+    });
+  },
 
   setAppTheme: (appTheme) => set({ appTheme }),
+  setUiStyle: (uiStyle) => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+        window.localStorage.setItem('insiderview_ui_style', uiStyle);
+      }
+    } catch {}
+    set({ uiStyle });
+  },
   setRightDockTab: (rightDockTab) => set({ rightDockTab }),
   setSelectedExchange: (selectedExchange) =>
     set((prev) => {
@@ -2952,7 +5237,7 @@ export const useAppStore = create<AppState>((set) => {
         activeWatchlistId: nextActive,
       };
     }),
-  addSymbolToWatchlist: (watchlistId, instrumentId) =>
+  addSymbolToWatchlist: (watchlistId, instrumentId) => {
     set((prev) => ({
       watchlists: prev.watchlists.map((wl) => {
         if (wl.id !== watchlistId || wl.symbols.includes(instrumentId)) {
@@ -2963,7 +5248,8 @@ export const useAppStore = create<AppState>((set) => {
           symbols: [...wl.symbols, instrumentId],
         };
       }),
-    })),
+    }));
+  },
   removeSymbolFromWatchlist: (watchlistId, instrumentId) =>
     set((prev) => ({
       watchlists: prev.watchlists.map((wl) => {
@@ -2974,7 +5260,7 @@ export const useAppStore = create<AppState>((set) => {
         };
       }),
     })),
-  toggleSymbolInWatchlist: (watchlistId, instrumentId) =>
+  toggleSymbolInWatchlist: (watchlistId, instrumentId) => {
     set((prev) => ({
       watchlists: prev.watchlists.map((wl) => {
         if (wl.id !== watchlistId) return wl;
@@ -2986,7 +5272,8 @@ export const useAppStore = create<AppState>((set) => {
             : [...wl.symbols, instrumentId],
         };
       }),
-    })),
+    }));
+  },
   reorderSymbolInWatchlist: (watchlistId, fromIndex, toIndex) =>
     set((prev) => ({
       watchlists: prev.watchlists.map((wl) => {
@@ -3070,6 +5357,10 @@ export const useAppStore = create<AppState>((set) => {
   toggleShowFavoriteBar: () => set((prev) => ({ showFavoriteBar: !prev.showFavoriteBar })),
   setShowFavoriteBar: (showFavoriteBar) => set({ showFavoriteBar }),
   setActiveDrawingTool: (activeDrawingTool) => set({ activeDrawingTool }),
+  toggleDrawModeLocked: () => set((prev) => ({ drawModeLocked: !prev.drawModeLocked })),
+  setDrawModeLocked: (drawModeLocked) => set({ drawModeLocked }),
+  setActiveSticker: (activeSticker) => set({ activeSticker }),
+  triggerChartZoom: (direction) => set({ chartZoomTrigger: { direction, timestamp: Date.now() } }),
   toggleMagnet: () => set((prev) => ({ magnetEnabled: !prev.magnetEnabled })),
   toggleDrawingsLocked: () => set((prev) => ({ drawingsLocked: !prev.drawingsLocked })),
   toggleDrawingsHidden: () => set((prev) => ({ drawingsHidden: !prev.drawingsHidden })),
@@ -3083,24 +5374,60 @@ export const useAppStore = create<AppState>((set) => {
       const timeframe = partialTab?.timeframe ?? activeTab?.timeframe ?? prev.activeTimeframe ?? '1h';
       const chartType = partialTab?.chartType ?? activeTab?.chartType ?? prev.activeChartType ?? 'candlestick';
 
-      const newId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const tabExchange = partialTab?.exchange || deriveExchangeFromInstrumentId(instrumentId, symbol);
+      const newId = partialTab?.id || `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const newTab: ChartTabItem = {
         id: newId,
         title: partialTab?.title ?? `${symbol} · ${timeframe}`,
         instrumentId,
         symbol,
+        exchange: tabExchange,
         timeframe,
         chartType,
+        tabType: partialTab?.tabType,
+        optionChainUnderlying: partialTab?.optionChainUnderlying,
+        optionChainProvider: partialTab?.optionChainProvider,
       };
 
       const updatedTabs = [...prev.chartTabs, newTab];
       persistChartTabs(updatedTabs, newId);
 
+      // Register option instrument in instruments if not present
+      let updatedInstruments = prev.instruments;
+      const isOption = isOptionSymbolLike(symbol, instrumentId);
+      if (isOption && !prev.instruments.some((i) => i.id === instrumentId || i.symbol === symbol)) {
+        const parsedOpt = parseOptionContract(symbol);
+        const isIndianOpt = isIndianOptionSymbol(symbol, instrumentId);
+        const optInst: Instrument = {
+          id: instrumentId,
+          symbol,
+          displayName: symbol,
+          assetCategory: 'OPTIONS',
+          dataProvider: isIndianOpt ? 'FYERS' : 'DERIBIT',
+          productType: 'OPTIONS',
+          baseCurrency: parsedOpt.underlying || 'BTC',
+          quoteCurrency: isIndianOpt ? 'INR' : 'USDT',
+          pipSize: isIndianOpt ? 0.05 : 0.1,
+          pricePrecision: 2,
+          isActive: true,
+          feedStatus: 'CONNECTED',
+        };
+        updatedInstruments = [...prev.instruments, optInst];
+      }
+
       return {
+        instruments: updatedInstruments,
         chartTabs: updatedTabs,
         activeTabId: newId,
+        activeWorkspace:
+          partialTab?.tabType === 'option-chain'
+            ? 'options'
+            : partialTab?.tabType === 'scanner'
+              ? 'scanner'
+              : 'chart',
         selectedInstrumentId: instrumentId,
         selectedSymbol: symbol,
+        selectedExchange: tabExchange !== 'ALL' ? tabExchange : prev.selectedExchange,
         activeTimeframe: timeframe,
         activeChartType: chartType,
         candleLoadError: null,
@@ -3109,6 +5436,60 @@ export const useAppStore = create<AppState>((set) => {
         chartVisiblePriceRange: null,
         chartVisibleLogicalRange: null,
         chartPriceCoordinateSnapshot: null,
+      };
+    });
+  },
+
+  openOptionChainTab: (underlying, provider) => {
+    set((prev) => {
+      const activeTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
+      const rawUnd = underlying || prev.optionChainUnderlying || activeTab?.symbol || 'BTC';
+      const targetUnderlying = rawUnd.replace(/USDT|USD|B-|_/g, '').toUpperCase() || 'BTC';
+      const targetProvider = provider || (prev.optionChainProvider === 'BINANCE' ? 'DERIBIT' : prev.optionChainProvider) || 'DERIBIT';
+      const tabTitle = `Option Chain · ${targetUnderlying}`;
+
+      // Check if an option chain tab already exists for this underlying
+      const existingTab = prev.chartTabs.find(
+        (t) =>
+          t.tabType === 'option-chain' &&
+          (t.optionChainUnderlying?.toUpperCase() === targetUnderlying.toUpperCase() ||
+            t.symbol?.toUpperCase() === targetUnderlying.toUpperCase()),
+      );
+
+      if (existingTab) {
+        persistChartTabs(prev.chartTabs, existingTab.id);
+        return {
+          activeTabId: existingTab.id,
+          selectedSymbol: targetUnderlying,
+          isOptionChainOpen: false,
+          optionChainUnderlying: targetUnderlying,
+          optionChainProvider: targetProvider,
+        };
+      }
+
+      const newId = `tab-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const newTab: ChartTabItem = {
+        id: newId,
+        title: tabTitle,
+        instrumentId: `OPTION:${targetUnderlying}`,
+        symbol: targetUnderlying,
+        timeframe: '1m',
+        chartType: 'candlestick',
+        tabType: 'option-chain',
+        optionChainUnderlying: targetUnderlying,
+        optionChainProvider: targetProvider,
+      };
+
+      const updatedTabs = [...prev.chartTabs, newTab];
+      persistChartTabs(updatedTabs, newId);
+
+      return {
+        chartTabs: updatedTabs,
+        activeTabId: newId,
+        selectedSymbol: targetUnderlying,
+        isOptionChainOpen: false,
+        optionChainUnderlying: targetUnderlying,
+        optionChainProvider: targetProvider,
       };
     });
   },
@@ -3130,11 +5511,36 @@ export const useAppStore = create<AppState>((set) => {
         nextActiveId = nextActiveTab.id;
         persistChartTabs(updatedTabs, nextActiveId);
 
+        const nextExchange = nextActiveTab.exchange || deriveExchangeFromInstrumentId(nextActiveTab.instrumentId, nextActiveTab.symbol);
+
+        if (nextActiveTab.tabType === 'option-chain') {
+          const und = nextActiveTab.optionChainUnderlying || nextActiveTab.symbol || 'BTC';
+          return {
+            chartTabs: updatedTabs,
+            activeTabId: nextActiveId,
+            activeWorkspace: 'options',
+            selectedSymbol: und,
+            selectedExchange: nextExchange !== 'ALL' ? nextExchange : prev.selectedExchange,
+            optionChainUnderlying: und,
+            optionChainProvider: nextActiveTab.optionChainProvider || (prev.optionChainProvider === 'BINANCE' ? 'DERIBIT' : prev.optionChainProvider) || 'DERIBIT',
+          };
+        }
+
+        if (nextActiveTab.tabType === 'scanner') {
+          return {
+            chartTabs: updatedTabs,
+            activeTabId: nextActiveId,
+            activeWorkspace: 'scanner',
+          };
+        }
+
         return {
           chartTabs: updatedTabs,
           activeTabId: nextActiveId,
+          activeWorkspace: 'chart',
           selectedInstrumentId: nextActiveTab.instrumentId,
           selectedSymbol: nextActiveTab.symbol,
+          selectedExchange: nextExchange !== 'ALL' ? nextExchange : prev.selectedExchange,
           activeTimeframe: nextActiveTab.timeframe,
           activeChartType: nextActiveTab.chartType,
           candleLoadError: null,
@@ -3155,15 +5561,75 @@ export const useAppStore = create<AppState>((set) => {
 
   setActiveChartTab: (tabId) => {
     set((prev) => {
-      if (prev.activeTabId === tabId) return prev;
       const targetTab = prev.chartTabs.find((t) => t.id === tabId);
       if (!targetTab) return prev;
+      const targetWorkspace =
+        targetTab.tabType === 'option-chain'
+          ? 'options'
+          : targetTab.tabType === 'scanner'
+            ? 'scanner'
+            : 'chart';
+      if (
+        prev.activeTabId === tabId &&
+        prev.selectedSymbol === targetTab.symbol &&
+        prev.activeWorkspace === targetWorkspace
+      ) {
+        return prev;
+      }
 
       persistChartTabs(prev.chartTabs, tabId);
+
+      const targetExchange = targetTab.exchange || deriveExchangeFromInstrumentId(targetTab.instrumentId, targetTab.symbol);
+
+      if (targetTab.tabType === 'option-chain') {
+        const und = targetTab.optionChainUnderlying || targetTab.symbol || 'BTC';
+        return {
+          activeTabId: tabId,
+          activeWorkspace: 'options',
+          selectedSymbol: und,
+          selectedExchange: targetExchange !== 'ALL' ? targetExchange : prev.selectedExchange,
+          optionChainUnderlying: und,
+          optionChainProvider: targetTab.optionChainProvider || (prev.optionChainProvider === 'BINANCE' ? 'DERIBIT' : prev.optionChainProvider) || 'DERIBIT',
+        };
+      }
+
+      if (targetTab.tabType === 'scanner') {
+        return {
+          activeTabId: tabId,
+          activeWorkspace: 'scanner',
+        };
+      }
+
+      // Ensure option instrument is in instruments if not present
+      let updatedInstruments = prev.instruments;
+      const isOption = isOptionSymbolLike(targetTab.symbol, targetTab.instrumentId);
+      if (isOption && !prev.instruments.some((i) => i.id === targetTab.instrumentId || i.symbol === targetTab.symbol)) {
+        const parsedOpt = parseOptionContract(targetTab.symbol);
+        const isIndianOpt = isIndianOptionSymbol(targetTab.symbol, targetTab.instrumentId);
+        const optInst: Instrument = {
+          id: targetTab.instrumentId,
+          symbol: targetTab.symbol,
+          displayName: targetTab.symbol,
+          assetCategory: 'OPTIONS',
+          dataProvider: isIndianOpt ? 'FYERS' : 'DERIBIT',
+          productType: 'OPTIONS',
+          baseCurrency: parsedOpt.underlying || 'BTC',
+          quoteCurrency: isIndianOpt ? 'INR' : 'USDT',
+          pipSize: isIndianOpt ? 0.05 : 0.1,
+          pricePrecision: 2,
+          isActive: true,
+          feedStatus: 'CONNECTED',
+        };
+        updatedInstruments = [...prev.instruments, optInst];
+      }
+
       return {
+        instruments: updatedInstruments,
         activeTabId: tabId,
+        activeWorkspace: 'chart',
         selectedInstrumentId: targetTab.instrumentId,
         selectedSymbol: targetTab.symbol,
+        selectedExchange: targetExchange !== 'ALL' ? targetExchange : prev.selectedExchange,
         activeTimeframe: targetTab.timeframe,
         activeChartType: targetTab.chartType,
         candleLoadError: null,
@@ -3173,6 +5639,25 @@ export const useAppStore = create<AppState>((set) => {
         chartVisibleLogicalRange: null,
         chartPriceCoordinateSnapshot: null,
       };
+    });
+  },
+
+  reorderChartTabs: (fromIndex, toIndex) => {
+    set((prev) => {
+      if (
+        fromIndex < 0 ||
+        fromIndex >= prev.chartTabs.length ||
+        toIndex < 0 ||
+        toIndex >= prev.chartTabs.length ||
+        fromIndex === toIndex
+      ) {
+        return prev;
+      }
+      const updatedTabs = [...prev.chartTabs];
+      const [movedTab] = updatedTabs.splice(fromIndex, 1);
+      updatedTabs.splice(toIndex, 0, movedTab);
+      persistChartTabs(updatedTabs, prev.activeTabId);
+      return { chartTabs: updatedTabs };
     });
   },
 
@@ -3362,6 +5847,206 @@ export const useAppStore = create<AppState>((set) => {
     });
   },
 
+  addUnifiedAlert: (alert) => {
+    set((prev) => {
+      if (prev.unifiedAlerts.some((a) => a.id === alert.id)) {
+        return prev;
+      }
+      const updated = [alert, ...prev.unifiedAlerts].slice(0, 500);
+      return {
+        unifiedAlerts: updated,
+        activeUnifiedAlertToast: alert,
+      };
+    });
+  },
+
+  dismissUnifiedAlert: (alertId) => {
+    set((prev) => ({
+      unifiedAlerts: prev.unifiedAlerts.map((a) =>
+        a.id === alertId ? { ...a, lifecycleState: 'DISMISSED' as const } : a
+      ),
+      activeUnifiedAlertToast:
+        prev.activeUnifiedAlertToast?.id === alertId ? null : prev.activeUnifiedAlertToast,
+    }));
+  },
+
+  acknowledgeUnifiedAlert: (alertId) => {
+    set((prev) => ({
+      unifiedAlerts: prev.unifiedAlerts.map((a) =>
+        a.id === alertId ? { ...a, lifecycleState: 'ACKNOWLEDGED' as const } : a
+      ),
+    }));
+  },
+
+  clearAllUnifiedAlerts: () => {
+    set({ unifiedAlerts: [], activeUnifiedAlertToast: null });
+  },
+
+  navigateToAlertChart: (alert) => {
+    const symbolOrId = alert.instrumentId || alert.symbol;
+    useAppStore.getState().setSelectedSymbol(symbolOrId);
+    useAppStore.getState().dismissUnifiedAlert(alert.id);
+    set({ inspectedAlertEvent: alert });
+  },
+
+  activeWorkspace:
+    initialActiveTab?.tabType === 'scanner'
+      ? 'scanner'
+      : initialActiveTab?.tabType === 'option-chain'
+        ? 'options'
+        : 'chart',
+  setActiveWorkspace: (activeWorkspace) =>
+    set((prev) => {
+      if (activeWorkspace === 'options') {
+        const activeInst = prev.instruments.find((i) => i.id === prev.selectedInstrumentId);
+        const instProv = (activeInst?.dataProvider || '').toUpperCase();
+        const idAndSym = activeInst ? `${activeInst.id} ${activeInst.symbol} ${activeInst.providerSymbol || ''}`.toUpperCase() : '';
+        const isBse = idAndSym.includes('BSE:') || idAndSym.includes('SENSEX') || idAndSym.includes('BANKEX');
+        const isNse = Boolean(activeInst && (instProv === 'FYERS' || idAndSym.includes('NSE:')) && !isBse);
+
+        const cleanNse = isNse
+          ? (activeInst!.baseCurrency || activeInst!.symbol || 'NIFTY').toUpperCase().replace(/\s+/g, '')
+          : '';
+        const targetUnderlying = isNse
+          ? (cleanNse === 'NIFTY50' ? 'NIFTY' : cleanNse === 'NIFTYBANK' ? 'BANKNIFTY' : cleanNse || 'NIFTY')
+          : (prev.optionChainUnderlying || 'BTC').replace(/USDT|USD|B-|_/g, '').toUpperCase() || 'BTC';
+        const targetProvider = isNse
+          ? 'NSE'
+          : (prev.optionChainProvider === 'BINANCE' ? 'DERIBIT' : prev.optionChainProvider) || 'DERIBIT';
+
+        const existingOptTab = prev.chartTabs.find(
+          (t) =>
+            t.tabType === 'option-chain' &&
+            (t.optionChainUnderlying?.toUpperCase() === targetUnderlying ||
+              t.symbol?.toUpperCase() === targetUnderlying) &&
+            ((t.optionChainProvider || 'DERIBIT').toUpperCase() === targetProvider.toUpperCase()),
+        );
+
+        let nextTabs = prev.chartTabs;
+        let nextActiveTabId = prev.activeTabId;
+        if (existingOptTab) {
+          nextActiveTabId = existingOptTab.id;
+        } else {
+          const newId = `tab-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const newTab: ChartTabItem = {
+            id: newId,
+            title: `Option Chain · ${targetUnderlying}`,
+            instrumentId: `OPTION:${targetUnderlying}`,
+            symbol: targetUnderlying,
+            timeframe: '1m',
+            chartType: 'candlestick',
+            tabType: 'option-chain',
+            optionChainUnderlying: targetUnderlying,
+            optionChainProvider: targetProvider,
+          };
+          nextTabs = [...prev.chartTabs, newTab];
+          nextActiveTabId = newId;
+        }
+        persistChartTabs(nextTabs, nextActiveTabId);
+
+        return {
+          activeWorkspace,
+          chartTabs: nextTabs,
+          activeTabId: nextActiveTabId,
+          optionChainProvider: targetProvider,
+          optionChainUnderlying: targetUnderlying,
+          ...(isNse ? { optionChainExpiry: '' } : {}),
+        };
+      }
+      if (activeWorkspace === 'scanner') {
+        const scannerCount = prev.chartTabs.filter((t) => t.tabType === 'scanner').length + 1;
+        const newId = `tab-scan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const newTab: ChartTabItem = {
+          id: newId,
+          title: scannerCount === 1 ? 'Scanner' : `Scanner #${scannerCount}`,
+          instrumentId: 'SCANNER',
+          symbol: 'SCANNER',
+          timeframe: '1m',
+          chartType: 'candlestick',
+          tabType: 'scanner',
+        };
+        const nextTabs = [...prev.chartTabs, newTab];
+        persistChartTabs(nextTabs, newId);
+        return {
+          activeWorkspace,
+          chartTabs: nextTabs,
+          activeTabId: newId,
+        };
+      }
+      return { activeWorkspace };
+    }),
+  updateScannerPreferences: (partial) =>
+    set((prev) => {
+      const next = sanitizeScannerPreferences(
+        {
+          activeTool: partial.activeTool ?? prev.scannerPreferences.activeTool,
+          strikePicker: partial.strikePicker
+            ? { ...prev.scannerPreferences.strikePicker, ...partial.strikePicker }
+            : prev.scannerPreferences.strikePicker,
+          nseMovers: partial.nseMovers
+            ? { ...prev.scannerPreferences.nseMovers, ...partial.nseMovers }
+            : prev.scannerPreferences.nseMovers,
+          optionWalls: partial.optionWalls
+            ? { ...prev.scannerPreferences.optionWalls, ...partial.optionWalls }
+            : prev.scannerPreferences.optionWalls,
+          fiiDii: partial.fiiDii
+            ? { ...prev.scannerPreferences.fiiDii, ...partial.fiiDii }
+            : prev.scannerPreferences.fiiDii,
+          sectorRotation: partial.sectorRotation
+            ? { ...prev.scannerPreferences.sectorRotation, ...partial.sectorRotation }
+            : prev.scannerPreferences.sectorRotation,
+          foBuildup: partial.foBuildup
+            ? { ...prev.scannerPreferences.foBuildup, ...partial.foBuildup }
+            : prev.scannerPreferences.foBuildup,
+          delivery: partial.delivery
+            ? { ...prev.scannerPreferences.delivery, ...partial.delivery }
+            : prev.scannerPreferences.delivery,
+          foBan: partial.foBan
+            ? { ...prev.scannerPreferences.foBan, ...partial.foBan }
+            : prev.scannerPreferences.foBan,
+          eventCalendar: partial.eventCalendar
+            ? { ...prev.scannerPreferences.eventCalendar, ...partial.eventCalendar }
+            : prev.scannerPreferences.eventCalendar,
+          strategyPayoff: partial.strategyPayoff
+            ? { ...prev.scannerPreferences.strategyPayoff, ...partial.strategyPayoff }
+            : prev.scannerPreferences.strategyPayoff,
+          orderflow: partial.orderflow
+            ? { ...prev.scannerPreferences.orderflow, ...partial.orderflow }
+            : prev.scannerPreferences.orderflow,
+        },
+        prev.scannerPreferences,
+      );
+      persistScannerPreferences(next);
+      return { scannerPreferences: next };
+    }),
+
+  scanners: [],
+  setScanners: (scanners) => set({ scanners }),
+  scannerStatuses: {},
+  setScannerStatus: (status) =>
+    set((prev) => ({
+      scannerStatuses: {
+        ...prev.scannerStatuses,
+        [status.scanner_id]: status,
+      },
+    })),
+  setAllScannerStatuses: (statuses) =>
+    set(() => {
+      const map: Record<string, ScannerRuntimeStatus> = {};
+      for (const st of statuses) {
+        map[st.scanner_id] = st;
+      }
+      return { scannerStatuses: map };
+    }),
+  selectedScannerId: null,
+  setSelectedScannerId: (selectedScannerId) => set({ selectedScannerId }),
+  isScannerConfigModalOpen: false,
+  setScannerConfigModalOpen: (isScannerConfigModalOpen) => set({ isScannerConfigModalOpen }),
+  scannerConfigToEdit: null,
+  setScannerConfigToEdit: (scannerConfigToEdit) => set({ scannerConfigToEdit }),
+  inspectedAlertEvent: null,
+  setInspectedAlertEvent: (inspectedAlertEvent) => set({ inspectedAlertEvent }),
+
   pushDrawingsHistory: () =>
     set((prev) => ({
       drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
@@ -3495,10 +6180,22 @@ export const useAppStore = create<AppState>((set) => {
       selectedDrawingId: prev.selectedDrawingId === drawingId ? null : prev.selectedDrawingId,
       editingDrawingId: prev.editingDrawingId === drawingId ? null : prev.editingDrawingId,
     })),
-  clearDrawings: (instrumentId) =>
+  clearDrawings: (targetIdOrSymbol, secondaryKey) =>
     set((prev) => {
-      const nextDrawings = instrumentId
-        ? prev.drawings.filter((d) => d.instrumentId !== instrumentId)
+      const t1 = targetIdOrSymbol?.trim().toUpperCase();
+      const t2 = secondaryKey?.trim().toUpperCase();
+      const nextDrawings = t1 || t2
+        ? prev.drawings.filter((d) => {
+            const dInst = d.instrumentId?.trim().toUpperCase();
+            const dSym = (d as any).symbol?.trim().toUpperCase();
+            if (t1 && (dInst === t1 || dSym === t1)) return false;
+            if (t2 && (dInst === t2 || dSym === t2)) return false;
+            if (t1 && dInst?.replace(/^SYM:/i, '') === t1.replace(/^SYM:/i, '')) return false;
+            if (t2 && dInst?.replace(/^SYM:/i, '') === t2.replace(/^SYM:/i, '')) return false;
+            if (t1 && dInst?.replace(/^OPTION:/i, '') === t1.replace(/^OPTION:/i, '')) return false;
+            if (t2 && dInst?.replace(/^OPTION:/i, '') === t2.replace(/^OPTION:/i, '')) return false;
+            return true;
+          })
         : [];
       if (nextDrawings.length === prev.drawings.length) return prev;
       return {

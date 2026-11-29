@@ -198,11 +198,12 @@ describe('Complete TradingView-Style Chart Settings (All 7 Sections)', () => {
     const { unmount } = render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByTestId('toolbar-settings-button')).toBeInTheDocument();
+      expect(screen.getByTestId('titlebar-user-badge')).toBeInTheDocument();
       expect(screen.getByTestId('chart-drawings-svg')).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByTestId('toolbar-settings-button'));
+    fireEvent.click(screen.getByTestId('titlebar-user-badge'));
+    fireEvent.click(screen.getByTestId('menu-chart-settings-btn'));
     expect(await screen.findByTestId('chart-settings-modal')).toBeInTheDocument();
 
     // 1. Symbol (default active section)
@@ -324,12 +325,13 @@ describe('Complete TradingView-Style Chart Settings (All 7 Sections)', () => {
     const { unmount } = render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByTestId('toolbar-settings-button')).toBeInTheDocument();
+      expect(screen.getByTestId('titlebar-user-badge')).toBeInTheDocument();
       expect(screen.getByTestId('chart-drawings-svg')).toBeInTheDocument();
     });
 
     // Open Settings -> change scale text size & watermark -> Cancel -> must revert!
-    fireEvent.click(screen.getByTestId('toolbar-settings-button'));
+    fireEvent.click(screen.getByTestId('titlebar-user-badge'));
+    fireEvent.click(screen.getByTestId('menu-chart-settings-btn'));
     fireEvent.click(await screen.findByTestId('settings-nav-canvas'));
     fireEvent.change(screen.getByTestId('setting-scale-text-size'), { target: { value: '16' } });
     fireEvent.click(screen.getByTestId('setting-watermark-visible'));
@@ -342,7 +344,8 @@ describe('Complete TradingView-Style Chart Settings (All 7 Sections)', () => {
     expect(screen.queryByTestId('chart-watermark')).not.toBeInTheDocument();
 
     // Open Settings again -> customize & Save Template -> Modify -> Apply Template with confirmation
-    fireEvent.click(screen.getByTestId('toolbar-settings-button'));
+    fireEvent.click(screen.getByTestId('titlebar-user-badge'));
+    fireEvent.click(screen.getByTestId('menu-chart-settings-btn'));
     fireEvent.click(await screen.findByTestId('settings-nav-canvas'));
     fireEvent.change(screen.getByTestId('setting-scale-text-size'), { target: { value: '14' } });
     fireEvent.click(screen.getByTestId('setting-watermark-visible'));
@@ -426,7 +429,8 @@ describe('Complete TradingView-Style Chart Settings (All 7 Sections)', () => {
     expect(useAppStore.getState().chartTemplates[0].name).toBe('Midnight Desk');
 
     // Delete template inside reopened modal
-    fireEvent.click(screen.getByTestId('toolbar-settings-button'));
+    fireEvent.click(screen.getByTestId('titlebar-user-badge'));
+    fireEvent.click(screen.getByTestId('menu-chart-settings-btn'));
     fireEvent.click(screen.getByTestId('settings-template-btn'));
     fireEvent.click(screen.getByTestId(`template-delete-${savedTpl.id}`));
     expect(useAppStore.getState().chartTemplates).toHaveLength(0);

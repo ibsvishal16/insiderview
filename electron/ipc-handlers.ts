@@ -1,6 +1,10 @@
-import { BrowserWindow, IpcMainInvokeEvent, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, IpcMainInvokeEvent, ipcMain, shell } from 'electron';
+import path from 'node:path';
 import { BackendSupervisor } from './backend-supervisor';
+import { ShutdownOrchestrator } from './shutdown-orchestrator';
+import { OfflineUpdaterService } from './updater';
 import { logDesktopEvent } from './logger';
+import { applySecurityPolicy } from './security';
 
 export class IpcSecurityError extends Error {
   constructor(message: string) {
@@ -17,37 +21,58 @@ export class IpcSecurityError extends Error {
  */
 export function validateIpcSender(
   event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow,
+  expectedWindow: BrowserWindow | Set<BrowserWindow>,
   channel?: string,
 ): void {
   const channelName = channel || 'unknown';
-  if (!expectedWindow || expectedWindow.isDestroyed()) {
-    logDesktopEvent(
-      'ipc_security_rejected',
-      `IPC call rejected on channel '${channelName}': Target window unavailable or destroyed`,
-      'WARN',
-    );
-    throw new IpcSecurityError('IPC request rejected: Target window unavailable.');
-  }
 
-  const expectedWebContents = expectedWindow.webContents;
-  if (!expectedWebContents || expectedWebContents.isDestroyed()) {
-    logDesktopEvent(
-      'ipc_security_rejected',
-      `IPC call rejected on channel '${channelName}': Target webContents destroyed`,
-      'WARN',
-    );
-    throw new IpcSecurityError('IPC request rejected: Target window unavailable.');
-  }
+  if (expectedWindow instanceof Set) {
+    if (expectedWindow.size === 0) {
+      logDesktopEvent(
+        'ipc_security_rejected',
+        `IPC call rejected on channel '${channelName}': No active windows`,
+        'WARN',
+      );
+      throw new IpcSecurityError('IPC request rejected: Target window unavailable.');
+    }
+    const senderWin = BrowserWindow.fromWebContents(event.sender);
+    if (!senderWin || !expectedWindow.has(senderWin) || senderWin.isDestroyed()) {
+      logDesktopEvent(
+        'ipc_security_rejected',
+        `IPC call rejected on channel '${channelName}': Unauthorized webContents sender`,
+        'WARN',
+      );
+      throw new IpcSecurityError('IPC request rejected: Unauthorized sender.');
+    }
+  } else {
+    if (!expectedWindow || expectedWindow.isDestroyed()) {
+      logDesktopEvent(
+        'ipc_security_rejected',
+        `IPC call rejected on channel '${channelName}': Target window unavailable or destroyed`,
+        'WARN',
+      );
+      throw new IpcSecurityError('IPC request rejected: Target window unavailable.');
+    }
 
-  // 1. Validate that event.sender is the expected main BrowserWindow webContents
-  if (!event || event.sender !== expectedWebContents) {
-    logDesktopEvent(
-      'ipc_security_rejected',
-      `IPC call rejected on channel '${channelName}': Unauthorized webContents sender`,
-      'WARN',
-    );
-    throw new IpcSecurityError('IPC request rejected: Unauthorized sender.');
+    const expectedWebContents = expectedWindow.webContents;
+    if (!expectedWebContents || expectedWebContents.isDestroyed()) {
+      logDesktopEvent(
+        'ipc_security_rejected',
+        `IPC call rejected on channel '${channelName}': Target webContents destroyed`,
+        'WARN',
+      );
+      throw new IpcSecurityError('IPC request rejected: Target window unavailable.');
+    }
+
+    // 1. Validate that event.sender is the expected main BrowserWindow webContents
+    if (!event || event.sender !== expectedWebContents) {
+      logDesktopEvent(
+        'ipc_security_rejected',
+        `IPC call rejected on channel '${channelName}': Unauthorized webContents sender`,
+        'WARN',
+      );
+      throw new IpcSecurityError('IPC request rejected: Unauthorized sender.');
+    }
   }
 
   // 2. Validate that event.senderFrame exists
@@ -101,14 +126,26 @@ function sanitizeTimeframeParam(raw: unknown, fallback = '1h'): string {
 export function registerIpcHandlers(
   mainWindow: BrowserWindow,
   supervisor: BackendSupervisor,
+  orchestrator?: ShutdownOrchestrator,
 ): void {
+  const appWindows = new Set<BrowserWindow>([mainWindow]);
+
   function handleSecure<T>(
     channel: string,
     handler: (event: IpcMainInvokeEvent, ...args: any[]) => Promise<T> | T,
   ): void {
     ipcMain.removeHandler(channel);
     ipcMain.handle(channel, async (event: IpcMainInvokeEvent, ...args: any[]) => {
-      validateIpcSender(event, mainWindow, channel);
+      validateIpcSender(event, appWindows, channel);
+      if (orchestrator && orchestrator.isShuttingDown() && channel !== 'window:close') {
+        logDesktopEvent(
+          'ipc_rejected_during_shutdown',
+          `IPC call on channel '${channel}' rejected: Application is shutting down`,
+          'WARN',
+          { channel, correlationId: orchestrator.getCorrelationId() },
+        );
+        throw new IpcSecurityError('IPC request rejected: Application is shutting down.');
+      }
       return handler(event, ...args);
     });
   }
@@ -196,21 +233,35 @@ export function registerIpcHandlers(
     return await supervisor.disconnectFyers();
   });
 
-  handleSecure('samco:get-config', async () => {
-    return await supervisor.getSamcoConfig();
-  });
-
-  handleSecure('samco:save-config', async (_event, payload: Record<string, unknown>) => {
-    return await supervisor.saveSamcoConfig(payload);
-  });
-
-  handleSecure('samco:test-connection', async (_event, payload?: Record<string, unknown>) => {
-    return await supervisor.testSamcoConnection(payload);
-  });
-
-  handleSecure('samco:disconnect', async () => {
-    return await supervisor.disconnectSamco();
-  });
+  handleSecure(
+    'fyers:search-options',
+    async (
+      _event,
+      params?: {
+        search?: string;
+        underlying?: string;
+        limit?: number;
+      },
+    ) => {
+      const safeSearch =
+        typeof params?.search === 'string'
+          ? params.search.replace(/[^A-Za-z0-9 &._:-]/g, '').slice(0, 80)
+          : '';
+      const safeUnderlying =
+        typeof params?.underlying === 'string'
+          ? params.underlying.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24)
+          : '';
+      const safeLimit =
+        typeof params?.limit === 'number' && Number.isFinite(params.limit)
+          ? Math.max(1, Math.min(250, Math.floor(params.limit)))
+          : 100;
+      return await supervisor.searchFyersOptions({
+        search: safeSearch,
+        underlying: safeUnderlying,
+        limit: safeLimit,
+      });
+    },
+  );
 
   handleSecure('stream:status', async () => {
     return await supervisor.getStreamStatus();
@@ -230,11 +281,11 @@ export function registerIpcHandlers(
     ) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '1h');
       return await supervisor.subscribeStream({
@@ -252,7 +303,7 @@ export function registerIpcHandlers(
     async (_event, params: { instrumentId: string; timeframe?: string }) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : 'COINDCX:SPOT:BTCUSDT';
       const safeTimeframe =
         typeof params?.timeframe === 'string' ? params.timeframe.slice(0, 8) : undefined;
@@ -280,11 +331,11 @@ export function registerIpcHandlers(
     ) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '1h');
       const safeLimit =
@@ -320,11 +371,11 @@ export function registerIpcHandlers(
     ) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '1m');
       const safeLimit =
@@ -400,11 +451,11 @@ export function registerIpcHandlers(
     ) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '15m');
       const safeLimit =
@@ -427,11 +478,11 @@ export function registerIpcHandlers(
     async (_event, params: { instrumentId?: string; symbol: string; timeframe: string }) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '1m');
       return await supervisor.getLatestFootprint({
@@ -456,11 +507,11 @@ export function registerIpcHandlers(
     ) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '1m');
       return await supervisor.getFootprintAvailability({
@@ -490,11 +541,11 @@ export function registerIpcHandlers(
     ) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '15m');
       const safeLimit =
@@ -536,11 +587,11 @@ export function registerIpcHandlers(
     ) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeDepth =
         typeof params?.depth === 'number' && Number.isFinite(params.depth)
@@ -573,11 +624,11 @@ export function registerIpcHandlers(
     ) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeDepth =
         typeof params?.depth === 'number' && Number.isFinite(params.depth)
@@ -597,6 +648,54 @@ export function registerIpcHandlers(
   );
 
   handleSecure(
+    'heatmap:get',
+    async (
+      _event,
+      params: {
+        instrumentId?: string;
+        symbol: string;
+        startTimeMs?: number;
+        endTimeMs?: number;
+        priceStep?: number;
+        limit?: number;
+      },
+    ) => {
+      const safeInstrumentId =
+        typeof params?.instrumentId === 'string'
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
+          : undefined;
+      const safeSymbol =
+        typeof params?.symbol === 'string'
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
+          : 'BTCUSDT';
+      const safeStart =
+        typeof params?.startTimeMs === 'number' && Number.isFinite(params.startTimeMs)
+          ? Math.max(0, Math.floor(params.startTimeMs))
+          : undefined;
+      const safeEnd =
+        typeof params?.endTimeMs === 'number' && Number.isFinite(params.endTimeMs)
+          ? Math.max(0, Math.floor(params.endTimeMs))
+          : undefined;
+      const safeStep =
+        typeof params?.priceStep === 'number' && Number.isFinite(params.priceStep) && params.priceStep >= 0
+          ? params.priceStep
+          : 0;
+      const safeLimit =
+        typeof params?.limit === 'number' && Number.isFinite(params.limit)
+          ? Math.max(1, Math.min(2000, Math.floor(params.limit)))
+          : 600;
+      return await supervisor.getHeatmap({
+        instrumentId: safeInstrumentId,
+        symbol: safeSymbol,
+        startTimeMs: safeStart,
+        endTimeMs: safeEnd,
+        priceStep: safeStep,
+        limit: safeLimit,
+      });
+    },
+  );
+
+  handleSecure(
     'timesales:get',
     async (
       _event,
@@ -609,11 +708,11 @@ export function registerIpcHandlers(
     ) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeLimit =
         typeof params?.limit === 'number' && Number.isFinite(params.limit)
@@ -640,9 +739,9 @@ export function registerIpcHandlers(
         spot_price?: number;
       },
     ) => {
-      const safeUnderlying = (params?.underlying || 'BTC').replace(/[^A-Za-z0-9]/g, '').slice(0, 16);
+      const safeUnderlying = (params?.underlying || 'BTC').replace(/[^A-Za-z0-9 &_-]/g, '').slice(0, 24);
       const safeProvider = (params?.provider || 'BINANCE').replace(/[^A-Za-z0-9_]/g, '').slice(0, 24);
-      const safeExpiry = params?.expiry ? params.expiry.replace(/[^A-Za-z0-9]/g, '').slice(0, 24) : undefined;
+      const safeExpiry = params?.expiry ? params.expiry.replace(/[^A-Za-z0-9-]/g, '').slice(0, 24) : undefined;
       const spot = params?.spotPrice ?? params?.spot_price;
       return await supervisor.getOptionChain({
         underlying: safeUnderlying,
@@ -652,6 +751,247 @@ export function registerIpcHandlers(
       });
     },
   );
+
+  handleSecure(
+    'scanner:nse-movers',
+    async (
+      _event,
+      params?: {
+        universe?: string;
+        limit?: number;
+      },
+    ) => {
+      const safeUniverse = (params?.universe || 'NIFTY').replace(/[^A-Za-z0-9_]/g, '').slice(0, 24) || 'NIFTY';
+      const safeLimit =
+        typeof params?.limit === 'number' && Number.isFinite(params.limit)
+          ? Math.max(1, Math.min(20, Math.floor(params.limit)))
+          : 10;
+      return await supervisor.getNseMovers({
+        universe: safeUniverse,
+        limit: safeLimit,
+      });
+    },
+  );
+
+  handleSecure(
+    'scanner:option-walls',
+    async (
+      _event,
+      params?: {
+        market?: string;
+        thresholdPct?: number;
+        wallFilter?: string;
+      },
+    ) => {
+      const safeMarket = (params?.market || 'ALL').replace(/[^A-Za-z_]/g, '').toUpperCase().slice(0, 16) || 'ALL';
+      const safeFilter = (params?.wallFilter || 'ALL').replace(/[^A-Za-z_]/g, '').toUpperCase().slice(0, 24) || 'ALL';
+      const safeThreshold =
+        typeof params?.thresholdPct === 'number' && Number.isFinite(params.thresholdPct)
+          ? Math.max(0.1, Math.min(15.0, params.thresholdPct))
+          : 1.0;
+      return await supervisor.getOptionWallScan({
+        market: safeMarket,
+        thresholdPct: safeThreshold,
+        wallFilter: safeFilter,
+      });
+    },
+  );
+
+  handleSecure(
+    'scanner:fii-dii',
+    async (
+      _event,
+      params?: {
+        days?: number;
+        refresh?: boolean;
+      },
+    ) => {
+      const safeDays =
+        typeof params?.days === 'number' && Number.isFinite(params.days)
+          ? Math.max(5, Math.min(60, Math.round(params.days)))
+          : 15;
+      const safeRefresh = Boolean(params?.refresh);
+      return await supervisor.getFiiDiiFlow({
+        days: safeDays,
+        refresh: safeRefresh,
+      });
+    },
+  );
+
+  handleSecure(
+    'scanner:sector-rotation',
+    async (
+      _event,
+      params?: {
+        timeframe?: string;
+        refresh?: boolean;
+      },
+    ) => {
+      const tfRaw = String(params?.timeframe || '1D').toUpperCase();
+      const safeTf = tfRaw === '1W' || tfRaw === '1M' ? tfRaw : '1D';
+      return await supervisor.getSectorRotation({
+        timeframe: safeTf,
+        refresh: Boolean(params?.refresh),
+      });
+    },
+  );
+
+  handleSecure(
+    'scanner:fo-buildup',
+    async (
+      _event,
+      params?: {
+        horizon?: string;
+        bucketFilter?: string;
+        scope?: string;
+        refresh?: boolean;
+      },
+    ) => {
+      const safeHz = String(params?.horizon || '1D').toUpperCase() === '5D' ? '5D' : '1D';
+      const safeBucket =
+        (params?.bucketFilter || 'ALL').replace(/[^A-Za-z_]/g, '').toUpperCase().slice(0, 24) || 'ALL';
+      const safeScope =
+        (params?.scope || 'ALL').replace(/[^A-Za-z_]/g, '').toUpperCase().slice(0, 16) || 'ALL';
+      return await supervisor.getFoBuildupScan({
+        horizon: safeHz,
+        bucketFilter: safeBucket,
+        scope: safeScope,
+        refresh: Boolean(params?.refresh),
+      });
+    },
+  );
+
+  handleSecure(
+    'scanner:delivery',
+    async (
+      _event,
+      params?: {
+        universe?: string;
+        minDelivPct?: number;
+        minVolRatio?: number;
+        signalFilter?: string;
+        refresh?: boolean;
+      },
+    ) => {
+      const safeUniv = String(params?.universe || 'FO').toUpperCase() === 'ALL' ? 'ALL' : 'FO';
+      const safeDeliv =
+        typeof params?.minDelivPct === 'number' && Number.isFinite(params.minDelivPct)
+          ? Math.max(10, Math.min(99, params.minDelivPct))
+          : 50;
+      const safeVol =
+        typeof params?.minVolRatio === 'number' && Number.isFinite(params.minVolRatio)
+          ? Math.max(0.1, Math.min(20, params.minVolRatio))
+          : 1.0;
+      const safeSignal =
+        (params?.signalFilter || 'ALL').replace(/[^A-Za-z_]/g, '').toUpperCase().slice(0, 32) || 'ALL';
+      return await supervisor.getDeliveryScan({
+        universe: safeUniv,
+        minDelivPct: safeDeliv,
+        minVolRatio: safeVol,
+        signalFilter: safeSignal,
+        refresh: Boolean(params?.refresh),
+      });
+    },
+  );
+
+  handleSecure(
+    'scanner:fo-ban',
+    async (
+      _event,
+      params?: {
+        viewFilter?: string;
+        sortBy?: string;
+        refresh?: boolean;
+      },
+    ) => {
+      const safeFilter =
+        (params?.viewFilter || 'ALL_WATCHLIST').replace(/[^A-Za-z_]/g, '').toUpperCase().slice(0, 24) ||
+        'ALL_WATCHLIST';
+      const safeSort = String(params?.sortBy || 'MWPL_PCT').toUpperCase() === 'OI_SPURT' ? 'OI_SPURT' : 'MWPL_PCT';
+      return await supervisor.getFoBanMwplScan({
+        viewFilter: safeFilter,
+        sortBy: safeSort,
+        refresh: Boolean(params?.refresh),
+      });
+    },
+  );
+
+  handleSecure(
+    'scanner:events',
+    async (
+      _event,
+      params?: {
+        windowDays?: number;
+        universe?: string;
+        categoryFilter?: string;
+        refresh?: boolean;
+      },
+    ) => {
+      const safeWin =
+        typeof params?.windowDays === 'number' && Number.isFinite(params.windowDays)
+          ? Math.max(1, Math.min(60, Math.round(params.windowDays)))
+          : 30;
+      const safeUniv = String(params?.universe || 'ALL').toUpperCase() === 'FO' ? 'FO' : 'ALL';
+      const safeCat =
+        (params?.categoryFilter || 'ALL').replace(/[^A-Za-z_]/g, '').toUpperCase().slice(0, 24) || 'ALL';
+      return await supervisor.getEventCalendar({
+        windowDays: safeWin,
+        universe: safeUniv,
+        categoryFilter: safeCat,
+        refresh: Boolean(params?.refresh),
+      });
+    },
+  );
+
+  handleSecure(
+    'scanner:orderflow',
+    async (
+      _event,
+      params?: {
+        market?: string;
+        signalFilter?: string;
+        refresh?: boolean;
+      },
+    ) => {
+      const safeMarket = String(params?.market || 'CRYPTO').toUpperCase() === 'NSE' ? 'NSE' : 'CRYPTO';
+      const safeFilter =
+        (params?.signalFilter || 'ALL').replace(/[^A-Za-z_]/g, '').toUpperCase().slice(0, 32) || 'ALL';
+      return await supervisor.getOrderflowScan({
+        market: safeMarket,
+        signalFilter: safeFilter,
+        refresh: Boolean(params?.refresh),
+      });
+    },
+  );
+
+  handleSecure('scripts:list', async () => {
+    return await supervisor.listPythonScripts();
+  });
+
+  handleSecure('scripts:save', async (_event, payload: Record<string, unknown>) => {
+    return await supervisor.savePythonScript(payload && typeof payload === 'object' ? payload : {});
+  });
+
+  handleSecure('scripts:delete', async (_event, scriptId: string) => {
+    const safeId = typeof scriptId === 'string' ? scriptId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) : '';
+    return await supervisor.deletePythonScript(safeId);
+  });
+
+  handleSecure('scripts:run', async (_event, payload: Record<string, unknown>) => {
+    return await supervisor.runPythonScript(payload && typeof payload === 'object' ? payload : {});
+  });
+
+  handleSecure('ai:get-config', async () => {
+    return await supervisor.getAiConfig();
+  });
+
+  handleSecure('ai:save-config', async (_event, payload: Record<string, unknown>) => {
+    return await supervisor.saveAiConfig(payload && typeof payload === 'object' ? payload : {});
+  });
+
+  handleSecure('ai:chat', async (_event, payload: Record<string, unknown>) => {
+    return await supervisor.sendAiChat(payload && typeof payload === 'object' ? payload : {});
+  });
 
   handleSecure('settings:get', async (_event, key: string) => {
     const safeKey =
@@ -781,31 +1121,259 @@ export function registerIpcHandlers(
     },
   );
 
-  handleSecure('window:minimize', () => {
-    if (!mainWindow.isDestroyed()) {
-      mainWindow.minimize();
+  handleSecure('window:minimize', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    if (!win.isDestroyed()) {
+      win.minimize();
     }
   });
 
-  handleSecure('window:maximize-toggle', () => {
-    if (!mainWindow.isDestroyed()) {
-      if (mainWindow.isMaximized()) {
-        mainWindow.unmaximize();
+  handleSecure('window:maximize-toggle', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    if (!win.isDestroyed()) {
+      if (win.isMaximized()) {
+        win.unmaximize();
       } else {
-        mainWindow.maximize();
+        win.maximize();
       }
-      return mainWindow.isMaximized();
+      return win.isMaximized();
     }
     return false;
   });
 
-  handleSecure('window:is-maximized', () => {
-    return !mainWindow.isDestroyed() ? mainWindow.isMaximized() : false;
+  handleSecure('window:is-maximized', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    return !win.isDestroyed() ? win.isMaximized() : false;
   });
 
-  handleSecure('window:close', () => {
-    if (!mainWindow.isDestroyed()) {
-      mainWindow.close();
+  handleSecure('window:close', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    if (win === mainWindow) {
+      if (orchestrator) {
+        await orchestrator.requestShutdown({ reason: 'RENDERER_IPC' });
+      } else if (!mainWindow.isDestroyed()) {
+        mainWindow.close();
+      }
+    } else {
+      if (!win.isDestroyed()) {
+        win.close();
+      }
     }
+  });
+
+  handleSecure('window:popout-tab', async (_event, params?: {
+    symbol?: string;
+    instrumentId?: string;
+    exchange?: string;
+    timeframe?: string;
+    chartType?: string;
+    category?: string;
+    tabType?: string;
+    optionChainUnderlying?: string;
+    optionChainProvider?: string;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+  }) => {
+    const query = new URLSearchParams();
+    if (params?.instrumentId) {
+      query.set('instrumentId', params.instrumentId);
+    } else if (params?.symbol) {
+      query.set('instrumentId', params.symbol);
+    }
+    if (params?.symbol) query.set('symbol', params.symbol);
+    if (params?.exchange) query.set('exchange', params.exchange);
+    if (params?.timeframe) query.set('timeframe', params.timeframe);
+    if (params?.chartType) query.set('chartType', params.chartType);
+    if (params?.category) query.set('category', params.category);
+    if (params?.tabType === 'option-chain') {
+      query.set('view', 'option-chain');
+      if (params.optionChainUnderlying) query.set('underlying', params.optionChainUnderlying);
+      if (params.optionChainProvider) query.set('provider', params.optionChainProvider);
+    }
+    query.set('popout', '1');
+
+    const queryString = query.toString();
+    const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
+
+    const posX = typeof params?.x === 'number' && Number.isFinite(params.x) ? Math.max(0, Math.round(params.x - 200)) : undefined;
+    const posY = typeof params?.y === 'number' && Number.isFinite(params.y) ? Math.max(0, Math.round(params.y - 40)) : undefined;
+
+    const popoutWin = new BrowserWindow({
+      x: posX,
+      y: posY,
+      width: params?.width || 1280,
+      height: params?.height || 800,
+      minWidth: 800,
+      minHeight: 600,
+      frame: false,
+      backgroundColor: '#131722',
+      title: params?.symbol ? `${params.symbol} · Insiderview` : 'Insiderview Desktop',
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webSecurity: true,
+        spellcheck: false,
+        backgroundThrottling: true,
+      },
+    });
+
+    appWindows.add(popoutWin);
+    applySecurityPolicy(popoutWin, isDev);
+
+    popoutWin.on('closed', () => {
+      appWindows.delete(popoutWin);
+    });
+
+    if (isDev) {
+      const targetUrl = `http://127.0.0.1:5173/?${queryString}`;
+      await popoutWin.loadURL(targetUrl);
+    } else {
+      const indexHtml = path.join(app.getAppPath(), 'dist', 'index.html');
+      await popoutWin.loadFile(indexHtml, { search: queryString });
+    }
+
+    return true;
+  });
+
+  const updater = new OfflineUpdaterService({
+    userDataPath: typeof app.getPath === 'function' ? app.getPath('userData') : process.cwd(),
+    currentVersion: typeof app.getVersion === 'function' ? app.getVersion() : '0.1.0',
+    appName: typeof app.getName === 'function' ? app.getName() : 'Insiderview Desktop',
+    isPackaged: Boolean((app as { isPackaged?: boolean }).isPackaged),
+  });
+
+  const broadcastUpdaterState = (snapshot: ReturnType<OfflineUpdaterService['getState']>) => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('updater:state-changed', snapshot);
+      }
+    } catch {
+      // Ignore if window already closed during shutdown
+    }
+  };
+
+  // Automatic background GitHub Releases check (startup + every 30 minutes)
+  let githubPollTimer: ReturnType<typeof setInterval> | null = null;
+  const runAutoGithubCheck = async () => {
+    const cur = updater.getState();
+    if (!cur.githubRepo || cur.autoCheckGithub === false) return;
+    const next = await updater.checkGithubUpdates();
+    broadcastUpdaterState(next);
+  };
+  const startupCheckTimer = setTimeout(() => {
+    void runAutoGithubCheck();
+  }, 8000);
+  if (typeof (startupCheckTimer as { unref?: () => void }).unref === 'function') {
+    (startupCheckTimer as { unref: () => void }).unref();
+  }
+  githubPollTimer = setInterval(() => {
+    void runAutoGithubCheck();
+  }, 30 * 60 * 1000);
+  if (typeof (githubPollTimer as { unref?: () => void }).unref === 'function') {
+    (githubPollTimer as { unref: () => void }).unref();
+  }
+  mainWindow?.on?.('closed', () => {
+    clearTimeout(startupCheckTimer);
+    if (githubPollTimer) clearInterval(githubPollTimer);
+  });
+
+  handleSecure('updater:get-info', () => {
+    return updater.getState();
+  });
+
+  handleSecure('updater:check', async () => {
+    const next = await updater.checkFolderUpdates();
+    broadcastUpdaterState(next);
+    return next;
+  });
+
+  handleSecure('updater:set-github-config', async (_event, params: {
+    repoInput?: string | null;
+    token?: string | null;
+    clearToken?: boolean;
+    autoCheckGithub?: boolean;
+  }) => {
+    const next = await updater.setGithubConfig(params || {});
+    broadcastUpdaterState(next);
+    return next;
+  });
+
+  handleSecure('updater:check-github', async () => {
+    const next = await updater.checkGithubUpdates();
+    broadcastUpdaterState(next);
+    return next;
+  });
+
+  handleSecure('updater:download-github', async () => {
+    const next = await updater.downloadGithubUpdate({
+      onProgress: (snap) => broadcastUpdaterState(snap),
+    });
+    broadcastUpdaterState(next);
+    return next;
+  });
+
+  handleSecure('updater:open-release-url', async (_event, url: string) => {
+    try {
+      const parsed = new URL(String(url || '').trim());
+      if (parsed.protocol === 'https:' && parsed.hostname === 'github.com') {
+        await shell.openExternal(parsed.toString());
+        return true;
+      }
+    } catch {
+      // Invalid URL rejected safely
+    }
+    return false;
+  });
+
+  handleSecure('updater:select-folder', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    if (!dialog?.showOpenDialog) {
+      return updater.getState();
+    }
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Select Local or Shared Update Folder',
+      buttonLabel: 'Use Update Folder',
+      properties: ['openDirectory'],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return updater.getState();
+    }
+    return await updater.setFolderAndCheck(result.filePaths[0]);
+  });
+
+  handleSecure('updater:select-installer', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    if (!dialog?.showOpenDialog) {
+      return updater.getState();
+    }
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Select Insiderview Desktop Setup (.exe)',
+      buttonLabel: 'Verify Installer',
+      properties: ['openFile'],
+      filters: [{ name: 'Windows Installer (.exe)', extensions: ['exe'] }],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return updater.getState();
+    }
+    return await updater.selectManualInstaller(result.filePaths[0]);
+  });
+
+  handleSecure('updater:install', async () => {
+    return await updater.launchPendingInstallerAndShutdown({
+      beforeSpawnStopBackend: async () => {
+        await supervisor.stop();
+      },
+      triggerAppExit: async () => {
+        if (orchestrator) {
+          await orchestrator.requestShutdown({ reason: 'MENU_EXIT' });
+        } else if (typeof app.quit === 'function') {
+          app.quit();
+        }
+      },
+    });
   });
 }

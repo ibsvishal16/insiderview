@@ -150,4 +150,25 @@ describe('Option 5: Multi-Chart Layouts (Split Screen 2x / 4x)', () => {
     expect(drawingsSvg).toBeInTheDocument();
     expect(drawingsSvg).toHaveAttribute('data-active-tool', 'box');
   });
+
+  it('renders multi-chart grid, secondary slot header, and layout picker with Light Mode friendly colors', () => {
+    act(() => {
+      useAppStore.setState({ appTheme: 'light' });
+      useAppStore.getState().setMultiChartLayout('2h');
+    });
+
+    render(<TopToolbar />);
+    fireEvent.click(screen.getByTestId('toolbar-layout-button'));
+    expect(screen.getByTestId('layout-btn-2h')).toHaveClass('multichart-layout-option', 'active');
+    expect(screen.getByTestId('layout-btn-4x')).toHaveClass('multichart-layout-option');
+    expect(screen.getByTestId('layout-btn-4x')).not.toHaveClass('active');
+
+    render(<ChartViewportSlot />);
+    const grid = screen.getByTestId('multi-chart-grid');
+    expect(grid.style.background).not.toBe('rgb(11, 14, 20)');
+    const slot1 = screen.getByTestId('multi-chart-slot-1');
+    expect(slot1.style.background).toBe('rgb(255, 255, 255)');
+    const slot1Badge = screen.getByTestId('slot-badge-1');
+    expect(slot1Badge.style.color).toBe('rgb(30, 41, 59)');
+  });
 });

@@ -16,6 +16,7 @@ from app.market_data.aggregator import (
     DetectedGap,
     TimeframeCapability,
     aggregate_candles,
+    compute_utc_bucket_start_ms,
     detect_missing_intervals,
 )
 from app.market_data.coindcx_candles import CandleCoverageMetadata
@@ -30,6 +31,9 @@ from app.market_data.exness.normalizer import (
 # Exness Trader API official native timeframe mapping:
 # S1, S5, S15, M1, M3, M5, M10, M15, M30, H1, H2, H4, D1, W1, MN
 EXNESS_TIMEFRAME_MAP: dict[str, str] = {
+    "1s": "S1",
+    "5s": "S5",
+    "15s": "S15",
     "1m": "M1",
     "3m": "M3",
     "5m": "M5",
@@ -48,6 +52,11 @@ EXNESS_TIMEFRAME_MAP: dict[str, str] = {
 
 # Accurate capability matrix: native vs aggregated intervals
 FOREX_CAPABILITY_MATRIX: dict[str, TimeframeCapability] = {
+    # Native Exness seconds (S1, S5, S15) & aggregated 30s
+    "1s": TimeframeCapability("1s", True, "S1", "1s", 1),
+    "5s": TimeframeCapability("5s", True, "S5", "5s", 1),
+    "15s": TimeframeCapability("15s", True, "S15", "15s", 1),
+    "30s": TimeframeCapability("30s", False, "S15", "15s", 2),
     # Native Exness M1..M30
     "1m": TimeframeCapability("1m", True, "M1", "1m", 1),
     "3m": TimeframeCapability("3m", True, "M3", "3m", 1),
@@ -77,6 +86,12 @@ def resolve_forex_capability(timeframe: str) -> TimeframeCapability:
         return FOREX_CAPABILITY_MATRIX[timeframe]
 
     count, unit = parse_timeframe(timeframe)
+    if unit == "s":
+        if count % 15 == 0:
+            return TimeframeCapability(timeframe, False, "S15", "15s", max(1, count // 15))
+        if count % 5 == 0:
+            return TimeframeCapability(timeframe, False, "S5", "5s", max(1, count // 5))
+        return TimeframeCapability(timeframe, False, "S1", "1s", count)
     if unit == "m":
         return TimeframeCapability(timeframe, False, "M1", "1m", count)
     if unit == "h":
@@ -302,6 +317,7 @@ class ExnessHistoricalCandles:
         req_instrument = f"{norm_symbol}{suffix}"
 
         now = datetime.now(timezone.utc)
+        current_bucket_start_ms = compute_utc_bucket_start_ms(int(now.timestamp() * 1000), timeframe)
         # Limit target chunk size to avoid triggering Cloudflare edge rate limits
         total_target = max(1, min(limit, 5000))
         target_dt = (
@@ -315,6 +331,7 @@ class ExnessHistoricalCandles:
         bars_by_ts: dict[int, ExnessHistoricalBar] = {}
         last_oldest_ms: int | None = None
         max_chunks = math.ceil(total_target / 1000)
+        reauthenticated = False
 
         try:
             for chunk_idx in range(max_chunks):
@@ -347,6 +364,17 @@ class ExnessHistoricalCandles:
                 )
 
                 resp = await client.get(url, headers=headers)
+
+                # Recover automatically if bearer session expired or became invalid (HTTP 401/403)
+                if resp.status_code in (401, 403) and not reauthenticated:
+                    reauthenticated = True
+                    self.auth_service.clear_session()
+                    await self.auth_service.authenticate(http_client=client)
+                    headers = self.auth_service.build_signed_headers(
+                        method="GET",
+                        path=full_signing_path,
+                    )
+                    resp = await client.get(url, headers=headers)
 
                 # Rate-limit handling with bounded backoff
                 if resp.status_code == 429:
@@ -382,20 +410,116 @@ class ExnessHistoricalCandles:
                         }
 
                 if resp.status_code == 404:
-                    log_event(
-                        "exness_instrument_not_found",
-                        f"Exness instrument '{req_instrument}' not found or unsupported (HTTP 404)",
-                        level=30,
-                    )
-                    return {
-                        "bars": [],
-                        "gaps": [],
-                        "coverage": coverage,
-                        "errorCode": "EXNESS_INSTRUMENT_UNSUPPORTED",
-                        "error": f"Instrument '{symbol}' is not available on this Exness account type.",
-                    }
+                    # If initial chunk fails with 404, attempt fallback between suffixed vs bare symbol
+                    alt_instrument = norm_symbol if req_instrument != norm_symbol else f"{norm_symbol}m"
+                    if req_instrument != alt_instrument and chunk_idx == 0:
+                        alt_params = dict(query_params)
+                        alt_params["instrument"] = alt_instrument
+                        alt_sorted = urlencode(sorted(alt_params.items()))
+                        alt_signing_path = f"{candles_endpoint}?{alt_sorted}"
+                        alt_url = f"{self.config.rest_base_url}{alt_signing_path}"
+                        alt_headers = self.auth_service.build_signed_headers(
+                            method="GET",
+                            path=alt_signing_path,
+                        )
+                        alt_resp = await client.get(alt_url, headers=alt_headers)
+                        if alt_resp.status_code == 200:
+                            req_instrument = alt_instrument
+                            resp = alt_resp
+
+                    if resp.status_code == 404:
+                        log_event(
+                            "exness_instrument_not_found",
+                            f"Exness instrument '{req_instrument}' not found or unsupported (HTTP 404)",
+                            level=30,
+                        )
+                        return {
+                            "bars": [],
+                            "gaps": [],
+                            "coverage": coverage,
+                            "errorCode": "EXNESS_INSTRUMENT_UNSUPPORTED",
+                            "error": f"Instrument '{symbol}' is not available on this Exness account type.",
+                        }
 
                 if resp.status_code == 400:
+                    # Fallback if Exness rejects M3/M10/S5/S15 natively: aggregate from M1/M5/S1
+                    fallback_plan = {
+                        "3m": ("1m", 3),
+                        "10m": ("5m", 2),
+                        "5s": ("1s", 5),
+                        "15s": ("5s", 3),
+                    }
+                    if chunk_idx == 0 and timeframe in fallback_plan:
+                        fb_src_tf, fb_mult = fallback_plan[timeframe]
+                        fb_res = await self.retrieve_candles(
+                            instrument_id=instrument_id,
+                            symbol=symbol,
+                            provider_symbol=provider_symbol,
+                            timeframe=fb_src_tf,
+                            limit=min(5000, max(50, limit * fb_mult)),
+                            start_time_ms=start_time_ms,
+                            end_time_ms=end_time_ms,
+                            http_client=client,
+                        )
+                        fb_bars = fb_res.get("bars") or []
+                        if fb_bars:
+                            fb_inputs = [b.to_candle_input() for b in fb_bars]
+                            agg_inputs, agg_gaps = aggregate_candles(
+                                fb_inputs,
+                                source_timeframe=fb_src_tf,
+                                target_timeframe=timeframe,
+                                source_label="EXNESS_API_AGGREGATION",
+                            )
+                            agg_bars = [
+                                ExnessHistoricalBar(
+                                    instrument_id=instrument_id,
+                                    symbol=symbol,
+                                    timeframe=timeframe,
+                                    open_time_ms=ci.open_time_ms,
+                                    open=ci.open,
+                                    high=ci.high,
+                                    low=ci.low,
+                                    close=ci.close,
+                                    executed_volume=ci.volume,
+                                    tick_count=int(ci.volume) if ci.volume else None,
+                                    volume_available=ci.volume is not None and ci.volume > 0,
+                                    is_complete=ci.is_complete and ci.open_time_ms < current_bucket_start_ms,
+                                    price_basis="BID",
+                                    source="EXNESS_API_AGGREGATED",
+                                )
+                                for ci in agg_inputs
+                            ]
+                            complete_cnt = sum(1 for b in agg_bars if b.is_complete)
+                            fb_cov = CandleCoverageMetadata(
+                                instrumentId=instrument_id,
+                                symbol=symbol,
+                                provider="EXNESS_API",
+                                productType="FOREX",
+                                timeframe=timeframe,
+                                isAggregated=True,
+                                sourceTimeframe=fb_src_tf,
+                                requestedStartMs=start_time_ms,
+                                requestedEndMs=end_time_ms,
+                                earliestCandleMs=agg_bars[0].open_time_ms if agg_bars else None,
+                                latestCandleMs=agg_bars[-1].open_time_ms if agg_bars else None,
+                                retrievedCount=len(agg_bars),
+                                persistedCount=0,
+                                completeCandlesCount=complete_cnt,
+                                incompleteBucketsCount=len(agg_bars) - complete_cnt,
+                                gapsDetected=len(agg_gaps),
+                                hasIncompleteVolume=any(not b.volume_available for b in agg_bars),
+                                isRangeFullyCovered=bool(agg_bars) and len(agg_gaps) == 0,
+                                volumeUnit=EXNESS_VOLUME_UNAVAILABLE_UNIT,
+                                volumeComparableAcrossProducts=False,
+                            )
+                            return {
+                                "bars": agg_bars,
+                                "gaps": agg_gaps,
+                                "coverage": fb_cov,
+                                "errorCode": None,
+                                "error": None,
+                            }
+
                     err_msg = "Invalid request to Exness API"
                     try:
                         err_payload = resp.json()
@@ -426,6 +550,8 @@ class ExnessHistoricalCandles:
                         symbol=symbol,
                         timeframe=timeframe,
                     )
+                    if bar.open_time_ms >= current_bucket_start_ms:
+                        bar.is_complete = False
                     bars_by_ts[bar.open_time_ms] = bar
                     chunk_bars.append(bar)
 
@@ -443,7 +569,9 @@ class ExnessHistoricalCandles:
                 if len(chunk_bars) < chunk_size:
                     break
 
-                target_dt = datetime.fromtimestamp(oldest_chunk_ms / 1000.0, tz=timezone.utc)
+                # Step back cleanly past oldest boundary so Exness does not re-emit the edge bar
+                step_back_ms = max(1000, oldest_chunk_ms - 1000)
+                target_dt = datetime.fromtimestamp(step_back_ms / 1000.0, tz=timezone.utc)
                 if chunk_idx < max_chunks - 1:
                     await asyncio.sleep(0.2)
 
@@ -482,6 +610,12 @@ class ExnessHistoricalCandles:
                 volumeUnit=EXNESS_VOLUME_UNAVAILABLE_UNIT,
                 volumeComparableAcrossProducts=False,
             )
+            if bars:
+                log_event(
+                    "exness_candles_retrieved",
+                    f"Retrieved {len(bars)} {timeframe} candles for {instrument_id}",
+                    details={"instrument_id": instrument_id, "timeframe": timeframe, "count": len(bars)},
+                )
             return {
                 "bars": bars,
                 "gaps": detected_gaps,

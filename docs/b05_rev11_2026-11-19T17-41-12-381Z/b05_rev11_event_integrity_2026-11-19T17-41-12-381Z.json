@@ -1,0 +1,181 @@
+{
+  "pipelineCounters": {
+    "eventsScheduled": 1500,
+    "eventsDispatched": 1500,
+    "eventsTransportReceived": "NOT MEASURED AT OS / PRELOAD BOUNDARY",
+    "eventsTransportDropped": "NOT MEASURED (Chromium IPC does not expose drop hooks)",
+    "eventsHandlerEntered": 5017,
+    "eventsHandlerProcessed": 1751,
+    "eventsBufferWritten": 1751,
+    "eventsBufferCoalesced": 1179,
+    "uiRenderBatchesScheduled": 572,
+    "uiRenderCommitsCompleted": 572,
+    "eventsRejectedValidation": 3266,
+    "eventsHandlerException": 0,
+    "eventsHandlerCancelled": 0,
+    "deficitHandler": 0,
+    "eventsUnaccountedLost": 0,
+    "decimationExplanation": "OrderBookPanel decimate state commits to 10 Hz (100ms) to ensure 60 FPS compositor smoothness. 100% of updates write to state buffer; intermediate visual frames are intentionally superseded, not lost.",
+    "scopeNotice": "OrderBookPanel stream.onEvent subscription is attached to the shared global IPC event bus (stream:event). In addition to benchmark orderbook events, it receives concurrent chart ticks (live_candle_update), background market feed events, and test scenario deltas. EventsRejectedValidation aggregates all rejected non-benchmark or invalid frames."
+  },
+  "integrationScenarios": {
+    "scenarioA_validSnapshotSync": {
+      "pass": true,
+      "scope": "Partial Integration (IPC -> UI) & Engine Only (Pytest)"
+    },
+    "scenarioB_outOfOrderRejection": {
+      "pass": true,
+      "scope": "Partial Integration (IPC -> UI) & Engine Only (Pytest)"
+    },
+    "scenarioC_sequenceGapDetection": {
+      "pass": true,
+      "scope": "Partial Integration (IPC -> UI) & Engine Only (Pytest)"
+    },
+    "scenarioD_feedSilenceWatchdog": {
+      "pass": true,
+      "scope": "UI Component Only",
+      "elapsedMs": 3706
+    },
+    "scenarioE_recoverySnapshotRestored": {
+      "pass": true,
+      "scope": "Partial Integration (IPC -> UI) & Engine Only (Pytest)"
+    },
+    "scenarioF_subsequentValidDeltas": {
+      "pass": true,
+      "scope": "Partial Integration (IPC -> UI) & Engine Only (Pytest)"
+    },
+    "scenarioG_crossedBookSnapshotRejected": {
+      "pass": true,
+      "scope": "Partial Integration (IPC -> UI) & Engine Only (Pytest)"
+    },
+    "scenarioH_transportDisconnectAndRecovery": {
+      "pass": true,
+      "scope": "Partial Integration (Application Client Interruption & Recovery)"
+    },
+    "allScenariosPassed": true
+  },
+  "gatingCriteria": {
+    "effectiveFrequency": {
+      "value": 25,
+      "threshold": "24.90 - 25.10 Hz",
+      "pass": true,
+      "status": "GATING"
+    },
+    "dispatchSpan": {
+      "value": 59960.4,
+      "threshold": "59760 - 60160 ms",
+      "pass": true,
+      "status": "GATING"
+    },
+    "jitterP50": {
+      "value": 1.1,
+      "threshold": "<= 2.0 ms",
+      "pass": true,
+      "status": "GATING"
+    },
+    "jitterP95": {
+      "value": 19.1,
+      "threshold": "<= 8.0 ms",
+      "pass": false,
+      "status": "GATING"
+    },
+    "jitterP99": {
+      "value": 85.4,
+      "threshold": "<= 15.0 ms",
+      "pass": false,
+      "status": "GATING"
+    },
+    "jitterMax": {
+      "value": 207.2,
+      "threshold": "<= 60.0 ms",
+      "pass": false,
+      "status": "GATING"
+    },
+    "cumulativeDrift": {
+      "value": 0.4,
+      "threshold": "|D| <= 5.0 ms",
+      "pass": true,
+      "status": "GATING"
+    },
+    "missedSlots": {
+      "value": 73,
+      "threshold": "<= 35 slots",
+      "pass": false,
+      "status": "GATING"
+    },
+    "maxConsecutiveMisses": {
+      "value": 11,
+      "threshold": "<= 2 slots",
+      "pass": false,
+      "status": "GATING"
+    },
+    "longestDispatchGap": {
+      "value": 106.5,
+      "threshold": "<= 100.0 ms",
+      "pass": false,
+      "status": "GATING"
+    },
+    "calculationLatencyP95": {
+      "value": 1.9,
+      "threshold": "<= 5.0 ms",
+      "pass": true,
+      "status": "PASS"
+    },
+    "actualUiPaintLatency": {
+      "value": null,
+      "threshold": "<= 12.0 ms",
+      "status": "NOT_VERIFIED",
+      "reason": "Reliable non-invasive presentation measurement unavailable without CPU-contaminating CDP Tracing.",
+      "thresholdPreserved": true
+    },
+    "eventToRafLatencyInformational": {
+      "p95": 8.6,
+      "classification": "INFORMATIONAL_ONLY",
+      "note": "Measures event-to-animation-dispatch scheduling latency prior to layout, paint, and GPU present."
+    },
+    "orderBookVirtualization": {
+      "active": true,
+      "totalMarketDepth": 100,
+      "renderedDomRows": 2,
+      "visibleRows": 22,
+      "overscan": 4,
+      "telemetryStatus": "VERIFIED_ACTIVE"
+    },
+    "chartMeanFps": {
+      "value": 118.65,
+      "threshold": ">= 50.0 FPS",
+      "pass": true,
+      "status": "GATING"
+    },
+    "chart1PctLowFps": {
+      "value": 40.16064257029051,
+      "threshold": ">= 30.0 FPS",
+      "pass": true,
+      "status": "GATING"
+    },
+    "peakWorkingSetRAM": {
+      "value": 649.74,
+      "rawSampledPeakWorkingSetMB": 649.74,
+      "threshold": "<= 1100.0 MB",
+      "pass": true,
+      "status": "PASS",
+      "telemetryIntegrity": "VERIFIED"
+    },
+    "totalCpuUtilization": {
+      "value": 117.19,
+      "rawEvaluatedCpuPct": 117.19,
+      "peakIntervalCpuPct": 117.19,
+      "wholeRunEffectiveCpuPct": 43.78,
+      "meanSampledCpuPct": 45.28,
+      "finalSampleCpuPct": 27.22,
+      "threshold": "<= 20.0%",
+      "pass": false,
+      "status": "FAIL",
+      "telemetryIntegrity": "VERIFIED"
+    },
+    "pipelineIntegrityScenarios": {
+      "pass": true,
+      "status": "GATING"
+    }
+  }
+}

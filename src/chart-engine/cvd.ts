@@ -20,6 +20,14 @@ export interface LinePoint {
   value: number;
 }
 
+export interface CVDCandlePoint {
+  time: UTCTimestamp;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
 export type CVDDivergenceType =
   | 'REGULAR_BEARISH'
   | 'REGULAR_BULLISH'
@@ -38,7 +46,9 @@ export interface CVDDivergence {
 }
 
 export interface CVDOpts {
-  resetOnSession?: boolean; // default: true (resets at 00:00 UTC)
+  resetOnSession?: boolean; // default: true (resets at session open)
+  sessionTimezone?: string; // 'UTC' | 'Asia/Kolkata' (09:15 IST) | 'America/New_York' | 'Europe/London' | 'Exchange'
+  provider?: string;
   detectDivergence?: boolean; // default: false (signals on chart default off)
   detectHidden?: boolean; // default: true (hidden divergence included when signals are on)
   lookback?: number; // pivot lookback window, default: 5 (range 2 - 15)
@@ -47,6 +57,7 @@ export interface CVDOpts {
 
 export interface CVDResult {
   cvdLine: LinePoint[];
+  cvdCandles: CVDCandlePoint[];
   zeroLine: LinePoint[];
   divergences: CVDDivergence[];
   latestDelta: number;
@@ -56,6 +67,40 @@ export interface CVDResult {
 
 function toUtcSec(openTimeMs: number): UTCTimestamp {
   return Math.floor(openTimeMs / 1000) as UTCTimestamp;
+}
+
+const IST_NSE_OPEN_SHIFT_MS = (3 * 60 + 45) * 60_000; // 09:15 IST = 03:45 UTC
+
+/**
+ * Resolves the canonical trading-session day key (`YYYY-MM-DD`) for VWAP and CVD resets.
+ * - `'Asia/Kolkata'` (or `'Exchange'` on `FYERS`): resets at NSE/MCX 09:15 IST (03:45 UTC).
+ * - `'America/New_York'` / `'Europe/London'`: resets on local exchange midnight.
+ * - `'UTC'` (default): resets at 00:00 UTC.
+ */
+export function getSessionDayKey(
+  timeMs: number,
+  resetTimezone?: string,
+  provider?: string,
+): string {
+  const tz =
+    resetTimezone === 'Exchange'
+      ? provider === 'FYERS'
+        ? 'Asia/Kolkata'
+        : 'UTC'
+      : resetTimezone || 'UTC';
+
+  if (tz === 'Asia/Kolkata') {
+    return new Date(timeMs - IST_NSE_OPEN_SHIFT_MS).toISOString().slice(0, 10);
+  }
+  if (tz === 'America/New_York' || tz === 'Europe/London') {
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date(timeMs));
+    } catch {
+      const offsetMs = tz === 'America/New_York' ? -5 * 3_600_000 : 0;
+      return new Date(timeMs + offsetMs).toISOString().slice(0, 10);
+    }
+  }
+  return new Date(timeMs).toISOString().slice(0, 10);
 }
 
 /**
@@ -69,6 +114,7 @@ export function computeCVD(
   if (candles.length === 0) {
     return {
       cvdLine: [],
+      cvdCandles: [],
       zeroLine: [],
       divergences: [],
       latestDelta: 0,
@@ -78,16 +124,19 @@ export function computeCVD(
   }
 
   const resetOnSession = options.resetOnSession ?? true;
+  const sessionTimezone = options.sessionTimezone ?? 'UTC';
+  const provider = options.provider;
   const detectDivergence = options.detectDivergence ?? false;
   const detectHidden = options.detectHidden ?? true;
   const lookback = Math.max(2, Math.min(15, options.lookback ?? 5));
 
   const cvdLine: LinePoint[] = [];
+  const cvdCandles: CVDCandlePoint[] = [];
   const zeroLine: LinePoint[] = [];
   const cvdValues: number[] = [];
 
   let runningCvd = 0;
-  let lastSessionDay = -1;
+  let lastSessionKey = '';
   let latestDelta = 0;
   let usedEstimatedDelta = false;
   let usedFootprintDelta = false;
@@ -95,14 +144,14 @@ export function computeCVD(
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
     const timeSec = toUtcSec(c.openTimeMs);
-    const date = new Date(c.openTimeMs);
-    const currentDay = date.getUTCDate();
+    const currentSessionKey = getSessionDayKey(c.openTimeMs, sessionTimezone, provider);
 
-    // Reset at UTC 00:00 session open if requested
-    if (resetOnSession && lastSessionDay !== -1 && currentDay !== lastSessionDay) {
+    // Reset at configured session boundary (00:00 UTC or NSE 09:15 IST) if requested
+    if (resetOnSession && lastSessionKey !== '' && currentSessionKey !== lastSessionKey) {
       runningCvd = 0;
     }
-    lastSessionDay = currentDay;
+    lastSessionKey = currentSessionKey;
+    const cvdOpen = runningCvd;
 
     // Determine bar delta:
     let delta = 0;
@@ -134,7 +183,33 @@ export function computeCVD(
     runningCvd += delta;
     latestDelta = delta;
 
+    // Derive intrabar CVD High/Low excursions from candle upper/lower rejection wicks
+    const range = c.high - c.low;
+    const bodyMax = Math.max(cvdOpen, runningCvd);
+    const bodyMin = Math.min(cvdOpen, runningCvd);
+    let cvdHigh = bodyMax;
+    let cvdLow = bodyMin;
+    if (range > 0) {
+      const effVol = fpCandle
+        ? fpCandle.totalVolume || Math.abs(delta) || 100
+        : Number.isFinite(c.volume) && c.volume > 0
+          ? c.volume
+          : 100;
+      const wickBase = Math.max(Math.abs(delta), effVol * 0.25);
+      const upperRatio = Math.max(0, c.high - Math.max(c.open, c.close)) / range;
+      const lowerRatio = Math.max(0, Math.min(c.open, c.close) - c.low) / range;
+      cvdHigh = bodyMax + Math.round(upperRatio * wickBase * 0.65);
+      cvdLow = bodyMin - Math.round(lowerRatio * wickBase * 0.65);
+    }
+
     cvdLine.push({ time: timeSec, value: runningCvd });
+    cvdCandles.push({
+      time: timeSec,
+      open: cvdOpen,
+      high: cvdHigh,
+      low: cvdLow,
+      close: runningCvd,
+    });
     zeroLine.push({ time: timeSec, value: 0 });
     cvdValues.push(runningCvd);
   }
@@ -247,6 +322,7 @@ export function computeCVD(
 
   return {
     cvdLine,
+    cvdCandles,
     zeroLine,
     divergences,
     latestDelta,

@@ -85,14 +85,11 @@ const insiderviewBridge = Object.freeze({
     testConnection: (payload?: Record<string, unknown>): Promise<Record<string, unknown>> =>
       ipcRenderer.invoke('fyers:test-connection', payload),
     disconnect: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('fyers:disconnect'),
-  }),
-  samco: Object.freeze({
-    getConfig: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('samco:get-config'),
-    saveConfig: (payload: Record<string, unknown>): Promise<Record<string, unknown>> =>
-      ipcRenderer.invoke('samco:save-config', payload),
-    testConnection: (payload?: Record<string, unknown>): Promise<Record<string, unknown>> =>
-      ipcRenderer.invoke('samco:test-connection', payload),
-    disconnect: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('samco:disconnect'),
+    searchOptions: (params?: {
+      search?: string;
+      underlying?: string;
+      limit?: number;
+    }): Promise<Record<string, unknown>> => ipcRenderer.invoke('fyers:search-options', params),
   }),
   candles: Object.freeze({
     get: (params: {
@@ -171,6 +168,16 @@ const insiderviewBridge = Object.freeze({
       aggregationStep?: number;
     }) => ipcRenderer.invoke('orderbook:resync', params),
   }),
+  heatmap: Object.freeze({
+    get: (params: {
+      instrumentId?: string;
+      symbol: string;
+      startTimeMs?: number;
+      endTimeMs?: number;
+      priceStep?: number;
+      limit?: number;
+    }) => ipcRenderer.invoke('heatmap:get', params),
+  }),
   timesales: Object.freeze({
     get: (params: {
       instrumentId?: string;
@@ -187,6 +194,65 @@ const insiderviewBridge = Object.freeze({
       spotPrice?: number;
       spot_price?: number;
     }) => ipcRenderer.invoke('options:chain', params),
+  }),
+  scanner: Object.freeze({
+    nseMovers: (params?: {
+      universe?: string;
+      limit?: number;
+    }) => ipcRenderer.invoke('scanner:nse-movers', params),
+    optionWalls: (params?: {
+      market?: string;
+      thresholdPct?: number;
+      wallFilter?: string;
+    }) => ipcRenderer.invoke('scanner:option-walls', params),
+    fiiDii: (params?: {
+      days?: number;
+      refresh?: boolean;
+    }) => ipcRenderer.invoke('scanner:fii-dii', params),
+    sectorRotation: (params?: {
+      timeframe?: string;
+      refresh?: boolean;
+    }) => ipcRenderer.invoke('scanner:sector-rotation', params),
+    foBuildup: (params?: {
+      horizon?: string;
+      bucketFilter?: string;
+      scope?: string;
+      refresh?: boolean;
+    }) => ipcRenderer.invoke('scanner:fo-buildup', params),
+    delivery: (params?: {
+      universe?: string;
+      minDelivPct?: number;
+      minVolRatio?: number;
+      signalFilter?: string;
+      refresh?: boolean;
+    }) => ipcRenderer.invoke('scanner:delivery', params),
+    foBan: (params?: {
+      viewFilter?: string;
+      sortBy?: string;
+      refresh?: boolean;
+    }) => ipcRenderer.invoke('scanner:fo-ban', params),
+    events: (params?: {
+      windowDays?: number;
+      universe?: string;
+      categoryFilter?: string;
+      refresh?: boolean;
+    }) => ipcRenderer.invoke('scanner:events', params),
+    orderflow: (params?: {
+      market?: string;
+      signalFilter?: string;
+      refresh?: boolean;
+    }) => ipcRenderer.invoke('scanner:orderflow', params),
+  }),
+  scripts: Object.freeze({
+    list: () => ipcRenderer.invoke('scripts:list'),
+    save: (payload: Record<string, unknown>) => ipcRenderer.invoke('scripts:save', payload),
+    remove: (scriptId: string) => ipcRenderer.invoke('scripts:delete', scriptId),
+    run: (payload: Record<string, unknown>) => ipcRenderer.invoke('scripts:run', payload),
+  }),
+  ai: Object.freeze({
+    getConfig: () => ipcRenderer.invoke('ai:get-config'),
+    saveConfig: (payload: Record<string, unknown>) => ipcRenderer.invoke('ai:save-config', payload),
+    chat: (payload: Record<string, unknown>) => ipcRenderer.invoke('ai:chat', payload),
   }),
   stream: Object.freeze({
     subscribe: (params: {
@@ -274,6 +340,31 @@ const insiderviewBridge = Object.freeze({
     toggleMaximize: (): Promise<boolean> => ipcRenderer.invoke('window:maximize-toggle'),
     isMaximized: (): Promise<boolean> => ipcRenderer.invoke('window:is-maximized'),
     close: (): Promise<void> => ipcRenderer.invoke('window:close'),
+    popoutTab: (params: Record<string, unknown>): Promise<boolean> => ipcRenderer.invoke('window:popout-tab', params),
+  }),
+  updater: Object.freeze({
+    getInfo: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('updater:get-info'),
+    check: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('updater:check'),
+    setGithubConfig: (params: {
+      repoInput?: string | null;
+      token?: string | null;
+      clearToken?: boolean;
+      autoCheckGithub?: boolean;
+    }): Promise<Record<string, unknown>> => ipcRenderer.invoke('updater:set-github-config', params),
+    checkGithub: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('updater:check-github'),
+    downloadGithub: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('updater:download-github'),
+    openReleaseUrl: (url: string): Promise<boolean> => ipcRenderer.invoke('updater:open-release-url', url),
+    onStateChanged: (callback: (state: Record<string, unknown>) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: Record<string, unknown>) => {
+        callback(state);
+      };
+      ipcRenderer.on('updater:state-changed', handler);
+      return () => ipcRenderer.removeListener('updater:state-changed', handler);
+    },
+    selectFolder: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('updater:select-folder'),
+    selectInstaller: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('updater:select-installer'),
+    install: (): Promise<{ started: boolean; fileName: string; version: string | null }> =>
+      ipcRenderer.invoke('updater:install'),
   }),
 });
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart2, Check, Layers, Search, Star, X } from 'lucide-react';
+import { BarChart2, Check, Code2, Layers, Search, Settings, Star, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import type { IndicatorTypeId } from '../../types/market';
 
@@ -10,12 +10,19 @@ interface ScriptItem {
   name: string;
   category: 'indicators' | 'profiles';
   indicatorTypeId?: IndicatorTypeId;
-  isAction?: 'frvp' | 'vrvp' | 'svp' | 'pvp' | 'avp' | 'adp' | 'frdp';
+  isAction?: 'frvp' | 'vrvp' | 'svp' | 'pvp' | 'avp' | 'adp' | 'frdp' | 'tpo' | 'volume_bubbles' | 'avwap';
   description?: string;
 }
 
 const ALL_SCRIPTS: ScriptItem[] = [
-  // PROFILES (Genuinely Developed Volume & Delta Profiles)
+  // PROFILES (Genuinely Developed Volume, Delta & Market Profiles)
+  {
+    id: 'market_profile_tpo',
+    name: 'Market Profile (TPO Profile)',
+    category: 'profiles',
+    isAction: 'tpo',
+    description: 'ATAS-grade 30-min TPO letters (A-Z), Value Area 70%, Initial Balance & POC',
+  },
   {
     id: 'visible_range_vp',
     name: 'Visible range volume profile',
@@ -28,28 +35,14 @@ const ALL_SCRIPTS: ScriptItem[] = [
     name: 'Fixed range volume profile',
     category: 'profiles',
     isAction: 'frvp',
-    description: 'Custom two-point anchored volume profile drawn on chart',
+    description: 'Unified two-point range profile with 1-click Volume & Delta mode switching',
   },
   {
     id: 'anchored_volume_profile',
     name: 'Anchored volume profile',
     category: 'profiles',
     isAction: 'avp',
-    description: 'Single-point anchor calculating volume profile forward in time',
-  },
-  {
-    id: 'anchored_delta_profile',
-    name: 'Anchored delta profile',
-    category: 'profiles',
-    isAction: 'adp',
-    description: 'Single-point anchor measuring delta (buyer vs seller aggressor volume)',
-  },
-  {
-    id: 'fixed_range_delta_profile',
-    name: 'Fixed range delta profile',
-    category: 'profiles',
-    isAction: 'frdp',
-    description: 'Two-point anchor measuring cumulative delta across a chosen range',
+    description: 'Unified single-point anchored profile forward in time with Volume & Delta modes',
   },
   {
     id: 'session_volume_profile',
@@ -90,10 +83,17 @@ const ALL_SCRIPTS: ScriptItem[] = [
   },
   {
     id: 'vwap',
-    name: 'Session VWAP (UTC Day)',
+    name: 'Session VWAP (UTC / Exchange / IST)',
     category: 'indicators',
     indicatorTypeId: 'vwap',
-    description: 'Volume-Weighted Average Price resetting at each daily session open',
+    description: 'Volume-Weighted Average Price resetting at UTC, Exchange, or NSE 09:15 IST session open',
+  },
+  {
+    id: 'anchored_vwap',
+    name: 'Anchored VWAP (±1σ/2σ/3σ Bands)',
+    category: 'indicators',
+    isAction: 'avwap',
+    description: 'Click any candle to anchor cumulative VWAP with dynamic standard-deviation bands forward',
   },
   {
     id: 'rsi',
@@ -186,6 +186,27 @@ const ALL_SCRIPTS: ScriptItem[] = [
     indicatorTypeId: 'cvd',
     description: 'Cumulative aggressor delta tracking divergence against price highs/lows',
   },
+  {
+    id: 'pace_of_tape',
+    name: 'Pace of Tape (PoT Activity Burst)',
+    category: 'indicators',
+    indicatorTypeId: 'pace_of_tape',
+    description: 'Measures tape speed & volume burst intensity relative to rolling median (2.0x = spike)',
+  },
+  {
+    id: 'bar_statistics',
+    name: 'Bar Statistics Matrix (ATAS Orderflow Grid)',
+    category: 'indicators',
+    indicatorTypeId: 'bar_statistics',
+    description: 'Per-bar table beneath the chart showing Delta, Delta %, Max/Min Delta, Cum Delta & Pace',
+  },
+  {
+    id: 'volume_bubbles',
+    name: 'Volume Bubbles (Trade Delta Circles)',
+    category: 'indicators',
+    isAction: 'volume_bubbles',
+    description: 'Colored green/red circular volume & delta print bubbles directly on candles',
+  },
 ];
 
 const CATEGORY_TABS: Array<{
@@ -202,7 +223,8 @@ export const IndicatorsModal: React.FC = () => {
   const isOpen = useAppStore((s) => s.isIndicatorsModalOpen);
   const setIndicatorsModalOpen = useAppStore((s) => s.setIndicatorsModalOpen);
   const appTheme = useAppStore((s) => s.appTheme);
-  const isDark = appTheme === 'dark';
+  const isDark = appTheme !== 'light';
+  const isMidnight = appTheme === 'midnight';
 
   const indicators = useAppStore((s) => s.indicators);
   const addIndicator = useAppStore((s) => s.addIndicator);
@@ -212,10 +234,19 @@ export const IndicatorsModal: React.FC = () => {
   const pvpSettings = useAppStore((s) => s.pvpSettings);
   const toggleSVP = useAppStore((s) => s.toggleSVP);
   const togglePVP = useAppStore((s) => s.togglePVP);
+  const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
+  const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
   const setActiveDrawingTool = useAppStore((s) => s.setActiveDrawingTool);
+  const openMarketProfileSettingsModal = useAppStore((s) => s.openMarketProfileSettingsModal);
+  const openFRVPSettingsModal = useAppStore((s) => s.openFRVPSettingsModal);
+  const openDeltaProfileSettingsModal = useAppStore((s) => s.openDeltaProfileSettingsModal);
+  const openIndicatorSettingsModal = useAppStore((s) => s.openIndicatorSettingsModal);
+  const setPythonStudioOpen = useAppStore((s) => s.setPythonStudioOpen);
 
   const favoriteIndicators = useAppStore((s) => s.favoriteIndicators);
   const toggleFavoriteIndicator = useAppStore((s) => s.toggleFavoriteIndicator);
+  const chartSettings = useAppStore((s) => s.chartSettings);
+  const updateChartSettings = useAppStore((s) => s.updateChartSettings);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<IndicatorCategoryPill>('profiles');
@@ -227,19 +258,19 @@ export const IndicatorsModal: React.FC = () => {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const themeColors = {
-    cardBg: isDark ? '#1E222D' : '#FFFFFF',
-    sidebarBg: isDark ? '#141824' : '#F4F6FA',
-    border: isDark ? '#2A2E39' : '#E0E3EB',
+    cardBg: isMidnight ? '#0B101D' : isDark ? '#1E222D' : '#FFFFFF',
+    sidebarBg: isMidnight ? '#080C15' : isDark ? '#141824' : '#F4F6FA',
+    border: isMidnight ? '#1E293B' : isDark ? '#2A2E39' : '#E0E3EB',
     text: isDark ? '#E0E3EB' : '#131722',
     subText: isDark ? '#848E9C' : '#787B86',
-    inputBg: isDark ? '#131722' : '#FFFFFF',
-    inputBorder: isDark ? '#2A2E39' : '#D1D4DC',
+    inputBg: isMidnight ? '#060A12' : isDark ? '#131722' : '#FFFFFF',
+    inputBorder: isMidnight ? '#1E293B' : isDark ? '#2A2E39' : '#D1D4DC',
     inputText: isDark ? '#E0E3EB' : '#131722',
     tabActiveBg: '#2962FF',
     tabActiveText: '#FFFFFF',
     tabHoverBg: isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.05)',
-    rowHoverBg: isDark ? 'rgba(41, 98, 255, 0.12)' : '#EDF2FE',
-    headerBg: isDark ? '#181C27' : '#F8F9FD',
+    rowHoverBg: isDark ? 'rgba(41, 98, 255, 0.14)' : '#EDF2FE',
+    headerBg: isMidnight ? '#0E1525' : isDark ? '#181C27' : '#F8F9FD',
   };
 
   useEffect(() => {
@@ -330,6 +361,11 @@ export const IndicatorsModal: React.FC = () => {
       setIndicatorsModalOpen(false);
       return;
     }
+    if (item.isAction === 'avwap') {
+      setActiveDrawingTool('avwap');
+      setIndicatorsModalOpen(false);
+      return;
+    }
     if (item.isAction === 'adp') {
       setActiveDrawingTool('adp');
       setIndicatorsModalOpen(false);
@@ -352,9 +388,58 @@ export const IndicatorsModal: React.FC = () => {
       togglePVP();
       return;
     }
+    if (item.isAction === 'tpo') {
+      toggleMarketProfile();
+      return;
+    }
+    if (item.isAction === 'volume_bubbles') {
+      updateChartSettings({ showLargeOrderBubbles: !chartSettings.showLargeOrderBubbles });
+      return;
+    }
     if (item.indicatorTypeId) {
       addIndicator(item.indicatorTypeId);
       return;
+    }
+  };
+
+  const handleOpenSettings = (e: React.MouseEvent, item: ScriptItem) => {
+    e.stopPropagation();
+    if (item.isAction === 'tpo') {
+      if (!isMarketProfileActive) {
+        toggleMarketProfile();
+      }
+      openMarketProfileSettingsModal();
+      return;
+    }
+    if (item.isAction === 'vrvp' || item.isAction === 'svp' || item.isAction === 'pvp') {
+      if (item.isAction === 'vrvp' && !volumeProfileSettings.enabled) toggleVolumeProfile();
+      if (item.isAction === 'svp' && !svpSettings.enabled) toggleSVP();
+      if (item.isAction === 'pvp' && !pvpSettings.enabled) togglePVP();
+      openFRVPSettingsModal(item.isAction);
+      return;
+    }
+    if (item.isAction === 'frvp' || item.isAction === 'avp') {
+      openFRVPSettingsModal('frvp');
+      return;
+    }
+    if (item.isAction === 'adp' || item.isAction === 'frdp') {
+      openDeltaProfileSettingsModal(item.isAction);
+      return;
+    }
+    if (item.indicatorTypeId) {
+      const existing = indicators.find((ind) => ind.typeId === item.indicatorTypeId);
+      if (existing) {
+        openIndicatorSettingsModal(existing.id);
+      } else {
+        addIndicator(item.indicatorTypeId);
+        const state = useAppStore.getState();
+        const newlyAdded =
+          state.indicators.find((ind) => ind.typeId === item.indicatorTypeId) ||
+          state.indicators[state.indicators.length - 1];
+        if (newlyAdded) {
+          openIndicatorSettingsModal(newlyAdded.id);
+        }
+      }
     }
   };
 
@@ -367,6 +452,12 @@ export const IndicatorsModal: React.FC = () => {
     }
     if (item.isAction === 'pvp') {
       return Boolean(pvpSettings.enabled);
+    }
+    if (item.isAction === 'tpo') {
+      return Boolean(isMarketProfileActive);
+    }
+    if (item.isAction === 'volume_bubbles') {
+      return Boolean(chartSettings.showLargeOrderBubbles);
     }
     if (item.indicatorTypeId) {
       return indicators.some((ind) => ind.typeId === item.indicatorTypeId && ind.enabled);
@@ -414,7 +505,7 @@ export const IndicatorsModal: React.FC = () => {
           display: 'flex',
           flexDirection: 'column',
           color: themeColors.text,
-          fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Trebuchet MS", sans-serif',
+          fontFamily: 'var(--font-ui)',
           overflow: 'hidden',
           userSelect: 'none',
         }}
@@ -447,16 +538,41 @@ export const IndicatorsModal: React.FC = () => {
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <span
               data-testid="indicators-modal-title"
-              style={{ fontSize: 16, fontWeight: 700, letterSpacing: -0.2, color: themeColors.text }}
+              style={{ fontSize: 16, fontWeight: 600, letterSpacing: -0.2, color: themeColors.text }}
             >
               Indicators, metrics, and strategies
             </span>
           </div>
-          <button
-            type="button"
-            data-testid="indicators-modal-close-btn"
-            title="Close (Esc)"
-            onClick={() => setIndicatorsModalOpen(false)}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              data-testid="open-python-studio-btn"
+              onClick={() => {
+                setIndicatorsModalOpen(false);
+                setPythonStudioOpen(true, 'indicator');
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '4px 10px',
+                borderRadius: 6,
+                border: '1px solid rgba(56, 189, 248, 0.4)',
+                background: 'rgba(56, 189, 248, 0.14)',
+                color: '#38BDF8',
+                fontSize: 11.5,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <Code2 size={13} />
+              <span>Python Studio</span>
+            </button>
+            <button
+              type="button"
+              data-testid="indicators-modal-close-btn"
+              title="Close (Esc)"
+              onClick={() => setIndicatorsModalOpen(false)}
             style={{
               background: 'transparent',
               border: 'none',
@@ -480,6 +596,7 @@ export const IndicatorsModal: React.FC = () => {
           >
             <X size={18} />
           </button>
+          </div>
         </div>
 
         {/* Modal Body: Left Sidebar (Tabs) + Right Content Area */}
@@ -510,7 +627,7 @@ export const IndicatorsModal: React.FC = () => {
             <div
               style={{
                 fontSize: 10,
-                fontWeight: 700,
+                fontWeight: 600,
                 letterSpacing: '0.6px',
                 textTransform: 'uppercase',
                 color: themeColors.subText,
@@ -545,7 +662,7 @@ export const IndicatorsModal: React.FC = () => {
                     color: isActive ? themeColors.tabActiveText : themeColors.text,
                     cursor: 'pointer',
                     fontSize: 13,
-                    fontWeight: isActive ? 600 : 500,
+                    fontWeight: 600,
                     transition: 'all 0.12s ease',
                     textAlign: 'left',
                   }}
@@ -572,7 +689,7 @@ export const IndicatorsModal: React.FC = () => {
                   <span
                     style={{
                       fontSize: 10,
-                      fontWeight: 700,
+                      fontWeight: 600,
                       padding: '1px 6px',
                       borderRadius: 10,
                       background: isActive
@@ -668,7 +785,7 @@ export const IndicatorsModal: React.FC = () => {
                 justifyContent: 'space-between',
                 padding: '6px 18px',
                 fontSize: 11,
-                fontWeight: 700,
+                fontWeight: 600,
                 color: themeColors.subText,
                 letterSpacing: '0.6px',
                 textTransform: 'uppercase',
@@ -720,7 +837,7 @@ export const IndicatorsModal: React.FC = () => {
                     >
                       <Star size={24} fill="#FFB703" stroke="#FFB703" />
                     </div>
-                    <div style={{ fontSize: 15, fontWeight: 700, color: themeColors.text }}>
+                    <div style={{ fontSize: 15, fontWeight: 600, color: themeColors.text }}>
                       No Favorite Scripts Yet
                     </div>
                     <div style={{ fontSize: 12, color: themeColors.subText, maxWidth: 320, lineHeight: '18px' }}>
@@ -799,7 +916,7 @@ export const IndicatorsModal: React.FC = () => {
                               style={{
                                 fontSize: 13,
                                 color: themeColors.text,
-                                fontWeight: isApplied ? 600 : 500,
+                                fontWeight: 600,
                                 overflow: 'hidden',
                                 textOverflow: 'ellipsis',
                                 whiteSpace: 'nowrap',
@@ -811,7 +928,7 @@ export const IndicatorsModal: React.FC = () => {
                               <span
                                 style={{
                                   fontSize: 10,
-                                  fontWeight: 700,
+                                  fontWeight: 600,
                                   textTransform: 'uppercase',
                                   letterSpacing: '0.4px',
                                   padding: '1px 6px',
@@ -830,8 +947,8 @@ export const IndicatorsModal: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* Right Action: Only Applied Status badge (No + Add button) */}
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 64, justifyContent: 'flex-end' }}>
+                      {/* Right Action: Applied Status badge + Settings button */}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 64, justifyContent: 'flex-end' }}>
                         {isApplied && (
                           <span
                             style={{
@@ -844,13 +961,45 @@ export const IndicatorsModal: React.FC = () => {
                               border: '1px solid rgba(8, 153, 129, 0.25)',
                               borderRadius: 4,
                               padding: '2px 8px',
-                              fontWeight: 700,
+                              fontWeight: 600,
                             }}
                           >
                             <Check size={12} strokeWidth={2.5} />
                             Applied
                           </span>
                         )}
+
+                        <button
+                          type="button"
+                          data-testid={`script-settings-btn-${item.id}`}
+                          title={`Settings for ${item.name}`}
+                          aria-label={`Settings for ${item.name}`}
+                          onClick={(e) => handleOpenSettings(e, item)}
+                          style={{
+                            background: isHovered
+                              ? isDark
+                                ? 'rgba(255, 255, 255, 0.08)'
+                                : 'rgba(0, 0, 0, 0.06)'
+                              : 'transparent',
+                            border: 'none',
+                            borderRadius: 4,
+                            padding: '4px',
+                            cursor: 'pointer',
+                            color: isHovered ? themeColors.text : themeColors.subText,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            transition: 'all 0.12s ease',
+                          }}
+                          onMouseEnter={(e) => {
+                            e.currentTarget.style.color = '#2962FF';
+                          }}
+                          onMouseLeave={(e) => {
+                            e.currentTarget.style.color = isHovered ? themeColors.text : themeColors.subText;
+                          }}
+                        >
+                          <Settings size={15} />
+                        </button>
                       </div>
                     </div>
                   );

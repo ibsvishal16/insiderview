@@ -16,9 +16,19 @@
  *    ticks gated vs dispatched, and coalesced frames).
  */
 
+import { orderBookFormatCache } from './orderBookFormatCache';
+
+export type FramePacingPolicy = 'native' | '120fps' | '90fps' | '60fps' | 'adaptive';
+export type HardwarePerformanceProfile = 'low-resource' | 'balanced' | 'high-performance';
+
 export interface FrameLimiterMetrics {
   enabled: boolean;
+  policy: FramePacingPolicy;
+  hardwareProfile: HardwarePerformanceProfile;
   targetFps: number;
+  interactionActive: boolean;
+  duplicateRedrawsAvoided: number;
+  activePanelsCount: number;
   totalFramesDispatched: number;
   totalNativeTicks: number;
   totalGatedTicks: number;
@@ -40,14 +50,19 @@ type FrameCallback = (time: DOMHighResTimeStamp) => void;
 
 class RendererFrameCapController {
   private enabled: boolean = false;
+  private policy: FramePacingPolicy = 'native';
   private targetFps: number = 60;
   private minIntervalMs: number = 1000 / 60 - 0.7; // ~15.96ms for 60 FPS
+  private interactionActive: boolean = false;
+  private hardwareProfile: HardwarePerformanceProfile = 'balanced';
 
   private originalRaf: ((callback: FrameRequestCallback) => number) | null = null;
   private originalCaf: ((handle: number) => void) | null = null;
 
   private nextCallbackId: number = 1;
   private activeCallbacks: Map<number, FrameCallback> = new Map();
+  private namedChannelCallbacks: Map<string, { id: number; cb: FrameCallback }> = new Map();
+  private chartPanels: Map<string, { isActive: boolean; lastRenderTime: number }> = new Map();
   private pendingNativeRafId: number | null = null;
   private lastDispatchedTimestamp: number = -1;
 
@@ -56,6 +71,7 @@ class RendererFrameCapController {
   private totalNativeTicks: number = 0;
   private totalGatedTicks: number = 0;
   private totalCallbacksExecuted: number = 0;
+  private duplicateRedrawsAvoided: number = 0;
   private frameDeltas: number[] = [];
 
   // Latency tracking
@@ -68,6 +84,10 @@ class RendererFrameCapController {
     this.boundNativeTick = this.boundNativeTick.bind(this);
     this.handleRequestAnimationFrame = this.handleRequestAnimationFrame.bind(this);
     this.handleCancelAnimationFrame = this.handleCancelAnimationFrame.bind(this);
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      this.originalRaf = window.requestAnimationFrame.bind(window);
+      this.originalCaf = window.cancelAnimationFrame.bind(window);
+    }
   }
 
   /**
@@ -88,6 +108,13 @@ class RendererFrameCapController {
         this.setEnabled(Boolean(enabledOrFps));
       }
       return this.getMetrics();
+    };
+    (window as any).__setRendererFramePolicy = (policy: FramePacingPolicy, customFps?: number) => {
+      this.setPolicy(policy, customFps);
+      return this.getMetrics();
+    };
+    (window as any).__setInteractionActive = (active: boolean) => {
+      this.setInteractionActive(active);
     };
     (window as any).__getRendererFrameCapMetrics = () => this.getMetrics();
     (window as any).__resetRendererFrameCapMetrics = () => this.resetMetrics();
@@ -115,6 +142,164 @@ class RendererFrameCapController {
     }
   }
 
+  public cleanup(): void {
+    if (this.pendingNativeRafId !== null && this.originalCaf) {
+      this.originalCaf(this.pendingNativeRafId);
+      this.pendingNativeRafId = null;
+    }
+    this.activeCallbacks.clear();
+    this.namedChannelCallbacks.clear();
+    this.chartPanels.clear();
+    this.uninstall();
+    this.resetMetrics();
+    this.enabled = false;
+    this.policy = 'native';
+  }
+
+  /**
+   * Sets the adaptive frame pacing policy.
+   * - 'native': Dispatches at full native refresh rate (e.g. 120/144 Hz) with duplicate-redraw elimination.
+   * - '120fps': Caps at 120 FPS (~8.33ms).
+   * - '90fps': Caps at 90 FPS (~11.1ms).
+   * - '60fps': Caps at 60 FPS (~16.67ms).
+   * - 'adaptive': Selects policy dynamically based on screen refresh and hardware.
+   */
+  public setPolicy(policy: FramePacingPolicy, customFps?: number): void {
+    this.policy = policy;
+    if (policy === 'native') {
+      this.enabled = true;
+      this.targetFps = 120;
+      this.minIntervalMs = 0; // zero gating on native ticks
+    } else if (policy === '120fps') {
+      this.setEnabled(true, 120);
+    } else if (policy === '90fps') {
+      this.setEnabled(true, 90);
+    } else if (policy === '60fps') {
+      this.setEnabled(true, 60);
+    } else if (policy === 'adaptive') {
+      const fps = customFps && customFps > 0 ? customFps : 120;
+      this.setEnabled(true, fps);
+    }
+  }
+
+  public getPolicy(): FramePacingPolicy {
+    return this.policy;
+  }
+
+  /**
+   * Interactive bypass for user gestures (pan, zoom, drag).
+   * When active, callbacks dispatch immediately on the very next native vsync tick with 0 gating.
+   */
+  public setInteractionActive(active: boolean): void {
+    this.interactionActive = active;
+  }
+
+  public isInteractionActive(): boolean {
+    return this.interactionActive;
+  }
+
+  /**
+   * Multi-chart coordination: tracks panel active / focused state.
+   */
+  public registerChartPanel(chartId: string, isActive: boolean): void {
+    const existing = this.chartPanels.get(chartId);
+    this.chartPanels.set(chartId, {
+      isActive,
+      lastRenderTime: existing ? existing.lastRenderTime : 0,
+    });
+  }
+
+  public unregisterChartPanel(chartId: string): void {
+    this.chartPanels.delete(chartId);
+  }
+
+  public isChartPanelActive(chartId: string): boolean {
+    const panel = this.chartPanels.get(chartId);
+    return panel ? panel.isActive : true;
+  }
+
+  /**
+   * Sets the active hardware performance profile and synchronizes dependent caches.
+   */
+  public setHardwareProfile(profile: HardwarePerformanceProfile): void {
+    this.hardwareProfile = profile;
+    if (profile === 'low-resource') {
+      this.setPolicy('60fps');
+      orderBookFormatCache.setCapacity(512, 2048);
+    } else if (profile === 'balanced') {
+      this.setPolicy('adaptive');
+      orderBookFormatCache.setCapacity(1024, 4096);
+    } else if (profile === 'high-performance') {
+      this.setPolicy('native');
+      orderBookFormatCache.setCapacity(2048, 8192);
+    }
+  }
+
+  public getHardwareProfile(): HardwarePerformanceProfile {
+    return this.hardwareProfile;
+  }
+
+  /**
+   * Automatically detects the host machine's hardware capability using measured resources.
+   */
+  public detectOptimalProfile(): HardwarePerformanceProfile {
+    if (typeof navigator === 'undefined') return 'balanced';
+
+    const cores = navigator.hardwareConcurrency || 4;
+    const memGb = (navigator as any).deviceMemory || 8;
+
+    if (cores <= 4 || memGb <= 4) {
+      return 'low-resource';
+    }
+    if (cores >= 8 && memGb >= 8) {
+      return 'high-performance';
+    }
+    return 'balanced';
+  }
+
+  /**
+   * Schedules a coordinated overlay redraw for a specific chart panel.
+   * If the chart panel is inactive under low-resource profile, redraw is throttled to 30 FPS.
+   */
+  public scheduleChartOverlay(chartId: string, overlayType: string, callback: FrameCallback): number {
+    const channelId = `chart-${chartId}-${overlayType}`;
+    const isActive = this.isChartPanelActive(chartId);
+
+    if (!isActive && this.hardwareProfile === 'low-resource') {
+      const panel = this.chartPanels.get(chartId);
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (panel && now - panel.lastRenderTime < 33.3) {
+        this.duplicateRedrawsAvoided++;
+        return 0;
+      }
+      if (panel) panel.lastRenderTime = now;
+    }
+
+    return this.scheduleNamedFrame(channelId, callback);
+  }
+
+  /**
+   * Schedule a named frame callback with duplicate-redraw coalescing.
+   * If a callback is already pending for this channel within the same frame, it is coalesced.
+   */
+  public scheduleNamedFrame(channelId: string, callback: FrameCallback): number {
+    const existing = this.namedChannelCallbacks.get(channelId);
+    if (existing) {
+      this.duplicateRedrawsAvoided++;
+      existing.cb = callback;
+      return existing.id;
+    }
+
+    const channelEntry = { id: 0, cb: callback };
+    const id = this.handleRequestAnimationFrame((timestamp) => {
+      this.namedChannelCallbacks.delete(channelId);
+      channelEntry.cb(timestamp);
+    });
+    channelEntry.id = id;
+    this.namedChannelCallbacks.set(channelId, channelEntry);
+    return id;
+  }
+
   /**
    * Enables or disables the frame rate cap.
    * When disabled, callbacks run directly on native requestAnimationFrame without gating.
@@ -124,6 +309,9 @@ class RendererFrameCapController {
     if (enabled) {
       this.targetFps = Math.max(10, Math.min(240, targetFps));
       this.minIntervalMs = 1000 / this.targetFps - 0.7;
+      if (this.policy === 'native') {
+        this.policy = targetFps === 120 ? '120fps' : targetFps === 90 ? '90fps' : targetFps === 60 ? '60fps' : 'adaptive';
+      }
     } else {
       // When disabling, flush any pending callbacks immediately so zero updates are dropped
       if (this.pendingNativeRafId !== null && this.originalCaf) {
@@ -167,6 +355,7 @@ class RendererFrameCapController {
     this.pendingEventTimestamps = [];
     this.eventsReceivedCount = 0;
     this.eventsRenderedCount = 0;
+    this.namedChannelCallbacks.clear();
     this.lastDispatchedTimestamp = -1;
   }
 
@@ -206,7 +395,12 @@ class RendererFrameCapController {
 
     return {
       enabled: this.enabled,
+      policy: this.policy,
+      hardwareProfile: this.hardwareProfile,
       targetFps: this.targetFps,
+      interactionActive: this.interactionActive,
+      duplicateRedrawsAvoided: this.duplicateRedrawsAvoided,
+      activePanelsCount: Array.from(this.chartPanels.values()).filter((p) => p.isActive).length,
       totalFramesDispatched: this.totalFramesDispatched,
       totalNativeTicks: this.totalNativeTicks,
       totalGatedTicks: this.totalGatedTicks,
@@ -228,23 +422,35 @@ class RendererFrameCapController {
   // --- Internal rAF Interception Mechanism ---
 
   private handleRequestAnimationFrame(callback: FrameRequestCallback): number {
-    if (!this.enabled || !this.originalRaf) {
-      return this.originalRaf ? this.originalRaf(callback) : 0;
+    const nativeRaf =
+      this.originalRaf ??
+      (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame.bind(window)
+        : null);
+
+    if (!this.enabled || !nativeRaf) {
+      return nativeRaf ? nativeRaf(callback) : 0;
     }
 
     const id = this.nextCallbackId++;
     this.activeCallbacks.set(id, callback);
 
-    if (this.pendingNativeRafId === null && this.originalRaf) {
-      this.pendingNativeRafId = this.originalRaf(this.boundNativeTick);
+    if (this.pendingNativeRafId === null && nativeRaf) {
+      this.pendingNativeRafId = nativeRaf(this.boundNativeTick);
     }
 
     return id;
   }
 
   private handleCancelAnimationFrame(handle: number): void {
-    if (!this.enabled || !this.originalCaf) {
-      if (this.originalCaf) this.originalCaf(handle);
+    const nativeCaf =
+      this.originalCaf ??
+      (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function'
+        ? window.cancelAnimationFrame.bind(window)
+        : null);
+
+    if (!this.enabled || !nativeCaf) {
+      if (nativeCaf) nativeCaf(handle);
       return;
     }
 
@@ -264,10 +470,12 @@ class RendererFrameCapController {
       return;
     }
 
+    const isInteractive = this.interactionActive;
+    const isNativePolicy = this.policy === 'native';
     const elapsed = this.lastDispatchedTimestamp < 0 ? this.minIntervalMs : timestamp - this.lastDispatchedTimestamp;
 
-    if (elapsed >= this.minIntervalMs) {
-      // Target frame time reached: dispatch callbacks!
+    if (isInteractive || isNativePolicy || elapsed >= this.minIntervalMs) {
+      // Target frame time reached or interaction bypass: dispatch callbacks!
       if (this.lastDispatchedTimestamp > 0) {
         this.frameDeltas.push(elapsed);
         if (this.frameDeltas.length > 500) {

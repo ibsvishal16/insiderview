@@ -10,7 +10,20 @@ from app.market_data.exness.catalog import (
 )
 from app.market_data.exness.config import ExnessConfig
 from app.market_data.exness.discovery import ExnessInstrumentDiscovery
-from app.market_data.exness.live import ExnessLiveMarketData, ExnessLiveStatus
+from app.market_data.exness.limits import (
+    EndpointLimitsConfig,
+    ExnessAccountLimits,
+    ExnessLimitsService,
+    ExnessRateLimitError,
+    SharedTokenBucketRegistry,
+    TokenBucketConfig,
+)
+from app.market_data.exness.live import (
+    ExnessLiveMarketData,
+    ExnessLiveStatus,
+    ExnessQuoteOverflowEvent,
+    ExnessStaleTransitionEvent,
+)
 from app.market_data.exness.normalizer import (
     EXNESS_FOREX_SYMBOLS,
     EXNESS_PRODUCT_TYPE,
@@ -31,6 +44,8 @@ __all__ = [
     "EXNESS_PRODUCT_TYPE",
     "EXNESS_PROVIDER_ID",
     "EXNESS_VOLUME_UNAVAILABLE_UNIT",
+    "EndpointLimitsConfig",
+    "ExnessAccountLimits",
     "ExnessAuthState",
     "ExnessAuthStatus",
     "ExnessAuthenticationService",
@@ -39,9 +54,15 @@ __all__ = [
     "ExnessHistoricalBar",
     "ExnessHistoricalCandles",
     "ExnessInstrumentDiscovery",
+    "ExnessLimitsService",
     "ExnessLiveMarketData",
     "ExnessLiveStatus",
     "ExnessProvider",
+    "ExnessQuoteOverflowEvent",
+    "ExnessRateLimitError",
+    "SharedTokenBucketRegistry",
+    "TokenBucketConfig",
     "ExnessQuoteTick",
+    "ExnessStaleTransitionEvent",
     "FOREX_CAPABILITY_MATRIX",
 ]

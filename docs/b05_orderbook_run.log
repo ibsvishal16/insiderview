@@ -1,0 +1,1168 @@
+[2026-11-19T06:10:21.668Z] ================================================================
+[2026-11-19T06:10:21.670Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T06:10:21.670Z] ================================================================
+[2026-11-19T06:10:21.671Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T06:10:21.671Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T06:10:21.672Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T06:10:21.673Z] Spawning native Electron binary...
+[2026-11-19T06:10:21.683Z] Electron Main spawned with PID: 26920
+[2026-11-19T06:10:21.683Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T06:10:22.329Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T06:10:22.990Z] Discovered Process Tree: electron.exe:14108, electron.exe:20232, electron.exe:9508, python.exe:13056, python.exe:14168
+[2026-11-19T06:10:22.990Z] Waiting for application hydration...
+[2026-11-19T06:10:26.993Z] Activating OrderBook tab and expanding RightMarketDock...
+[2026-11-19T06:10:28.497Z] OrderBookPanel mounted in DOM: false
+[2026-11-19T06:10:28.498Z] Warning: OrderBookPanel not found via testid, checking alternative selectors...
+[2026-11-19T06:10:29.114Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T06:10:29.118Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T06:10:29.122Z] 
+[STREAMING] Beginning continuous 50x50 Level-2 OrderBook streaming at 25 Hz for 60 seconds...
+[2026-11-19T06:10:34.523Z] [5s] Updates=112 | Rendered Asks=0, Bids=0 | WS RAM=478.52 MB, CPU=0% | Event-to-Frame p50=0ms
+[2026-11-19T06:10:39.504Z] [10s] Updates=217 | Rendered Asks=0, Bids=0 | WS RAM=476.48 MB, CPU=1.06% | Event-to-Frame p50=0ms
+[2026-11-19T06:10:44.550Z] [15s] Updates=320 | Rendered Asks=0, Bids=0 | WS RAM=480.3 MB, CPU=0.94% | Event-to-Frame p50=0ms
+[2026-11-19T06:10:49.682Z] [21s] Updates=426 | Rendered Asks=0, Bids=0 | WS RAM=484.3 MB, CPU=1.08% | Event-to-Frame p50=0ms
+[2026-11-19T06:10:54.614Z] [25s] Updates=528 | Rendered Asks=0, Bids=0 | WS RAM=486.06 MB, CPU=0.92% | Event-to-Frame p50=0ms
+[2026-11-19T06:10:59.653Z] [31s] Updates=631 | Rendered Asks=0, Bids=0 | WS RAM=488.21 MB, CPU=0.85% | Event-to-Frame p50=0ms
+[2026-11-19T06:11:04.677Z] [36s] Updates=734 | Rendered Asks=0, Bids=0 | WS RAM=492.52 MB, CPU=0.68% | Event-to-Frame p50=0ms
+[2026-11-19T06:11:09.698Z] [41s] Updates=839 | Rendered Asks=0, Bids=0 | WS RAM=488.8 MB, CPU=1.01% | Event-to-Frame p50=0ms
+[2026-11-19T06:11:14.706Z] [46s] Updates=942 | Rendered Asks=0, Bids=0 | WS RAM=491.23 MB, CPU=0.96% | Event-to-Frame p50=0ms
+[2026-11-19T06:11:19.741Z] [51s] Updates=1047 | Rendered Asks=0, Bids=0 | WS RAM=494.95 MB, CPU=0.75% | Event-to-Frame p50=0ms
+[2026-11-19T06:15:15.174Z] ================================================================
+[2026-11-19T06:15:15.176Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T06:15:15.176Z] ================================================================
+[2026-11-19T06:15:15.177Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T06:15:15.177Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 15 seconds
+[2026-11-19T06:15:15.177Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T06:15:15.178Z] Spawning native Electron binary...
+[2026-11-19T06:15:15.192Z] Electron Main spawned with PID: 16440
+[2026-11-19T06:15:15.192Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T06:15:15.837Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T06:15:16.386Z] Discovered Process Tree: electron.exe:23848, electron.exe:23084, electron.exe:24340, python.exe:10876, python.exe:25952
+[2026-11-19T06:15:16.386Z] Waiting for application hydration...
+[2026-11-19T06:15:20.397Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T06:15:22.403Z] Mount status check: {"orderBookPanelMounted":false,"unsupportedPanelMounted":false,"dockCollapsed":"missing","rightDockTab":"unknown","selectedInstrumentId":"unknown"}
+[2026-11-19T06:15:22.403Z] Attempting manual click on right rail orderbook tab button...
+[2026-11-19T06:15:23.912Z] OrderBookPanel mounted after rail click: false
+[2026-11-19T06:15:24.517Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T06:15:24.519Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T06:15:24.520Z] 
+[STREAMING] Beginning continuous 50x50 Level-2 OrderBook streaming at 25 Hz for 15 seconds...
+[2026-11-19T06:15:29.892Z] [5s] Updates=112 | Rendered Asks=0, Bids=0 | WS RAM=473.56 MB, CPU=0% | Event-to-Frame p50=0ms
+[2026-11-19T06:15:34.972Z] [10s] Updates=216 | Rendered Asks=0, Bids=0 | WS RAM=476.17 MB, CPU=0.5% | Event-to-Frame p50=0ms
+[2026-11-19T06:15:39.531Z] 
+================================================================
+[2026-11-19T06:15:39.532Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS
+[2026-11-19T06:15:39.532Z] ================================================================
+[2026-11-19T06:15:39.532Z] Total Incoming Depth Updates:   316 (21.1 events/sec)
+[2026-11-19T06:15:39.532Z] Expected React State Updates:   ~150 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T06:15:39.532Z] Throttled Updates (By Design):  ~166 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T06:15:39.532Z] Event-to-Frame Latency:
+[2026-11-19T06:15:39.532Z]   Mean: 0 ms | p50: 0 ms | p95: 0 ms | p99: 0 ms | Max: 0 ms
+[2026-11-19T06:15:39.532Z] Active Chart Frame Rate:        Mean 120.1 FPS, 1% Low 117.6 FPS
+[2026-11-19T06:15:39.532Z] Inversion Errors Detected:      0
+[2026-11-19T06:15:39.532Z] Data Corruption Count:          0
+[2026-11-19T06:15:39.532Z] 
+[STALE TEST] Pausing depth stream for 3.5 seconds to test stale handling...
+[2026-11-19T06:15:43.035Z] Post-pause Header Status: UNKNOWN
+[2026-11-19T06:15:43.037Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T06:15:43.136Z] Electron binary terminated cleanly.
+[2026-11-19T06:16:13.864Z] ================================================================
+[2026-11-19T06:16:13.866Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T06:16:13.866Z] ================================================================
+[2026-11-19T06:16:13.867Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T06:16:13.867Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 15 seconds
+[2026-11-19T06:16:13.867Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T06:16:13.868Z] Spawning native Electron binary...
+[2026-11-19T06:16:13.877Z] Electron Main spawned with PID: 24800
+[2026-11-19T06:16:13.877Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T06:16:14.523Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T06:16:15.036Z] Discovered Process Tree: electron.exe:17260, electron.exe:9872, electron.exe:26032, python.exe:25656, python.exe:11328
+[2026-11-19T06:16:15.038Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T06:16:17.458Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T06:16:18.541Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T06:16:20.554Z] Mount status check: {"orderBookPanelMounted":true,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"orderbook","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T06:16:21.163Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T06:16:21.165Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T06:16:21.166Z] 
+[STREAMING] Beginning continuous 50x50 Level-2 OrderBook streaming at 25 Hz for 15 seconds...
+[2026-11-19T06:16:26.529Z] [5s] Updates=110 | Rendered Asks=50, Bids=50 | WS RAM=642.6 MB, CPU=0% | Event-to-Frame p50=0ms
+[2026-11-19T06:16:31.558Z] [10s] Updates=213 | Rendered Asks=50, Bids=50 | WS RAM=636.4 MB, CPU=2.35% | Event-to-Frame p50=0ms
+[2026-11-19T06:16:36.179Z] 
+================================================================
+[2026-11-19T06:16:36.179Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS
+[2026-11-19T06:16:36.179Z] ================================================================
+[2026-11-19T06:16:36.179Z] Total Incoming Depth Updates:   313 (20.9 events/sec)
+[2026-11-19T06:16:36.180Z] Expected React State Updates:   ~150 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T06:16:36.180Z] Throttled Updates (By Design):  ~163 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T06:16:36.180Z] Event-to-Frame Latency:
+[2026-11-19T06:16:36.180Z]   Mean: 0 ms | p50: 0 ms | p95: 0 ms | p99: 0 ms | Max: 0 ms
+[2026-11-19T06:16:36.180Z] Active Chart Frame Rate:        Mean 119.2 FPS, 1% Low 114.9 FPS
+[2026-11-19T06:16:36.180Z] Inversion Errors Detected:      0
+[2026-11-19T06:16:36.180Z] Data Corruption Count:          0
+[2026-11-19T06:16:36.181Z] 
+[STALE TEST] Pausing depth stream for 3.5 seconds to test stale handling...
+[2026-11-19T06:16:39.690Z] Post-pause Header Status: BTCUSDTCOINDCXLIVE50
+[2026-11-19T06:16:39.694Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T06:16:39.788Z] Electron binary terminated cleanly.
+[2026-11-19T06:17:22.677Z] ================================================================
+[2026-11-19T06:17:22.678Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T06:17:22.679Z] ================================================================
+[2026-11-19T06:17:22.680Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T06:17:22.680Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 15 seconds
+[2026-11-19T06:17:22.680Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T06:17:22.681Z] Spawning native Electron binary...
+[2026-11-19T06:17:22.691Z] Electron Main spawned with PID: 18668
+[2026-11-19T06:17:22.691Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T06:17:23.339Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T06:17:23.850Z] Discovered Process Tree: electron.exe:16100, electron.exe:26844, electron.exe:23336, python.exe:27364, python.exe:6544
+[2026-11-19T06:17:23.852Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T06:17:26.279Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T06:17:27.123Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T06:17:29.145Z] Mount status check: {"orderBookPanelMounted":true,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"orderbook","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T06:17:29.750Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T06:17:29.753Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T06:17:29.755Z] 
+[STREAMING] Beginning continuous 50x50 Level-2 OrderBook streaming at 25 Hz for 15 seconds...
+[2026-11-19T06:17:35.120Z] [5s] Updates=110 | Rendered Asks=50, Bids=50 | WS RAM=627.77 MB, CPU=0% | Event-to-Frame p50=4.7ms
+[2026-11-19T06:17:40.123Z] [10s] Updates=213 | Rendered Asks=50, Bids=50 | WS RAM=633.12 MB, CPU=2.74% | Event-to-Frame p50=4.7ms
+[2026-11-19T06:17:44.765Z] 
+================================================================
+[2026-11-19T06:17:44.766Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS
+[2026-11-19T06:17:44.766Z] ================================================================
+[2026-11-19T06:17:44.766Z] Total Incoming Depth Updates:   315 (21.0 events/sec)
+[2026-11-19T06:17:44.766Z] Expected React State Updates:   ~150 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T06:17:44.766Z] Throttled Updates (By Design):  ~165 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T06:17:44.766Z] Event-to-Frame Latency:
+[2026-11-19T06:17:44.766Z]   Mean: 4.37 ms | p50: 4.6 ms | p95: 7.8 ms | p99: 8.7 ms | Max: 15.4 ms
+[2026-11-19T06:17:44.766Z] Active Chart Frame Rate:        Mean 119.5 FPS, 1% Low 116.3 FPS
+[2026-11-19T06:17:44.766Z] Inversion Errors Detected:      0
+[2026-11-19T06:17:44.766Z] Data Corruption Count:          0
+[2026-11-19T06:17:44.766Z] 
+[STALE TEST] Pausing depth stream for 3.5 seconds to test stale handling...
+[2026-11-19T06:17:48.269Z] Post-pause Header Status: BTCUSDTCOINDCXLIVE50
+[2026-11-19T06:17:48.270Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T06:17:48.350Z] Electron binary terminated cleanly.
+[2026-11-19T06:17:57.795Z] ================================================================
+[2026-11-19T06:17:57.797Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T06:17:57.797Z] ================================================================
+[2026-11-19T06:17:57.798Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T06:17:57.798Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T06:17:57.798Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T06:17:57.799Z] Spawning native Electron binary...
+[2026-11-19T06:17:57.809Z] Electron Main spawned with PID: 12000
+[2026-11-19T06:17:57.809Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T06:17:58.459Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T06:17:58.969Z] Discovered Process Tree: electron.exe:4760, electron.exe:25684, electron.exe:18004, python.exe:14368, python.exe:21836
+[2026-11-19T06:17:58.971Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T06:18:01.397Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T06:18:02.230Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T06:18:04.238Z] Mount status check: {"orderBookPanelMounted":false,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"watchlist","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T06:18:04.239Z] Attempting manual click on right rail orderbook tab button...
+[2026-11-19T06:18:05.746Z] OrderBookPanel mounted after rail click: true
+[2026-11-19T06:18:06.352Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T06:18:06.354Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T06:18:06.355Z] 
+[STREAMING] Beginning continuous 50x50 Level-2 OrderBook streaming at 25 Hz for 60 seconds...
+[2026-11-19T06:18:11.760Z] [5s] Updates=112 | Rendered Asks=50, Bids=50 | WS RAM=630.06 MB, CPU=0% | Event-to-Frame p50=5.5ms
+[2026-11-19T06:18:16.707Z] [10s] Updates=214 | Rendered Asks=50, Bids=50 | WS RAM=652.54 MB, CPU=3.12% | Event-to-Frame p50=4.8ms
+[2026-11-19T06:18:21.773Z] [15s] Updates=317 | Rendered Asks=50, Bids=50 | WS RAM=656.66 MB, CPU=1.75% | Event-to-Frame p50=4.6ms
+[2026-11-19T06:18:26.778Z] [20s] Updates=421 | Rendered Asks=50, Bids=50 | WS RAM=679.59 MB, CPU=2.27% | Event-to-Frame p50=4.7ms
+[2026-11-19T06:18:31.829Z] [25s] Updates=525 | Rendered Asks=50, Bids=50 | WS RAM=688.9 MB, CPU=2.34% | Event-to-Frame p50=4.8ms
+[2026-11-19T06:18:36.829Z] [30s] Updates=625 | Rendered Asks=50, Bids=50 | WS RAM=693.06 MB, CPU=2.54% | Event-to-Frame p50=4.8ms
+[2026-11-19T06:18:41.848Z] [35s] Updates=729 | Rendered Asks=50, Bids=50 | WS RAM=693.7 MB, CPU=2.36% | Event-to-Frame p50=4.8ms
+[2026-11-19T06:18:46.927Z] [41s] Updates=835 | Rendered Asks=50, Bids=50 | WS RAM=688.94 MB, CPU=2.37% | Event-to-Frame p50=5.1ms
+[2026-11-19T06:18:51.976Z] [46s] Updates=939 | Rendered Asks=50, Bids=50 | WS RAM=720.57 MB, CPU=2.84% | Event-to-Frame p50=5.1ms
+[2026-11-19T06:18:56.949Z] [51s] Updates=1042 | Rendered Asks=50, Bids=50 | WS RAM=722.35 MB, CPU=1.96% | Event-to-Frame p50=5.2ms
+[2026-11-19T06:19:01.976Z] [56s] Updates=1146 | Rendered Asks=50, Bids=50 | WS RAM=710.52 MB, CPU=2.98% | Event-to-Frame p50=5.1ms
+[2026-11-19T06:19:06.391Z] 
+================================================================
+[2026-11-19T06:19:06.392Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS
+[2026-11-19T06:19:06.392Z] ================================================================
+[2026-11-19T06:19:06.392Z] Total Incoming Depth Updates:   1244 (20.7 events/sec)
+[2026-11-19T06:19:06.392Z] Expected React State Updates:   ~600 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T06:19:06.392Z] Throttled Updates (By Design):  ~644 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T06:19:06.392Z] Event-to-Frame Latency:
+[2026-11-19T06:19:06.393Z]   Mean: 4.55 ms | p50: 5.2 ms | p95: 7.8 ms | p99: 8.8 ms | Max: 21.7 ms
+[2026-11-19T06:19:06.393Z] Active Chart Frame Rate:        Mean 119.2 FPS, 1% Low 114.9 FPS
+[2026-11-19T06:19:06.393Z] Inversion Errors Detected:      0
+[2026-11-19T06:19:06.393Z] Data Corruption Count:          0
+[2026-11-19T06:19:06.393Z] 
+[STALE TEST] Pausing depth stream for 3.5 seconds to test stale handling...
+[2026-11-19T06:19:09.900Z] Post-pause Header Status: BTCUSDTCOINDCXLIVE50
+[2026-11-19T06:19:09.901Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T06:19:09.996Z] Electron binary terminated cleanly.
+[2026-11-19T06:22:52.032Z] ================================================================
+[2026-11-19T06:22:52.034Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T06:22:52.034Z] ================================================================
+[2026-11-19T06:22:52.035Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T06:22:52.035Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T06:22:52.035Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T06:22:52.036Z] Spawning native Electron binary...
+[2026-11-19T06:22:52.045Z] Electron Main spawned with PID: 16760
+[2026-11-19T06:22:52.045Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T06:22:52.689Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T06:22:53.227Z] Discovered Process Tree: electron.exe:15608, electron.exe:23612, electron.exe:21776, python.exe:2256, python.exe:25368
+[2026-11-19T06:22:53.229Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T06:22:55.641Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T06:22:56.778Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T06:22:58.792Z] Mount status check: {"orderBookPanelMounted":true,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"orderbook","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T06:22:59.398Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T06:22:59.400Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T06:22:59.402Z] 
+[STREAMING] Beginning continuous 50x50 Level-2 OrderBook streaming at 25 Hz for 60 seconds...
+[2026-11-19T06:23:04.841Z] [5s] Updates=110 | Rendered Asks=50, Bids=50 | WS RAM=615.21 MB, CPU=0% | Event-to-Frame p50=5.2ms
+[2026-11-19T06:23:09.807Z] [10s] Updates=211 | Rendered Asks=50, Bids=50 | WS RAM=630.64 MB, CPU=2.46% | Event-to-Frame p50=5.4ms
+[2026-11-19T06:23:14.863Z] [15s] Updates=315 | Rendered Asks=50, Bids=50 | WS RAM=643.71 MB, CPU=2.46% | Event-to-Frame p50=5.2ms
+[2026-11-19T06:23:19.854Z] [20s] Updates=419 | Rendered Asks=50, Bids=50 | WS RAM=661.89 MB, CPU=2.72% | Event-to-Frame p50=5.1ms
+[2026-11-19T06:23:24.887Z] [25s] Updates=524 | Rendered Asks=50, Bids=50 | WS RAM=681.54 MB, CPU=3.09% | Event-to-Frame p50=5.2ms
+[2026-11-19T06:23:29.904Z] [31s] Updates=628 | Rendered Asks=50, Bids=50 | WS RAM=685.16 MB, CPU=2.32% | Event-to-Frame p50=5.2ms
+[2026-11-19T06:23:34.939Z] [36s] Updates=732 | Rendered Asks=50, Bids=50 | WS RAM=693.58 MB, CPU=2.2% | Event-to-Frame p50=5.1ms
+[2026-11-19T06:23:39.968Z] [41s] Updates=835 | Rendered Asks=50, Bids=50 | WS RAM=699.82 MB, CPU=2.27% | Event-to-Frame p50=5.2ms
+[2026-11-19T06:23:45.005Z] [46s] Updates=939 | Rendered Asks=50, Bids=50 | WS RAM=700.4 MB, CPU=2.49% | Event-to-Frame p50=5.1ms
+[2026-11-19T06:23:50.032Z] [51s] Updates=1044 | Rendered Asks=50, Bids=50 | WS RAM=702.66 MB, CPU=2.22% | Event-to-Frame p50=5.2ms
+[2026-11-19T06:23:55.092Z] [56s] Updates=1150 | Rendered Asks=50, Bids=50 | WS RAM=699.67 MB, CPU=2.38% | Event-to-Frame p50=5.2ms
+[2026-11-19T06:23:59.424Z] 
+================================================================
+[2026-11-19T06:23:59.424Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS
+[2026-11-19T06:23:59.424Z] ================================================================
+[2026-11-19T06:23:59.424Z] Total Incoming Depth Updates:   1245 (20.8 events/sec)
+[2026-11-19T06:23:59.424Z] Expected React State Updates:   ~600 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T06:23:59.424Z] Throttled Updates (By Design):  ~645 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T06:23:59.425Z] Event-to-Frame Latency:
+[2026-11-19T06:23:59.425Z]   Mean: 4.47 ms | p50: 5.1 ms | p95: 7.8 ms | p99: 8.5 ms | Max: 15.3 ms
+[2026-11-19T06:23:59.425Z] Active Chart Frame Rate:        Mean 119.5 FPS, 1% Low 116.3 FPS
+[2026-11-19T06:23:59.425Z] Inversion Errors Detected:      0
+[2026-11-19T06:23:59.425Z] Data Corruption Count:          0
+[2026-11-19T06:23:59.425Z] 
+[STALE TEST] Pausing depth stream for 3.5 seconds to test stale handling...
+[2026-11-19T06:24:02.930Z] Post-pause Header Status: BTCUSDTCOINDCXLIVE50
+[2026-11-19T06:24:02.932Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T06:24:03.060Z] Electron binary terminated cleanly.
+[2026-11-19T06:47:29.241Z] ================================================================
+[2026-11-19T06:47:29.243Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T06:47:29.244Z] ================================================================
+[2026-11-19T06:47:29.245Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T06:47:29.245Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 15 seconds
+[2026-11-19T06:47:29.245Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T06:47:29.246Z] Spawning native Electron binary...
+[2026-11-19T06:47:29.260Z] Electron Main spawned with PID: 9008
+[2026-11-19T06:47:29.260Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T06:47:29.923Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T06:47:30.446Z] Discovered Process Tree: electron.exe:18684, electron.exe:15092, electron.exe:14224, python.exe:9668, python.exe:6600
+[2026-11-19T06:47:30.448Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T06:47:32.884Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T06:47:33.727Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T06:47:35.745Z] Mount status check: {"orderBookPanelMounted":false,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"watchlist","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T06:47:35.745Z] Attempting manual click on right rail orderbook tab button...
+[2026-11-19T06:47:37.257Z] OrderBookPanel mounted after rail click: true
+[2026-11-19T06:47:37.873Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T06:47:37.875Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T06:47:37.876Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T06:47:37.877Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 15 seconds (Target: 1,500 events)...
+[2026-11-19T06:47:43.343Z] [5s] Dispatched=137 | Rendered Asks=50, Bids=50 | Status= | WS RAM=648.02 MB, CPU=0%
+[2026-11-19T06:47:48.692Z] [10s] Dispatched=271 | Rendered Asks=50, Bids=50 | Status= | WS RAM=651.83 MB, CPU=2.59%
+[2026-11-19T06:47:53.069Z] [15s] Dispatched=375 | Rendered Asks=50, Bids=50 | Status= | WS RAM=658.75 MB, CPU=2.34%
+[2026-11-19T06:47:54.402Z] [16s] Dispatched=375 | Rendered Asks=50, Bids=50 | Status= | WS RAM=659.72 MB, CPU=3.51%
+[2026-11-19T06:47:54.402Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T06:47:54.406Z] 
+================================================================
+[2026-11-19T06:47:54.406Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (VERIFIED 25 Hz)
+[2026-11-19T06:47:54.406Z] ================================================================
+[2026-11-19T06:47:54.407Z] Total Events Attempted:         375
+[2026-11-19T06:47:54.407Z] Total Events Dispatched:        375
+[2026-11-19T06:47:54.407Z] Active Streaming Duration:      15000.7 ms (15.00 s)
+[2026-11-19T06:47:54.407Z] Achieved Streaming Rate:        25 Hz (Target: 25.0 Hz)
+[2026-11-19T06:47:54.407Z] Missed Scheduling Intervals:    1
+[2026-11-19T06:47:54.407Z] Expected React State Updates:   ~150 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T06:47:54.407Z] Throttled Updates (By Design):  ~225 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T06:47:54.407Z] Event-to-Frame Latency:
+[2026-11-19T06:47:54.407Z]   Mean: 3.58 ms | p50: 2.3 ms | p95: 8.4 ms | p99: 8.9 ms | Max: 10.4 ms
+[2026-11-19T06:47:54.408Z] Active Chart Frame Rate:        Mean 119.2 FPS, 1% Low 114.9 FPS
+[2026-11-19T06:47:54.408Z] Inversion Errors Detected:      0
+[2026-11-19T06:47:54.408Z] Data Corruption Count:          0
+[2026-11-19T06:47:54.408Z] 
+================================================================
+[2026-11-19T06:47:54.408Z]  RUNNING WS-5 AUTOMATED LIVE UI STALE & RECOVERY SUITE
+[2026-11-19T06:47:54.408Z] ================================================================
+[2026-11-19T06:47:54.408Z] [TEST A] Pausing stream for 3.5 seconds to verify UI inactivity watchdog...
+[2026-11-19T06:47:57.910Z] [TEST A RESULT] Inactivity Status: MISSING (Expected: STALE) -> FAIL
+[2026-11-19T06:47:57.911Z] [TEST B] Injecting sequence gap depth update...
+[2026-11-19T06:47:58.118Z] [TEST B RESULT] Gap Status: MISSING (Expected: STALE) -> FAIL
+[2026-11-19T06:47:58.119Z] [TEST C] Injecting replacement recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T06:47:58.326Z] [TEST C RESULT] Recovery Status: MISSING (Expected: LIVE), Ladder Bid: 68000.005.000005.00000 -> FAIL
+[2026-11-19T06:47:58.327Z] B05 Benchmark failed: totalEventsDispatched is not defined
+ReferenceError: totalEventsDispatched is not defined
+    at main (file:///E:/Insiderview-Desktop/scripts/benchmark_b05_production_orderbook.mjs:775:9)
+[2026-11-19T06:50:11.940Z] ================================================================
+[2026-11-19T06:50:11.941Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T06:50:11.942Z] ================================================================
+[2026-11-19T06:50:11.942Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T06:50:11.942Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T06:50:11.943Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T06:50:11.943Z] Spawning native Electron binary...
+[2026-11-19T06:50:11.953Z] Electron Main spawned with PID: 26956
+[2026-11-19T06:50:11.953Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T06:50:12.602Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T06:50:13.130Z] Discovered Process Tree: electron.exe:15300, electron.exe:11748, electron.exe:22196, python.exe:25808, python.exe:27024
+[2026-11-19T06:50:13.132Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T06:50:15.571Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T06:50:16.903Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T06:50:18.922Z] Mount status check: {"orderBookPanelMounted":false,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"watchlist","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T06:50:18.923Z] Attempting manual click on right rail orderbook tab button...
+[2026-11-19T06:50:20.431Z] OrderBookPanel mounted after rail click: true
+[2026-11-19T06:50:21.036Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T06:50:21.052Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T06:50:21.055Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T06:50:21.056Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: 1,500 events)...
+[2026-11-19T06:50:26.677Z] [5s] Dispatched=141 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=636.99 MB, CPU=0%
+[2026-11-19T06:50:31.057Z] [10s] Dispatched=250 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=630.95 MB, CPU=2.81%
+[2026-11-19T06:50:36.421Z] [15s] Dispatched=384 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=641.09 MB, CPU=2.88%
+[2026-11-19T06:50:41.781Z] [20s] Dispatched=519 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=671.69 MB, CPU=2.45%
+[2026-11-19T06:50:46.162Z] [25s] Dispatched=628 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=672.92 MB, CPU=3.3%
+[2026-11-19T06:50:51.553Z] [30s] Dispatched=763 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=672.99 MB, CPU=2.78%
+[2026-11-19T06:50:55.938Z] [35s] Dispatched=873 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=679.36 MB, CPU=2.38%
+[2026-11-19T06:51:01.297Z] [40s] Dispatched=1006 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=682.56 MB, CPU=2.73%
+[2026-11-19T06:51:06.673Z] [45s] Dispatched=1141 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=683.42 MB, CPU=2.75%
+[2026-11-19T06:51:11.062Z] [50s] Dispatched=1251 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=685.94 MB, CPU=2.59%
+[2026-11-19T06:51:16.473Z] [55s] Dispatched=1386 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=674.27 MB, CPU=2.28%
+[2026-11-19T06:51:21.870Z] [60s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=679.98 MB, CPU=2.18%
+[2026-11-19T06:51:21.870Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T06:51:21.882Z] 
+================================================================
+[2026-11-19T06:51:21.882Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (VERIFIED 25 Hz)
+[2026-11-19T06:51:21.882Z] ================================================================
+[2026-11-19T06:51:21.882Z] Total Events Attempted:         1500
+[2026-11-19T06:51:21.882Z] Total Events Dispatched:        1500
+[2026-11-19T06:51:21.882Z] Active Streaming Duration:      60002.5 ms (60.00 s)
+[2026-11-19T06:51:21.882Z] Achieved Streaming Rate:        25 Hz (Target: 25.0 Hz)
+[2026-11-19T06:51:21.883Z] Missed Scheduling Intervals:    10
+[2026-11-19T06:51:21.883Z] Expected React State Updates:   ~600 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T06:51:21.883Z] Throttled Updates (By Design):  ~900 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T06:51:21.883Z] Event-to-Frame Latency:
+[2026-11-19T06:51:21.883Z]   Mean: 3.52 ms | p50: 2.2 ms | p95: 8.4 ms | p99: 8.9 ms | Max: 21 ms
+[2026-11-19T06:51:21.883Z] Active Chart Frame Rate:        Mean 118.9 FPS, 1% Low 113.6 FPS
+[2026-11-19T06:51:21.883Z] Inversion Errors Detected:      0
+[2026-11-19T06:51:21.883Z] Data Corruption Count:          0
+[2026-11-19T06:51:21.883Z] 
+================================================================
+[2026-11-19T06:51:21.883Z]  RUNNING WS-5 AUTOMATED LIVE UI STALE & RECOVERY SUITE
+[2026-11-19T06:51:21.883Z] ================================================================
+[2026-11-19T06:51:21.883Z] [TEST A] Pausing stream for 3.5 seconds to verify UI inactivity watchdog...
+[2026-11-19T06:51:25.387Z] [TEST A RESULT] Inactivity Status: LIVE (Expected: STALE) -> FAIL
+[2026-11-19T06:51:25.388Z] [TEST B] Injecting sequence gap depth update...
+[2026-11-19T06:51:25.597Z] [TEST B RESULT] Gap Status: STALE (Expected: STALE) -> PASS
+[2026-11-19T06:51:25.598Z] [TEST C] Injecting replacement recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T06:51:25.812Z] [TEST C RESULT] Recovery Status: LIVE (Expected: LIVE), Ladder Bid: 63520.527.693777.69377 -> FAIL
+[2026-11-19T06:51:25.814Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T06:51:25.816Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T06:51:25.916Z] Electron binary terminated cleanly.
+[2026-11-19T06:57:02.460Z] ================================================================
+[2026-11-19T06:57:02.461Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T06:57:02.462Z] ================================================================
+[2026-11-19T06:57:02.463Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T06:57:02.463Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T06:57:02.463Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T06:57:02.463Z] Spawning native Electron binary...
+[2026-11-19T06:57:02.473Z] Electron Main spawned with PID: 23488
+[2026-11-19T06:57:02.473Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T06:57:03.122Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T06:57:03.713Z] Discovered Process Tree: electron.exe:22408, electron.exe:11948, electron.exe:18040, python.exe:26332, python.exe:14444
+[2026-11-19T06:57:03.715Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T06:57:06.144Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T06:57:07.244Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T06:57:09.263Z] Mount status check: {"orderBookPanelMounted":false,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"watchlist","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T06:57:09.263Z] Attempting manual click on right rail orderbook tab button...
+[2026-11-19T06:57:10.770Z] OrderBookPanel mounted after rail click: true
+[2026-11-19T06:57:11.385Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T06:57:11.388Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T06:57:11.389Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T06:57:11.390Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: 1,500 events)...
+[2026-11-19T06:57:16.855Z] [5s] Dispatched=137 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=668.83 MB, CPU=0%
+[2026-11-19T06:57:22.285Z] [10s] Dispatched=273 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=651.7 MB, CPU=3.2%
+[2026-11-19T06:57:26.688Z] [15s] Dispatched=383 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=649.53 MB, CPU=2.41%
+[2026-11-19T06:57:32.112Z] [20s] Dispatched=518 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=664.89 MB, CPU=2.82%
+[2026-11-19T06:57:36.511Z] [25s] Dispatched=628 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=682.95 MB, CPU=2.64%
+[2026-11-19T06:57:41.928Z] [30s] Dispatched=764 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=682.56 MB, CPU=2.65%
+[2026-11-19T06:57:46.340Z] [35s] Dispatched=874 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=685.59 MB, CPU=3.09%
+[2026-11-19T06:57:51.721Z] [40s] Dispatched=1008 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=686.54 MB, CPU=2.55%
+[2026-11-19T06:57:57.127Z] [45s] Dispatched=1144 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=692.57 MB, CPU=2.74%
+[2026-11-19T06:58:01.521Z] [50s] Dispatched=1254 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=695.44 MB, CPU=3.04%
+[2026-11-19T06:58:06.915Z] [55s] Dispatched=1388 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=684.12 MB, CPU=2.94%
+[2026-11-19T06:58:11.319Z] [60s] Dispatched=1498 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=684.13 MB, CPU=2.46%
+[2026-11-19T06:58:12.665Z] [61s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=683.77 MB, CPU=2.24%
+[2026-11-19T06:58:12.665Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T06:58:12.675Z] 
+================================================================
+[2026-11-19T06:58:12.676Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (VERIFIED 25 Hz)
+[2026-11-19T06:58:12.676Z] ================================================================
+[2026-11-19T06:58:12.676Z] Total Events Attempted:         1500
+[2026-11-19T06:58:12.676Z] Total Events Dispatched:        1500
+[2026-11-19T06:58:12.676Z] Active Streaming Duration:      60000.1 ms (60.00 s)
+[2026-11-19T06:58:12.676Z] Achieved Streaming Rate:        25 Hz (Target: 25.0 Hz)
+[2026-11-19T06:58:12.676Z] Missed Scheduling Intervals:    25
+[2026-11-19T06:58:12.676Z] Expected React State Updates:   ~600 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T06:58:12.676Z] Throttled Updates (By Design):  ~900 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T06:58:12.676Z] Event-to-Frame Latency:
+[2026-11-19T06:58:12.676Z]   Mean: 3.94 ms | p50: 2.8 ms | p95: 8.4 ms | p99: 9.2 ms | Max: 23.5 ms
+[2026-11-19T06:58:12.677Z] Active Chart Frame Rate:        Mean 118.3 FPS, 1% Low 114.9 FPS
+[2026-11-19T06:58:12.677Z] Inversion Errors Detected:      0
+[2026-11-19T06:58:12.677Z] Data Corruption Count:          0
+[2026-11-19T06:58:12.677Z] 
+================================================================
+[2026-11-19T06:58:12.677Z]  RUNNING WS-5 AUTOMATED LIVE UI STALE & RECOVERY SUITE
+[2026-11-19T06:58:12.677Z] ================================================================
+[2026-11-19T06:58:12.677Z] [TEST A] Pausing stream for 3.6 seconds to verify UI inactivity watchdog...
+[2026-11-19T06:58:16.282Z] [TEST A RESULT] Inactivity Status: LIVE (Expected: STALE) -> FAIL
+[2026-11-19T06:58:16.283Z] [TEST B] Injecting sequence gap depth update...
+[2026-11-19T06:58:16.639Z] [TEST B RESULT] Gap Status: STALE (Expected: STALE) -> PASS
+[2026-11-19T06:58:16.639Z] [TEST C] Injecting replacement recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T06:58:16.997Z] [TEST C RESULT] Recovery Status: LIVE (Expected: LIVE), Ladder Bid: 63669.740.986440.98644 -> FAIL
+[2026-11-19T06:58:16.999Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T06:58:17.000Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T06:58:17.115Z] Electron binary terminated cleanly.
+[2026-11-19T07:04:46.473Z] ================================================================
+[2026-11-19T07:04:46.475Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T07:04:46.475Z] ================================================================
+[2026-11-19T07:04:46.476Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T07:04:46.476Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 15 seconds
+[2026-11-19T07:04:46.477Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T07:04:46.477Z] Spawning native Electron binary...
+[2026-11-19T07:04:46.486Z] Electron Main spawned with PID: 20092
+[2026-11-19T07:04:46.487Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T07:04:47.131Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T07:04:47.645Z] Discovered Process Tree: electron.exe:8292, electron.exe:2832, electron.exe:3636, python.exe:12840, python.exe:5384
+[2026-11-19T07:04:47.647Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T07:04:50.064Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T07:04:50.901Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T07:04:52.909Z] Mount status check: {"orderBookPanelMounted":false,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"watchlist","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T07:04:52.909Z] Attempting manual click on right rail orderbook tab button...
+[2026-11-19T07:04:54.421Z] OrderBookPanel mounted after rail click: true
+[2026-11-19T07:04:55.023Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T07:04:55.026Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T07:04:55.026Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T07:04:55.027Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 15 seconds (Target: 1,500 events)...
+[2026-11-19T07:05:00.564Z] [5s] Dispatched=139 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=650.05 MB, CPU=0%
+[2026-11-19T07:05:04.921Z] [10s] Dispatched=248 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=638.06 MB, CPU=2.21%
+[2026-11-19T07:05:10.355Z] [15s] Dispatched=375 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=651.25 MB, CPU=3.36%
+[2026-11-19T07:05:11.729Z] [16s] Dispatched=375 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=665.23 MB, CPU=3.92%
+[2026-11-19T07:05:11.730Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T07:05:11.737Z] 
+================================================================
+[2026-11-19T07:05:11.737Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (VERIFIED 25 Hz)
+[2026-11-19T07:05:11.737Z] ================================================================
+[2026-11-19T07:05:11.737Z] Total Events Attempted:         375
+[2026-11-19T07:05:11.737Z] Total Events Dispatched:        375
+[2026-11-19T07:05:11.737Z] Active Streaming Duration:      15000.3 ms (15.00 s)
+[2026-11-19T07:05:11.738Z] Achieved Streaming Rate:        25 Hz (Target: 25.0 Hz)
+[2026-11-19T07:05:11.738Z] Missed Scheduling Intervals:    7
+[2026-11-19T07:05:11.738Z] Expected React State Updates:   ~150 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T07:05:11.738Z] Throttled Updates (By Design):  ~225 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T07:05:11.738Z] Event-to-Frame Latency:
+[2026-11-19T07:05:11.738Z]   Mean: 3.63 ms | p50: 2.3 ms | p95: 8.3 ms | p99: 8.7 ms | Max: 9.3 ms
+[2026-11-19T07:05:11.738Z] Active Chart Frame Rate:        Mean 117.8 FPS, 1% Low 60.2 FPS
+[2026-11-19T07:05:11.738Z] Inversion Errors Detected:      0
+[2026-11-19T07:05:11.738Z] Data Corruption Count:          0
+[2026-11-19T07:05:11.738Z] 
+================================================================
+[2026-11-19T07:05:11.738Z]  RUNNING WS-5 AUTOMATED LIVE UI STALE & RECOVERY SUITE
+[2026-11-19T07:05:11.739Z] ================================================================
+[2026-11-19T07:05:11.739Z] [TEST A] Pausing stream for 3.6 seconds to verify UI inactivity watchdog...
+[2026-11-19T07:05:15.345Z] [TEST A DIAGNOSTIC] Watchdog state: {"lastWs":1795071914765,"now":1795071915319,"diff":554,"targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T07:05:15.346Z] [TEST A RESULT] Inactivity Status: LIVE (Expected: STALE) -> FAIL
+[2026-11-19T07:05:15.346Z] [TEST B] Injecting sequence gap depth update...
+[2026-11-19T07:05:15.709Z] [TEST B RESULT] Gap Status: STALE (Expected: STALE) -> PASS
+[2026-11-19T07:05:15.710Z] [TEST C] Injecting replacement recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T07:05:16.083Z] [TEST C DIAGNOSTIC] State: {"watchdog":{"lastWs":1795071915802,"now":1795071915919,"diff":117,"targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"},"badge":"LIVE","bid0":"63777.313.422093.42209","bid0Html":"<div data-testid=\"orderbook-bid-row-0\" style=\"position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 3px 12px; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px;\"><div style=\"position: absolute; top: 0px; bottom: 0px; right: 0px; width: 22%; background: rgba(8, 153, 129, 0.12); pointer-events: none;\"></div><span style=\"color: rgb(8, 153, 129); font-weight: 500; z-index: 1;\">63777.31</span><span style=\"text-align: right; color: rgb(209, 212, 220); z-index: 1;\">3.42209</span><span style=\"text-align: right; color: rgb(120, 123, 134); z-index: 1;\">3.42209</span></div>","bidsContainerHtml":"<div data-testid=\"orderbook-bid-row-0\" style=\"position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 3px 12px; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px;\"><div style=\"position: absolute; top: 0px; bottom: 0px; right: 0px; width: 22%; background: rgba(8, 153, 129, 0.12); pointer-events: none;\"></div><span style=\"color: rgb(8, 153, 129); font-weight: 500; z-index: 1;\">63777.31</span><span style=\"text-align: right; color: rgb(209, 212, 220); z-index: 1;\">3.42209</span><span style=\"text-align: right; color: rgb(120, 123, 134); z-index: 1;\">3.42209</span></div>"}
+[2026-11-19T07:05:16.083Z] [TEST C RESULT] Recovery Status: LIVE (Expected: LIVE), Ladder Bid: 63777.313.422093.42209 -> FAIL
+[2026-11-19T07:05:16.086Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T07:05:16.087Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T07:05:16.169Z] Electron binary terminated cleanly.
+[2026-11-19T07:07:46.592Z] ================================================================
+[2026-11-19T07:07:46.594Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T07:07:46.594Z] ================================================================
+[2026-11-19T07:07:46.595Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T07:07:46.595Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 15 seconds
+[2026-11-19T07:07:46.595Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T07:07:46.596Z] Spawning native Electron binary...
+[2026-11-19T07:07:46.605Z] Electron Main spawned with PID: 2744
+[2026-11-19T07:07:46.606Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T07:07:47.249Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T07:07:47.752Z] Discovered Process Tree: electron.exe:16592, electron.exe:25376, electron.exe:14340, python.exe:23148, python.exe:18528
+[2026-11-19T07:07:47.754Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T07:07:50.180Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T07:07:51.108Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTC_BENCH, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T07:07:53.127Z] Mount status check: {"orderBookPanelMounted":false,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"watchlist","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T07:07:53.127Z] Attempting manual click on right rail orderbook tab button...
+[2026-11-19T07:07:54.635Z] OrderBookPanel mounted after rail click: true
+[2026-11-19T07:07:55.241Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T07:07:55.244Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T07:07:55.245Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T07:07:55.247Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 15 seconds (Target: 1,500 events)...
+[2026-11-19T07:08:00.719Z] [5s] Dispatched=137 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=606.75 MB, CPU=0%
+[2026-11-19T07:08:05.143Z] [10s] Dispatched=248 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=587.96 MB, CPU=2.64%
+[2026-11-19T07:08:10.556Z] [15s] Dispatched=375 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=590.39 MB, CPU=2.52%
+[2026-11-19T07:08:11.889Z] [16s] Dispatched=375 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=591.1 MB, CPU=1.03%
+[2026-11-19T07:08:11.889Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T07:08:11.894Z] 
+================================================================
+[2026-11-19T07:08:11.895Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (VERIFIED 25 Hz)
+[2026-11-19T07:08:11.895Z] ================================================================
+[2026-11-19T07:08:11.895Z] Total Events Attempted:         375
+[2026-11-19T07:08:11.895Z] Total Events Dispatched:        375
+[2026-11-19T07:08:11.895Z] Active Streaming Duration:      15001.2 ms (15.00 s)
+[2026-11-19T07:08:11.895Z] Achieved Streaming Rate:        25 Hz (Target: 25.0 Hz)
+[2026-11-19T07:08:11.895Z] Missed Scheduling Intervals:    3
+[2026-11-19T07:08:11.896Z] Expected React State Updates:   ~150 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T07:08:11.896Z] Throttled Updates (By Design):  ~225 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T07:08:11.896Z] Event-to-Frame Latency:
+[2026-11-19T07:08:11.896Z]   Mean: 4.34 ms | p50: 4 ms | p95: 8.3 ms | p99: 8.8 ms | Max: 10.2 ms
+[2026-11-19T07:08:11.896Z] Active Chart Frame Rate:        Mean 119.2 FPS, 1% Low 116.3 FPS
+[2026-11-19T07:08:11.896Z] Inversion Errors Detected:      0
+[2026-11-19T07:08:11.896Z] Data Corruption Count:          0
+[2026-11-19T07:08:11.896Z] 
+================================================================
+[2026-11-19T07:08:11.896Z]  RUNNING WS-5 AUTOMATED LIVE UI STALE & RECOVERY SUITE
+[2026-11-19T07:08:11.897Z] ================================================================
+[2026-11-19T07:08:11.897Z] [TEST A] Pausing stream for 3.6 seconds to verify UI inactivity watchdog...
+[2026-11-19T07:08:15.499Z] [TEST A DIAGNOSTIC] Watchdog state: {"lastWs":1795072094682,"now":1795072095335,"diff":653,"targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T07:08:15.501Z] [TEST A RESULT] Inactivity Status: LIVE (Expected: STALE) -> FAIL
+[2026-11-19T07:08:15.501Z] [TEST B] Injecting sequence gap depth update...
+[2026-11-19T07:08:15.857Z] [TEST B RESULT] Gap Status: LIVE (Expected: STALE) -> FAIL
+[2026-11-19T07:08:15.858Z] [TEST C] Injecting replacement recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T07:08:16.217Z] [TEST C DIAGNOSTIC] State: {"watchdog":{"lastWs":1795072095857,"now":1795072096147,"diff":290,"targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"},"badge":"LIVE","bid0":"63861.000.230980.23098","bid0Html":"<div data-testid=\"orderbook-bid-row-0\" style=\"position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 3px 12px; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px;\"><div style=\"position: absolute; top: 0px; bottom: 0px; right: 0px; width: 1%; background: rgba(8, 153, 129, 0.12); pointer-events: none;\"></div><span style=\"color: rgb(8, 153, 129); font-weight: 500; z-index: 1;\">63861.00</span><span style=\"text-align: right; color: rgb(209, 212, 220); z-index: 1;\">0.23098</span><span style=\"text-align: right; color: rgb(120, 123, 134); z-index: 1;\">0.23098</span></div>","bidsContainerHtml":"<div data-testid=\"orderbook-bid-row-0\" style=\"position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 3px 12px; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px;\"><div style=\"position: absolute; top: 0px; bottom: 0px; right: 0px; width: 1%; background: rgba(8, 153, 129, 0.12); pointer-events: none;\"></div><span style=\"color: rgb(8, 153, 129); font-weight: 500; z-index: 1;\">63861.00</span><span style=\"text-align: right; color: rgb(209, 212, 220); z-index: 1;\">0.23098</span><span style=\"text-align: right; color: rgb(120, 123, 134); z-index: 1;\">0.23098</span></div>"}
+[2026-11-19T07:08:16.218Z] [TEST C RESULT] Recovery Status: LIVE (Expected: LIVE), Ladder Bid: 63861.000.230980.23098 -> FAIL
+[2026-11-19T07:08:16.220Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T07:08:16.221Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T07:08:16.310Z] Electron binary terminated cleanly.
+[2026-11-19T07:09:38.492Z] ================================================================
+[2026-11-19T07:09:38.494Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T07:09:38.494Z] ================================================================
+[2026-11-19T07:09:38.495Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T07:09:38.495Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 15 seconds
+[2026-11-19T07:09:38.495Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T07:09:38.496Z] Spawning native Electron binary...
+[2026-11-19T07:09:38.505Z] Electron Main spawned with PID: 12452
+[2026-11-19T07:09:38.505Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T07:09:39.149Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T07:09:39.670Z] Discovered Process Tree: electron.exe:23320, electron.exe:15128, electron.exe:23840, python.exe:11256, python.exe:8212
+[2026-11-19T07:09:39.672Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T07:09:42.115Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T07:09:43.262Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T07:09:45.280Z] Mount status check: {"orderBookPanelMounted":false,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"watchlist","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T07:09:45.280Z] Attempting manual click on right rail orderbook tab button...
+[2026-11-19T07:09:46.791Z] OrderBookPanel mounted after rail click: true
+[2026-11-19T07:09:47.397Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T07:09:47.400Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T07:09:47.401Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T07:09:47.402Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 15 seconds (Target: 1,500 events)...
+[2026-11-19T07:09:52.794Z] [5s] Dispatched=135 | Rendered Asks=50, Bids=50 | Status=STALE | WS RAM=593.49 MB, CPU=0%
+[2026-11-19T07:09:58.174Z] [10s] Dispatched=270 | Rendered Asks=50, Bids=50 | Status=STALE | WS RAM=578.15 MB, CPU=1.31%
+[2026-11-19T07:10:02.547Z] [15s] Dispatched=375 | Rendered Asks=50, Bids=50 | Status=STALE | WS RAM=577 MB, CPU=0.95%
+[2026-11-19T07:10:03.898Z] [16s] Dispatched=375 | Rendered Asks=50, Bids=50 | Status=STALE | WS RAM=577.08 MB, CPU=0.87%
+[2026-11-19T07:10:03.899Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T07:10:03.909Z] 
+================================================================
+[2026-11-19T07:10:03.909Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (VERIFIED 25 Hz)
+[2026-11-19T07:10:03.909Z] ================================================================
+[2026-11-19T07:10:03.910Z] Total Events Attempted:         375
+[2026-11-19T07:10:03.910Z] Total Events Dispatched:        375
+[2026-11-19T07:10:03.910Z] Active Streaming Duration:      14999.7 ms (15.00 s)
+[2026-11-19T07:10:03.910Z] Achieved Streaming Rate:        25 Hz (Target: 25.0 Hz)
+[2026-11-19T07:10:03.910Z] Missed Scheduling Intervals:    0
+[2026-11-19T07:10:03.910Z] Expected React State Updates:   ~150 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T07:10:03.910Z] Throttled Updates (By Design):  ~225 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T07:10:03.910Z] Event-to-Frame Latency:
+[2026-11-19T07:10:03.911Z]   Mean: 4.7 ms | p50: 4.3 ms | p95: 8.4 ms | p99: 8.8 ms | Max: 9.9 ms
+[2026-11-19T07:10:03.911Z] Active Chart Frame Rate:        Mean 120.1 FPS, 1% Low 116.3 FPS
+[2026-11-19T07:10:03.911Z] Inversion Errors Detected:      0
+[2026-11-19T07:10:03.911Z] Data Corruption Count:          0
+[2026-11-19T07:10:03.911Z] 
+================================================================
+[2026-11-19T07:10:03.911Z]  RUNNING WS-5 AUTOMATED LIVE UI STALE & RECOVERY SUITE
+[2026-11-19T07:10:03.911Z] ================================================================
+[2026-11-19T07:10:03.911Z] [TEST A] Pausing stream for 3.6 seconds to verify UI inactivity watchdog...
+[2026-11-19T07:10:07.521Z] [TEST A DIAGNOSTIC] Watchdog state: {"lastWs":1795072186728,"now":1795072207496,"diff":20768,"targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T07:10:07.522Z] [TEST A RESULT] Inactivity Status: STALE (Expected: STALE) -> PASS
+[2026-11-19T07:10:07.523Z] [TEST B] Injecting sequence gap depth update...
+[2026-11-19T07:10:07.877Z] [TEST B RESULT] Gap Status: STALE (Expected: STALE) -> PASS
+[2026-11-19T07:10:07.878Z] [TEST C] Injecting replacement recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T07:10:08.236Z] [TEST C DIAGNOSTIC] State: {"watchdog":{"lastWs":1795072186728,"now":1795072208094,"diff":21366,"targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"},"badge":"STALE","bid0":"63754.890.240330.24033","bid0Html":"<div data-testid=\"orderbook-bid-row-0\" style=\"position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 3px 12px; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px;\"><div style=\"position: absolute; top: 0px; bottom: 0px; right: 0px; width: 1%; background: rgba(8, 153, 129, 0.12); pointer-events: none;\"></div><span style=\"color: rgb(8, 153, 129); font-weight: 500; z-index: 1;\">63754.89</span><span style=\"text-align: right; color: rgb(209, 212, 220); z-index: 1;\">0.24033</span><span style=\"text-align: right; color: rgb(120, 123, 134); z-index: 1;\">0.24033</span></div>","bidsContainerHtml":"<div data-testid=\"orderbook-bid-row-0\" style=\"position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 3px 12px; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px;\"><div style=\"position: absolute; top: 0px; bottom: 0px; right: 0px; width: 1%; background: rgba(8, 153, 129, 0.12); pointer-events: none;\"></div><span style=\"color: rgb(8, 153, 129); font-weight: 500; z-index: 1;\">63754.89</span><span style=\"text-align: right; color: rgb(209, 212, 220); z-index: 1;\">0.24033</span><span style=\"text-align: right; color: rgb(120, 123, 134); z-index: 1;\">0.24033</span></div>"}
+[2026-11-19T07:10:08.237Z] [TEST C RESULT] Recovery Status: STALE (Expected: LIVE), Ladder Bid: 63754.890.240330.24033 -> FAIL
+[2026-11-19T07:10:08.238Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T07:10:08.239Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T07:10:08.353Z] Electron binary terminated cleanly.
+[2026-11-19T07:11:10.622Z] ================================================================
+[2026-11-19T07:11:10.623Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T07:11:10.624Z] ================================================================
+[2026-11-19T07:11:10.625Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T07:11:10.625Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 15 seconds
+[2026-11-19T07:11:10.625Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T07:11:10.626Z] Spawning native Electron binary...
+[2026-11-19T07:11:10.635Z] Electron Main spawned with PID: 21076
+[2026-11-19T07:11:10.636Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T07:11:11.279Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T07:11:11.861Z] Discovered Process Tree: electron.exe:9516, electron.exe:27348, electron.exe:24676, python.exe:13108, python.exe:16300
+[2026-11-19T07:11:11.864Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T07:11:14.289Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T07:11:15.146Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T07:11:17.172Z] Mount status check: {"orderBookPanelMounted":false,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"watchlist","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T07:11:17.173Z] Attempting manual click on right rail orderbook tab button...
+[2026-11-19T07:11:18.684Z] OrderBookPanel mounted after rail click: true
+[2026-11-19T07:11:19.290Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T07:11:19.296Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T07:11:19.297Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T07:11:19.298Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 15 seconds (Target: 1,500 events)...
+[2026-11-19T07:11:24.720Z] [5s] Dispatched=136 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=662.18 MB, CPU=0%
+[2026-11-19T07:11:29.156Z] [10s] Dispatched=247 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=661.4 MB, CPU=2.72%
+[2026-11-19T07:11:34.658Z] [15s] Dispatched=375 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=687.1 MB, CPU=3.91%
+[2026-11-19T07:11:34.658Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T07:11:34.663Z] 
+================================================================
+[2026-11-19T07:11:34.663Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (VERIFIED 25 Hz)
+[2026-11-19T07:11:34.663Z] ================================================================
+[2026-11-19T07:11:34.663Z] Total Events Attempted:         375
+[2026-11-19T07:11:34.663Z] Total Events Dispatched:        375
+[2026-11-19T07:11:34.663Z] Active Streaming Duration:      15006.6 ms (15.01 s)
+[2026-11-19T07:11:34.663Z] Achieved Streaming Rate:        24.99 Hz (Target: 25.0 Hz)
+[2026-11-19T07:11:34.663Z] Missed Scheduling Intervals:    26
+[2026-11-19T07:11:34.664Z] Expected React State Updates:   ~150 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T07:11:34.664Z] Throttled Updates (By Design):  ~225 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T07:11:34.664Z] Event-to-Frame Latency:
+[2026-11-19T07:11:34.664Z]   Mean: 4.25 ms | p50: 2.4 ms | p95: 8.5 ms | p99: 25.9 ms | Max: 91.7 ms
+[2026-11-19T07:11:34.664Z] Active Chart Frame Rate:        Mean 112.9 FPS, 1% Low 40 FPS
+[2026-11-19T07:11:34.664Z] Inversion Errors Detected:      0
+[2026-11-19T07:11:34.664Z] Data Corruption Count:          0
+[2026-11-19T07:11:34.665Z] 
+================================================================
+[2026-11-19T07:11:34.665Z]  RUNNING WS-5 AUTOMATED LIVE UI STALE & RECOVERY SUITE
+[2026-11-19T07:11:34.665Z] ================================================================
+[2026-11-19T07:11:34.665Z] [TEST A] Pausing stream for 3.6 seconds to verify UI inactivity watchdog...
+[2026-11-19T07:11:38.272Z] [TEST A DIAGNOSTIC] Watchdog state: {"lastWs":1795072294268,"now":1795072298182,"diff":3914,"targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T07:11:38.275Z] [TEST A RESULT] Inactivity Status: STALE (Expected: STALE) -> PASS
+[2026-11-19T07:11:38.276Z] [TEST B] Injecting sequence gap depth update...
+[2026-11-19T07:11:38.636Z] [TEST B RESULT] Gap Status: STALE (Expected: STALE) -> PASS
+[2026-11-19T07:11:38.636Z] [TEST C] Injecting replacement recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T07:11:39.092Z] [TEST C DIAGNOSTIC] State: {"watchdog":{"lastWs":1795072298642,"now":1795072299093,"diff":451,"targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"},"badge":"LIVE","bid0":"68000.005.000005.00000","bid0Html":"<div data-testid=\"orderbook-bid-row-0\" style=\"position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 3px 12px; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px;\"><div style=\"position: absolute; top: 0px; bottom: 0px; right: 0px; width: 100%; background: rgba(8, 153, 129, 0.12); pointer-events: none;\"></div><span style=\"color: rgb(8, 153, 129); font-weight: 500; z-index: 1;\">68000.00</span><span style=\"text-align: right; color: rgb(209, 212, 220); z-index: 1;\">5.00000</span><span style=\"text-align: right; color: rgb(120, 123, 134); z-index: 1;\">5.00000</span></div>","bidsContainerHtml":"<div data-testid=\"orderbook-bid-row-0\" style=\"position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 3px 12px; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px;\"><div style=\"position: absolute; top: 0px; bottom: 0px; right: 0px; width: 100%; background: rgba(8, 153, 129, 0.12); pointer-events: none;\"></div><span style=\"color: rgb(8, 153, 129); font-weight: 500; z-index: 1;\">68000.00</span><span style=\"text-align: right; color: rgb(209, 212, 220); z-index: 1;\">5.00000</span><span style=\"text-align: right; color: rgb(120, 123, 134); z-index: 1;\">5.00000</span></div>"}
+[2026-11-19T07:11:39.093Z] [TEST C RESULT] Recovery Status: LIVE (Expected: LIVE), Ladder Bid: 68000.005.000005.00000 -> PASS
+[2026-11-19T07:11:39.094Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T07:11:39.095Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T07:11:39.188Z] Electron binary terminated cleanly.
+[2026-11-19T07:11:50.552Z] ================================================================
+[2026-11-19T07:11:50.554Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK
+[2026-11-19T07:11:50.554Z] ================================================================
+[2026-11-19T07:11:50.555Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 cores), 15.73 GB RAM
+[2026-11-19T07:11:50.555Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T07:11:50.555Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T07:11:50.556Z] Spawning native Electron binary...
+[2026-11-19T07:11:50.565Z] Electron Main spawned with PID: 13792
+[2026-11-19T07:11:50.565Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T07:11:51.205Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T07:11:51.703Z] Discovered Process Tree: electron.exe:24988, electron.exe:23524, electron.exe:12712, python.exe:22476, python.exe:27064
+[2026-11-19T07:11:51.705Z] Auth screen detected. Completing registration to access workspace...
+[2026-11-19T07:11:54.140Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T07:11:56.224Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T07:11:58.239Z] Mount status check: {"orderBookPanelMounted":false,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"watchlist","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T07:11:58.239Z] Attempting manual click on right rail orderbook tab button...
+[2026-11-19T07:11:59.748Z] OrderBookPanel mounted after rail click: true
+[2026-11-19T07:12:00.363Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T07:12:00.365Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T07:12:00.366Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T07:12:00.368Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: 1,500 events)...
+[2026-11-19T07:12:05.784Z] [5s] Dispatched=136 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=666.15 MB, CPU=0%
+[2026-11-19T07:12:11.165Z] [10s] Dispatched=270 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=665.7 MB, CPU=2.57%
+[2026-11-19T07:12:15.522Z] [15s] Dispatched=379 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=672.7 MB, CPU=3.16%
+[2026-11-19T07:12:20.963Z] [20s] Dispatched=515 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=688.19 MB, CPU=2.95%
+[2026-11-19T07:12:25.333Z] [25s] Dispatched=625 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=683.56 MB, CPU=3.06%
+[2026-11-19T07:12:30.721Z] [30s] Dispatched=759 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=691.71 MB, CPU=3.28%
+[2026-11-19T07:12:36.110Z] [35s] Dispatched=894 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=693.86 MB, CPU=2.99%
+[2026-11-19T07:12:40.529Z] [40s] Dispatched=1005 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=701.23 MB, CPU=4.2%
+[2026-11-19T07:12:45.915Z] [45s] Dispatched=1139 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=697.39 MB, CPU=3.04%
+[2026-11-19T07:12:50.300Z] [50s] Dispatched=1249 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=701.93 MB, CPU=2.41%
+[2026-11-19T07:12:55.685Z] [55s] Dispatched=1383 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=690.8 MB, CPU=2.84%
+[2026-11-19T07:13:01.056Z] [60s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=LIVE | WS RAM=688.79 MB, CPU=2.02%
+[2026-11-19T07:13:01.056Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T07:13:01.066Z] 
+================================================================
+[2026-11-19T07:13:01.067Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (VERIFIED 25 Hz)
+[2026-11-19T07:13:01.067Z] ================================================================
+[2026-11-19T07:13:01.067Z] Total Events Attempted:         1500
+[2026-11-19T07:13:01.067Z] Total Events Dispatched:        1500
+[2026-11-19T07:13:01.067Z] Active Streaming Duration:      59999.9 ms (60.00 s)
+[2026-11-19T07:13:01.067Z] Achieved Streaming Rate:        25 Hz (Target: 25.0 Hz)
+[2026-11-19T07:13:01.067Z] Missed Scheduling Intervals:    31
+[2026-11-19T07:13:01.067Z] Expected React State Updates:   ~600 (Throttled to 100ms / 10 Hz by OrderBookPanel design)
+[2026-11-19T07:13:01.068Z] Throttled Updates (By Design):  ~900 (Coalesced to protect Chromium 60fps render budget)
+[2026-11-19T07:13:01.068Z] Event-to-Frame Latency:
+[2026-11-19T07:13:01.068Z]   Mean: 3.51 ms | p50: 2.2 ms | p95: 8.3 ms | p99: 9 ms | Max: 60.9 ms
+[2026-11-19T07:13:01.068Z] Active Chart Frame Rate:        Mean 117.8 FPS, 1% Low 114.9 FPS
+[2026-11-19T07:13:01.068Z] Inversion Errors Detected:      0
+[2026-11-19T07:13:01.068Z] Data Corruption Count:          0
+[2026-11-19T07:13:01.068Z] 
+================================================================
+[2026-11-19T07:13:01.068Z]  RUNNING WS-5 AUTOMATED LIVE UI STALE & RECOVERY SUITE
+[2026-11-19T07:13:01.068Z] ================================================================
+[2026-11-19T07:13:01.068Z] [TEST A] Pausing stream for 3.6 seconds to verify UI inactivity watchdog...
+[2026-11-19T07:13:04.673Z] [TEST A DIAGNOSTIC] Watchdog state: {"lastWs":1795072380342,"now":1795072384653,"diff":4311,"targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T07:13:04.675Z] [TEST A RESULT] Inactivity Status: STALE (Expected: STALE) -> PASS
+[2026-11-19T07:13:04.676Z] [TEST B] Injecting sequence gap depth update...
+[2026-11-19T07:13:05.031Z] [TEST B RESULT] Gap Status: STALE (Expected: STALE) -> PASS
+[2026-11-19T07:13:05.031Z] [TEST C] Injecting replacement recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T07:13:05.390Z] [TEST C DIAGNOSTIC] State: {"watchdog":{"lastWs":1795072385033,"now":1795072385254,"diff":221,"targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"},"badge":"LIVE","bid0":"68000.005.000005.00000","bid0Html":"<div data-testid=\"orderbook-bid-row-0\" style=\"position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 3px 12px; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px;\"><div style=\"position: absolute; top: 0px; bottom: 0px; right: 0px; width: 100%; background: rgba(8, 153, 129, 0.12); pointer-events: none;\"></div><span style=\"color: rgb(8, 153, 129); font-weight: 500; z-index: 1;\">68000.00</span><span style=\"text-align: right; color: rgb(209, 212, 220); z-index: 1;\">5.00000</span><span style=\"text-align: right; color: rgb(120, 123, 134); z-index: 1;\">5.00000</span></div>","bidsContainerHtml":"<div data-testid=\"orderbook-bid-row-0\" style=\"position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 3px 12px; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 16px;\"><div style=\"position: absolute; top: 0px; bottom: 0px; right: 0px; width: 100%; background: rgba(8, 153, 129, 0.12); pointer-events: none;\"></div><span style=\"color: rgb(8, 153, 129); font-weight: 500; z-index: 1;\">68000.00</span><span style=\"text-align: right; color: rgb(209, 212, 220); z-index: 1;\">5.00000</span><span style=\"text-align: right; color: rgb(120, 123, 134); z-index: 1;\">5.00000</span></div>"}
+[2026-11-19T07:13:05.391Z] [TEST C RESULT] Recovery Status: LIVE (Expected: LIVE), Ladder Bid: 68000.005.000005.00000 -> PASS
+[2026-11-19T07:13:05.396Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T07:13:05.397Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T07:13:05.487Z] Electron binary terminated cleanly.
+[2026-11-19T08:08:23.513Z] ================================================================
+[2026-11-19T08:08:23.514Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK (REV 6)
+[2026-11-19T08:08:23.514Z] ================================================================
+[2026-11-19T08:08:23.515Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 logical cores), 15.73 GB RAM
+[2026-11-19T08:08:23.515Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T08:08:23.515Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T08:08:23.516Z] Spawning native Electron binary...
+[2026-11-19T08:08:23.990Z] Electron Main spawned with PID: 436
+[2026-11-19T08:08:23.991Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T08:08:24.645Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T08:08:25.562Z] Discovered Initial Process Tree: PIDs [436]
+[2026-11-19T08:08:25.564Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T08:08:30.651Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T08:08:32.665Z] Mount status check: {"orderBookPanelMounted":true,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"orderbook","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T08:08:33.268Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T08:08:33.270Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T08:08:33.272Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T08:08:33.274Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: 1,500 events)...
+[2026-11-19T08:08:39.317Z] [5s] Dispatched=151 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.53 MB, Tree CPU=0% (Norm: 0%)
+[2026-11-19T08:08:45.316Z] [10s] Dispatched=301 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.53 MB, Tree CPU=2.34% (Norm: 0.15%)
+[2026-11-19T08:08:51.313Z] [15s] Dispatched=451 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.87 MB, Tree CPU=1.56% (Norm: 0.1%)
+[2026-11-19T08:08:57.309Z] [20s] Dispatched=601 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.87 MB, Tree CPU=1.82% (Norm: 0.11%)
+[2026-11-19T08:09:03.255Z] [25s] Dispatched=750 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.96 MB, Tree CPU=0.26% (Norm: 0.02%)
+[2026-11-19T08:09:09.699Z] [30s] Dispatched=911 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.96 MB, Tree CPU=1.7% (Norm: 0.11%)
+[2026-11-19T08:09:15.818Z] [35s] Dispatched=1064 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.32 MB, Tree CPU=1.79% (Norm: 0.11%)
+[2026-11-19T08:09:21.818Z] [40s] Dispatched=1214 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.32 MB, Tree CPU=1.82% (Norm: 0.11%)
+[2026-11-19T08:09:27.761Z] [45s] Dispatched=1362 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.32 MB, Tree CPU=2.1% (Norm: 0.13%)
+[2026-11-19T08:09:33.814Z] [50s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.32 MB, Tree CPU=0.77% (Norm: 0.05%)
+[2026-11-19T08:09:39.767Z] [55s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=STALE | Peak WS RAM=120.32 MB, Tree CPU=0.79% (Norm: 0.05%)
+[2026-11-19T08:09:45.749Z] [60s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=STALE | Peak WS RAM=120.32 MB, Tree CPU=0.78% (Norm: 0.05%)
+[2026-11-19T08:09:45.750Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T08:09:45.765Z] 
+================================================================
+[2026-11-19T08:09:45.766Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (REV 6)
+[2026-11-19T08:09:45.766Z] ================================================================
+[2026-11-19T08:09:45.766Z] Total Events Attempted:         1500
+[2026-11-19T08:09:45.766Z] Total Events Dispatched:        1500
+[2026-11-19T08:09:45.766Z] Active Stream Duration:         60000.1 ms
+[2026-11-19T08:09:45.766Z] First-to-Last Dispatch Span:    59967.2 ms
+[2026-11-19T08:09:45.766Z] Achieved Effective Rate:        25 Hz (Target: 25 Hz)
+[2026-11-19T08:09:45.766Z] Missed Scheduling Slots:        29 (Target: <= 35)
+[2026-11-19T08:09:45.766Z] Max Consecutive Misses:         3 (Target: <= 2)
+[2026-11-19T08:09:45.766Z] Longest Dispatch Gap:           97.5 ms (Target: <= 100 ms)
+[2026-11-19T08:09:45.766Z] Jitter p50 / p95 / p99 / Max:   1.8 / 10.3 / 27.7 / 63.8 ms
+[2026-11-19T08:09:45.766Z] UI Event-to-rAF Latency p95:    8.4 ms (Budget: <= 12.0 ms)
+[2026-11-19T08:09:45.767Z] Active Chart Rendering FPS:     119.25 FPS (1% Low: 60.24096385542697 FPS)
+[2026-11-19T08:09:45.767Z] Peak Sampled WS RAM:            120.32 MB (Budget: <= 1100 MB)
+[2026-11-19T08:09:45.768Z] 
+================================================================
+[2026-11-19T08:09:45.768Z]  EXECUTING POST-STREAM INTEGRATION SCENARIOS A–H
+[2026-11-19T08:09:45.768Z] ================================================================
+[2026-11-19T08:09:45.768Z] [SCENARIO A RESULT] Baseline Stream Synchronization: -> PASS
+[2026-11-19T08:09:45.768Z] [SCENARIO B] Injecting out-of-order delta (seq = 999 < 1000)...
+[2026-11-19T08:09:46.135Z] [SCENARIO B RESULT] Out-of-Order Rejection: Ladder Bid=50000.001.000001.00000 -> FAIL
+[2026-11-19T08:09:46.135Z] [SCENARIO D] Testing 3.0s feed silence inactivity watchdog...
+[2026-11-19T08:09:49.543Z] [SCENARIO D DIAGNOSTIC] Watchdog state: {"lastWs":1795075785769,"now":1795075789472,"diff":3703,"orderbookStatus":"STALE","targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T08:09:49.544Z] [SCENARIO D EVENTS] Events recorded: [{"fromStatus":"SYNCHRONIZED","toStatus":"STALE","transitionTimestampMs":71989.29999999702,"elapsedSinceLastWs":3081},{"fromStatus":"SYNCHRONIZED","toStatus":"STALE","transitionTimestampMs":84532.40000000596,"elapsedSinceLastWs":3102}]
+[2026-11-19T08:09:49.546Z] [SCENARIO D RESULT] Inactivity Watchdog: Status=STALE, Elapsed=3081ms -> PASS
+[2026-11-19T08:09:49.546Z] [SCENARIO E] Injecting valid recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T08:09:49.905Z] [SCENARIO E RESULT] Recovery Snapshot: Badge=LIVE, Bid=68000.005.000005.00000 -> PASS
+[2026-11-19T08:09:49.906Z] [SCENARIO F] Injecting subsequent valid deltas (seq = 100001, 100002)...
+[2026-11-19T08:09:50.264Z] [SCENARIO F RESULT] Subsequent Deltas: Badge=LIVE, Bid=68000.506.000006.00000 -> PASS
+[2026-11-19T08:09:50.264Z] [SCENARIO C] Injecting sequence gap update (seq = 99999)...
+[2026-11-19T08:09:50.630Z] [SCENARIO C RESULT] Sequence Gap Detection: Status=STALE -> PASS
+[2026-11-19T08:09:50.630Z] [SCENARIO G] Injecting crossed recovery snapshot (bestBid = 68500 >= bestAsk = 68000)...
+[2026-11-19T08:09:50.985Z] [SCENARIO G RESULT] Crossed Book Rejection: Status=STALE -> PASS
+[2026-11-19T08:09:50.985Z] [SCENARIO H] Testing client stream interruption and snapshot recovery...
+[2026-11-19T08:09:51.698Z] [SCENARIO H RESULT] Disconnect / Recovery: Badge=LIVE, Bid=68100.0010.0000010.00000 -> PASS
+[2026-11-19T08:09:51.702Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T08:09:51.702Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T08:09:51.703Z] Electron binary terminated cleanly.
+[2026-11-19T08:14:05.515Z] ================================================================
+[2026-11-19T08:14:05.517Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK (REV 6)
+[2026-11-19T08:14:05.517Z] ================================================================
+[2026-11-19T08:14:05.518Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 logical cores), 15.73 GB RAM
+[2026-11-19T08:14:05.518Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T08:14:05.518Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T08:14:05.518Z] Spawning native Electron binary...
+[2026-11-19T08:14:05.529Z] Electron Main spawned with PID: 14484
+[2026-11-19T08:14:05.530Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T08:14:06.199Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T08:14:06.899Z] Discovered Initial Process Tree: PIDs [14484]
+[2026-11-19T08:14:06.900Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T08:14:11.047Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T08:14:13.106Z] Mount status check: {"orderBookPanelMounted":true,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"orderbook","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T08:14:13.732Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T08:14:13.736Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T08:14:13.738Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T08:14:13.740Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: 1,500 events)...
+[2026-11-19T08:14:19.952Z] [5s] Dispatched=156 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.36 MB, Tree CPU=0% (Norm: 0%)
+[2026-11-19T08:14:26.755Z] [10s] Dispatched=326 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.96 MB, Tree CPU=1.61% (Norm: 0.1%)
+[2026-11-19T08:14:32.139Z] [15s] Dispatched=460 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.61 MB, Tree CPU=3.19% (Norm: 0.2%)
+[2026-11-19T08:14:37.509Z] [20s] Dispatched=595 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.61 MB, Tree CPU=2.62% (Norm: 0.16%)
+[2026-11-19T08:14:42.877Z] [25s] Dispatched=729 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.61 MB, Tree CPU=1.46% (Norm: 0.09%)
+[2026-11-19T08:14:48.265Z] [30s] Dispatched=863 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.61 MB, Tree CPU=2.61% (Norm: 0.16%)
+[2026-11-19T08:14:53.647Z] [35s] Dispatched=998 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.61 MB, Tree CPU=2.03% (Norm: 0.13%)
+[2026-11-19T08:14:59.039Z] [40s] Dispatched=1133 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.61 MB, Tree CPU=4.64% (Norm: 0.29%)
+[2026-11-19T08:15:04.365Z] [45s] Dispatched=1266 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.61 MB, Tree CPU=0.59% (Norm: 0.04%)
+[2026-11-19T08:15:09.743Z] [50s] Dispatched=1400 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.61 MB, Tree CPU=1.45% (Norm: 0.09%)
+[2026-11-19T08:15:15.062Z] [55s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.61 MB, Tree CPU=4.11% (Norm: 0.26%)
+[2026-11-19T08:15:20.492Z] [60s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=STALE | Peak WS RAM=120.61 MB, Tree CPU=1.15% (Norm: 0.07%)
+[2026-11-19T08:15:20.493Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T08:15:20.506Z] 
+================================================================
+[2026-11-19T08:15:20.506Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (REV 6)
+[2026-11-19T08:15:20.507Z] ================================================================
+[2026-11-19T08:15:20.507Z] Total Events Attempted:         1500
+[2026-11-19T08:15:20.507Z] Total Events Dispatched:        1500
+[2026-11-19T08:15:20.507Z] Active Stream Duration:         60003 ms
+[2026-11-19T08:15:20.507Z] First-to-Last Dispatch Span:    59959.6 ms
+[2026-11-19T08:15:20.507Z] Achieved Effective Rate:        25 Hz (Target: 25 Hz)
+[2026-11-19T08:15:20.508Z] Missed Scheduling Slots:        50 (Target: <= 35)
+[2026-11-19T08:15:20.508Z] Max Consecutive Misses:         9 (Target: <= 2)
+[2026-11-19T08:15:20.508Z] Longest Dispatch Gap:           120 ms (Target: <= 100 ms)
+[2026-11-19T08:15:20.508Z] Jitter p50 / p95 / p99 / Max:   1.4 / 14.7 / 70.2 / 188.7 ms
+[2026-11-19T08:15:20.508Z] UI Event-to-rAF Latency p95:    8.5 ms (Budget: <= 12.0 ms)
+[2026-11-19T08:15:20.508Z] Active Chart Rendering FPS:     118.88 FPS (1% Low: 59.880239520962 FPS)
+[2026-11-19T08:15:20.508Z] Peak Sampled WS RAM:            120.61 MB (Budget: <= 1100 MB)
+[2026-11-19T08:15:20.509Z] 
+================================================================
+[2026-11-19T08:15:20.509Z]  EXECUTING POST-STREAM INTEGRATION SCENARIOS A–H
+[2026-11-19T08:15:20.509Z] ================================================================
+[2026-11-19T08:15:20.509Z] [SCENARIO A RESULT] Baseline Stream Synchronization: -> PASS
+[2026-11-19T08:15:20.510Z] [SCENARIO B] Injecting out-of-order delta (seq = 999 < 1000)...
+[2026-11-19T08:15:20.874Z] [SCENARIO B RESULT] Out-of-Order Rejection: Ladder Bid=65006.050.500000.50000 -> FAIL
+[2026-11-19T08:15:20.875Z] [SCENARIO C] Injecting sequence gap update (seq = 99999)...
+[2026-11-19T08:15:21.235Z] [SCENARIO C RESULT] Sequence Gap Detection: Status=STALE -> PASS
+[2026-11-19T08:15:21.236Z] [SCENARIO D] Testing 3.0s feed silence inactivity watchdog...
+[2026-11-19T08:15:24.657Z] [SCENARIO D DIAGNOSTIC] Watchdog state: {"lastWs":1795076120876,"now":1795076124642,"diff":3766,"orderbookStatus":"STALE","targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T08:15:24.657Z] [SCENARIO D EVENTS] Events recorded: [{"fromStatus":"SYNCHRONIZED","toStatus":"STALE","transitionTimestampMs":70997.5,"elapsedSinceLastWs":3136}]
+[2026-11-19T08:15:24.658Z] [SCENARIO D RESULT] Inactivity Watchdog: Status=STALE, Elapsed=3136ms -> PASS
+[2026-11-19T08:15:24.658Z] [SCENARIO E] Injecting valid recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T08:15:25.025Z] [SCENARIO E RESULT] Recovery Snapshot: Badge=LIVE, Bid=68000.005.000005.00000 -> PASS
+[2026-11-19T08:15:25.026Z] [SCENARIO F] Injecting subsequent valid deltas (seq = 100001, 100002)...
+[2026-11-19T08:15:25.390Z] [SCENARIO F RESULT] Subsequent Deltas: Badge=LIVE, Bid=68000.506.000006.00000 -> PASS
+[2026-11-19T08:15:25.390Z] [SCENARIO G] Injecting crossed recovery snapshot (bestBid = 68500 >= bestAsk = 68000)...
+[2026-11-19T08:15:25.753Z] [SCENARIO G RESULT] Crossed Book Rejection: Status=STALE -> PASS
+[2026-11-19T08:15:25.753Z] [SCENARIO H] Testing client stream interruption and snapshot recovery...
+[2026-11-19T08:15:26.472Z] [SCENARIO H RESULT] Disconnect / Recovery: Badge=LIVE, Bid=68100.0010.0000010.00000 -> PASS
+[2026-11-19T08:15:26.477Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T08:15:26.477Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T08:15:26.478Z] Electron binary terminated cleanly.
+[2026-11-19T08:16:40.941Z] ================================================================
+[2026-11-19T08:16:40.944Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK (REV 6)
+[2026-11-19T08:16:40.944Z] ================================================================
+[2026-11-19T08:16:40.945Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 logical cores), 15.73 GB RAM
+[2026-11-19T08:16:40.945Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T08:16:40.945Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T08:16:40.946Z] Spawning native Electron binary...
+[2026-11-19T08:16:40.957Z] Electron Main spawned with PID: 21152
+[2026-11-19T08:16:40.957Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T08:16:41.610Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T08:16:42.309Z] Discovered Initial Process Tree: PIDs [21152]
+[2026-11-19T08:16:42.311Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T08:16:46.950Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T08:16:48.956Z] Mount status check: {"orderBookPanelMounted":true,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"orderbook","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T08:16:49.561Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T08:16:49.563Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T08:16:49.565Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T08:16:49.566Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: 1,500 events)...
+[2026-11-19T08:16:55.698Z] [5s] Peak WS RAM=119.73 MB, Tree CPU=0% (Norm: 0%)
+[2026-11-19T08:17:01.774Z] [10s] Peak WS RAM=119.83 MB, Tree CPU=1.8% (Norm: 0.11%)
+[2026-11-19T08:17:07.131Z] [15s] Peak WS RAM=120.39 MB, Tree CPU=1.46% (Norm: 0.09%)
+[2026-11-19T08:17:12.499Z] [20s] Peak WS RAM=120.39 MB, Tree CPU=1.46% (Norm: 0.09%)
+[2026-11-19T08:17:17.862Z] [25s] Peak WS RAM=120.39 MB, Tree CPU=1.75% (Norm: 0.11%)
+[2026-11-19T08:17:23.194Z] [30s] Peak WS RAM=120.39 MB, Tree CPU=1.47% (Norm: 0.09%)
+[2026-11-19T08:17:28.520Z] [35s] Peak WS RAM=120.39 MB, Tree CPU=0.88% (Norm: 0.06%)
+[2026-11-19T08:17:33.840Z] [40s] Peak WS RAM=120.39 MB, Tree CPU=0.59% (Norm: 0.04%)
+[2026-11-19T08:17:39.166Z] [45s] Peak WS RAM=120.39 MB, Tree CPU=0.59% (Norm: 0.04%)
+[2026-11-19T08:17:44.497Z] [50s] Peak WS RAM=120.39 MB, Tree CPU=0.88% (Norm: 0.06%)
+[2026-11-19T08:17:49.811Z] [55s] Peak WS RAM=120.39 MB, Tree CPU=1.18% (Norm: 0.07%)
+[2026-11-19T08:17:55.126Z] [60s] Peak WS RAM=120.39 MB, Tree CPU=2.35% (Norm: 0.15%)
+[2026-11-19T08:17:55.127Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T08:17:55.135Z] 
+================================================================
+[2026-11-19T08:17:55.136Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (REV 6)
+[2026-11-19T08:17:55.136Z] ================================================================
+[2026-11-19T08:17:55.136Z] Total Events Attempted:         742
+[2026-11-19T08:17:55.136Z] Total Events Dispatched:        742
+[2026-11-19T08:17:55.136Z] Active Stream Duration:         60835.2 ms
+[2026-11-19T08:17:55.136Z] First-to-Last Dispatch Span:    59841 ms
+[2026-11-19T08:17:55.136Z] Achieved Effective Rate:        12.38 Hz (Target: 25 Hz)
+[2026-11-19T08:17:55.136Z] Missed Scheduling Slots:        39 (Target: <= 35)
+[2026-11-19T08:17:55.136Z] Max Consecutive Misses:         32 (Target: <= 2)
+[2026-11-19T08:17:55.137Z] Longest Dispatch Gap:           1015.7 ms (Target: <= 100 ms)
+[2026-11-19T08:17:55.137Z] Jitter p50 / p95 / p99 / Max:   1.7 / 22.4 / 23470 / 30201.1 ms
+[2026-11-19T08:17:55.137Z] UI Event-to-rAF Latency p95:    8.3 ms (Budget: <= 12.0 ms)
+[2026-11-19T08:17:55.137Z] Active Chart Rendering FPS:     119.29 FPS (1% Low: 60.24096385542697 FPS)
+[2026-11-19T08:17:55.137Z] Peak Sampled WS RAM:            120.39 MB (Budget: <= 1100 MB)
+[2026-11-19T08:17:55.138Z] 
+================================================================
+[2026-11-19T08:17:55.138Z]  EXECUTING POST-STREAM INTEGRATION SCENARIOS A–H
+[2026-11-19T08:17:55.138Z] ================================================================
+[2026-11-19T08:17:55.139Z] [SCENARIO A RESULT] Baseline Stream Synchronization: -> FAIL
+[2026-11-19T08:17:55.139Z] [SCENARIO B] Injecting out-of-order delta (seq = 999 < 1000)...
+[2026-11-19T08:17:55.498Z] [SCENARIO B RESULT] Out-of-Order Rejection: Ladder Bid Price=64998.791.250001.25000 -> PASS
+[2026-11-19T08:17:55.498Z] [SCENARIO C] Injecting sequence gap update (seq = 99999)...
+[2026-11-19T08:17:55.856Z] [SCENARIO C RESULT] Sequence Gap Detection: Status=STALE -> PASS
+[2026-11-19T08:17:55.857Z] [SCENARIO D] Testing 3.0s feed silence inactivity watchdog...
+[2026-11-19T08:17:59.264Z] [SCENARIO D DIAGNOSTIC] Watchdog state: {"lastWs":1795076275502,"now":1795076278398,"diff":2896,"orderbookStatus":"STALE","targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T08:17:59.264Z] [SCENARIO D EVENTS] Events recorded: [{"fromStatus":"SYNCHRONIZED","toStatus":"STALE","transitionTimestampMs":72245.20000000298,"elapsedSinceLastWs":3989}]
+[2026-11-19T08:17:59.265Z] [SCENARIO D RESULT] Inactivity Watchdog: Status=STALE, Elapsed=2896ms -> FAIL
+[2026-11-19T08:17:59.265Z] [SCENARIO E] Injecting valid recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T08:17:59.623Z] [SCENARIO E RESULT] Recovery Snapshot: Badge=LIVE, Bid=68000.005.000005.00000 -> PASS
+[2026-11-19T08:17:59.623Z] [SCENARIO F] Injecting subsequent valid deltas (seq = 100001, 100002)...
+[2026-11-19T08:17:59.980Z] [SCENARIO F RESULT] Subsequent Deltas: Badge=LIVE, Bid=68000.005.000005.00000 -> FAIL
+[2026-11-19T08:17:59.981Z] [SCENARIO G] Injecting crossed recovery snapshot (bestBid = 68500 >= bestAsk = 68000)...
+[2026-11-19T08:18:00.343Z] [SCENARIO G RESULT] Crossed Book Rejection: Status=LIVE -> FAIL
+[2026-11-19T08:18:00.343Z] [SCENARIO H] Testing client stream interruption and snapshot recovery...
+[2026-11-19T08:18:01.062Z] [SCENARIO H RESULT] Disconnect / Recovery: Badge=STALE, Bid=68500.001.000001.00000 -> FAIL
+[2026-11-19T08:18:01.065Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T08:18:01.065Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T08:18:01.066Z] Electron binary terminated cleanly.
+[2026-11-19T08:22:49.226Z] ================================================================
+[2026-11-19T08:22:49.228Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK (REV 6)
+[2026-11-19T08:22:49.228Z] ================================================================
+[2026-11-19T08:22:49.229Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 logical cores), 15.73 GB RAM
+[2026-11-19T08:22:49.229Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T08:22:49.229Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T08:22:49.230Z] Spawning native Electron binary...
+[2026-11-19T08:22:49.239Z] Electron Main spawned with PID: 21540
+[2026-11-19T08:22:49.240Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T08:22:49.889Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T08:22:50.506Z] Discovered Initial Process Tree: PIDs [21540]
+[2026-11-19T08:22:50.509Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T08:22:54.588Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T08:22:56.605Z] Mount status check: {"orderBookPanelMounted":true,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"orderbook","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T08:22:57.210Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T08:22:57.212Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T08:22:57.213Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T08:22:57.214Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: 1,500 events)...
+[2026-11-19T08:23:03.201Z] [5s] Dispatched=150 | Peak WS RAM=116.93 MB, Tree CPU=0% (Norm: 0%)
+[2026-11-19T08:23:09.118Z] [10s] Dispatched=298 | Peak WS RAM=116.93 MB, Tree CPU=0.26% (Norm: 0.02%)
+[2026-11-19T08:23:14.464Z] [15s] Dispatched=431 | Peak WS RAM=116.93 MB, Tree CPU=0% (Norm: 0%)
+[2026-11-19T08:23:19.788Z] [20s] Dispatched=565 | Peak WS RAM=117.42 MB, Tree CPU=0.29% (Norm: 0.02%)
+[2026-11-19T08:23:25.143Z] [25s] Dispatched=698 | Peak WS RAM=117.42 MB, Tree CPU=2.34% (Norm: 0.15%)
+[2026-11-19T08:23:30.485Z] [30s] Dispatched=832 | Peak WS RAM=117.42 MB, Tree CPU=1.46% (Norm: 0.09%)
+[2026-11-19T08:23:35.818Z] [35s] Dispatched=965 | Peak WS RAM=117.42 MB, Tree CPU=0.59% (Norm: 0.04%)
+[2026-11-19T08:23:41.163Z] [40s] Dispatched=1099 | Peak WS RAM=118.17 MB, Tree CPU=0.58% (Norm: 0.04%)
+[2026-11-19T08:23:46.496Z] [45s] Dispatched=1233 | Peak WS RAM=118.17 MB, Tree CPU=2.05% (Norm: 0.13%)
+[2026-11-19T08:23:51.833Z] [50s] Dispatched=1366 | Peak WS RAM=118.17 MB, Tree CPU=0.59% (Norm: 0.04%)
+[2026-11-19T08:23:57.183Z] [55s] Dispatched=1500 | Peak WS RAM=118.17 MB, Tree CPU=0.58% (Norm: 0.04%)
+[2026-11-19T08:24:02.530Z] [60s] Dispatched=1500 | Peak WS RAM=118.17 MB, Tree CPU=0.88% (Norm: 0.06%)
+[2026-11-19T08:24:02.531Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T08:24:02.546Z] 
+================================================================
+[2026-11-19T08:24:02.546Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (REV 6)
+[2026-11-19T08:24:02.546Z] ================================================================
+[2026-11-19T08:24:02.546Z] Total Events Attempted:         1500
+[2026-11-19T08:24:02.547Z] Total Events Dispatched:        1500
+[2026-11-19T08:24:02.547Z] Active Stream Duration:         60005 ms
+[2026-11-19T08:24:02.547Z] First-to-Last Dispatch Span:    59963.1 ms
+[2026-11-19T08:24:02.547Z] Achieved Effective Rate:        25 Hz (Target: 25 Hz)
+[2026-11-19T08:24:02.547Z] Missed Scheduling Slots:        9 (Target: <= 35)
+[2026-11-19T08:24:02.547Z] Max Consecutive Misses:         4 (Target: <= 2)
+[2026-11-19T08:24:02.547Z] Longest Dispatch Gap:           89.9 ms (Target: <= 100 ms)
+[2026-11-19T08:24:02.547Z] Jitter p50 / p95 / p99 / Max:   1 / 7.6 / 15.2 / 87.2 ms
+[2026-11-19T08:24:02.548Z] UI Event-to-rAF Latency p95:    8.4 ms (Budget: <= 12.0 ms)
+[2026-11-19T08:24:02.548Z] Active Chart Rendering FPS:     119.77 FPS (1% Low: 114.94252873562257 FPS)
+[2026-11-19T08:24:02.548Z] Peak Sampled WS RAM:            118.17 MB (Budget: <= 1100 MB)
+[2026-11-19T08:24:02.549Z] 
+================================================================
+[2026-11-19T08:24:02.549Z]  EXECUTING POST-STREAM INTEGRATION SCENARIOS A–H
+[2026-11-19T08:24:02.549Z] ================================================================
+[2026-11-19T08:24:02.549Z] [SCENARIO A RESULT] Baseline Stream Synchronization: -> PASS
+[2026-11-19T08:24:02.549Z] [SCENARIO B] Injecting out-of-order delta (seq = 999 < 1000)...
+[2026-11-19T08:24:03.006Z] [SCENARIO B RESULT] Out-of-Order Rejection: Ladder Bid Price=64999.070.500000.50000 -> PASS
+[2026-11-19T08:24:03.006Z] [SCENARIO D] Testing 3.5s feed silence inactivity watchdog...
+[2026-11-19T08:24:06.613Z] [SCENARIO D DIAGNOSTIC] Watchdog state: {"lastWs":1795076637181,"now":1795076646423,"diff":9242,"orderbookStatus":"STALE","targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T08:24:06.613Z] [SCENARIO D EVENTS] Events recorded: [{"fromStatus":"SYNCHRONIZED","toStatus":"STALE","transitionTimestampMs":70724.90000000596,"elapsedSinceLastWs":3040}]
+[2026-11-19T08:24:06.614Z] [SCENARIO D RESULT] Inactivity Watchdog: Status=STALE, Elapsed=3040ms -> PASS
+[2026-11-19T08:24:06.614Z] [SCENARIO E] Injecting valid recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T08:24:07.075Z] [SCENARIO E RESULT] Recovery Snapshot: Badge=LIVE, Bid=68000.005.000005.00000 -> PASS
+[2026-11-19T08:24:07.076Z] [SCENARIO F] Injecting subsequent valid deltas (seq = 100001, 100002)...
+[2026-11-19T08:24:07.536Z] [SCENARIO F RESULT] Subsequent Deltas: Badge=LIVE, Bid=68000.506.000006.00000 -> PASS
+[2026-11-19T08:24:07.537Z] [SCENARIO C] Injecting sequence gap update (seq = 150000)...
+[2026-11-19T08:24:08.001Z] [SCENARIO C RESULT] Sequence Gap Detection: Status=STALE -> PASS
+[2026-11-19T08:24:08.002Z] [SCENARIO G] Injecting crossed recovery snapshot (bestBid = 68500 >= bestAsk = 68000)...
+[2026-11-19T08:24:08.462Z] [SCENARIO G RESULT] Crossed Book Rejection: Status=STALE -> PASS
+[2026-11-19T08:24:08.462Z] [SCENARIO H] Testing client stream interruption and snapshot recovery...
+[2026-11-19T08:24:09.369Z] [SCENARIO H RESULT] Disconnect / Recovery: Badge=LIVE, Bid=68100.0010.0000010.00000 -> PASS
+[2026-11-19T08:24:09.378Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T08:24:09.378Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T08:24:09.379Z] Electron binary terminated cleanly.
+[2026-11-19T08:25:26.980Z] ================================================================
+[2026-11-19T08:25:26.982Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK (REV 6)
+[2026-11-19T08:25:26.982Z] ================================================================
+[2026-11-19T08:25:26.982Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 logical cores), 15.73 GB RAM
+[2026-11-19T08:25:26.982Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T08:25:26.983Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T08:25:26.983Z] Spawning native Electron binary...
+[2026-11-19T08:25:26.992Z] Electron Main spawned with PID: 23128
+[2026-11-19T08:25:26.992Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T08:25:27.641Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T08:25:28.252Z] Discovered Initial Process Tree: PIDs [23128]
+[2026-11-19T08:25:28.254Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T08:25:31.860Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T08:25:33.901Z] Mount status check: {"orderBookPanelMounted":true,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"orderbook","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T08:25:34.517Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T08:25:34.518Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T08:25:34.520Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T08:25:34.521Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: 1,500 events)...
+[2026-11-19T08:25:40.423Z] [5s] Dispatched=148 | Rendered Asks=50, Bids=50 | Status=STALE | Peak WS RAM=119.63 MB, Tree CPU=0% (Norm: 0%)
+[2026-11-19T08:25:46.444Z] [10s] Dispatched=299 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.74 MB, Tree CPU=2.6% (Norm: 0.16%)
+[2026-11-19T08:25:52.301Z] [15s] Dispatched=445 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.74 MB, Tree CPU=1.6% (Norm: 0.1%)
+[2026-11-19T08:25:58.154Z] [20s] Dispatched=591 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.74 MB, Tree CPU=1.33% (Norm: 0.08%)
+[2026-11-19T08:26:04.053Z] [25s] Dispatched=739 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=119.74 MB, Tree CPU=1.06% (Norm: 0.07%)
+[2026-11-19T08:26:09.939Z] [30s] Dispatched=886 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.17 MB, Tree CPU=0.8% (Norm: 0.05%)
+[2026-11-19T08:26:15.819Z] [35s] Dispatched=1033 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.17 MB, Tree CPU=0.27% (Norm: 0.02%)
+[2026-11-19T08:26:21.699Z] [40s] Dispatched=1180 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.29 MB, Tree CPU=0.8% (Norm: 0.05%)
+[2026-11-19T08:26:27.577Z] [45s] Dispatched=1327 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.29 MB, Tree CPU=1.06% (Norm: 0.07%)
+[2026-11-19T08:26:33.509Z] [50s] Dispatched=1475 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=120.29 MB, Tree CPU=3.16% (Norm: 0.2%)
+[2026-11-19T08:26:39.457Z] [55s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=STALE | Peak WS RAM=120.29 MB, Tree CPU=3.15% (Norm: 0.2%)
+[2026-11-19T08:26:45.295Z] [60s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=STALE | Peak WS RAM=120.29 MB, Tree CPU=3.48% (Norm: 0.22%)
+[2026-11-19T08:26:45.296Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T08:26:45.312Z] 
+================================================================
+[2026-11-19T08:26:45.312Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (REV 6)
+[2026-11-19T08:26:45.313Z] ================================================================
+[2026-11-19T08:26:45.313Z] Total Events Attempted:         1500
+[2026-11-19T08:26:45.313Z] Total Events Dispatched:        1500
+[2026-11-19T08:26:45.313Z] Active Stream Duration:         60000.3 ms
+[2026-11-19T08:26:45.313Z] First-to-Last Dispatch Span:    59960.1 ms
+[2026-11-19T08:26:45.313Z] Achieved Effective Rate:        25 Hz (Target: 25 Hz)
+[2026-11-19T08:26:45.313Z] Missed Scheduling Slots:        10 (Target: <= 35)
+[2026-11-19T08:26:45.313Z] Max Consecutive Misses:         3 (Target: <= 2)
+[2026-11-19T08:26:45.313Z] Longest Dispatch Gap:           94.8 ms (Target: <= 100 ms)
+[2026-11-19T08:26:45.314Z] Jitter p50 / p95 / p99 / Max:   1 / 7.8 / 16.7 / 93.6 ms
+[2026-11-19T08:26:45.314Z] UI Event-to-rAF Latency p95:    8.4 ms (Budget: <= 12.0 ms)
+[2026-11-19T08:26:45.314Z] Active Chart Rendering FPS:     119.6 FPS (1% Low: 114.94252873562257 FPS)
+[2026-11-19T08:26:45.314Z] Peak Sampled WS RAM:            120.29 MB (Budget: <= 1100 MB)
+[2026-11-19T08:26:45.315Z] 
+================================================================
+[2026-11-19T08:26:45.315Z]  EXECUTING POST-STREAM INTEGRATION SCENARIOS A–H
+[2026-11-19T08:26:45.315Z] ================================================================
+[2026-11-19T08:26:45.316Z] [SCENARIO A RESULT] Baseline Stream Synchronization: -> PASS
+[2026-11-19T08:26:45.316Z] [SCENARIO B] Injecting out-of-order delta (seq = 999 < 1000)...
+[2026-11-19T08:26:45.668Z] [SCENARIO B RESULT] Out-of-Order Rejection: Ladder Bid=64998.250.500000.50000 -> FAIL
+[2026-11-19T08:26:45.669Z] [SCENARIO C] Injecting sequence gap update (seq = 99999)...
+[2026-11-19T08:26:46.034Z] [SCENARIO C RESULT] Sequence Gap Detection: Status=STALE -> PASS
+[2026-11-19T08:26:46.035Z] [SCENARIO D] Testing 3.0s feed silence inactivity watchdog...
+[2026-11-19T08:26:49.445Z] [SCENARIO D DIAGNOSTIC] Watchdog state: {"lastWs":1795076805671,"now":1795076809316,"diff":3645,"orderbookStatus":"STALE","targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T08:26:49.445Z] [SCENARIO D EVENTS] Events recorded: [{"fromStatus":"SYNCHRONIZED","toStatus":"STALE","transitionTimestampMs":9540.39999999106,"elapsedSinceLastWs":3029},{"fromStatus":"SYNCHRONIZED","toStatus":"STALE","transitionTimestampMs":70255.39999999106,"elapsedSinceLastWs":3031}]
+[2026-11-19T08:26:49.446Z] [SCENARIO D RESULT] Inactivity Watchdog: Status=STALE, Elapsed=3645ms -> PASS
+[2026-11-19T08:26:49.446Z] [SCENARIO E] Injecting valid recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T08:26:49.806Z] [SCENARIO E RESULT] Recovery Snapshot: Badge=LIVE, Bid=68000.005.000005.00000 -> PASS
+[2026-11-19T08:26:49.807Z] [SCENARIO F] Injecting subsequent valid deltas (seq = 100001, 100002)...
+[2026-11-19T08:26:50.172Z] [SCENARIO F RESULT] Subsequent Deltas: Badge=LIVE, Bid=68000.506.000006.00000 -> PASS
+[2026-11-19T08:26:50.173Z] [SCENARIO G] Injecting crossed recovery snapshot (bestBid = 68500 >= bestAsk = 68000)...
+[2026-11-19T08:26:50.539Z] [SCENARIO G RESULT] Crossed Book Rejection: Status=STALE -> PASS
+[2026-11-19T08:26:50.539Z] [SCENARIO H] Testing client stream interruption and snapshot recovery...
+[2026-11-19T08:26:51.264Z] [SCENARIO H RESULT] Disconnect / Recovery: Badge=LIVE, Bid=68100.0010.0000010.00000 -> PASS
+[2026-11-19T08:26:51.268Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T08:26:51.268Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T08:26:51.269Z] Electron binary terminated cleanly.
+[2026-11-19T08:28:40.243Z] ================================================================
+[2026-11-19T08:28:40.245Z]  INSIDERVIEW DESKTOP — B05 PRODUCTION ORDER BOOK BENCHMARK (REV 6)
+[2026-11-19T08:28:40.246Z] ================================================================
+[2026-11-19T08:28:40.247Z] Host: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (16 logical cores), 15.73 GB RAM
+[2026-11-19T08:28:40.247Z] Target: 50 Bids + 50 Asks, Streaming Rate: 25 Hz, Duration: 60 seconds
+[2026-11-19T08:28:40.247Z] Component Under Test: OrderBookPanel.tsx & OrderBookEngine
+[2026-11-19T08:28:40.249Z] Spawning native Electron binary...
+[2026-11-19T08:28:40.259Z] Electron Main spawned with PID: 7832
+[2026-11-19T08:28:40.259Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T08:28:40.908Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T08:28:41.511Z] Discovered Initial Process Tree: PIDs [7832]
+[2026-11-19T08:28:41.513Z] Waiting for application hydration and window.__appStore...
+[2026-11-19T08:28:45.142Z] Configuring workspace store: selectedInstrument = COINDCX:SPOT:BTCUSDT, rightDockTab = orderbook, uncollapsed...
+[2026-11-19T08:28:47.153Z] Mount status check: {"orderBookPanelMounted":true,"unsupportedPanelMounted":false,"dockCollapsed":"false","rightDockTab":"orderbook","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT"}
+[2026-11-19T08:28:47.759Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T08:28:47.760Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T08:28:47.762Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T08:28:47.763Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: 1,500 events)...
+[2026-11-19T08:28:53.710Z] [5s] Dispatched=149 | Rendered Asks=50, Bids=50 | Status=STALE | Peak WS RAM=116.78 MB, Tree CPU=0% (Norm: 0%)
+[2026-11-19T08:28:59.715Z] [10s] Dispatched=299 | Rendered Asks=50, Bids=50 | Status=STALE | Peak WS RAM=116.78 MB, Tree CPU=2.6% (Norm: 0.16%)
+[2026-11-19T08:29:05.543Z] [15s] Dispatched=445 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=116.79 MB, Tree CPU=0.8% (Norm: 0.05%)
+[2026-11-19T08:29:11.385Z] [20s] Dispatched=591 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=117.21 MB, Tree CPU=0.8% (Norm: 0.05%)
+[2026-11-19T08:29:17.229Z] [25s] Dispatched=737 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=117.21 MB, Tree CPU=0.53% (Norm: 0.03%)
+[2026-11-19T08:29:23.079Z] [30s] Dispatched=883 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=117.21 MB, Tree CPU=1.07% (Norm: 0.07%)
+[2026-11-19T08:29:28.922Z] [35s] Dispatched=1029 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=117.21 MB, Tree CPU=0.27% (Norm: 0.02%)
+[2026-11-19T08:29:34.799Z] [40s] Dispatched=1176 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=117.21 MB, Tree CPU=1.33% (Norm: 0.08%)
+[2026-11-19T08:29:40.663Z] [45s] Dispatched=1323 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=117.21 MB, Tree CPU=2.67% (Norm: 0.17%)
+[2026-11-19T08:29:46.499Z] [50s] Dispatched=1469 | Rendered Asks=50, Bids=50 | Status=LIVE | Peak WS RAM=117.21 MB, Tree CPU=2.14% (Norm: 0.13%)
+[2026-11-19T08:29:52.313Z] [55s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=STALE | Peak WS RAM=117.21 MB, Tree CPU=1.61% (Norm: 0.1%)
+[2026-11-19T08:29:58.162Z] [60s] Dispatched=1500 | Rendered Asks=50, Bids=50 | Status=STALE | Peak WS RAM=117.21 MB, Tree CPU=1.6% (Norm: 0.1%)
+[2026-11-19T08:29:58.164Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T08:29:58.180Z] 
+================================================================
+[2026-11-19T08:29:58.180Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (REV 6)
+[2026-11-19T08:29:58.180Z] ================================================================
+[2026-11-19T08:29:58.180Z] Total Events Attempted:         1500
+[2026-11-19T08:29:58.180Z] Total Events Dispatched:        1500
+[2026-11-19T08:29:58.180Z] Active Stream Duration:         60001.7 ms
+[2026-11-19T08:29:58.180Z] First-to-Last Dispatch Span:    59961.2 ms
+[2026-11-19T08:29:58.181Z] Achieved Effective Rate:        25 Hz (Target: 25 Hz)
+[2026-11-19T08:29:58.181Z] Missed Scheduling Slots:        8 (Target: <= 35)
+[2026-11-19T08:29:58.181Z] Max Consecutive Misses:         2 (Target: <= 2)
+[2026-11-19T08:29:58.181Z] Longest Dispatch Gap:           76.6 ms (Target: <= 100 ms)
+[2026-11-19T08:29:58.181Z] Jitter p50 / p95 / p99 / Max:   1.3 / 7.6 / 13.6 / 49.4 ms
+[2026-11-19T08:29:58.181Z] UI Event-to-rAF Latency p95:    8.4 ms (Budget: <= 12.0 ms)
+[2026-11-19T08:29:58.181Z] Active Chart Rendering FPS:     119.82 FPS (1% Low: 114.94252873567063 FPS)
+[2026-11-19T08:29:58.181Z] Peak Sampled WS RAM:            117.21 MB (Budget: <= 1100 MB)
+[2026-11-19T08:29:58.182Z] 
+================================================================
+[2026-11-19T08:29:58.182Z]  EXECUTING POST-STREAM INTEGRATION SCENARIOS A–H
+[2026-11-19T08:29:58.183Z] ================================================================
+[2026-11-19T08:29:58.183Z] [SCENARIO A RESULT] Baseline Stream Synchronization: -> PASS
+[2026-11-19T08:29:58.183Z] [SCENARIO B] Injecting out-of-order delta (seq = 999 < 1000)...
+[2026-11-19T08:29:58.636Z] [SCENARIO B RESULT] Out-of-Order Rejection: Ladder Bid Price=65000.64 -> PASS
+[2026-11-19T08:29:58.636Z] [SCENARIO C] Injecting sequence gap update (seq = 99999)...
+[2026-11-19T08:29:58.996Z] [SCENARIO C RESULT] Sequence Gap Detection: Status=STALE -> PASS
+[2026-11-19T08:29:58.997Z] [SCENARIO D] Testing 3.0s feed silence inactivity watchdog...
+[2026-11-19T08:30:02.404Z] [SCENARIO D DIAGNOSTIC] Watchdog state: {"lastWs":1795076998637,"now":1795077002293,"diff":3656,"orderbookStatus":"STALE","targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T08:30:02.404Z] [SCENARIO D EVENTS] Events recorded: [{"fromStatus":"SYNCHRONIZED","toStatus":"STALE","transitionTimestampMs":9833.90000000596,"elapsedSinceLastWs":3125},{"fromStatus":"SYNCHRONIZED","toStatus":"STALE","transitionTimestampMs":70411.79999999702,"elapsedSinceLastWs":3150}]
+[2026-11-19T08:30:02.405Z] [SCENARIO D RESULT] Inactivity Watchdog: Status=STALE, Elapsed=3656ms -> PASS
+[2026-11-19T08:30:02.405Z] [SCENARIO E] Injecting valid recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T08:30:02.761Z] [SCENARIO E RESULT] Recovery Snapshot: Badge=LIVE, Bid=68000.005.000005.00000 -> PASS
+[2026-11-19T08:30:02.761Z] [SCENARIO F] Injecting subsequent valid deltas (seq = 100001, 100002)...
+[2026-11-19T08:30:03.130Z] [SCENARIO F RESULT] Subsequent Deltas: Badge=LIVE, Bid=68000.506.000006.00000 -> PASS
+[2026-11-19T08:30:03.130Z] [SCENARIO G] Injecting crossed recovery snapshot (bestBid = 68500 >= bestAsk = 68000)...
+[2026-11-19T08:30:03.485Z] [SCENARIO G RESULT] Crossed Book Rejection: Status=STALE -> PASS
+[2026-11-19T08:30:03.485Z] [SCENARIO H] Testing client stream interruption and snapshot recovery...
+[2026-11-19T08:30:04.203Z] [SCENARIO H RESULT] Disconnect / Recovery: Badge=LIVE, Bid=68100.0010.0000010.00000 -> PASS
+[2026-11-19T08:30:04.211Z] Telemetry dumped successfully to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry.json
+[2026-11-19T08:30:04.211Z] Reverified telemetry archived to: E:\Insiderview-Desktop\docs\b05_orderbook_production_telemetry_reverified.json
+[2026-11-19T08:30:04.212Z] Electron binary terminated cleanly.

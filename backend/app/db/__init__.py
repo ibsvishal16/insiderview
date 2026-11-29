@@ -7,8 +7,10 @@ import asyncio
 import json
 import math
 from pathlib import Path
+import random
 import re
-from typing import Any
+import time
+from typing import Any, Callable, Coroutine, TypeVar
 import sqlite3
 
 import aiosqlite
@@ -16,6 +18,55 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.db.instruments_catalog import INITIAL_INSTRUMENTS
 from app.diagnostics import log_event
+
+T = TypeVar("T")
+
+
+class ReentrantAsyncLock:
+    """An asyncio lock that allows reentrant acquisition by the same asyncio Task."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[Any] | None = None
+        self._count = 0
+
+    async def acquire(self) -> bool:
+        current_task = asyncio.current_task()
+        if self._owner is current_task:
+            self._count += 1
+            return True
+        await self._lock.acquire()
+        self._owner = current_task
+        self._count = 1
+        return True
+
+    def release(self) -> None:
+        current_task = asyncio.current_task()
+        if self._owner is not current_task:
+            raise RuntimeError("Cannot release un-acquired or differently-owned lock")
+        self._count -= 1
+        if self._count == 0:
+            self._owner = None
+            self._lock.release()
+
+    async def __aenter__(self) -> None:
+        await self.acquire()
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+
+class DatabaseCorruptionError(RuntimeError):
+    """Raised when SQLite startup integrity verification fails (e.g. PRAGMA quick_check)."""
+
+    def __init__(self, message: str, db_path: Path | str, raw_errors: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.db_path = str(db_path)
+        self.raw_errors = raw_errors or []
+
 
 SCHEMA_VERSION = "6"
 FOOTPRINT_RETENTION_DAYS = 60
@@ -75,6 +126,12 @@ class CandleInput(BaseModel):
     volume: float
     is_complete: bool = True
     source: str = Field(..., min_length=1, max_length=64)
+
+    @field_validator("source", mode="before")
+    @classmethod
+    def sanitize_source_length(cls, v: Any) -> str:
+        s = str(v or "").strip()
+        return s[:64] if len(s) > 64 else s
 
     @field_validator("timeframe")
     @classmethod
@@ -253,45 +310,274 @@ def _default_composite_id(inst: dict[str, Any]) -> tuple[str, str, str]:
 class DatabaseManager:
     """Async SQLite manager enforcing WAL mode, foreign keys, and atomic transactions."""
 
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        max_lock_retries: int = 5,
+        base_lock_retry_delay_sec: float = 0.05,
+        max_lock_retry_delay_sec: float = 0.50,
+        max_lock_retry_elapsed_sec: float = 3.0,
+    ) -> None:
+        self.db_path = Path(db_path)
         self._conn: aiosqlite.Connection | None = None
-        self.__db_lock: asyncio.Lock | None = None
+        self.__db_lock: ReentrantAsyncLock | None = None
+        self._is_corrupt: bool = False
+        self._corruption_reason: str | None = None
+        self._is_closing: bool = False
+        self.max_lock_retries = max(1, int(max_lock_retries))
+        self.base_lock_retry_delay_sec = max(0.001, float(base_lock_retry_delay_sec))
+        self.max_lock_retry_delay_sec = max(self.base_lock_retry_delay_sec, float(max_lock_retry_delay_sec))
+        self.max_lock_retry_elapsed_sec = max(0.1, float(max_lock_retry_elapsed_sec))
 
     @property
-    def _db_lock(self) -> asyncio.Lock:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            if self.__db_lock is None:
-                self.__db_lock = asyncio.Lock()
-            return self.__db_lock
+    def is_closing(self) -> bool:
+        """Return True if database is in graceful shutdown mode and rejecting writes."""
+        return self._is_closing
+
+    @property
+    def is_corrupt(self) -> bool:
+        """Return True if database failed the startup integrity verification gate."""
+        return self._is_corrupt
+
+    @property
+    def _db_lock(self) -> ReentrantAsyncLock:
         if self.__db_lock is None:
-            self.__db_lock = asyncio.Lock()
-        elif getattr(self.__db_lock, "_loop", None) is not None and self.__db_lock._loop is not loop:
-            self.__db_lock = asyncio.Lock()
+            self.__db_lock = ReentrantAsyncLock()
         return self.__db_lock
 
     @property
     def connection(self) -> aiosqlite.Connection:
+        if self._is_corrupt:
+            raise DatabaseCorruptionError(
+                f"Database at {self.db_path} is corrupt and cannot be used: {self._corruption_reason}",
+                db_path=self.db_path,
+            )
         if self._conn is None:
             raise RuntimeError("DatabaseManager is not connected")
         return self._conn
 
+    @staticmethod
+    def _is_transient_lock_error(exc: sqlite3.OperationalError) -> bool:
+        """Return True if exception represents genuine transient SQLITE_BUSY or SQLITE_LOCKED."""
+        errorname = getattr(exc, "sqlite_errorname", "")
+        errorcode = getattr(exc, "sqlite_errorcode", None)
+        if errorname in ("SQLITE_BUSY", "SQLITE_LOCKED"):
+            return True
+        if errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return True
+        err_msg = str(exc).lower()
+        return "database is locked" in err_msg or "database table is locked" in err_msg or "busy" in err_msg
+
+    async def execute_write_with_retry(
+        self,
+        operation_name: str,
+        operation_coro_fn: Callable[[], Coroutine[Any, Any, T]],
+        *,
+        custom_max_retries: int | None = None,
+    ) -> T:
+        """Execute a database write operation with lock acquisition, rollback on transient lock, and bounded backoff."""
+        if self._is_closing:
+            raise RuntimeError("DatabaseManager is shutting down; writes are disabled")
+        if self._is_corrupt:
+            raise DatabaseCorruptionError(
+                f"Database at {self.db_path} is corrupt: {self._corruption_reason}",
+                db_path=self.db_path,
+            )
+
+        max_retries = custom_max_retries or self.max_lock_retries
+        start_time = time.monotonic()
+
+        for attempt in range(max_retries):
+            try:
+                async with self._db_lock:
+                    if self._is_closing:
+                        raise RuntimeError("DatabaseManager is shutting down; writes are disabled")
+                    return await operation_coro_fn()
+            except asyncio.CancelledError:
+                raise
+            except sqlite3.OperationalError as exc:
+                elapsed = time.monotonic() - start_time
+                if not self._is_transient_lock_error(exc):
+                    raise
+
+                try:
+                    if self._conn is not None:
+                        await self._conn.rollback()
+                except Exception:
+                    pass
+
+                if attempt < max_retries - 1 and elapsed < self.max_lock_retry_elapsed_sec and not self._is_closing:
+                    jitter = random.uniform(0.005, 0.025)
+                    delay = min(self.max_lock_retry_delay_sec, self.base_lock_retry_delay_sec * (2 ** attempt)) + jitter
+                    log_event(
+                        "database_transient_lock_retry",
+                        f"Transient lock contention ({exc}) in {operation_name}; retrying attempt {attempt + 1}/{max_retries} after {delay:.3f}s",
+                        level=30,
+                        details={
+                            "operation": operation_name,
+                            "attempt": attempt + 1,
+                            "max_retries": max_retries,
+                            "elapsed_sec": round(elapsed, 4),
+                            "delay_sec": round(delay, 4),
+                            "error": str(exc),
+                        },
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
+                log_event(
+                    "database_lock_retry_exhausted",
+                    f"Transient lock retry exhausted for {operation_name} after {attempt + 1} attempts ({elapsed:.3f}s): {exc}",
+                    level=40,
+                    details={
+                        "operation": operation_name,
+                        "attempts": attempt + 1,
+                        "elapsed_sec": round(elapsed, 4),
+                        "error": str(exc),
+                    },
+                )
+                raise
+
+        raise RuntimeError(f"Unexpected termination of retry loop for {operation_name}")
+
+    async def get_pragma_values(self) -> dict[str, Any]:
+        """Capture and return runtime PRAGMA configuration values for audit and verification."""
+        pragma_keys = [
+            "journal_mode",
+            "synchronous",
+            "foreign_keys",
+            "busy_timeout",
+            "mmap_size",
+            "cache_size",
+            "wal_autocheckpoint",
+            "temp_store",
+        ]
+        results: dict[str, Any] = {}
+        for p in pragma_keys:
+            async with self.connection.execute(f"PRAGMA {p};") as cursor:
+                row = await cursor.fetchone()
+                results[p] = row[0] if row is not None else None
+        return results
+
     async def initialize(self) -> None:
-        """Open connection, set WAL & FK pragmas, run versioned migrations, and seed base catalog."""
+        """Open connection, verify integrity, set WAL & FK pragmas, run versioned migrations, and seed base catalog."""
+        if self._is_corrupt:
+            raise DatabaseCorruptionError(
+                f"Database at {self.db_path} previously failed integrity gate: {self._corruption_reason}",
+                db_path=self.db_path,
+            )
+
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(str(self.db_path))
+        is_new_db = not self.db_path.exists() or self.db_path.stat().st_size == 0
+
+        self._conn = await aiosqlite.connect(str(self.db_path), timeout=30.0)
         self._conn.row_factory = aiosqlite.Row
 
-        await self._conn.execute("PRAGMA journal_mode=WAL;")
-        await self._conn.execute("PRAGMA synchronous=NORMAL;")
-        await self._conn.execute("PRAGMA foreign_keys=ON;")
-        await self._conn.execute("PRAGMA temp_store=MEMORY;")
-        await self._conn.execute("PRAGMA busy_timeout=5000;")
-        await self._conn.execute("PRAGMA journal_size_limit=67108864;")
-        await self._conn.execute("PRAGMA mmap_size=268435456;")
-        await self._conn.execute("PRAGMA cache_size=-64000;")
+        # Enable large cache and memory-mapped reads before running the integrity gate so valid
+        # databases do not stall on cold uncached 4KB page reads; none of these mutate file bytes.
+        if not is_new_db:
+            async def _verify_quick_check(pragma_sql: str, label: str, extra: dict[str, Any] | None = None) -> None:
+                async with self._conn.execute(pragma_sql) as cursor:  # type: ignore[union-attr]
+                    rows = await cursor.fetchall()
+                    results = [str(r[0]) for r in rows if r and len(r) > 0]
+                    if len(results) != 1 or results[0] != "ok":
+                        self._is_corrupt = True
+                        self._corruption_reason = f"{label} failed: {'; '.join(results)}"
+                        details = {"db_path": str(self.db_path), "quick_check_output": results}
+                        if extra:
+                            details.update(extra)
+                        log_event(
+                            "database_corruption_detected",
+                            f"Fatal: SQLite integrity check failed on {self.db_path}: {self._corruption_reason}",
+                            level=40,
+                            details=details,
+                        )
+                        await self._conn.close()  # type: ignore[union-attr]
+                        self._conn = None
+                        raise DatabaseCorruptionError(
+                            f"SQLite database at {self.db_path} is corrupt: {self._corruption_reason}",
+                            db_path=self.db_path,
+                            raw_errors=results,
+                        )
+
+            try:
+                await self._conn.execute("PRAGMA temp_store=MEMORY;")
+                await self._conn.execute("PRAGMA cache_size=-64000;")
+                await self._conn.execute("PRAGMA mmap_size=268435456;")
+
+                db_size_bytes = self.db_path.stat().st_size
+                if db_size_bytes <= 64 * 1024 * 1024:
+                    await _verify_quick_check("PRAGMA quick_check;", "PRAGMA quick_check")
+                else:
+                    # For multi-hundred-MB historical databases (>64 MiB), a full-file PRAGMA quick_check
+                    # scans every historical candle/footprint page synchronously and stalls startup past IPC
+                    # readiness budgets (~22-58s on >1 GB DBs). Verify schema + critical account/catalog/config
+                    # B-trees synchronously (<5ms) so startup stays instant and header/config corruption still fails closed.
+                    await _verify_quick_check("PRAGMA quick_check(sqlite_schema);", "PRAGMA quick_check(sqlite_schema)")
+                    async with self._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table';"
+                    ) as tbl_cur:
+                        existing_tables = {str(r[0]) for r in await tbl_cur.fetchall() if r and len(r) > 0}
+
+                    for critical_table in (
+                        "application_metadata",
+                        "instruments",
+                        "users",
+                        "user_sessions",
+                        "user_workspace_settings",
+                        "settings",
+                    ):
+                        if critical_table in existing_tables:
+                            await _verify_quick_check(
+                                f"PRAGMA quick_check({critical_table});",
+                                f"PRAGMA quick_check({critical_table})",
+                                {"table": critical_table},
+                            )
+            except (sqlite3.DatabaseError, sqlite3.OperationalError) as exc:
+                self._is_corrupt = True
+                self._corruption_reason = f"DatabaseError during quick_check: {exc}"
+                log_event(
+                    "database_corruption_detected",
+                    f"Fatal: SQLite database error during integrity check on {self.db_path}: {exc}",
+                    level=40,
+                    details={"db_path": str(self.db_path), "error": str(exc)},
+                )
+                if self._conn is not None:
+                    try:
+                        await self._conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                raise DatabaseCorruptionError(
+                    f"SQLite database at {self.db_path} failed integrity check: {exc}",
+                    db_path=self.db_path,
+                    raw_errors=[str(exc)],
+                ) from exc
+
+        try:
+            await self._conn.execute("PRAGMA journal_mode=WAL;")
+            await self._conn.execute("PRAGMA synchronous=NORMAL;")
+            await self._conn.execute("PRAGMA foreign_keys=ON;")
+            await self._conn.execute("PRAGMA temp_store=MEMORY;")
+            await self._conn.execute("PRAGMA busy_timeout=30000;")
+            await self._conn.execute("PRAGMA journal_size_limit=67108864;")
+            await self._conn.execute("PRAGMA mmap_size=268435456;")
+            await self._conn.execute("PRAGMA cache_size=-64000;")
+        except (sqlite3.DatabaseError, sqlite3.OperationalError) as pragma_exc:
+            self._is_corrupt = True
+            self._corruption_reason = f"DatabaseError during pragma configuration: {pragma_exc}"
+            if self._conn is not None:
+                try:
+                    await self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+            raise DatabaseCorruptionError(
+                f"SQLite database at {self.db_path} failed pragma initialization: {pragma_exc}",
+                db_path=self.db_path,
+                raw_errors=[str(pragma_exc)],
+            ) from pragma_exc
 
         legacy_instruments, legacy_candles, legacy_gaps = await self._migrate_v1_to_v2_if_needed()
         prev_schema_version = await self._peek_existing_schema_version()
@@ -312,6 +598,7 @@ class DatabaseManager:
         )
         await self._migrate_candles_timeframe_check_if_needed()
         await self._migrate_instruments_category_check_if_needed()
+        await self._migrate_orderflow_product_type_check_if_needed()
         if prev_schema_version is not None and prev_schema_version != SCHEMA_VERSION:
             log_event(
                 "database_migration_complete",
@@ -340,6 +627,20 @@ class DatabaseManager:
         if legacy_instruments:
             await self._restore_legacy_instruments(legacy_instruments, now_iso)
         await self._seed_instruments(now_iso)
+        # Deactivate deprecated SAMCO catalog rows (preserving FK references) and remove saved samco_config
+        await self._conn.execute(
+            "UPDATE instruments SET is_active = 0 WHERE UPPER(data_provider) = 'SAMCO' OR UPPER(id) LIKE 'SAMCO:%';"
+        )
+        await self._conn.execute("DELETE FROM settings WHERE key = 'samco_config';")
+        # Purge corrupted legacy FYERS candles saved under non-native timeframes via old '1' fallback
+        await self._conn.execute(
+            """
+            DELETE FROM candles
+            WHERE UPPER(instrument_id) LIKE 'FYERS:%'
+              AND source = 'fyers_rest'
+              AND timeframe NOT IN ('1m','2m','3m','5m','10m','15m','30m','1h','2h','4h','1D','1W','1M');
+            """
+        )
         # Auto-correct precision for meme/sub-cent futures instruments where price_precision defaulted to 2
         await self._conn.execute(
             """
@@ -377,14 +678,6 @@ class DatabaseManager:
                 OR symbol LIKE '%XEC%'
                 OR symbol LIKE '%CHEEMS%'
               );
-            """
-        )
-        # Migrate any legacy 'light' workspace themes to 'dark' for dark terminal aesthetic
-        await self._conn.execute(
-            """
-            UPDATE user_workspace_settings
-            SET value_json = replace(value_json, '"theme": "light"', '"theme": "dark"')
-            WHERE setting_key = 'workspace_profile' AND value_json LIKE '%"theme": "light"%';
             """
         )
         if legacy_candles:
@@ -462,6 +755,171 @@ class DatabaseManager:
                     ON candles (instrument_id, timeframe, open_time_ms DESC);
                 """
             )
+            await self.connection.commit()
+        finally:
+            await self.connection.execute("PRAGMA foreign_keys=ON;")
+
+    async def _migrate_orderflow_product_type_check_if_needed(self) -> None:
+        """Upgrade orderflow SQLite tables CHECK constraints to include STOCK, OPTIONS, and INDEX."""
+        async with self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='footprint_clusters';"
+        ) as cur:
+            fp_row = await cur.fetchone()
+        async with self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='orderbook_heatmap_snapshots';"
+        ) as cur:
+            hm_row = await cur.fetchone()
+
+        need_fp = bool(fp_row and fp_row["sql"] and "'STOCK'" not in str(fp_row["sql"]))
+        need_hm = bool(hm_row and hm_row["sql"] and "'STOCK'" not in str(hm_row["sql"]))
+        if not need_fp and not need_hm:
+            return
+
+        log_event("database_migration_start", "Upgrading orderflow tables CHECK constraints for STOCK/OPTIONS/INDEX")
+        await self.connection.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            if need_fp:
+                await self.connection.executescript(
+                    """
+                    DROP TABLE IF EXISTS footprint_clusters_migrated;
+                    CREATE TABLE footprint_clusters_migrated (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        timeframe TEXT NOT NULL CHECK (length(timeframe) BETWEEN 2 AND 8),
+                        candle_open_ms INTEGER NOT NULL CHECK (candle_open_ms > 0),
+                        price_level REAL NOT NULL CHECK (price_level > 0),
+                        tick_size REAL NOT NULL CHECK (tick_size > 0),
+                        bid_volume REAL NOT NULL DEFAULT 0 CHECK (bid_volume >= 0),
+                        ask_volume REAL NOT NULL DEFAULT 0 CHECK (ask_volume >= 0),
+                        unclassified_volume REAL NOT NULL DEFAULT 0 CHECK (unclassified_volume >= 0),
+                        delta REAL NOT NULL,
+                        total_volume REAL NOT NULL CHECK (total_volume >= 0),
+                        trade_count INTEGER NOT NULL DEFAULT 0 CHECK (trade_count >= 0),
+                        unclassified_trade_count INTEGER NOT NULL DEFAULT 0 CHECK (unclassified_trade_count >= 0),
+                        provenance TEXT NOT NULL,
+                        aggressor_classification TEXT NOT NULL DEFAULT 'EXCHANGE_MAKER_FLAG'
+                            CHECK (aggressor_classification IN ('EXCHANGE_MAKER_FLAG', 'PARTIAL_UNCLASSIFIED', 'UNAVAILABLE')),
+                        is_complete INTEGER NOT NULL DEFAULT 0 CHECK (is_complete IN (0, 1)),
+                        has_missing_data INTEGER NOT NULL DEFAULT 0 CHECK (has_missing_data IN (0, 1)),
+                        updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT,
+                        UNIQUE (instrument_id, timeframe, candle_open_ms, price_level)
+                    );
+                    INSERT INTO footprint_clusters_migrated SELECT * FROM footprint_clusters;
+                    DROP TABLE footprint_clusters;
+                    ALTER TABLE footprint_clusters_migrated RENAME TO footprint_clusters;
+                    CREATE INDEX IF NOT EXISTS idx_footprint_inst_tf_time
+                        ON footprint_clusters (instrument_id, timeframe, candle_open_ms DESC, price_level ASC);
+                    CREATE INDEX IF NOT EXISTS idx_footprint_retention
+                        ON footprint_clusters (candle_open_ms ASC, instrument_id);
+
+                    DROP TABLE IF EXISTS footprint_candle_status_migrated;
+                    CREATE TABLE footprint_candle_status_migrated (
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        timeframe TEXT NOT NULL CHECK (length(timeframe) BETWEEN 2 AND 8),
+                        candle_open_ms INTEGER NOT NULL CHECK (candle_open_ms > 0),
+                        tick_size REAL NOT NULL CHECK (tick_size > 0),
+                        capture_start_ms INTEGER,
+                        last_trade_ms INTEGER,
+                        total_bid_volume REAL NOT NULL DEFAULT 0 CHECK (total_bid_volume >= 0),
+                        total_ask_volume REAL NOT NULL DEFAULT 0 CHECK (total_ask_volume >= 0),
+                        total_unclassified_volume REAL NOT NULL DEFAULT 0 CHECK (total_unclassified_volume >= 0),
+                        candle_delta REAL NOT NULL DEFAULT 0,
+                        total_volume REAL NOT NULL DEFAULT 0 CHECK (total_volume >= 0),
+                        trade_count INTEGER NOT NULL DEFAULT 0 CHECK (trade_count >= 0),
+                        unclassified_trade_count INTEGER NOT NULL DEFAULT 0 CHECK (unclassified_trade_count >= 0),
+                        provenance TEXT NOT NULL,
+                        aggressor_classification TEXT NOT NULL DEFAULT 'EXCHANGE_MAKER_FLAG'
+                            CHECK (aggressor_classification IN ('EXCHANGE_MAKER_FLAG', 'PARTIAL_UNCLASSIFIED', 'UNAVAILABLE')),
+                        completeness_status TEXT NOT NULL DEFAULT 'PARTIAL_LIVE_SESSION',
+                        is_complete INTEGER NOT NULL DEFAULT 0 CHECK (is_complete IN (0, 1)),
+                        has_missing_data INTEGER NOT NULL DEFAULT 0 CHECK (has_missing_data IN (0, 1)),
+                        updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (instrument_id, timeframe, candle_open_ms),
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT
+                    );
+                    INSERT INTO footprint_candle_status_migrated SELECT * FROM footprint_candle_status;
+                    DROP TABLE footprint_candle_status;
+                    ALTER TABLE footprint_candle_status_migrated RENAME TO footprint_candle_status;
+                    CREATE INDEX IF NOT EXISTS idx_footprint_status_retention
+                        ON footprint_candle_status (candle_open_ms ASC, instrument_id);
+                    """
+                )
+            if need_hm:
+                await self.connection.executescript(
+                    """
+                    DROP TABLE IF EXISTS orderbook_heatmap_snapshots_migrated;
+                    CREATE TABLE orderbook_heatmap_snapshots_migrated (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        timestamp_ms INTEGER NOT NULL CHECK (timestamp_ms > 0),
+                        tick_size REAL NOT NULL CHECK (tick_size > 0),
+                        best_bid REAL,
+                        best_ask REAL,
+                        midpoint REAL,
+                        sequence_vs INTEGER,
+                        bids_json TEXT NOT NULL DEFAULT '[]',
+                        asks_json TEXT NOT NULL DEFAULT '[]',
+                        provenance TEXT NOT NULL,
+                        completeness_status TEXT NOT NULL DEFAULT 'COMPLETE',
+                        has_missing_data INTEGER NOT NULL DEFAULT 0 CHECK (has_missing_data IN (0, 1)),
+                        gap_start_ms INTEGER,
+                        gap_end_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT,
+                        UNIQUE (instrument_id, timestamp_ms)
+                    );
+                    INSERT INTO orderbook_heatmap_snapshots_migrated SELECT * FROM orderbook_heatmap_snapshots;
+                    DROP TABLE orderbook_heatmap_snapshots;
+                    ALTER TABLE orderbook_heatmap_snapshots_migrated RENAME TO orderbook_heatmap_snapshots;
+                    CREATE INDEX IF NOT EXISTS idx_heatmap_inst_time
+                        ON orderbook_heatmap_snapshots (instrument_id, timestamp_ms DESC);
+                    CREATE INDEX IF NOT EXISTS idx_heatmap_retention
+                        ON orderbook_heatmap_snapshots (timestamp_ms ASC, instrument_id);
+
+                    DROP TABLE IF EXISTS large_order_events_migrated;
+                    CREATE TABLE large_order_events_migrated (
+                        event_id TEXT PRIMARY KEY NOT NULL,
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        event_kind TEXT NOT NULL CHECK (event_kind IN ('FILLED', 'PENDING')),
+                        side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+                        pending_action TEXT CHECK (pending_action IN ('APPEARED', 'INCREASED', 'REDUCED', 'DISAPPEARED', 'REPLENISHED')),
+                        price REAL NOT NULL CHECK (price > 0),
+                        quantity REAL NOT NULL CHECK (quantity >= 0),
+                        previous_quantity REAL,
+                        timestamp_ms INTEGER NOT NULL CHECK (timestamp_ms > 0),
+                        threshold_mode TEXT NOT NULL,
+                        threshold_value REAL NOT NULL,
+                        baseline_value REAL,
+                        relative_ratio REAL,
+                        event_source TEXT NOT NULL,
+                        provenance TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT
+                    );
+                    INSERT INTO large_order_events_migrated SELECT * FROM large_order_events;
+                    DROP TABLE large_order_events;
+                    ALTER TABLE large_order_events_migrated RENAME TO large_order_events;
+                    CREATE INDEX IF NOT EXISTS idx_large_orders_inst_time
+                        ON large_order_events (instrument_id, timestamp_ms DESC);
+                    CREATE INDEX IF NOT EXISTS idx_large_orders_retention
+                        ON large_order_events (timestamp_ms ASC, instrument_id);
+                    """
+                )
             await self.connection.commit()
         finally:
             await self.connection.execute("PRAGMA foreign_keys=ON;")
@@ -548,6 +1006,171 @@ class DatabaseManager:
                     ALTER TABLE candles_migrated_cat RENAME TO candles;
                     CREATE INDEX IF NOT EXISTS idx_candles_inst_tf_time
                         ON candles (instrument_id, timeframe, open_time_ms DESC);
+                    """
+                )
+            await self.connection.commit()
+        finally:
+            await self.connection.execute("PRAGMA foreign_keys=ON;")
+
+    async def _migrate_orderflow_product_type_check_if_needed(self) -> None:
+        """Upgrade orderflow SQLite tables CHECK constraints to include STOCK, OPTIONS, and INDEX."""
+        async with self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='footprint_clusters';"
+        ) as cur:
+            fp_row = await cur.fetchone()
+        async with self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='orderbook_heatmap_snapshots';"
+        ) as cur:
+            hm_row = await cur.fetchone()
+
+        need_fp = bool(fp_row and fp_row["sql"] and "'STOCK'" not in str(fp_row["sql"]))
+        need_hm = bool(hm_row and hm_row["sql"] and "'STOCK'" not in str(hm_row["sql"]))
+        if not need_fp and not need_hm:
+            return
+
+        log_event("database_migration_start", "Upgrading orderflow tables CHECK constraints for STOCK/OPTIONS/INDEX")
+        await self.connection.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            if need_fp:
+                await self.connection.executescript(
+                    """
+                    DROP TABLE IF EXISTS footprint_clusters_migrated;
+                    CREATE TABLE footprint_clusters_migrated (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        timeframe TEXT NOT NULL CHECK (length(timeframe) BETWEEN 2 AND 8),
+                        candle_open_ms INTEGER NOT NULL CHECK (candle_open_ms > 0),
+                        price_level REAL NOT NULL CHECK (price_level > 0),
+                        tick_size REAL NOT NULL CHECK (tick_size > 0),
+                        bid_volume REAL NOT NULL DEFAULT 0 CHECK (bid_volume >= 0),
+                        ask_volume REAL NOT NULL DEFAULT 0 CHECK (ask_volume >= 0),
+                        unclassified_volume REAL NOT NULL DEFAULT 0 CHECK (unclassified_volume >= 0),
+                        delta REAL NOT NULL,
+                        total_volume REAL NOT NULL CHECK (total_volume >= 0),
+                        trade_count INTEGER NOT NULL DEFAULT 0 CHECK (trade_count >= 0),
+                        unclassified_trade_count INTEGER NOT NULL DEFAULT 0 CHECK (unclassified_trade_count >= 0),
+                        provenance TEXT NOT NULL,
+                        aggressor_classification TEXT NOT NULL DEFAULT 'EXCHANGE_MAKER_FLAG'
+                            CHECK (aggressor_classification IN ('EXCHANGE_MAKER_FLAG', 'PARTIAL_UNCLASSIFIED', 'UNAVAILABLE')),
+                        is_complete INTEGER NOT NULL DEFAULT 0 CHECK (is_complete IN (0, 1)),
+                        has_missing_data INTEGER NOT NULL DEFAULT 0 CHECK (has_missing_data IN (0, 1)),
+                        updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT,
+                        UNIQUE (instrument_id, timeframe, candle_open_ms, price_level)
+                    );
+                    INSERT INTO footprint_clusters_migrated SELECT * FROM footprint_clusters;
+                    DROP TABLE footprint_clusters;
+                    ALTER TABLE footprint_clusters_migrated RENAME TO footprint_clusters;
+                    CREATE INDEX IF NOT EXISTS idx_footprint_inst_tf_time
+                        ON footprint_clusters (instrument_id, timeframe, candle_open_ms DESC, price_level ASC);
+                    CREATE INDEX IF NOT EXISTS idx_footprint_retention
+                        ON footprint_clusters (candle_open_ms ASC, instrument_id);
+
+                    DROP TABLE IF EXISTS footprint_candle_status_migrated;
+                    CREATE TABLE footprint_candle_status_migrated (
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        timeframe TEXT NOT NULL CHECK (length(timeframe) BETWEEN 2 AND 8),
+                        candle_open_ms INTEGER NOT NULL CHECK (candle_open_ms > 0),
+                        tick_size REAL NOT NULL CHECK (tick_size > 0),
+                        capture_start_ms INTEGER,
+                        last_trade_ms INTEGER,
+                        total_bid_volume REAL NOT NULL DEFAULT 0 CHECK (total_bid_volume >= 0),
+                        total_ask_volume REAL NOT NULL DEFAULT 0 CHECK (total_ask_volume >= 0),
+                        total_unclassified_volume REAL NOT NULL DEFAULT 0 CHECK (total_unclassified_volume >= 0),
+                        candle_delta REAL NOT NULL DEFAULT 0,
+                        total_volume REAL NOT NULL DEFAULT 0 CHECK (total_volume >= 0),
+                        trade_count INTEGER NOT NULL DEFAULT 0 CHECK (trade_count >= 0),
+                        unclassified_trade_count INTEGER NOT NULL DEFAULT 0 CHECK (unclassified_trade_count >= 0),
+                        provenance TEXT NOT NULL,
+                        aggressor_classification TEXT NOT NULL DEFAULT 'EXCHANGE_MAKER_FLAG'
+                            CHECK (aggressor_classification IN ('EXCHANGE_MAKER_FLAG', 'PARTIAL_UNCLASSIFIED', 'UNAVAILABLE')),
+                        completeness_status TEXT NOT NULL DEFAULT 'PARTIAL_LIVE_SESSION',
+                        is_complete INTEGER NOT NULL DEFAULT 0 CHECK (is_complete IN (0, 1)),
+                        has_missing_data INTEGER NOT NULL DEFAULT 0 CHECK (has_missing_data IN (0, 1)),
+                        updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (instrument_id, timeframe, candle_open_ms),
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT
+                    );
+                    INSERT INTO footprint_candle_status_migrated SELECT * FROM footprint_candle_status;
+                    DROP TABLE footprint_candle_status;
+                    ALTER TABLE footprint_candle_status_migrated RENAME TO footprint_candle_status;
+                    CREATE INDEX IF NOT EXISTS idx_footprint_status_retention
+                        ON footprint_candle_status (candle_open_ms ASC, instrument_id);
+                    """
+                )
+            if need_hm:
+                await self.connection.executescript(
+                    """
+                    DROP TABLE IF EXISTS orderbook_heatmap_snapshots_migrated;
+                    CREATE TABLE orderbook_heatmap_snapshots_migrated (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        timestamp_ms INTEGER NOT NULL CHECK (timestamp_ms > 0),
+                        tick_size REAL NOT NULL CHECK (tick_size > 0),
+                        best_bid REAL,
+                        best_ask REAL,
+                        midpoint REAL,
+                        sequence_vs INTEGER,
+                        bids_json TEXT NOT NULL DEFAULT '[]',
+                        asks_json TEXT NOT NULL DEFAULT '[]',
+                        provenance TEXT NOT NULL,
+                        completeness_status TEXT NOT NULL DEFAULT 'COMPLETE',
+                        has_missing_data INTEGER NOT NULL DEFAULT 0 CHECK (has_missing_data IN (0, 1)),
+                        gap_start_ms INTEGER,
+                        gap_end_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT,
+                        UNIQUE (instrument_id, timestamp_ms)
+                    );
+                    INSERT INTO orderbook_heatmap_snapshots_migrated SELECT * FROM orderbook_heatmap_snapshots;
+                    DROP TABLE orderbook_heatmap_snapshots;
+                    ALTER TABLE orderbook_heatmap_snapshots_migrated RENAME TO orderbook_heatmap_snapshots;
+                    CREATE INDEX IF NOT EXISTS idx_heatmap_inst_time
+                        ON orderbook_heatmap_snapshots (instrument_id, timestamp_ms DESC);
+                    CREATE INDEX IF NOT EXISTS idx_heatmap_retention
+                        ON orderbook_heatmap_snapshots (timestamp_ms ASC, instrument_id);
+
+                    DROP TABLE IF EXISTS large_order_events_migrated;
+                    CREATE TABLE large_order_events_migrated (
+                        event_id TEXT PRIMARY KEY NOT NULL,
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        event_kind TEXT NOT NULL CHECK (event_kind IN ('FILLED', 'PENDING')),
+                        side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+                        pending_action TEXT CHECK (pending_action IN ('APPEARED', 'INCREASED', 'REDUCED', 'DISAPPEARED', 'REPLENISHED')),
+                        price REAL NOT NULL CHECK (price > 0),
+                        quantity REAL NOT NULL CHECK (quantity >= 0),
+                        previous_quantity REAL,
+                        timestamp_ms INTEGER NOT NULL CHECK (timestamp_ms > 0),
+                        threshold_mode TEXT NOT NULL,
+                        threshold_value REAL NOT NULL,
+                        baseline_value REAL,
+                        relative_ratio REAL,
+                        event_source TEXT NOT NULL,
+                        provenance TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT
+                    );
+                    INSERT INTO large_order_events_migrated SELECT * FROM large_order_events;
+                    DROP TABLE large_order_events;
+                    ALTER TABLE large_order_events_migrated RENAME TO large_order_events;
+                    CREATE INDEX IF NOT EXISTS idx_large_orders_inst_time
+                        ON large_order_events (instrument_id, timestamp_ms DESC);
+                    CREATE INDEX IF NOT EXISTS idx_large_orders_retention
+                        ON large_order_events (timestamp_ms ASC, instrument_id);
                     """
                 )
             await self.connection.commit()
@@ -660,6 +1283,171 @@ class DatabaseManager:
             await self.connection.commit()
         finally:
             await self.connection.execute("PRAGMA foreign_keys=ON;")
+
+    async def _migrate_orderflow_product_type_check_if_needed(self) -> None:
+        """Upgrade orderflow SQLite tables CHECK constraints to include STOCK, OPTIONS, and INDEX."""
+        async with self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='footprint_clusters';"
+        ) as cur:
+            fp_row = await cur.fetchone()
+        async with self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='orderbook_heatmap_snapshots';"
+        ) as cur:
+            hm_row = await cur.fetchone()
+
+        need_fp = bool(fp_row and fp_row["sql"] and "'STOCK'" not in str(fp_row["sql"]))
+        need_hm = bool(hm_row and hm_row["sql"] and "'STOCK'" not in str(hm_row["sql"]))
+        if not need_fp and not need_hm:
+            return
+
+        log_event("database_migration_start", "Upgrading orderflow tables CHECK constraints for STOCK/OPTIONS/INDEX")
+        await self.connection.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            if need_fp:
+                await self.connection.executescript(
+                    """
+                    DROP TABLE IF EXISTS footprint_clusters_migrated;
+                    CREATE TABLE footprint_clusters_migrated (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        timeframe TEXT NOT NULL CHECK (length(timeframe) BETWEEN 2 AND 8),
+                        candle_open_ms INTEGER NOT NULL CHECK (candle_open_ms > 0),
+                        price_level REAL NOT NULL CHECK (price_level > 0),
+                        tick_size REAL NOT NULL CHECK (tick_size > 0),
+                        bid_volume REAL NOT NULL DEFAULT 0 CHECK (bid_volume >= 0),
+                        ask_volume REAL NOT NULL DEFAULT 0 CHECK (ask_volume >= 0),
+                        unclassified_volume REAL NOT NULL DEFAULT 0 CHECK (unclassified_volume >= 0),
+                        delta REAL NOT NULL,
+                        total_volume REAL NOT NULL CHECK (total_volume >= 0),
+                        trade_count INTEGER NOT NULL DEFAULT 0 CHECK (trade_count >= 0),
+                        unclassified_trade_count INTEGER NOT NULL DEFAULT 0 CHECK (unclassified_trade_count >= 0),
+                        provenance TEXT NOT NULL,
+                        aggressor_classification TEXT NOT NULL DEFAULT 'EXCHANGE_MAKER_FLAG'
+                            CHECK (aggressor_classification IN ('EXCHANGE_MAKER_FLAG', 'PARTIAL_UNCLASSIFIED', 'UNAVAILABLE')),
+                        is_complete INTEGER NOT NULL DEFAULT 0 CHECK (is_complete IN (0, 1)),
+                        has_missing_data INTEGER NOT NULL DEFAULT 0 CHECK (has_missing_data IN (0, 1)),
+                        updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT,
+                        UNIQUE (instrument_id, timeframe, candle_open_ms, price_level)
+                    );
+                    INSERT INTO footprint_clusters_migrated SELECT * FROM footprint_clusters;
+                    DROP TABLE footprint_clusters;
+                    ALTER TABLE footprint_clusters_migrated RENAME TO footprint_clusters;
+                    CREATE INDEX IF NOT EXISTS idx_footprint_inst_tf_time
+                        ON footprint_clusters (instrument_id, timeframe, candle_open_ms DESC, price_level ASC);
+                    CREATE INDEX IF NOT EXISTS idx_footprint_retention
+                        ON footprint_clusters (candle_open_ms ASC, instrument_id);
+
+                    DROP TABLE IF EXISTS footprint_candle_status_migrated;
+                    CREATE TABLE footprint_candle_status_migrated (
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        timeframe TEXT NOT NULL CHECK (length(timeframe) BETWEEN 2 AND 8),
+                        candle_open_ms INTEGER NOT NULL CHECK (candle_open_ms > 0),
+                        tick_size REAL NOT NULL CHECK (tick_size > 0),
+                        capture_start_ms INTEGER,
+                        last_trade_ms INTEGER,
+                        total_bid_volume REAL NOT NULL DEFAULT 0 CHECK (total_bid_volume >= 0),
+                        total_ask_volume REAL NOT NULL DEFAULT 0 CHECK (total_ask_volume >= 0),
+                        total_unclassified_volume REAL NOT NULL DEFAULT 0 CHECK (total_unclassified_volume >= 0),
+                        candle_delta REAL NOT NULL DEFAULT 0,
+                        total_volume REAL NOT NULL DEFAULT 0 CHECK (total_volume >= 0),
+                        trade_count INTEGER NOT NULL DEFAULT 0 CHECK (trade_count >= 0),
+                        unclassified_trade_count INTEGER NOT NULL DEFAULT 0 CHECK (unclassified_trade_count >= 0),
+                        provenance TEXT NOT NULL,
+                        aggressor_classification TEXT NOT NULL DEFAULT 'EXCHANGE_MAKER_FLAG'
+                            CHECK (aggressor_classification IN ('EXCHANGE_MAKER_FLAG', 'PARTIAL_UNCLASSIFIED', 'UNAVAILABLE')),
+                        completeness_status TEXT NOT NULL DEFAULT 'PARTIAL_LIVE_SESSION',
+                        is_complete INTEGER NOT NULL DEFAULT 0 CHECK (is_complete IN (0, 1)),
+                        has_missing_data INTEGER NOT NULL DEFAULT 0 CHECK (has_missing_data IN (0, 1)),
+                        updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms > 0),
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (instrument_id, timeframe, candle_open_ms),
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT
+                    );
+                    INSERT INTO footprint_candle_status_migrated SELECT * FROM footprint_candle_status;
+                    DROP TABLE footprint_candle_status;
+                    ALTER TABLE footprint_candle_status_migrated RENAME TO footprint_candle_status;
+                    CREATE INDEX IF NOT EXISTS idx_footprint_status_retention
+                        ON footprint_candle_status (candle_open_ms ASC, instrument_id);
+                    """
+                )
+            if need_hm:
+                await self.connection.executescript(
+                    """
+                    DROP TABLE IF EXISTS orderbook_heatmap_snapshots_migrated;
+                    CREATE TABLE orderbook_heatmap_snapshots_migrated (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        timestamp_ms INTEGER NOT NULL CHECK (timestamp_ms > 0),
+                        tick_size REAL NOT NULL CHECK (tick_size > 0),
+                        best_bid REAL,
+                        best_ask REAL,
+                        midpoint REAL,
+                        sequence_vs INTEGER,
+                        bids_json TEXT NOT NULL DEFAULT '[]',
+                        asks_json TEXT NOT NULL DEFAULT '[]',
+                        provenance TEXT NOT NULL,
+                        completeness_status TEXT NOT NULL DEFAULT 'COMPLETE',
+                        has_missing_data INTEGER NOT NULL DEFAULT 0 CHECK (has_missing_data IN (0, 1)),
+                        gap_start_ms INTEGER,
+                        gap_end_ms INTEGER,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT,
+                        UNIQUE (instrument_id, timestamp_ms)
+                    );
+                    INSERT INTO orderbook_heatmap_snapshots_migrated SELECT * FROM orderbook_heatmap_snapshots;
+                    DROP TABLE orderbook_heatmap_snapshots;
+                    ALTER TABLE orderbook_heatmap_snapshots_migrated RENAME TO orderbook_heatmap_snapshots;
+                    CREATE INDEX IF NOT EXISTS idx_heatmap_inst_time
+                        ON orderbook_heatmap_snapshots (instrument_id, timestamp_ms DESC);
+                    CREATE INDEX IF NOT EXISTS idx_heatmap_retention
+                        ON orderbook_heatmap_snapshots (timestamp_ms ASC, instrument_id);
+
+                    DROP TABLE IF EXISTS large_order_events_migrated;
+                    CREATE TABLE large_order_events_migrated (
+                        event_id TEXT PRIMARY KEY NOT NULL,
+                        instrument_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT 'COINDCX',
+                        product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
+                        event_kind TEXT NOT NULL CHECK (event_kind IN ('FILLED', 'PENDING')),
+                        side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+                        pending_action TEXT CHECK (pending_action IN ('APPEARED', 'INCREASED', 'REDUCED', 'DISAPPEARED', 'REPLENISHED')),
+                        price REAL NOT NULL CHECK (price > 0),
+                        quantity REAL NOT NULL CHECK (quantity >= 0),
+                        previous_quantity REAL,
+                        timestamp_ms INTEGER NOT NULL CHECK (timestamp_ms > 0),
+                        threshold_mode TEXT NOT NULL,
+                        threshold_value REAL NOT NULL,
+                        baseline_value REAL,
+                        relative_ratio REAL,
+                        event_source TEXT NOT NULL,
+                        provenance TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT
+                    );
+                    INSERT INTO large_order_events_migrated SELECT * FROM large_order_events;
+                    DROP TABLE large_order_events;
+                    ALTER TABLE large_order_events_migrated RENAME TO large_order_events;
+                    CREATE INDEX IF NOT EXISTS idx_large_orders_inst_time
+                        ON large_order_events (instrument_id, timestamp_ms DESC);
+                    CREATE INDEX IF NOT EXISTS idx_large_orders_retention
+                        ON large_order_events (timestamp_ms ASC, instrument_id);
+                    """
+                )
+            await self.connection.commit()
+        finally:
+            await self.connection.execute("PRAGMA foreign_keys=ON;")
         log_event(
             "database_migration_complete",
             f"SQLite schema migrated to v2 (preserved {len(preserved_instruments)} instruments, {len(preserved_candles)} candles, {len(preserved_gaps)} gaps)",
@@ -754,6 +1542,35 @@ class DatabaseManager:
                 ),
             )
 
+        # Seed initial fallback instruments for Binance Spot/Futures and CoinDCX Futures if missing
+        additional_seeds = [
+            ("BINANCE:SPOT:BTCUSDT", "BTCUSDT", "BTC/USDT Spot", "CRYPTO", "BTC", "USDT", "BINANCE", "SPOT", "BTCUSDT", "BTCUSDT", 0.01, 2, 4),
+            ("BINANCE:SPOT:BTCUSD", "BTCUSD", "BTC/USD Spot", "CRYPTO", "BTC", "USD", "BINANCE", "SPOT", "BTCUSD", "BTCUSD", 0.01, 2, 4),
+            ("BINANCE:SPOT:ETHUSDT", "ETHUSDT", "ETH/USDT Spot", "CRYPTO", "ETH", "USDT", "BINANCE", "SPOT", "ETHUSDT", "ETHUSDT", 0.01, 2, 4),
+            ("BINANCE:FUTURES:BTCUSDT", "BTCUSDT", "BTCUSDT Perpetual Futures", "CRYPTO", "BTC", "USDT", "BINANCE", "FUTURES", "BTCUSDT", "BTCUSDT", 0.1, 1, 3),
+            ("BINANCE:FUTURES:ETHUSDT", "ETHUSDT", "ETHUSDT Perpetual Futures", "CRYPTO", "ETH", "USDT", "BINANCE", "FUTURES", "ETHUSDT", "ETHUSDT", 0.01, 2, 3),
+            ("COINDCX:FUTURES:B-BTC_USDT", "B-BTC_USDT", "BTCUSDT Perpetual", "CRYPTO", "BTC", "USDT", "COINDCX", "FUTURES", "B-BTC_USDT", "B-BTC_USDT", 0.1, 1, 3),
+        ]
+        for row in additional_seeds:
+            await self.connection.execute(
+                """
+                INSERT INTO instruments (
+                    id, symbol, display_name, asset_category,
+                    base_currency, quote_currency, data_provider,
+                    product_type, provider_symbol, provider_pair,
+                    margin_currency, pip_size, price_precision, quantity_precision,
+                    is_active, feed_status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO NOTHING;
+                """,
+                (
+                    row[0], row[1], row[2], row[3], row[4], row[5], row[6],
+                    row[7], row[8], row[9], None, row[10], row[11], row[12],
+                    1, "OFFLINE_CATALOG", now_iso,
+                ),
+            )
+
     async def sync_coindcx_instruments(
         self,
         discovered_instruments: list[dict[str, Any]],
@@ -776,9 +1593,22 @@ class DatabaseManager:
             # Remove any CoinDCX instruments that are not part of the active discovered set
             if discovered_ids:
                 placeholders = ",".join("?" for _ in discovered_ids)
+                try:
+                    await self.connection.execute(
+                        f"""
+                        DELETE FROM instruments
+                        WHERE data_provider = 'COINDCX'
+                          AND id NOT IN ({placeholders})
+                          AND id NOT IN (SELECT DISTINCT instrument_id FROM candles);
+                        """,
+                        tuple(discovered_ids),
+                    )
+                except Exception:
+                    pass
                 await self.connection.execute(
                     f"""
-                    DELETE FROM instruments
+                    UPDATE instruments
+                    SET is_active = 0, feed_status = 'INACTIVE'
                     WHERE data_provider = 'COINDCX'
                       AND id NOT IN ({placeholders});
                     """,
@@ -896,9 +1726,22 @@ class DatabaseManager:
                 for inst in ALL_EXNESS_INSTRUMENTS
             ]
 
+            try:
+                await self.connection.execute(
+                    """
+                    DELETE FROM instruments
+                    WHERE data_provider = 'EXNESS_API'
+                      AND asset_category IN ('STOCK', 'INDEX')
+                      AND id NOT IN (SELECT DISTINCT instrument_id FROM candles);
+                    """
+                )
+            except Exception:
+                pass
+
             await self.connection.execute(
                 """
-                DELETE FROM instruments
+                UPDATE instruments
+                SET is_active = 0, feed_status = 'DEPRECATED'
                 WHERE data_provider = 'EXNESS_API'
                   AND asset_category IN ('STOCK', 'INDEX');
                 """
@@ -1076,13 +1919,27 @@ class DatabaseManager:
                 except Exception:
                     pass
 
-            # 3. Clean up obsolete legacy Binance Spot USDT instrument rows
+            # 3. Clean up obsolete legacy Binance Spot USDT instrument rows safely
+            try:
+                await self.connection.execute(
+                    """
+                    DELETE FROM instruments
+                    WHERE data_provider = 'BINANCE'
+                      AND product_type = 'SPOT'
+                      AND (quote_currency = 'USDT' OR id LIKE 'BINANCE:SPOT:%USDT' OR symbol LIKE '%USDT')
+                      AND id NOT IN (SELECT DISTINCT instrument_id FROM candles);
+                    """
+                )
+            except Exception:
+                pass
+
             await self.connection.execute(
                 """
-                DELETE FROM instruments
+                UPDATE instruments
+                SET is_active = 0, feed_status = 'DEPRECATED'
                 WHERE data_provider = 'BINANCE'
                   AND product_type = 'SPOT'
-                  AND (quote_currency = 'USDT' OR id LIKE 'BINANCE:SPOT:%USDT' OR symbol LIKE '%USDT')
+                  AND (quote_currency = 'USDT' OR id LIKE 'BINANCE:SPOT:%USDT' OR symbol LIKE '%USDT');
                 """
             )
 
@@ -1113,11 +1970,14 @@ class DatabaseManager:
             "totalSynced": len(all_records),
         }
 
-    async def sync_fyers_catalog(self) -> dict[str, int]:
+    async def sync_fyers_catalog(
+        self,
+        instruments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, int]:
         """Atomically sync FYERS NSE/BSE Stock and Index instruments into SQLite catalog."""
-        from app.market_data.fyers.catalog import CORE_FYERS_INSTRUMENTS
+        from app.market_data.fyers.catalog import ALL_FYERS_INSTRUMENTS
 
-        all_insts = CORE_FYERS_INSTRUMENTS
+        all_insts = instruments if instruments is not None else ALL_FYERS_INSTRUMENTS
 
         async with self._db_lock:
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -1178,23 +2038,105 @@ class DatabaseManager:
                 """,
                 rows,
             )
-            # Remove any legacy DHAN / SAMCO instruments if still lingering
-            await self.connection.execute("DELETE FROM instruments WHERE data_provider IN ('DHAN', 'SAMCO');")
+            # Remove any legacy DHAN instruments if still lingering
+            try:
+                await self.connection.execute(
+                    """
+                    DELETE FROM instruments
+                    WHERE data_provider = 'DHAN'
+                      AND id NOT IN (SELECT DISTINCT instrument_id FROM candles);
+                    """
+                )
+            except Exception:
+                pass
+
+            await self.connection.execute(
+                """
+                UPDATE instruments
+                SET is_active = 0, feed_status = 'DEPRECATED'
+                WHERE data_provider = 'DHAN';
+                """
+            )
             await self.connection.commit()
 
         stock_count = sum(1 for x in all_insts if x["assetCategory"] == "STOCK")
         index_count = sum(1 for x in all_insts if x["assetCategory"] == "INDEX")
+        futures_count = sum(1 for x in all_insts if x.get("productType") == "FUTURES")
         return {
             "stockCount": stock_count,
             "indexCount": index_count,
+            "futuresCount": futures_count,
             "totalSynced": len(all_insts),
         }
 
-    async def close(self) -> None:
-        if self._conn is not None:
-            await self._conn.close()
-            self._conn = None
-            log_event("database_closed", "SQLite database connection closed cleanly")
+    async def close(self, *, checkpoint_timeout_sec: float = 3.0) -> None:
+        """Safely shut down database: disable writes, checkpoint WAL (TRUNCATE), and close connection."""
+        self._is_closing = True
+        if self._conn is None:
+            return
+
+        checkpoint_status: dict[str, Any] = {
+            "attempted": False,
+            "busy": None,
+            "log_frames": None,
+            "checkpointed_frames": None,
+            "success": False,
+            "error": None,
+        }
+
+        try:
+            async with self._db_lock:
+                # Set busy_timeout to a bounded value (50ms) during shutdown checkpoint
+                # so wal_checkpoint does not block inside SQLite for 5000ms if readers are active
+                try:
+                    await self._conn.execute("PRAGMA busy_timeout=50;")
+                except Exception:
+                    pass
+                t0 = time.monotonic()
+                attempts = 0
+                max_cp_attempts = 5
+                while attempts < max_cp_attempts and (time.monotonic() - t0) < checkpoint_timeout_sec:
+                    attempts += 1
+                    try:
+                        checkpoint_status["attempted"] = True
+                        async with self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);") as cursor:
+                            row = await cursor.fetchone()
+                            if row is not None:
+                                busy, log_f, cp_f = int(row[0]), int(row[1]), int(row[2])
+                                checkpoint_status["busy"] = busy
+                                checkpoint_status["log_frames"] = log_f
+                                checkpoint_status["checkpointed_frames"] = cp_f
+                                if busy == 0:
+                                    checkpoint_status["success"] = True
+                                    break
+                                log_event(
+                                    "wal_checkpoint_blocked",
+                                    f"PRAGMA wal_checkpoint(TRUNCATE) blocked (busy=1, log={log_f}, cp={cp_f}), retry {attempts}/{max_cp_attempts}",
+                                    level=30,
+                                    details={"attempt": attempts, "busy": busy, "log": log_f, "checkpointed": cp_f},
+                                )
+                    except Exception as cp_exc:
+                        checkpoint_status["error"] = str(cp_exc)
+                        log_event("wal_checkpoint_error", f"Error during wal_checkpoint: {cp_exc}", level=30)
+                        break
+                    await asyncio.sleep(min(0.05 * (2 ** (attempts - 1)), 0.20))
+
+                if not checkpoint_status["success"] and checkpoint_status["attempted"]:
+                    log_event(
+                        "wal_checkpoint_incomplete",
+                        f"WAL checkpoint(TRUNCATE) could not fully complete before shutdown: busy={checkpoint_status['busy']}, log={checkpoint_status['log_frames']}. WAL file preserved for startup recovery.",
+                        level=30,
+                        details=checkpoint_status,
+                    )
+        finally:
+            if self._conn is not None:
+                await self._conn.close()
+                self._conn = None
+                log_event(
+                    "database_closed",
+                    "SQLite database connection closed cleanly",
+                    details={"checkpoint": checkpoint_status},
+                )
 
     async def get_journal_mode(self) -> str:
         async with self.connection.execute("PRAGMA journal_mode;") as cursor:
@@ -1254,11 +2196,39 @@ class DatabaseManager:
                 counts[str(r[0])] = int(r[1])
         return counts
 
-    async def get_instrument_by_id_or_symbol(self, identifier: str) -> dict[str, Any] | None:
+    async def get_instrument_by_id_or_symbol(
+        self,
+        identifier: str,
+        provider: str | None = None,
+        product_type: str | None = None,
+    ) -> dict[str, Any] | None:
         """Resolve an instrument by composite ID ('COINDCX:SPOT:BTCUSDT') or display symbol ('BTCUSDT')."""
         clean = identifier.strip().upper()
-        async with self.connection.execute(
-            """
+        parts = clean.split(":")
+        exact_id = clean if len(parts) >= 3 else None
+        raw_prov = provider.strip().upper() if provider else (parts[0] if exact_id else None)
+        filter_provider = "EXNESS_API" if raw_prov == "EXNESS" else raw_prov
+        filter_product = product_type.strip().upper() if product_type else (parts[1] if exact_id else None)
+
+        clauses: list[str] = ["UPPER(data_provider) != 'SAMCO'"]
+        params: list[Any] = []
+
+        if exact_id:
+            clauses.append("UPPER(id) = ?")
+            params.append(exact_id)
+        else:
+            clauses.append("(UPPER(id) = ? OR UPPER(symbol) = ?)")
+            params.extend([clean, clean])
+
+        if filter_provider:
+            clauses.append("UPPER(data_provider) = ?")
+            params.append(filter_provider)
+        if filter_product:
+            clauses.append("UPPER(product_type) = ?")
+            params.append(filter_product)
+
+        where_sql = " AND ".join(clauses)
+        sql = f"""
             SELECT
                 id, symbol, display_name, asset_category,
                 base_currency, quote_currency, data_provider,
@@ -1266,15 +2236,94 @@ class DatabaseManager:
                 margin_currency, pip_size, price_precision, quantity_precision,
                 is_active, feed_status, last_discovered_at, provider_metadata_json
             FROM instruments
-            WHERE UPPER(id) = ? OR UPPER(symbol) = ?
+            WHERE {where_sql}
             ORDER BY
                 CASE WHEN UPPER(id) = ? THEN 0 ELSE 1 END,
                 CASE product_type WHEN 'FOREX' THEN 1 WHEN 'SPOT' THEN 2 ELSE 3 END
             LIMIT 1;
-            """,
-            (clean, clean, clean),
-        ) as cursor:
+        """
+        params.append(clean)
+        async with self.connection.execute(sql, tuple(params)) as cursor:
             r = await cursor.fetchone()
+            if not r and exact_id and exact_id.startswith("BINANCE:SPOT:"):
+                alt_id = exact_id[:-4] + "USD" if exact_id.endswith("USDT") else (exact_id[:-3] + "USDT" if exact_id.endswith("USD") else None)
+                if alt_id:
+                    async with self.connection.execute(
+                        "SELECT id, symbol, display_name, asset_category, base_currency, quote_currency, data_provider, product_type, provider_symbol, provider_pair, margin_currency, pip_size, price_precision, quantity_precision, is_active, feed_status, last_discovered_at, provider_metadata_json FROM instruments WHERE UPPER(id) = ? LIMIT 1;",
+                        (alt_id,),
+                    ) as cursor2:
+                        r = await cursor2.fetchone()
+            if not r and exact_id and (exact_id.startswith("BINANCE:") or exact_id.startswith("COINDCX:") or exact_id.startswith("EXNESS:") or exact_id.startswith("FYERS:")):
+                parts = exact_id.split(":")
+                if len(parts) >= 3 and parts[1] in ("FOREX", "SPOT", "FUTURES", "STOCK", "INDEX"):
+                    prov = "EXNESS_API" if parts[0] == "EXNESS" else parts[0]
+                    ptype = parts[1]
+                    sym = parts[2]
+                    cat = "FOREX" if ptype == "FOREX" else ("STOCK" if ptype == "STOCK" else ("INDEX" if ptype == "INDEX" else "CRYPTO"))
+                    async with self.connection.execute(
+                        "SELECT id, symbol, display_name, asset_category, base_currency, quote_currency, data_provider, product_type, provider_symbol, provider_pair, margin_currency, pip_size, price_precision, quantity_precision, is_active, feed_status, last_discovered_at, provider_metadata_json FROM instruments WHERE UPPER(symbol) = ? LIMIT 1;",
+                        (sym,),
+                    ) as cursor_sym:
+                        r_sym = await cursor_sym.fetchone()
+                        if r_sym:
+                            base_c = r_sym["base_currency"]
+                            quote_c = r_sym["quote_currency"]
+                            pip_s = float(r_sym["pip_size"] or 0.01)
+                            p_prec = int(r_sym["price_precision"] or 2)
+                            q_prec = int(r_sym["quantity_precision"] or 4)
+                        elif ptype == "FOREX":
+                            base_c = sym[:3] if len(sym) == 6 else sym
+                            quote_c = sym[3:] if len(sym) == 6 else "USD"
+                            pip_s = 0.0001 if (len(sym) == 6 and not sym.endswith("JPY")) else 0.01
+                            p_prec = 5 if pip_s == 0.0001 else 3
+                            q_prec = 2
+                        else:
+                            base_c = sym[:-4] if sym.endswith("USDT") else (sym[:-3] if sym.endswith("USD") else sym)
+                            quote_c = "USDT" if sym.endswith("USDT") else ("USD" if sym.endswith("USD") else "USD")
+                            pip_s = 0.01
+                            p_prec = 2
+                            q_prec = 4
+                        now_str = datetime.now(timezone.utc).isoformat()
+                        await self.connection.execute(
+                            """
+                            INSERT INTO instruments (
+                                id, symbol, display_name, asset_category,
+                                base_currency, quote_currency, data_provider,
+                                product_type, provider_symbol, provider_pair,
+                                margin_currency, pip_size, price_precision, quantity_precision,
+                                is_active, feed_status, last_discovered_at, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(id) DO NOTHING;
+                            """,
+                            (
+                                exact_id, sym, f"{sym} ({ptype.title()})", cat,
+                                base_c, quote_c, prov, ptype, sym, sym,
+                                quote_c if ptype in ("FUTURES", "FOREX") else None,
+                                pip_s, p_prec, q_prec, 1, "DISCOVERED",
+                                now_str, now_str,
+                            ),
+                        )
+                        await self.connection.commit()
+                        return {
+                            "id": exact_id,
+                            "symbol": sym,
+                            "displayName": f"{sym} ({ptype.title()})",
+                            "assetCategory": cat,
+                            "baseCurrency": base_c,
+                            "quoteCurrency": quote_c,
+                            "dataProvider": prov,
+                            "productType": ptype,
+                            "providerSymbol": sym,
+                            "providerPair": sym,
+                            "marginCurrency": quote_c if ptype == "FUTURES" else None,
+                            "pipSize": pip_s,
+                            "pricePrecision": p_prec,
+                            "quantityPrecision": q_prec,
+                            "isActive": True,
+                            "feedStatus": "DISCOVERED",
+                            "lastDiscoveredAt": datetime.now(timezone.utc).isoformat(),
+                            "providerMetadataJson": None,
+                        }
             if not r:
                 return None
             return self._row_to_instrument_dict(r)
@@ -1324,7 +2373,7 @@ class DatabaseManager:
         if category and category.upper() in ("FOREX", "CRYPTO", "STOCK", "INDEX"):
             query += " AND asset_category = ?"
             params.append(category.upper())
-        if provider and provider.upper() in ("COINDCX", "EXNESS_API"):
+        if provider and provider.upper() in ("COINDCX", "EXNESS_API", "BINANCE", "FYERS"):
             query += " AND data_provider = ?"
             params.append(provider.upper())
         if product_type and product_type.upper() in ("SPOT", "FUTURES", "FOREX", "STOCK", "INDEX"):
@@ -1340,9 +2389,16 @@ class DatabaseManager:
             rows = await cursor.fetchall()
             return [self._row_to_instrument_dict(r) for r in rows]
 
-    async def _resolve_candle_identity(self, raw_identifier: str) -> tuple[str, str, str, str]:
+    async def _resolve_candle_identity(
+        self,
+        raw_identifier: str,
+        provider: str | None = None,
+        product_type: str | None = None,
+    ) -> tuple[str, str, str, str]:
         """Resolve `(instrument_id, display_symbol, provider, product_type)` for a candle."""
-        inst = await self.get_instrument_by_id_or_symbol(raw_identifier)
+        inst = await self.get_instrument_by_id_or_symbol(
+            raw_identifier, provider=provider, product_type=product_type
+        )
         if inst is not None:
             return (
                 str(inst["id"]),
@@ -1351,11 +2407,11 @@ class DatabaseManager:
                 str(inst["productType"]),
             )
         # If not found in instruments, pass raw_identifier so SQLite FK constraint rejects it
-        return (raw_identifier, raw_identifier, "COINDCX", "SPOT")
+        return (raw_identifier, raw_identifier, provider or "COINDCX", product_type or "SPOT")
 
     async def insert_candle(self, candle: CandleInput, *, upsert: bool = False) -> None:
         """Insert a validated canonical OHLCV candle."""
-        async with self._db_lock:
+        async def _do_insert() -> None:
             now_iso = datetime.now(timezone.utc).isoformat()
             inst_id, disp_sym, provider, prod_type = await self._resolve_candle_identity(candle.symbol)
 
@@ -1409,11 +2465,14 @@ class DatabaseManager:
             )
             await self.connection.commit()
 
+        await self.execute_write_with_retry("insert_candle", _do_insert)
+
     async def insert_candles_batch(self, candles: list[CandleInput]) -> int:
         """Atomically insert or update a batch of validated OHLCV candles in a single WAL transaction."""
         if not candles:
             return 0
-        async with self._db_lock:
+
+        async def _do_batch() -> int:
             now_iso = datetime.now(timezone.utc).isoformat()
 
             # Cache identity lookups across the batch
@@ -1467,11 +2526,14 @@ class DatabaseManager:
             await self.connection.commit()
             return len(rows)
 
+        return await self.execute_write_with_retry("insert_candles_batch", _do_batch)
+
     async def insert_data_gaps_batch(self, gaps: list[Any]) -> int:
         """Persist detected missing interval ranges into `data_gaps`."""
         if not gaps:
             return 0
-        async with self._db_lock:
+
+        async def _do_gaps() -> int:
             now_iso = datetime.now(timezone.utc).isoformat()
             identity_cache: dict[str, tuple[str, str, str, str]] = {}
             rows: list[tuple[Any, ...]] = []
@@ -1508,6 +2570,36 @@ class DatabaseManager:
             await self.connection.commit()
             return len(rows)
 
+        return await self.execute_write_with_retry("insert_data_gaps_batch", _do_gaps)
+
+    async def resolve_data_gaps_in_range(
+        self,
+        symbol_or_id: str,
+        timeframe: str,
+        start_ms: int,
+        end_ms: int,
+    ) -> int:
+        """Delete stale data_gaps fully covered by a newly repaired continuous interval."""
+        if end_ms < start_ms or start_ms <= 0:
+            return 0
+        inst_id, _, _, _ = await self._resolve_candle_identity(symbol_or_id)
+
+        async def _do_clear() -> int:
+            cur = await self.connection.execute(
+                """
+                DELETE FROM data_gaps
+                WHERE instrument_id = ? AND timeframe = ?
+                  AND gap_start_ms >= ? AND gap_end_ms <= ?;
+                """,
+                (inst_id, timeframe, int(start_ms), int(end_ms)),
+            )
+            await self.connection.commit()
+            removed = max(0, int(cur.rowcount or 0))
+            await cur.close()
+            return removed
+
+        return await self.execute_write_with_retry("resolve_data_gaps_in_range", _do_clear)
+
     async def get_candles(
         self,
         symbol_or_id: str,
@@ -1516,8 +2608,12 @@ class DatabaseManager:
         *,
         start_time_ms: int | None = None,
         end_time_ms: int | None = None,
+        provider: str | None = None,
+        product_type: str | None = None,
     ) -> list[dict[str, Any]]:
-        inst_id, _, _, _ = await self._resolve_candle_identity(symbol_or_id)
+        inst_id, _, _, _ = await self._resolve_candle_identity(
+            symbol_or_id, provider=provider, product_type=product_type
+        )
         where_parts = ["instrument_id = ?", "timeframe = ?"]
         params: list[Any] = [inst_id, timeframe]
         if start_time_ms is not None and start_time_ms > 0:
@@ -1544,25 +2640,62 @@ class DatabaseManager:
             (*params, limit),
         ) as cursor:
             rows = await cursor.fetchall()
-            return [
-                {
-                    "instrumentId": r["instrument_id"],
-                    "symbol": r["symbol"],
-                    "provider": r["provider"],
-                    "productType": r["product_type"],
-                    "timeframe": r["timeframe"],
-                    "openTimeMs": r["open_time_ms"],
-                    "open": r["open"],
-                    "high": r["high"],
-                    "low": r["low"],
-                    "close": r["close"],
-                    "volume": r["volume"],
-                    "isComplete": bool(r["is_complete"]),
-                    "source": r["source"],
-                    "ingestedAt": r["ingested_at"],
-                }
-                for r in rows
-            ]
+            candles: list[dict[str, Any]] = []
+            for r in rows:
+                source = str(r["source"] or "")
+                quality = "NO_KNOWN_LOCAL_LOSS"
+                if "_DEGRADED_LOCAL_OVERFLOW" in source:
+                    quality = "DEGRADED_LOCAL_OVERFLOW"
+                elif "_DEGRADED_DISCONNECT_GAP" in source:
+                    quality = "DEGRADED_DISCONNECT_GAP"
+                elif "_RECONCILED_OHLCV_CONDITIONAL" in source:
+                    quality = "RECONCILED_OHLCV_CONDITIONAL"
+                elif "_DEGRADED_UNKNOWN_ATTRIBUTION" in source:
+                    quality = "DEGRADED_UNKNOWN_ATTRIBUTION"
+                elif "_UNCERTAIN_CRASH_GAP" in source:
+                    quality = "UNCERTAIN_CRASH_GAP"
+                elif "_PROVIDER_COMPLETENESS_UNKNOWN" in source:
+                    quality = "PROVIDER_COMPLETENESS_UNKNOWN"
+
+                is_degraded = quality in (
+                    "DEGRADED_LOCAL_OVERFLOW",
+                    "DEGRADED_DISCONNECT_GAP",
+                    "DEGRADED_UNKNOWN_ATTRIBUTION",
+                    "UNCERTAIN_CRASH_GAP",
+                )
+
+                product_type = str(r["product_type"] or "").upper()
+                provider = str(r["provider"] or "").upper()
+                instrument_id = str(r["instrument_id"] or "").upper()
+                is_forex = product_type == "FOREX" or provider == "EXNESS" or "EXNESS" in instrument_id
+
+                candles.append(
+                    {
+                        "instrumentId": r["instrument_id"],
+                        "symbol": r["symbol"],
+                        "provider": r["provider"],
+                        "productType": r["product_type"],
+                        "timeframe": r["timeframe"],
+                        "openTimeMs": r["open_time_ms"],
+                        "open": r["open"],
+                        "high": r["high"],
+                        "low": r["low"],
+                        "close": r["close"],
+                        "volume": None if is_forex else r["volume"],
+                        "volumeAvailable": not is_forex,
+                        "volumeUnit": "Unavailable (Forex OTC Quotes)" if is_forex else "BASE_ASSET",
+                        "isComplete": bool(r["is_complete"]),
+                        "source": r["source"],
+                        "ingestedAt": r["ingested_at"],
+                        "hasIncompleteVolume": True if is_forex else is_degraded,
+                        "dataQuality": quality,
+                        "isDegraded": is_degraded,
+                        "has_missing_data": is_degraded,
+                        "completeness_status": quality,
+                        "completenessStatus": quality,
+                    }
+                )
+            return candles
 
     async def has_candles_before(
         self, symbol_or_id: str, timeframe: str, before_open_time_ms: int
@@ -1679,8 +2812,10 @@ class DatabaseManager:
             return str(row["value"]) if row else None
 
     async def set_metadata(self, key: str, value: str) -> None:
-        async with self._db_lock:
+        async def _do_meta() -> None:
             await self._set_metadata_unlocked(key, value)
+
+        await self.execute_write_with_retry(f"set_metadata:{key}", _do_meta)
 
     async def _set_metadata_unlocked(self, key: str, value: str) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -1693,6 +2828,29 @@ class DatabaseManager:
             (key, value, now_iso),
         )
         await self.connection.commit()
+
+    async def get_stream_incidents(
+        self,
+        provider: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query persisted stream incidents from application_metadata."""
+        prefix = f"stream_incident:{provider}:%" if provider else "stream_incident:%"
+        async with self._db_lock:
+            async with self.connection.execute(
+                "SELECT key, value, updated_at FROM application_metadata WHERE key LIKE ? ORDER BY key ASC;",
+                (prefix,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+                incidents: list[dict[str, Any]] = []
+                for r in rows:
+                    try:
+                        data = json.loads(str(r["value"]))
+                        data["_persistedKey"] = str(r["key"])
+                        data["_persistedAt"] = str(r["updated_at"])
+                        incidents.append(data)
+                    except Exception:
+                        continue
+                return incidents
 
     # --- Per-User Accounts, Sessions & Scoped Workspace Storage (Schema v3) ---
 
@@ -1948,23 +3106,18 @@ class DatabaseManager:
         category: str = "workspace",
         expected_version: int | None = None,
     ) -> dict[str, Any]:
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                async with self._db_lock:
-                    return await self._upsert_user_workspace_setting_unlocked(
-                        user_id=user_id,
-                        setting_key=setting_key,
-                        value=value,
-                        category=category,
-                        expected_version=expected_version,
-                    )
-            except sqlite3.OperationalError as exc:
-                err_msg = str(exc).lower()
-                if ("locked" in err_msg or "busy" in err_msg) and attempt < max_retries - 1:
-                    await asyncio.sleep(0.05 * (2 ** attempt))
-                    continue
-                raise
+        async def _do_upsert() -> dict[str, Any]:
+            return await self._upsert_user_workspace_setting_unlocked(
+                user_id=user_id,
+                setting_key=setting_key,
+                value=value,
+                category=category,
+                expected_version=expected_version,
+            )
+
+        return await self.execute_write_with_retry(
+            f"upsert_user_workspace_setting:{setting_key}", _do_upsert
+        )
 
     async def _upsert_user_workspace_setting_unlocked(
         self,
@@ -2081,7 +3234,7 @@ class DatabaseManager:
         if not clusters and not candle_statuses:
             return {"clustersWritten": 0, "statusesWritten": 0}
 
-        async with self._db_lock:
+        async def _do_fp_batch() -> dict[str, int]:
             now_iso = datetime.now(timezone.utc).isoformat()
             clusters_written = 0
             statuses_written = 0
@@ -2218,6 +3371,8 @@ class DatabaseManager:
 
             await self.connection.commit()
             return {"clustersWritten": clusters_written, "statusesWritten": statuses_written}
+
+        return await self.execute_write_with_retry("upsert_footprint_batch", _do_fp_batch)
 
     async def get_footprint_candles(
         self,
@@ -2371,8 +3526,13 @@ class DatabaseManager:
                     "completenessStatus": str(
                         st["completeness_status"] if st else "PARTIAL_LIVE_SESSION"
                     ),
+                    "completeness_status": str(
+                        st["completeness_status"] if st else "PARTIAL_LIVE_SESSION"
+                    ),
                     "isComplete": bool((st or sample).get("is_complete", 0)),
+                    "is_complete": bool((st or sample).get("is_complete", 0)),
                     "hasMissingData": bool((st or sample).get("has_missing_data", 0)),
+                    "has_missing_data": bool((st or sample).get("has_missing_data", 0)),
                     "updatedAtMs": int((st or sample).get("updated_at_ms") or 0),
                     "levels": levels,
                 }
@@ -2455,7 +3615,7 @@ class DatabaseManager:
         ref_ms = int(now_ms) if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
         cutoff_ms = ref_ms - safe_days * 86_400_000
 
-        async with self._db_lock:
+        async def _do_prune_fp() -> tuple[int, int]:
             if instrument_id:
                 c1 = await self.connection.execute(
                     "DELETE FROM footprint_clusters WHERE instrument_id = ? AND candle_open_ms < ?;",
@@ -2475,8 +3635,11 @@ class DatabaseManager:
                     (cutoff_ms,),
                 )
             await self.connection.commit()
-            pruned_clusters = max(0, int(c1.rowcount or 0))
-            pruned_candles = max(0, int(c2.rowcount or 0))
+            return max(0, int(c1.rowcount or 0)), max(0, int(c2.rowcount or 0))
+
+        pruned_clusters, pruned_candles = await self.execute_write_with_retry(
+            "prune_footprint_retention", _do_prune_fp
+        )
 
         if pruned_clusters > 0 or pruned_candles > 0:
             log_event(
@@ -2508,20 +3671,22 @@ class DatabaseManager:
         ref_ms = int(now_ms) if now_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000)
         cutoff_ms = ref_ms - safe_days * 86_400_000
 
-        async with self._db_lock:
+        async def _do_prune_candles() -> int:
             cursor = await self.connection.execute(
                 "DELETE FROM candles WHERE open_time_ms < ?;",
                 (cutoff_ms,),
             )
             await self.connection.commit()
-            pruned_candles = max(0, int(cursor.rowcount or 0))
+            pruned = max(0, int(cursor.rowcount or 0))
             await cursor.close()
-            if pruned_candles:
-                # Release deleted pages from the WAL promptly. SQLite may defer this
-                # checkpoint while concurrent readers are active; normal WAL
-                # checkpointing remains enabled in that case.
+            if pruned:
                 checkpoint = await self.connection.execute("PRAGMA wal_checkpoint(PASSIVE);")
                 await checkpoint.close()
+            return pruned
+
+        pruned_candles = await self.execute_write_with_retry(
+            "prune_candle_retention", _do_prune_candles
+        )
 
         if pruned_candles:
             log_event(
@@ -2948,4 +4113,449 @@ class DatabaseManager:
         return {
             int(r["candle_open_ms"]): (int(r["buy_trade_count"]), int(r["sell_trade_count"]))
             for r in rows
+        }
+
+    # =========================================================================
+    # Phase 6 Declarative Scanner Configurations (ISTS-6.2)
+    # =========================================================================
+
+    async def create_scanner_config(self, config: Any) -> Any:
+        """Persist a new declarative scanner configuration in SQLite."""
+        from app.scanner.models import ScannerConfig
+
+        if not isinstance(config, ScannerConfig):
+            config = ScannerConfig.model_validate(config)
+
+        instruments_json = json.dumps(config.instruments)
+        conditions_json = json.dumps([c.model_dump() for c in config.conditions])
+        eval_json = json.dumps(config.evaluation_config.model_dump())
+
+        async with self._db_lock:
+            # Check for duplicate ID
+            async with self.connection.execute(
+                "SELECT id FROM scanner_configs WHERE id = ?;", (config.id,)
+            ) as cur:
+                existing = await cur.fetchone()
+                if existing:
+                    raise sqlite3.IntegrityError(f"Scanner with ID '{config.id}' already exists")
+
+            await self.connection.execute(
+                """
+                INSERT INTO scanner_configs (
+                    id, name, description, schema_version, provider, product_type,
+                    instruments_json, conditions_json, evaluation_config_json,
+                    enabled, auto_start, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    config.id,
+                    config.name,
+                    config.description,
+                    config.schema_version,
+                    config.provider.value,
+                    config.product_type.value,
+                    instruments_json,
+                    conditions_json,
+                    eval_json,
+                    1 if config.enabled else 0,
+                    1 if config.auto_start else 0,
+                    config.created_at,
+                    config.updated_at,
+                ),
+            )
+            await self.connection.commit()
+        return config
+
+    async def get_scanner_config(self, scanner_id: str) -> Any | None:
+        """Retrieve a single scanner configuration by ID."""
+        from app.scanner.models import ScannerConfig
+
+        clean_id = scanner_id.strip()
+        async with self.connection.execute(
+            """
+            SELECT id, name, description, schema_version, provider, product_type,
+                   instruments_json, conditions_json, evaluation_config_json,
+                   enabled, auto_start, created_at, updated_at
+            FROM scanner_configs WHERE id = ?;
+            """,
+            (clean_id,),
+        ) as cur:
+            row = await cur.fetchone()
+
+        if row is None:
+            return None
+
+        raw = {
+            "schema_version": int(row["schema_version"]),
+            "scanner_id": str(row["id"]),
+            "name": str(row["name"]),
+            "description": str(row["description"]),
+            "provider": str(row["provider"]),
+            "product_type": str(row["product_type"]),
+            "instruments": json.loads(row["instruments_json"]),
+            "conditions": json.loads(row["conditions_json"]),
+            "evaluation_config": json.loads(row["evaluation_config_json"]),
+            "enabled": bool(row["enabled"]),
+            "auto_start": bool(row["auto_start"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+        return ScannerConfig.model_validate(raw)
+
+    async def list_scanner_configs(
+        self,
+        provider: str | None = None,
+        product_type: str | None = None,
+    ) -> list[Any]:
+        """List stored scanner configurations."""
+        from app.scanner.models import ScannerConfig
+
+        sql = (
+            "SELECT id, name, description, schema_version, provider, product_type, "
+            "instruments_json, conditions_json, evaluation_config_json, "
+            "enabled, auto_start, created_at, updated_at FROM scanner_configs "
+        )
+        conditions = []
+        params: list[Any] = []
+        if provider:
+            conditions.append("provider = ?")
+            params.append(provider.upper().strip())
+        if product_type:
+            conditions.append("product_type = ?")
+            params.append(product_type.upper().strip())
+
+        if conditions:
+            sql += "WHERE " + " AND ".join(conditions) + " "
+        sql += "ORDER BY created_at ASC;"
+
+        async with self.connection.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+
+        results = []
+        for row in rows:
+            raw = {
+                "schema_version": int(row["schema_version"]),
+                "scanner_id": str(row["id"]),
+                "name": str(row["name"]),
+                "description": str(row["description"]),
+                "provider": str(row["provider"]),
+                "product_type": str(row["product_type"]),
+                "instruments": json.loads(row["instruments_json"]),
+                "conditions": json.loads(row["conditions_json"]),
+                "evaluation_config": json.loads(row["evaluation_config_json"]),
+                "enabled": bool(row["enabled"]),
+                "auto_start": bool(row["auto_start"]),
+                "created_at": str(row["created_at"]),
+                "updated_at": str(row["updated_at"]),
+            }
+            results.append(ScannerConfig.model_validate(raw))
+        return results
+
+    async def update_scanner_config(self, scanner_id: str, config: Any) -> Any:
+        """Update an existing scanner configuration in SQLite."""
+        from app.scanner.models import ScannerConfig
+
+        if not isinstance(config, ScannerConfig):
+            config = ScannerConfig.model_validate(config)
+
+        instruments_json = json.dumps(config.instruments)
+        conditions_json = json.dumps([c.model_dump() for c in config.conditions])
+        eval_json = json.dumps(config.evaluation_config.model_dump())
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        async with self._db_lock:
+            c = await self.connection.execute(
+                """
+                UPDATE scanner_configs SET
+                    name = ?,
+                    description = ?,
+                    schema_version = ?,
+                    provider = ?,
+                    product_type = ?,
+                    instruments_json = ?,
+                    conditions_json = ?,
+                    evaluation_config_json = ?,
+                    enabled = ?,
+                    auto_start = ?,
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (
+                    config.name,
+                    config.description,
+                    config.schema_version,
+                    config.provider.value,
+                    config.product_type.value,
+                    instruments_json,
+                    conditions_json,
+                    eval_json,
+                    1 if config.enabled else 0,
+                    1 if config.auto_start else 0,
+                    now_iso,
+                    scanner_id.strip(),
+                ),
+            )
+            if c.rowcount == 0:
+                raise KeyError(f"Scanner with ID '{scanner_id}' not found")
+            await self.connection.commit()
+
+        return await self.get_scanner_config(scanner_id)
+
+    async def delete_scanner_config(self, scanner_id: str) -> bool:
+        """Delete a scanner configuration from SQLite."""
+        async with self._db_lock:
+            c = await self.connection.execute(
+                "DELETE FROM scanner_configs WHERE id = ?;",
+                (scanner_id.strip(),),
+            )
+            await self.connection.commit()
+            return bool(c.rowcount > 0)
+
+    # =========================================================================
+    # Phase 6 Unified Alert Events & Lifecycle Delivery (ISTS-6.4)
+    # =========================================================================
+
+    async def insert_alert_event(self, event: Any) -> None:
+        """Persist a canonical AlertEvent in SQLite WAL."""
+        from app.scanner.alert_models import AlertEvent
+
+        if not isinstance(event, AlertEvent):
+            event = AlertEvent.model_validate(event)
+
+        chart_ctx_json = json.dumps(event.chart_context.model_dump())
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        async with self._db_lock:
+            await self.connection.execute(
+                """
+                INSERT INTO alert_events (
+                    id, source_event_id, source_type, scanner_id, instrument_id,
+                    provider, product_type, symbol, timestamp_ms, ingested_at_ms,
+                    category, lifecycle_state, severity, title, message,
+                    trigger_price, threshold_value, executed_quantity, quote_notional,
+                    aggressor_side, wall_side, wall_price, wall_action, depth_ratio,
+                    data_quality_state, provenance, chart_context_json, fingerprint,
+                    suppression_count, delivered_at_ms, acknowledged_at_ms, dismissed_at_ms,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    lifecycle_state = excluded.lifecycle_state,
+                    delivered_at_ms = COALESCE(excluded.delivered_at_ms, alert_events.delivered_at_ms),
+                    acknowledged_at_ms = COALESCE(excluded.acknowledged_at_ms, alert_events.acknowledged_at_ms),
+                    dismissed_at_ms = COALESCE(excluded.dismissed_at_ms, alert_events.dismissed_at_ms),
+                    suppression_count = excluded.suppression_count;
+                """,
+                (
+                    event.id,
+                    event.source_event_id,
+                    event.source_type.value,
+                    event.scanner_id,
+                    event.instrument_id.strip().upper(),
+                    event.provider.strip().upper(),
+                    event.product_type.strip().upper(),
+                    event.symbol.strip().upper(),
+                    event.timestamp_ms,
+                    event.ingested_at_ms,
+                    event.category.value,
+                    event.lifecycle_state.value,
+                    event.severity.value,
+                    event.title,
+                    event.message,
+                    event.trigger_price,
+                    event.threshold_value,
+                    event.executed_quantity,
+                    event.quote_notional,
+                    event.aggressor_side,
+                    event.wall_side,
+                    event.wall_price,
+                    event.wall_action,
+                    event.depth_ratio,
+                    event.data_quality_state,
+                    event.provenance,
+                    chart_ctx_json,
+                    event.fingerprint,
+                    event.suppression_count,
+                    event.delivered_at_ms,
+                    event.acknowledged_at_ms,
+                    event.dismissed_at_ms,
+                    now_iso,
+                ),
+            )
+            await self.connection.commit()
+
+    async def update_alert_status(self, alert_id: str, status: str, timestamp_ms: int) -> bool:
+        """Update an alert's lifecycle state (ACKNOWLEDGED or DISMISSED)."""
+        async with self._db_lock:
+            if status.upper() == "ACKNOWLEDGED":
+                c = await self.connection.execute(
+                    "UPDATE alert_events SET lifecycle_state = 'ACKNOWLEDGED', acknowledged_at_ms = ? WHERE id = ?;",
+                    (timestamp_ms, alert_id.strip()),
+                )
+            elif status.upper() == "DISMISSED":
+                c = await self.connection.execute(
+                    "UPDATE alert_events SET lifecycle_state = 'DISMISSED', dismissed_at_ms = ? WHERE id = ?;",
+                    (timestamp_ms, alert_id.strip()),
+                )
+            else:
+                c = await self.connection.execute(
+                    "UPDATE alert_events SET lifecycle_state = ? WHERE id = ?;",
+                    (status.upper(), alert_id.strip()),
+                )
+            await self.connection.commit()
+            return bool(c.rowcount > 0)
+
+    async def get_alert_event(self, alert_id: str) -> dict[str, Any] | None:
+        """Retrieve a single alert event by ID."""
+        async with self.connection.execute(
+            """
+            SELECT id, source_event_id, source_type, scanner_id, instrument_id,
+                   provider, product_type, symbol, timestamp_ms, ingested_at_ms,
+                   category, lifecycle_state, severity, title, message,
+                   trigger_price, threshold_value, executed_quantity, quote_notional,
+                   aggressor_side, wall_side, wall_price, wall_action, depth_ratio,
+                   data_quality_state, provenance, chart_context_json, fingerprint,
+                   suppression_count, delivered_at_ms, acknowledged_at_ms, dismissed_at_ms
+            FROM alert_events WHERE id = ?;
+            """,
+            (alert_id.strip(),),
+        ) as cur:
+            row = await cur.fetchone()
+        if not row:
+            return None
+        return self._format_alert_row(row)
+
+    async def query_alert_events(
+        self,
+        *,
+        instrument_id: str | None = None,
+        severity: str | None = None,
+        category: str | None = None,
+        source_type: str | None = None,
+        lifecycle_state: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Query alert events with filtering and bounded pagination."""
+        sql = """
+            SELECT id, source_event_id, source_type, scanner_id, instrument_id,
+                   provider, product_type, symbol, timestamp_ms, ingested_at_ms,
+                   category, lifecycle_state, severity, title, message,
+                   trigger_price, threshold_value, executed_quantity, quote_notional,
+                   aggressor_side, wall_side, wall_price, wall_action, depth_ratio,
+                   data_quality_state, provenance, chart_context_json, fingerprint,
+                   suppression_count, delivered_at_ms, acknowledged_at_ms, dismissed_at_ms
+            FROM alert_events
+        """
+        conditions = []
+        params: list[Any] = []
+        if instrument_id:
+            conditions.append("instrument_id = ?")
+            params.append(instrument_id.strip().upper())
+        if severity:
+            conditions.append("severity = ?")
+            params.append(severity.strip().upper())
+        if category:
+            conditions.append("category = ?")
+            params.append(category.strip().upper())
+        if source_type:
+            conditions.append("source_type = ?")
+            params.append(source_type.strip().upper())
+        if lifecycle_state:
+            conditions.append("lifecycle_state = ?")
+            params.append(lifecycle_state.strip().upper())
+
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        sql += " ORDER BY timestamp_ms DESC LIMIT ? OFFSET ?;"
+        params.extend([max(1, min(limit, 500)), max(0, offset)])
+
+        async with self.connection.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [self._format_alert_row(r) for r in rows]
+
+    async def get_alert_stats(self) -> dict[str, Any]:
+        """Aggregate summary statistics of alert events."""
+        stats: dict[str, Any] = {
+            "totalAlerts": 0,
+            "byState": {},
+            "bySeverity": {},
+            "byCategory": {},
+            "bySourceType": {},
+        }
+        async with self.connection.execute("SELECT COUNT(*) FROM alert_events;") as cur:
+            r = await cur.fetchone()
+            stats["totalAlerts"] = r[0] if r else 0
+
+        async with self.connection.execute(
+            "SELECT lifecycle_state, COUNT(*) FROM alert_events GROUP BY lifecycle_state;"
+        ) as cur:
+            for row in await cur.fetchall():
+                stats["byState"][row[0]] = row[1]
+
+        async with self.connection.execute(
+            "SELECT severity, COUNT(*) FROM alert_events GROUP BY severity;"
+        ) as cur:
+            for row in await cur.fetchall():
+                stats["bySeverity"][row[0]] = row[1]
+
+        async with self.connection.execute(
+            "SELECT category, COUNT(*) FROM alert_events GROUP BY category;"
+        ) as cur:
+            for row in await cur.fetchall():
+                stats["byCategory"][row[0]] = row[1]
+
+        async with self.connection.execute(
+            "SELECT source_type, COUNT(*) FROM alert_events GROUP BY source_type;"
+        ) as cur:
+            for row in await cur.fetchall():
+                stats["bySourceType"][row[0]] = row[1]
+
+        return stats
+
+    async def prune_expired_alerts(self, retention_hours: int = 72) -> int:
+        """Prune alerts older than retention_hours (default 72h)."""
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        cutoff_ms = now_ms - (max(1, retention_hours) * 3_600_000)
+        async with self._db_lock:
+            c = await self.connection.execute(
+                "DELETE FROM alert_events WHERE timestamp_ms < ?;",
+                (cutoff_ms,),
+            )
+            await self.connection.commit()
+            return max(0, int(c.rowcount or 0))
+
+    def _format_alert_row(self, r: Any) -> dict[str, Any]:
+        return {
+            "id": r["id"],
+            "sourceEventId": r["source_event_id"],
+            "sourceType": r["source_type"],
+            "scannerId": r["scanner_id"],
+            "instrumentId": r["instrument_id"],
+            "provider": r["provider"],
+            "productType": r["product_type"],
+            "symbol": r["symbol"],
+            "timestampMs": int(r["timestamp_ms"]),
+            "ingestedAtMs": int(r["ingested_at_ms"]),
+            "category": r["category"],
+            "lifecycleState": r["lifecycle_state"],
+            "severity": r["severity"],
+            "title": r["title"],
+            "message": r["message"],
+            "triggerPrice": float(r["trigger_price"]) if r["trigger_price"] is not None else None,
+            "thresholdValue": float(r["threshold_value"]) if r["threshold_value"] is not None else None,
+            "executedQuantity": float(r["executed_quantity"]) if r["executed_quantity"] is not None else None,
+            "quoteNotional": float(r["quote_notional"]) if r["quote_notional"] is not None else None,
+            "aggressorSide": r["aggressor_side"],
+            "wallSide": r["wall_side"],
+            "wallPrice": float(r["wall_price"]) if r["wall_price"] is not None else None,
+            "wallAction": r["wall_action"],
+            "depthRatio": float(r["depth_ratio"]) if r["depth_ratio"] is not None else None,
+            "dataQualityState": r["data_quality_state"],
+            "provenance": r["provenance"],
+            "chartContext": json.loads(r["chart_context_json"]) if r["chart_context_json"] else {},
+            "fingerprint": r["fingerprint"],
+            "suppressionCount": int(r["suppression_count"]),
+            "deliveredAtMs": int(r["delivered_at_ms"]) if r["delivered_at_ms"] is not None else None,
+            "acknowledgedAtMs": int(r["acknowledged_at_ms"]) if r["acknowledged_at_ms"] is not None else None,
+            "dismissedAtMs": int(r["dismissed_at_ms"]) if r["dismissed_at_ms"] is not None else None,
         }

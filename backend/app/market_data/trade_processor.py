@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from app.market_data.coindcx_candles import normalize_timestamp_ms
 
-ProductTypeLiteral = Literal["SPOT", "FUTURES"]
+ProductTypeLiteral = Literal["SPOT", "FUTURES", "STOCK", "OPTIONS", "INDEX"]
 
 
 class NormalizedTradeEvent(BaseModel):
@@ -46,6 +46,10 @@ class NormalizedTradeEvent(BaseModel):
     is_out_of_order: bool = False
     is_delayed: bool = False
     arrival_seq: int = 0
+    is_aggregated: bool = False
+    first_trade_id: int | None = None
+    last_trade_id: int | None = None
+    underlying_trade_count: int = 1
     raw_metadata: dict[str, Any] = Field(default_factory=dict)
 
 

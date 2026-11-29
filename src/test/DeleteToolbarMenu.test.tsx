@@ -115,4 +115,76 @@ describe('Left Toolbar Delete Button 3-Option Menu', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByTestId('drawing-delete-menu')).toBeNull();
   });
+
+  it('works properly on dynamic option symbols where selectedInstrumentId is undefined', () => {
+    act(() => {
+      useAppStore.setState({
+        selectedSymbol: 'BTC-23NOV26-61000-C',
+        selectedInstrumentId: undefined,
+        drawings: [
+          {
+            id: 'drw-opt-1',
+            tool: 'hray',
+            instrumentId: 'SYM:BTC-23NOV26-61000-C',
+            points: [{ timeSec: 1000, price: 1000.86 }],
+            color: '#2962FF',
+            lineWidth: 2,
+            createdAtMs: Date.now(),
+          },
+        ],
+        indicators: [],
+      });
+    });
+
+    render(<LeftDrawingBar />);
+    const delBtn = screen.getByTestId('drawing-action-delete');
+    expect(delBtn).not.toBeDisabled();
+
+    // Click opens menu
+    fireEvent.click(delBtn);
+    expect(screen.getByTestId('drawing-delete-menu')).toBeInTheDocument();
+
+    // Option 1 deletes the option contract drawings cleanly
+    fireEvent.click(screen.getByTestId('drawing-delete-drawings-btn'));
+    expect(useAppStore.getState().drawings).toHaveLength(0);
+  });
+
+  it('deletes selected drawing directly when clicking delete button with an active selection', () => {
+    act(() => {
+      useAppStore.setState({
+        selectedSymbol: 'BTC-23NOV26-61000-C',
+        selectedDrawingId: 'drw-opt-1',
+        drawingsLocked: false,
+        drawings: [
+          {
+            id: 'drw-opt-1',
+            tool: 'hray',
+            instrumentId: 'SYM:BTC-23NOV26-61000-C',
+            points: [{ timeSec: 1000, price: 1000.86 }],
+            color: '#2962FF',
+            lineWidth: 2,
+            createdAtMs: Date.now(),
+          },
+          {
+            id: 'drw-opt-2',
+            tool: 'hray',
+            instrumentId: 'SYM:BTC-23NOV26-61000-C',
+            points: [{ timeSec: 1000, price: 83.80 }],
+            color: '#2962FF',
+            lineWidth: 2,
+            createdAtMs: Date.now(),
+          },
+        ],
+      });
+    });
+
+    render(<LeftDrawingBar />);
+    const delBtn = screen.getByTestId('drawing-action-delete');
+    fireEvent.click(delBtn);
+
+    // Selected drawing must be removed immediately, leaving the second drawing intact
+    expect(useAppStore.getState().drawings).toHaveLength(1);
+    expect(useAppStore.getState().drawings[0].id).toBe('drw-opt-2');
+    expect(useAppStore.getState().selectedDrawingId).toBeNull();
+  });
 });

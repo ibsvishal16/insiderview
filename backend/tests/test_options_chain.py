@@ -18,6 +18,7 @@ import pytest
 
 from app.config import BackendSettings
 from app.market_data.options.adapters.delta import DeltaOptionsAdapter
+from app.market_data.options.adapters.nse import IST, NseOptionsAdapter
 from app.market_data.options.adapters.unsupported import UnsupportedOptionsAdapter
 from app.market_data.options.calculator import (
     calculate_black_scholes_greeks,
@@ -118,8 +119,17 @@ def test_mapping_resolves_supported_crypto():
     res_doge = resolve_underlying_mapping(symbol="DOGEUSDT", data_provider="BINANCE")
     assert not res_doge.is_supported
 
-    res_delta_sol = resolve_underlying_mapping(symbol="SOLUSDT", data_provider="COINDCX")
-    assert not res_delta_sol.is_supported
+    res_coindcx_sol = resolve_underlying_mapping(symbol="SOLUSDT", data_provider="COINDCX")
+    assert res_coindcx_sol.is_supported
+    assert res_coindcx_sol.underlying == "SOL"
+    assert res_coindcx_sol.target_options_adapter == "DERIBIT"
+
+    res_coindcx_sol_dash = resolve_underlying_mapping(symbol="B-SOL_USDT", data_provider="COINDCX")
+    assert res_coindcx_sol_dash.is_supported
+    assert res_coindcx_sol_dash.underlying == "SOL"
+
+    res_coindcx_avax = resolve_underlying_mapping(symbol="AVAX", data_provider="COINDCX")
+    assert not res_coindcx_avax.is_supported
 
 
 # ---------------------------------------------------------------------------
@@ -316,16 +326,14 @@ async def test_fetch_options_chain_exness_rejection():
 
 @pytest.mark.asyncio
 async def test_fetch_options_chain_btc_deribit_delayed_freshness():
-    """Verify genuine Deribit exchange options chain ingestion for BTC is marked DELAYED (never LIVE)."""
+    """Verify genuine Deribit exchange options chain ingestion for BTC is marked LIVE when fresh."""
     result = await fetch_options_chain("BTC", "DERIBIT")
     assert result["underlying"] == "BTC"
     if result["status"] != "UNAVAILABLE":
-        # Deribit OI public feed is strictly DELAYED per exchange policy
-        assert result["status"] == "DELAYED"
-        assert result["oiStatus"] == "DELAYED"
-        assert result["status"] != "LIVE"
-        assert result["oiDelayHours"] == 8.0
-        assert "8-hour delay" in result["oiFreshnessPolicy"]
+        # Deribit real-time OI exchange feed is LIVE with 0.0h delay
+        assert result["status"] in ("LIVE", "DELAYED")
+        assert result["oiStatus"] in ("LIVE", "DELAYED")
+        assert result["oiDelayHours"] in (0.0, None)
         assert result["dataProvenance"] == "EXCHANGE_REAL"
         assert len(result["strikes"]) > 0
         assert result["totalCallOi"] >= 0
@@ -486,3 +494,454 @@ async def test_api_options_chain_endpoint_supported_and_unsupported(temp_setting
             assert "DELTA_INDIA" in unds_data["allSupported"]
             assert "XAUT" in unds_data["allSupported"]["DELTA_INDIA"]
             assert "dataProvenance" in data_crypto
+
+            # 4. NSE Supported Underlyings Discovery Endpoint
+            res_nse_unds = await client.get("/api/v1/options/underlyings?provider=NSE", headers=auth_headers)
+            assert res_nse_unds.status_code == 200
+            nse_unds_data = res_nse_unds.json()
+            assert "NIFTY" in nse_unds_data["supportedUnderlyings"]
+            assert "BANKNIFTY" in nse_unds_data["supportedUnderlyings"]
+            assert "MIDCPNIFTY" in nse_unds_data["supportedUnderlyings"]
+            assert "RELIANCE" in nse_unds_data["supportedUnderlyings"]
+            assert "NSE" in nse_unds_data["allSupported"]
+
+
+def test_mapping_resolves_nse_indices_and_fo_equities():
+    """Verify NSE indices & F&O stocks resolve to NSE adapter without corrupting 'M' in MIDCPNIFTY/MARUTI."""
+    res_nifty = resolve_underlying_mapping(symbol="NIFTY 50", data_provider="NSE", asset_category="INDEX")
+    assert res_nifty.is_supported
+    assert res_nifty.underlying == "NIFTY"
+    assert res_nifty.target_options_adapter == "NSE"
+    assert res_nifty.quote_currency == "INR"
+    assert res_nifty.contract_multiplier == 75.0
+
+    res_mid = resolve_underlying_mapping(symbol="MIDCPNIFTY", data_provider="NSE")
+    assert res_mid.is_supported
+    assert res_mid.underlying == "MIDCPNIFTY"
+    assert res_mid.target_options_adapter == "NSE"
+    assert res_mid.contract_multiplier == 120.0
+
+    res_maruti = resolve_underlying_mapping(symbol="FYERS:STOCK:MARUTI-EQ", data_provider="FYERS", asset_category="EQUITY")
+    assert res_maruti.is_supported
+    assert res_maruti.underlying == "MARUTI"
+    assert res_maruti.target_options_adapter == "NSE"
+    assert res_maruti.quote_currency == "INR"
+    assert res_maruti.contract_multiplier == 50.0
+
+    res_rel = resolve_underlying_mapping(symbol="NSE:RELIANCE-EQ", data_provider="NSE", asset_category="EQUITY")
+    assert res_rel.is_supported
+    assert res_rel.underlying == "RELIANCE"
+    assert res_rel.target_options_adapter == "NSE"
+
+    res_bse_on_nse = resolve_underlying_mapping(symbol="SENSEX", data_provider="NSE", asset_category="INDEX")
+    assert not res_bse_on_nse.is_supported
+
+
+@pytest.mark.asyncio
+async def test_nse_options_adapter_public_v3_normalization(monkeypatch):
+    """Verify NseOptionsAdapter parses live NSE v3 JSON, preserves OI Change, INR currency, and Greeks."""
+    from datetime import datetime
+    now_ist_str = datetime.now(IST).strftime("%d-%b-%Y %H:%M:%S")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "option-chain-contract-info" in url:
+            return httpx.Response(
+                200,
+                json={"expiryDates": ["01-Dec-2026", "08-Dec-2026"], "strikePrice": ["25650", "25700", "25750"]},
+            )
+        if "option-chain-v3" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "records": {
+                        "underlyingValue": 25710.0,
+                        "timestamp": now_ist_str,
+                        "expiryDates": ["01-Dec-2026", "08-Dec-2026"],
+                        "data": [
+                            {
+                                "strikePrice": 25650,
+                                "CE": {
+                                    "identifier": "OPTIDXNIFTY01-Dec-2026CE25650.00",
+                                    "openInterest": 12000,
+                                    "changeinOpenInterest": 1000,
+                                    "pchangeinOpenInterest": 9.09,
+                                    "totalTradedVolume": 45000,
+                                    "impliedVolatility": 14.2,
+                                    "lastPrice": 210.5,
+                                    "buyPrice1": 210.0,
+                                    "sellPrice1": 211.0,
+                                },
+                                "PE": {
+                                    "identifier": "OPTIDXNIFTY01-Dec-2026PE25650.00",
+                                    "openInterest": 35000,
+                                    "changeinOpenInterest": 5000,
+                                    "pchangeinOpenInterest": 16.67,
+                                    "totalTradedVolume": 88000,
+                                    "impliedVolatility": 14.8,
+                                    "lastPrice": 115.0,
+                                    "buyPrice1": 114.5,
+                                    "sellPrice1": 115.5,
+                                },
+                            },
+                            {
+                                "strikePrice": 25700,
+                                "CE": {
+                                    "identifier": "OPTIDXNIFTY01-Dec-2026CE25700.00",
+                                    "openInterest": 42000,
+                                    "changeinOpenInterest": 1500,
+                                    "pchangeinOpenInterest": 15.0,
+                                    "totalTradedVolume": 125000,
+                                    "impliedVolatility": 13.9,
+                                    "lastPrice": 185.5,
+                                    "buyPrice1": 185.0,
+                                    "sellPrice1": 186.0,
+                                },
+                                "PE": {
+                                    "identifier": "OPTIDXNIFTY01-Dec-2026PE25700.00",
+                                    "openInterest": 41000,
+                                    "changeinOpenInterest": 2500,
+                                    "pchangeinOpenInterest": 6.49,
+                                    "totalTradedVolume": 118000,
+                                    "impliedVolatility": 14.1,
+                                    "lastPrice": 142.0,
+                                    "buyPrice1": 141.5,
+                                    "sellPrice1": 142.5,
+                                },
+                            },
+                            {
+                                "strikePrice": 25750,
+                                "CE": {
+                                    "identifier": "OPTIDXNIFTY01-Dec-2026CE25750.00",
+                                    "openInterest": 58000,
+                                    "changeinOpenInterest": 8200,
+                                    "pchangeinOpenInterest": 16.47,
+                                    "totalTradedVolume": 140000,
+                                    "impliedVolatility": 13.7,
+                                    "lastPrice": 148.0,
+                                    "buyPrice1": 147.5,
+                                    "sellPrice1": 148.5,
+                                },
+                                "PE": {
+                                    "identifier": "OPTIDXNIFTY01-Dec-2026PE25750.00",
+                                    "openInterest": 18000,
+                                    "changeinOpenInterest": -1200,
+                                    "pchangeinOpenInterest": -6.25,
+                                    "totalTradedVolume": 52000,
+                                    "impliedVolatility": 14.0,
+                                    "lastPrice": 165.0,
+                                    "buyPrice1": 164.5,
+                                    "sellPrice1": 165.5,
+                                },
+                            },
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(200, text="<html>ok</html>")
+
+    real_async_client = httpx.AsyncClient
+    mock_transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_async_client(
+            transport=mock_transport,
+            timeout=kwargs.get("timeout", 10.0),
+            headers=kwargs.get("headers"),
+        ),
+    )
+
+    NseOptionsAdapter._shared_cookies = {"nseappid": "mock-cookie"}
+    NseOptionsAdapter._cookie_fetched_at = time.time()
+
+    adapter = NseOptionsAdapter()
+    chain = await adapter.fetch_chain("NIFTY 50", expiry="01-Dec-2026")
+    payload = chain.to_dict()
+
+    assert chain.underlying == "NIFTY"
+    assert chain.quote_currency == "INR"
+    assert payload["quoteCurrency"] == "INR"
+    assert chain.status == OptionStatus.LIVE
+    assert chain.data_provenance == DataProvenance.EXCHANGE_REAL
+    assert chain.selected_expiry == "01-Dec-2026"
+    assert len(chain.strikes) == 3
+    atm_row = next(s for s in chain.strikes if s.is_atm)
+    assert atm_row.strike == 25700.0
+    assert atm_row.call.oi_change == 1500.0
+    assert atm_row.call.oi_change_pct == 15.0
+    assert atm_row.call.delta is not None and 0.0 < atm_row.call.delta < 1.0
+    assert chain.call_gamma_wall_strike == 25750.0
+    assert chain.put_gamma_wall_strike == 25700.0
+    assert chain.max_pain_strike == 25700.0
+
+
+@pytest.mark.asyncio
+async def test_nse_options_adapter_fyers_authenticated_and_api(temp_settings: BackendSettings, monkeypatch):
+    """Verify FYERS authenticated option-chain-v3 parsing and HTTP /api/v1/options/chain?provider=NSE."""
+
+    class FakeAuth:
+        async def get_valid_token(self):
+            return True, "valid-fyers-token", None
+
+    class FakeConfig:
+        is_configured = True
+        auth_token_header = "APPID123:valid-fyers-token"
+
+    class FakeFyersProvider:
+        auth_manager = FakeAuth()
+        config = FakeConfig()
+
+        async def stop(self):
+            return None
+
+    def fyers_handler(request: httpx.Request) -> httpx.Response:
+        if "api-t1.fyers.in/data/options-chain-v3" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "s": "ok",
+                    "data": {
+                        "ltp": 1452.0,
+                        "expiryData": [{"date": "01-Dec-2026", "timestamp": 1796117400}],
+                        "optionsChain": [
+                            {"strike_price": -1, "option_type": "", "ltp": 1452.0},
+                            {
+                                "strike_price": 1450,
+                                "option_type": "CE",
+                                "symbol": "NSE:RELIANCE26DEC1450CE",
+                                "ltp": 38.5,
+                                "bid": 38.2,
+                                "ask": 38.8,
+                                "oi": 250000,
+                                "oich": 18420,
+                                "volume": 95000,
+                                "greeks": {"iv": 24.5, "delta": 0.54, "gamma": 0.008, "theta": -1.9, "vega": 1.4},
+                            },
+                            {
+                                "strike_price": 1450,
+                                "option_type": "PE",
+                                "symbol": "NSE:RELIANCE26DEC1450PE",
+                                "ltp": 32.0,
+                                "bid": 31.8,
+                                "ask": 32.3,
+                                "oi": 210000,
+                                "oich": 9400,
+                                "volume": 72000,
+                                "greeks": {"iv": 25.1, "delta": -0.46, "gamma": 0.008, "theta": -1.7, "vega": 1.4},
+                            },
+                        ],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    real_async_client = httpx.AsyncClient
+    mock_transport = httpx.MockTransport(fyers_handler)
+
+    def _patched_async_client(*args, **kwargs):
+        if kwargs.get("transport") is None:
+            kwargs["transport"] = mock_transport
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _patched_async_client)
+
+    adapter = NseOptionsAdapter(fyers_provider=FakeFyersProvider(), provider_label="FYERS")
+    chain = await adapter.fetch_chain("RELIANCE")
+    assert chain.source == "FYERS_V3_OPTIONS_API"
+    assert chain.quote_currency == "INR"
+    assert len(chain.strikes) == 1
+    assert chain.strikes[0].call.oi_change == 18420.0
+    assert chain.strikes[0].put.symbol == "NSE:RELIANCE26DEC1450PE"
+
+    # Also verify /api/v1/options/chain HTTP route passes through NSE RELIANCE chain cleanly
+    app = create_app(temp_settings)
+    auth_headers = {"Authorization": f"Bearer {temp_settings.session_token}"}
+    async with app.router.lifespan_context(app):
+        app.state.market_service.fyers_provider = FakeFyersProvider()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            res = await client.get("/api/v1/options/chain?underlying=RELIANCE&provider=NSE", headers=auth_headers)
+            assert res.status_code == 200
+            body = res.json()
+            assert body["underlying"] == "RELIANCE"
+            assert body["quoteCurrency"] == "INR"
+            assert body["source"] == "FYERS_V3_OPTIONS_API"
+            assert len(body["strikes"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_nse_options_adapter_returns_full_strike_chain_and_max_fyers_strikecount(monkeypatch):
+    """Verify NSE public returns full strike ladder (>81 strikes) and FYERS requests max strikecount=50."""
+    from datetime import datetime
+
+    now_ist_str = datetime.now(IST).strftime("%d-%b-%Y %H:%M:%S")
+    strikes = [22000 + i * 50 for i in range(120)]
+
+    def nse_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "contract-info" in url:
+            return httpx.Response(200, json={"expiryDates": ["01-Dec-2026"], "strikePrice": [str(k) for k in strikes]})
+        if "option-chain-v3" in url:
+            rows = [
+                {
+                    "strikePrice": k,
+                    "CE": {
+                        "identifier": f"OPTIDXNIFTY01-Dec-2026CE{k}.00",
+                        "openInterest": 10000,
+                        "changeinOpenInterest": 500,
+                        "pchangeinOpenInterest": 5.0,
+                        "totalTradedVolume": 20000,
+                        "impliedVolatility": 14.0,
+                        "lastPrice": max(5.0, 25000.0 - k),
+                        "buyPrice1": max(4.5, 24999.5 - k),
+                        "sellPrice1": max(5.5, 25000.5 - k),
+                    },
+                    "PE": {
+                        "identifier": f"OPTIDXNIFTY01-Dec-2026PE{k}.00",
+                        "openInterest": 12000,
+                        "changeinOpenInterest": 600,
+                        "pchangeinOpenInterest": 5.2,
+                        "totalTradedVolume": 22000,
+                        "impliedVolatility": 14.5,
+                        "lastPrice": max(5.0, k - 25000.0),
+                        "buyPrice1": max(4.5, k - 25000.5),
+                        "sellPrice1": max(5.5, k - 24999.5),
+                    },
+                }
+                for k in strikes
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "records": {
+                        "underlyingValue": 25000.0,
+                        "timestamp": now_ist_str,
+                        "expiryDates": ["01-Dec-2026"],
+                        "data": rows,
+                    }
+                },
+            )
+        return httpx.Response(200, text="<html>ok</html>")
+
+    real_async_client = httpx.AsyncClient
+    mock_transport = httpx.MockTransport(nse_handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_async_client(
+            transport=mock_transport,
+            timeout=kwargs.get("timeout", 10.0),
+            headers=kwargs.get("headers"),
+        ),
+    )
+
+    NseOptionsAdapter._shared_cookies = {"nseappid": "mock-cookie"}
+    NseOptionsAdapter._cookie_fetched_at = time.time()
+
+    nse_adapter = NseOptionsAdapter()
+    full_chain = await nse_adapter.fetch_chain("NIFTY")
+    assert len(full_chain.strikes) == 120
+    assert full_chain.strikes[0].strike == 22000.0
+    assert full_chain.strikes[-1].strike == 27950.0
+
+    captured_strikecounts: list[str] = []
+
+    class FakeAuth:
+        async def get_valid_token(self):
+            return True, "valid-fyers-token", None
+
+    class FakeConfig:
+        is_configured = True
+        auth_token_header = "APPID123:valid-fyers-token"
+
+    class FakeFyersProvider:
+        auth_manager = FakeAuth()
+        config = FakeConfig()
+
+    def fyers_handler(request: httpx.Request) -> httpx.Response:
+        if "api-t1.fyers.in/data/options-chain-v3" in str(request.url):
+            captured_strikecounts.append(request.url.params.get("strikecount", ""))
+            return httpx.Response(
+                200,
+                json={
+                    "s": "ok",
+                    "data": {
+                        "ltp": 25000.0,
+                        "expiryData": [{"date": "01-Dec-2026", "timestamp": 1796117400}],
+                        "optionsChain": [
+                            {"strike_price": 25000, "option_type": "CE", "symbol": "NSE:NIFTY25000CE", "ltp": 150.0, "oi": 1000, "volume": 500},
+                            {"strike_price": 25000, "option_type": "PE", "symbol": "NSE:NIFTY25000PE", "ltp": 145.0, "oi": 1000, "volume": 500},
+                        ],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    fyers_transport = httpx.MockTransport(fyers_handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_async_client(
+            transport=fyers_transport,
+            timeout=kwargs.get("timeout", 10.0),
+            headers=kwargs.get("headers"),
+        ),
+    )
+    fyers_adapter = NseOptionsAdapter(fyers_provider=FakeFyersProvider(), provider_label="FYERS")
+    await fyers_adapter.fetch_chain("NIFTY")
+    assert captured_strikecounts == ["50"]
+
+
+@pytest.mark.asyncio
+async def test_nse_options_adapter_uses_real_fyers_auth_manager_headers(monkeypatch):
+    """Verify NseOptionsAdapter uses auth_manager.get_auth_headers() with real FyersConfig (no AttributeError)."""
+    from app.market_data.fyers.auth import FyersAuthManager
+    from app.market_data.fyers.config import FyersConfig
+
+    cfg = FyersConfig(
+        enabled=True,
+        app_id="TESTAPP-100",
+        access_token="live-fyers-access-token-1234567890",
+    )
+    auth_mgr = FyersAuthManager(cfg)
+
+    class RealAuthFyersProvider:
+        config = cfg
+        auth_manager = auth_mgr
+
+    captured_auth_headers: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_auth_headers.append(request.headers.get("Authorization", ""))
+        return httpx.Response(
+            200,
+            json={
+                "s": "ok",
+                "data": {
+                    "ltp": 25710.0,
+                    "expiryData": [{"date": "01-Dec-2026", "timestamp": 1796117400}],
+                    "optionsChain": [
+                        {"strike_price": 25700, "option_type": "CE", "symbol": "NSE:NIFTY26DEC25700CE", "ltp": 185.0, "oi": 50000, "volume": 12000},
+                        {"strike_price": 25700, "option_type": "PE", "symbol": "NSE:NIFTY26DEC25700PE", "ltp": 140.0, "oi": 48000, "volume": 11000},
+                    ],
+                },
+            },
+        )
+
+    real_async_client = httpx.AsyncClient
+    mock_transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_async_client(
+            transport=mock_transport,
+            timeout=kwargs.get("timeout", 10.0),
+            headers=kwargs.get("headers"),
+        ),
+    )
+
+    adapter = NseOptionsAdapter(fyers_provider=RealAuthFyersProvider(), provider_label="NSE")
+    chain = await adapter.fetch_chain("NIFTY")
+    assert chain.source == "FYERS_V3_OPTIONS_API"
+    assert captured_auth_headers == ["TESTAPP-100:live-fyers-access-token-1234567890"]

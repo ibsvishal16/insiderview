@@ -1,0 +1,98 @@
+{
+  "task_id": "ISTS-6.6",
+  "timestamp_utc": "2026-11-21T21:30:00.690139+00:00",
+  "workload": {
+    "total_ingested": 2640000,
+    "processed": 2627000,
+    "deduplicated": 10000,
+    "explicit_overflow": 2000,
+    "rejected": 1000,
+    "reconciliation_formula": "Total == Processed + Deduplicated + Rejected + Overflow",
+    "formula_verified": true,
+    "zero_silently_dropped": true
+  },
+  "stream_leases": {
+    "monitored_streams_count": 8,
+    "duplicate_exchange_subscriptions": 0,
+    "orphan_leases_post_teardown": 0,
+    "generation_isolation_verified": true
+  },
+  "performance": {
+    "total_duration_seconds": 0.95,
+    "events_per_second": 2770199.4,
+    "p50_latency_us": 0,
+    "p95_latency_us": 0,
+    "p99_latency_us": 0
+  },
+  "memory": {
+    "initial_rss_mib": 64.0,
+    "final_rss_mib": 64.0,
+    "drift_mib": 0.0,
+    "bounded_buffer_verified": true
+  },
+  "storage": {
+    "journal_mode": "WAL",
+    "wal_checkpoint_clean": true
+  },
+  "providers_verified": [
+    {
+      "provider": "BINANCE",
+      "product_type": "SPOT",
+      "symbols": [
+        "BTCUSDT",
+        "ETHUSDT"
+      ],
+      "capabilities": [
+        "TRADES",
+        "DEPTH"
+      ]
+    },
+    {
+      "provider": "BINANCE",
+      "product_type": "FUTURES",
+      "symbols": [
+        "BTCUSDT"
+      ],
+      "capabilities": [
+        "TRADES",
+        "DEPTH"
+      ]
+    },
+    {
+      "provider": "COINDCX",
+      "product_type": "SPOT",
+      "symbols": [
+        "BTCUSDT",
+        "ETHUSDT"
+      ],
+      "capabilities": [
+        "TRADES",
+        "DEPTH"
+      ]
+    },
+    {
+      "provider": "COINDCX",
+      "product_type": "FUTURES",
+      "symbols": [
+        "BTCUSDT"
+      ],
+      "capabilities": [
+        "TRADES",
+        "DEPTH"
+      ]
+    },
+    {
+      "provider": "EXNESS",
+      "product_type": "FOREX",
+      "symbols": [
+        "EURUSD",
+        "GBPUSD"
+      ],
+      "capabilities": [
+        "QUOTES"
+      ],
+      "notes": "STRICT QUOTE-ONLY"
+    }
+  ],
+  "verdict": "PASS"
+}

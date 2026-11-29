@@ -60,6 +60,7 @@ class ExnessQuoteTick(BaseModel):
     mid: float = Field(..., gt=0)
     spread: float = Field(..., ge=0)
     volume: float | None = None
+    native_id: str | None = None
 
     @model_validator(mode="after")
     def validate_quote(self) -> "ExnessQuoteTick":
@@ -127,10 +128,8 @@ class ExnessDataNormalizer:
     def normalize_symbol(raw_symbol: str) -> str:
         """Normalize Exness symbol variants (e.g. `EUR/USD`, `EURUSDm`, `EXNESS:FOREX:EURUSD`) -> `EURUSD`."""
         cleaned = str(raw_symbol or "").strip().upper()
-        for prefix in ("EXNESS:FOREX:", "EXNESS:STOCK:", "EXNESS:INDEX:"):
-            if cleaned.startswith(prefix):
-                cleaned = cleaned.split(":", 2)[2]
-                break
+        if ":" in cleaned:
+            cleaned = cleaned.split(":")[-1]
         cleaned = cleaned.replace("/", "").replace("_", "").replace("-", "").replace(" ", "")
         if cleaned in EXNESS_FOREX_SYMBOLS:
             return cleaned
@@ -187,6 +186,7 @@ class ExnessDataNormalizer:
             raw_payload.get("symbol")
             or raw_payload.get("instrument")
             or raw_payload.get("pair")
+            or raw_payload.get("s")
             or ""
         )
         symbol = cls.normalize_symbol(str(raw_symbol))
@@ -197,6 +197,7 @@ class ExnessDataNormalizer:
             or raw_payload.get("timestamp")
             or raw_payload.get("time")
             or raw_payload.get("ts")
+            or raw_payload.get("t")
         )
         ts_ms = normalize_timestamp_ms(raw_ts)
 
@@ -212,6 +213,12 @@ class ExnessDataNormalizer:
             raise ValueError(f"Crossed Forex quote rejected: ask ({ask}) < bid ({bid})")
         mid = (bid + ask) / 2.0
         spread = ask - bid
+        native_id = (
+            raw_payload.get("id")
+            or raw_payload.get("tick_id")
+            or raw_payload.get("quote_id")
+            or raw_payload.get("sequence_id")
+        )
 
         return ExnessQuoteTick(
             instrument_id=inst_id,
@@ -223,6 +230,7 @@ class ExnessDataNormalizer:
             mid=mid,
             spread=spread,
             volume=None,
+            native_id=str(native_id) if native_id is not None else None,
         )
 
     @classmethod

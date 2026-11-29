@@ -18,6 +18,8 @@ from app.db import DatabaseManager
 from app.diagnostics import configure_logging, log_event
 from app.market_data import BoundedMarketCache, MarketDataService
 from app.market_data.binance.dns_fallback import install_binance_dns_fallback
+from app.market_data.stream_leases import StreamLeaseManager
+from app.scanner.runtime import ScannerRuntimeManager
 from app.ws import WebSocketConnectionManager, create_ws_router
 
 
@@ -71,6 +73,7 @@ async def _footprint_retention_loop(
             ("footprint", db_manager.prune_footprint_retention),
             ("heatmap", db_manager.prune_expired_heatmap_snapshots),
             ("large-order", db_manager.prune_expired_large_order_events),
+            ("alerts", lambda: db_manager.prune_expired_alerts(retention_hours=72)),
         ):
             try:
                 await prune()
@@ -99,7 +102,13 @@ def create_app(settings: BackendSettings | None = None) -> FastAPI:
     auth_provider = LocalSQLiteAuthProvider(db_manager)
     ws_manager = WebSocketConnectionManager()
     market_cache = BoundedMarketCache()
-    market_service = MarketDataService()
+    from app.market_data.heatmap_store import HeatmapSnapshotCollector
+    heatmap_collector = HeatmapSnapshotCollector()
+    market_service = MarketDataService(heatmap_collector=heatmap_collector)
+    lease_manager = StreamLeaseManager()
+    from app.scanner.alert_engine import UnifiedAlertEngine
+    alert_engine = UnifiedAlertEngine(db_manager=db_manager, ws_manager=ws_manager)
+    scanner_manager = ScannerRuntimeManager(lease_manager, alert_engine=alert_engine)
     started_at = time.time()
 
     @asynccontextmanager
@@ -124,10 +133,17 @@ def create_app(settings: BackendSettings | None = None) -> FastAPI:
             cache=market_cache,
             ws_manager=ws_manager,
         )
+        discovery_task: asyncio.Task[None] | None = None
         if os.environ.get("INSIDERVIEW_AUTO_DISCOVER") == "1":
-            await market_service.refresh_coindcx_catalog(db_manager)
-            await db_manager.sync_exness_catalog()
-            await db_manager.sync_binance_catalog()
+            async def _bg_discovery() -> None:
+                try:
+                    await market_service.refresh_coindcx_catalog(db_manager)
+                    await db_manager.sync_exness_catalog()
+                    await db_manager.sync_binance_catalog()
+                    await db_manager.sync_fyers_catalog()
+                except Exception as exc:
+                    log_event("discovery_warning", f"Background catalog sync non-critical warning: {exc}")
+            discovery_task = asyncio.create_task(_bg_discovery())
         watchdog_task: asyncio.Task[None] | None = None
         if resolved_settings.parent_pid is not None and resolved_settings.parent_pid > 0:
             watchdog_task = asyncio.create_task(_parent_watchdog_loop(resolved_settings.parent_pid))
@@ -146,7 +162,11 @@ def create_app(settings: BackendSettings | None = None) -> FastAPI:
             if watchdog_task is not None:
                 watchdog_task.cancel()
                 background_tasks.append(watchdog_task)
+            if discovery_task is not None:
+                discovery_task.cancel()
+                background_tasks.append(discovery_task)
             await asyncio.gather(*background_tasks, return_exceptions=True)
+            await scanner_manager.shutdown()
             await market_service.stop_live_streams()
             await db_manager.close()
             log_event("backend_shutdown", "Insiderview FastAPI backend shut down cleanly")
@@ -165,6 +185,9 @@ def create_app(settings: BackendSettings | None = None) -> FastAPI:
     app.state.ws_manager = ws_manager
     app.state.market_cache = market_cache
     app.state.market_service = market_service
+    app.state.lease_manager = lease_manager
+    app.state.scanner_manager = scanner_manager
+    app.state.alert_engine = alert_engine
     app.state.started_at = started_at
 
     @app.exception_handler(Exception)

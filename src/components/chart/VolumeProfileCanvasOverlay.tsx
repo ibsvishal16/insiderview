@@ -13,6 +13,7 @@ import type {
 } from '../../types/market';
 import { Settings, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 
 export interface VolumeProfileCanvasHandle {
   requestDraw: () => void;
@@ -80,8 +81,9 @@ export const VolumeProfileCanvasOverlay = forwardRef<
       canvas.width = targetW;
       canvas.height = targetH;
     }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
 
     if (!candles || candles.length === 0) {
       setProfileResult(null);
@@ -240,7 +242,7 @@ export const VolumeProfileCanvasOverlay = forwardRef<
       const yPoc = controller.priceToCoordinate(res.pocPrice);
       if (yPoc !== null && yPoc >= 0 && yPoc <= h) {
         ctx.save();
-        ctx.strokeStyle = settings.pocColor || '#F23645';
+        ctx.strokeStyle = settings.pocColor || '#FACC15';
         ctx.lineWidth = 1.75;
         ctx.setLineDash([]);
         ctx.beginPath();
@@ -255,7 +257,7 @@ export const VolumeProfileCanvasOverlay = forwardRef<
 
         // Highlight badge
         if (settings.showLabels) {
-          ctx.fillStyle = settings.pocColor || '#F23645';
+          ctx.fillStyle = settings.pocColor || '#FACC15';
           ctx.font = 'bold 10px "Inter", -apple-system, system-ui, sans-serif';
           ctx.textAlign = isRight ? 'right' : 'left';
           const labelX = isRight ? w - 6 : 6;
@@ -277,16 +279,13 @@ export const VolumeProfileCanvasOverlay = forwardRef<
   const rafIdRef = useRef<number>(0);
 
   const scheduleDraw = useCallback(() => {
-    if (rafIdRef.current !== 0) return;
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      rafIdRef.current = window.requestAnimationFrame(() => {
-        rafIdRef.current = 0;
-        drawProfile();
-      });
-    } else {
+    if (!profileResult || profileResult.rows.length === 0) return;
+    const chartId = instrument?.id || 'default';
+    rafIdRef.current = rendererFrameCapController.scheduleChartOverlay(chartId, 'volume-profile', () => {
+      rafIdRef.current = 0;
       drawProfile();
-    }
-  }, [drawProfile]);
+    });
+  }, [drawProfile, instrument?.id, profileResult]);
 
   useImperativeHandle(
     ref,
@@ -410,7 +409,7 @@ export const VolumeProfileCanvasOverlay = forwardRef<
             alignItems: 'center',
             gap: 8,
             fontSize: 11,
-            fontWeight: 500,
+            fontWeight: 600,
             color: badgeText,
             boxShadow: '0 2px 6px rgba(0, 0, 0, 0.15)',
             pointerEvents: 'auto',

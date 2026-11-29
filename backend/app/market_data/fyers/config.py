@@ -48,7 +48,12 @@ class FyersConfig:
             "data_url": self.data_url,
         }
 
-    def to_view(self) -> dict:
+    def to_view(
+        self,
+        *,
+        last_error: Optional[str] = None,
+        cooldown_remaining_sec: int = 0,
+    ) -> dict:
         masked_app_id = (self.app_id[:4] + "..." + self.app_id[-4:]) if len(self.app_id) > 8 else (self.app_id or "")
         masked_secret = "***" if self.secret_key else ""
         masked_pin = "****" if self.pin else ""
@@ -70,4 +75,6 @@ class FyersConfig:
             "tokenMasked": masked_token,
             "tokenExpiresAt": self.token_expires_at,
             "redirectUri": self.redirect_uri,
+            "lastError": last_error,
+            "cooldownRemainingSec": max(0, int(cooldown_remaining_sec)),
         }

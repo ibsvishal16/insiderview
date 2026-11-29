@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { X, GripVertical } from 'lucide-react';
 import { useAppStore, formatPnlAmount, formatPnlPercent } from '../../store/useAppStore';
+import { doesPaperTradeMatchChart } from '../../services/trading/OptionPricingEngine';
 import type { CandlestickChartController } from '../../chart-engine';
 
 interface ChartTradingOverlayProps {
@@ -34,6 +35,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const chartSettings = useAppStore((s) => s.chartSettings);
+  const isHistoricalTradeLevelsVisible = useAppStore((s) => s.isHistoricalTradeLevelsVisible);
   const closePaperPosition = useAppStore((s) => s.closePaperPosition);
   const updatePaperPositionSlTp = useAppStore((s) => s.updatePaperPositionSlTp);
   const updatePaperOrderPrice = useAppStore((s) => s.updatePaperOrderPrice);
@@ -42,18 +44,28 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const [dragTarget, setDragTarget] = useState<DragTarget | null>(null);
+  const [dismissedHistoryIds, setDismissedHistoryIds] = useState<Set<string>>(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage?.getItem('insiderview_dismissed_exec_markers') : null;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed.map(String));
+      }
+    } catch {}
+    return new Set();
+  });
   const dragTargetRef = useRef<DragTarget | null>(null);
   dragTargetRef.current = dragTarget;
 
   const currentInst = selectedInstrumentId || selectedSymbol;
-  const activePositions = paperPositions.filter(
-    (p) => p.symbol === selectedSymbol || p.instrumentId === currentInst,
+  const activePositions = paperPositions.filter((p) =>
+    doesPaperTradeMatchChart(p, selectedSymbol, currentInst),
   );
   const activeOrders = paperOrders.filter(
-    (o) => o.status === 'OPEN' && (o.symbol === selectedSymbol || o.instrumentId === currentInst),
+    (o) => o.status === 'OPEN' && doesPaperTradeMatchChart(o, selectedSymbol, currentInst),
   );
-  const activeHistory = paperTradeHistory.filter(
-    (t) => t.symbol === selectedSymbol || t.instrumentId === currentInst,
+  const activeHistory = paperTradeHistory.filter((t) =>
+    doesPaperTradeMatchChart(t, selectedSymbol, currentInst),
   );
 
   const formatPrice = (val: number) => {
@@ -221,7 +233,9 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                   {pos.side} {pos.qty}
                 </span>
                 {chartSettings.tradingShowAvgEntryPrice && (
-                  <span style={{ opacity: 0.9 }}>@ ${formatPrice(pos.entryPrice)}</span>
+                  <span style={{ opacity: 0.9 }}>
+                    @ {pos.currency === 'INR' ? '₹' : '$'}{formatPrice(pos.entryPrice)}
+                  </span>
                 )}
                 {chartSettings.tradingShowUnrealizedPnl && (
                   <span
@@ -232,8 +246,10 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                       color: isProfitable ? '#4ade80' : '#fca5a5',
                     }}
                   >
-                    {formatPnlAmount(pos.unrealizedPnl)} (
-                    {formatPnlPercent(pos.unrealizedPnlPercent)})
+                    {pos.currency === 'INR'
+                      ? `${pos.unrealizedPnl >= 0 ? '+' : '-'}₹${Math.abs(pos.unrealizedPnl).toFixed(2)}`
+                      : formatPnlAmount(pos.unrealizedPnl)}{' '}
+                    ({formatPnlPercent(pos.unrealizedPnlPercent)})
                   </span>
                 )}
 
@@ -256,7 +272,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                       borderRadius: '3px',
                       padding: '0 4px',
                       fontSize: '9.5px',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       cursor: 'pointer',
                       lineHeight: '14px',
                     }}
@@ -284,7 +300,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                       borderRadius: '3px',
                       padding: '0 4px',
                       fontSize: '9.5px',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       cursor: 'pointer',
                       lineHeight: '14px',
                     }}
@@ -326,7 +342,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                   background: lineColor,
                   color: '#ffffff',
                   fontSize: '10px',
-                  fontWeight: 700,
+                  fontWeight: 600,
                   padding: '1px 5px',
                   borderRadius: '3px 0 0 3px',
                   boxShadow: '0 1px 4px rgba(0, 0, 0, 0.3)',
@@ -456,7 +472,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                     background: '#F23645',
                     color: '#ffffff',
                     fontSize: '10px',
-                    fontWeight: 700,
+                    fontWeight: 600,
                     padding: '1px 5px',
                     borderRadius: '3px 0 0 3px',
                     boxShadow: '0 1px 4px rgba(0, 0, 0, 0.3)',
@@ -586,7 +602,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                     background: '#089981',
                     color: '#ffffff',
                     fontSize: '10px',
-                    fontWeight: 700,
+                    fontWeight: 600,
                     padding: '1px 5px',
                     borderRadius: '3px 0 0 3px',
                     boxShadow: '0 1px 4px rgba(0, 0, 0, 0.3)',
@@ -691,7 +707,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                       borderRadius: '3px',
                       padding: '0 4px',
                       fontSize: '9.5px',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       cursor: 'pointer',
                       lineHeight: '14px',
                     }}
@@ -720,7 +736,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                       borderRadius: '3px',
                       padding: '0 4px',
                       fontSize: '9.5px',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       cursor: 'pointer',
                       lineHeight: '14px',
                     }}
@@ -765,7 +781,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                   border: `1px solid ${borderColor}`,
                   color: borderColor,
                   fontSize: '10px',
-                  fontWeight: 700,
+                  fontWeight: 600,
                   padding: '1px 5px',
                   borderRadius: '3px 0 0 3px',
                   boxShadow: '0 1px 4px rgba(0, 0, 0, 0.3)',
@@ -877,7 +893,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                     background: '#F23645',
                     color: '#ffffff',
                     fontSize: '10px',
-                    fontWeight: 700,
+                    fontWeight: 600,
                     padding: '1px 5px',
                     borderRadius: '3px 0 0 3px',
                     boxShadow: '0 1px 4px rgba(0, 0, 0, 0.3)',
@@ -989,7 +1005,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                     background: '#089981',
                     color: '#ffffff',
                     fontSize: '10px',
-                    fontWeight: 700,
+                    fontWeight: 600,
                     padding: '1px 5px',
                     borderRadius: '3px 0 0 3px',
                     boxShadow: '0 1px 4px rgba(0, 0, 0, 0.3)',
@@ -1002,37 +1018,137 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
             );
           })}
 
-      {/* 7. Executed Trades Markers on Chart */}
-      {(chartSettings.tradingShowExecutedTrades || chartSettings.tradingShowExecutionMarkers) &&
-        activeHistory.slice(-8).map((tr) => {
-          const y = controller.priceToCoordinate(tr.exitPrice);
-          if (y === null || !Number.isFinite(y) || y < -20 || y > plotH + 20) return null;
-          const isBuy = tr.side === 'BUY';
+      {/* 7. Active Entry & Executed Trade Markers on Chart */}
+      {chartSettings.tradingShowPositionLines !== false &&
+        activePositions.map((pos) => {
+          const entryY = controller.priceToCoordinate(pos.entryPrice);
+          const entrySec = Math.floor((pos.entryTimeMs || 0) / 1000);
+          const entryX =
+            entrySec > 0 && typeof controller.timeToCoordinate === 'function'
+              ? controller.timeToCoordinate(entrySec)
+              : null;
+          if (
+            entryY === null ||
+            entryX === null ||
+            !Number.isFinite(entryY) ||
+            !Number.isFinite(entryX) ||
+            entryY < -20 ||
+            entryY > plotH + 20 ||
+            entryX < -20 ||
+            entryX > plotW + 20
+          ) {
+            return null;
+          }
+          const isBuy = pos.side === 'BUY';
           return (
             <div
-              key={`chart-exec-${tr.id}`}
-              data-testid={`chart-exec-marker-${tr.id}`}
-              title={`Executed ${tr.side} ${tr.qty} ${tr.symbol} @ ${formatPrice(tr.exitPrice)} (P&L: ${tr.realizedPnl >= 0 ? '+' : ''}$${tr.realizedPnl.toFixed(2)})`}
+              key={`chart-pos-entry-marker-${pos.id}`}
+              data-testid={`chart-pos-entry-marker-${pos.id}`}
+              title={`Entry ${pos.side} ${pos.qty} @ ${pos.currency === 'INR' ? '₹' : '$'}${formatPrice(pos.entryPrice)}`}
               style={{
                 position: 'absolute',
-                top: `${y - 9}px`,
-                right: '180px',
-                display: 'flex',
+                top: `${entryY - 9}px`,
+                left: `${entryX - 18}px`,
+                display: 'inline-flex',
                 alignItems: 'center',
-                gap: '4px',
-                background: isBuy ? 'rgba(34, 197, 94, 0.9)' : 'rgba(242, 54, 69, 0.9)',
+                gap: '3px',
+                background: isBuy ? '#2962FF' : '#F23645',
                 color: '#ffffff',
                 borderRadius: '3px',
                 padding: '1px 5px',
-                fontSize: '9.5px',
-                fontWeight: 700,
-                boxShadow: '0 1px 4px rgba(0,0,0,0.3)',
-                pointerEvents: 'auto',
-                userSelect: 'none',
+                fontSize: '9px',
+                fontWeight: 600,
+                boxShadow: '0 1px 4px rgba(0,0,0,0.35)',
+                pointerEvents: 'none',
+                zIndex: 6,
               }}
             >
-              <span>{isBuy ? '▲' : '▼'} {tr.side} {tr.qty}</span>
+              <span>{isBuy ? '▲' : '▼'} ENTRY</span>
             </div>
+          );
+        })}
+
+      {/* 8. Historical Traded Levels & Markers on Chart (strictly controlled by Paper Trading toggle) */}
+      {isHistoricalTradeLevelsVisible &&
+        activeHistory.slice(-8).map((tr) => {
+          if (dismissedHistoryIds.has(tr.id)) return null;
+          const y = controller.priceToCoordinate(tr.exitPrice);
+          if (y === null || !Number.isFinite(y) || y < -20 || y > plotH + 20) return null;
+          const timeSec = Math.floor((tr.exitTimeMs || tr.entryTimeMs || Date.now()) / 1000);
+          const x = controller.timeToCoordinate(timeSec);
+          if (x === null || !Number.isFinite(x) || x < -30 || x > plotW + 30) return null;
+          const isBuy = tr.side === 'BUY';
+          const levelColor = isBuy ? 'rgba(34, 197, 94, 0.72)' : 'rgba(242, 54, 69, 0.72)';
+          return (
+            <React.Fragment key={`chart-exec-${tr.id}`}>
+              <div
+                data-testid={`chart-exec-level-${tr.id}`}
+                style={{
+                  position: 'absolute',
+                  top: `${y}px`,
+                  left: 0,
+                  width: `${plotW}px`,
+                  height: '1px',
+                  borderTop: `1px dashed ${levelColor}`,
+                  pointerEvents: 'none',
+                  zIndex: 4,
+                }}
+              />
+              <div
+                data-testid={`chart-exec-marker-${tr.id}`}
+                title={`Executed ${tr.side} ${tr.qty} ${tr.symbol} @ ${formatPrice(tr.exitPrice)} (P&L: ${tr.realizedPnl >= 0 ? '+' : ''}$${tr.realizedPnl.toFixed(2)})`}
+                style={{
+                  position: 'absolute',
+                  top: `${y - 9}px`,
+                  left: `${x - 22}px`,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  background: isBuy ? 'rgba(34, 197, 94, 0.92)' : 'rgba(242, 54, 69, 0.92)',
+                  color: '#ffffff',
+                  borderRadius: '3px',
+                  padding: '1px 5px',
+                  fontSize: '9.5px',
+                  fontWeight: 600,
+                  boxShadow: '0 1px 4px rgba(0,0,0,0.3)',
+                  pointerEvents: 'auto',
+                  userSelect: 'none',
+                  zIndex: 5,
+                }}
+              >
+                <span>{isBuy ? '▲' : '▼'} {tr.side} {tr.qty}</span>
+                <button
+                  type="button"
+                  title="Dismiss trade marker"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setDismissedHistoryIds((prev) => {
+                      const next = new Set(prev).add(tr.id);
+                      try {
+                        if (typeof window !== 'undefined' && window.localStorage) {
+                          window.localStorage.setItem(
+                            'insiderview_dismissed_exec_markers',
+                            JSON.stringify(Array.from(next).slice(-200)),
+                          );
+                        }
+                      } catch {}
+                      return next;
+                    });
+                  }}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'rgba(255, 255, 255, 0.8)',
+                    cursor: 'pointer',
+                    padding: 0,
+                    display: 'flex',
+                    alignItems: 'center',
+                  }}
+                >
+                  <X size={10} />
+                </button>
+              </div>
+            </React.Fragment>
           );
         })}
     </div>

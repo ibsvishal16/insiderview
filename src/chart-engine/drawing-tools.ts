@@ -24,6 +24,7 @@ export type DrawingToolId =
   | 'fibRetracement'
   | 'frvp'
   | 'avp'
+  | 'avwap'
   | 'adp'
   | 'frdp';
 
@@ -189,6 +190,10 @@ export interface DrawingStyleSettings {
   fibReverse?: boolean;
   fibUnicolor?: boolean;
   fibUnicolorColor?: string;
+  avwapSource?: 'hlc3' | 'close' | 'hl2' | 'ohlc4';
+  avwapBand1Enabled?: boolean;
+  avwapBand2Enabled?: boolean;
+  avwapBand3Enabled?: boolean;
   text?: string;
   showText?: boolean;
   showInterval?: boolean;
@@ -306,6 +311,10 @@ export function getDefaultDrawingStyleForTool(tool: DrawingToolType): Required<
     | 'fibReverse'
     | 'fibUnicolor'
     | 'fibUnicolorColor'
+    | 'avwapSource'
+    | 'avwapBand1Enabled'
+    | 'avwapBand2Enabled'
+    | 'avwapBand3Enabled'
     | 'showText'
     | 'showInterval'
     | 'textColor'
@@ -371,6 +380,10 @@ export function getDefaultDrawingStyleForTool(tool: DrawingToolType): Required<
     fibReverse: false,
     fibUnicolor: false,
     fibUnicolorColor: '#2962FF',
+    avwapSource: 'hlc3' as const,
+    avwapBand1Enabled: true,
+    avwapBand2Enabled: true,
+    avwapBand3Enabled: false,
     showText: tool === 'text' || tool === 'rectangle',
     showInterval: false,
     textColor: tool === 'text' ? '#E2E8F0' : tool === 'rectangle' ? '#CE93D8' : '#FFFFFF',
@@ -398,7 +411,7 @@ export function isDrawingVisibleOnTimeframe(
     return true;
   }
   const parsed = parseTimeframeInput(timeframe);
-  if (!parsed) {
+  if (!parsed || parsed.unit === 'T') {
     return true;
   }
   const unitMap: Record<'s' | 'm' | 'h' | 'D' | 'W' | 'M', keyof DrawingTimeframeVisibility> = {

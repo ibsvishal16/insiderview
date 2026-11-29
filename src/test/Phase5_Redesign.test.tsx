@@ -225,7 +225,7 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
 
     // Symbol Search separates CoinDCX Spot, CoinDCX Futures, and Exness Catalog
     fireEvent.click(screen.getByTestId('active-symbol-pill'));
-    const searchInput = screen.getByTestId('header-symbol-search-input');
+    const searchInput = await screen.findByTestId('header-symbol-search-input');
     fireEvent.change(searchInput, { target: { value: 'BTCUSDT' } });
     expect(screen.getByTestId('header-search-result-COINDCX:SPOT:BTCUSDT')).toHaveTextContent('CoinDCX Spot');
     expect(screen.getByTestId('header-search-result-COINDCX:FUTURES:BTCUSDT')).toHaveTextContent('CoinDCX Futures');
@@ -270,6 +270,7 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
 
     // Top-right User Profile -> Light Theme + Profile Dock View
     fireEvent.click(screen.getByTestId('titlebar-user-badge'));
+    fireEvent.click(screen.getByTestId('profile-sub-theme'));
     fireEvent.click(screen.getByTestId('theme-option-light'));
     expect(screen.getByTestId('insiderview-app-shell').getAttribute('data-theme')).toBe('light');
 
@@ -402,8 +403,9 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     ).toBe(false);
 
     // Feature 3: Independent Grid toggles (Master, Horizontal, Vertical) persist per user
-    fireEvent.click(screen.getByTestId('toolbar-settings-button'));
-    fireEvent.click(screen.getByTestId('settings-nav-scales'));
+    fireEvent.click(screen.getByTestId('titlebar-user-badge'));
+    fireEvent.click(screen.getByTestId('menu-chart-settings-btn'));
+    fireEvent.click(await screen.findByTestId('settings-nav-scales'));
     expect(screen.getByTestId('setting-show-grid')).toBeChecked();
     expect(screen.getByTestId('setting-show-horizontal-grid')).toBeChecked();
     expect(screen.getByTestId('setting-show-vertical-grid')).toBeChecked();

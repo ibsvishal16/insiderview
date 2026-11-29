@@ -1,0 +1,13 @@
+{
+  "benchmarkSessionId": "b05-bench-1795110072382-3p808w",
+  "sandboxDir": "C:\\Users\\ibsvi\\AppData\\Local\\Temp\\b05-bench-1795110072382-3p808w",
+  "benchmarkDbPath": "C:\\Users\\ibsvi\\AppData\\Local\\Temp\\b05-bench-1795110072382-3p808w\\data\\market.sqlite3",
+  "verifiedBackendDbPath": "C:\\Users\\ibsvi\\AppData\\Local\\Temp\\b05-bench-1795110072382-3p808w\\data\\market.sqlite3",
+  "verifiedMatch": true,
+  "environmentOverrides": {
+    "INSIDERVIEW_APP_DATA_DIR": "C:\\Users\\ibsvi\\AppData\\Local\\Temp\\b05-bench-1795110072382-3p808w",
+    "INSIDERVIEW_DB_PATH": "C:\\Users\\ibsvi\\AppData\\Local\\Temp\\b05-bench-1795110072382-3p808w\\data\\market.sqlite3",
+    "INSIDERVIEW_DB_PATH_OVERRIDE": "C:\\Users\\ibsvi\\AppData\\Local\\Temp\\b05-bench-1795110072382-3p808w\\data\\market.sqlite3",
+    "INSIDERVIEW_AUTO_DISCOVER": "0"
+  }
+}

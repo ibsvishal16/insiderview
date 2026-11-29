@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import {
   Wallet,
   RotateCcw,
@@ -9,9 +9,18 @@ import {
   CheckCircle2,
   SlidersHorizontal,
   Coins,
+  Code2,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { useAppStore, formatPnlAmount, formatPnlPercent } from '../../store/useAppStore';
+import { backendClient } from '../../services/backend-client';
+import {
+  extractPaperOptionDisplay,
+  formatPaperTradeDateTime,
+  isIndianOptionUnderlying,
+  normalizeOptionUnderlyingKey,
+} from '../../services/trading/OptionPricingEngine';
 import type { PaperOrderSide, PaperOrderType } from '../../types/market';
 
 export const BottomTradingPanel: React.FC = () => {
@@ -19,6 +28,8 @@ export const BottomTradingPanel: React.FC = () => {
   const paperBottomPanelHeight = useAppStore((s) => s.paperBottomPanelHeight);
   const togglePaperBottomPanel = useAppStore((s) => s.togglePaperBottomPanel);
   const setPaperBottomPanelHeight = useAppStore((s) => s.setPaperBottomPanelHeight);
+  const setPythonStudioOpen = useAppStore((s) => s.setPythonStudioOpen);
+  const setAiAssistantOpen = useAppStore((s) => s.setAiAssistantOpen);
   const appTheme = useAppStore((s) => s.appTheme);
 
   const paperAccount = useAppStore((s) => s.paperAccount);
@@ -33,6 +44,8 @@ export const BottomTradingPanel: React.FC = () => {
   const isReplayActive = useAppStore((s) => s.isReplayActive);
   const isPaperBuySellWidgetOpen = useAppStore((s) => s.isPaperBuySellWidgetOpen);
   const togglePaperBuySellWidget = useAppStore((s) => s.togglePaperBuySellWidget);
+  const isHistoricalTradeLevelsVisible = useAppStore((s) => s.isHistoricalTradeLevelsVisible);
+  const toggleHistoricalTradeLevels = useAppStore((s) => s.toggleHistoricalTradeLevels);
 
   const placePaperOrder = useAppStore((s) => s.placePaperOrder);
   const closePaperPosition = useAppStore((s) => s.closePaperPosition);
@@ -70,16 +83,90 @@ export const BottomTradingPanel: React.FC = () => {
     : (currentSnap?.lastPrice ?? lastCandle?.close ?? 50000);
 
   const openOrders = useMemo(() => paperOrders.filter((o) => o.status === 'OPEN'), [paperOrders]);
+
+  const activeOptionSyncKey = useMemo(() => {
+    const keys = new Set<string>();
+    const collect = (
+      items: Array<{
+        optionDetails?: { underlyingSymbol?: string; contractSymbol?: string };
+        symbol: string;
+        currency?: string;
+        exchange?: string;
+      }>,
+    ) => {
+      for (const item of items) {
+        if (!item.optionDetails) continue;
+        const und = normalizeOptionUnderlyingKey(
+          item.optionDetails.underlyingSymbol || item.optionDetails.contractSymbol || item.symbol,
+        );
+        if (!und) continue;
+        const isInd =
+          item.currency === 'INR' ||
+          (item.exchange || '').toUpperCase().includes('INDIAN') ||
+          isIndianOptionUnderlying(und);
+        const prov = isInd ? 'NSE' : (item.exchange || '').toUpperCase().includes('BINANCE') ? 'BINANCE' : 'DERIBIT';
+        keys.add(`${prov}:${und}`);
+      }
+    };
+    collect(paperPositions);
+    collect(openOrders);
+    return Array.from(keys).sort().join('|');
+  }, [paperPositions, openOrders]);
+
+  // Background live exchange quote sync for open option positions/orders even when OptionChain modal is closed
+  useEffect(() => {
+    const isTestEnv = typeof process !== 'undefined' && Boolean(process.env?.VITEST);
+    if (isTestEnv || isReplayActive || !activeOptionSyncKey) return;
+
+    const targets = activeOptionSyncKey.split('|').map((entry) => {
+      const [provider, underlying] = entry.split(':');
+      return { provider, underlying };
+    });
+
+    let cancelled = false;
+    const syncQuotes = async () => {
+      try {
+        const { backendClient } = await import('../../services/backend-client');
+        for (const t of targets) {
+          if (cancelled || !t.underlying || !t.provider) break;
+          await backendClient.fetchOptionChain({
+            underlying: t.underlying,
+            provider: t.provider,
+          });
+        }
+      } catch {
+        // Ignore transient network errors in background quote refresh
+      }
+    };
+
+    const initialTimer = setTimeout(() => {
+      void syncQuotes();
+    }, 150);
+    const intervalId = setInterval(() => {
+      void syncQuotes();
+    }, 5000);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(intervalId);
+    };
+  }, [activeOptionSyncKey, isReplayActive]);
   const totalUnrealizedPnl = paperPositions.reduce((acc, p) => acc + p.unrealizedPnl, 0);
   const realizedPnlSum = paperAccount.balance - paperAccount.initialBalance;
+  const pnlDisplayCurrency =
+    paperPositions.length > 0 && paperPositions.every((p) => p.currency === 'INR')
+      ? 'INR'
+      : paperAccount.currency || 'USD';
 
   // Formatters
-  const formatCurrency = (val: number, decimals = 2) => {
+  const formatCurrency = (val: number, decimals = 2, currencyCode?: string) => {
     const abs = Math.abs(val);
     const effectiveDecimals = abs > 0 && abs < 0.01 ? 4 : decimals;
-    return new Intl.NumberFormat('en-US', {
+    const code = currencyCode || paperAccount.currency || 'USD';
+    return new Intl.NumberFormat(code === 'INR' ? 'en-IN' : 'en-US', {
       style: 'currency',
-      currency: 'USD',
+      currency: code,
       minimumFractionDigits: effectiveDecimals,
       maximumFractionDigits: effectiveDecimals,
     }).format(val);
@@ -150,46 +237,94 @@ export const BottomTradingPanel: React.FC = () => {
     }
   };
 
-  // Theme-aware color variables
-  const colors = isDark
-    ? {
-        bg: '#131722',
-        headerBg: '#1e222d',
-        stripBg: '#181b24',
-        border: '#2a2e39',
-        borderSubtle: '#363a45',
-        text: '#f0f3fa',
-        textMuted: '#787b86',
-        textSecondary: '#b2b5be',
-        tabActiveBg: '#2a2e39',
-        tableHeaderBg: '#181b24',
-        tableRowHover: '#1e222d',
-        inputBg: '#131722',
-        inputBorder: '#363a45',
-        cardBg: '#1e222d',
-        pillBg: '#1e222d',
-        pillBorder: '#363a45',
-        pillText: '#d1d4dc',
-      }
-    : {
-        bg: '#ffffff',
-        headerBg: '#f8f9fd',
-        stripBg: '#f0f3fa',
-        border: '#e0e3eb',
-        borderSubtle: '#d1d4dc',
-        text: '#131722',
-        textMuted: '#787b86',
-        textSecondary: '#4c5261',
-        tabActiveBg: '#e0e3eb',
-        tableHeaderBg: '#f8f9fd',
-        tableRowHover: '#f1f5f9',
-        inputBg: '#ffffff',
-        inputBorder: '#d1d4dc',
-        cardBg: '#f8f9fd',
-        pillBg: '#ffffff',
-        pillBorder: '#d1d4dc',
-        pillText: '#131722',
-      };
+  // Theme-aware color variables (preserves exact surface contract for dark/light/midnight)
+  const colors = {
+    bg: appTheme === 'light' ? '#ffffff' : appTheme === 'midnight' ? '#0b101d' : '#131722',
+    headerBg: 'var(--bg-panel-elevated)',
+    stripBg: 'var(--bg-panel)',
+    border: 'var(--border-subtle)',
+    borderSubtle: 'var(--border-strong)',
+    text: appTheme === 'light' ? '#131722' : '#f0f3fa',
+    textMuted: 'var(--text-muted)',
+    textSecondary: 'var(--text-secondary)',
+    tabActiveBg: 'var(--bg-hover)',
+    tableHeaderBg: 'var(--bg-panel)',
+    tableRowHover: 'var(--bg-hover)',
+    inputBg: 'var(--bg-canvas)',
+    inputBorder: 'var(--border-strong)',
+    cardBg: 'var(--bg-panel-elevated)',
+    pillBg: 'var(--bg-canvas)',
+    pillBorder: 'var(--border-subtle)',
+    pillText: 'var(--text-primary)',
+  };
+
+  const renderOptionStrikeCell = (
+    optMeta: ReturnType<typeof extractPaperOptionDisplay>,
+    currSym: string,
+    target?: {
+      symbol: string;
+      instrumentId?: string;
+      currency?: string;
+      optionDetails?: any;
+      referenceLtp?: number;
+    }
+  ) => (
+    <td style={{ padding: '7px 10px', whiteSpace: 'nowrap' }}>
+      {optMeta.isOption && optMeta.strike !== null ? (
+        <button
+          type="button"
+          data-testid="paper-strike-chart-btn"
+          title={`Open ${optMeta.underlying} ${currSym}${optMeta.strike} ${optMeta.optionTag ?? ''} chart`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!target) return;
+            void backendClient.openOptionStrikeChart(target);
+          }}
+          style={{
+            display: 'inline-flex',
+            flexDirection: 'column',
+            alignItems: 'flex-start',
+            gap: '2px',
+            background: 'rgba(41, 98, 255, 0.08)',
+            border: '1px solid rgba(56, 189, 248, 0.25)',
+            borderRadius: '5px',
+            padding: '3px 7px',
+            cursor: 'pointer',
+            textAlign: 'left',
+            transition: 'border-color 0.15s ease, background 0.15s ease',
+          }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+            <strong style={{ color: '#38bdf8', textDecoration: 'underline', textUnderlineOffset: '2px' }}>
+              {currSym}{optMeta.strike.toLocaleString()}
+            </strong>
+            <span
+              style={{
+                fontSize: '10px',
+                background:
+                  optMeta.optionTag === 'CE'
+                    ? 'rgba(34, 197, 94, 0.16)'
+                    : 'rgba(242, 54, 69, 0.16)',
+                color: optMeta.optionTag === 'CE' ? '#22c55e' : '#f23645',
+                padding: '1px 5px',
+                borderRadius: '3px',
+                fontWeight: 600,
+              }}
+            >
+              {optMeta.optionTag}
+            </span>
+          </span>
+          {optMeta.expiryDateLabel && (
+            <span style={{ fontSize: '9.5px', color: colors.textMuted }}>
+              Exp: {optMeta.expiryDateLabel}
+            </span>
+          )}
+        </button>
+      ) : (
+        <span style={{ color: colors.textMuted }}>--</span>
+      )}
+    </td>
+  );
 
   // 1. COLLAPSED VIEW: Slim Bottom Strip with Pill Button (TradingView style)
   if (!isPaperBottomPanelOpen) {
@@ -207,7 +342,8 @@ export const BottomTradingPanel: React.FC = () => {
           padding: '0 12px',
           userSelect: 'none',
           zIndex: 20,
-          fontSize: '11px',
+          fontSize: '12px',
+          fontWeight: 300,
         }}
       >
         {/* Left Side: Clickable Pill Tab to open */}
@@ -229,8 +365,8 @@ export const BottomTradingPanel: React.FC = () => {
               borderRadius: '12px',
               color: colors.pillText,
               cursor: 'pointer',
-              fontWeight: 600,
-              fontSize: '11px',
+              fontWeight: 400,
+              fontSize: '12px',
               boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
               transition: 'all 0.15s ease',
             }}
@@ -241,18 +377,70 @@ export const BottomTradingPanel: React.FC = () => {
               <span
                 data-testid="bottom-panel-pill-badge"
                 style={{
-                  fontSize: '10px',
+                  fontSize: '11px',
                   padding: '1px 5px',
                   borderRadius: '8px',
                   background: totalUnrealizedPnl >= 0 ? 'rgba(34, 197, 94, 0.15)' : 'rgba(242, 54, 69, 0.15)',
                   color: totalUnrealizedPnl >= 0 ? '#22c55e' : '#f23645',
-                  fontWeight: 700,
+                  fontWeight: 400,
                 }}
               >
-                {paperPositions.length} Pos ({totalUnrealizedPnl >= 0 ? '+' : ''}${totalUnrealizedPnl.toFixed(2)})
+                {paperPositions.length} Pos ({totalUnrealizedPnl >= 0 ? '+' : ''}{formatCurrency(totalUnrealizedPnl, 2, pnlDisplayCurrency)})
               </span>
             )}
             <ChevronUp size={13} color={colors.textMuted} />
+          </button>
+
+          <button
+            type="button"
+            className="bottom-panel-toggle-pill"
+            data-testid="open-python-studio-bottom-btn"
+            title="Open Python Custom Indicator & Strategy Backtester"
+            onClick={() => setPythonStudioOpen(true, 'backtest')}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              height: '22px',
+              padding: '0 10px',
+              background: colors.pillBg,
+              border: `1px solid ${colors.pillBorder}`,
+              borderRadius: '12px',
+              color: colors.pillText,
+              cursor: 'pointer',
+              fontWeight: 400,
+              fontSize: '12px',
+              transition: 'all 0.15s ease',
+            }}
+          >
+            <Code2 size={13} color="#38BDF8" />
+            <span>Python Strategy Tester</span>
+          </button>
+
+          <button
+            type="button"
+            className="bottom-panel-toggle-pill"
+            data-testid="open-ai-assistant-bottom-btn"
+            title="Open Gemini AI Assistant (API + Normal Offline Mode)"
+            onClick={() => setAiAssistantOpen(true)}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              height: '22px',
+              padding: '0 10px',
+              background: colors.pillBg,
+              border: `1px solid ${colors.pillBorder}`,
+              borderRadius: '12px',
+              color: colors.pillText,
+              cursor: 'pointer',
+              fontWeight: 400,
+              fontSize: '12px',
+              transition: 'all 0.15s ease',
+            }}
+          >
+            <Sparkles size={13} color="#38BDF8" />
+            <span>Gemini AI</span>
           </button>
         </div>
 
@@ -263,11 +451,12 @@ export const BottomTradingPanel: React.FC = () => {
             alignItems: 'center',
             gap: '14px',
             color: colors.textSecondary,
-            fontSize: '11px',
+            fontSize: '12px',
+            fontWeight: 300,
           }}
         >
           <span>
-            Equity: <strong style={{ color: colors.text }}>{formatCurrency(paperAccount.equity)}</strong>
+            Equity: <strong style={{ color: colors.text, fontWeight: 400 }}>{formatCurrency(paperAccount.equity)}</strong>
           </span>
           {isReplayActive && (
             <span
@@ -277,7 +466,7 @@ export const BottomTradingPanel: React.FC = () => {
                 color: '#000000',
                 padding: '1px 4px',
                 borderRadius: '3px',
-                fontWeight: 700,
+                fontWeight: 600,
               }}
             >
               REPLAY
@@ -356,7 +545,7 @@ export const BottomTradingPanel: React.FC = () => {
               border: 'none',
               color: colors.text,
               cursor: 'pointer',
-              fontWeight: 700,
+              fontWeight: 600,
               fontSize: '12px',
               padding: '2px 4px',
             }}
@@ -374,7 +563,7 @@ export const BottomTradingPanel: React.FC = () => {
               border: '1px solid rgba(34, 197, 94, 0.3)',
               padding: '1px 6px',
               borderRadius: '4px',
-              fontWeight: 700,
+              fontWeight: 600,
               letterSpacing: '0.5px',
             }}
           >
@@ -390,7 +579,7 @@ export const BottomTradingPanel: React.FC = () => {
                 border: '1px solid rgba(245, 158, 11, 0.4)',
                 padding: '1px 6px',
                 borderRadius: '4px',
-                fontWeight: 700,
+                fontWeight: 600,
               }}
             >
               REPLAY SYNC
@@ -421,7 +610,7 @@ export const BottomTradingPanel: React.FC = () => {
               }}
             >
               <span style={{ color: colors.textMuted }}>Balance:</span>
-              <span style={{ color: colors.text, fontWeight: 700, textDecoration: 'underline dotted' }}>
+              <span style={{ color: colors.text, fontWeight: 600, textDecoration: 'underline dotted' }}>
                 {formatCurrency(paperAccount.balance)}
               </span>
               <Coins size={11} color="#f59e0b" />
@@ -435,7 +624,7 @@ export const BottomTradingPanel: React.FC = () => {
                 }}
               >
                 {totalUnrealizedPnl >= 0 ? '+' : ''}
-                {formatCurrency(totalUnrealizedPnl)}
+                {formatCurrency(totalUnrealizedPnl, 2, pnlDisplayCurrency)}
               </strong>
             </div>
             <div>
@@ -502,6 +691,35 @@ export const BottomTradingPanel: React.FC = () => {
           >
             <SlidersHorizontal size={12} />
             <span>Chart Buttons</span>
+          </button>
+
+          {/* Historical Traded Levels on Chart ON/OFF Toggle */}
+          <button
+            type="button"
+            data-testid="paper-toggle-historical-levels-btn"
+            aria-pressed={isHistoricalTradeLevelsVisible}
+            title={
+              isHistoricalTradeLevelsVisible
+                ? 'Hide Historical Traded Levels & Execution Markers on Chart'
+                : 'Show Historical Traded Levels & Execution Markers on Chart'
+            }
+            onClick={() => toggleHistoricalTradeLevels()}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '3px 8px',
+              background: isHistoricalTradeLevelsVisible ? 'rgba(41, 98, 255, 0.15)' : 'transparent',
+              border: `1px solid ${isHistoricalTradeLevelsVisible ? '#2962ff' : colors.borderSubtle}`,
+              color: isHistoricalTradeLevelsVisible ? '#2962ff' : colors.textSecondary,
+              borderRadius: '4px',
+              cursor: 'pointer',
+              fontSize: '11px',
+              fontWeight: isHistoricalTradeLevelsVisible ? 600 : 500,
+            }}
+          >
+            <Clock size={12} />
+            <span>Historical Levels: {isHistoricalTradeLevelsVisible ? 'ON' : 'OFF'}</span>
           </button>
 
           {/* Reset Account Button */}
@@ -621,7 +839,7 @@ export const BottomTradingPanel: React.FC = () => {
                 border: 'none',
                 borderRadius: '3px',
                 color: isActive ? colors.text : colors.textSecondary,
-                fontWeight: isActive ? 600 : 400,
+                fontWeight: 600,
                 padding: '4px 10px',
                 cursor: 'pointer',
                 fontSize: '11px',
@@ -639,7 +857,7 @@ export const BottomTradingPanel: React.FC = () => {
               marginLeft: 'auto',
               color: '#22c55e',
               fontSize: '11px',
-              fontWeight: 500,
+              fontWeight: 600,
               display: 'flex',
               alignItems: 'center',
               gap: 4,
@@ -715,21 +933,26 @@ export const BottomTradingPanel: React.FC = () => {
                       fontSize: '11px',
                     }}
                   >
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Symbol</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Side</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Qty</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Entry Price</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Current Price</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Unrealized P&L</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Take Profit</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Stop Loss</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600, textAlign: 'right' }}>Actions</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Symbol</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Strike / Expiry</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Date &amp; Time</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Side</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Qty</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Entry Price</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Current Price</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Unrealized P&amp;L</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Fees / Decay</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Take Profit</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Stop Loss</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600, textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {paperPositions.map((pos) => {
                     const isLong = pos.side === 'BUY';
                     const isProfitable = pos.unrealizedPnl >= 0;
+                    const currSym = pos.currency === 'INR' ? '₹' : '$';
+                    const optMeta = extractPaperOptionDisplay(pos.symbol, pos.optionDetails);
                     return (
                       <tr
                         key={pos.id}
@@ -739,9 +962,23 @@ export const BottomTradingPanel: React.FC = () => {
                           transition: 'background 0.15s ease',
                         }}
                       >
-                        <td style={{ padding: '7px 12px', fontWeight: 600 }}>
+                        <td style={{ padding: '7px 10px', fontWeight: 600, whiteSpace: 'nowrap' }}>
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                            {pos.symbol}
+                            {optMeta.isOption ? optMeta.underlying : pos.symbol}
+                            {pos.exchange && (
+                              <span
+                                style={{
+                                  fontSize: '9px',
+                                  background: 'rgba(41, 98, 255, 0.15)',
+                                  color: '#2962ff',
+                                  padding: '1px 4px',
+                                  borderRadius: '3px',
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {pos.exchange.replace(/_MARKET|_SPOT|_FUTURES|_OPTIONS/, '')}
+                              </span>
+                            )}
                             {pos.isReplay && (
                               <span
                                 style={{
@@ -751,13 +988,23 @@ export const BottomTradingPanel: React.FC = () => {
                                   border: '1px solid rgba(124, 58, 237, 0.4)',
                                   padding: '1px 4px',
                                   borderRadius: '3px',
-                                  fontWeight: 700,
+                                  fontWeight: 600,
                                 }}
                               >
                                 REPLAY
                               </span>
                             )}
                           </span>
+                        </td>
+                        {renderOptionStrikeCell(optMeta, currSym, {
+                          symbol: pos.symbol,
+                          instrumentId: pos.instrumentId,
+                          currency: pos.currency,
+                          optionDetails: pos.optionDetails,
+                          referenceLtp: pos.currentPrice,
+                        })}
+                        <td style={{ padding: '7px 10px', fontSize: '10.5px', color: colors.textSecondary, whiteSpace: 'nowrap' }}>
+                          {formatPaperTradeDateTime(pos.entryTimeMs)}
                         </td>
                         <td style={{ padding: '7px 12px' }}>
                           <span
@@ -766,7 +1013,7 @@ export const BottomTradingPanel: React.FC = () => {
                               color: isLong ? '#2962ff' : '#f23645',
                               padding: '2px 6px',
                               borderRadius: '3px',
-                              fontWeight: 700,
+                              fontWeight: 600,
                               fontSize: '10.5px',
                             }}
                           >
@@ -774,22 +1021,43 @@ export const BottomTradingPanel: React.FC = () => {
                           </span>
                         </td>
                         <td style={{ padding: '7px 12px' }}>{pos.qty}</td>
-                        <td style={{ padding: '7px 12px' }}>${formatPrice(pos.entryPrice)}</td>
-                        <td style={{ padding: '7px 12px' }}>${formatPrice(pos.currentPrice)}</td>
+                        <td style={{ padding: '7px 12px' }}>{currSym}{formatPrice(pos.entryPrice)}</td>
+                        <td style={{ padding: '7px 12px' }}>{currSym}{formatPrice(pos.currentPrice)}</td>
                         <td
                           style={{
                             padding: '7px 12px',
-                            fontWeight: 700,
+                            fontWeight: 600,
                             color: isProfitable ? '#22c55e' : '#f23645',
                           }}
                         >
-                          {formatPnlAmount(pos.unrealizedPnl)} ({formatPnlPercent(pos.unrealizedPnlPercent)})
+                          {formatPnlAmount(pos.unrealizedPnl, currSym)} ({formatPnlPercent(pos.unrealizedPnlPercent)})
+                        </td>
+                        <td style={{ padding: '7px 12px', fontSize: '10.5px', color: colors.textSecondary }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                            {pos.theta !== undefined && (
+                              <span
+                                style={{
+                                  color: pos.side === 'SELL' ? '#22c55e' : '#f59e0b',
+                                  fontWeight: 600,
+                                }}
+                                title={pos.side === 'SELL' ? 'Daily Theta Decay Gain (Short Option)' : 'Daily Theta Time Decay (Long Option)'}
+                              >
+                                Θ: {pos.side === 'SELL' ? '+' : '-'}{currSym}{Math.abs(pos.theta).toFixed(2)}/d
+                              </span>
+                            )}
+                            {pos.feesPaid !== undefined && pos.feesPaid > 0 && (
+                              <span style={{ fontSize: '10px', opacity: 0.85 }} title="Indian Broker Brokerage + STT + Exchange Txn + GST">
+                                Fee: {currSym}{pos.feesPaid.toFixed(2)}
+                              </span>
+                            )}
+                            {pos.theta === undefined && !pos.feesPaid && '--'}
+                          </div>
                         </td>
                         <td style={{ padding: '7px 12px', color: colors.textSecondary }}>
-                          {pos.takeProfit ? `$${formatPrice(pos.takeProfit)}` : '--'}
+                          {pos.takeProfit ? `${currSym}${formatPrice(pos.takeProfit)}` : '--'}
                         </td>
                         <td style={{ padding: '7px 12px', color: colors.textSecondary }}>
-                          {pos.stopLoss ? `$${formatPrice(pos.stopLoss)}` : '--'}
+                          {pos.stopLoss ? `${currSym}${formatPrice(pos.stopLoss)}` : '--'}
                         </td>
                         <td style={{ padding: '7px 12px', textAlign: 'right' }}>
                           <button
@@ -856,27 +1124,32 @@ export const BottomTradingPanel: React.FC = () => {
                       fontSize: '11px',
                     }}
                   >
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Order ID</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Symbol</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Type</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Side</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Price</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Qty</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Status</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600, textAlign: 'right' }}>Actions</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Order ID</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Symbol</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Strike / Expiry</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Date &amp; Time</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Type</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Side</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Price</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Qty</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Status</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600, textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {openOrders.map((ord) => (
+                  {openOrders.map((ord) => {
+                    const ordCurrSym = ord.currency === 'INR' ? '₹' : '$';
+                    const optMeta = extractPaperOptionDisplay(ord.symbol, ord.optionDetails);
+                    return (
                     <tr
                       key={ord.id}
                       data-testid={`bottom-order-row-${ord.id}`}
                       style={{ borderBottom: `1px solid ${colors.border}` }}
                     >
-                      <td style={{ padding: '7px 12px', color: colors.textSecondary }}>{ord.id.slice(0, 8)}</td>
-                      <td style={{ padding: '7px 12px', fontWeight: 600 }}>
+                      <td style={{ padding: '7px 10px', color: colors.textSecondary }}>{ord.id.slice(0, 8)}</td>
+                      <td style={{ padding: '7px 10px', fontWeight: 600, whiteSpace: 'nowrap' }}>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                          {ord.symbol}
+                          {optMeta.isOption ? optMeta.underlying : ord.symbol}
                           {ord.isReplay && (
                             <span
                               style={{
@@ -886,7 +1159,7 @@ export const BottomTradingPanel: React.FC = () => {
                                 border: '1px solid rgba(124, 58, 237, 0.4)',
                                 padding: '1px 4px',
                                 borderRadius: '3px',
-                                fontWeight: 700,
+                                fontWeight: 600,
                               }}
                             >
                               REPLAY
@@ -894,18 +1167,28 @@ export const BottomTradingPanel: React.FC = () => {
                           )}
                         </span>
                       </td>
+                      {renderOptionStrikeCell(optMeta, ordCurrSym, {
+                        symbol: ord.symbol,
+                        instrumentId: ord.instrumentId,
+                        currency: ord.currency,
+                        optionDetails: ord.optionDetails,
+                        referenceLtp: ord.price,
+                      })}
+                      <td style={{ padding: '7px 10px', fontSize: '10.5px', color: colors.textSecondary, whiteSpace: 'nowrap' }}>
+                        {formatPaperTradeDateTime(ord.createdAtMs)}
+                      </td>
                       <td style={{ padding: '7px 12px' }}>{ord.type}</td>
                       <td style={{ padding: '7px 12px' }}>
                         <span
                           style={{
                             color: ord.side === 'BUY' ? '#2962ff' : '#f23645',
-                            fontWeight: 700,
+                            fontWeight: 600,
                           }}
                         >
                           {ord.side}
                         </span>
                       </td>
-                      <td style={{ padding: '7px 12px' }}>${formatPrice(ord.price)}</td>
+                      <td style={{ padding: '7px 12px' }}>{ordCurrSym}{formatPrice(ord.price)}</td>
                       <td style={{ padding: '7px 12px' }}>{ord.qty}</td>
                       <td style={{ padding: '7px 12px' }}>
                         <span
@@ -915,7 +1198,7 @@ export const BottomTradingPanel: React.FC = () => {
                             padding: '1px 5px',
                             borderRadius: '3px',
                             fontSize: '10px',
-                            fontWeight: 700,
+                            fontWeight: 600,
                           }}
                         >
                           {ord.status}
@@ -940,7 +1223,8 @@ export const BottomTradingPanel: React.FC = () => {
                         </button>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             )}
@@ -982,29 +1266,33 @@ export const BottomTradingPanel: React.FC = () => {
                       fontSize: '11px',
                     }}
                   >
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Exit Time</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Symbol</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Side</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Entry Price</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Exit Price</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Qty</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Realized P&L</th>
-                    <th style={{ padding: '6px 12px', fontWeight: 600 }}>Reason</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Date &amp; Time</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Symbol</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Strike / Expiry</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Side</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Entry Price</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Exit Price</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Qty</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Realized P&amp;L</th>
+                    <th style={{ padding: '6px 10px', fontWeight: 600 }}>Reason</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {paperTradeHistory.map((tr) => (
+                  {paperTradeHistory.map((tr) => {
+                    const trCurrSym = tr.currency === 'INR' ? '₹' : '$';
+                    const optMeta = extractPaperOptionDisplay(tr.symbol, tr.optionDetails);
+                    return (
                     <tr
                       key={tr.id}
                       data-testid={`bottom-history-row-${tr.id}`}
                       style={{ borderBottom: `1px solid ${colors.border}` }}
                     >
-                      <td style={{ padding: '7px 12px', color: colors.textSecondary }}>
-                        {new Date(tr.exitTimeMs).toLocaleTimeString()}
+                      <td style={{ padding: '7px 10px', color: colors.textSecondary, fontSize: '10.5px', whiteSpace: 'nowrap' }}>
+                        {formatPaperTradeDateTime(tr.exitTimeMs)}
                       </td>
-                      <td style={{ padding: '7px 12px', fontWeight: 600 }}>
+                      <td style={{ padding: '7px 10px', fontWeight: 600, whiteSpace: 'nowrap' }}>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                          {tr.symbol}
+                          {optMeta.isOption ? optMeta.underlying : tr.symbol}
                           {tr.isReplay && (
                             <span
                               style={{
@@ -1014,7 +1302,7 @@ export const BottomTradingPanel: React.FC = () => {
                                 border: '1px solid rgba(124, 58, 237, 0.4)',
                                 padding: '1px 4px',
                                 borderRadius: '3px',
-                                fontWeight: 700,
+                                fontWeight: 600,
                               }}
                             >
                               REPLAY
@@ -1022,27 +1310,34 @@ export const BottomTradingPanel: React.FC = () => {
                           )}
                         </span>
                       </td>
+                      {renderOptionStrikeCell(optMeta, trCurrSym, {
+                        symbol: tr.symbol,
+                        instrumentId: tr.instrumentId,
+                        currency: tr.currency,
+                        optionDetails: tr.optionDetails,
+                        referenceLtp: tr.exitPrice,
+                      })}
                       <td style={{ padding: '7px 12px' }}>
                         <span
                           style={{
                             color: tr.side === 'BUY' ? '#2962ff' : '#f23645',
-                            fontWeight: 700,
+                            fontWeight: 600,
                           }}
                         >
                           {tr.side}
                         </span>
                       </td>
-                      <td style={{ padding: '7px 12px' }}>${formatPrice(tr.entryPrice)}</td>
-                      <td style={{ padding: '7px 12px' }}>${formatPrice(tr.exitPrice)}</td>
+                      <td style={{ padding: '7px 12px' }}>{trCurrSym}{formatPrice(tr.entryPrice)}</td>
+                      <td style={{ padding: '7px 12px' }}>{trCurrSym}{formatPrice(tr.exitPrice)}</td>
                       <td style={{ padding: '7px 12px' }}>{tr.qty}</td>
                       <td
                         style={{
                           padding: '7px 12px',
-                          fontWeight: 700,
+                          fontWeight: 600,
                           color: tr.realizedPnl >= 0 ? '#22c55e' : '#f23645',
                         }}
                       >
-                        {tr.realizedPnl >= 0 ? '+' : ''}${tr.realizedPnl.toFixed(2)} ({tr.realizedPnlPercent.toFixed(2)}%)
+                        {tr.realizedPnl >= 0 ? '+' : ''}{trCurrSym}{tr.realizedPnl.toFixed(2)} ({tr.realizedPnlPercent.toFixed(2)}%)
                       </td>
                       <td style={{ padding: '7px 12px' }}>
                         <span
@@ -1059,7 +1354,8 @@ export const BottomTradingPanel: React.FC = () => {
                         </span>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             )}
@@ -1085,7 +1381,7 @@ export const BottomTradingPanel: React.FC = () => {
                       borderRadius: '4px',
                       color: side === 'BUY' ? '#ffffff' : colors.text,
                       cursor: 'pointer',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       fontSize: '11px',
                     }}
                   >
@@ -1103,7 +1399,7 @@ export const BottomTradingPanel: React.FC = () => {
                       borderRadius: '4px',
                       color: side === 'SELL' ? '#ffffff' : colors.text,
                       cursor: 'pointer',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       fontSize: '11px',
                     }}
                   >
@@ -1127,7 +1423,7 @@ export const BottomTradingPanel: React.FC = () => {
                         color: colors.text,
                         cursor: 'pointer',
                         fontSize: '10px',
-                        fontWeight: orderType === t ? 700 : 400,
+                        fontWeight: 600,
                       }}
                     >
                       {t}
@@ -1276,7 +1572,7 @@ export const BottomTradingPanel: React.FC = () => {
                     border: 'none',
                     borderRadius: '4px',
                     color: '#ffffff',
-                    fontWeight: 700,
+                    fontWeight: 600,
                     fontSize: '12px',
                     cursor: 'pointer',
                     boxShadow: '0 2px 6px rgba(0,0,0,0.2)',
@@ -1369,7 +1665,7 @@ export const BottomTradingPanel: React.FC = () => {
                         border: `1px solid ${isSelected ? '#2962ff' : colors.borderSubtle}`,
                         borderRadius: '4px',
                         color: isSelected ? '#2962ff' : colors.text,
-                        fontWeight: isSelected ? 700 : 500,
+                        fontWeight: 600,
                         fontSize: '11px',
                         cursor: 'pointer',
                         transition: 'all 0.15s ease',
@@ -1393,7 +1689,7 @@ export const BottomTradingPanel: React.FC = () => {
                     position: 'absolute',
                     left: 10,
                     color: colors.textMuted,
-                    fontWeight: 700,
+                    fontWeight: 600,
                     fontSize: '13px',
                   }}
                 >
@@ -1415,7 +1711,7 @@ export const BottomTradingPanel: React.FC = () => {
                     borderRadius: '5px',
                     color: colors.text,
                     fontSize: '13.5px',
-                    fontWeight: 700,
+                    fontWeight: 600,
                   }}
                 />
               </div>
@@ -1441,7 +1737,7 @@ export const BottomTradingPanel: React.FC = () => {
                   color: '#ffffff',
                   border: 'none',
                   borderRadius: '4px',
-                  fontWeight: 700,
+                  fontWeight: 600,
                   fontSize: '11.5px',
                   cursor: 'pointer',
                   boxShadow: '0 2px 6px rgba(41, 98, 255, 0.3)',

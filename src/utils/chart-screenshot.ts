@@ -170,7 +170,7 @@ export async function captureCompositeChartCanvas(
 
     // Insiderview Title
     ctx.fillStyle = '#FFFFFF';
-    ctx.font = `700 ${Math.round(12 * scale)}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.font = `600 ${Math.round(12 * scale)}px "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif`;
     ctx.textBaseline = 'middle';
     ctx.fillText('INSIDERVIEW', padX + 24 * scale, padY + 16 * scale);
 
@@ -181,7 +181,7 @@ export async function captureCompositeChartCanvas(
     const metaText = metaParts.join(' • ');
 
     ctx.fillStyle = '#94A3B8';
-    ctx.font = `500 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.font = `600 ${Math.round(10 * scale)}px "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif`;
     ctx.fillText(metaText, padX + 12 * scale, padY + 33 * scale);
 
     ctx.restore();
@@ -302,4 +302,36 @@ export async function copyChartScreenshotToClipboard(
     console.warn('[chart-screenshot] clipboard copy error:', err);
     return false;
   }
+}
+
+export async function triggerChartScreenshotAction(
+  mode: 'download' | 'copy',
+  params: { symbol?: string; timeframe?: string; provider?: string } = {},
+): Promise<{ message: string; type: 'success' | 'info' } | null> {
+  const controller = (window as unknown as { __INSIDERVIEW_CHART_CTRL__?: CandlestickChartController | null })
+    .__INSIDERVIEW_CHART_CTRL__;
+  const containerEl =
+    typeof document !== 'undefined' ? (document.querySelector('.chart-workspace') as HTMLElement | null) : null;
+
+  const opts: ChartScreenshotOptions = {
+    controller,
+    containerEl,
+    symbol: params.symbol || 'BTCUSDT',
+    timeframe: params.timeframe || '30m',
+    provider: params.provider || 'EXNESS',
+  };
+
+  if (mode === 'download') {
+    const ok = await downloadChartScreenshot(opts);
+    return ok ? { message: 'Chart screenshot downloaded!', type: 'success' } : null;
+  }
+
+  const copied = await copyChartScreenshotToClipboard(opts);
+  if (copied) {
+    return { message: 'Chart image copied to clipboard!', type: 'success' };
+  }
+  const downloaded = await downloadChartScreenshot(opts);
+  return downloaded
+    ? { message: 'Clipboard unavailable, downloaded image!', type: 'info' }
+    : { message: 'Clipboard unavailable, downloading image...', type: 'info' };
 }

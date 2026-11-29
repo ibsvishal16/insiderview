@@ -1,0 +1,1063 @@
+{
+  "cpuSummary": {
+    "peakSampledCpuPct": 127.93,
+    "meanSampledCpuPct": 65.43,
+    "finalSampleCpuPct": 49.24,
+    "wholeRunEffectiveCpuPct": 59.8,
+    "peakNormalizedHostCpuPct": 8,
+    "meanNormalizedHostCpuPct": 4.09,
+    "wholeRunNormalizedHostCpuPct": 3.74,
+    "totalBenchmarkCpuSeconds": 35.88,
+    "liveConsumedCpuSeconds": 35.88,
+    "cumulativeExitedCpuSeconds": 0,
+    "elapsedSeconds": 60,
+    "logicalCores": 16
+  },
+  "timelineSnapshots": [
+    {
+      "timeMs": 1795088973976,
+      "elapsedSec": 5.7,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.66,
+          "privateBytesMB": 1.19,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 236.8,
+          "privateBytesMB": 172.84,
+          "cpuPercent": 0,
+          "cpuSeconds": 1.28125
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 169.68,
+          "privateBytesMB": 93.89,
+          "cpuPercent": 0,
+          "cpuSeconds": 2.84375
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.89,
+          "privateBytesMB": 13.27,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 147.69,
+          "privateBytesMB": 82.38,
+          "cpuPercent": 0,
+          "cpuSeconds": 1.375
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 76.7,
+          "privateBytesMB": 56.45,
+          "cpuPercent": 0,
+          "cpuSeconds": 5.234375
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 165.56,
+          "privateBytesMB": 192.04,
+          "cpuPercent": 0,
+          "cpuSeconds": 828.015625
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.15,
+          "privateBytesMB": 0.78,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 903.08,
+      "totalPbMB": 613.58,
+      "totalCpuPct": 0,
+      "normalizedHostCpuPct": 0,
+      "peakSampledWorkingSetMB": 903.08
+    },
+    {
+      "timeMs": 1795088978902,
+      "elapsedSec": 10.6,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.66,
+          "privateBytesMB": 1.19,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 221.59,
+          "privateBytesMB": 157.31,
+          "cpuPercent": 3.81,
+          "cpuSeconds": 1.46875
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 169.5,
+          "privateBytesMB": 93.84,
+          "cpuPercent": 13,
+          "cpuSeconds": 3.484375
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.89,
+          "privateBytesMB": 13.27,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 148.4,
+          "privateBytesMB": 82.93,
+          "cpuPercent": 3.49,
+          "cpuSeconds": 1.546875
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 76.91,
+          "privateBytesMB": 57.46,
+          "cpuPercent": 2.22,
+          "cpuSeconds": 5.34375
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 165.57,
+          "privateBytesMB": 192.04,
+          "cpuPercent": 95.16,
+          "cpuSeconds": 832.703125
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.15,
+          "privateBytesMB": 0.78,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 888.62,
+      "totalPbMB": 599.56,
+      "totalCpuPct": 117.68,
+      "normalizedHostCpuPct": 7.36,
+      "peakSampledWorkingSetMB": 903.08
+    },
+    {
+      "timeMs": 1795088983873,
+      "elapsedSec": 15.6,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.66,
+          "privateBytesMB": 1.19,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 216.59,
+          "privateBytesMB": 152.27,
+          "cpuPercent": 7.54,
+          "cpuSeconds": 1.84375
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 172.32,
+          "privateBytesMB": 96.45,
+          "cpuPercent": 17.29,
+          "cpuSeconds": 4.34375
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.89,
+          "privateBytesMB": 13.27,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 148.74,
+          "privateBytesMB": 83.31,
+          "cpuPercent": 1.26,
+          "cpuSeconds": 1.609375
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 76.94,
+          "privateBytesMB": 57.46,
+          "cpuPercent": 3.14,
+          "cpuSeconds": 5.5
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 166.17,
+          "privateBytesMB": 192.62,
+          "cpuPercent": 98.7,
+          "cpuSeconds": 837.609375
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.15,
+          "privateBytesMB": 0.78,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 887.41,
+      "totalPbMB": 598.09,
+      "totalCpuPct": 127.93,
+      "normalizedHostCpuPct": 8,
+      "peakSampledWorkingSetMB": 903.08
+    },
+    {
+      "timeMs": 1795088988886,
+      "elapsedSec": 20.6,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.64,
+          "privateBytesMB": 1.15,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 215.12,
+          "privateBytesMB": 150.73,
+          "cpuPercent": 4.99,
+          "cpuSeconds": 2.09375
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 172.63,
+          "privateBytesMB": 97.43,
+          "cpuPercent": 10.29,
+          "cpuSeconds": 4.859375
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.85,
+          "privateBytesMB": 13.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 148.09,
+          "privateBytesMB": 82.59,
+          "cpuPercent": 1.25,
+          "cpuSeconds": 1.671875
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.07,
+          "privateBytesMB": 57.46,
+          "cpuPercent": 1.25,
+          "cpuSeconds": 5.5625
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 166.71,
+          "privateBytesMB": 193.03,
+          "cpuPercent": 83.84,
+          "cpuSeconds": 841.8125
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.12,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 886.18,
+      "totalPbMB": 597.06,
+      "totalCpuPct": 101.62,
+      "normalizedHostCpuPct": 6.35,
+      "peakSampledWorkingSetMB": 903.08
+    },
+    {
+      "timeMs": 1795088993829,
+      "elapsedSec": 25.5,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.64,
+          "privateBytesMB": 1.15,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 214.84,
+          "privateBytesMB": 150.51,
+          "cpuPercent": 4.74,
+          "cpuSeconds": 2.328125
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 172.92,
+          "privateBytesMB": 97.26,
+          "cpuPercent": 13.91,
+          "cpuSeconds": 5.546875
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.85,
+          "privateBytesMB": 13.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 148.43,
+          "privateBytesMB": 82.84,
+          "cpuPercent": 2.53,
+          "cpuSeconds": 1.796875
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.09,
+          "privateBytesMB": 57.46,
+          "cpuPercent": 3.16,
+          "cpuSeconds": 5.71875
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 166.72,
+          "privateBytesMB": 193.03,
+          "cpuPercent": 51.84,
+          "cpuSeconds": 844.375
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.12,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 886.56,
+      "totalPbMB": 596.92,
+      "totalCpuPct": 76.18,
+      "normalizedHostCpuPct": 4.76,
+      "peakSampledWorkingSetMB": 903.08
+    },
+    {
+      "timeMs": 1795088998848,
+      "elapsedSec": 30.6,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.64,
+          "privateBytesMB": 1.15,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 214.82,
+          "privateBytesMB": 150.47,
+          "cpuPercent": 3.74,
+          "cpuSeconds": 2.515625
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 148.25,
+          "privateBytesMB": 80.55,
+          "cpuPercent": 15.88,
+          "cpuSeconds": 6.34375
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.85,
+          "privateBytesMB": 13.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 148.99,
+          "privateBytesMB": 83.45,
+          "cpuPercent": 0.93,
+          "cpuSeconds": 1.84375
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.24,
+          "privateBytesMB": 57.46,
+          "cpuPercent": 3.11,
+          "cpuSeconds": 5.875
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 166.73,
+          "privateBytesMB": 193.03,
+          "cpuPercent": 34.87,
+          "cpuSeconds": 846.125
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.12,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 862.59,
+      "totalPbMB": 580.78,
+      "totalCpuPct": 58.53,
+      "normalizedHostCpuPct": 3.66,
+      "peakSampledWorkingSetMB": 903.08
+    },
+    {
+      "timeMs": 1795089003810,
+      "elapsedSec": 35.5,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.64,
+          "privateBytesMB": 1.15,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 214.94,
+          "privateBytesMB": 150.59,
+          "cpuPercent": 5.35,
+          "cpuSeconds": 2.78125
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 156.42,
+          "privateBytesMB": 81.11,
+          "cpuPercent": 13.54,
+          "cpuSeconds": 7.015625
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.85,
+          "privateBytesMB": 13.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 147.57,
+          "privateBytesMB": 81.96,
+          "cpuPercent": 0.94,
+          "cpuSeconds": 1.890625
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.43,
+          "privateBytesMB": 57.71,
+          "cpuPercent": 3.46,
+          "cpuSeconds": 6.046875
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 166.73,
+          "privateBytesMB": 193.03,
+          "cpuPercent": 14.8,
+          "cpuSeconds": 846.859375
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.12,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 869.65,
+      "totalPbMB": 580.22,
+      "totalCpuPct": 38.09,
+      "normalizedHostCpuPct": 2.38,
+      "peakSampledWorkingSetMB": 903.08
+    },
+    {
+      "timeMs": 1795089008854,
+      "elapsedSec": 40.6,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.64,
+          "privateBytesMB": 1.15,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 214.79,
+          "privateBytesMB": 150.32,
+          "cpuPercent": 4.03,
+          "cpuSeconds": 2.984375
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 157.61,
+          "privateBytesMB": 97.7,
+          "cpuPercent": 10.53,
+          "cpuSeconds": 7.546875
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.85,
+          "privateBytesMB": 13.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 147.46,
+          "privateBytesMB": 81.79,
+          "cpuPercent": 0.62,
+          "cpuSeconds": 1.921875
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.57,
+          "privateBytesMB": 57.71,
+          "cpuPercent": 3.1,
+          "cpuSeconds": 6.203125
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 166.81,
+          "privateBytesMB": 193.03,
+          "cpuPercent": 47.71,
+          "cpuSeconds": 849.265625
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.12,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 870.8,
+      "totalPbMB": 596.37,
+      "totalCpuPct": 65.99,
+      "normalizedHostCpuPct": 4.12,
+      "peakSampledWorkingSetMB": 903.08
+    },
+    {
+      "timeMs": 1795089013867,
+      "elapsedSec": 45.6,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.64,
+          "privateBytesMB": 1.15,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 214.58,
+          "privateBytesMB": 150.1,
+          "cpuPercent": 5.92,
+          "cpuSeconds": 3.28125
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 168.78,
+          "privateBytesMB": 98.56,
+          "cpuPercent": 9.35,
+          "cpuSeconds": 8.015625
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.85,
+          "privateBytesMB": 13.2,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 148.69,
+          "privateBytesMB": 83.13,
+          "cpuPercent": 2.18,
+          "cpuSeconds": 2.03125
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.65,
+          "privateBytesMB": 57.71,
+          "cpuPercent": 3.43,
+          "cpuSeconds": 6.375
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 166.81,
+          "privateBytesMB": 193.03,
+          "cpuPercent": 27.74,
+          "cpuSeconds": 850.65625
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.12,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 883.07,
+      "totalPbMB": 598.35,
+      "totalCpuPct": 48.62,
+      "normalizedHostCpuPct": 3.04,
+      "peakSampledWorkingSetMB": 903.08
+    },
+    {
+      "timeMs": 1795089018829,
+      "elapsedSec": 50.5,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.64,
+          "privateBytesMB": 1.15,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 209.73,
+          "privateBytesMB": 145.24,
+          "cpuPercent": 3.15,
+          "cpuSeconds": 3.4375
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 163.06,
+          "privateBytesMB": 92.85,
+          "cpuPercent": 14.49,
+          "cpuSeconds": 8.734375
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.78,
+          "privateBytesMB": 13.11,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 148.15,
+          "privateBytesMB": 82.45,
+          "cpuPercent": 0.94,
+          "cpuSeconds": 2.078125
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.59,
+          "privateBytesMB": 57.6,
+          "cpuPercent": 1.57,
+          "cpuSeconds": 6.453125
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 166.81,
+          "privateBytesMB": 193.03,
+          "cpuPercent": 15.74,
+          "cpuSeconds": 851.4375
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.12,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 871.83,
+      "totalPbMB": 586.9,
+      "totalCpuPct": 35.89,
+      "normalizedHostCpuPct": 2.24,
+      "peakSampledWorkingSetMB": 903.08
+    },
+    {
+      "timeMs": 1795089023875,
+      "elapsedSec": 55.6,
+      "discoveryHealthy": true,
+      "discoveryFailureReason": null,
+      "discoveredPidCount": 9,
+      "processes": [
+        {
+          "pid": 18876,
+          "name": "conhost",
+          "role": "Descendant Process",
+          "workingSetMB": 7.64,
+          "privateBytesMB": 1.15,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.015625
+        },
+        {
+          "pid": 5352,
+          "name": "electron",
+          "role": "Electron GPU",
+          "workingSetMB": 212.58,
+          "privateBytesMB": 148.09,
+          "cpuPercent": 4.03,
+          "cpuSeconds": 3.640625
+        },
+        {
+          "pid": 19348,
+          "name": "electron",
+          "role": "Electron Renderer",
+          "workingSetMB": 143.37,
+          "privateBytesMB": 75.92,
+          "cpuPercent": 14.55,
+          "cpuSeconds": 9.46875
+        },
+        {
+          "pid": 22132,
+          "name": "electron",
+          "role": "Electron Utility",
+          "workingSetMB": 90.77,
+          "privateBytesMB": 13.11,
+          "cpuPercent": 0,
+          "cpuSeconds": 0.0625
+        },
+        {
+          "pid": 25504,
+          "name": "electron",
+          "role": "Electron Main",
+          "workingSetMB": 147.6,
+          "privateBytesMB": 81.79,
+          "cpuPercent": 1.86,
+          "cpuSeconds": 2.171875
+        },
+        {
+          "pid": 8804,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 3.95,
+          "privateBytesMB": 0.74,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        },
+        {
+          "pid": 9928,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 77.61,
+          "privateBytesMB": 57.86,
+          "cpuPercent": 3.41,
+          "cpuSeconds": 6.625
+        },
+        {
+          "pid": 10708,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 166.81,
+          "privateBytesMB": 193.03,
+          "cpuPercent": 25.39,
+          "cpuSeconds": 852.71875
+        },
+        {
+          "pid": 19652,
+          "name": "python",
+          "role": "Python Sidecar",
+          "workingSetMB": 4.12,
+          "privateBytesMB": 0.73,
+          "cpuPercent": 0,
+          "cpuSeconds": 0
+        }
+      ],
+      "totalWsMB": 854.45,
+      "totalPbMB": 572.42,
+      "totalCpuPct": 49.24,
+      "normalizedHostCpuPct": 3.08,
+      "peakSampledWorkingSetMB": 903.08
+    }
+  ]
+}

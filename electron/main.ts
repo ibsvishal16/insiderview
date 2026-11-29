@@ -2,12 +2,14 @@ import { app, BrowserWindow } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { BackendSupervisor } from './backend-supervisor';
+import { ShutdownOrchestrator } from './shutdown-orchestrator';
 import { registerIpcHandlers } from './ipc-handlers';
 import { applySecurityPolicy } from './security';
 import { logDesktopEvent } from './logger';
 
 let mainWindow: BrowserWindow | null = null;
 let supervisor: BackendSupervisor | null = null;
+let orchestrator: ShutdownOrchestrator | null = null;
 let isQuitting = false;
 
 const isSmokeTestMode = process.argv.includes('--smoke-test');
@@ -123,34 +125,43 @@ if (!gotTheLock) {
     });
 
     applySecurityPolicy(mainWindow, isDev);
-    registerIpcHandlers(mainWindow, supervisor);
+    orchestrator = new ShutdownOrchestrator(
+      () => mainWindow,
+      () => supervisor,
+    );
+    registerIpcHandlers(mainWindow, supervisor, orchestrator);
 
-    let allowWindowClose = false;
-    let isFlushingWindowClose = false;
+    // Native keyboard shortcuts & crash recovery (Alt+F4 to force close, F5/Ctrl+R to reload, F12 for DevTools)
+    mainWindow.webContents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return;
+      if ((input.alt && input.key.toLowerCase() === 'f4') || (input.control && input.key.toLowerCase() === 'w')) {
+        event.preventDefault();
+        mainWindow?.close();
+      }
+      if (input.key === 'F5' || (input.control && input.key.toLowerCase() === 'r')) {
+        event.preventDefault();
+        mainWindow?.reload();
+      }
+      if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
+        event.preventDefault();
+        mainWindow?.webContents.toggleDevTools();
+      }
+    });
+
+    mainWindow.on('unresponsive', () => {
+      logDesktopEvent('window_unresponsive', 'Main window became unresponsive', 'WARN');
+    });
+
     mainWindow.on('close', (event) => {
-      if (allowWindowClose || isSmokeTestMode) {
+      if (orchestrator?.isWindowCloseAllowed() || isSmokeTestMode) {
         return;
       }
       const win = mainWindow;
-      if (!win || win.isDestroyed() || win.webContents.isDestroyed()) {
+      if (!win || win.isDestroyed()) {
         return;
       }
       event.preventDefault();
-      if (isFlushingWindowClose) {
-        return;
-      }
-      isFlushingWindowClose = true;
-      const flushPromise = win.webContents
-        .executeJavaScript('window.__INSIDERVIEW_FLUSH_WORKSPACE__?.() ?? false')
-        .catch(() => false);
-      Promise.race([flushPromise, new Promise((resolve) => setTimeout(resolve, 1200))])
-        .catch(() => false)
-        .finally(() => {
-          allowWindowClose = true;
-          if (!win.isDestroyed()) {
-            win.close();
-          }
-        });
+      void orchestrator?.requestShutdown({ reason: 'WINDOW_CLOSE' });
     });
 
     mainWindow.webContents.on('render-process-gone', (_event, details) => {
@@ -158,6 +169,9 @@ if (!gotTheLock) {
         reason: details.reason,
         exitCode: details.exitCode,
       });
+      if (orchestrator?.isShuttingDown()) {
+        return;
+      }
       if (mainWindow && !mainWindow.isDestroyed() && !isQuitting) {
         logDesktopEvent('renderer_auto_reload', 'Reloading main window after crash', 'WARN');
         mainWindow.reload();
@@ -181,7 +195,11 @@ if (!gotTheLock) {
 
       process.on('message', (msg) => {
         if (msg === 'INSIDERVIEW_DEV_QUIT') {
-          app.quit();
+          if (orchestrator) {
+            void orchestrator.requestShutdown({ reason: 'DEV_QUIT' });
+          } else {
+            app.quit();
+          }
         }
       });
     }
@@ -213,6 +231,9 @@ if (!gotTheLock) {
         isRedesignAuditMode ||
         isPerfAuditMode)
     ) {
+      if (!isSmokeTestMode && !screenshotOutputPath) {
+        mainWindow.maximize();
+      }
       mainWindow.show();
       mainWindow.focus();
     }
@@ -3484,25 +3505,27 @@ if (!gotTheLock) {
         process.stderr.write(`SMOKE_TEST_FAILED:${errMsg}\n`);
         process.exitCode = 1;
       } finally {
-        await supervisor.stop();
-        app.quit();
+        if (orchestrator) {
+          await orchestrator.requestShutdown({ reason: 'SMOKE_TEST_COMPLETE' });
+        } else {
+          await supervisor?.stop();
+          app.quit();
+        }
       }
     }
   });
 
-  app.on('before-quit', async (event) => {
-    if (!isQuitting && supervisor) {
-      event.preventDefault();
-      isQuitting = true;
-      logDesktopEvent('application_shutdown', 'Insiderview Desktop shutting down cleanly', 'INFO');
-      await supervisor.stop();
-      app.quit();
+  app.on('before-quit', (event) => {
+    if (orchestrator?.isAppQuitAllowed()) {
+      return;
     }
+    event.preventDefault();
+    void orchestrator?.requestShutdown({ reason: 'APP_QUIT' });
   });
 
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
-      app.quit();
+      void orchestrator?.requestShutdown({ reason: 'WINDOW_CLOSE' });
     }
   });
 }

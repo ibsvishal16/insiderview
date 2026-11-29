@@ -42,7 +42,7 @@ export class ErrorBoundary extends Component<Props, State> {
             flexDirection: 'column',
             alignItems: 'center',
             justifyContent: 'center',
-            fontFamily: '-apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, sans-serif',
+            fontFamily: 'var(--font-ui)',
             padding: 24,
             userSelect: 'none',
           }}
@@ -92,7 +92,7 @@ export class ErrorBoundary extends Component<Props, State> {
                   fontSize: 11,
                   color: '#F23645',
                   marginBottom: 16,
-                  fontFamily: 'monospace',
+                  fontFamily: 'var(--font-ui)',
                   textAlign: 'left',
                   maxHeight: 80,
                   overflowY: 'auto',

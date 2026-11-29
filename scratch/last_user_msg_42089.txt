@@ -1,0 +1,113 @@
+<USER_REQUEST>
+# BUG-AUTH-SPLASH-001 — Persistent Login, Animated Startup Splash & 0–100% Loading Experience
+
+**Project:** Insiderview Desktop  
+**Priority:** HIGH  
+**Type:** Authentication UX + Electron Startup + Session Restoration  
+**Execution:** Architecture Audit → Implementation → Regression → Visual Acceptance
+
+## 1. OBJECTIVE
+
+Implement a professional animated Insiderview startup experience inspired by modern gaming launch screens.
+
+The user should not see the login screen every time the application starts.
+
+### First-time experience
+
+1. User opens Insiderview.
+2. No valid authenticated session exists.
+3. Display Login / Registration screen.
+4. User registers and logs in.
+5. Open Chart Workspace.
+
+### Returning user experience
+
+1. User previously logged in successfully.
+2. User closes Insiderview without logging out.
+3. User opens Insiderview again.
+4. Immediately display the full-screen animated Insiderview splash.
+5. Show logo, tagline, animated loading bar and real progress percentage.
+6. Restore the authenticated session securely in the background.
+7. Restore user preferences, chart configuration, watchlists and scanner workspace state.
+8. When critical startup operations reach 100%, smoothly transition to Chart Workspace.
+9. Do not display Login / Registration during this process.
+
+### Explicit logout
+
+If the user manually logs out, clear the saved authentication session.
+
+The next application launch must display Login / Registration.
+
+## 2. SPLASH SCREEN DESIGN
+
+Create a premium, modern desktop trading terminal splash screen.
+
+Use Insiderview's actual existing brand logo asset.
+
+Do not replace the brand logo with a generic generated logo.
+
+### Visual requirements
+
+- Full-window dark background matching the existing Insiderview theme.
+- Existing Insiderview logo centered.
+- Product name: INSIDERVIEW.
+- Tagline: **"See the Flow. Understand the Market."**
+- Animated loading progress bar.
+- Numeric progress percentage from 0% to 100%.
+- Dynamic startup status message.
+- Subtle blue/cyan glow
+<truncated 10926 bytes>
+-SPLASH-001 | Persistent login and animated startup splash | IN PROGRESS |
+
+## Phase 7 Task Register
+
+| Task | Description | Status |
+|---|---|---|
+| ISTS-7.1 | Security Architecture Audit | IN PROGRESS |
+| ISTS-7.2 | License Data Model | NOT STARTED |
+| ISTS-7.3 | Manual License Issuer & Signing | NOT STARTED |
+| ISTS-7.4 | Device Activation & Validity | NOT STARTED |
+| ISTS-7.5 | Credential Vault & Provider Authentication | NOT STARTED |
+| ISTS-7.6 | Electron & Backend Security Hardening | NOT STARTED |
+| ISTS-7.7 | Final Security & License Acceptance | NOT STARTED |
+
+## Progress Governance
+
+**Current stabilization accepted progress: 65.00%.**
+
+This startup fix does not independently award Phase 7 progress.
+
+Phase 7 receives its 9.00% weight only after ISTS-7.7 formally passes.
+
+Potential Phase 7 completion milestone: 74.00%.
+
+**Legacy Development Baseline: 46.00% — STRICTLY LOCKED.**
+
+Never overwrite or merge this baseline.
+
+Allowed statuses:
+
+- PASS
+- PARTIAL
+- NOT VERIFIED
+- NOT ACCEPTED
+- DEFECT
+- BLOCKED
+
+Every progress change requires actual implementation, test evidence and formal acceptance.
+
+**EXECUTION ORDER: READ-ONLY AUTH AUDIT → STARTUP STATE MACHINE → SECURE SESSION RESTORATION → SPLASH UI → 0–100% REAL PROGRESS → ELECTRON VISUAL TEST → REGRESSION → ACCEPTANCE REPORT.**
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-11-22T21:02:46+05:30.
+
+The user's current state is as follows:
+Active Document: e:\Insiderview-Desktop\ISTS_2_3_3_OVERFLOW_DATA_QUALITY_PROPAGATION_REPORT.md (LANGUAGE_UNSPECIFIED)
+Cursor is on line: 260
+Other open documents:
+- e:\Insiderview-Desktop\src\components\settings\SamcoSettingsModal.tsx (LANGUAGE_UNSPECIFIED)
+- e:\Insiderview-Desktop\src\services\backend-client.ts (LANGUAGE_UNSPECIFIED)
+- e:\Insiderview-Desktop\electron\preload.ts (LANGUAGE_UNSPECIFIED)
+- e:\Insiderview-Desktop\backend\app\market_data\binance\ws.py (LANGUAGE_UNSPECIFIED)
+- e:\Insiderview-Desktop\src\test\TopToolbar.test.tsx (LANGUAGE_UNSPECIFIED)
+</ADDITIONAL_METADATA>

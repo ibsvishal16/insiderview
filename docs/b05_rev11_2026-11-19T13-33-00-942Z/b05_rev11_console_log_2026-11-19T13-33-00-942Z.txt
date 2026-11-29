@@ -1,0 +1,89 @@
+[2026-11-19T13:33:01.020Z] Persistent Native Process Sampler started successfully.
+[2026-11-19T13:33:01.020Z] Spawning native Electron binary...
+[2026-11-19T13:33:01.029Z] Electron Main spawned with PID: 16668
+[2026-11-19T13:33:01.029Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T13:33:01.689Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T13:33:01.704Z] Discovered Initial Process Tree: PIDs [16668, 3148, 3460, 5520, 5928, 8440, 18252]
+[2026-11-19T13:33:01.704Z] Waiting for React application and window.__APP_STORE__ hydration...
+[2026-11-19T13:33:01.707Z] Application State: authState=CHECKING, authScreenVisible=true, workspaceVisible=false
+[2026-11-19T13:33:01.708Z] Auth screen active. Initiating deterministic registration workflow...
+[2026-11-19T13:33:01.709Z] Switching to registration tab...
+[2026-11-19T13:33:01.717Z] Waiting for backend connection state (CONNECTED)...
+[2026-11-19T13:33:02.951Z] Backend connection verified (CONNECTED).
+[2026-11-19T13:33:02.952Z] Populating valid benchmark credentials into registration form...
+[2026-11-19T13:33:02.960Z] Registration form submitted. Waiting for authentication and route transition...
+[2026-11-19T13:33:03.367Z] Authentication confirmed: userId=439b95c7-1afb-44f4-975a-fe552e8f742d
+[2026-11-19T13:33:03.367Z] Waiting for workspace DOM (.workspace-body) to mount...
+[2026-11-19T13:33:03.368Z] Workspace DOM mounted successfully.
+[2026-11-19T13:33:03.369Z] Verifying isolated benchmark database sandbox...
+[2026-11-19T13:33:03.398Z] Isolated benchmark database verified: C:\Users\ibsvi\AppData\Local\Temp\b05-bench-1795095180943-tcptnu\data\market.sqlite3
+[2026-11-19T13:33:03.399Z] Configuring workspace store for Level-2 OrderBook...
+[2026-11-19T13:33:03.411Z] Verifying OrderBookPanel DOM mounting, bounding geometry, and visibility...
+[2026-11-19T13:33:03.416Z] OrderBook Mount Status: {"mounted":true,"visible":true,"hasGeometry":true,"ancestorCheckPassed":true,"dockCollapsed":"false","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT","rightDockTab":"orderbook","authState":"AUTHENTICATED"}
+[2026-11-19T13:33:03.418Z] Verifying active Level-2 OrderBook subscription and pre-stream event delivery...
+[2026-11-19T13:33:03.642Z] OrderBookPanel is verified MOUNTED, VISIBLE, GEOMETRICALLY ACTIVE, and SUBSCRIBED. Pre-stream UI mount gate PASSED.
+[2026-11-19T13:33:03.642Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T13:33:03.643Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T13:33:03.644Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T13:33:03.645Z] 
+[STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: 1,500 events)...
+[2026-11-19T13:33:08.659Z] [PROCESS LIFECYCLE] PID 16668 (electron.exe) created before benchmark start (2026-11-19T13:33:01.025Z < 2026-11-19T13:33:03.645Z). Baseline initialCpuSec = 0.98s.
+[2026-11-19T13:33:08.660Z] [PROCESS LIFECYCLE] PID 3148 (electron.exe) created before benchmark start (2026-11-19T13:33:01.274Z < 2026-11-19T13:33:03.645Z). Baseline initialCpuSec = 2.05s.
+[2026-11-19T13:33:08.660Z] [PROCESS LIFECYCLE] PID 3460 (python.exe) created before benchmark start (2026-11-19T13:33:01.322Z < 2026-11-19T13:33:03.645Z). Baseline initialCpuSec = 1.75s.
+[2026-11-19T13:33:08.660Z] [PROCESS LIFECYCLE] PID 5520 (electron.exe) created before benchmark start (2026-11-19T13:33:01.237Z < 2026-11-19T13:33:03.645Z). Baseline initialCpuSec = 0.08s.
+[2026-11-19T13:33:08.660Z] [PROCESS LIFECYCLE] PID 5928 (conhost.exe) created before benchmark start (2026-11-19T13:33:01.301Z < 2026-11-19T13:33:03.645Z). Baseline initialCpuSec = 0.00s.
+[2026-11-19T13:33:08.660Z] [PROCESS LIFECYCLE] PID 8440 (python.exe) created before benchmark start (2026-11-19T13:33:01.291Z < 2026-11-19T13:33:03.645Z). Baseline initialCpuSec = 0.02s.
+[2026-11-19T13:33:08.660Z] [PROCESS LIFECYCLE] PID 18252 (electron.exe) created before benchmark start (2026-11-19T13:33:01.209Z < 2026-11-19T13:33:03.645Z). Baseline initialCpuSec = 1.33s.
+[2026-11-19T13:33:08.662Z] [5.01s] Dispatched=126 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=656.08 MB, Tree CPU=0% (Norm: 0%)
+[2026-11-19T13:33:13.674Z] [10.03s] Dispatched=251 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=656.24 MB, Tree CPU=35.53% (Norm: 2.22%)
+[2026-11-19T13:33:18.668Z] [15.02s] Dispatched=376 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=656.24 MB, Tree CPU=37.54% (Norm: 2.35%)
+[2026-11-19T13:33:23.668Z] [20.02s] Dispatched=501 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=656.24 MB, Tree CPU=33.45% (Norm: 2.09%)
+[2026-11-19T13:33:28.671Z] [25.02s] Dispatched=626 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=669.65 MB, Tree CPU=28.12% (Norm: 1.76%)
+[2026-11-19T13:33:33.663Z] [30.01s] Dispatched=751 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=671.15 MB, Tree CPU=26.3% (Norm: 1.64%)
+[2026-11-19T13:33:38.657Z] [35.01s] Dispatched=876 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=674.83 MB, Tree CPU=33.79% (Norm: 2.11%)
+[2026-11-19T13:33:43.657Z] [40.01s] Dispatched=1001 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=674.83 MB, Tree CPU=27.19% (Norm: 1.7%)
+[2026-11-19T13:33:48.657Z] [45.01s] Dispatched=1126 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=678.02 MB, Tree CPU=25.63% (Norm: 1.6%)
+[2026-11-19T13:33:53.664Z] [50.02s] Dispatched=1251 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=678.02 MB, Tree CPU=34.64% (Norm: 2.17%)
+[2026-11-19T13:33:58.665Z] [55.02s] Dispatched=1376 | Rendered Asks=50, Bids=50 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=678.02 MB, Tree CPU=34.06% (Norm: 2.13%)
+[2026-11-19T13:34:03.661Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T13:34:03.674Z] 
+================================================================
+[2026-11-19T13:34:03.674Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (REV 6)
+[2026-11-19T13:34:03.674Z] ================================================================
+[2026-11-19T13:34:03.674Z] Total Events Attempted:         1500
+[2026-11-19T13:34:03.674Z] Total Events Dispatched:        1500
+[2026-11-19T13:34:03.674Z] Active Stream Duration:         60000.4 ms
+[2026-11-19T13:34:03.674Z] First-to-Last Dispatch Span:    59959.6 ms
+[2026-11-19T13:34:03.674Z] Achieved Effective Rate:        25 Hz (Target: 25 Hz)
+[2026-11-19T13:34:03.674Z] Missed Scheduling Slots:        6 (Target: <= 35)
+[2026-11-19T13:34:03.674Z] Max Consecutive Misses:         2 (Target: <= 2)
+[2026-11-19T13:34:03.674Z] Longest Dispatch Gap:           83.6 ms (Target: <= 100 ms)
+[2026-11-19T13:34:03.675Z] Jitter p50 / p95 / p99 / Max:   1.1 / 7.4 / 14.6 / 61.5 ms
+[2026-11-19T13:34:03.675Z] UI Event-to-rAF Latency p95:    8.3 ms (Budget: <= 12.0 ms)
+[2026-11-19T13:34:03.675Z] Active Chart Rendering FPS:     119.76 FPS (1% Low: 116.27906976743694 FPS)
+[2026-11-19T13:34:03.675Z] Peak Sampled WS RAM:            678.02 MB (Budget: <= 1100 MB)
+[2026-11-19T13:34:03.684Z] 
+================================================================
+[2026-11-19T13:34:03.685Z]  EXECUTING POST-STREAM INTEGRATION SCENARIOS A–H
+[2026-11-19T13:34:03.685Z] ================================================================
+[2026-11-19T13:34:03.687Z] [SCENARIO A RESULT] Baseline Stream Synchronization: -> PASS
+[2026-11-19T13:34:03.687Z] [SCENARIO B] Injecting out-of-order delta (seq = 999 < 1000)...
+[2026-11-19T13:34:04.055Z] [SCENARIO B RESULT] Out-of-Order Rejection: Ladder Bid=64998.090.50000.5000 -> FAIL
+[2026-11-19T13:34:04.056Z] [SCENARIO C] Injecting sequence gap update (seq = 99999)...
+[2026-11-19T13:34:04.416Z] [SCENARIO C RESULT] Sequence Gap Detection: Status=STALE -> PASS
+[2026-11-19T13:34:04.416Z] [SCENARIO D] Testing 3.0s feed silence inactivity watchdog...
+[2026-11-19T13:34:07.826Z] [SCENARIO D DIAGNOSTIC] Watchdog state: {"lastWs":1795095244057,"now":1795095247764,"diff":3707,"orderbookStatus":"STALE","targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T13:34:07.827Z] [SCENARIO D EVENTS] Events recorded: []
+[2026-11-19T13:34:07.828Z] [SCENARIO D RESULT] Inactivity Watchdog: Status=STALE, Elapsed=3707ms -> PASS
+[2026-11-19T13:34:07.828Z] [SCENARIO E] Injecting valid recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T13:34:08.190Z] [SCENARIO E RESULT] Recovery Snapshot: Badge=LIVE, Bid=68000.005.00005.0000 -> PASS
+[2026-11-19T13:34:08.191Z] [SCENARIO F] Injecting subsequent valid deltas (seq = 100001, 100002)...
+[2026-11-19T13:34:08.548Z] [SCENARIO F RESULT] Subsequent Deltas: Badge=LIVE, Bid=68000.506.00006.0000 -> PASS
+[2026-11-19T13:34:08.549Z] [SCENARIO G] Injecting crossed recovery snapshot (bestBid = 68500 >= bestAsk = 68000)...
+[2026-11-19T13:34:08.913Z] [SCENARIO G RESULT] Crossed Book Rejection: Status=STALE -> PASS
+[2026-11-19T13:34:08.913Z] [SCENARIO H] Testing client stream interruption and snapshot recovery...
+[2026-11-19T13:34:09.628Z] [SCENARIO H RESULT] Disconnect / Recovery: Badge=LIVE, Bid=68100.0010.000010.0000 -> PASS
+[2026-11-19T13:34:09.635Z] BENCHMARK RUNNER FATAL ERROR: REV10_DIR is not defined
+ReferenceError: REV10_DIR is not defined
+    at main (file:///E:/Insiderview-Desktop/scripts/benchmark_b05_production_orderbook.mjs:1635:40)

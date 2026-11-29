@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Clock, Database, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpCircle, Clock, Database, ShieldCheck } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import type { BackendConnectionState } from '../../types/market';
 
@@ -10,10 +10,42 @@ const STATUS_LABELS: Record<BackendConnectionState, string> = {
   ERROR: 'Error',
 };
 
-function formatUtcTimestamp(date: Date): string {
+function formatClockTimestamp(date: Date, mode: 'UTC' | 'IST'): string {
+  if (mode === 'IST') {
+    const ist = new Date(date.getTime() + 330 * 60_000);
+    const iso = ist.toISOString();
+    return `${iso.slice(0, 10)} ${iso.slice(11, 19)} IST`;
+  }
   const iso = date.toISOString();
   return `${iso.slice(0, 10)} ${iso.slice(11, 19)} UTC`;
 }
+
+const StatusBarClock: React.FC = React.memo(() => {
+  const [nowDate, setNowDate] = useState<Date>(() => new Date());
+  const [clockTz, setClockTz] = useState<'UTC' | 'IST'>('UTC');
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowDate(new Date());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const timeString = formatClockTimestamp(nowDate, clockTz);
+
+  return (
+    <button
+      type="button"
+      className="status-chip-btn status-clock-btn"
+      data-testid="statusbar-utc-clock"
+      title="Click to toggle UTC / IST timezone"
+      onClick={() => setClockTz((prev) => (prev === 'UTC' ? 'IST' : 'UTC'))}
+    >
+      <Clock size={11} color="var(--accent-primary)" />
+      <span>{timeString}</span>
+    </button>
+  );
+});
 
 export const StatusBar: React.FC = () => {
   const connectionState = useAppStore((s) => s.connectionState);
@@ -23,14 +55,33 @@ export const StatusBar: React.FC = () => {
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const streamState = useAppStore((s) => s.streamState);
   const streamChannel = useAppStore((s) => s.streamChannel);
-  const [utcTimeString, setUtcTimeString] = useState<string>(() => formatUtcTimestamp(new Date()));
+  const updaterState = useAppStore((s) => s.updaterState);
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
+
+  const hasAvailableUpdate =
+    (updaterState?.status === 'update-available' || updaterState?.status === 'downloading') &&
+    Boolean(updaterState?.candidate?.isNewerThanCurrent);
+
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const diagWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setUtcTimeString(formatUtcTimestamp(new Date()));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
+    if (!diagnosticsOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (diagWrapRef.current && !diagWrapRef.current.contains(e.target as Node)) {
+        setDiagnosticsOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDiagnosticsOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onEsc);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onEsc);
+    };
+  }, [diagnosticsOpen]);
 
   const activeInstrument = useMemo(
     () =>
@@ -52,9 +103,9 @@ export const StatusBar: React.FC = () => {
 
   const streamColor =
     streamState === 'CONNECTED'
-      ? '#089981'
+      ? 'var(--color-bullish)'
       : streamState === 'RECONNECTING' || streamState === 'CONNECTING'
-        ? '#F59E0B'
+        ? 'var(--color-warning)'
         : 'var(--text-secondary)';
 
   return (
@@ -73,16 +124,6 @@ export const StatusBar: React.FC = () => {
           <span>{connectionState === 'STARTING' ? 'Backend Starting' : label}</span>
         </div>
 
-        {backendStatus?.port && (
-          <span
-            className="status-port-chip"
-            style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5 }}
-            title="Local Loopback IPC Port"
-          >
-            127.0.0.1:{backendStatus.port}
-          </span>
-        )}
-
         {backendStatus?.errorMessage && (
           <span style={{ color: 'var(--color-bearish)' }} data-testid="backend-error-message">
             ({backendStatus.errorMessage})
@@ -100,7 +141,7 @@ export const StatusBar: React.FC = () => {
               : `${activeProvider} Live Stream: ${streamState}`
           }
           style={{
-            fontFamily: 'var(--font-mono)',
+            fontFamily: 'var(--font-ui)',
             color: streamColor,
           }}
         >
@@ -108,7 +149,7 @@ export const StatusBar: React.FC = () => {
             className="status-dot"
             style={{
               backgroundColor: streamColor,
-              boxShadow: streamState === 'CONNECTED' ? '0 0 6px rgba(8, 153, 129, 0.45)' : 'none',
+              boxShadow: streamState === 'CONNECTED' ? '0 0 6px rgba(16, 185, 129, 0.45)' : 'none',
             }}
           />
           <span>
@@ -119,53 +160,79 @@ export const StatusBar: React.FC = () => {
       </div>
 
       <div className="status-group">
-        <span
-          className="status-item"
-          title="SQLite Database Storage & Journal Mode"
-          style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-        >
-          <Database size={12} color="#2962FF" />
-          <span>
-            SQLite:{' '}
-            {backendStatus?.database
-              ? `${backendStatus.database.journalMode.toUpperCase()} · v${backendStatus.database.schemaVersion}`
-              : 'WAL · v6'}
-          </span>
-        </span>
+        {hasAvailableUpdate && updaterState?.candidate?.version && (
+          <button
+            type="button"
+            className="status-chip-btn"
+            data-testid="statusbar-update-pill"
+            title={`New update v${updaterState.candidate.version} available — click to download & update`}
+            onClick={() => setUpdateModalOpen(true)}
+            style={{
+              backgroundColor: 'rgba(16, 185, 129, 0.14)',
+              borderColor: 'rgba(16, 185, 129, 0.45)',
+              color: '#34D399',
+              fontWeight: 600,
+            }}
+          >
+            <ArrowUpCircle size={11} color="#34D399" />
+            <span>
+              {updaterState.status === 'downloading'
+                ? `Downloading v${updaterState.candidate.version}...`
+                : `Update v${updaterState.candidate.version}`}
+            </span>
+          </button>
+        )}
 
-        <span
-          className="status-item"
-          title="Total Account & Feed Instruments Discovered"
-        >
-          Catalog: {instruments.length} Instruments
-        </span>
+        {/* Clean Engine Diagnostics Popover (keeps technical details accessible without noise) */}
+        <div className="status-diagnostics-wrap" ref={diagWrapRef}>
+          <button
+            type="button"
+            className={`status-chip-btn ${diagnosticsOpen ? 'open' : ''}`}
+            data-testid="statusbar-diagnostics-btn"
+            aria-expanded={diagnosticsOpen}
+            title="Inspect local backend port, SQLite storage, and security status"
+            onClick={() => setDiagnosticsOpen((prev) => !prev)}
+          >
+            <Database size={11} color="var(--accent-primary)" />
+            <span>Engine Healthy</span>
+          </button>
 
-        <span
-          className="status-item"
-          title="Electron ContextBridge IPC Security Active"
-          style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-        >
-          <ShieldCheck size={12} color="#089981" />
-          <span>IPC ContextBridge Isolated</span>
-        </span>
+          <div
+            className={`status-diagnostics-popover ${diagnosticsOpen ? 'open' : ''}`}
+            data-testid="statusbar-diagnostics-popover"
+            role="region"
+            aria-label="Engine Diagnostics"
+          >
+            <div className="diag-title">System Diagnostics</div>
+            {backendStatus?.port && (
+              <div className="diag-row">
+                <span>Local IPC Endpoint</span>
+                <span className="diag-val">127.0.0.1:{backendStatus.port}</span>
+              </div>
+            )}
+            <div className="diag-row">
+              <span>SQLite Journal</span>
+              <span className="diag-val">
+                {backendStatus?.database
+                  ? `${backendStatus.database.journalMode.toUpperCase()} · v${backendStatus.database.schemaVersion}`
+                  : 'WAL · v6'}
+              </span>
+            </div>
+            <div className="diag-row">
+              <span>Instruments Catalog</span>
+              <span className="diag-val">{instruments.length} Instruments</span>
+            </div>
+            <div className="diag-row">
+              <span>Electron Security</span>
+              <span className="diag-val" style={{ color: 'var(--color-bullish)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <ShieldCheck size={12} />
+                IPC ContextBridge Isolated
+              </span>
+            </div>
+          </div>
+        </div>
 
-        <span
-          className="status-item status-clock"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 5,
-            fontFamily: 'var(--font-mono)',
-            fontVariantNumeric: 'tabular-nums',
-            color: 'var(--text-bright)',
-            fontWeight: 500,
-          }}
-          data-testid="statusbar-utc-clock"
-          title="Current Coordinated Universal Time"
-        >
-          <Clock size={12} color="#2962FF" />
-          <span>{utcTimeString}</span>
-        </span>
+        <StatusBarClock />
       </div>
     </footer>
   );

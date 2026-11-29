@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS footprint_clusters (
     instrument_id TEXT NOT NULL,
     symbol TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT 'COINDCX',
-    product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES')),
+    product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
     timeframe TEXT NOT NULL CHECK (length(timeframe) BETWEEN 2 AND 8),
     candle_open_ms INTEGER NOT NULL CHECK (candle_open_ms > 0),
     price_level REAL NOT NULL CHECK (price_level > 0),
@@ -163,7 +163,7 @@ CREATE TABLE IF NOT EXISTS footprint_candle_status (
     instrument_id TEXT NOT NULL,
     symbol TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT 'COINDCX',
-    product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES')),
+    product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
     timeframe TEXT NOT NULL CHECK (length(timeframe) BETWEEN 2 AND 8),
     candle_open_ms INTEGER NOT NULL CHECK (candle_open_ms > 0),
     tick_size REAL NOT NULL CHECK (tick_size > 0),
@@ -197,7 +197,7 @@ CREATE TABLE IF NOT EXISTS orderbook_heatmap_snapshots (
     instrument_id TEXT NOT NULL,
     symbol TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT 'COINDCX',
-    product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES')),
+    product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
     timestamp_ms INTEGER NOT NULL CHECK (timestamp_ms > 0),
     tick_size REAL NOT NULL CHECK (tick_size > 0),
     best_bid REAL,
@@ -228,7 +228,7 @@ CREATE TABLE IF NOT EXISTS large_order_events (
     instrument_id TEXT NOT NULL,
     symbol TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT 'COINDCX',
-    product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES')),
+    product_type TEXT NOT NULL CHECK (product_type IN ('FOREX', 'SPOT', 'FUTURES', 'STOCK', 'OPTIONS', 'INDEX')),
     event_kind TEXT NOT NULL CHECK (event_kind IN ('FILLED', 'PENDING')),
     side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
     pending_action TEXT CHECK (pending_action IN ('APPEARED', 'INCREASED', 'REDUCED', 'DISAPPEARED', 'REPLENISHED')),
@@ -262,3 +262,70 @@ CREATE TABLE IF NOT EXISTS candle_trade_counts (
     PRIMARY KEY (instrument_id, timeframe, candle_open_ms),
     FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT
 );
+
+-- Phase 6 Declarative Scanner Configurations (ISTS-6.2)
+CREATE TABLE IF NOT EXISTS scanner_configs (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    schema_version INTEGER NOT NULL DEFAULT 1 CHECK (schema_version = 1),
+    provider TEXT NOT NULL CHECK (provider IN ('BINANCE', 'COINDCX', 'EXNESS')),
+    product_type TEXT NOT NULL CHECK (product_type IN ('SPOT', 'FUTURES', 'FOREX')),
+    instruments_json TEXT NOT NULL,
+    conditions_json TEXT NOT NULL,
+    evaluation_config_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    auto_start INTEGER NOT NULL DEFAULT 0 CHECK (auto_start IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scanner_configs_provider_product
+    ON scanner_configs (provider, product_type);
+
+-- Phase 6 Unified Alert Events & Lifecycle Delivery (ISTS-6.4)
+CREATE TABLE IF NOT EXISTS alert_events (
+    id TEXT PRIMARY KEY NOT NULL,
+    source_event_id TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    scanner_id TEXT,
+    instrument_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    product_type TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    timestamp_ms INTEGER NOT NULL CHECK (timestamp_ms > 0),
+    ingested_at_ms INTEGER NOT NULL CHECK (ingested_at_ms > 0),
+    category TEXT NOT NULL,
+    lifecycle_state TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    trigger_price REAL,
+    threshold_value REAL,
+    executed_quantity REAL,
+    quote_notional REAL,
+    aggressor_side TEXT,
+    wall_side TEXT,
+    wall_price REAL,
+    wall_action TEXT,
+    depth_ratio REAL,
+    data_quality_state TEXT NOT NULL DEFAULT 'HEALTHY',
+    provenance TEXT NOT NULL,
+    chart_context_json TEXT NOT NULL DEFAULT '{}',
+    fingerprint TEXT NOT NULL,
+    suppression_count INTEGER NOT NULL DEFAULT 0,
+    delivered_at_ms INTEGER,
+    acknowledged_at_ms INTEGER,
+    dismissed_at_ms INTEGER,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (instrument_id) REFERENCES instruments(id) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_alert_events_inst_time
+    ON alert_events (instrument_id, timestamp_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_alert_events_state_time
+    ON alert_events (lifecycle_state, timestamp_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_alert_events_fingerprint
+    ON alert_events (fingerprint);

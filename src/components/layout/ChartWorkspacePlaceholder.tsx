@@ -20,7 +20,7 @@ export const ChartWorkspacePlaceholder: React.FC = () => {
           </span>
         </div>
 
-        <div style={{ fontSize: 11, color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
+        <div style={{ fontSize: 11, color: 'var(--text-secondary)', fontFamily: 'var(--font-ui)' }}>
           FEED: OFFLINE CATALOG (NO EXCHANGE CONNECTED IN PHASE 1)
         </div>
       </div>

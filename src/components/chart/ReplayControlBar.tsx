@@ -265,7 +265,7 @@ export const ReplayControlBar: React.FC = () => {
           borderRadius: '4px',
           color: isReplaySelecting ? '#2962ff' : '#d1d4dc',
           cursor: 'pointer',
-          fontWeight: isReplaySelecting ? 600 : 500,
+          fontWeight: 600,
         }}
       >
         <Scissors size={15} />
@@ -365,7 +365,7 @@ export const ReplayControlBar: React.FC = () => {
             color: '#d1d4dc',
             cursor: 'pointer',
             fontSize: '11px',
-            fontWeight: 500,
+            fontWeight: 600,
           }}
         >
           <span>{currentSpeedObj.label}</span>
@@ -410,7 +410,7 @@ export const ReplayControlBar: React.FC = () => {
                   textAlign: 'left',
                   fontSize: '11px',
                   cursor: 'pointer',
-                  fontWeight: opt.ms === replaySpeedMs ? 600 : 400,
+                  fontWeight: 600,
                 }}
               >
                 {opt.label}
@@ -462,7 +462,7 @@ export const ReplayControlBar: React.FC = () => {
               background: replayTotalPnl >= 0 ? 'rgba(34, 197, 94, 0.18)' : 'rgba(242, 54, 69, 0.18)',
               border: `1px solid ${replayTotalPnl >= 0 ? '#22c55e' : '#f23645'}`,
               color: replayTotalPnl >= 0 ? '#22c55e' : '#f23645',
-              fontWeight: 700,
+              fontWeight: 600,
               fontSize: '11px',
               cursor: 'pointer',
             }}

@@ -118,9 +118,10 @@ describe('Session Volume Profile & Periodic Volume Profile', () => {
   it('toggles Session Volume Profile and Periodic Volume Profile from RightMarketDock Layers menu', () => {
     render(<RightMarketDock />);
 
-    // Open Layers popover
+    // Open Layers popover and expand Volume Profile section
     const layersBtn = screen.getByTestId('chart-layers-dropdown-btn');
     fireEvent.click(layersBtn);
+    fireEvent.click(screen.getByTestId('layers-section-volumeProfile'));
 
     // SVP Toggle
     const svpToggle = screen.getByTestId('layer-toggle-svp');
@@ -157,6 +158,7 @@ describe('Session Volume Profile & Periodic Volume Profile', () => {
 
     const layersBtn = screen.getByTestId('chart-layers-dropdown-btn');
     fireEvent.click(layersBtn);
+    fireEvent.click(screen.getByTestId('layers-section-volumeProfile'));
 
     // Open SVP Settings
     const svpGear = screen.getByTestId('layer-svp-settings-btn');
@@ -177,6 +179,7 @@ describe('Session Volume Profile & Periodic Volume Profile', () => {
 
     const layersBtn = screen.getByTestId('chart-layers-dropdown-btn');
     fireEvent.click(layersBtn);
+    fireEvent.click(screen.getByTestId('layers-section-volumeProfile'));
 
     // Open PVP Settings
     const pvpGear = screen.getByTestId('layer-pvp-settings-btn');

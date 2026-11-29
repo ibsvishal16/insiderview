@@ -1,11 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, Radio, Check, ChevronDown } from 'lucide-react';
+import { RefreshCw, Radio, Check, ChevronDown, Crosshair, Layers, RotateCcw } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import { computeReplayCutoffTimestampMs } from '../../utils/timeframe';
 import { useAppStore } from '../../store/useAppStore';
-import type { OrderBookSnapshotView } from '../../types/market';
+import type { HeatmapColumn, OrderBookSnapshotView, TimeSalesTradeRecord } from '../../types/market';
 import { OrderBookRow, type OrderBookRowProps } from './OrderBookRow';
 import { formatOrderBookNumber } from '../../utils/orderBookFormatCache';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
+import {
+  aggregateOrderBookSnapshot,
+  computeDomAggregationOptions,
+  quantizeDomPrice,
+  updateIcebergLevelOnTrade,
+  updateIcebergLevelsOnDepth,
+  type IcebergLevelState,
+  type TradedPriceBucket,
+} from '../../utils/orderflowDom';
 import {
   useOrderBookVirtualization,
   ORDERBOOK_ROW_HEIGHT,
@@ -43,13 +53,38 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
   );
   const appTheme = useAppStore((s) => s.appTheme);
   const isOrderBookEnabled = useAppStore((s) => s.isOrderBookEnabled);
+  const isReplayActive = useAppStore((s) => s.isReplayActive);
+  const replayCandles = useAppStore((s) => s.candles);
   const isDark = appTheme !== 'light';
 
+  const replayMaxTimestampMs = useMemo(
+    () => computeReplayCutoffTimestampMs(replayCandles, isReplayActive),
+    [isReplayActive, replayCandles],
+  );
+  const replaySnapshotsRef = useRef<{ targetId: string; columns: HeatmapColumn[] } | null>(null);
+
   const [depth, setDepth] = useState<number>(50);
-  const [aggregationStep] = useState<number>(0);
+  const [aggregationStep, setAggregationStep] = useState<number>(0);
   const [orderbook, setOrderbook] = useState<OrderBookSnapshotView | null>(null);
   const [isResyncing, setIsResyncing] = useState<boolean>(false);
   const [showDepthMenu, setShowDepthMenu] = useState<boolean>(false);
+  const [showAggMenu, setShowAggMenu] = useState<boolean>(false);
+  const [showProColumns, setShowProColumns] = useState<boolean>(true);
+  const [tradedVolVersion, setTradedVolVersion] = useState<number>(0);
+  const [pullStackVersion, setPullStackVersion] = useState<number>(0);
+
+  // ATAS Smart Scalper state & paper trading integration
+  const paperOrders = useAppStore((s) => s.paperOrders);
+  const paperPositions = useAppStore((s) => s.paperPositions);
+  const paperDefaultQty = useAppStore((s) => s.paperDefaultQty);
+  const placePaperOrder = useAppStore((s) => s.placePaperOrder);
+  const cancelPaperOrder = useAppStore((s) => s.cancelPaperOrder);
+  const closePaperPosition = useAppStore((s) => s.closePaperPosition);
+
+  const [orderQty, setOrderQty] = useState<string>(() => String(paperDefaultQty || 0.1));
+  const [slTicks, setSlTicks] = useState<number>(10);
+  const [tpTicks, setTpTicks] = useState<number>(20);
+  const [isBracketEnabled, setIsBracketEnabled] = useState<boolean>(true);
 
   const ladderRef = useRef<HTMLDivElement | null>(null);
   const spreadRef = useRef<HTMLDivElement | null>(null);
@@ -58,28 +93,64 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
   const lastSequenceRef = useRef<number>(0);
   const pendingUpdateRef = useRef<OrderBookSnapshotView | null>(null);
   const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const baselineLevelsRef = useRef<Map<string, number>>(new Map());
+  const tradedVolumeRef = useRef<Map<number, TradedPriceBucket>>(new Map());
+  const icebergLevelsRef = useRef<Map<number, IcebergLevelState>>(new Map());
+  const orderbookRef = useRef<OrderBookSnapshotView | null>(null);
+  orderbookRef.current = orderbook;
+  const tradeFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aggStepRef = useRef<number>(0);
+  const tickSizeRef = useRef<number>(0.01);
 
   useEffect(() => {
     isCenteredRef.current = false;
     lastWsEventMsRef.current = 0;
     lastSequenceRef.current = 0;
     pendingUpdateRef.current = null;
+    setAggregationStep(0);
+    baselineLevelsRef.current.clear();
+    tradedVolumeRef.current.clear();
+    icebergLevelsRef.current.clear();
+    setPullStackVersion((v) => v + 1);
+    setTradedVolVersion((v) => v + 1);
     if (throttleTimerRef.current) {
       clearTimeout(throttleTimerRef.current);
       throttleTimerRef.current = null;
+    }
+    if (tradeFlushTimerRef.current) {
+      clearTimeout(tradeFlushTimerRef.current);
+      tradeFlushTimerRef.current = null;
     }
   }, [selectedInstrumentId, depth]);
 
   const targetId = activeInstrument?.id || selectedInstrumentId || 'BINANCE:SPOT:BTCUSDT';
   const targetSymbol = activeInstrument?.symbol || targetId.split(':').pop() || 'BTCUSDT';
-  const provider = activeInstrument?.dataProvider || (targetId.startsWith('BINANCE') ? 'BINANCE' : targetId.startsWith('COINDCX') ? 'COINDCX' : 'OTHER');
+  const provider =
+    activeInstrument?.dataProvider ||
+    (targetId.startsWith('BINANCE')
+      ? 'BINANCE'
+      : targetId.startsWith('COINDCX')
+        ? 'COINDCX'
+        : targetId.startsWith('FYERS')
+          ? 'FYERS'
+          : 'OTHER');
+  const isFyersIndex =
+    (provider === 'FYERS' || targetId.startsWith('FYERS:')) &&
+    (activeInstrument?.productType === 'INDEX' || targetId.startsWith('FYERS:INDEX:') || targetId.endsWith('-INDEX'));
 
-  const isSupported = provider === 'BINANCE' || provider === 'COINDCX' || targetId.includes('BINANCE') || targetId.includes('COINDCX');
+  const isSupported =
+    !isFyersIndex &&
+    (provider === 'BINANCE' ||
+      provider === 'COINDCX' ||
+      provider === 'FYERS' ||
+      targetId.includes('BINANCE') ||
+      targetId.includes('COINDCX') ||
+      targetId.startsWith('FYERS:'));
 
   // 1. Fetch Order Book snapshot
   const fetchBook = useCallback(
     async (forceRefresh = false) => {
-      if (!isSupported) return;
+      if (!isSupported || (isReplayActive && !forceRefresh)) return;
       try {
         if (forceRefresh) setIsResyncing(true);
         const data = await backendClient.fetchOrderBook({
@@ -103,20 +174,140 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
         setIsResyncing(false);
       }
     },
-    [targetId, targetSymbol, depth, aggregationStep, isSupported]
+    [targetId, targetSymbol, depth, aggregationStep, isSupported, isReplayActive]
   );
 
-  // 2. Initial load on instrument / depth change
+  // 2. Initial load & restore live DOM upon exiting Replay
   useEffect(() => {
-    if (isOrderBookEnabled) {
+    if (isOrderBookEnabled && !isReplayActive) {
       void fetchBook(false);
     }
-  }, [fetchBook, isOrderBookEnabled]);
+  }, [fetchBook, isOrderBookEnabled, isReplayActive]);
 
-  // 3. Live WebSocket streaming via window.insiderview.stream.onEvent (throttled to 100ms)
+  // 2b. Synchronize DOM Order Book to historical captured L2 snapshots when Chart Replay is active
+  useEffect(() => {
+    if (!isReplayActive || !isSupported || !isOrderBookEnabled || replayMaxTimestampMs === null) {
+      return;
+    }
+    let cancelled = false;
+
+    const projectReplayColumn = (cols: HeatmapColumn[]) => {
+      let matched: HeatmapColumn | null = null;
+      for (const col of cols) {
+        if (col.hasMissingData) continue;
+        if (col.timestampMs <= replayMaxTimestampMs) {
+          if (!matched || col.timestampMs > matched.timestampMs) {
+            matched = col;
+          }
+        }
+      }
+
+      if (matched) {
+        let bidCum = 0;
+        const bids = (matched.bids ?? []).slice(0, depth).map(([price, quantity]) => {
+          bidCum += quantity;
+          return { price, quantity, total: bidCum };
+        });
+        let askCum = 0;
+        const asks = (matched.asks ?? []).slice(0, depth).map(([price, quantity]) => {
+          askCum += quantity;
+          return { price, quantity, total: askCum };
+        });
+        const bestBid = matched.bestBid ?? (bids[0]?.price ?? 0);
+        const bestAsk = matched.bestAsk ?? (asks[0]?.price ?? 0);
+        const spread = bestBid > 0 && bestAsk > 0 ? Math.max(0, bestAsk - bestBid) : 0;
+        const midpoint = matched.midpoint ?? (bestBid > 0 && bestAsk > 0 ? (bestBid + bestAsk) * 0.5 : (replayCandles[replayCandles.length - 1]?.close ?? 0));
+
+        setOrderbook({
+          instrumentId: targetId,
+          symbol: targetSymbol,
+          provider: provider === 'BINANCE' ? 'BINANCE' : provider === 'FYERS' ? 'FYERS' : 'COINDCX',
+          productType: activeInstrument?.productType || 'SPOT',
+          tickSize: matched.tickSize || activeInstrument?.pipSize || 0.01,
+          status: 'SYNCHRONIZED',
+          statusReason: 'Historical L2 Replay',
+          sequence: 0,
+          exchangeTimestampMs: matched.timestampMs,
+          updatedAtMs: matched.timestampMs,
+          requestedDepth: depth,
+          supportedMaxDepth: 1000,
+          aggregationStep: 0,
+          rawBidCount: bids.length,
+          rawAskCount: asks.length,
+          bestBid,
+          bestAsk,
+          spread,
+          spreadPct: midpoint > 0 ? (spread / midpoint) * 100 : 0,
+          midpoint,
+          totalBidQty: bidCum,
+          totalAskQty: askCum,
+          bids,
+          asks,
+          metrics: { snapshotCount: cols.length, updateCount: 0, gapResyncCount: 0, staleEventsCount: 0 },
+        });
+      } else {
+        const cutClose = replayCandles[replayCandles.length - 1]?.close ?? 0;
+        setOrderbook((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'SYNCHRONIZED',
+                statusReason: 'Replay bar has no captured L2 history',
+                midpoint: cutClose || prev.midpoint,
+                bids: [],
+                asks: [],
+                totalBidQty: 0,
+                totalAskQty: 0,
+                updatedAtMs: replayMaxTimestampMs,
+              }
+            : null,
+        );
+      }
+    };
+
+    const cached = replaySnapshotsRef.current;
+    if (cached && cached.targetId === targetId) {
+      projectReplayColumn(cached.columns);
+      return;
+    }
+
+    if (typeof backendClient.fetchHeatmapSnapshots !== 'function') {
+      return;
+    }
+
+    void backendClient
+      .fetchHeatmapSnapshots({ instrumentId: targetId, symbol: targetSymbol, limit: 600 })
+      .then((res) => {
+        if (cancelled) return;
+        const cols = res?.columns ?? [];
+        replaySnapshotsRef.current = { targetId, columns: cols };
+        projectReplayColumn(cols);
+      })
+      .catch(() => {
+        // Ignore replay L2 fetch failure silently
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isReplayActive,
+    isSupported,
+    isOrderBookEnabled,
+    replayMaxTimestampMs,
+    targetId,
+    targetSymbol,
+    depth,
+    provider,
+    activeInstrument?.productType,
+    activeInstrument?.pipSize,
+    replayCandles,
+  ]);
+
+  // 3. Live WebSocket streaming via window.insiderview.stream.onEvent (throttled to 100ms, paused in Replay)
   useEffect(() => {
     if (typeof window === 'undefined' || !window.insiderview?.stream?.onEvent) return;
-    if (!isOrderBookEnabled) return;
+    if (!isOrderBookEnabled || isReplayActive) return;
 
     const unsubscribe = window.insiderview.stream.onEvent((event) => {
       // Diagnostic pipeline accounting hook
@@ -205,6 +396,63 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
               (window as any).__orderBookPipelineCounters.eventsRejectedValidation++;
             }
           }
+        } else if (event.type === 'live_trade_update' && event.payload) {
+          const trade = event.payload as unknown as TimeSalesTradeRecord;
+          const tId = trade.instrumentId || trade.symbol;
+          if (
+            Number.isFinite(trade.price) &&
+            Number.isFinite(trade.quantity) &&
+            trade.quantity > 0 &&
+            (tId === targetId ||
+              trade.symbol === targetSymbol ||
+              tId?.toUpperCase() === targetId.toUpperCase())
+          ) {
+            const step = aggStepRef.current > 0 ? aggStepRef.current : (tickSizeRef.current || 0.01);
+            const bucketPrice = quantizeDomPrice(trade.price, step, 'nearest');
+            const prevBucket = tradedVolumeRef.current.get(bucketPrice) || {
+              buyVolume: 0,
+              sellVolume: 0,
+              totalVolume: 0,
+              tradeCount: 0,
+            };
+            if (trade.aggressorSide === 'BUY') {
+              prevBucket.buyVolume += trade.quantity;
+            } else if (trade.aggressorSide === 'SELL') {
+              prevBucket.sellVolume += trade.quantity;
+            }
+            prevBucket.totalVolume += trade.quantity;
+            prevBucket.tradeCount += 1;
+            tradedVolumeRef.current.set(bucketPrice, prevBucket);
+            if (tradedVolumeRef.current.size > 1500) {
+              const firstKey = tradedVolumeRef.current.keys().next().value;
+              if (firstKey !== undefined) {
+                tradedVolumeRef.current.delete(firstKey);
+              }
+            }
+            // Track live Iceberg absorption/reloads against visible resting book quantity
+            const curBook = orderbookRef.current;
+            let visibleQty = 0;
+            if (curBook) {
+              const targetLvl =
+                trade.aggressorSide === 'BUY'
+                  ? curBook.asks.find((a) => quantizeDomPrice(a.price, step, 'nearest') === bucketPrice)
+                  : curBook.bids.find((b) => quantizeDomPrice(b.price, step, 'nearest') === bucketPrice);
+              visibleQty = targetLvl?.quantity ?? 0;
+            }
+            updateIcebergLevelOnTrade(icebergLevelsRef.current, {
+              price: bucketPrice,
+              tradeQty: trade.quantity,
+              visibleQty,
+              aggressorSide: trade.aggressorSide,
+              nowMs: trade.timestampMs || Date.now(),
+            });
+            if (!tradeFlushTimerRef.current) {
+              tradeFlushTimerRef.current = setTimeout(() => {
+                tradeFlushTimerRef.current = null;
+                setTradedVolVersion((v) => v + 1);
+              }, 100);
+            }
+          }
         } else {
           if (typeof window !== 'undefined' && (window as any).__orderBookPipelineCounters) {
             (window as any).__orderBookPipelineCounters.eventsRejectedValidation++;
@@ -226,8 +474,12 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
         clearTimeout(throttleTimerRef.current);
         throttleTimerRef.current = null;
       }
+      if (tradeFlushTimerRef.current) {
+        clearTimeout(tradeFlushTimerRef.current);
+        tradeFlushTimerRef.current = null;
+      }
     };
-  }, [targetId, targetSymbol, isOrderBookEnabled]);
+  }, [targetId, targetSymbol, isOrderBookEnabled, isReplayActive]);
 
   // Track React render commits of orderbook
   useEffect(() => {
@@ -236,9 +488,9 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
     }
   }, [orderbook]);
 
-  // 4. Smart polling fallback (only polls when WS has not streamed or on force refresh)
+  // 4. Smart polling fallback (only polls when WS has not streamed or on force refresh, paused in Replay)
   useEffect(() => {
-    if (!isSupported || !isOrderBookEnabled) return;
+    if (!isSupported || !isOrderBookEnabled || isReplayActive) return;
     const intervalMs = isCollapsed ? 3000 : 1500;
     const timer = setInterval(() => {
       // If live WS is streaming or has streamed, skip background polling to prevent stomping live feed / watchdog
@@ -249,11 +501,11 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
     }, intervalMs);
 
     return () => clearInterval(timer);
-  }, [fetchBook, isSupported, isCollapsed, isOrderBookEnabled]);
+  }, [fetchBook, isSupported, isCollapsed, isOrderBookEnabled, isReplayActive]);
 
-  // 5. Client-side feed inactivity watchdog (transitions to STALE after 3.0s without valid updates)
+  // 5. Client-side feed inactivity watchdog (transitions to STALE after 3.0s without valid updates; disabled in Replay)
   useEffect(() => {
-    if (!isSupported || !isOrderBookEnabled) return;
+    if (!isSupported || !isOrderBookEnabled || isReplayActive) return;
 
     const watchdogTimer = setInterval(() => {
       const now = Date.now();
@@ -293,38 +545,126 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
     }, 200);
 
     return () => clearInterval(watchdogTimer);
-  }, [isSupported, isOrderBookEnabled, orderbook?.status, targetId, targetSymbol]);
+  }, [isSupported, isOrderBookEnabled, isReplayActive, orderbook?.status, targetId, targetSymbol]);
+
+  aggStepRef.current = aggregationStep;
+  tickSizeRef.current = orderbook?.tickSize || activeInstrument?.pipSize || 0.01;
+
+  const displayOrderbook = useMemo(() => {
+    if (!orderbook) return null;
+    if (aggregationStep <= 0 || Math.abs((orderbook.aggregationStep || 0) - aggregationStep) < 1e-12) {
+      return orderbook;
+    }
+    return aggregateOrderBookSnapshot(orderbook, aggregationStep);
+  }, [orderbook, aggregationStep]);
+
+  // Seed & maintain Pulling/Stacking resting baselines per (side:price)
+  useEffect(() => {
+    if (!displayOrderbook) return;
+    const base = baselineLevelsRef.current;
+    for (const b of displayOrderbook.bids) {
+      const k = `bid:${b.price}`;
+      if (!base.has(k)) {
+        base.set(k, b.quantity);
+      }
+    }
+    for (const a of displayOrderbook.asks) {
+      const k = `ask:${a.price}`;
+      if (!base.has(k)) {
+        base.set(k, a.quantity);
+      }
+    }
+    if (base.size > 1500) {
+      const excess = base.size - 1000;
+      let removed = 0;
+      for (const key of base.keys()) {
+        base.delete(key);
+        removed++;
+        if (removed >= excess) break;
+      }
+    }
+    const nowMs = Date.now();
+    updateIcebergLevelsOnDepth(icebergLevelsRef.current, displayOrderbook.bids, nowMs);
+    updateIcebergLevelsOnDepth(icebergLevelsRef.current, displayOrderbook.asks, nowMs);
+  }, [displayOrderbook]);
+
+  const handleSelectAggregation = useCallback((nextStep: number) => {
+    setAggregationStep(nextStep);
+    setShowAggMenu(false);
+    baselineLevelsRef.current.clear();
+    tradedVolumeRef.current.clear();
+    icebergLevelsRef.current.clear();
+    setPullStackVersion((v) => v + 1);
+    setTradedVolVersion((v) => v + 1);
+  }, []);
+
+  const handleResetPullStack = useCallback(() => {
+    baselineLevelsRef.current.clear();
+    icebergLevelsRef.current.clear();
+    if (displayOrderbook) {
+      for (const b of displayOrderbook.bids) {
+        baselineLevelsRef.current.set(`bid:${b.price}`, b.quantity);
+      }
+      for (const a of displayOrderbook.asks) {
+        baselineLevelsRef.current.set(`ask:${a.price}`, a.quantity);
+      }
+    }
+    setPullStackVersion((v) => v + 1);
+  }, [displayOrderbook]);
+
+  const handleResetTradedVolume = useCallback(() => {
+    tradedVolumeRef.current.clear();
+    setTradedVolVersion((v) => v + 1);
+  }, []);
+
+  const aggOptions = useMemo(
+    () =>
+      computeDomAggregationOptions(
+        orderbook?.tickSize ?? activeInstrument?.pipSize,
+        displayOrderbook?.midpoint ?? orderbook?.bestBid,
+      ),
+    [orderbook?.tickSize, activeInstrument?.pipSize, displayOrderbook?.midpoint, orderbook?.bestBid],
+  );
 
   // Calculations for depth bar background widths
   const maxTotalQty = useMemo(() => {
-    if (!orderbook) return 1;
+    if (!displayOrderbook) return 1;
     let maxQty = 0.0001;
-    for (const b of orderbook.bids.slice(0, depth)) {
+    for (const b of displayOrderbook.bids.slice(0, depth)) {
       if (b.total > maxQty) maxQty = b.total;
     }
-    for (const a of orderbook.asks.slice(0, depth)) {
+    for (const a of displayOrderbook.asks.slice(0, depth)) {
       if (a.total > maxQty) maxQty = a.total;
     }
     return maxQty;
-  }, [orderbook, depth]);
+  }, [displayOrderbook, depth]);
 
   const imbalance = useMemo(() => {
-    if (!orderbook) return { bidPct: 50, askPct: 50 };
-    const totalBids = orderbook.totalBidQty || 0;
-    const totalAsks = orderbook.totalAskQty || 0;
+    if (!displayOrderbook) return { bidPct: 50, askPct: 50 };
+    const totalBids = displayOrderbook.totalBidQty || 0;
+    const totalAsks = displayOrderbook.totalAskQty || 0;
     const sum = totalBids + totalAsks;
     if (sum <= 0) return { bidPct: 50, askPct: 50 };
     const bidPct = Math.round((totalBids / sum) * 100);
     return { bidPct, askPct: 100 - bidPct };
-  }, [orderbook]);
+  }, [displayOrderbook]);
 
   const pricePrecision = useMemo(() => {
+    if (aggregationStep > 0) {
+      const decs = String(aggregationStep).includes('.')
+        ? Math.min(8, String(aggregationStep).split('.')[1]?.length || 0)
+        : 0;
+      if (activeInstrument?.pricePrecision !== undefined) {
+        return Math.max(decs, Math.min(activeInstrument.pricePrecision, decs + 2));
+      }
+      return decs;
+    }
     if (activeInstrument?.pricePrecision !== undefined) return activeInstrument.pricePrecision;
-    const p = orderbook?.bestBid || 0;
+    const p = displayOrderbook?.bestBid || 0;
     if (p >= 1000) return 2;
     if (p >= 1) return 4;
     return 6;
-  }, [activeInstrument, orderbook]);
+  }, [activeInstrument, displayOrderbook, aggregationStep]);
 
   const qtyPrecision = useMemo(() => {
     if (activeInstrument?.quantityPrecision !== undefined) return activeInstrument.quantityPrecision;
@@ -336,17 +676,27 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
 
   // Display asks sorted descending (highest at top, lowest/best ask at bottom just above spread)
   const displayAsks = useMemo(() => {
-    if (!orderbook?.asks) return [];
-    const sliced = orderbook.asks.slice(0, Math.min(depth, MAX_DOM_VISIBLE_LEVELS));
+    if (!displayOrderbook?.asks) return [];
+    const sliced = displayOrderbook.asks.slice(0, Math.min(depth, MAX_DOM_VISIBLE_LEVELS));
     // Sort asks descending so best ask sits right next to the spread
     return [...sliced].sort((a, b) => b.price - a.price);
-  }, [orderbook, depth]);
+  }, [displayOrderbook, depth]);
 
   // Display bids sorted descending (best bid at top just below spread)
   const displayBids = useMemo(() => {
-    if (!orderbook?.bids) return [];
-    return orderbook.bids.slice(0, Math.min(depth, MAX_DOM_VISIBLE_LEVELS));
-  }, [orderbook, depth]);
+    if (!displayOrderbook?.bids) return [];
+    return displayOrderbook.bids.slice(0, Math.min(depth, MAX_DOM_VISIBLE_LEVELS));
+  }, [displayOrderbook, depth]);
+
+  void pullStackVersion;
+  const maxTradedVolume = useMemo(() => {
+    let maxV = 0.0001;
+    for (const v of tradedVolumeRef.current.values()) {
+      if (v.totalVolume > maxV) maxV = v.totalVolume;
+    }
+    return maxV;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tradedVolVersion, displayAsks, displayBids]);
 
   // Virtualized window calculation for 60/120 FPS high-frequency streaming
   const virtualWindow = useOrderBookVirtualization({
@@ -412,6 +762,142 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
     };
   }, [isDark]);
 
+  const handleCenterDOM = useCallback(() => {
+    if (spreadRef.current && ladderRef.current) {
+      const spreadTop = spreadRef.current.offsetTop || (displayAsks.length * ORDERBOOK_ROW_HEIGHT);
+      const ladderHeight = ladderRef.current.clientHeight || 500;
+      const targetScroll = Math.max(0, spreadTop - ladderHeight / 2 + 16);
+      ladderRef.current.scrollTop = targetScroll;
+      virtualWindow.setScrollPosition(targetScroll);
+    }
+  }, [displayAsks.length, virtualWindow]);
+
+  const activePosition = useMemo(() => {
+    return (
+      paperPositions.find(
+        (p) =>
+          p.instrumentId === targetId ||
+          p.symbol === targetSymbol ||
+          p.symbol?.toUpperCase() === targetSymbol?.toUpperCase()
+      ) || null
+    );
+  }, [paperPositions, targetId, targetSymbol]);
+
+  const activeWorkingOrders = useMemo(() => {
+    return paperOrders.filter(
+      (o) =>
+        o.status === 'OPEN' &&
+        (o.instrumentId === targetId ||
+          o.symbol === targetSymbol ||
+          o.symbol?.toUpperCase() === targetSymbol?.toUpperCase())
+    );
+  }, [paperOrders, targetId, targetSymbol]);
+
+  const positionPnl = useMemo(() => {
+    if (!activePosition) return null;
+    const currentPrice =
+      orderbook?.midpoint ||
+      (activePosition.side === 'BUY' ? orderbook?.bestBid : orderbook?.bestAsk) ||
+      activePosition.entryPrice;
+    const diff =
+      activePosition.side === 'BUY'
+        ? currentPrice - activePosition.entryPrice
+        : activePosition.entryPrice - currentPrice;
+    const pnlUsd = diff * activePosition.qty * (activePosition.multiplier || 1);
+    const pnlPct = activePosition.entryPrice > 0 ? (diff / activePosition.entryPrice) * 100 : 0;
+    return { pnlUsd, pnlPct, currentPrice };
+  }, [activePosition, orderbook]);
+
+  const getWorkingOrderForPrice = useCallback(
+    (price: number) => {
+      const pipSize = activeInstrument?.pipSize || (targetSymbol.includes('BTC') ? 0.5 : 0.01);
+      return (
+        activeWorkingOrders.find(
+          (o) => Math.abs(o.price - price) <= pipSize * 0.51
+        ) || null
+      );
+    },
+    [activeWorkingOrders, activeInstrument, targetSymbol]
+  );
+
+  const handleRowClick = useCallback(
+    (price: number, side: 'bid' | 'ask') => {
+      const orderSide = side === 'bid' ? 'BUY' : 'SELL';
+      const pipSize = activeInstrument?.pipSize || (targetSymbol.includes('BTC') ? 0.5 : 0.01);
+      const parsedQty = Math.max(0.001, parseFloat(orderQty) || 0.1);
+
+      let stopLoss: number | null = null;
+      let takeProfit: number | null = null;
+
+      if (isBracketEnabled && slTicks > 0) {
+        stopLoss = orderSide === 'BUY' ? price - slTicks * pipSize : price + slTicks * pipSize;
+      }
+      if (isBracketEnabled && tpTicks > 0) {
+        takeProfit = orderSide === 'BUY' ? price + tpTicks * pipSize : price - tpTicks * pipSize;
+      }
+
+      placePaperOrder({
+        side: orderSide,
+        type: 'LIMIT',
+        price,
+        qty: parsedQty,
+        stopLoss,
+        takeProfit,
+      });
+    },
+    [activeInstrument, targetSymbol, orderQty, isBracketEnabled, slTicks, tpTicks, placePaperOrder]
+  );
+
+  const handleCancelOrder = useCallback(
+    (orderId: string) => {
+      cancelPaperOrder(orderId);
+    },
+    [cancelPaperOrder]
+  );
+
+  const handleFlatten = useCallback(() => {
+    if (!activePosition) return;
+    const exitPrice =
+      orderbook?.midpoint ||
+      (activePosition.side === 'BUY' ? orderbook?.bestBid : orderbook?.bestAsk) ||
+      activePosition.entryPrice;
+    closePaperPosition(activePosition.id, exitPrice, 'CLOSE_MARKET');
+  }, [activePosition, orderbook, closePaperPosition]);
+
+  const handleCancelAll = useCallback(() => {
+    activeWorkingOrders.forEach((o) => cancelPaperOrder(o.id));
+  }, [activeWorkingOrders, cancelPaperOrder]);
+
+  const handleMarketOrder = useCallback(
+    (side: 'BUY' | 'SELL') => {
+      const parsedQty = Math.max(0.001, parseFloat(orderQty) || 0.1);
+      const basePrice =
+        side === 'BUY'
+          ? (orderbook?.bestAsk ?? orderbook?.midpoint ?? 50000)
+          : (orderbook?.bestBid ?? orderbook?.midpoint ?? 50000);
+      const pipSize = activeInstrument?.pipSize || (targetSymbol.includes('BTC') ? 0.5 : 0.01);
+
+      let stopLoss: number | null = null;
+      let takeProfit: number | null = null;
+
+      if (isBracketEnabled && slTicks > 0) {
+        stopLoss = side === 'BUY' ? basePrice - slTicks * pipSize : basePrice + slTicks * pipSize;
+      }
+      if (isBracketEnabled && tpTicks > 0) {
+        takeProfit = side === 'BUY' ? basePrice + tpTicks * pipSize : basePrice - tpTicks * pipSize;
+      }
+
+      placePaperOrder({
+        side,
+        type: 'MARKET',
+        qty: parsedQty,
+        stopLoss,
+        takeProfit,
+      });
+    },
+    [orderQty, orderbook, activeInstrument, targetSymbol, isBracketEnabled, slTicks, tpTicks, placePaperOrder]
+  );
+
   if (isCollapsed) {
     // Keep background stream & polling alive without rendering heavy DOM
     return null;
@@ -439,11 +925,20 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
           Level-2 Depth Unavailable
         </div>
         <div>
-          Live Level-2 Order Book depth is supported for <strong>Binance</strong> and{' '}
-          <strong>CoinDCX</strong> Spot & Futures instruments.
+          {isFyersIndex ? (
+            <>
+              Cash index tickers (<code>{targetSymbol}</code>) are quote-only without L2 depth. Switch to{' '}
+              <strong>NSE/MCX Futures</strong> or <strong>Stocks</strong> for 5-level DOM.
+            </>
+          ) : (
+            <>
+              Live Level-2 Order Book depth is supported for <strong>Binance</strong>,{' '}
+              <strong>CoinDCX</strong> &amp; <strong>FYERS</strong> (Stocks / F&amp;O / MCX) instruments.
+            </>
+          )}
         </div>
         <div style={{ marginTop: 8, fontSize: 12, opacity: 0.8 }}>
-          Select <code>BTCUSDT</code> or another crypto pair to view live orderbook.
+          Select <code>BTCUSDT</code>, <code>RELIANCE-EQ</code>, or a Futures contract to view live orderbook.
         </div>
       </div>
     );
@@ -460,7 +955,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
         color: themeColors.text,
         userSelect: 'none',
         fontSize: 12,
-        fontFamily: '-apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, sans-serif',
+        fontFamily: 'var(--font-ui)',
         overflow: 'hidden',
       }}
     >
@@ -494,8 +989,13 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
               fontSize: 10,
               padding: '1px 5px',
               borderRadius: 3,
-              background: provider === 'BINANCE' ? 'rgba(243, 186, 47, 0.15)' : 'rgba(41, 98, 255, 0.15)',
-              color: provider === 'BINANCE' ? '#F3BA2F' : '#2962FF',
+              background:
+                provider === 'BINANCE'
+                  ? 'rgba(243, 186, 47, 0.15)'
+                  : provider === 'FYERS'
+                    ? 'rgba(16, 185, 129, 0.15)'
+                    : 'rgba(41, 98, 255, 0.15)',
+              color: provider === 'BINANCE' ? '#F3BA2F' : provider === 'FYERS' ? '#10B981' : '#2962FF',
               fontWeight: 600,
             }}
           >
@@ -508,8 +1008,14 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
               alignItems: 'center',
               gap: 3,
               fontSize: 10,
-              color: !isOrderBookEnabled ? '#787B86' : orderbook?.status === 'SYNCHRONIZED' ? '#22C55E' : '#F59E0B',
-              fontWeight: 500,
+              color: isReplayActive
+                ? '#F59E0B'
+                : !isOrderBookEnabled
+                  ? '#787B86'
+                  : orderbook?.status === 'SYNCHRONIZED'
+                    ? '#22C55E'
+                    : '#F59E0B',
+              fontWeight: 600,
             }}
           >
             <span
@@ -517,20 +1023,106 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
                 width: 6,
                 height: 6,
                 borderRadius: '50%',
-                background: !isOrderBookEnabled ? '#787B86' : orderbook?.status === 'SYNCHRONIZED' ? '#22C55E' : '#F59E0B',
+                background: isReplayActive
+                  ? '#F59E0B'
+                  : !isOrderBookEnabled
+                    ? '#787B86'
+                    : orderbook?.status === 'SYNCHRONIZED'
+                      ? '#22C55E'
+                      : '#F59E0B',
               }}
             />
-            {!isOrderBookEnabled ? 'PAUSED' : orderbook?.status === 'SYNCHRONIZED' ? 'LIVE' : orderbook?.status || 'SYNCING'}
+            {isReplayActive
+              ? 'REPLAY'
+              : !isOrderBookEnabled
+                ? 'PAUSED'
+                : orderbook?.status === 'SYNCHRONIZED'
+                  ? 'LIVE'
+                  : orderbook?.status || 'SYNCING'}
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+          {/* Tick Aggregation Step Dropdown */}
+          <div style={{ position: 'relative' }}>
+            <button
+              type="button"
+              data-testid="orderbook-agg-trigger"
+              title="DOM Tick Grouping / Price Aggregation Step"
+              onClick={() => {
+                setShowAggMenu((v) => !v);
+                setShowDepthMenu(false);
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 3,
+                background: aggregationStep > 0 ? 'rgba(41, 98, 255, 0.16)' : themeColors.bg,
+                border: `1px solid ${aggregationStep > 0 ? '#2962FF' : themeColors.border}`,
+                color: aggregationStep > 0 ? '#2962FF' : themeColors.text,
+                fontSize: 10.5,
+                padding: '2px 6px',
+                borderRadius: 4,
+                cursor: 'pointer',
+              }}
+            >
+              <span>{aggregationStep > 0 ? `×${aggregationStep}` : 'Raw'}</span>
+              <ChevronDown size={10} />
+            </button>
+            {showAggMenu && (
+              <div
+                data-testid="orderbook-agg-menu"
+                style={{
+                  position: 'absolute',
+                  right: 0,
+                  top: '100%',
+                  marginTop: 2,
+                  background: themeColors.cardBg,
+                  border: `1px solid ${themeColors.border}`,
+                  borderRadius: 4,
+                  boxShadow: '0 4px 12px rgba(0,0,0,0.3)',
+                  zIndex: 22,
+                  minWidth: 74,
+                }}
+              >
+                {aggOptions.map((opt) => (
+                  <button
+                    key={opt.step}
+                    type="button"
+                    data-testid={`orderbook-agg-${opt.step}`}
+                    onClick={() => handleSelectAggregation(opt.step)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      width: '100%',
+                      background: 'transparent',
+                      border: 'none',
+                      color: aggregationStep === opt.step ? themeColors.text : themeColors.subText,
+                      fontWeight: 600,
+                      padding: '4px 8px',
+                      fontSize: 11,
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                    }}
+                  >
+                    <span>{opt.label}</span>
+                    {aggregationStep === opt.step && <Check size={11} />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Depth Dropdown */}
           <div style={{ position: 'relative' }}>
             <button
               type="button"
               data-testid="orderbook-depth-trigger"
-              onClick={() => setShowDepthMenu((v) => !v)}
+              onClick={() => {
+                setShowDepthMenu((v) => !v);
+                setShowAggMenu(false);
+              }}
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -579,7 +1171,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
                       background: 'transparent',
                       border: 'none',
                       color: depth === opt ? themeColors.text : themeColors.subText,
-                      fontWeight: depth === opt ? 600 : 400,
+                      fontWeight: 600,
                       padding: '4px 8px',
                       fontSize: 11,
                       cursor: 'pointer',
@@ -622,13 +1214,323 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
         </div>
       </div>
 
+      {/* 1.5. ATAS Smart Scalper Quick Bar */}
+      <div
+        data-testid="orderbook-scalper-toolbar"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 6,
+          padding: '6px 10px',
+          background: isDark ? '#161922' : '#f8f9fd',
+          borderBottom: `1px solid ${themeColors.border}`,
+          fontSize: 11,
+        }}
+      >
+        {/* Controls row: Qty, SL ticks, TP ticks, Center DOM */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <span style={{ color: themeColors.subText, fontSize: 10, fontWeight: 600 }}>QTY</span>
+            <input
+              type="text"
+              data-testid="orderbook-scalper-qty"
+              value={orderQty}
+              onChange={(e) => setOrderQty(e.target.value)}
+              style={{
+                width: 44,
+                background: themeColors.bg,
+                border: `1px solid ${themeColors.border}`,
+                borderRadius: 3,
+                color: themeColors.text,
+                fontSize: 11,
+                padding: '2px 4px',
+                textAlign: 'center',
+                fontWeight: 600,
+              }}
+            />
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 2,
+                cursor: 'pointer',
+                color: isBracketEnabled ? '#2962FF' : themeColors.subText,
+                fontWeight: 600,
+                fontSize: 10,
+              }}
+              title="Auto Bracket Orders with SL and TP"
+            >
+              <input
+                type="checkbox"
+                checked={isBracketEnabled}
+                onChange={(e) => setIsBracketEnabled(e.target.checked)}
+                style={{ width: 11, height: 11, accentColor: '#2962FF' }}
+              />
+              <span>BRK</span>
+            </label>
+            {isBracketEnabled && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <span style={{ color: '#EF4444', fontSize: 10, fontWeight: 600 }}>SL</span>
+                <input
+                  type="number"
+                  data-testid="orderbook-scalper-sl"
+                  value={slTicks}
+                  onChange={(e) => setSlTicks(Math.max(1, parseInt(e.target.value) || 1))}
+                  style={{
+                    width: 32,
+                    background: themeColors.bg,
+                    border: `1px solid ${themeColors.border}`,
+                    borderRadius: 3,
+                    color: themeColors.text,
+                    fontSize: 10,
+                    padding: '1px 2px',
+                    textAlign: 'center',
+                  }}
+                  title="Stop Loss in ticks"
+                />
+                <span style={{ color: '#22C55E', fontSize: 10, fontWeight: 600 }}>TP</span>
+                <input
+                  type="number"
+                  data-testid="orderbook-scalper-tp"
+                  value={tpTicks}
+                  onChange={(e) => setTpTicks(Math.max(1, parseInt(e.target.value) || 1))}
+                  style={{
+                    width: 32,
+                    background: themeColors.bg,
+                    border: `1px solid ${themeColors.border}`,
+                    borderRadius: 3,
+                    color: themeColors.text,
+                    fontSize: 10,
+                    padding: '1px 2px',
+                    textAlign: 'center',
+                  }}
+                  title="Take Profit in ticks"
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Pro Columns + Reset P/S + Reset Vol Controls */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
+            <button
+              type="button"
+              data-testid="orderbook-pro-toggle-btn"
+              title="Toggle Pull/Stack & Traded Volume Columns"
+              onClick={() => setShowProColumns((v) => !v)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 2,
+                background: showProColumns ? 'rgba(41, 98, 255, 0.16)' : themeColors.bg,
+                border: `1px solid ${showProColumns ? '#2962FF' : themeColors.border}`,
+                borderRadius: 3,
+                color: showProColumns ? '#2962FF' : themeColors.subText,
+                fontSize: 9.5,
+                fontWeight: 600,
+                padding: '2px 5px',
+                cursor: 'pointer',
+              }}
+            >
+              <Layers size={10} />
+              <span>Pro</span>
+            </button>
+            {showProColumns && (
+              <>
+                <button
+                  type="button"
+                  data-testid="orderbook-reset-ps-btn"
+                  title="Reset Pulling/Stacking Baseline"
+                  onClick={handleResetPullStack}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 2,
+                    background: themeColors.bg,
+                    border: `1px solid ${themeColors.border}`,
+                    borderRadius: 3,
+                    color: themeColors.subText,
+                    fontSize: 9.5,
+                    fontWeight: 600,
+                    padding: '2px 4px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <RotateCcw size={9} />
+                  <span>P/S</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="orderbook-reset-vol-btn"
+                  title="Reset Traded Volume Ladder"
+                  onClick={handleResetTradedVolume}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 2,
+                    background: themeColors.bg,
+                    border: `1px solid ${themeColors.border}`,
+                    borderRadius: 3,
+                    color: themeColors.subText,
+                    fontSize: 9.5,
+                    fontWeight: 600,
+                    padding: '2px 4px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <RotateCcw size={9} />
+                  <span>Vol</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Center DOM Button */}
+          <button
+            type="button"
+            data-testid="orderbook-center-btn"
+            title="Center DOM Ladder at Spread"
+            onClick={handleCenterDOM}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 3,
+              background: themeColors.bg,
+              border: `1px solid ${themeColors.border}`,
+              borderRadius: 3,
+              color: '#2962FF',
+              fontSize: 10,
+              fontWeight: 600,
+              padding: '2px 6px',
+              cursor: 'pointer',
+            }}
+          >
+            <Crosshair size={10} />
+            <span>Center</span>
+          </button>
+        </div>
+
+        {/* Quick Order Buttons: Market BUY, Market SELL, and Flatten/Cancel All */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <button
+            type="button"
+            data-testid="orderbook-scalper-buy-mkt"
+            onClick={() => handleMarketOrder('BUY')}
+            style={{
+              flex: 1,
+              background: '#089981',
+              color: '#FFFFFF',
+              border: 'none',
+              borderRadius: 3,
+              padding: '3px 0',
+              fontWeight: 600,
+              fontSize: 10,
+              cursor: 'pointer',
+            }}
+          >
+            MKT BUY
+          </button>
+          <button
+            type="button"
+            data-testid="orderbook-scalper-sell-mkt"
+            onClick={() => handleMarketOrder('SELL')}
+            style={{
+              flex: 1,
+              background: '#F23645',
+              color: '#FFFFFF',
+              border: 'none',
+              borderRadius: 3,
+              padding: '3px 0',
+              fontWeight: 600,
+              fontSize: 10,
+              cursor: 'pointer',
+            }}
+          >
+            MKT SELL
+          </button>
+          {activePosition && (
+            <button
+              type="button"
+              data-testid="orderbook-flatten-btn"
+              onClick={handleFlatten}
+              title="Close Active Position at Market"
+              style={{
+                background: '#F59E0B',
+                color: '#000000',
+                border: 'none',
+                borderRadius: 3,
+                padding: '3px 6px',
+                fontWeight: 600,
+                fontSize: 10,
+                cursor: 'pointer',
+              }}
+            >
+              Flatten
+            </button>
+          )}
+          {activeWorkingOrders.length > 0 && (
+            <button
+              type="button"
+              data-testid="orderbook-cancel-all-btn"
+              onClick={handleCancelAll}
+              title="Cancel All Working Orders"
+              style={{
+                background: isDark ? '#2a2e39' : '#e0e3eb',
+                color: themeColors.text,
+                border: `1px solid ${themeColors.border}`,
+                borderRadius: 3,
+                padding: '3px 6px',
+                fontWeight: 600,
+                fontSize: 10,
+                cursor: 'pointer',
+              }}
+            >
+              Cancel ({activeWorkingOrders.length})
+            </button>
+          )}
+        </div>
+
+        {/* Active Position / P&L Info Row (if position open) */}
+        {activePosition && (
+          <div
+            data-testid="orderbook-position-banner"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '3px 6px',
+              borderRadius: 3,
+              background: activePosition.side === 'BUY' ? 'rgba(8, 153, 129, 0.12)' : 'rgba(242, 54, 69, 0.12)',
+              border: `1px solid ${activePosition.side === 'BUY' ? 'rgba(8, 153, 129, 0.3)' : 'rgba(242, 54, 69, 0.3)'}`,
+              fontSize: 10,
+              fontWeight: 600,
+            }}
+          >
+            <span style={{ color: activePosition.side === 'BUY' ? '#089981' : '#F23645' }}>
+              {activePosition.side} {activePosition.qty} @ {activePosition.entryPrice.toLocaleString()}
+            </span>
+            <span
+              style={{
+                color: (positionPnl?.pnlUsd ?? 0) >= 0 ? '#22C55E' : '#EF4444',
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              {(positionPnl?.pnlUsd ?? 0) >= 0 ? '+' : ''}
+              ${positionPnl?.pnlUsd?.toFixed(2)} ({positionPnl?.pnlPct?.toFixed(2)}%)
+            </span>
+          </div>
+        )}
+      </div>
+
       {/* 2. Table Header */}
       <div
         data-testid="orderbook-table-header"
         style={{
           display: 'grid',
-          gridTemplateColumns: '1fr 1fr 1fr',
-          padding: '6px 12px',
+          gridTemplateColumns: showProColumns ? '1.25fr 0.72fr 0.85fr 0.85fr 0.85fr' : '1fr 1fr 1fr',
+          padding: showProColumns ? '6px 10px' : '6px 12px',
           fontSize: 11,
           fontWeight: 600,
           color: themeColors.subText,
@@ -636,7 +1538,9 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
         }}
       >
         <span>Price</span>
+        {showProColumns && <span style={{ textAlign: 'right' }}>P/S</span>}
         <span style={{ textAlign: 'right' }}>Size</span>
+        {showProColumns && <span style={{ textAlign: 'right' }}>Vol</span>}
         <span style={{ textAlign: 'right' }}>Total</span>
       </div>
 
@@ -663,6 +1567,12 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
           {visibleAsks.map((level, i) => {
             const idx = virtualWindow.askStartIndex + i;
             const barWidthPct = Math.min(100, Math.round((level.total / maxTotalQty) * 100));
+            const workingOrder = getWorkingOrderForPrice(level.price);
+            const baselineQty = baselineLevelsRef.current.get(`ask:${level.price}`);
+            const pullStackDelta =
+              baselineQty !== undefined ? level.quantity - baselineQty : 0;
+            const tradedBucket = tradedVolumeRef.current.get(level.price);
+            const iceState = icebergLevelsRef.current.get(level.price);
             return (
               <OrderBookRow
                 key={`ask-${idx}`}
@@ -678,6 +1588,16 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
                 subTextColor={themeColors.subText}
                 sideColor={themeColors.askColor}
                 barBgColor={themeColors.askBarBg}
+                showProColumns={showProColumns}
+                pullStackDelta={pullStackDelta}
+                tradedVolume={tradedBucket?.totalVolume ?? 0}
+                tradedBuyVolume={tradedBucket?.buyVolume ?? 0}
+                tradedSellVolume={tradedBucket?.sellVolume ?? 0}
+                maxTradedVolume={maxTradedVolume}
+                icebergInfo={iceState ? { reloadCount: iceState.reloadCount, executedQty: iceState.executedQty, isActive: iceState.isActive } : null}
+                workingOrder={workingOrder ? { id: workingOrder.id, side: workingOrder.side, qty: workingOrder.qty } : null}
+                onRowClick={handleRowClick}
+                onCancelOrder={handleCancelOrder}
               />
             );
           })}
@@ -708,12 +1628,12 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
             <span
               style={{
                 fontSize: 14,
-                fontWeight: 700,
-                color: (orderbook?.bestBid ?? 0) >= (orderbook?.midpoint ?? 0) ? themeColors.bidColor : themeColors.askColor,
+                fontWeight: 600,
+                color: (displayOrderbook?.bestBid ?? 0) >= (displayOrderbook?.midpoint ?? 0) ? themeColors.bidColor : themeColors.askColor,
                 fontVariantNumeric: 'tabular-nums',
               }}
             >
-              {formatOrderBookNumber(orderbook?.midpoint, pricePrecision)}
+              {formatOrderBookNumber(displayOrderbook?.midpoint, pricePrecision)}
             </span>
           </div>
           <div
@@ -725,10 +1645,10 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
           >
             Spread{' '}
             <strong style={{ color: themeColors.text }}>
-              {formatOrderBookNumber(orderbook?.spread, pricePrecision)}
+              {formatOrderBookNumber(displayOrderbook?.spread, pricePrecision)}
             </strong>{' '}
-            {orderbook?.spreadPct !== null && orderbook?.spreadPct !== undefined ? (
-              <span>({formatOrderBookNumber(orderbook.spreadPct, 2)}%)</span>
+            {displayOrderbook?.spreadPct !== null && displayOrderbook?.spreadPct !== undefined ? (
+              <span>({formatOrderBookNumber(displayOrderbook.spreadPct, 2)}%)</span>
             ) : null}
           </div>
         </div>
@@ -744,6 +1664,12 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
           {visibleBids.map((level, i) => {
             const idx = virtualWindow.bidStartIndex + i;
             const barWidthPct = Math.min(100, Math.round((level.total / maxTotalQty) * 100));
+            const workingOrder = getWorkingOrderForPrice(level.price);
+            const baselineQty = baselineLevelsRef.current.get(`bid:${level.price}`);
+            const pullStackDelta =
+              baselineQty !== undefined ? level.quantity - baselineQty : 0;
+            const tradedBucket = tradedVolumeRef.current.get(level.price);
+            const iceState = icebergLevelsRef.current.get(level.price);
             return (
               <OrderBookRow
                 key={`bid-${idx}`}
@@ -759,6 +1685,16 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
                 subTextColor={themeColors.subText}
                 sideColor={themeColors.bidColor}
                 barBgColor={themeColors.bidBarBg}
+                showProColumns={showProColumns}
+                pullStackDelta={pullStackDelta}
+                tradedVolume={tradedBucket?.totalVolume ?? 0}
+                tradedBuyVolume={tradedBucket?.buyVolume ?? 0}
+                tradedSellVolume={tradedBucket?.sellVolume ?? 0}
+                maxTradedVolume={maxTradedVolume}
+                icebergInfo={iceState ? { reloadCount: iceState.reloadCount, executedQty: iceState.executedQty, isActive: iceState.isActive } : null}
+                workingOrder={workingOrder ? { id: workingOrder.id, side: workingOrder.side, qty: workingOrder.qty } : null}
+                onRowClick={handleRowClick}
+                onCancelOrder={handleCancelOrder}
               />
             );
           })}
@@ -796,8 +1732,8 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
               border: '1px solid rgba(8, 153, 129, 0.25)',
             }}
           >
-            <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 500 }}>Total Bids</span>
-            <span style={{ fontSize: 13, fontWeight: 700, color: themeColors.bidColor }}>
+            <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 600 }}>Total Bids</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: themeColors.bidColor }}>
               {formatOrderBookNumber(orderbook?.totalBidQty, qtyPrecision)}
             </span>
             {orderbook?.midpoint && orderbook.totalBidQty ? (
@@ -820,8 +1756,8 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
               alignItems: 'flex-end',
             }}
           >
-            <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 500 }}>Total Asks</span>
-            <span style={{ fontSize: 13, fontWeight: 700, color: themeColors.askColor }}>
+            <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 600 }}>Total Asks</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: themeColors.askColor }}>
               {formatOrderBookNumber(orderbook?.totalAskQty, qtyPrecision)}
             </span>
             {orderbook?.midpoint && orderbook.totalAskQty ? (
@@ -893,4 +1829,5 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
   );
 };
 
+export { OrderBookPanelComponent };
 export const OrderBookPanel = React.memo(OrderBookPanelComponent);

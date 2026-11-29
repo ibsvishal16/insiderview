@@ -35,7 +35,21 @@ import {
   calculateRenkoBricks,
   resolveEffectiveRenkoBoxSize,
 } from './renko';
+import {
+  buildDeltaBars,
+  buildRangeBars,
+  buildVolumeBars,
+} from './orderflow-bars';
 import { buildVolumeHistogramData, isValidVolumeValue } from './volume-series';
+
+export function usesLogicalOrderflowTimeMap(chartType: ChartType): boolean {
+  return (
+    chartType === 'renko' ||
+    chartType === 'range-bars' ||
+    chartType === 'volume-bars' ||
+    chartType === 'delta-bars'
+  );
+}
 
 export interface ChartPipelineOutput {
   chartType: ChartType;
@@ -280,6 +294,82 @@ export function buildChartSeriesForType(params: {
         close: b.close,
         volume: b.volume,
         direction: b.direction,
+      })),
+      volOptions,
+    ).bars;
+  } else if (
+    params.chartType === 'range-bars' ||
+    params.chartType === 'volume-bars' ||
+    params.chartType === 'delta-bars'
+  ) {
+    const isRangeWickless = settings.rangeBarWickless !== false;
+    const configuredRange =
+      settings.rangeBarMode === 'fixed' && settings.rangeBarSize && settings.rangeBarSize > 0
+        ? settings.rangeBarSize
+        : undefined;
+    const configuredVol =
+      settings.volumeBarSize && settings.volumeBarSize > 0 ? settings.volumeBarSize : undefined;
+    const configuredDelta =
+      settings.deltaBarSize && settings.deltaBarSize > 0 ? settings.deltaBarSize : undefined;
+
+    const barRes =
+      params.chartType === 'range-bars'
+        ? buildRangeBars(validCandles, configuredRange, params.pipSize, isRangeWickless)
+        : params.chartType === 'volume-bars'
+          ? buildVolumeBars(validCandles, configuredVol)
+          : buildDeltaBars(validCandles, configuredDelta);
+    renkoTimeMap = barRes.timeMap;
+
+    for (let i = 0; i < barRes.bars.length; i++) {
+      const b = barRes.bars[i];
+      const timeSec = b.logicalTimeSec as UTCTimestamp;
+      const isBull =
+        params.chartType === 'delta-bars'
+          ? b.delta >= 0
+          : settings.colorBarsBasedOnPreviousClose
+            ? i === 0
+              ? b.close >= b.open
+              : b.close >= barRes.bars[i - 1].close
+            : b.close >= b.open;
+      const bodyColor = isBull ? bullBodyColor : bearBodyColor;
+      const borderColor = isBull ? bullBorderColor : bearBorderColor;
+      const wickColor =
+        params.chartType === 'range-bars' && isRangeWickless
+          ? 'rgba(0, 0, 0, 0)'
+          : isBull
+            ? bullWickColor
+            : bearWickColor;
+      candleData.push({
+        time: timeSec,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        color: bodyColor,
+        borderColor,
+        wickColor,
+      });
+      const change = b.close - b.open;
+      const changePercent = b.open > 0 ? (change / b.open) * 100 : 0;
+      legendsByTimeSec.set(timeSec, {
+        timeMs: b.sourceTimeMs,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: isValidVolumeValue(b.volume) ? b.volume : null,
+        change,
+        changePercent,
+        isBullish: isBull,
+      });
+    }
+    volumeData = buildVolumeHistogramData(
+      barRes.bars.map((b) => ({
+        timeSec: b.logicalTimeSec,
+        open: b.open,
+        close: b.close,
+        volume: b.volume,
+        direction: (b.isBullish ? 1 : -1) as 1 | -1,
       })),
       volOptions,
     ).bars;

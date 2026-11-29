@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowUpRight,
+  BarChart2,
   BarChart3,
   Check,
+  ChevronDown,
   ExternalLink,
   Maximize2,
   Minimize2,
@@ -17,14 +19,94 @@ import {
   X,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import {
+  isIndianOptionUnderlying,
+  normalizeOptionUnderlyingKey,
+  parseOptionExpiryTimestampMs,
+  recordOptionStrikeMeta,
+} from '../../services/trading/OptionPricingEngine';
+import { resolveOptionLotMeta } from '../../services/trading/ExchangeSpecEngine';
 import { useAppStore } from '../../store/useAppStore';
+import { OptionContractMiniChart } from './OptionContractMiniChart';
+import { OptionPcrChartView } from './OptionPcrChartView';
 import type { OptionChainSnapshot, OptionStrikeRow, OptionContractQuote } from '../../types/market';
 
-const POPULAR_CRYPTO_SCRIPTS = ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX', 'XAUT', 'ADA', 'DOGE', 'BNB', 'SUI', 'LINK'];
+const POPULAR_CRYPTO_SCRIPTS = ['BTC', 'ETH', 'SOL', 'XRP', 'XAUT', 'DOGE', 'BNB', 'SUI', 'LINK'];
+const NSE_POPULAR_SCRIPTS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'RELIANCE', 'HDFCBANK', 'SBIN'];
+
+const NSE_DEFAULT_SCRIPTS: Array<{ baseAsset: string; symbol: string; price: number; name: string }> = [
+  { baseAsset: 'NIFTY', symbol: 'NIFTY 50', price: 25700, name: 'NIFTY 50 Index' },
+  { baseAsset: 'BANKNIFTY', symbol: 'NIFTY BANK', price: 58000, name: 'Bank Nifty Index' },
+  { baseAsset: 'FINNIFTY', symbol: 'FINNIFTY', price: 26500, name: 'Nifty Financial Services' },
+  { baseAsset: 'MIDCPNIFTY', symbol: 'MIDCPNIFTY', price: 13200, name: 'Nifty Midcap Select' },
+  { baseAsset: 'NIFTYNXT50', symbol: 'NIFTYNXT50', price: 70000, name: 'Nifty Next 50 Index' },
+  { baseAsset: 'RELIANCE', symbol: 'RELIANCE', price: 1450, name: 'Reliance Industries Ltd' },
+  { baseAsset: 'HDFCBANK', symbol: 'HDFCBANK', price: 960, name: 'HDFC Bank Ltd' },
+  { baseAsset: 'ICICIBANK', symbol: 'ICICIBANK', price: 1350, name: 'ICICI Bank Ltd' },
+  { baseAsset: 'INFY', symbol: 'INFY', price: 1620, name: 'Infosys Ltd' },
+  { baseAsset: 'TCS', symbol: 'TCS', price: 3200, name: 'Tata Consultancy Services' },
+  { baseAsset: 'SBIN', symbol: 'SBIN', price: 820, name: 'State Bank of India' },
+  { baseAsset: 'BHARTIARTL', symbol: 'BHARTIARTL', price: 1900, name: 'Bharti Airtel Ltd' },
+  { baseAsset: 'ITC', symbol: 'ITC', price: 430, name: 'ITC Ltd' },
+  { baseAsset: 'TATAMOTORS', symbol: 'TATAMOTORS', price: 780, name: 'Tata Motors Ltd' },
+  { baseAsset: 'MARUTI', symbol: 'MARUTI', price: 12800, name: 'Maruti Suzuki India' },
+  { baseAsset: 'BAJFINANCE', symbol: 'BAJFINANCE', price: 9200, name: 'Bajaj Finance Ltd' },
+  { baseAsset: 'LT', symbol: 'LT', price: 3650, name: 'Larsen & Toubro Ltd' },
+];
+
+const NSE_KNOWN_SYMBOLS = new Set(NSE_DEFAULT_SCRIPTS.map((s) => s.baseAsset));
+
+function isNseProvider(provider?: string): boolean {
+  const p = (provider || '').toUpperCase();
+  return p === 'NSE' || p === 'FYERS';
+}
+
+function normalizeOptionUnderlying(raw: string): string {
+  let clean = (raw || '').trim().toUpperCase();
+  clean = clean.replace(/^(?:NSE:|BSE:|MCX:|FYERS:)(?:INDEX:|STOCK:|FUTURES:|SPOT:)?/i, '');
+  clean = clean.replace(/(?:-INDEX|-EQ)$/i, '');
+  clean = clean.replace(/^B-/, '').replace(/_?USDT$|_?USD$/i, '').replace(/_/g, '');
+  if (clean === 'NIFTY50' || clean === 'NIFTY 50' || clean === 'NIFTY 50 INDEX') return 'NIFTY';
+  if (clean === 'NIFTYBANK' || clean === 'NIFTY BANK') return 'BANKNIFTY';
+  if (clean === 'NIFTY FIN SERVICE' || clean === 'NIFTYFINSERVICE') return 'FINNIFTY';
+  if (clean === 'NIFTY MID SELECT' || clean === 'NIFTYMIDSELECT') return 'MIDCPNIFTY';
+  if (clean === 'NIFTY NEXT 50' || clean === 'NIFTYNEXT50') return 'NIFTYNXT50';
+  return clean;
+}
+
+function publishOptionTicker(symbol: string, price: number, timeMs = Date.now()): void {
+  if (!symbol || typeof price !== 'number' || !Number.isFinite(price) || price <= 0) return;
+  const store = useAppStore.getState();
+  const snap = {
+    instrumentId: symbol,
+    lastPrice: price,
+    changeAbs: 0,
+    changePercent: 0,
+    volume: 0,
+    isPartial: false,
+    updatedAtMs: timeMs,
+  };
+  store.setTickerSnapshot(symbol, snap);
+  store.setTickerSnapshot(`OPTION:${symbol}`, { ...snap, instrumentId: `OPTION:${symbol}` });
+  recordOptionStrikeMeta(symbol, 50, price);
+}
 
 function getStrikeInterval(spot: number, underlying: string, provider?: string): number {
-  const isBinance = (provider || '').toUpperCase() === 'BINANCE';
-  const und = underlying.toUpperCase().replace(/USDT|USD/g, '');
+  const provUpper = (provider || '').toUpperCase();
+  const isBinance = provUpper === 'BINANCE';
+  const und = normalizeOptionUnderlying(underlying);
+  if (isNseProvider(provUpper)) {
+    if (und === 'NIFTY' || und === 'FINNIFTY') return 50.0;
+    if (und === 'BANKNIFTY' || und === 'NIFTYNXT50') return 100.0;
+    if (und === 'MIDCPNIFTY') return 25.0;
+    if (spot >= 10000) return 100.0;
+    if (spot >= 5000) return 50.0;
+    if (spot >= 2000) return 20.0;
+    if (spot >= 1000) return 10.0;
+    if (spot >= 500) return 5.0;
+    if (spot >= 250) return 2.5;
+    return 1.0;
+  }
   if (isBinance) {
     if (und === 'BTC') return 1000.0;
     if (und === 'ETH') return 50.0;
@@ -125,8 +207,31 @@ function calculateBsPrice(
   };
 }
 
-export const OptionChainModal: React.FC = () => {
+export type GreekColumnKey = 'iv' | 'delta' | 'gamma' | 'theta' | 'vega';
+
+export interface GreekColumnConfig {
+  key: GreekColumnKey;
+  label: string;
+  symbol: string;
+  description: string;
+  color: string;
+}
+
+export const GREEK_COLUMNS: GreekColumnConfig[] = [
+  { key: 'iv', label: 'IV', symbol: '%', description: 'Implied Volatility', color: '#00e5ff' },
+  { key: 'delta', label: 'Delta', symbol: 'Δ', description: 'Sensitivity to $1 underlying price move', color: '#089981' },
+  { key: 'gamma', label: 'Gamma', symbol: 'Γ', description: 'Delta rate of change per $1 move', color: '#f59e0b' },
+  { key: 'theta', label: 'Theta', symbol: 'Θ', description: 'Daily time decay loss ($/day)', color: '#f23645' },
+  { key: 'vega', label: 'Vega', symbol: 'ν', description: 'Dollar change per 1% change in IV', color: '#818cf8' },
+];
+
+export interface OptionChainModalProps {
+  embedded?: boolean;
+}
+
+export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = false }) => {
   const isOptionChainOpen = useAppStore((s) => s.isOptionChainOpen);
+  const isModalActive = isOptionChainOpen || embedded;
   const closeOptionChain = useAppStore((s) => s.closeOptionChain);
   const optionChainUnderlying = useAppStore((s) => s.optionChainUnderlying);
   const setOptionChainUnderlying = useAppStore((s) => s.setOptionChainUnderlying);
@@ -134,11 +239,64 @@ export const OptionChainModal: React.FC = () => {
   const setOptionChainExpiry = useAppStore((s) => s.setOptionChainExpiry);
   const optionChainProvider = useAppStore((s) => s.optionChainProvider);
   const setOptionChainProvider = useAppStore((s) => s.setOptionChainProvider);
+  const addChartTab = useAppStore((s) => s.addChartTab);
   const placePaperOrder = useAppStore((s) => s.placePaperOrder);
   const paperDefaultQty = useAppStore((s) => s.paperDefaultQty);
   const instruments = useAppStore((s) => s.instruments);
-  const tickerSnapshots = useAppStore((s) => s.tickerSnapshots);
-  const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
+  const activeTickerSpotPrice = useAppStore((s) => {
+    if (!isOptionChainOpen && !embedded) return undefined;
+    const cleanUnd = normalizeOptionUnderlying(s.optionChainUnderlying);
+    const prov = s.optionChainProvider;
+    const nseSelected = isNseProvider(prov);
+    const match =
+      s.instruments.find((i) => {
+        const provUpper = i.dataProvider.toUpperCase();
+        const provMatch = nseSelected
+          ? provUpper === 'FYERS' || provUpper === 'NSE'
+          : !prov || provUpper === prov.toUpperCase();
+        return (
+          provMatch &&
+          (normalizeOptionUnderlying(i.baseCurrency || '') === cleanUnd ||
+            normalizeOptionUnderlying(i.symbol) === cleanUnd)
+        );
+      }) ||
+      (!nseSelected
+        ? s.instruments.find(
+            (i) =>
+              normalizeOptionUnderlying(i.baseCurrency || '') === cleanUnd ||
+              normalizeOptionUnderlying(i.symbol) === cleanUnd,
+          )
+        : undefined);
+    if (match) {
+      const p = s.tickerSnapshots[match.id]?.lastPrice ?? s.tickerSnapshots[match.symbol]?.lastPrice;
+      if (p) return p;
+    }
+    const fyersIdx = cleanUnd === 'NIFTY' ? 'NIFTY50' : cleanUnd === 'BANKNIFTY' ? 'NIFTYBANK' : cleanUnd;
+    const directKeys = nseSelected
+      ? [
+          `FYERS:INDEX:${fyersIdx}`,
+          `FYERS:STOCK:${cleanUnd}`,
+          `NSE:${cleanUnd}`,
+          cleanUnd,
+        ]
+      : [
+          `COINDCX:SPOT:${cleanUnd}USDT`,
+          `COINDCX:FUTURES:B-${cleanUnd}_USDT`,
+          `BINANCE:SPOT:${cleanUnd}USDT`,
+          `BINANCE:FUTURES:${cleanUnd}USDT`,
+          `${cleanUnd}USDT`,
+          `B-${cleanUnd}_USDT`,
+          cleanUnd,
+        ];
+    for (let i = 0; i < directKeys.length; i++) {
+      const p = s.tickerSnapshots[directKeys[i]]?.lastPrice;
+      if (p) return p;
+    }
+    if (s.selectedInstrumentId && normalizeOptionUnderlying(s.selectedInstrumentId) === cleanUnd) {
+      return s.tickerSnapshots[s.selectedInstrumentId]?.lastPrice;
+    }
+    return undefined;
+  });
   const appTheme = useAppStore((s) => s.appTheme);
   const isDark = appTheme !== 'light';
 
@@ -185,9 +343,82 @@ export const OptionChainModal: React.FC = () => {
 
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<OptionChainSnapshot | null>(null);
-  const [strikeRange, setStrikeRange] = useState<'10' | '20' | 'all'>('20');
-  const [showGreeks, setShowGreeks] = useState(true);
-  const [viewMode, setViewMode] = useState<'chain' | 'chart'>('chain');
+  const isNseMode = isNseProvider(optionChainProvider) || isNseProvider(data?.provider) || data?.quoteCurrency === 'INR';
+  const currencySymbol = isNseMode ? '₹' : '$';
+  const quoteCurrencyLabel = data?.quoteCurrency || (isNseMode ? 'INR' : 'USDT');
+  const [strikeRange, setStrikeRange] = useState<'10' | '20' | '50' | 'all'>('all');
+  const [visibleGreeks, setVisibleGreeks] = useState<Record<GreekColumnKey, boolean>>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const saved = localStorage.getItem('insiderview_option_visible_greeks');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          return {
+            iv: parsed.iv !== false,
+            delta: parsed.delta !== false,
+            gamma: parsed.gamma !== false,
+            theta: parsed.theta !== false,
+            vega: parsed.vega !== false,
+          };
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return { iv: true, delta: true, gamma: true, theta: true, vega: true };
+  });
+  const [greeksDropdownOpen, setGreeksDropdownOpen] = useState(false);
+  const greeksDropdownRef = useRef<HTMLDivElement>(null);
+
+  const activeGreeksCount = useMemo(() => {
+    return GREEK_COLUMNS.filter((g) => visibleGreeks[g.key]).length;
+  }, [visibleGreeks]);
+
+  const showGreeks = activeGreeksCount > 0;
+
+  const handleToggleGreek = useCallback((key: GreekColumnKey) => {
+    setVisibleGreeks((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      try {
+        localStorage.setItem('insiderview_option_visible_greeks', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleAllGreeks = useCallback((enable: boolean) => {
+    const next: Record<GreekColumnKey, boolean> = {
+      iv: enable,
+      delta: enable,
+      gamma: enable,
+      theta: enable,
+      vega: enable,
+    };
+    setVisibleGreeks(next);
+    try {
+      localStorage.setItem('insiderview_option_visible_greeks', JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!greeksDropdownOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (greeksDropdownRef.current && !greeksDropdownRef.current.contains(e.target as Node)) {
+        setGreeksDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [greeksDropdownOpen]);
+
+  const callPutColSpan = 4 + activeGreeksCount;
+  const totalTableColSpan = 9 + 2 * activeGreeksCount;
+
+  const [viewMode, setViewMode] = useState<'chain' | 'chart' | 'pcr' | 'premium'>('chain');
   const [chartMetric, setChartMetric] = useState<'oi' | 'oiChange'>('oi');
   const [hoveredChartStrike, setHoveredChartStrike] = useState<number | null>(null);
   const [tradeToast, setTradeToast] = useState<string | null>(null);
@@ -207,10 +438,28 @@ export const OptionChainModal: React.FC = () => {
     theta?: number;
     vega?: number;
   } | null>(null);
-  const [orderQty, setOrderQty] = useState<number>(paperDefaultQty || 0.1);
+  const [orderQty, setOrderQty] = useState<number>(1);
   const [orderPrice, setOrderPrice] = useState<number>(0);
   const [orderType, setOrderType] = useState<'LIMIT' | 'MARKET'>('LIMIT');
   const [isOrderPanelOpen, setIsOrderPanelOpen] = useState(true);
+
+  const lotMeta = useMemo(() => {
+    return resolveOptionLotMeta({
+      underlying: optionChainUnderlying,
+      provider: data?.provider || optionChainProvider,
+      contractSymbol: selectedContract?.symbol,
+      backendMultiplier: isNseMode ? data?.contractMultiplier : undefined,
+    });
+  }, [optionChainUnderlying, data?.provider, data?.contractMultiplier, optionChainProvider, selectedContract?.symbol, isNseMode]);
+
+  useEffect(() => {
+    setOrderQty((prev) => {
+      if (lotMeta.isIntegerLots) {
+        return prev >= 1 ? Math.round(prev) : lotMeta.defaultLots;
+      }
+      return prev > 0 ? prev : lotMeta.defaultLots;
+    });
+  }, [optionChainUnderlying, optionChainProvider, lotMeta.isIntegerLots, lotMeta.defaultLots]);
 
   // Fullscreen State (can initialize from URL param ?fullscreen=1)
   const [isFullscreen, setIsFullscreen] = useState(() => {
@@ -226,26 +475,96 @@ export const OptionChainModal: React.FC = () => {
   });
 
   const handleOpenNewTab = useCallback(() => {
-    try {
-      const currentUrl = new URL(window.location.href);
-      currentUrl.searchParams.set('openOptionChain', '1');
-      currentUrl.searchParams.set('view', 'option-chain');
-      currentUrl.searchParams.set('underlying', optionChainUnderlying);
-      currentUrl.searchParams.set('provider', optionChainProvider);
-      currentUrl.searchParams.set('fullscreen', '1');
-      window.open(currentUrl.toString(), '_blank', 'width=1440,height=900,menubar=no,toolbar=no,location=no,status=no');
-    } catch (err) {
-      console.warn('Failed to open new tab/window for Option Chain:', err);
+    const state = useAppStore.getState();
+    const activeTab = state.chartTabs.find((t) => t.id === state.activeTabId);
+    const isCurrentTabOption = activeTab?.tabType === 'option-chain';
+
+    if (isCurrentTabOption) {
+      // If already a top tab, pop out into a separate window
+      const popoutPayload = {
+        symbol: optionChainUnderlying,
+        tabType: 'option-chain',
+        optionChainUnderlying: optionChainUnderlying,
+        optionChainProvider: optionChainProvider,
+      };
+      if (window.insiderview?.windowControls?.popoutTab) {
+        void window.insiderview.windowControls.popoutTab(popoutPayload);
+      } else {
+        const q = new URLSearchParams();
+        q.set('view', 'option-chain');
+        q.set('underlying', optionChainUnderlying);
+        q.set('provider', optionChainProvider);
+        q.set('popout', '1');
+        window.open(`/?${q.toString()}`, '_blank', 'width=1280,height=800');
+      }
+    } else {
+      // Open as tab in top bar and switch to chart tab view
+      state.openOptionChainTab(optionChainUnderlying, optionChainProvider);
+      state.setActiveWorkspace('chart');
     }
   }, [optionChainUnderlying, optionChainProvider]);
 
+  const handleSelectUnderlying = useCallback(
+    (coin: string, newProvider?: string) => {
+      const clean = normalizeOptionUnderlying(coin);
+      setOptionChainUnderlying(clean);
+      if (newProvider) {
+        setOptionChainProvider(newProvider);
+      }
+      if (embedded) {
+        useAppStore.getState().updateActiveTabInfo({
+          title: `Option Chain · ${clean}`,
+          symbol: clean,
+          optionChainUnderlying: clean,
+          optionChainProvider: newProvider || optionChainProvider,
+        });
+      }
+    },
+    [embedded, optionChainProvider, setOptionChainUnderlying, setOptionChainProvider],
+  );
+
+  const handleSwitchProvider = useCallback(
+    (targetProvider: 'DERIBIT' | 'COINDCX' | 'NSE') => {
+      const targetIsNse = isNseProvider(targetProvider);
+      const currentClean = normalizeOptionUnderlying(optionChainUnderlying);
+      setData(null);
+      setSelectedContract(null);
+      setOptionChainExpiry('');
+      if (targetIsNse) {
+        setOrderQty((prev) => (prev < 1 ? 1 : prev));
+        if (!isNseProvider(optionChainProvider) && !NSE_KNOWN_SYMBOLS.has(currentClean)) {
+          handleSelectUnderlying('NIFTY', targetProvider);
+          return;
+        }
+        setOptionChainProvider(targetProvider);
+      } else {
+        if (isNseProvider(optionChainProvider) || NSE_KNOWN_SYMBOLS.has(currentClean)) {
+          handleSelectUnderlying('BTC', targetProvider);
+          return;
+        }
+        setOptionChainProvider(targetProvider);
+      }
+    },
+    [optionChainUnderlying, optionChainProvider, handleSelectUnderlying, setOptionChainProvider, setOptionChainExpiry],
+  );
+
   // Escape key handler: exit fullscreen first, or close modal if not in fullscreen
   useEffect(() => {
-    if (!isOptionChainOpen) return;
+    if (!isOptionChainOpen && !embedded) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (isFullscreen) {
           setIsFullscreen(false);
+        } else if (embedded) {
+          const state = useAppStore.getState();
+          const activeTab = state.chartTabs.find((t) => t.id === state.activeTabId);
+          if (activeTab?.tabType === 'option-chain') {
+            state.closeChartTab(activeTab.id);
+          } else if (state.activeWorkspace === 'options') {
+            state.setActiveWorkspace('chart');
+          } else {
+            state.closeChartTab(state.activeTabId);
+          }
         } else {
           closeOptionChain();
         }
@@ -253,7 +572,7 @@ export const OptionChainModal: React.FC = () => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOptionChainOpen, isFullscreen, closeOptionChain]);
+  }, [isOptionChainOpen, embedded, isFullscreen, closeOptionChain]);
 
   // Symbol Search State
   const [searchQuery, setSearchQuery] = useState('');
@@ -271,10 +590,49 @@ export const OptionChainModal: React.FC = () => {
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [isSearchOpen]);
 
-  // Available crypto list
+  // Available scripts list (Crypto or NSE India depending on selected provider)
   const availableCryptoList = useMemo(() => {
+    if (!isModalActive) return [];
+    const tickerSnapshots = useAppStore.getState().tickerSnapshots;
     const list: Array<{ baseAsset: string; symbol: string; provider: string; price: number; name: string }> = [];
     const seen = new Set<string>();
+
+    if (isNseProvider(optionChainProvider)) {
+      for (const inst of instruments) {
+        const provUpper = inst.dataProvider.toUpperCase();
+        const idAndSym = `${inst.id} ${inst.symbol} ${inst.providerSymbol || ''}`.toUpperCase();
+        const isIndianFeed = provUpper === 'FYERS' || provUpper === 'NSE' || idAndSym.includes('NSE:');
+        const isBse = idAndSym.includes('BSE:') || idAndSym.includes('SENSEX') || idAndSym.includes('BANKEX');
+        if (!isIndianFeed || isBse) continue;
+        const base = normalizeOptionUnderlying(inst.symbol);
+        if (!base || base === 'SENSEX' || base === 'BANKEX') continue;
+        if (!seen.has(base)) {
+          seen.add(base);
+          const snap = tickerSnapshots[inst.id] || tickerSnapshots[inst.symbol];
+          const preset = NSE_DEFAULT_SCRIPTS.find((s) => s.baseAsset === base);
+          list.push({
+            baseAsset: base,
+            symbol: inst.symbol,
+            provider: 'NSE',
+            price: snap?.lastPrice || preset?.price || 1000,
+            name: inst.displayName || preset?.name || base,
+          });
+        }
+      }
+      for (const item of NSE_DEFAULT_SCRIPTS) {
+        if (!seen.has(item.baseAsset)) {
+          seen.add(item.baseAsset);
+          list.push({
+            baseAsset: item.baseAsset,
+            symbol: item.symbol,
+            provider: 'NSE',
+            price: item.price,
+            name: item.name,
+          });
+        }
+      }
+      return list;
+    }
 
     for (const inst of instruments) {
       if (inst.assetCategory === 'CRYPTO' || inst.dataProvider === 'COINDCX' || inst.dataProvider === 'BINANCE') {
@@ -294,26 +652,30 @@ export const OptionChainModal: React.FC = () => {
       }
     }
 
-    for (const p of POPULAR_CRYPTO_SCRIPTS) {
+    const allowedForProv = (optionChainProvider === 'COINDCX' || optionChainProvider === 'DELTA')
+      ? ['BTC', 'ETH', 'XAUT', 'SOL']
+      : POPULAR_CRYPTO_SCRIPTS;
+
+    for (const p of allowedForProv) {
       if (!list.some((i) => i.baseAsset === p)) {
         list.push({
           baseAsset: p,
           symbol: `${p}USDT`,
           provider: optionChainProvider,
-          price: p === 'BTC' ? 64665 : p === 'ETH' ? 1812 : p === 'SOL' ? 74.8 : p === 'ADA' ? 0.76 : 10,
+          price: p === 'BTC' ? 64665 : p === 'ETH' ? 1812 : p === 'SOL' ? 74.8 : p === 'XAUT' ? 2650 : 10,
           name: `${p}/USDT`,
         });
       }
     }
 
     return list;
-  }, [instruments, tickerSnapshots, optionChainProvider]);
+  }, [instruments, isModalActive, isSearchOpen, optionChainProvider]);
 
   const filteredSymbols = useMemo(() => {
     const q = searchQuery.trim().toUpperCase();
     if (!q) return availableCryptoList.slice(0, 15);
     return availableCryptoList.filter(
-      (item) => item.baseAsset.includes(q) || item.symbol.includes(q) || item.name.toUpperCase().includes(q)
+      (item) => item.baseAsset.includes(q) || item.symbol.toUpperCase().includes(q) || item.name.toUpperCase().includes(q)
     ).slice(0, 15);
   }, [availableCryptoList, searchQuery]);
 
@@ -322,13 +684,28 @@ export const OptionChainModal: React.FC = () => {
 
   // Subscribe to live WebSocket feed for the active option underlying
   useEffect(() => {
-    if (!isOptionChainOpen) return;
-    const cleanUnd = optionChainUnderlying.toUpperCase().replace(/USDT|USD/g, '');
-    const symbolToSub = optionChainProvider === 'COINDCX' ? `B-${cleanUnd}_USDT` : `${cleanUnd}USDT`;
+    if (!isModalActive) return;
+    const cleanUnd = normalizeOptionUnderlying(optionChainUnderlying);
+    const nseSelected = isNseProvider(optionChainProvider);
+    const matchedIndianInst = nseSelected
+      ? instruments.find((i) => {
+          const p = i.dataProvider.toUpperCase();
+          return (p === 'FYERS' || p === 'NSE') && normalizeOptionUnderlying(i.symbol) === cleanUnd;
+        })
+      : undefined;
+    const symbolToSub = nseSelected
+      ? (matchedIndianInst?.symbol || '')
+      : optionChainProvider === 'COINDCX'
+      ? `B-${cleanUnd}_USDT`
+      : `${cleanUnd}USDT`;
 
     // Proactively subscribe to real-time WebSocket channel if available
-    if (window.insiderview?.stream?.subscribe) {
-      window.insiderview.stream.subscribe({ symbol: symbolToSub, timeframe: '1m' });
+    if (symbolToSub && window.insiderview?.stream?.subscribe) {
+      window.insiderview.stream.subscribe({ symbol: symbolToSub, timeframe: '1m' }).then((subRes) => {
+        if (subRes?.streamState && typeof subRes.streamState === 'string') {
+          useAppStore.getState().setStreamStatus(subRes.streamState as never, (subRes.channelName as string) || symbolToSub, null);
+        }
+      }).catch(() => {});
     }
 
     const streamApi = window.insiderview?.stream;
@@ -339,8 +716,8 @@ export const OptionChainModal: React.FC = () => {
         const payload = event.payload;
         const candle = payload?.candle as { close?: number } | undefined;
         if (candle && typeof candle.close === 'number' && Number.isFinite(candle.close) && candle.close > 0) {
-          const evSym = String(payload?.symbol || payload?.instrumentId || '').toUpperCase().replace(/^B-/, '').replace(/USDT|USD|_/g, '');
-          if (evSym === cleanUnd || evSym.startsWith(cleanUnd)) {
+          const evSym = normalizeOptionUnderlying(String(payload?.symbol || payload?.instrumentId || ''));
+          if (evSym === cleanUnd || (!nseSelected && evSym.startsWith(cleanUnd))) {
             setStreamSpotPrice(candle.close);
           }
         }
@@ -348,8 +725,8 @@ export const OptionChainModal: React.FC = () => {
         const payload = event.payload;
         const price = payload?.price;
         if (typeof price === 'number' && Number.isFinite(price) && price > 0) {
-          const evSym = String(payload?.symbol || payload?.instrumentId || '').toUpperCase().replace(/^B-/, '').replace(/USDT|USD|_/g, '');
-          if (evSym === cleanUnd || evSym.startsWith(cleanUnd)) {
+          const evSym = normalizeOptionUnderlying(String(payload?.symbol || payload?.instrumentId || ''));
+          if (evSym === cleanUnd || (!nseSelected && evSym.startsWith(cleanUnd))) {
             setStreamSpotPrice(price);
           }
         }
@@ -359,51 +736,10 @@ export const OptionChainModal: React.FC = () => {
     return () => {
       unsubscribe?.();
     };
-  }, [isOptionChainOpen, optionChainUnderlying, optionChainProvider]);
+  }, [isModalActive, optionChainUnderlying, optionChainProvider, instruments]);
 
   // Current Live Spot Price from Ticker Snapshots / WebSocket Real-Time Feed
-  const currentLivePrice = useMemo(() => {
-    if (streamSpotPrice && streamSpotPrice > 0) {
-      return streamSpotPrice;
-    }
-
-    const cleanUnd = optionChainUnderlying.toUpperCase().replace(/USDT|USD/g, '');
-    const match = instruments.find((i) => {
-      const provMatch = !optionChainProvider || i.dataProvider.toUpperCase() === optionChainProvider.toUpperCase();
-      const baseMatch = i.baseCurrency?.toUpperCase().replace(/USDT|USD/g, '') === cleanUnd;
-      const symClean = i.symbol.toUpperCase().replace(/^B-/, '').replace(/USDT|USD|_/g, '');
-      return provMatch && (baseMatch || symClean === cleanUnd);
-    }) || instruments.find((i) => {
-      const baseMatch = i.baseCurrency?.toUpperCase().replace(/USDT|USD/g, '') === cleanUnd;
-      const symClean = i.symbol.toUpperCase().replace(/^B-/, '').replace(/USDT|USD|_/g, '');
-      return baseMatch || symClean === cleanUnd;
-    });
-
-    if (match) {
-      if (tickerSnapshots[match.id]?.lastPrice) return tickerSnapshots[match.id].lastPrice;
-      if (tickerSnapshots[match.symbol]?.lastPrice) return tickerSnapshots[match.symbol].lastPrice;
-    }
-
-    // Direct key matches in ticker snapshots
-    const directKeys = [
-      `COINDCX:SPOT:${cleanUnd}USDT`,
-      `COINDCX:FUTURES:B-${cleanUnd}_USDT`,
-      `BINANCE:SPOT:${cleanUnd}USDT`,
-      `BINANCE:FUTURES:${cleanUnd}USDT`,
-      `${cleanUnd}USDT`,
-      `B-${cleanUnd}_USDT`,
-      cleanUnd,
-    ];
-    for (const k of directKeys) {
-      if (tickerSnapshots[k]?.lastPrice) return tickerSnapshots[k].lastPrice;
-    }
-
-    if (selectedInstrumentId && selectedInstrumentId.toUpperCase().includes(cleanUnd)) {
-      if (tickerSnapshots[selectedInstrumentId]?.lastPrice) return tickerSnapshots[selectedInstrumentId].lastPrice;
-    }
-
-    return undefined;
-  }, [instruments, optionChainUnderlying, optionChainProvider, selectedInstrumentId, tickerSnapshots, streamSpotPrice]);
+  const currentLivePrice = streamSpotPrice && streamSpotPrice > 0 ? streamSpotPrice : activeTickerSpotPrice;
 
   const currentLivePriceRef = useRef<number | undefined>(undefined);
   currentLivePriceRef.current = currentLivePrice;
@@ -413,24 +749,26 @@ export const OptionChainModal: React.FC = () => {
     if (!liveSpot || liveSpot <= 0) return baseSnapshot;
     if (baseSnapshot.status === 'UNAVAILABLE') return baseSnapshot;
 
+    const snapshotIsNse = isNseProvider(baseSnapshot.provider) || baseSnapshot.quoteCurrency === 'INR';
+    let sourceStrikes = baseSnapshot.strikes || [];
+    if (snapshotIsNse) {
+      // Never synthesize NSE options or mutate exchange-quoted premiums/Greeks when spot has not moved.
+      if (sourceStrikes.length === 0) return baseSnapshot;
+      if (!baseSnapshot.spotPrice || Math.abs(liveSpot - baseSnapshot.spotPrice) < 1e-6) {
+        return baseSnapshot;
+      }
+    }
+
     const interval = getStrikeInterval(liveSpot, baseSnapshot.underlying, baseSnapshot.provider);
     const atmStrike = Math.round(liveSpot / interval) * interval;
     const precision = interval < 0.01 ? 4 : interval < 0.1 ? 3 : interval < 1.0 ? 2 : 0;
     const cleanAtm = Number(atmStrike.toFixed(precision));
     const dte = baseSnapshot.dte || 1.0;
 
-    // Check tick direction
-    if (prevSpotRef.current !== null) {
-      if (liveSpot > prevSpotRef.current) setLastTickDirection('up');
-      else if (liveSpot < prevSpotRef.current) setLastTickDirection('down');
-    }
-    prevSpotRef.current = liveSpot;
-
     const dSpot = liveSpot - (baseSnapshot.spotPrice || liveSpot);
-    const cleanUnd = (baseSnapshot.underlying || 'BTC').toUpperCase().replace(/USDT|USD/g, '');
+    const cleanUnd = normalizeOptionUnderlying(baseSnapshot.underlying || 'BTC');
     const isBinance = (baseSnapshot.provider || '').toUpperCase() === 'BINANCE';
 
-    let sourceStrikes = baseSnapshot.strikes || [];
     if (sourceStrikes.length === 0) {
       if (baseSnapshot.dataProvenance === 'UNAVAILABLE') {
         return baseSnapshot;
@@ -581,13 +919,23 @@ export const OptionChainModal: React.FC = () => {
       };
     });
 
-    return {
+    for (const r of updatedStrikes) {
+      if (r.call?.symbol && r.call.ltp > 0) {
+        recordOptionStrikeMeta(r.call.symbol, r.call.iv || 50, r.call.ltp);
+      }
+      if (r.put?.symbol && r.put.ltp > 0) {
+        recordOptionStrikeMeta(r.put.symbol, r.put.iv || 50, r.put.ltp);
+      }
+    }
+
+    const finalSnapshot: OptionChainSnapshot = {
       ...baseSnapshot,
       spotPrice: liveSpot,
       maxPainStrike: baseSnapshot.maxPainStrike ?? closestStrike,
       strikes: updatedStrikes,
       updatedAtMs: Date.now(),
     };
+    return finalSnapshot;
   }, []);
 
   // Fetch option chain from backend / IPC with DEF-OI-03 race protection and cancellation
@@ -600,6 +948,55 @@ export const OptionChainModal: React.FC = () => {
       isMountedRef.current = false;
     };
   }, []);
+
+  const lastLoadedExpiryRef = useRef<string | null>(null);
+  const prevUnderlyingRef = useRef<string | null>(null);
+  const prevProviderRef = useRef<string | null>(null);
+  const isInitialOpenRef = useRef<boolean>(true);
+
+  const atmRowRef = useRef<HTMLTableRowElement | null>(null);
+  const tableContainerRef = useRef<HTMLDivElement | null>(null);
+  const hasAutoCenteredRef = useRef<boolean>(false);
+  const userManuallySelectedStrikeRef = useRef<boolean>(false);
+
+  const scrollToAtm = useCallback(() => {
+    userManuallySelectedStrikeRef.current = false;
+    if (data?.strikes?.length) {
+      const atmRow = data.strikes.find((s) => s.isAtm) || data.strikes[Math.floor(data.strikes.length / 2)];
+      if (atmRow) {
+        setSelectedContract({
+          symbol: atmRow.call.symbol,
+          strike: atmRow.strike,
+          side: 'BUY',
+          type: 'CALL',
+          price: atmRow.call.ltp,
+          iv: atmRow.call.iv,
+          delta: atmRow.call.delta,
+          gamma: atmRow.call.gamma,
+          theta: atmRow.call.theta,
+          vega: atmRow.call.vega,
+        });
+        setOrderPrice(atmRow.call.ltp);
+        publishOptionTicker(atmRow.call.symbol, atmRow.call.ltp);
+      }
+    }
+    if (atmRowRef.current && tableContainerRef.current) {
+      const container = tableContainerRef.current;
+      const row = atmRowRef.current;
+      const rowTop = row.offsetTop;
+      const rowHeight = row.offsetHeight;
+      const containerHeight = container.clientHeight;
+      const targetScrollTop = Math.max(0, rowTop - containerHeight / 2 + rowHeight / 2);
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({
+          top: targetScrollTop,
+          behavior: 'smooth',
+        });
+      } else {
+        container.scrollTop = targetScrollTop;
+      }
+    }
+  }, [data?.strikes]);
 
   const loadChain = useCallback(async (isBackground = false) => {
     const reqId = ++modalReqIdRef.current;
@@ -625,8 +1022,8 @@ export const OptionChainModal: React.FC = () => {
       }
 
       // DEF-OI-02: Validate underlying identity before committing state
-      const cleanTarget = targetUnderlying.toUpperCase().replace(/USDT|USD/g, '');
-      const cleanRes = (res.underlying || '').toUpperCase().replace(/USDT|USD/g, '');
+      const cleanTarget = normalizeOptionUnderlying(targetUnderlying);
+      const cleanRes = normalizeOptionUnderlying(res.underlying || '');
       if (res.status !== 'UNAVAILABLE' && cleanRes && cleanRes !== cleanTarget) {
         console.warn(`[DEF-OI-02] Modal option chain mismatch rejected: expected ${cleanTarget}, got ${res.underlying}`);
         return;
@@ -635,7 +1032,9 @@ export const OptionChainModal: React.FC = () => {
       const effectiveSpot = spotToUse && spotToUse > 0 ? spotToUse : res.spotPrice;
       const finalData = recalculateChainWithLiveSpot(res, effectiveSpot);
 
+      lastLoadedExpiryRef.current = res.selectedExpiry || targetExpiry || null;
       setData(finalData);
+
       if (!optionChainExpiry && res.selectedExpiry) {
         setOptionChainExpiry(res.selectedExpiry);
       }
@@ -651,46 +1050,88 @@ export const OptionChainModal: React.FC = () => {
 
   // Initial load and underlying tab change: immediately clear prior underlying's data
   useEffect(() => {
-    if (isOptionChainOpen) {
+    if (!isModalActive) {
+      isInitialOpenRef.current = true;
+      return;
+    }
+
+    const underlyingChanged = prevUnderlyingRef.current !== optionChainUnderlying;
+    const providerChanged = prevProviderRef.current !== optionChainProvider;
+    prevUnderlyingRef.current = optionChainUnderlying;
+    prevProviderRef.current = optionChainProvider;
+
+    // DEF-OI-01: When underlying or provider changes, immediately clear old data
+    if (underlyingChanged || providerChanged) {
+      isInitialOpenRef.current = false;
       setData(null);
       setSelectedContract(null);
+      lastLoadedExpiryRef.current = null;
+      void loadChain(false);
+      return;
+    }
+
+    // Expiry change from user interaction (different from what's already loaded)
+    if (optionChainExpiry && optionChainExpiry !== lastLoadedExpiryRef.current) {
+      lastLoadedExpiryRef.current = optionChainExpiry;
+      void loadChain(false);
+      return;
+    }
+
+    // Initial open when modal becomes visible
+    if (isInitialOpenRef.current) {
+      isInitialOpenRef.current = false;
       void loadChain(false);
     }
-  }, [isOptionChainOpen, optionChainUnderlying, optionChainExpiry, optionChainProvider]);
+  }, [isModalActive, optionChainUnderlying, optionChainExpiry, optionChainProvider, loadChain]);
 
-  // Continuous background synchronization (1000ms loop without restarting on ticks)
+  // Continuous background synchronization (2000ms for live FYERS NSE / 1000ms for crypto / 5000ms NSE public fallback)
+  const loadChainRef = useRef(loadChain);
+  loadChainRef.current = loadChain;
+  const isFyersLiveSource = data?.source === 'FYERS_V3_OPTIONS_API';
+
   useEffect(() => {
-    if (!isOptionChainOpen) return;
+    if (!isModalActive) return;
     let active = true;
+    const pollIntervalMs = isNseProvider(optionChainProvider)
+      ? (isFyersLiveSource ? 2000 : 5000)
+      : 1000;
     const intervalId = setInterval(() => {
       if (active) {
-        void loadChain(true);
+        void loadChainRef.current(true);
       }
-    }, 1000);
+    }, pollIntervalMs);
     return () => {
       active = false;
       clearInterval(intervalId);
     };
-  }, [isOptionChainOpen, loadChain]);
+  }, [isModalActive, optionChainProvider, isFyersLiveSource]);
 
   // SUB-SECOND LIVE WEBSOCKET TICK REACTION:
   // When live price moves on chart or ticker stream, recompute the chain IMMEDIATELY (0ms latency!)
   useEffect(() => {
     if (currentLivePrice && currentLivePrice > 0) {
+      if (prevSpotRef.current !== null) {
+        if (currentLivePrice > prevSpotRef.current) setLastTickDirection('up');
+        else if (currentLivePrice < prevSpotRef.current) setLastTickDirection('down');
+      }
+      prevSpotRef.current = currentLivePrice;
       setData((prev) => (prev ? recalculateChainWithLiveSpot(prev, currentLivePrice) : prev));
     }
   }, [currentLivePrice, recalculateChainWithLiveSpot]);
 
   // CONTINUOUS LIVE PULSE / TICK HEARTBEAT:
-  // Keeps prices dynamically ticking and responsive even between distant exchange updates
+  // Keeps synthetic/crypto prices responsive between distant updates while leaving genuine exchange feeds untouched
   useEffect(() => {
-    if (!isOptionChainOpen) return;
+    if (!isModalActive) return;
     const isTest = typeof process !== 'undefined' && (process.env?.NODE_ENV === 'test' || Boolean(process.env?.VITEST));
     if (isTest) return;
 
     const timer = setInterval(() => {
       setData((prev) => {
         if (!prev) return prev;
+        if (isNseProvider(prev.provider) || prev.dataProvenance === 'EXCHANGE_REAL' || prev.status === 'UNAVAILABLE' || prev.status === 'STALE') {
+          return prev;
+        }
         const currentSpot = prev.spotPrice;
         if (!currentSpot || currentSpot <= 0) return prev;
 
@@ -703,12 +1144,12 @@ export const OptionChainModal: React.FC = () => {
     }, 1200);
 
     return () => clearInterval(timer);
-  }, [isOptionChainOpen, recalculateChainWithLiveSpot]);
+  }, [isModalActive, recalculateChainWithLiveSpot]);
 
   const filteredStrikes = useMemo(() => {
     if (!data?.strikes) return [];
     if (strikeRange === 'all') return data.strikes;
-    const count = strikeRange === '10' ? 10 : 20;
+    const count = strikeRange === '10' ? 10 : strikeRange === '20' ? 20 : 50;
     const atmIdx = data.strikes.findIndex((s) => s.isAtm);
     if (atmIdx === -1) return data.strikes.slice(0, count);
     const half = Math.floor(count / 2);
@@ -795,27 +1236,144 @@ export const OptionChainModal: React.FC = () => {
     return Number((((data?.totalCallOi ?? 0) / total) * 100).toFixed(1));
   }, [data?.totalCallOi, data?.totalPutOi]);
 
-  // Default selected contract to ATM Call when strikes load
+  const selectedContractRef = useRef(selectedContract);
+  selectedContractRef.current = selectedContract;
+  const hasInitializedContractRef = useRef(false);
+
+  // Default selected contract to ATM Call when strikes load or when underlying/expiry changes
   useEffect(() => {
-    if (data?.strikes?.length && !selectedContract) {
-      const atmRow = data.strikes.find((s) => s.isAtm) || data.strikes[Math.floor(data.strikes.length / 2)];
-      if (atmRow) {
-        setSelectedContract({
-          symbol: atmRow.call.symbol,
-          strike: atmRow.strike,
-          side: 'BUY',
-          type: 'CALL',
-          price: atmRow.call.ltp,
-          iv: atmRow.call.iv,
-          delta: atmRow.call.delta,
-          gamma: atmRow.call.gamma,
-          theta: atmRow.call.theta,
-          vega: atmRow.call.vega,
-        });
-        setOrderPrice(atmRow.call.ltp);
-      }
+    if (!data?.strikes?.length) return;
+    const atmRow = data.strikes.find((s) => s.isAtm) || data.strikes[Math.floor(data.strikes.length / 2)];
+    if (!atmRow) return;
+
+    const current = selectedContractRef.current;
+    if (current && current.strike === atmRow.strike) {
+      return;
     }
-  }, [data?.strikes, selectedContract]);
+
+    const currentExists = current && data.strikes.some((s) => s.strike === current.strike);
+
+    if (!current || !currentExists || !hasInitializedContractRef.current || !userManuallySelectedStrikeRef.current) {
+      hasInitializedContractRef.current = true;
+      setSelectedContract({
+        symbol: atmRow.call.symbol,
+        strike: atmRow.strike,
+        side: 'BUY',
+        type: 'CALL',
+        price: atmRow.call.ltp,
+        iv: atmRow.call.iv,
+        delta: atmRow.call.delta,
+        gamma: atmRow.call.gamma,
+        theta: atmRow.call.theta,
+        vega: atmRow.call.vega,
+      });
+      setOrderPrice(atmRow.call.ltp);
+    }
+  }, [data?.strikes, data?.selectedExpiry, optionChainUnderlying]);
+
+  // Reset initialization flag when underlying or expiry changes
+  useEffect(() => {
+    hasInitializedContractRef.current = false;
+  }, [optionChainUnderlying, optionChainExpiry]);
+
+  // Auto-center table on ATM strike when strikes load or underlying/expiry changes
+  useEffect(() => {
+    if (data?.strikes?.length && !hasAutoCenteredRef.current) {
+      hasAutoCenteredRef.current = true;
+      const timer = setTimeout(() => {
+        scrollToAtm();
+      }, 100);
+      return () => clearTimeout(timer);
+    }
+  }, [data?.strikes, scrollToAtm]);
+
+  // Reset auto-center flag when underlying, expiry, or strike range changes
+  useEffect(() => {
+    hasAutoCenteredRef.current = false;
+  }, [optionChainUnderlying, optionChainExpiry, strikeRange]);
+
+  // Keep selected contract price synchronized with live ticking strikes and update ticker snapshots
+  useEffect(() => {
+    if (!selectedContract || !data?.strikes?.length) return;
+    const matchRow = data.strikes.find((s) => s.strike === selectedContract.strike);
+    if (!matchRow) return;
+    const q = selectedContract.type === 'CALL' ? matchRow.call : matchRow.put;
+    if (q && q.ltp && q.ltp !== selectedContract.price) {
+      setSelectedContract((prev) => (prev ? {
+        ...prev,
+        price: q.ltp,
+        iv: q.iv ?? prev.iv,
+        delta: q.delta ?? prev.delta,
+        gamma: q.gamma ?? prev.gamma,
+        theta: q.theta ?? prev.theta,
+        vega: q.vega ?? prev.vega,
+      } : null));
+      publishOptionTicker(selectedContract.symbol, q.ltp);
+    }
+  }, [data?.strikes, selectedContract?.symbol, selectedContract?.strike, selectedContract?.type, selectedContract?.price]);
+
+  const buildOrderOptionMeta = (
+    contractSym: string,
+    contractPrice: number,
+    strikeVal: number,
+    optType: 'CALL' | 'PUT',
+    iv?: number,
+    delta?: number,
+    gamma?: number,
+    theta?: number,
+    vega?: number
+  ) => {
+    const activeProvider = data?.provider || optionChainProvider;
+    const isIndianOpt = isNseProvider(activeProvider) || isIndianOptionUnderlying(optionChainUnderlying);
+    const activeExpiryCode = data?.selectedExpiry || optionChainExpiry;
+    const expMeta = data?.availableExpiriesMeta?.find(
+      (e) => e.code === activeExpiryCode || e.formatted === activeExpiryCode || e.code === optionChainExpiry
+    );
+    const expiryMs = parseOptionExpiryTimestampMs(
+      expMeta?.formatted || activeExpiryCode || optionChainExpiry,
+      {
+        isIndian: isIndianOpt,
+        fallbackDteDays: expMeta?.dte ?? data?.dte,
+      }
+    );
+    const activeSpot = data?.spotPrice && data.spotPrice > 0
+      ? data.spotPrice
+      : (currentLivePriceRef.current && currentLivePriceRef.current > 0 ? currentLivePriceRef.current : undefined);
+
+    const activeProviderUpper = (activeProvider || '').trim().toUpperCase();
+    const resolvedExchange = isIndianOpt
+      ? 'INDIAN_MARKET'
+      : activeProviderUpper === 'COINDCX' || activeProviderUpper === 'DELTA' || activeProviderUpper === 'DELTA_INDIA'
+      ? 'COINDCX'
+      : activeProviderUpper === 'BINANCE'
+      ? 'BINANCE_OPTIONS'
+      : 'DERIBIT';
+
+    return {
+      isIndianOpt,
+      activeProvider,
+      currency: isIndianOpt ? 'INR' : 'USD',
+      exchange: resolvedExchange,
+      displaySymbol: `${normalizeOptionUnderlyingKey(optionChainUnderlying) || optionChainUnderlying} ${strikeVal} ${optType === 'CALL' ? 'CE' : 'PE'}`,
+      optionDetails: {
+        strike: strikeVal,
+        optionType: optType,
+        expiryMs,
+        iv: iv ?? 50,
+        delta: delta ?? (optType === 'CALL' ? 0.5 : -0.5),
+        gamma,
+        theta,
+        vega,
+        underlyingSymbol: optionChainUnderlying,
+        contractSymbol: contractSym,
+        riskFreeRate: isIndianOpt ? 0.07 : 0.045,
+        entrySpotPrice: activeSpot,
+        lastExchangeQuote: contractPrice > 0 ? contractPrice : undefined,
+        lastExchangeQuoteAtMs: Date.now(),
+        lastExchangeSpot: activeSpot,
+      },
+    };
+  };
 
   const handleQuickTrade = (
     side: 'BUY' | 'SELL',
@@ -829,12 +1387,25 @@ export const OptionChainModal: React.FC = () => {
     theta?: number,
     vega?: number
   ) => {
-    const qtyToUse = orderQty || paperDefaultQty || 0.1;
+    const qtyToUse = lotMeta.isIntegerLots
+      ? Math.max(1, Math.round(orderQty || 1))
+      : Math.max(0.01, orderQty || lotMeta.defaultLots || paperDefaultQty || 0.1);
+    const meta = strike !== undefined && type
+      ? buildOrderOptionMeta(symbol, price, strike, type, iv, delta, gamma, theta, vega)
+      : null;
+    if (price > 0) {
+      publishOptionTicker(symbol, price);
+    }
     placePaperOrder({
       side,
       type: 'LIMIT',
       price,
       qty: qtyToUse,
+      symbol: meta ? meta.displaySymbol : symbol,
+      currency: meta?.currency,
+      exchange: meta?.exchange,
+      multiplier: lotMeta.lotSize,
+      optionDetails: meta?.optionDetails,
     });
     if (strike !== undefined && type) {
       setSelectedContract({
@@ -851,24 +1422,53 @@ export const OptionChainModal: React.FC = () => {
       });
       setOrderPrice(price);
     }
-    setTradeToast(`Placed Paper ${side} Limit for ${symbol} @ $${price}`);
+    setTradeToast(`Placed Paper ${side} Limit for ${symbol} @ ${currencySymbol}${price}`);
     setTimeout(() => setTradeToast(null), 3000);
   };
 
   const handlePlaceOrderTicket = () => {
     if (!selectedContract) return;
     const finalPrice = orderType === 'MARKET' ? selectedContract.price : (orderPrice || selectedContract.price);
-    const qtyToUse = orderQty || paperDefaultQty || 0.1;
+    const qtyToUse = lotMeta.isIntegerLots
+      ? Math.max(1, Math.round(orderQty || 1))
+      : Math.max(0.01, orderQty || lotMeta.defaultLots || paperDefaultQty || 0.1);
+    const meta = buildOrderOptionMeta(
+      selectedContract.symbol,
+      selectedContract.price,
+      selectedContract.strike,
+      selectedContract.type,
+      selectedContract.iv,
+      selectedContract.delta,
+      selectedContract.gamma,
+      selectedContract.theta,
+      selectedContract.vega
+    );
+    if (selectedContract.price > 0) {
+      publishOptionTicker(selectedContract.symbol, selectedContract.price);
+    }
     placePaperOrder({
       side: selectedContract.side,
       type: orderType,
       price: finalPrice,
       qty: qtyToUse,
+      symbol: meta.displaySymbol,
+      currency: meta.currency,
+      exchange: meta.exchange,
+      multiplier: lotMeta.lotSize,
+      optionDetails: meta.optionDetails,
     });
+    const totalUnitsText = formatLotAmount(qtyToUse * lotMeta.lotSize);
     setTradeToast(
-      `Placed Paper ${selectedContract.side} ${selectedContract.type} (${formatStrike(selectedContract.strike)}) @ $${finalPrice} (Qty: ${qtyToUse})`
+      `Placed Paper ${selectedContract.side} ${selectedContract.type} (${formatStrike(selectedContract.strike)}) @ ${currencySymbol}${finalPrice} (${qtyToUse} ${qtyToUse === 1 ? 'Lot' : 'Lots'} = ${totalUnitsText} ${lotMeta.unitLabel})`
     );
     setTimeout(() => setTradeToast(null), 3500);
+  };
+
+  const formatLotAmount = (value: number) => {
+    if (!Number.isFinite(value)) return '0';
+    const rounded = Number(value.toFixed(6));
+    if (rounded >= 1000) return rounded.toLocaleString(undefined, { maximumFractionDigits: 4 });
+    return String(rounded);
   };
 
   const formatStrike = (strike: number) => {
@@ -948,14 +1548,14 @@ export const OptionChainModal: React.FC = () => {
 
     return (
       <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: '5px' }}>
-        <span style={{ color, fontWeight: isPos || isNeg ? 700 : 400 }}>
+        <span style={{ color, fontWeight: 600 }}>
           {sign}{pct.toFixed(2)}%
         </span>
         <span
           title={buildup.label}
           style={{
             fontSize: '8.5px',
-            fontWeight: 800,
+            fontWeight: 600,
             padding: '1px 3.5px',
             borderRadius: '3px',
             backgroundColor: buildup.bg,
@@ -971,68 +1571,53 @@ export const OptionChainModal: React.FC = () => {
     );
   };
 
-  if (!isOptionChainOpen) return null;
+  if (!isOptionChainOpen && !embedded) return null;
 
-  return (
+  const isEmbedOrFullscreen = isFullscreen || embedded;
+
+  const containerContent = (
     <div
-      className="option-chain-overlay"
-      data-testid="option-chain-modal"
-      onClick={closeOptionChain}
+      className={`option-chain-container ${isFullscreen ? 'option-chain-fullscreen' : ''} ${embedded ? 'option-chain-embedded' : ''}`}
+      onClick={(e) => e.stopPropagation()}
       style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 10000,
-        backgroundColor: isFullscreen ? themeStyles.containerBg : themeStyles.overlayBg,
-        backdropFilter: isFullscreen ? 'none' : 'blur(5px)',
+        backgroundColor: themeStyles.containerBg,
+        border: isEmbedOrFullscreen ? 'none' : `1px solid ${themeStyles.containerBorder}`,
+        borderRadius: isEmbedOrFullscreen ? 0 : '12px',
+        width: isEmbedOrFullscreen ? '100%' : '100%',
+        maxWidth: isEmbedOrFullscreen ? '100%' : (isOrderPanelOpen && selectedContract ? '1360px' : '1180px'),
+        height: isEmbedOrFullscreen ? '100%' : '88vh',
+        maxHeight: isEmbedOrFullscreen ? '100%' : '860px',
         display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: isFullscreen ? 0 : '20px',
-        boxSizing: 'border-box',
+        flexDirection: 'column',
+        overflow: 'hidden',
+        boxShadow: isEmbedOrFullscreen ? 'none' : themeStyles.boxShadow,
+        color: themeStyles.textColor,
+        fontFamily: 'var(--font-ui)',
+        transition: isEmbedOrFullscreen ? 'none' : 'max-width 0.2s ease, width 0.2s ease, height 0.2s ease',
       }}
     >
-      <div
-        className={`option-chain-container ${isFullscreen ? 'option-chain-fullscreen' : ''}`}
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          backgroundColor: themeStyles.containerBg,
-          border: isFullscreen ? 'none' : `1px solid ${themeStyles.containerBorder}`,
-          borderRadius: isFullscreen ? 0 : '12px',
-          width: isFullscreen ? '100vw' : '100%',
-          maxWidth: isFullscreen ? '100vw' : (isOrderPanelOpen && selectedContract ? '1360px' : '1180px'),
-          height: isFullscreen ? '100vh' : '88vh',
-          maxHeight: isFullscreen ? '100vh' : '860px',
-          display: 'flex',
-          flexDirection: 'column',
-          overflow: 'hidden',
-          boxShadow: isFullscreen ? 'none' : themeStyles.boxShadow,
-          color: themeStyles.textColor,
-          fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, sans-serif",
-          transition: 'max-width 0.2s ease, width 0.2s ease, height 0.2s ease',
-        }}
-      >
         {/* Header Bar */}
         <div
           className="option-chain-header"
           style={{
             backgroundColor: themeStyles.headerBg,
             borderBottom: `1px solid ${themeStyles.headerBorder}`,
-            padding: '12px 18px',
+            padding: '5px 14px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             flexWrap: 'wrap',
-            gap: '12px',
+            gap: '8px',
             flexShrink: 0,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <div
               className="option-chain-icon-badge"
               style={{
-                width: '36px',
-                height: '36px',
-                borderRadius: '8px',
+                width: '28px',
+                height: '28px',
+                borderRadius: '6px',
                 backgroundColor: 'rgba(41, 98, 255, 0.15)',
                 color: '#2962ff',
                 display: 'flex',
@@ -1041,27 +1626,37 @@ export const OptionChainModal: React.FC = () => {
                 flexShrink: 0,
               }}
             >
-              <Table size={20} />
+              <Table size={16} />
             </div>
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <h2 style={{ fontSize: '15px', fontWeight: 700, color: themeStyles.titleColor, letterSpacing: '0.02em', margin: 0 }}>
-                  Crypto Option Chain
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <h2 style={{ fontSize: '13.5px', fontWeight: 600, color: themeStyles.titleColor, letterSpacing: '0.02em', margin: 0 }}>
+                  {isNseMode ? 'NSE India Option Chain' : 'Crypto Option Chain'}
                 </h2>
                 <span
                   style={{
                     fontSize: '10px',
-                    fontWeight: 700,
+                    fontWeight: 600,
                     textTransform: 'uppercase',
-                    backgroundColor: optionChainProvider === 'COINDCX' ? 'rgba(255, 115, 0, 0.2)' : 'rgba(41, 98, 255, 0.2)',
-                    color: optionChainProvider === 'COINDCX' ? '#ff9800' : '#2962ff',
+                    backgroundColor: isNseMode
+                      ? 'rgba(16, 185, 129, 0.2)'
+                      : optionChainProvider === 'COINDCX'
+                      ? 'rgba(255, 115, 0, 0.2)'
+                      : 'rgba(41, 98, 255, 0.2)',
+                    color: isNseMode ? '#10b981' : optionChainProvider === 'COINDCX' ? '#ff9800' : '#2962ff',
                     padding: '2px 7px',
                     borderRadius: '4px',
-                    border: `1px solid ${optionChainProvider === 'COINDCX' ? 'rgba(255, 115, 0, 0.35)' : 'rgba(41, 98, 255, 0.35)'}`,
+                    border: `1px solid ${
+                      isNseMode
+                        ? 'rgba(16, 185, 129, 0.35)'
+                        : optionChainProvider === 'COINDCX'
+                        ? 'rgba(255, 115, 0, 0.35)'
+                        : 'rgba(41, 98, 255, 0.35)'
+                    }`,
                     letterSpacing: '0.05em',
                   }}
                 >
-                  {data?.provider ?? optionChainProvider}
+                  {data?.source === 'FYERS_V3_OPTIONS_API' ? 'FYERS · NSE' : (data?.provider ?? optionChainProvider)}
                 </span>
 
                 {/* Live Real-Time Ticker Pulse Badge / Status Badge */}
@@ -1072,7 +1667,7 @@ export const OptionChainModal: React.FC = () => {
                       alignItems: 'center',
                       gap: '5px',
                       fontSize: '10px',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       color: '#f59e0b',
                       backgroundColor: 'rgba(245, 158, 11, 0.12)',
                       border: '1px solid rgba(245, 158, 11, 0.25)',
@@ -1082,6 +1677,23 @@ export const OptionChainModal: React.FC = () => {
                   >
                     <span>UNAVAILABLE</span>
                   </div>
+                ) : data?.status === 'STALE' || (isNseMode && data?.statusReason?.toLowerCase().includes('closing/off-hours')) ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      fontSize: '10px',
+                      fontWeight: 600,
+                      color: data?.dataProvenance === 'EXCHANGE_REAL' ? '#38bdf8' : '#f59e0b',
+                      backgroundColor: data?.dataProvenance === 'EXCHANGE_REAL' ? 'rgba(56, 189, 248, 0.12)' : 'rgba(245, 158, 11, 0.12)',
+                      border: `1px solid ${data?.dataProvenance === 'EXCHANGE_REAL' ? 'rgba(56, 189, 248, 0.25)' : 'rgba(245, 158, 11, 0.25)'}`,
+                      padding: '2px 7px',
+                      borderRadius: '4px',
+                    }}
+                  >
+                    <span>{data?.dataProvenance === 'EXCHANGE_REAL' ? 'EXCHANGE CLOSING' : 'STALE'}</span>
+                  </div>
                 ) : (
                   <div
                     style={{
@@ -1089,7 +1701,7 @@ export const OptionChainModal: React.FC = () => {
                       alignItems: 'center',
                       gap: '5px',
                       fontSize: '10px',
-                      fontWeight: 700,
+                      fontWeight: 600,
                       color: '#089981',
                       backgroundColor: 'rgba(8, 153, 129, 0.12)',
                       border: '1px solid rgba(8, 153, 129, 0.25)',
@@ -1116,7 +1728,7 @@ export const OptionChainModal: React.FC = () => {
               <div
                 style={{
                   fontSize: '12px',
-                  fontFamily: "'JetBrains Mono', Consolas, monospace",
+                  fontFamily: 'var(--font-ui)',
                   color: themeStyles.subtextColor,
                   display: 'flex',
                   alignItems: 'center',
@@ -1127,12 +1739,12 @@ export const OptionChainModal: React.FC = () => {
                 <span>Spot:</span>
                 <span
                   style={{
-                    fontWeight: 700,
+                    fontWeight: 600,
                     color: lastTickDirection === 'up' ? '#089981' : lastTickDirection === 'down' ? '#f23645' : themeStyles.titleColor,
                     transition: 'color 0.3s ease',
                   }}
                 >
-                  ${data?.spotPrice ? formatPrice(data.spotPrice) : '---'}
+                  {currencySymbol}{data?.spotPrice ? formatPrice(data.spotPrice) : '---'}
                 </span>
                 <span style={{ color: '#089981', fontWeight: 600, display: 'flex', alignItems: 'center', fontSize: '11px' }}>
                   <ArrowUpRight size={13} />
@@ -1167,60 +1779,88 @@ export const OptionChainModal: React.FC = () => {
               <RefreshCw size={14} style={{ animation: loading ? 'spin 1s linear infinite' : 'none', color: loading ? '#2962ff' : undefined }} />
             </button>
 
-            {/* Fullscreen Toggle Button */}
-            <button
-              type="button"
-              data-testid="opt-fullscreen-btn"
-              title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
-              aria-label={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
-              style={{
-                width: '30px',
-                height: '30px',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: isFullscreen ? 'rgba(41, 98, 255, 0.18)' : themeStyles.inputBg,
-                border: `1px solid ${isFullscreen ? '#2962ff' : themeStyles.inputBorder}`,
-                borderRadius: '8px',
-                color: isFullscreen ? '#2962ff' : themeStyles.subtextColor,
-                cursor: 'pointer',
-                transition: 'all 0.15s ease',
-              }}
-              onClick={() => setIsFullscreen((prev) => !prev)}
-            >
-              {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-            </button>
+            {/* Top Right: In embedded workspace, show Open in Top Tab / Popout button instead of Fullscreen */}
+            {embedded ? (
+              <button
+                type="button"
+                data-testid="opt-new-tab-btn"
+                title="Open as Tab in Top Bar (Drag tab outside to pop out separate window)"
+                aria-label="Open Option Chain as Tab in Top Bar"
+                style={{
+                  width: '30px',
+                  height: '30px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: themeStyles.inputBg,
+                  border: `1px solid ${themeStyles.inputBorder}`,
+                  borderRadius: '8px',
+                  color: '#2962ff',
+                  cursor: 'pointer',
+                  transition: 'all 0.15s ease',
+                }}
+                onClick={handleOpenNewTab}
+              >
+                <ExternalLink size={14} />
+              </button>
+            ) : (
+              <>
+                {/* Fullscreen Toggle Button */}
+                <button
+                  type="button"
+                  data-testid="opt-fullscreen-btn"
+                  title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+                  aria-label={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+                  style={{
+                    width: '30px',
+                    height: '30px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: isFullscreen ? 'rgba(41, 98, 255, 0.18)' : themeStyles.inputBg,
+                    border: `1px solid ${isFullscreen ? '#2962ff' : themeStyles.inputBorder}`,
+                    borderRadius: '8px',
+                    color: isFullscreen ? '#2962ff' : themeStyles.subtextColor,
+                    cursor: 'pointer',
+                    transition: 'all 0.15s ease',
+                  }}
+                  onClick={() => setIsFullscreen((prev) => !prev)}
+                >
+                  {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                </button>
 
-            {/* Open in New Tab / Window Button */}
-            <button
-              type="button"
-              data-testid="opt-new-tab-btn"
-              title="Open in New Tab / Window"
-              aria-label="Open Option Chain in New Tab or Window"
-              style={{
-                width: '30px',
-                height: '30px',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: themeStyles.inputBg,
-                border: `1px solid ${themeStyles.inputBorder}`,
-                borderRadius: '8px',
-                color: themeStyles.subtextColor,
-                cursor: 'pointer',
-                transition: 'all 0.15s ease',
-              }}
-              onClick={handleOpenNewTab}
-            >
-              <ExternalLink size={14} />
-            </button>
+                {/* Open in New Tab / Window Button */}
+                <button
+                  type="button"
+                  data-testid="opt-new-tab-btn"
+                  title="Open in New Tab / Window"
+                  aria-label="Open Option Chain as Tab in Top Bar"
+                  style={{
+                    width: '30px',
+                    height: '30px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: themeStyles.inputBg,
+                    border: `1px solid ${themeStyles.inputBorder}`,
+                    borderRadius: '8px',
+                    color: themeStyles.subtextColor,
+                    cursor: 'pointer',
+                    transition: 'all 0.15s ease',
+                  }}
+                  onClick={handleOpenNewTab}
+                >
+                  <ExternalLink size={14} />
+                </button>
+              </>
+            )}
 
             {/* Close Button */}
             <button
               type="button"
               data-testid="opt-close-btn"
-              title="Close (Esc)"
-              aria-label="Close Option Chain"
+              title={embedded ? 'Close Tab (Esc)' : 'Close (Esc)'}
+              aria-label={embedded ? 'Close Option Chain Tab' : 'Close Option Chain'}
               style={{
                 width: '30px',
                 height: '30px',
@@ -1233,7 +1873,21 @@ export const OptionChainModal: React.FC = () => {
                 color: themeStyles.subtextColor,
                 cursor: 'pointer',
               }}
-              onClick={closeOptionChain}
+              onClick={() => {
+                if (embedded) {
+                  const state = useAppStore.getState();
+                  const activeTab = state.chartTabs.find((t) => t.id === state.activeTabId);
+                  if (activeTab?.tabType === 'option-chain') {
+                    state.closeChartTab(activeTab.id);
+                  } else if (state.activeWorkspace === 'options') {
+                    state.setActiveWorkspace('chart');
+                  } else {
+                    state.closeChartTab(state.activeTabId);
+                  }
+                } else {
+                  closeOptionChain();
+                }
+              }}
             >
               <X size={15} />
             </button>
@@ -1246,12 +1900,12 @@ export const OptionChainModal: React.FC = () => {
           style={{
             backgroundColor: themeStyles.headerBg,
             borderBottom: `1px solid ${themeStyles.headerBorder}`,
-            padding: '8px 18px',
+            padding: '4px 14px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             flexWrap: 'wrap',
-            gap: '8px',
+            gap: '6px',
             flexShrink: 0,
           }}
         >
@@ -1274,13 +1928,26 @@ export const OptionChainModal: React.FC = () => {
                 <Search size={13} color={themeStyles.subtextColor} />
                 <input
                   type="text"
-                  placeholder="Search script..."
+                  placeholder={isNseMode ? 'Search NSE (e.g. NIFTY, SBIN)...' : 'Search script...'}
                   data-testid="opt-symbol-search-input"
                   value={searchQuery}
                   onFocus={() => setIsSearchOpen(true)}
                   onChange={(e) => {
                     setSearchQuery(e.target.value);
                     setIsSearchOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && searchQuery.trim()) {
+                      e.preventDefault();
+                      if (filteredSymbols.length > 0) {
+                        const first = filteredSymbols[0];
+                        handleSelectUnderlying(first.baseAsset, first.provider);
+                      } else if (isNseMode) {
+                        handleSelectUnderlying(searchQuery, 'NSE');
+                      }
+                      setSearchQuery('');
+                      setIsSearchOpen(false);
+                    }
                   }}
                   style={{
                     backgroundColor: 'transparent',
@@ -1328,62 +1995,95 @@ export const OptionChainModal: React.FC = () => {
                       padding: '5px 10px',
                       fontSize: '10px',
                       color: themeStyles.subtextColor,
-                      fontWeight: 700,
+                      fontWeight: 600,
                       borderBottom: `1px solid ${themeStyles.dropdownBorder}`,
                       letterSpacing: '0.04em',
                     }}
                   >
-                    SELECT CRYPTO SCRIPT ({filteredSymbols.length})
+                    {isNseMode ? `SELECT NSE SCRIPT (${filteredSymbols.length})` : `SELECT CRYPTO SCRIPT (${filteredSymbols.length})`}
                   </div>
-                  {filteredSymbols.map((item) => (
-                    <div
-                      key={`${item.provider}-${item.baseAsset}`}
-                      data-testid={`opt-search-result-${item.baseAsset.toLowerCase()}`}
-                      style={{
-                        padding: '6px 10px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        cursor: 'pointer',
-                        fontSize: '11.5px',
-                        backgroundColor: optionChainUnderlying === item.baseAsset ? 'rgba(41, 98, 255, 0.15)' : 'transparent',
-                        borderBottom: `1px solid ${themeStyles.dropdownBorder}`,
-                      }}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        setOptionChainUnderlying(item.baseAsset);
-                        if (item.provider) {
-                          setOptionChainProvider(item.provider);
+                  {filteredSymbols.map((item) => {
+                    const itemIsNse = isNseProvider(item.provider);
+                    return (
+                      <div
+                        key={`${item.provider}-${item.baseAsset}`}
+                        data-testid={`opt-search-result-${item.baseAsset.toLowerCase()}`}
+                        style={{
+                          padding: '6px 10px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          cursor: 'pointer',
+                          fontSize: '11.5px',
+                          backgroundColor: optionChainUnderlying === item.baseAsset ? 'rgba(41, 98, 255, 0.15)' : 'transparent',
+                          borderBottom: `1px solid ${themeStyles.dropdownBorder}`,
+                        }}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectUnderlying(item.baseAsset, item.provider);
+                          setSearchQuery('');
+                          setIsSearchOpen(false);
+                        }}
+                        onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = isDark ? 'rgba(41, 98, 255, 0.12)' : '#f1f5f9')}
+                        onMouseLeave={(e) =>
+                          (e.currentTarget.style.backgroundColor =
+                            optionChainUnderlying === item.baseAsset ? 'rgba(41, 98, 255, 0.15)' : 'transparent')
                         }
-                        setSearchQuery('');
-                        setIsSearchOpen(false);
-                      }}
-                      onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = isDark ? 'rgba(41, 98, 255, 0.12)' : '#f1f5f9')}
-                      onMouseLeave={(e) =>
-                        (e.currentTarget.style.backgroundColor =
-                          optionChainUnderlying === item.baseAsset ? 'rgba(41, 98, 255, 0.15)' : 'transparent')
-                      }
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span style={{ fontWeight: 700, color: themeStyles.titleColor }}>{item.baseAsset}</span>
-                        <span
-                          style={{
-                            fontSize: '9px',
-                            padding: '1px 4px',
-                            borderRadius: '3px',
-                            backgroundColor: item.provider === 'COINDCX' ? 'rgba(255, 115, 0, 0.18)' : 'rgba(41, 98, 255, 0.18)',
-                            color: item.provider === 'COINDCX' ? '#ff9800' : '#2962ff',
-                            fontWeight: 700,
-                          }}
-                        >
-                          {item.provider}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <span style={{ fontWeight: 600, color: themeStyles.titleColor }}>{item.baseAsset}</span>
+                          <span
+                            style={{
+                              fontSize: '9px',
+                              padding: '1px 4px',
+                              borderRadius: '3px',
+                              backgroundColor: itemIsNse
+                                ? 'rgba(16, 185, 129, 0.18)'
+                                : item.provider === 'COINDCX'
+                                ? 'rgba(255, 115, 0, 0.18)'
+                                : 'rgba(41, 98, 255, 0.18)',
+                              color: itemIsNse ? '#10b981' : item.provider === 'COINDCX' ? '#ff9800' : '#2962ff',
+                              fontWeight: 600,
+                            }}
+                          >
+                            {item.provider}
+                          </span>
+                        </div>
+                        <span style={{ color: themeStyles.subtextColor, fontFamily: 'var(--font-ui)', fontSize: '11px' }}>
+                          {itemIsNse ? '₹' : '$'}{formatPrice(item.price)}
                         </span>
                       </div>
-                      <span style={{ color: themeStyles.subtextColor, fontFamily: "'JetBrains Mono', Consolas, monospace", fontSize: '11px' }}>
-                        ${formatPrice(item.price)}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
+                  {isNseMode && searchQuery.trim().length >= 2 && (() => {
+                    const customClean = normalizeOptionUnderlying(searchQuery);
+                    if (!customClean || filteredSymbols.some((item) => item.baseAsset === customClean)) return null;
+                    return (
+                      <div
+                        data-testid="opt-search-custom-nse"
+                        style={{
+                          padding: '7px 10px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          cursor: 'pointer',
+                          fontSize: '11.5px',
+                          backgroundColor: 'rgba(16, 185, 129, 0.1)',
+                          color: '#10b981',
+                          fontWeight: 600,
+                        }}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectUnderlying(customClean, 'NSE');
+                          setSearchQuery('');
+                          setIsSearchOpen(false);
+                        }}
+                      >
+                        <span>Load NSE: {customClean}</span>
+                        <span style={{ fontSize: '9px', opacity: 0.9 }}>F&amp;O</span>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -1399,8 +2099,10 @@ export const OptionChainModal: React.FC = () => {
                 gap: '2px',
               }}
             >
-              {(optionChainProvider === 'COINDCX' || optionChainProvider === 'DELTA'
-                ? ['BTC', 'ETH', 'XAUT', 'SOL', 'ADA']
+              {(isNseMode
+                ? NSE_POPULAR_SCRIPTS
+                : optionChainProvider === 'COINDCX' || optionChainProvider === 'DELTA'
+                ? ['BTC', 'ETH', 'XAUT', 'SOL']
                 : ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX']
               ).map((und) => (
                 <button
@@ -1410,7 +2112,7 @@ export const OptionChainModal: React.FC = () => {
                   style={{
                     padding: '4px 8px',
                     fontSize: '11px',
-                    fontWeight: optionChainUnderlying === und ? 700 : 600,
+                    fontWeight: 600,
                     color: optionChainUnderlying === und ? '#ffffff' : themeStyles.pillText,
                     backgroundColor: optionChainUnderlying === und ? '#2962ff' : 'transparent',
                     border: 'none',
@@ -1419,14 +2121,14 @@ export const OptionChainModal: React.FC = () => {
                     boxShadow: optionChainUnderlying === und ? '0 1px 3px rgba(41,98,255,0.4)' : 'none',
                     transition: 'all 0.15s ease',
                   }}
-                  onClick={() => setOptionChainUnderlying(und)}
+                  onClick={() => handleSelectUnderlying(und)}
                 >
                   {und}
                 </button>
               ))}
             </div>
 
-            {/* Provider Switcher (CoinDCX & Binance) */}
+            {/* Provider Switcher (Deribit Benchmark benchmark, Delta Exchange, NSE India) */}
             <div
               style={{
                 display: 'inline-flex',
@@ -1439,39 +2141,63 @@ export const OptionChainModal: React.FC = () => {
             >
               <button
                 type="button"
-                data-testid="opt-provider-coindcx"
+                data-testid="opt-provider-deribit"
+                aria-label="Deribit"
                 style={{
                   padding: '4px 9px',
                   fontSize: '11px',
-                  fontWeight: optionChainProvider === 'COINDCX' ? 700 : 600,
-                  color: optionChainProvider === 'COINDCX' ? '#ffffff' : themeStyles.pillText,
-                  backgroundColor: optionChainProvider === 'COINDCX' ? '#2962ff' : 'transparent',
+                  fontWeight: 600,
+                  color: optionChainProvider === 'DERIBIT' || optionChainProvider === 'BINANCE' ? '#ffffff' : themeStyles.pillText,
+                  backgroundColor: optionChainProvider === 'DERIBIT' || optionChainProvider === 'BINANCE' ? '#2962ff' : 'transparent',
                   border: 'none',
                   borderRadius: '6px',
                   cursor: 'pointer',
                   transition: 'all 0.15s ease',
                 }}
-                onClick={() => setOptionChainProvider('COINDCX')}
+                onClick={() => handleSwitchProvider('DERIBIT')}
+                title="Deribit: Institutional Crypto Options Venue (>85% Global Volume)"
               >
-                CoinDCX
+                Deribit
               </button>
               <button
                 type="button"
-                data-testid="opt-provider-binance"
+                data-testid="opt-provider-delta"
+                aria-label="CoinDCX"
                 style={{
                   padding: '4px 9px',
                   fontSize: '11px',
-                  fontWeight: optionChainProvider === 'BINANCE' ? 700 : 600,
-                  color: optionChainProvider === 'BINANCE' ? '#ffffff' : themeStyles.pillText,
-                  backgroundColor: optionChainProvider === 'BINANCE' ? '#2962ff' : 'transparent',
+                  fontWeight: 600,
+                  color: optionChainProvider === 'DELTA' || optionChainProvider === 'COINDCX' ? '#ffffff' : themeStyles.pillText,
+                  backgroundColor: optionChainProvider === 'DELTA' || optionChainProvider === 'COINDCX' ? '#2962ff' : 'transparent',
                   border: 'none',
                   borderRadius: '6px',
                   cursor: 'pointer',
                   transition: 'all 0.15s ease',
                 }}
-                onClick={() => setOptionChainProvider('BINANCE')}
+                onClick={() => handleSwitchProvider('COINDCX')}
+                title="Delta Exchange (CoinDCX): Compliant Crypto Options for India"
               >
-                Binance
+                Delta Exchange
+              </button>
+              <button
+                type="button"
+                data-testid="opt-provider-nse"
+                aria-label="NSE India"
+                style={{
+                  padding: '4px 9px',
+                  fontSize: '11px',
+                  fontWeight: 600,
+                  color: isNseProvider(optionChainProvider) ? '#ffffff' : themeStyles.pillText,
+                  backgroundColor: isNseProvider(optionChainProvider) ? '#10b981' : 'transparent',
+                  border: 'none',
+                  borderRadius: '6px',
+                  cursor: 'pointer',
+                  transition: 'all 0.15s ease',
+                }}
+                onClick={() => handleSwitchProvider('NSE')}
+                title="NSE India: NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY & NSE F&O Equity Options (₹)"
+              >
+                NSE India
               </button>
             </div>
 
@@ -1486,7 +2212,7 @@ export const OptionChainModal: React.FC = () => {
                 borderRadius: '8px',
                 padding: '4px 9px',
                 fontSize: '11.5px',
-                fontFamily: "'JetBrains Mono', Consolas, monospace",
+                fontFamily: 'var(--font-ui)',
               }}
             >
               <span style={{ color: themeStyles.subtextColor, fontSize: '11px' }}>Exp:</span>
@@ -1524,14 +2250,14 @@ export const OptionChainModal: React.FC = () => {
                 borderRadius: '8px',
                 padding: '4px 9px',
                 fontSize: '11.5px',
-                fontFamily: "'JetBrains Mono', Consolas, monospace",
+                fontFamily: 'var(--font-ui)',
               }}
             >
               <span style={{ color: themeStyles.subtextColor, fontSize: '11px' }}>Strikes:</span>
               <select
                 data-testid="opt-strikes-select"
                 value={strikeRange}
-                onChange={(e) => setStrikeRange(e.target.value as '10' | '20' | 'all')}
+                onChange={(e) => setStrikeRange(e.target.value as '10' | '20' | '50' | 'all')}
                 style={{
                   backgroundColor: 'transparent',
                   color: themeStyles.inputText,
@@ -1545,35 +2271,227 @@ export const OptionChainModal: React.FC = () => {
               >
                 <option value="10" style={{ backgroundColor: themeStyles.containerBg, color: themeStyles.titleColor }}>10</option>
                 <option value="20" style={{ backgroundColor: themeStyles.containerBg, color: themeStyles.titleColor }}>20</option>
-                <option value="all" style={{ backgroundColor: themeStyles.containerBg, color: themeStyles.titleColor }}>All</option>
+                <option value="50" style={{ backgroundColor: themeStyles.containerBg, color: themeStyles.titleColor }}>50</option>
+                <option value="all" style={{ backgroundColor: themeStyles.containerBg, color: themeStyles.titleColor }}>
+                  {data?.strikes?.length ? `All (${data.strikes.length})` : 'All'}
+                </option>
               </select>
             </div>
 
-            {/* Greeks Toggle */}
-            <label
+            {/* CoinDCX-Style Greeks Dropdown Selector */}
+            <div ref={greeksDropdownRef} style={{ position: 'relative', display: 'inline-block' }}>
+              <div
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  backgroundColor: themeStyles.inputBg,
+                  border: `1px solid ${greeksDropdownOpen ? '#2962ff' : themeStyles.inputBorder}`,
+                  borderRadius: '8px',
+                  fontSize: '11px',
+                  overflow: 'hidden',
+                  transition: 'border-color 0.15s ease',
+                }}
+              >
+                <label
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    padding: '4px 6px 4px 8px',
+                    color: showGreeks ? themeStyles.titleColor : themeStyles.subtextColor,
+                    cursor: 'pointer',
+                    userSelect: 'none',
+                  }}
+                  title={showGreeks ? 'Click to hide all Greeks' : 'Click to show all Greeks'}
+                >
+                  <input
+                    type="checkbox"
+                    data-testid="opt-toggle-greeks"
+                    checked={showGreeks}
+                    onChange={(e) => handleToggleAllGreeks(e.target.checked)}
+                    style={{ accentColor: '#2962ff', cursor: 'pointer' }}
+                  />
+                  <span style={{ fontWeight: 600 }}>Greeks</span>
+                </label>
+                <button
+                  type="button"
+                  data-testid="opt-greeks-dropdown-btn"
+                  aria-label="Customize Greeks Columns"
+                  title="Customize Greek Columns (Delta, Gamma, Theta, Vega, IV)"
+                  onClick={() => setGreeksDropdownOpen((prev) => !prev)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '3px',
+                    padding: '4px 8px 4px 5px',
+                    borderLeft: `1px solid ${themeStyles.inputBorder}`,
+                    background: greeksDropdownOpen ? 'rgba(41, 98, 255, 0.12)' : 'transparent',
+                    color: greeksDropdownOpen ? '#2962ff' : themeStyles.subtextColor,
+                    cursor: 'pointer',
+                    borderTop: 'none',
+                    borderBottom: 'none',
+                    borderRight: 'none',
+                    fontSize: '10.5px',
+                    fontWeight: 600,
+                  }}
+                >
+                  <span
+                    style={{
+                      backgroundColor: showGreeks ? 'rgba(41, 98, 255, 0.2)' : 'transparent',
+                      color: showGreeks ? '#2962ff' : themeStyles.subtextColor,
+                      borderRadius: '4px',
+                      padding: '1px 4px',
+                      fontSize: '10px',
+                    }}
+                  >
+                    {activeGreeksCount}/5
+                  </span>
+                  <ChevronDown
+                    size={12}
+                    style={{
+                      transform: greeksDropdownOpen ? 'rotate(180deg)' : 'none',
+                      transition: 'transform 0.15s ease',
+                    }}
+                  />
+                </button>
+              </div>
+
+              {/* Popover Dropdown Menu */}
+              {greeksDropdownOpen && (
+                <div
+                  data-testid="opt-greeks-dropdown-menu"
+                  style={{
+                    position: 'absolute',
+                    top: 'calc(100% + 6px)',
+                    left: 0,
+                    zIndex: 1000,
+                    width: '240px',
+                    backgroundColor: themeStyles.containerBg,
+                    border: `1px solid ${themeStyles.containerBorder}`,
+                    borderRadius: '10px',
+                    boxShadow: themeStyles.boxShadow,
+                    padding: '8px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    backdropFilter: 'blur(12px)',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      paddingBottom: '6px',
+                      borderBottom: `1px solid ${themeStyles.containerBorder}`,
+                      fontSize: '11px',
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, color: themeStyles.titleColor }}>Option Greeks</span>
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleAllGreeks(true)}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: '#2962ff',
+                          fontSize: '10px',
+                          cursor: 'pointer',
+                          padding: 0,
+                          fontWeight: 600,
+                        }}
+                      >
+                        All
+                      </button>
+                      <span style={{ color: themeStyles.subtextColor }}>|</span>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleAllGreeks(false)}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: themeStyles.subtextColor,
+                          fontSize: '10px',
+                          cursor: 'pointer',
+                          padding: 0,
+                          fontWeight: 600,
+                        }}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* List of Greek Columns */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                    {GREEK_COLUMNS.map((greek) => {
+                      const isChecked = visibleGreeks[greek.key];
+                      return (
+                        <label
+                          key={greek.key}
+                          data-testid={`opt-greek-option-${greek.key}`}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            padding: '5px 8px',
+                            borderRadius: '6px',
+                            backgroundColor: isChecked ? (isDark ? 'rgba(41, 98, 255, 0.08)' : '#eff6ff') : 'transparent',
+                            cursor: 'pointer',
+                            userSelect: 'none',
+                            transition: 'background-color 0.12s ease',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => handleToggleGreek(greek.key)}
+                              style={{ accentColor: '#2962ff', cursor: 'pointer' }}
+                            />
+                            <div style={{ display: 'flex', alignItems: 'baseline', gap: '5px' }}>
+                              <span style={{ fontSize: '11px', fontWeight: 600, color: isChecked ? themeStyles.titleColor : themeStyles.subtextColor }}>
+                                {greek.label}
+                              </span>
+                              <span style={{ fontSize: '10px', color: greek.color, fontWeight: 600 }}>
+                                ({greek.symbol})
+                              </span>
+                            </div>
+                          </div>
+                          <span style={{ fontSize: '9.5px', color: themeStyles.subtextColor, opacity: 0.8 }}>
+                            {greek.key === 'iv' ? 'Volatility' : greek.key === 'theta' ? 'Decay' : greek.key === 'delta' ? 'Rate' : greek.key === 'gamma' ? 'Curve' : 'Sensitivity'}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Center ATM Button */}
+            <button
+              type="button"
+              data-testid="opt-center-atm-btn"
+              title="Center table view on current ATM strike"
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: '5px',
-                backgroundColor: themeStyles.inputBg,
-                border: `1px solid ${themeStyles.inputBorder}`,
+                gap: '4px',
+                backgroundColor: 'rgba(0, 229, 255, 0.1)',
+                border: `1px solid ${themeStyles.strikeAtmBorder}`,
                 borderRadius: '8px',
                 padding: '4px 8px',
                 fontSize: '11px',
-                color: showGreeks ? themeStyles.titleColor : themeStyles.subtextColor,
+                fontWeight: 600,
+                color: themeStyles.strikeAtmColor,
                 cursor: 'pointer',
-                userSelect: 'none',
               }}
+              onClick={scrollToAtm}
             >
-              <input
-                type="checkbox"
-                data-testid="opt-toggle-greeks"
-                checked={showGreeks}
-                onChange={(e) => setShowGreeks(e.target.checked)}
-                style={{ accentColor: '#2962ff', cursor: 'pointer' }}
-              />
-              <span>Greeks</span>
-            </label>
+              <span>ATM: {currencySymbol}{currentAtmStrike ? formatStrike(currentAtmStrike) : '---'}</span>
+            </button>
 
             {/* Order Panel Toggle Button */}
             <button
@@ -1605,7 +2523,7 @@ export const OptionChainModal: React.FC = () => {
           role="note"
           data-testid="option-chain-synthetic-disclosure"
           style={{
-            padding: '8px 18px',
+            padding: '3px 14px',
             backgroundColor: data?.status === 'UNAVAILABLE'
               ? (isDark ? '#27272a' : '#f4f4f5')
               : data?.dataProvenance === 'EXCHANGE_REAL' || data?.status === 'LIVE'
@@ -1617,8 +2535,8 @@ export const OptionChainModal: React.FC = () => {
               ? (isDark ? '#34d399' : '#047857')
               : (isDark ? '#ffd166' : '#7a5700'),
             borderBottom: `1px solid ${themeStyles.headerBorder}`,
-            fontSize: '11px',
-            lineHeight: 1.4,
+            fontSize: '10.5px',
+            lineHeight: 1.25,
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
@@ -1627,45 +2545,51 @@ export const OptionChainModal: React.FC = () => {
           <span>
             {data?.status === 'UNAVAILABLE'
               ? (data.statusReason || 'Options chain unavailable for this underlying from the configured provider.')
+              : data?.status === 'STALE'
+              ? (data.statusReason || `Exchange closing snapshot from ${data?.exchange || data?.provider || 'NSE'}. Genuine exchange OI, volume and IV preserved.`)
+              : isNseMode && data?.status === 'DELAYED'
+              ? (data.statusReason || `Exchange closing snapshot from ${data?.source === 'FYERS_V3_OPTIONS_API' ? 'FYERS NSE v3' : (data?.exchange || 'NSE')}. Genuine exchange OI, volume and IV preserved (Market hours: 09:15-15:30 IST).`)
               : data?.status === 'DELAYED'
-              ? `Exchange feed: Real contracts, mark prices and Greeks from ${data?.exchange || data?.provider || 'DERIBIT'}. Open Interest delayed ${data?.oiDelayHours || 8}h per exchange policy.`
+              ? `Exchange feed: Real contracts, mark prices and Greeks from ${data?.exchange || data?.provider || 'DERIBIT'}. Open Interest delayed ${data?.oiDelayHours ?? 8}h per exchange policy.`
               : data?.status === 'LIVE'
-              ? `Live exchange feed: Genuine Open Interest, volume, mark prices and Greeks from ${data?.exchange || data?.provider || 'DELTA_INDIA'}.`
+              ? (data?.source === 'FYERS_V3_OPTIONS_API'
+                ? 'Live real-time FYERS v3 feed: Genuine NSE LTP, Bid/Ask, Open Interest, Volume and Greeks (2s live sync).'
+                : `Live exchange feed: Genuine Open Interest, volume, mark prices and Greeks from ${data?.exchange || data?.provider || 'DELTA_INDIA'}.`)
               : 'Synthetic model — Black–Scholes estimates. Open interest, volume, prices and Greeks are not live exchange options data.'}
           </span>
           <span
             data-testid="option-chain-status-pill"
             style={{
               fontSize: '9.5px',
-              fontWeight: 700,
+              fontWeight: 600,
               padding: '2px 6px',
               borderRadius: '3px',
               backgroundColor: 'rgba(0,0,0,0.2)',
-              color: loading && !data ? '#38bdf8' : data?.status === 'DELAYED' ? '#f59e0b' : data?.status === 'LIVE' ? '#10b981' : data?.status === 'STALE' ? '#ef4444' : undefined,
+              color: loading && !data ? '#38bdf8' : (isNseMode && data?.statusReason?.toLowerCase().includes('closing/off-hours')) ? '#38bdf8' : data?.status === 'DELAYED' ? '#f59e0b' : data?.status === 'LIVE' ? '#10b981' : data?.status === 'STALE' ? (data?.dataProvenance === 'EXCHANGE_REAL' ? '#38bdf8' : '#ef4444') : undefined,
             }}
           >
-            STATUS: {loading && !data ? 'LOADING' : data?.status === 'DELAYED' ? `DELAYED (OI ${data?.oiDelayHours || 8}H)` : (data?.status || 'DELAYED')}
+            STATUS: {loading && !data ? 'LOADING' : (isNseMode && data?.statusReason?.toLowerCase().includes('closing/off-hours') && data?.dataProvenance === 'EXCHANGE_REAL') ? 'EXCHANGE CLOSING' : data?.status === 'DELAYED' ? `DELAYED (OI ${data?.oiDelayHours || 8}H)` : (data?.status === 'STALE' && data?.dataProvenance === 'EXCHANGE_REAL') ? 'EXCHANGE CLOSING' : (data?.status || 'DELAYED')}
           </span>
         </div>
 
-        {/* Expiry Selector Bar (Delta Exchange & CoinDCX Style Expiry Ribbon + [ Chain | OI Chart ] Tab Switcher) */}
+        {/* Expiry Selector Bar (Delta Exchange & CoinDCX Style Expiry Ribbon + [ Chain | OI Chart | PCR Chart | Premium Chart ] Tab Switcher) */}
         <div
           className="option-chain-expiry-bar"
           data-testid="option-chain-expiry-bar"
           style={{
             backgroundColor: isDark ? '#151924' : '#f8fafc',
             borderBottom: `1px solid ${themeStyles.headerBorder}`,
-            padding: '7px 18px',
+            padding: '4px 14px',
             display: 'flex',
             alignItems: 'center',
-            gap: '10px',
+            gap: '8px',
             overflowX: 'auto',
             scrollbarWidth: 'none',
             whiteSpace: 'nowrap',
             flexShrink: 0,
           }}
         >
-          {/* CoinDCX Style [ Chain | OI Chart ] Tab Switcher */}
+          {/* CoinDCX Style [ Chain | OI Chart | PCR Chart | Premium Chart ] Tab Switcher */}
           <div
             className="option-chain-view-switcher"
             data-testid="option-chain-view-switcher"
@@ -1687,9 +2611,9 @@ export const OptionChainModal: React.FC = () => {
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '5px',
-                padding: '4px 10px',
+                padding: '3px 9px',
                 fontSize: '11px',
-                fontWeight: 700,
+                fontWeight: 600,
                 borderRadius: '4px',
                 border: 'none',
                 cursor: 'pointer',
@@ -1710,9 +2634,9 @@ export const OptionChainModal: React.FC = () => {
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '5px',
-                padding: '4px 10px',
+                padding: '3px 9px',
                 fontSize: '11px',
-                fontWeight: 700,
+                fontWeight: 600,
                 borderRadius: '4px',
                 border: 'none',
                 cursor: 'pointer',
@@ -1724,6 +2648,71 @@ export const OptionChainModal: React.FC = () => {
             >
               <BarChart3 size={13} />
               <span>OI Chart</span>
+            </button>
+            <button
+              type="button"
+              data-testid="opt-tab-pcr-chart"
+              onClick={() => setViewMode('pcr')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                padding: '3px 9px',
+                fontSize: '11px',
+                fontWeight: 600,
+                borderRadius: '4px',
+                border: 'none',
+                cursor: 'pointer',
+                backgroundColor: viewMode === 'pcr' ? '#2962ff' : 'transparent',
+                color: viewMode === 'pcr' ? '#ffffff' : themeStyles.subtextColor,
+                transition: 'all 0.15s ease',
+                boxShadow: viewMode === 'pcr' ? '0 1px 4px rgba(41, 98, 255, 0.4)' : 'none',
+              }}
+            >
+              <BarChart2 size={13} />
+              <span>Call/Put Ratio</span>
+            </button>
+            <button
+              type="button"
+              data-testid="opt-tab-premium-chart"
+              onClick={() => {
+                setViewMode('premium');
+                if (!selectedContract && data?.strikes?.length) {
+                  const atm = data.strikes.find((s) => s.isAtm) || data.strikes[Math.floor(data.strikes.length / 2)];
+                  if (atm) {
+                    setSelectedContract({
+                      symbol: atm.call.symbol,
+                      strike: atm.strike,
+                      type: 'CALL',
+                      side: 'BUY',
+                      price: atm.call.ltp,
+                      iv: atm.call.iv,
+                      delta: atm.call.delta,
+                      gamma: atm.call.gamma,
+                      theta: atm.call.theta,
+                      vega: atm.call.vega,
+                    });
+                  }
+                }
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                padding: '3px 9px',
+                fontSize: '11px',
+                fontWeight: 600,
+                borderRadius: '4px',
+                border: 'none',
+                cursor: 'pointer',
+                backgroundColor: viewMode === 'premium' ? '#2962ff' : 'transparent',
+                color: viewMode === 'premium' ? '#ffffff' : themeStyles.subtextColor,
+                transition: 'all 0.15s ease',
+                boxShadow: viewMode === 'premium' ? '0 1px 4px rgba(41, 98, 255, 0.4)' : 'none',
+              }}
+            >
+              <TrendingUp size={13} />
+              <span>Premium Chart</span>
             </button>
           </div>
 
@@ -1737,7 +2726,7 @@ export const OptionChainModal: React.FC = () => {
             }}
           />
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', fontWeight: 700, color: themeStyles.subtextColor, paddingRight: '4px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', fontWeight: 600, color: themeStyles.subtextColor, paddingRight: '4px' }}>
             <span>Expiry:</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -1752,8 +2741,8 @@ export const OptionChainModal: React.FC = () => {
                   style={{
                     padding: '4px 10px',
                     fontSize: '11px',
-                    fontFamily: "'JetBrains Mono', Consolas, monospace",
-                    fontWeight: isSelected ? 700 : 500,
+                    fontFamily: 'var(--font-ui)',
+                    fontWeight: 600,
                     borderRadius: '6px',
                     border: isSelected ? '1px solid #2962ff' : `1px solid ${themeStyles.inputBorder}`,
                     backgroundColor: isSelected ? '#2962ff' : themeStyles.pillBg,
@@ -1776,7 +2765,7 @@ export const OptionChainModal: React.FC = () => {
                         borderRadius: '3px',
                         backgroundColor: 'rgba(255, 255, 255, 0.25)',
                         color: '#ffffff',
-                        fontWeight: 800,
+                        fontWeight: 600,
                       }}
                     >
                       DTE: {exp.dte}d
@@ -1794,21 +2783,21 @@ export const OptionChainModal: React.FC = () => {
           style={{
             backgroundColor: themeStyles.ribbonBg,
             borderBottom: `1px solid ${themeStyles.ribbonBorder}`,
-            padding: '8px 18px',
+            padding: '4px 14px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             flexWrap: 'wrap',
-            gap: '14px',
-            fontSize: '11.5px',
-            fontFamily: "'JetBrains Mono', Consolas, monospace",
+            gap: '10px',
+            fontSize: '11px',
+            fontFamily: 'var(--font-ui)',
             flexShrink: 0,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
             <div>
               <span style={{ color: themeStyles.subtextColor }}>PCR:</span>{' '}
-              <span style={{ fontWeight: 700, color: '#ffd166' }}>
+              <span style={{ fontWeight: 600, color: '#ffd166' }}>
                 {data?.pcrRatio ?? 0.89}
               </span>{' '}
               <span style={{ fontSize: '10px', color: themeStyles.subtextColor }}>
@@ -1818,30 +2807,45 @@ export const OptionChainModal: React.FC = () => {
             <div style={{ width: '1px', height: '14px', backgroundColor: themeStyles.ribbonBorder }} />
             <div>
               <span style={{ color: themeStyles.subtextColor }}>Max Pain Strike:</span>{' '}
-              <span style={{ fontWeight: 700, color: themeStyles.titleColor }}>
-                ${data?.maxPainStrike ? formatStrike(data.maxPainStrike) : '---'}
+              <span style={{ fontWeight: 600, color: themeStyles.titleColor }}>
+                {currencySymbol}{data?.maxPainStrike ? formatStrike(data.maxPainStrike) : '---'}
               </span>
             </div>
             <div style={{ width: '1px', height: '14px', backgroundColor: themeStyles.ribbonBorder }} />
             <div>
               <span style={{ color: themeStyles.subtextColor }}>ATM Strike:</span>{' '}
-              <span style={{ fontWeight: 700, color: themeStyles.strikeAtmColor }}>
-                ${currentAtmStrike ? formatStrike(currentAtmStrike) : '---'}
-              </span>
+              <button
+                type="button"
+                onClick={scrollToAtm}
+                title="Click to center table on ATM strike"
+                style={{
+                  fontWeight: 600,
+                  color: themeStyles.strikeAtmColor,
+                  background: 'rgba(0, 229, 255, 0.1)',
+                  border: `1px solid ${themeStyles.strikeAtmBorder}`,
+                  borderRadius: '4px',
+                  padding: '2px 6px',
+                  cursor: 'pointer',
+                  fontSize: '11.5px',
+                  fontFamily: 'inherit',
+                }}
+              >
+                {currencySymbol}{currentAtmStrike ? formatStrike(currentAtmStrike) : '---'} 🎯
+              </button>
             </div>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '16px', fontSize: '11px' }}>
             <div>
               <span style={{ color: '#089981' }}>Total Call OI:</span>{' '}
-              <span style={{ fontWeight: 700, color: themeStyles.titleColor }}>
+              <span style={{ fontWeight: 600, color: themeStyles.titleColor }}>
                 {data?.totalCallOi ? data.totalCallOi.toLocaleString() : '---'} {optionChainUnderlying}
               </span>
             </div>
             <div style={{ width: '1px', height: '14px', backgroundColor: themeStyles.ribbonBorder }} />
             <div>
               <span style={{ color: '#f23645' }}>Total Put OI:</span>{' '}
-              <span style={{ fontWeight: 700, color: themeStyles.titleColor }}>
+              <span style={{ fontWeight: 600, color: themeStyles.titleColor }}>
                 {data?.totalPutOi ? data.totalPutOi.toLocaleString() : '---'} {optionChainUnderlying}
               </span>
             </div>
@@ -1850,8 +2854,8 @@ export const OptionChainModal: React.FC = () => {
                 <div style={{ width: '1px', height: '14px', backgroundColor: themeStyles.ribbonBorder }} />
                 <div>
                   <span style={{ color: themeStyles.subtextColor }}>Major Resistance:</span>{' '}
-                  <span style={{ fontWeight: 700, color: '#089981' }}>
-                    ${formatStrike(maxCallOiStrike)}
+                  <span style={{ fontWeight: 600, color: '#089981' }}>
+                    {currencySymbol}{formatStrike(maxCallOiStrike)}
                   </span>
                 </div>
               </>
@@ -1861,8 +2865,8 @@ export const OptionChainModal: React.FC = () => {
                 <div style={{ width: '1px', height: '14px', backgroundColor: themeStyles.ribbonBorder }} />
                 <div>
                   <span style={{ color: themeStyles.subtextColor }}>Major Support:</span>{' '}
-                  <span style={{ fontWeight: 700, color: '#f23645' }}>
-                    ${formatStrike(maxPutOiStrike)}
+                  <span style={{ fontWeight: 600, color: '#f23645' }}>
+                    {currencySymbol}{formatStrike(maxPutOiStrike)}
                   </span>
                 </div>
               </>
@@ -1894,6 +2898,7 @@ export const OptionChainModal: React.FC = () => {
           {viewMode === 'chain' ? (
             /* Option Chain Table Grid */
             <div
+              ref={tableContainerRef}
               className="option-chain-table-container"
               data-testid="option-chain-table-container"
               style={{
@@ -1910,8 +2915,9 @@ export const OptionChainModal: React.FC = () => {
                 width: '100%',
                 borderCollapse: 'collapse',
                 textAlign: 'right',
-                fontFamily: "'JetBrains Mono', Consolas, monospace",
-                fontSize: '11.5px',
+                fontFamily: 'var(--font-ui)',
+                fontSize: '11px',
+                lineHeight: '15px',
               }}
             >
               <thead
@@ -1925,14 +2931,15 @@ export const OptionChainModal: React.FC = () => {
                 {/* Category Group Header */}
                 <tr>
                   <th
-                    colSpan={showGreeks ? 9 : 4}
+                    colSpan={callPutColSpan}
                     className="option-chain-th-calls"
                     style={{
-                      padding: '8px 10px',
+                      padding: '4px 8px',
                       textAlign: 'center',
                       backgroundColor: 'rgba(8, 153, 129, 0.12)',
                       color: '#089981',
-                      fontWeight: 800,
+                      fontWeight: 600,
+                      fontSize: '10.5px',
                       borderRight: `1px solid ${themeStyles.containerBorder}`,
                       letterSpacing: '0.06em',
                       textTransform: 'uppercase',
@@ -1943,27 +2950,29 @@ export const OptionChainModal: React.FC = () => {
                   <th
                     className="option-chain-th-strike"
                     style={{
-                      padding: '8px 14px',
+                      padding: '4px 10px',
                       textAlign: 'center',
                       backgroundColor: themeStyles.tableHeaderBg,
                       color: themeStyles.titleColor,
-                      fontWeight: 800,
+                      fontWeight: 600,
+                      fontSize: '10.5px',
                       letterSpacing: '0.06em',
                       textTransform: 'uppercase',
-                      minWidth: '130px',
+                      minWidth: '150px',
                     }}
                   >
                     STRIKE
                   </th>
                   <th
-                    colSpan={showGreeks ? 9 : 4}
+                    colSpan={callPutColSpan}
                     className="option-chain-th-puts"
                     style={{
-                      padding: '8px 10px',
+                      padding: '4px 8px',
                       textAlign: 'center',
                       backgroundColor: 'rgba(242, 54, 69, 0.12)',
                       color: '#f23645',
-                      fontWeight: 800,
+                      fontWeight: 600,
+                      fontSize: '10.5px',
                       borderLeft: `1px solid ${themeStyles.containerBorder}`,
                       letterSpacing: '0.06em',
                       textTransform: 'uppercase',
@@ -1976,45 +2985,77 @@ export const OptionChainModal: React.FC = () => {
                 {/* Sub-column Headers */}
                 <tr
                   style={{
-                    fontSize: '10.5px',
+                    fontSize: '10px',
                     color: themeStyles.subtextColor,
                     backgroundColor: themeStyles.tableHeaderBg,
                     borderBottom: `1px solid ${themeStyles.containerBorder}`,
                   }}
                 >
-                  <th style={{ padding: '6px 10px' }}>OI</th>
-                  <th style={{ padding: '6px 8px' }}>OI Chg %</th>
-                  <th style={{ padding: '6px 10px' }}>Vol</th>
-                  {showGreeks && <th style={{ padding: '6px 8px' }}>IV</th>}
-                  {showGreeks && <th style={{ padding: '6px 8px' }} title="Delta (Δ): Sensitivity to $1 underlying price change">Delta</th>}
-                  {showGreeks && <th style={{ padding: '6px 8px' }} title="Gamma (Γ): Delta rate of change per $1 move">Gamma</th>}
-                  {showGreeks && <th style={{ padding: '6px 8px' }} title="Theta (Θ): Daily time decay loss ($/day)">Theta</th>}
-                  {showGreeks && <th style={{ padding: '6px 8px' }} title="Vega (V): Dollar change per 1% change in IV">Vega</th>}
-                  <th style={{ padding: '6px 12px', borderRight: `1px solid ${themeStyles.containerBorder}`, color: '#089981', fontWeight: 700 }}>
-                    LTP ($)
+                  <th style={{ padding: '4px 6px' }}>OI</th>
+                  <th style={{ padding: '4px 6px' }}>OI Chg %</th>
+                  <th style={{ padding: '4px 6px' }}>Vol</th>
+                  {visibleGreeks.iv && <th style={{ padding: '4px 6px' }}>IV</th>}
+                  {visibleGreeks.delta && <th style={{ padding: '4px 6px' }} title={`Delta (Δ): Sensitivity to ${currencySymbol}1 underlying price change`}>Delta</th>}
+                  {visibleGreeks.gamma && <th style={{ padding: '4px 6px' }} title={`Gamma (Γ): Delta rate of change per ${currencySymbol}1 move`}>Gamma</th>}
+                  {visibleGreeks.theta && <th style={{ padding: '4px 6px' }} title={`Theta (Θ): Daily time decay loss (${currencySymbol}/day)`}>Theta</th>}
+                  {visibleGreeks.vega && <th style={{ padding: '4px 6px' }} title={`Vega (V): ${quoteCurrencyLabel} change per 1% change in IV`}>Vega</th>}
+                  <th style={{ padding: '4px 8px', borderRight: `1px solid ${themeStyles.containerBorder}`, color: '#089981', fontWeight: 600 }}>
+                    LTP ({currencySymbol})
                   </th>
-                  <th style={{ padding: '6px 12px', textAlign: 'center', color: themeStyles.titleColor, backgroundColor: themeStyles.tableHeaderBg }}>
-                    Strike ($)
+                  <th style={{ padding: '4px 8px', textAlign: 'center', color: themeStyles.titleColor, backgroundColor: themeStyles.tableHeaderBg }}>
+                    Strike ({currencySymbol})
                   </th>
-                  <th style={{ padding: '6px 12px', borderLeft: `1px solid ${themeStyles.containerBorder}`, color: '#f23645', fontWeight: 700 }}>
-                    LTP ($)
+                  <th style={{ padding: '4px 8px', borderLeft: `1px solid ${themeStyles.containerBorder}`, color: '#f23645', fontWeight: 600 }}>
+                    LTP ({currencySymbol})
                   </th>
-                  {showGreeks && <th style={{ padding: '6px 8px' }} title="Vega (V): Dollar change per 1% change in IV">Vega</th>}
-                  {showGreeks && <th style={{ padding: '6px 8px' }} title="Theta (Θ): Daily time decay loss ($/day)">Theta</th>}
-                  {showGreeks && <th style={{ padding: '6px 8px' }} title="Gamma (Γ): Delta rate of change per $1 move">Gamma</th>}
-                  {showGreeks && <th style={{ padding: '6px 8px' }} title="Delta (Δ): Sensitivity to $1 underlying price change">Delta</th>}
-                  {showGreeks && <th style={{ padding: '6px 8px' }}>IV</th>}
-                  <th style={{ padding: '6px 10px' }}>Vol</th>
-                  <th style={{ padding: '6px 8px' }}>OI Chg %</th>
-                  <th style={{ padding: '6px 10px' }}>OI</th>
+                  {visibleGreeks.vega && <th style={{ padding: '4px 6px' }} title={`Vega (V): ${quoteCurrencyLabel} change per 1% change in IV`}>Vega</th>}
+                  {visibleGreeks.theta && <th style={{ padding: '4px 6px' }} title={`Theta (Θ): Daily time decay loss (${currencySymbol}/day)`}>Theta</th>}
+                  {visibleGreeks.gamma && <th style={{ padding: '4px 6px' }} title={`Gamma (Γ): Delta rate of change per ${currencySymbol}1 move`}>Gamma</th>}
+                  {visibleGreeks.delta && <th style={{ padding: '4px 6px' }} title={`Delta (Δ): Sensitivity to ${currencySymbol}1 underlying price change`}>Delta</th>}
+                  {visibleGreeks.iv && <th style={{ padding: '4px 6px' }}>IV</th>}
+                  <th style={{ padding: '4px 6px' }}>Vol</th>
+                  <th style={{ padding: '4px 6px' }}>OI Chg %</th>
+                  <th style={{ padding: '4px 6px' }}>OI</th>
                 </tr>
               </thead>
 
               <tbody>
-                {filteredStrikes.length === 0 ? (
+                {loading && filteredStrikes.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={showGreeks ? 19 : 9}
+                      colSpan={totalTableColSpan}
+                      data-testid="option-chain-loading-state"
+                      style={{
+                        textAlign: 'center',
+                        padding: '60px 20px',
+                        color: themeStyles.subtextColor,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          gap: '12px',
+                        }}
+                      >
+                        <RefreshCw
+                          size={24}
+                          style={{
+                            animation: 'spin 1s linear infinite',
+                            color: '#2962ff',
+                          }}
+                        />
+                        <span style={{ fontSize: '13px', fontWeight: 600, color: themeStyles.titleColor }}>
+                          Loading option chain for {optionChainUnderlying}…
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                ) : filteredStrikes.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={totalTableColSpan}
                       data-testid="option-chain-empty-state"
                       style={{
                         textAlign: 'center',
@@ -2047,17 +3088,29 @@ export const OptionChainModal: React.FC = () => {
                           <AlertCircle size={24} />
                         </div>
                         <div>
-                          <div style={{ fontSize: '15px', fontWeight: 700, color: themeStyles.titleColor, marginBottom: '6px' }}>
+                          <div style={{ fontSize: '15px', fontWeight: 600, color: themeStyles.titleColor, marginBottom: '6px' }}>
                             No Exchange Options Market for {optionChainUnderlying}
                           </div>
                           <div style={{ fontSize: '12px', lineHeight: '18px', color: themeStyles.subtextColor }}>
-                            Worldwide crypto options exchanges (Deribit, Delta India) do not list options contracts for {optionChainUnderlying}.
-                            Genuine exchange options are available for: <strong>BTC, ETH, SOL, XRP, AVAX, TRX, HYPE, and XAUT</strong>.
+                            {isNseMode ? (
+                              <>
+                                NSE India options contracts are currently unavailable or unlisted for {optionChainUnderlying}.{' '}
+                                Supported NSE underlyings include:{' '}
+                                <strong>NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50, RELIANCE, HDFCBANK, SBIN, INFY, TCS</strong>.
+                              </>
+                            ) : (
+                              <>
+                                Worldwide crypto options exchanges (Deribit, Delta India) do not list options contracts for {optionChainUnderlying}.
+                                Genuine exchange options are available for: <strong>BTC, ETH, SOL, XRP, AVAX, TRX, HYPE, and XAUT</strong>.
+                              </>
+                            )}
                           </div>
                         </div>
                         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center', marginTop: '6px' }}>
-                          {(optionChainProvider === 'COINDCX' || optionChainProvider === 'DELTA'
-                            ? ['BTC', 'ETH', 'XAUT']
+                          {(isNseMode
+                            ? ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'RELIANCE']
+                            : optionChainProvider === 'COINDCX' || optionChainProvider === 'DELTA'
+                            ? ['BTC', 'ETH', 'XAUT', 'SOL']
                             : ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX']
                           ).map((sym) => (
                             <button
@@ -2065,13 +3118,13 @@ export const OptionChainModal: React.FC = () => {
                               type="button"
                               data-testid={`opt-empty-switch-${sym.toLowerCase()}`}
                               onClick={() => {
-                                setOptionChainUnderlying(sym);
+                                handleSelectUnderlying(sym);
                                 setSelectedContract(null);
                               }}
                               style={{
                                 padding: '6px 14px',
                                 fontSize: '12px',
-                                fontWeight: 700,
+                                fontWeight: 600,
                                 backgroundColor: '#2962ff',
                                 color: '#ffffff',
                                 border: 'none',
@@ -2094,6 +3147,7 @@ export const OptionChainModal: React.FC = () => {
                   return (
                     <tr
                       key={row.strike}
+                      ref={isAtm ? atmRowRef : undefined}
                       data-testid={`opt-row-${row.strike}`}
                       className={`option-chain-row ${isAtm ? 'atm-row' : ''}`}
                       style={{
@@ -2105,7 +3159,7 @@ export const OptionChainModal: React.FC = () => {
                       {/* CALL: OI with Visual Profile Bar */}
                       <td
                         style={{
-                          padding: '6px 10px',
+                          padding: '3px 8px',
                           backgroundColor: row.call.isItm ? 'rgba(8, 153, 129, 0.06)' : undefined,
                           color: row.call.isItm ? themeStyles.titleColor : themeStyles.subtextColor,
                           position: 'relative',
@@ -2132,7 +3186,7 @@ export const OptionChainModal: React.FC = () => {
                               title="Major Resistance Wall (Highest Call Open Interest)"
                               style={{
                                 fontSize: '8.5px',
-                                fontWeight: 800,
+                                fontWeight: 600,
                                 padding: '1px 3px',
                                 borderRadius: '2px',
                                 backgroundColor: '#089981',
@@ -2143,7 +3197,7 @@ export const OptionChainModal: React.FC = () => {
                               RES
                             </span>
                           )}
-                          <span style={{ fontWeight: row.strike === maxCallOiStrike ? 800 : 500 }}>
+                          <span style={{ fontWeight: 600 }}>
                             {row.call.oi.toLocaleString()}
                           </span>
                         </div>
@@ -2152,9 +3206,9 @@ export const OptionChainModal: React.FC = () => {
                       {/* CALL: OI % Change with Buildup Badge (LB / SB / SC / LU) */}
                       <td
                         style={{
-                          padding: '6px 8px',
+                          padding: '3px 6px',
                           backgroundColor: row.call.isItm ? 'rgba(8, 153, 129, 0.06)' : undefined,
-                          fontFamily: "'JetBrains Mono', Consolas, monospace",
+                          fontFamily: 'var(--font-ui)',
                           fontSize: '11px',
                           whiteSpace: 'nowrap',
                         }}
@@ -2165,19 +3219,19 @@ export const OptionChainModal: React.FC = () => {
                       {/* CALL: Volume */}
                       <td
                         style={{
-                          padding: '6px 10px',
+                          padding: '3px 8px',
                           backgroundColor: row.call.isItm ? 'rgba(8, 153, 129, 0.06)' : undefined,
                           color: row.call.isItm ? themeStyles.titleColor : themeStyles.subtextColor,
                         }}
                       >
-                        {row.call.volume.toLocaleString()}
+                        {(row.call.volume ?? 0).toLocaleString()}
                       </td>
 
                       {/* CALL: IV */}
-                      {showGreeks && (
+                      {visibleGreeks.iv && (
                         <td
                           style={{
-                            padding: '6px 8px',
+                            padding: '3px 6px',
                             backgroundColor: row.call.isItm ? 'rgba(8, 153, 129, 0.06)' : undefined,
                             color: row.call.isItm ? themeStyles.titleColor : themeStyles.subtextColor,
                           }}
@@ -2187,60 +3241,60 @@ export const OptionChainModal: React.FC = () => {
                       )}
 
                       {/* CALL: Delta */}
-                      {showGreeks && (
+                      {visibleGreeks.delta && (
                         <td
                           style={{
-                            padding: '6px 8px',
+                            padding: '3px 6px',
                             backgroundColor: row.call.isItm ? 'rgba(8, 153, 129, 0.06)' : undefined,
                             color: '#089981',
-                            fontWeight: row.call.isItm ? 700 : 400,
+                            fontWeight: 600,
                           }}
-                          title="Delta (Δ): Sensitivity to $1 underlying price change"
+                          title={`Delta (Δ): Sensitivity to ${currencySymbol}1 underlying price change`}
                         >
                           {row.call.delta}
                         </td>
                       )}
 
                       {/* CALL: Gamma */}
-                      {showGreeks && (
+                      {visibleGreeks.gamma && (
                         <td
                           style={{
-                            padding: '6px 8px',
+                            padding: '3px 6px',
                             backgroundColor: row.call.isItm ? 'rgba(8, 153, 129, 0.06)' : undefined,
                             color: '#f59e0b',
-                            fontFamily: "'JetBrains Mono', Consolas, monospace",
+                            fontFamily: 'var(--font-ui)',
                           }}
-                          title="Gamma (Γ): Delta rate of change per $1 underlying move"
+                          title={`Gamma (Γ): Delta rate of change per ${currencySymbol}1 underlying move`}
                         >
                           {row.call.gamma !== undefined ? row.call.gamma : (data?.spotPrice && data.spotPrice >= 10000 ? 0.0002 : 0.002)}
                         </td>
                       )}
 
                       {/* CALL: Theta */}
-                      {showGreeks && (
+                      {visibleGreeks.theta && (
                         <td
                           style={{
-                            padding: '6px 8px',
+                            padding: '3px 6px',
                             backgroundColor: row.call.isItm ? 'rgba(8, 153, 129, 0.06)' : undefined,
                             color: '#f23645',
-                            fontFamily: "'JetBrains Mono', Consolas, monospace",
+                            fontFamily: 'var(--font-ui)',
                           }}
-                          title="Theta (Θ): Daily time decay loss ($/day)"
+                          title={`Theta (Θ): Daily time decay loss (${currencySymbol}/day)`}
                         >
                           {row.call.theta !== undefined ? row.call.theta : -25.5}
                         </td>
                       )}
 
                       {/* CALL: Vega */}
-                      {showGreeks && (
+                      {visibleGreeks.vega && (
                         <td
                           style={{
-                            padding: '6px 8px',
+                            padding: '3px 6px',
                             backgroundColor: row.call.isItm ? 'rgba(8, 153, 129, 0.06)' : undefined,
                             color: '#818cf8',
-                            fontFamily: "'JetBrains Mono', Consolas, monospace",
+                            fontFamily: 'var(--font-ui)',
                           }}
-                          title="Vega (V): Dollar change per 1% change in IV"
+                          title={`Vega (V): ${quoteCurrencyLabel} change per 1% change in IV`}
                         >
                           {row.call.vega !== undefined ? row.call.vega : 10.8}
                         </td>
@@ -2249,20 +3303,20 @@ export const OptionChainModal: React.FC = () => {
                       {/* CALL: LTP & Quick Buy/Sell Buttons */}
                       <td
                         style={{
-                          padding: '6px 8px',
+                          padding: '3px 6px',
                           borderRight: `1px solid ${themeStyles.containerBorder}`,
                           backgroundColor: row.call.isItm ? 'rgba(8, 153, 129, 0.12)' : undefined,
                         }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '4px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '3px' }}>
                           <button
                             type="button"
                             className="option-chain-ltp-btn option-chain-ltp-call"
                             style={{
                               border: 'none',
                               cursor: 'pointer',
-                              fontWeight: 700,
-                              padding: '3px 7px',
+                              fontWeight: 600,
+                              padding: '2px 6px',
                               borderRadius: '4px',
                               backgroundColor: 'rgba(8, 153, 129, 0.14)',
                               color: '#089981',
@@ -2273,20 +3327,20 @@ export const OptionChainModal: React.FC = () => {
                             title={`Click to place Paper BUY for ${row.call.symbol}`}
                             onClick={() => handleQuickTrade('BUY', row.call.symbol, row.call.ltp, row.strike, 'CALL', row.call.iv, row.call.delta, row.call.gamma, row.call.theta, row.call.vega)}
                           >
-                            ${formatPrice(row.call.ltp)}
+                            {currencySymbol}{formatPrice(row.call.ltp)}
                           </button>
                           <button
                             type="button"
                             data-testid={`opt-buy-call-${row.strike}`}
-                            title={`Buy Call @ $${row.call.ltp}`}
+                            title={`Buy Call @ ${currencySymbol}${row.call.ltp}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleQuickTrade('BUY', row.call.symbol, row.call.ltp, row.strike, 'CALL', row.call.iv, row.call.delta, row.call.gamma, row.call.theta, row.call.vega);
                             }}
                             style={{
-                              padding: '2px 5px',
+                              padding: '1px 5px',
                               fontSize: '10px',
-                              fontWeight: 800,
+                              fontWeight: 600,
                               borderRadius: '3px',
                               border: '1px solid rgba(8, 153, 129, 0.4)',
                               backgroundColor: 'rgba(8, 153, 129, 0.15)',
@@ -2300,15 +3354,15 @@ export const OptionChainModal: React.FC = () => {
                           <button
                             type="button"
                             data-testid={`opt-sell-call-${row.strike}`}
-                            title={`Sell Call @ $${row.call.ltp}`}
+                            title={`Sell Call @ ${currencySymbol}${row.call.ltp}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleQuickTrade('SELL', row.call.symbol, row.call.ltp, row.strike, 'CALL', row.call.iv, row.call.delta, row.call.gamma, row.call.theta, row.call.vega);
                             }}
                             style={{
-                              padding: '2px 5px',
+                              padding: '1px 5px',
                               fontSize: '10px',
-                              fontWeight: 800,
+                              fontWeight: 600,
                               borderRadius: '3px',
                               border: '1px solid rgba(242, 54, 69, 0.4)',
                               backgroundColor: 'rgba(242, 54, 69, 0.15)',
@@ -2319,16 +3373,55 @@ export const OptionChainModal: React.FC = () => {
                           >
                             S
                           </button>
+                          <button
+                            type="button"
+                            data-testid={`opt-chart-call-${row.strike}`}
+                            title={`View ${row.call.symbol} Chart & Greeks`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              userManuallySelectedStrikeRef.current = true;
+                              setSelectedContract({
+                                symbol: row.call.symbol,
+                                strike: row.strike,
+                                side: 'BUY',
+                                type: 'CALL',
+                                price: row.call.ltp,
+                                iv: row.call.iv,
+                                delta: row.call.delta,
+                                gamma: row.call.gamma,
+                                theta: row.call.theta,
+                                vega: row.call.vega,
+                              });
+                              setOrderPrice(row.call.ltp);
+                              setIsOrderPanelOpen(true);
+                            }}
+                            style={{
+                              padding: '1px 4px',
+                              fontSize: '10px',
+                              fontWeight: 600,
+                              borderRadius: '3px',
+                              border: '1px solid rgba(41, 98, 255, 0.4)',
+                              backgroundColor: 'rgba(41, 98, 255, 0.15)',
+                              color: '#2962ff',
+                              cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              lineHeight: '13px',
+                            }}
+                          >
+                            <BarChart2 size={11} />
+                          </button>
                         </div>
                       </td>
 
-                      {/* STRIKE CENTER (CoinDCX Style Border & ATM Tag + Buy/Sell Actions) */}
+                      {/* STRIKE CENTER (Compact Single-Row Layout: [Buy] Strike [ATM] [Sell]) */}
                       <td
                         className="option-chain-strike-cell"
                         style={{
-                          padding: '6px 8px',
+                          padding: '3px 6px',
                           textAlign: 'center',
-                          fontWeight: 700,
+                          fontWeight: 600,
                           backgroundColor: isAtm ? themeStyles.strikeCellAtmBg : themeStyles.strikeCellBg,
                           color: isAtm ? themeStyles.strikeAtmColor : themeStyles.strikeTextColor,
                           borderLeft: isAtm ? `2px solid ${themeStyles.strikeAtmBorder}` : `1px solid ${themeStyles.containerBorder}`,
@@ -2339,8 +3432,10 @@ export const OptionChainModal: React.FC = () => {
                               : 'inset 0 0 8px rgba(2, 132, 199, 0.12)'
                             : 'none',
                           cursor: 'pointer',
+                          whiteSpace: 'nowrap',
                         }}
                         onClick={() => {
+                          userManuallySelectedStrikeRef.current = true;
                           setSelectedContract({
                             symbol: row.call.symbol,
                             strike: row.strike,
@@ -2353,15 +3448,37 @@ export const OptionChainModal: React.FC = () => {
                           setOrderPrice(row.call.ltp);
                           setIsOrderPanelOpen(true);
                         }}
-                        title={`Click to select Strike $${formatStrike(row.strike)} for Buy/Sell order`}
+                        title={`Click to select Strike ${currencySymbol}${formatStrike(row.strike)} for Buy/Sell order`}
                       >
-                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '3px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px' }}>
+                          <button
+                            type="button"
+                            data-testid={`opt-strike-buy-${row.strike}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleQuickTrade('BUY', row.call.symbol, row.call.ltp, row.strike, 'CALL', row.call.iv, row.call.delta, row.call.gamma, row.call.theta, row.call.vega);
+                            }}
+                            title={`Buy Call for strike ${row.strike}`}
+                            style={{
+                              padding: '1px 4px',
+                              fontSize: '9px',
+                              fontWeight: 600,
+                              borderRadius: '3px',
+                              backgroundColor: 'rgba(8, 153, 129, 0.16)',
+                              color: '#089981',
+                              border: '1px solid rgba(8, 153, 129, 0.35)',
+                              cursor: 'pointer',
+                              lineHeight: '12px',
+                            }}
+                          >
+                            Buy
+                          </button>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}>
                             {isAtm && (
                               <span
                                 style={{
-                                  width: '6px',
-                                  height: '6px',
+                                  width: '5px',
+                                  height: '5px',
                                   borderRadius: '50%',
                                   backgroundColor: themeStyles.strikeAtmColor,
                                   display: 'inline-block',
@@ -2370,7 +3487,7 @@ export const OptionChainModal: React.FC = () => {
                                 title="At The Money (ATM)"
                               />
                             )}
-                            <span style={{ fontSize: isAtm ? '12px' : '11.5px', letterSpacing: '0.02em' }}>
+                            <span style={{ fontSize: isAtm ? '11.5px' : '11px', letterSpacing: '0.02em' }}>
                               {formatStrike(row.strike)}
                             </span>
                             {isAtm && (
@@ -2380,89 +3497,64 @@ export const OptionChainModal: React.FC = () => {
                                   backgroundColor: isDark ? 'rgba(0, 229, 255, 0.2)' : 'rgba(2, 132, 199, 0.15)',
                                   color: themeStyles.strikeAtmColor,
                                   border: `1px solid ${isDark ? 'rgba(0, 229, 255, 0.4)' : 'rgba(2, 132, 199, 0.35)'}`,
-                                  fontSize: '9px',
-                                  padding: '1px 5px',
+                                  fontSize: '8.5px',
+                                  padding: '0px 4px',
                                   borderRadius: '3px',
-                                  fontWeight: 700,
-                                  fontFamily: "'JetBrains Mono', Consolas, monospace",
+                                  fontWeight: 600,
+                                  fontFamily: 'var(--font-ui)',
+                                  lineHeight: '13px',
                                 }}
                               >
                                 ATM
                               </span>
                             )}
                           </div>
-
-                          {/* Direct Buy/Sell Option on Strike Price */}
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '3px' }}>
-                            <button
-                              type="button"
-                              data-testid={`opt-strike-buy-${row.strike}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleQuickTrade('BUY', row.call.symbol, row.call.ltp, row.strike, 'CALL', row.call.iv, row.call.delta, row.call.gamma, row.call.theta, row.call.vega);
-                              }}
-                              title={`Buy Call for strike ${row.strike}`}
-                              style={{
-                                padding: '1px 5px',
-                                fontSize: '9px',
-                                fontWeight: 700,
-                                borderRadius: '3px',
-                                backgroundColor: 'rgba(8, 153, 129, 0.16)',
-                                color: '#089981',
-                                border: '1px solid rgba(8, 153, 129, 0.35)',
-                                cursor: 'pointer',
-                                lineHeight: '12px',
-                              }}
-                            >
-                              Buy
-                            </button>
-                            <button
-                              type="button"
-                              data-testid={`opt-strike-sell-${row.strike}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleQuickTrade('SELL', row.put.symbol, row.put.ltp, row.strike, 'PUT', row.put.iv, row.put.delta, row.put.gamma, row.put.theta, row.put.vega);
-                              }}
-                              title={`Sell Put for strike ${row.strike}`}
-                              style={{
-                                padding: '1px 5px',
-                                fontSize: '9px',
-                                fontWeight: 700,
-                                borderRadius: '3px',
-                                backgroundColor: 'rgba(242, 54, 69, 0.16)',
-                                color: '#f23645',
-                                border: '1px solid rgba(242, 54, 69, 0.35)',
-                                cursor: 'pointer',
-                                lineHeight: '12px',
-                              }}
-                            >
-                              Sell
-                            </button>
-                          </div>
+                          <button
+                            type="button"
+                            data-testid={`opt-strike-sell-${row.strike}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleQuickTrade('SELL', row.put.symbol, row.put.ltp, row.strike, 'PUT', row.put.iv, row.put.delta, row.put.gamma, row.put.theta, row.put.vega);
+                            }}
+                            title={`Sell Put for strike ${row.strike}`}
+                            style={{
+                              padding: '1px 4px',
+                              fontSize: '9px',
+                              fontWeight: 600,
+                              borderRadius: '3px',
+                              backgroundColor: 'rgba(242, 54, 69, 0.16)',
+                              color: '#f23645',
+                              border: '1px solid rgba(242, 54, 69, 0.35)',
+                              cursor: 'pointer',
+                              lineHeight: '12px',
+                            }}
+                          >
+                            Sell
+                          </button>
                         </div>
                       </td>
 
                       {/* PUT: Quick Buy/Sell & LTP */}
                       <td
                         style={{
-                          padding: '6px 8px',
+                          padding: '3px 6px',
                           borderLeft: `1px solid ${themeStyles.containerBorder}`,
                           backgroundColor: row.put.isItm ? 'rgba(242, 54, 69, 0.12)' : undefined,
                         }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: '4px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: '3px' }}>
                           <button
                             type="button"
                             data-testid={`opt-buy-put-${row.strike}`}
-                            title={`Buy Put @ $${row.put.ltp}`}
+                            title={`Buy Put @ ${currencySymbol}${row.put.ltp}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleQuickTrade('BUY', row.put.symbol, row.put.ltp, row.strike, 'PUT', row.put.iv, row.put.delta, row.put.gamma, row.put.theta, row.put.vega);
                             }}
                             style={{
-                              padding: '2px 5px',
+                              padding: '1px 5px',
                               fontSize: '10px',
-                              fontWeight: 800,
+                              fontWeight: 600,
                               borderRadius: '3px',
                               border: '1px solid rgba(8, 153, 129, 0.4)',
                               backgroundColor: 'rgba(8, 153, 129, 0.15)',
@@ -2476,15 +3568,15 @@ export const OptionChainModal: React.FC = () => {
                           <button
                             type="button"
                             data-testid={`opt-sell-put-${row.strike}`}
-                            title={`Sell Put @ $${row.put.ltp}`}
+                            title={`Sell Put @ ${currencySymbol}${row.put.ltp}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleQuickTrade('SELL', row.put.symbol, row.put.ltp, row.strike, 'PUT', row.put.iv, row.put.delta, row.put.gamma, row.put.theta, row.put.vega);
                             }}
                             style={{
-                              padding: '2px 5px',
+                              padding: '1px 5px',
                               fontSize: '10px',
-                              fontWeight: 800,
+                              fontWeight: 600,
                               borderRadius: '3px',
                               border: '1px solid rgba(242, 54, 69, 0.4)',
                               backgroundColor: 'rgba(242, 54, 69, 0.15)',
@@ -2497,12 +3589,51 @@ export const OptionChainModal: React.FC = () => {
                           </button>
                           <button
                             type="button"
+                            data-testid={`opt-chart-put-${row.strike}`}
+                            title={`View ${row.put.symbol} Chart & Greeks`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              userManuallySelectedStrikeRef.current = true;
+                              setSelectedContract({
+                                symbol: row.put.symbol,
+                                strike: row.strike,
+                                side: 'BUY',
+                                type: 'PUT',
+                                price: row.put.ltp,
+                                iv: row.put.iv,
+                                delta: row.put.delta,
+                                gamma: row.put.gamma,
+                                theta: row.put.theta,
+                                vega: row.put.vega,
+                              });
+                              setOrderPrice(row.put.ltp);
+                              setIsOrderPanelOpen(true);
+                            }}
+                            style={{
+                              padding: '1px 4px',
+                              fontSize: '10px',
+                              fontWeight: 600,
+                              borderRadius: '3px',
+                              border: '1px solid rgba(41, 98, 255, 0.4)',
+                              backgroundColor: 'rgba(41, 98, 255, 0.15)',
+                              color: '#2962ff',
+                              cursor: 'pointer',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              lineHeight: '13px',
+                            }}
+                          >
+                            <BarChart2 size={11} />
+                          </button>
+                          <button
+                            type="button"
                             className="option-chain-ltp-btn option-chain-ltp-put"
                             style={{
                               border: 'none',
                               cursor: 'pointer',
-                              fontWeight: 700,
-                              padding: '3px 7px',
+                              fontWeight: 600,
+                              padding: '2px 6px',
                               borderRadius: '4px',
                               backgroundColor: 'rgba(242, 54, 69, 0.14)',
                               color: '#f23645',
@@ -2513,76 +3644,76 @@ export const OptionChainModal: React.FC = () => {
                             title={`Click to place Paper SELL for ${row.put.symbol}`}
                             onClick={() => handleQuickTrade('SELL', row.put.symbol, row.put.ltp, row.strike, 'PUT', row.put.iv, row.put.delta, row.put.gamma, row.put.theta, row.put.vega)}
                           >
-                            ${formatPrice(row.put.ltp)}
+                            {currencySymbol}{formatPrice(row.put.ltp)}
                           </button>
                         </div>
                       </td>
 
                       {/* PUT: Vega */}
-                      {showGreeks && (
+                      {visibleGreeks.vega && (
                         <td
                           style={{
-                            padding: '6px 8px',
+                            padding: '3px 6px',
                             backgroundColor: row.put.isItm ? 'rgba(242, 54, 69, 0.06)' : undefined,
                             color: '#818cf8',
-                            fontFamily: "'JetBrains Mono', Consolas, monospace",
+                            fontFamily: 'var(--font-ui)',
                           }}
-                          title="Vega (V): Dollar change per 1% change in IV"
+                          title={`Vega (V): ${quoteCurrencyLabel} change per 1% change in IV`}
                         >
                           {row.put.vega !== undefined ? row.put.vega : 10.8}
                         </td>
                       )}
 
                       {/* PUT: Theta */}
-                      {showGreeks && (
+                      {visibleGreeks.theta && (
                         <td
                           style={{
-                            padding: '6px 8px',
+                            padding: '3px 6px',
                             backgroundColor: row.put.isItm ? 'rgba(242, 54, 69, 0.06)' : undefined,
                             color: '#f23645',
-                            fontFamily: "'JetBrains Mono', Consolas, monospace",
+                            fontFamily: 'var(--font-ui)',
                           }}
-                          title="Theta (Θ): Daily time decay loss ($/day)"
+                          title={`Theta (Θ): Daily time decay loss (${currencySymbol}/day)`}
                         >
                           {row.put.theta !== undefined ? row.put.theta : -25.5}
                         </td>
                       )}
 
                       {/* PUT: Gamma */}
-                      {showGreeks && (
+                      {visibleGreeks.gamma && (
                         <td
                           style={{
-                            padding: '6px 8px',
+                            padding: '3px 6px',
                             backgroundColor: row.put.isItm ? 'rgba(242, 54, 69, 0.06)' : undefined,
                             color: '#f59e0b',
-                            fontFamily: "'JetBrains Mono', Consolas, monospace",
+                            fontFamily: 'var(--font-ui)',
                           }}
-                          title="Gamma (Γ): Delta rate of change per $1 underlying move"
+                          title={`Gamma (Γ): Delta rate of change per ${currencySymbol}1 underlying move`}
                         >
                           {row.put.gamma !== undefined ? row.put.gamma : (data?.spotPrice && data.spotPrice >= 10000 ? 0.0002 : 0.002)}
                         </td>
                       )}
 
                       {/* PUT: Delta */}
-                      {showGreeks && (
+                      {visibleGreeks.delta && (
                         <td
                           style={{
-                            padding: '6px 8px',
+                            padding: '3px 6px',
                             backgroundColor: row.put.isItm ? 'rgba(242, 54, 69, 0.06)' : undefined,
                             color: '#f23645',
-                            fontWeight: row.put.isItm ? 700 : 400,
+                            fontWeight: 600,
                           }}
-                          title="Delta (Δ): Sensitivity to $1 underlying price change"
+                          title={`Delta (Δ): Sensitivity to ${currencySymbol}1 underlying price change`}
                         >
                           {row.put.delta}
                         </td>
                       )}
 
                       {/* PUT: IV */}
-                      {showGreeks && (
+                      {visibleGreeks.iv && (
                         <td
                           style={{
-                            padding: '6px 8px',
+                            padding: '3px 6px',
                             backgroundColor: row.put.isItm ? 'rgba(242, 54, 69, 0.06)' : undefined,
                             color: row.put.isItm ? themeStyles.titleColor : themeStyles.subtextColor,
                           }}
@@ -2594,20 +3725,20 @@ export const OptionChainModal: React.FC = () => {
                       {/* PUT: Volume */}
                       <td
                         style={{
-                          padding: '6px 10px',
+                          padding: '3px 8px',
                           backgroundColor: row.put.isItm ? 'rgba(242, 54, 69, 0.06)' : undefined,
                           color: row.put.isItm ? themeStyles.titleColor : themeStyles.subtextColor,
                         }}
                       >
-                        {row.put.volume.toLocaleString()}
+                        {(row.put.volume ?? 0).toLocaleString()}
                       </td>
 
                       {/* PUT: OI % Change with Buildup Badge (LB / SB / SC / LU) */}
                       <td
                         style={{
-                          padding: '6px 8px',
+                          padding: '3px 6px',
                           backgroundColor: row.put.isItm ? 'rgba(242, 54, 69, 0.06)' : undefined,
-                          fontFamily: "'JetBrains Mono', Consolas, monospace",
+                          fontFamily: 'var(--font-ui)',
                           fontSize: '11px',
                           whiteSpace: 'nowrap',
                         }}
@@ -2618,7 +3749,7 @@ export const OptionChainModal: React.FC = () => {
                       {/* PUT: OI with Visual Profile Bar */}
                       <td
                         style={{
-                          padding: '6px 10px',
+                          padding: '3px 8px',
                           backgroundColor: row.put.isItm ? 'rgba(242, 54, 69, 0.06)' : undefined,
                           color: row.put.isItm ? themeStyles.titleColor : themeStyles.subtextColor,
                           position: 'relative',
@@ -2640,7 +3771,7 @@ export const OptionChainModal: React.FC = () => {
                           }}
                         />
                         <div style={{ position: 'relative', zIndex: 1, display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: '4px' }}>
-                          <span style={{ fontWeight: row.strike === maxPutOiStrike ? 800 : 500 }}>
+                          <span style={{ fontWeight: 600 }}>
                             {row.put.oi.toLocaleString()}
                           </span>
                           {row.strike === maxPutOiStrike && (
@@ -2648,7 +3779,7 @@ export const OptionChainModal: React.FC = () => {
                               title="Major Support Wall (Highest Put Open Interest)"
                               style={{
                                 fontSize: '8.5px',
-                                fontWeight: 800,
+                                fontWeight: 600,
                                 padding: '1px 3px',
                                 borderRadius: '2px',
                                 backgroundColor: '#f23645',
@@ -2668,7 +3799,34 @@ export const OptionChainModal: React.FC = () => {
             </tbody>
             </table>
           </div>
-          ) : (
+          ) : viewMode === 'pcr' ? (
+            <OptionPcrChartView
+              data={data}
+              strikes={filteredStrikes}
+              strikeRange={strikeRange}
+              onChangeStrikeRange={(nextRange) => setStrikeRange(nextRange)}
+              underlying={optionChainUnderlying}
+              currencySymbol={currencySymbol}
+              isDark={isDark}
+              onSelectStrike={(row) => {
+                userManuallySelectedStrikeRef.current = true;
+                setSelectedContract({
+                  symbol: row.call.symbol,
+                  strike: row.strike,
+                  side: 'BUY',
+                  type: 'CALL',
+                  price: row.call.ltp,
+                  iv: row.call.iv,
+                  delta: row.call.delta,
+                  gamma: row.call.gamma,
+                  theta: row.call.theta,
+                  vega: row.call.vega,
+                });
+                setOrderPrice(row.call.ltp);
+                setIsOrderPanelOpen(true);
+              }}
+            />
+          ) : viewMode === 'chart' ? (
             /* CoinDCX OI Chart View */
             <div
               className="option-chain-chart-container"
@@ -2716,7 +3874,7 @@ export const OptionChainModal: React.FC = () => {
                       style={{
                         padding: '4px 10px',
                         fontSize: '11px',
-                        fontWeight: 700,
+                        fontWeight: 600,
                         borderRadius: '4px',
                         border: 'none',
                         cursor: 'pointer',
@@ -2734,7 +3892,7 @@ export const OptionChainModal: React.FC = () => {
                       style={{
                         padding: '4px 10px',
                         fontSize: '11px',
-                        fontWeight: 700,
+                        fontWeight: 600,
                         borderRadius: '4px',
                         border: 'none',
                         cursor: 'pointer',
@@ -2751,7 +3909,7 @@ export const OptionChainModal: React.FC = () => {
                     <span>Strikes:</span>
                     <select
                       value={strikeRange}
-                      onChange={(e) => setStrikeRange(e.target.value as '10' | '20' | 'all')}
+                      onChange={(e) => setStrikeRange(e.target.value as '10' | '20' | '50' | 'all')}
                       style={{
                         backgroundColor: themeStyles.inputBg,
                         border: `1px solid ${themeStyles.inputBorder}`,
@@ -2764,7 +3922,8 @@ export const OptionChainModal: React.FC = () => {
                     >
                       <option value="10">10 Strikes</option>
                       <option value="20">20 Strikes</option>
-                      <option value="all">All Strikes</option>
+                      <option value="50">50 Strikes</option>
+                      <option value="all">{data?.strikes?.length ? `All Strikes (${data.strikes.length})` : 'All Strikes'}</option>
                     </select>
                   </div>
                 </div>
@@ -2782,13 +3941,13 @@ export const OptionChainModal: React.FC = () => {
                   {data?.maxPainStrike && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
                       <span style={{ width: '10px', height: '10px', backgroundColor: '#8b5cf6', borderRadius: '2px', display: 'inline-block' }} />
-                      <span style={{ color: '#8b5cf6' }}>Max Pain (${formatStrike(data.maxPainStrike)})</span>
+                      <span style={{ color: '#8b5cf6' }}>Max Pain ({currencySymbol}{formatStrike(data.maxPainStrike)})</span>
                     </div>
                   )}
                   {data?.spotPrice && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
                       <span style={{ width: '10px', height: '2px', backgroundColor: '#00e5ff', display: 'inline-block' }} />
-                      <span style={{ color: '#00e5ff' }}>Spot (${formatPrice(data.spotPrice)})</span>
+                      <span style={{ color: '#00e5ff' }}>Spot ({currencySymbol}{formatPrice(data.spotPrice)})</span>
                     </div>
                   )}
                 </div>
@@ -2837,7 +3996,7 @@ export const OptionChainModal: React.FC = () => {
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         fontSize: '11px',
-                        fontFamily: "'JetBrains Mono', Consolas, monospace",
+                        fontFamily: 'var(--font-ui)',
                         color: themeStyles.subtextColor,
                         borderBottom: `1px solid ${themeStyles.containerBorder}`,
                         paddingBottom: '8px',
@@ -2846,13 +4005,13 @@ export const OptionChainModal: React.FC = () => {
                     >
                       {hoveredRow ? (
                         <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
-                          <span style={{ fontWeight: 800, color: hoveredRow.isAtm ? '#00e5ff' : themeStyles.titleColor }}>
-                            Strike: ${formatStrike(hoveredRow.strike)} {hoveredRow.isAtm ? '(ATM)' : ''}
+                          <span style={{ fontWeight: 600, color: hoveredRow.isAtm ? '#00e5ff' : themeStyles.titleColor }}>
+                            Strike: {currencySymbol}{formatStrike(hoveredRow.strike)} {hoveredRow.isAtm ? '(ATM)' : ''}
                           </span>
-                          <span style={{ color: '#089981', fontWeight: 700 }}>
+                          <span style={{ color: '#089981', fontWeight: 600 }}>
                             Call OI: {hoveredRow.call.oi.toLocaleString()} (Chg: {hoveredRow.call.oiChange >= 0 ? '+' : ''}{hoveredRow.call.oiChange})
                           </span>
-                          <span style={{ color: '#f23645', fontWeight: 700 }}>
+                          <span style={{ color: '#f23645', fontWeight: 600 }}>
                             Put OI: {hoveredRow.put.oi.toLocaleString()} (Chg: {hoveredRow.put.oiChange >= 0 ? '+' : ''}{hoveredRow.put.oiChange})
                           </span>
                           <span>
@@ -2897,7 +4056,7 @@ export const OptionChainModal: React.FC = () => {
                                 textAnchor="end"
                                 fill={themeStyles.subtextColor}
                                 fontSize="10"
-                                fontFamily="'JetBrains Mono', Consolas, monospace"
+                                fontFamily="var(--font-ui)"
                               >
                                 {Math.round(step * maxPlotVal).toLocaleString()}
                               </text>
@@ -2945,8 +4104,8 @@ export const OptionChainModal: React.FC = () => {
                                     textAnchor="middle"
                                     fill="#ffffff"
                                     fontSize="9.5"
-                                    fontWeight="800"
-                                    fontFamily="'JetBrains Mono', Consolas, monospace"
+                                    fontWeight={600}
+                                    fontFamily="var(--font-ui)"
                                   >
                                     MAX PAIN
                                   </text>
@@ -2986,8 +4145,8 @@ export const OptionChainModal: React.FC = () => {
                                     textAnchor="middle"
                                     fill={isDark ? '#000000' : '#ffffff'}
                                     fontSize="9.5"
-                                    fontWeight="800"
-                                    fontFamily="'JetBrains Mono', Consolas, monospace"
+                                    fontWeight={600}
+                                    fontFamily="var(--font-ui)"
                                   >
                                     SPOT
                                   </text>
@@ -3124,7 +4283,7 @@ export const OptionChainModal: React.FC = () => {
                                     textAnchor="middle"
                                     fill="#ffffff"
                                     fontSize="8"
-                                    fontWeight="800"
+                                    fontWeight={600}
                                   >
                                     RES
                                   </text>
@@ -3148,7 +4307,7 @@ export const OptionChainModal: React.FC = () => {
                                     textAnchor="middle"
                                     fill="#ffffff"
                                     fontSize="8"
-                                    fontWeight="800"
+                                    fontWeight={600}
                                   >
                                     SUP
                                   </text>
@@ -3171,7 +4330,7 @@ export const OptionChainModal: React.FC = () => {
                                 }
                                 fontSize="11"
                                 fontWeight={s.isAtm ? '800' : '500'}
-                                fontFamily="'JetBrains Mono', Consolas, monospace"
+                                fontFamily="var(--font-ui)"
                               >
                                 {formatStrike(s.strike)}
                               </text>
@@ -3207,14 +4366,14 @@ export const OptionChainModal: React.FC = () => {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <span style={{ fontSize: '12px', fontWeight: 700, color: themeStyles.titleColor, display: 'flex', alignItems: 'center', gap: '5px' }}>
+                    <span style={{ fontSize: '12px', fontWeight: 600, color: themeStyles.titleColor, display: 'flex', alignItems: 'center', gap: '5px' }}>
                       <TrendingUp size={14} color="#2962ff" />
                       Put-Call Ratio (PCR)
                     </span>
                     <span
                       style={{
                         fontSize: '11px',
-                        fontWeight: 800,
+                        fontWeight: 600,
                         padding: '2px 8px',
                         borderRadius: '4px',
                         backgroundColor: pcrSentiment.bg,
@@ -3226,7 +4385,7 @@ export const OptionChainModal: React.FC = () => {
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
-                    <span style={{ fontSize: '22px', fontWeight: 800, fontFamily: "'JetBrains Mono', Consolas, monospace", color: themeStyles.titleColor }}>
+                    <span style={{ fontSize: '22px', fontWeight: 600, fontFamily: 'var(--font-ui)', color: themeStyles.titleColor }}>
                       {currentPcr.toFixed(2)}
                     </span>
                     <span style={{ fontSize: '11px', color: themeStyles.subtextColor }}>
@@ -3249,8 +4408,8 @@ export const OptionChainModal: React.FC = () => {
                           style={{
                             padding: '2px 6px',
                             fontSize: '10px',
-                            fontFamily: "'JetBrains Mono', Consolas, monospace",
-                            fontWeight: isThis ? 800 : 500,
+                            fontFamily: 'var(--font-ui)',
+                            fontWeight: 600,
                             borderRadius: '4px',
                             border: isThis ? '1px solid #2962ff' : `1px solid ${themeStyles.inputBorder}`,
                             backgroundColor: isThis ? 'rgba(41, 98, 255, 0.2)' : 'transparent',
@@ -3278,13 +4437,13 @@ export const OptionChainModal: React.FC = () => {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <span style={{ fontSize: '12px', fontWeight: 700, color: themeStyles.titleColor }}>
+                    <span style={{ fontSize: '12px', fontWeight: 600, color: themeStyles.titleColor }}>
                       Max Pain Strike
                     </span>
                     <span
                       style={{
                         fontSize: '10px',
-                        fontWeight: 700,
+                        fontWeight: 600,
                         padding: '2px 6px',
                         borderRadius: '4px',
                         backgroundColor: 'rgba(139, 92, 246, 0.15)',
@@ -3296,8 +4455,8 @@ export const OptionChainModal: React.FC = () => {
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
-                    <span style={{ fontSize: '22px', fontWeight: 800, fontFamily: "'JetBrains Mono', Consolas, monospace", color: '#8b5cf6' }}>
-                      ${data?.maxPainStrike ? formatStrike(data.maxPainStrike) : '---'}
+                    <span style={{ fontSize: '22px', fontWeight: 600, fontFamily: 'var(--font-ui)', color: '#8b5cf6' }}>
+                      {currencySymbol}{data?.maxPainStrike ? formatStrike(data.maxPainStrike) : '---'}
                     </span>
                     {data?.spotPrice && data?.maxPainStrike && (
                       <span style={{ fontSize: '11px', color: themeStyles.subtextColor }}>
@@ -3325,10 +4484,10 @@ export const OptionChainModal: React.FC = () => {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <span style={{ fontSize: '12px', fontWeight: 700, color: themeStyles.titleColor }}>
+                    <span style={{ fontSize: '12px', fontWeight: 600, color: themeStyles.titleColor }}>
                       OI Distribution (Calls vs Puts)
                     </span>
-                    <span style={{ fontSize: '11px', fontWeight: 700, color: themeStyles.subtextColor }}>
+                    <span style={{ fontSize: '11px', fontWeight: 600, color: themeStyles.subtextColor }}>
                       {data?.selectedExpiry}
                     </span>
                   </div>
@@ -3353,16 +4512,245 @@ export const OptionChainModal: React.FC = () => {
                     />
                   </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontFamily: "'JetBrains Mono', Consolas, monospace" }}>
-                    <span style={{ color: '#089981', fontWeight: 700 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontFamily: 'var(--font-ui)' }}>
+                    <span style={{ color: '#089981', fontWeight: 600 }}>
                       Calls: {callSharePct.toFixed(1)}% ({data?.totalCallOi?.toLocaleString()} {data?.underlying || optionChainUnderlying || 'BTC'})
                     </span>
-                    <span style={{ color: '#f23645', fontWeight: 700 }}>
+                    <span style={{ color: '#f23645', fontWeight: 600 }}>
                       Puts: {(100 - callSharePct).toFixed(1)}% ({data?.totalPutOi?.toLocaleString()} {data?.underlying || optionChainUnderlying || 'BTC'})
                     </span>
                   </div>
                 </div>
               </div>
+            </div>
+          ) : (
+            /* Option Premium Candlestick Chart View */
+            <div
+              className="option-chain-premium-container"
+              data-testid="option-chain-premium-container"
+              style={{
+                flex: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                overflowY: 'auto',
+                backgroundColor: themeStyles.containerBg,
+                padding: '16px 20px',
+                gap: '14px',
+              }}
+            >
+              {/* Premium Chart Controls Bar */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '10px',
+                  padding: '10px 16px',
+                  backgroundColor: isDark ? '#151924' : '#f8fafc',
+                  borderRadius: '8px',
+                  border: `1px solid ${themeStyles.containerBorder}`,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 600, color: themeStyles.subtextColor, textTransform: 'uppercase' }}>
+                    Strike:
+                  </span>
+                  <select
+                    data-testid="opt-premium-strike-select"
+                    value={selectedContract?.strike ?? (data?.strikes?.find((s) => s.isAtm)?.strike ?? data?.strikes?.[Math.floor(data?.strikes?.length / 2)]?.strike ?? 0)}
+                    onChange={(e) => {
+                      userManuallySelectedStrikeRef.current = true;
+                      const strikeNum = Number(e.target.value);
+                      const row = data?.strikes.find((s) => s.strike === strikeNum);
+                      if (row) {
+                        const isCall = selectedContract ? selectedContract.type === 'CALL' : true;
+                        const c = isCall ? row.call : row.put;
+                        setSelectedContract({
+                          symbol: c.symbol,
+                          strike: row.strike,
+                          type: isCall ? 'CALL' : 'PUT',
+                          side: 'BUY',
+                          price: c.ltp,
+                          iv: c.iv,
+                          delta: c.delta,
+                          gamma: c.gamma,
+                          theta: c.theta,
+                          vega: c.vega,
+                        });
+                      }
+                    }}
+                    style={{
+                      backgroundColor: isDark ? '#1e2433' : '#ffffff',
+                      color: themeStyles.titleColor,
+                      border: `1px solid ${themeStyles.containerBorder}`,
+                      borderRadius: '5px',
+                      padding: '4px 8px',
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {data?.strikes.map((s) => (
+                      <option key={s.strike} value={s.strike}>
+                        {currencySymbol}{formatStrike(s.strike)} {s.isAtm ? '(ATM)' : ''}
+                      </option>
+                    ))}
+                  </select>
+
+                  {/* Side Switcher (CALL / PUT) */}
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      backgroundColor: isDark ? '#1e2433' : '#e2e8f0',
+                      borderRadius: '6px',
+                      padding: '2px',
+                      gap: '2px',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      data-testid="opt-premium-side-call"
+                      onClick={() => {
+                        userManuallySelectedStrikeRef.current = true;
+                        const curStrike = selectedContract?.strike ?? (data?.strikes?.find((s) => s.isAtm)?.strike ?? data?.strikes?.[Math.floor((data?.strikes?.length || 1) / 2)]?.strike);
+                        const row = data?.strikes.find((s) => s.strike === curStrike);
+                        if (row) {
+                          setSelectedContract({
+                            symbol: row.call.symbol,
+                            strike: row.strike,
+                            type: 'CALL',
+                            side: 'BUY',
+                            price: row.call.ltp,
+                            iv: row.call.iv,
+                            delta: row.call.delta,
+                            gamma: row.call.gamma,
+                            theta: row.call.theta,
+                            vega: row.call.vega,
+                          });
+                        }
+                      }}
+                      style={{
+                        padding: '4px 12px',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        borderRadius: '4px',
+                        border: 'none',
+                        cursor: 'pointer',
+                        backgroundColor: (selectedContract?.type ?? 'CALL') === 'CALL' ? '#089981' : 'transparent',
+                        color: (selectedContract?.type ?? 'CALL') === 'CALL' ? '#ffffff' : themeStyles.subtextColor,
+                      }}
+                    >
+                      CALL
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="opt-premium-side-put"
+                      onClick={() => {
+                        userManuallySelectedStrikeRef.current = true;
+                        const curStrike = selectedContract?.strike ?? (data?.strikes?.find((s) => s.isAtm)?.strike ?? data?.strikes?.[Math.floor((data?.strikes?.length || 1) / 2)]?.strike);
+                        const row = data?.strikes.find((s) => s.strike === curStrike);
+                        if (row) {
+                          setSelectedContract({
+                            symbol: row.put.symbol,
+                            strike: row.strike,
+                            type: 'PUT',
+                            side: 'BUY',
+                            price: row.put.ltp,
+                            iv: row.put.iv,
+                            delta: row.put.delta,
+                            gamma: row.put.gamma,
+                            theta: row.put.theta,
+                            vega: row.put.vega,
+                          });
+                        }
+                      }}
+                      style={{
+                        padding: '4px 12px',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        borderRadius: '4px',
+                        border: 'none',
+                        cursor: 'pointer',
+                        backgroundColor: selectedContract?.type === 'PUT' ? '#f23645' : 'transparent',
+                        color: selectedContract?.type === 'PUT' ? '#ffffff' : themeStyles.subtextColor,
+                      }}
+                    >
+                      PUT
+                    </button>
+                  </div>
+                </div>
+
+                {/* Expiry Badge */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <span
+                    style={{
+                      fontSize: '11px',
+                      fontWeight: 600,
+                      padding: '3px 8px',
+                      borderRadius: '4px',
+                      backgroundColor: isDark ? '#232936' : '#e2e8f0',
+                      color: themeStyles.subtextColor,
+                    }}
+                  >
+                    Expiry: <strong style={{ color: themeStyles.titleColor }}>{optionChainExpiry || data?.selectedExpiry}</strong>
+                  </span>
+                </div>
+              </div>
+
+              {/* Main Premium Candlestick Chart Slot */}
+              {(() => {
+                const activeContract = selectedContract || (() => {
+                  const atm = data?.strikes.find((s) => s.isAtm) || data?.strikes?.[Math.floor((data?.strikes?.length || 1) / 2)];
+                  if (!atm) return null;
+                  return {
+                    symbol: atm.call.symbol,
+                    strike: atm.strike,
+                    type: 'CALL' as const,
+                    side: 'BUY' as const,
+                    price: atm.call.ltp,
+                    iv: atm.call.iv,
+                    delta: atm.call.delta,
+                    gamma: atm.call.gamma,
+                    theta: atm.call.theta,
+                    vega: atm.call.vega,
+                  };
+                })();
+
+                if (!activeContract) {
+                  return (
+                    <div style={{ display: 'grid', placeItems: 'center', padding: '60px', color: themeStyles.subtextColor }}>
+                      Select a strike to view the Option Premium Candlestick Chart.
+                    </div>
+                  );
+                }
+
+                return (
+                  <div style={{ flex: 1, minHeight: '380px' }}>
+                    <OptionContractMiniChart
+                      contract={activeContract}
+                      underlyingPrice={data?.spotPrice}
+                      currencySymbol={currencySymbol}
+                      isDark={isDark}
+                      onOpenInMainTab={() => {
+                        publishOptionTicker(activeContract.symbol, activeContract.price);
+                        addChartTab({
+                          symbol: activeContract.symbol,
+                          instrumentId: `OPTION:${activeContract.symbol}`,
+                          title: activeContract.symbol,
+                          timeframe: '1m',
+                          chartType: 'candlestick',
+                        });
+                        if (!embedded) {
+                          closeOptionChain();
+                        } else if (useAppStore.getState().activeWorkspace === 'options') {
+                          useAppStore.getState().setActiveWorkspace('chart');
+                        }
+                      }}
+                    />
+                  </div>
+                );
+              })()}
             </div>
           )}
 
@@ -3372,7 +4760,7 @@ export const OptionChainModal: React.FC = () => {
               className="option-chain-order-drawer"
               data-testid="option-chain-order-panel"
               style={{
-                width: '320px',
+                width: '360px',
                 flexShrink: 0,
                 borderLeft: `1px solid ${themeStyles.orderPanelBorder}`,
                 backgroundColor: themeStyles.orderPanelBg,
@@ -3387,11 +4775,11 @@ export const OptionChainModal: React.FC = () => {
               {/* Header */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div>
-                  <div style={{ fontSize: '13px', fontWeight: 800, color: themeStyles.titleColor, letterSpacing: '0.01em' }}>
+                  <div style={{ fontSize: '13px', fontWeight: 600, color: themeStyles.titleColor, letterSpacing: '0.01em' }}>
                     {selectedContract.symbol}
                   </div>
                   <div style={{ fontSize: '11px', color: themeStyles.subtextColor, marginTop: '2px' }}>
-                    Strike: <strong style={{ color: themeStyles.strikeAtmColor }}>${formatStrike(selectedContract.strike)}</strong> · {selectedContract.type}
+                    Strike: <strong style={{ color: themeStyles.strikeAtmColor }}>{currencySymbol}{formatStrike(selectedContract.strike)}</strong> · {selectedContract.type}
                   </div>
                 </div>
                 <button
@@ -3409,6 +4797,29 @@ export const OptionChainModal: React.FC = () => {
                   <X size={15} />
                 </button>
               </div>
+
+              {/* Interactive Option Contract Candlestick Chart & Greeks */}
+              <OptionContractMiniChart
+                contract={selectedContract}
+                underlyingPrice={data?.spotPrice}
+                currencySymbol={currencySymbol}
+                isDark={isDark}
+                onOpenInMainTab={() => {
+                  publishOptionTicker(selectedContract.symbol, selectedContract.price);
+                  addChartTab({
+                    symbol: selectedContract.symbol,
+                    instrumentId: `OPTION:${selectedContract.symbol}`,
+                    title: selectedContract.symbol,
+                    timeframe: '1m',
+                    chartType: 'candlestick',
+                  });
+                  if (!embedded) {
+                    closeOptionChain();
+                  } else if (useAppStore.getState().activeWorkspace === 'options') {
+                    useAppStore.getState().setActiveWorkspace('chart');
+                  }
+                }}
+              />
 
               {/* Side Switcher: BUY / SELL */}
               <div
@@ -3428,7 +4839,7 @@ export const OptionChainModal: React.FC = () => {
                   style={{
                     padding: '7px 0',
                     fontSize: '12px',
-                    fontWeight: 800,
+                    fontWeight: 600,
                     borderRadius: '6px',
                     border: 'none',
                     cursor: 'pointer',
@@ -3446,7 +4857,7 @@ export const OptionChainModal: React.FC = () => {
                   style={{
                     padding: '7px 0',
                     fontSize: '12px',
-                    fontWeight: 800,
+                    fontWeight: 600,
                     borderRadius: '6px',
                     border: 'none',
                     cursor: 'pointer',
@@ -3498,7 +4909,7 @@ export const OptionChainModal: React.FC = () => {
                   style={{
                     padding: '5px 0',
                     fontSize: '11px',
-                    fontWeight: 700,
+                    fontWeight: 600,
                     borderRadius: '6px',
                     border: 'none',
                     cursor: 'pointer',
@@ -3536,7 +4947,7 @@ export const OptionChainModal: React.FC = () => {
                   style={{
                     padding: '5px 0',
                     fontSize: '11px',
-                    fontWeight: 700,
+                    fontWeight: 600,
                     borderRadius: '6px',
                     border: 'none',
                     cursor: 'pointer',
@@ -3566,7 +4977,7 @@ export const OptionChainModal: React.FC = () => {
                     style={{
                       padding: '3px 8px',
                       fontSize: '10.5px',
-                      fontWeight: orderType === 'LIMIT' ? 700 : 500,
+                      fontWeight: 600,
                       borderRadius: '4px',
                       border: 'none',
                       cursor: 'pointer',
@@ -3582,7 +4993,7 @@ export const OptionChainModal: React.FC = () => {
                     style={{
                       padding: '3px 8px',
                       fontSize: '10.5px',
-                      fontWeight: orderType === 'MARKET' ? 700 : 500,
+                      fontWeight: 600,
                       borderRadius: '4px',
                       border: 'none',
                       cursor: 'pointer',
@@ -3598,7 +5009,7 @@ export const OptionChainModal: React.FC = () => {
               {/* Price Input */}
               <div>
                 <label style={{ fontSize: '11px', color: themeStyles.subtextColor, display: 'block', marginBottom: '4px' }}>
-                  Price (USDT)
+                  Price ({quoteCurrencyLabel})
                 </label>
                 <div
                   style={{
@@ -3635,10 +5046,10 @@ export const OptionChainModal: React.FC = () => {
                       border: 'none',
                       outline: 'none',
                       color: themeStyles.inputText,
-                      fontFamily: "'JetBrains Mono', Consolas, monospace",
+                      fontFamily: 'var(--font-ui)',
                       fontSize: '12px',
                       textAlign: 'center',
-                      fontWeight: 700,
+                      fontWeight: 600,
                     }}
                   />
                   <button
@@ -3658,11 +5069,29 @@ export const OptionChainModal: React.FC = () => {
                 </div>
               </div>
 
-              {/* Quantity Input */}
+              {/* Lots & Shares / Contract Multiplier Input */}
               <div>
-                <label style={{ fontSize: '11px', color: themeStyles.subtextColor, display: 'block', marginBottom: '4px' }}>
-                  Quantity ({optionChainUnderlying})
-                </label>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px', gap: '6px' }}>
+                  <label style={{ fontSize: '11px', color: themeStyles.subtextColor }}>
+                    {lotMeta.isIntegerLots ? 'Lots' : 'Contracts / Lots'} ({optionChainUnderlying})
+                  </label>
+                  <span
+                    data-testid="opt-ticket-lot-size"
+                    style={{
+                      fontSize: '10px',
+                      fontWeight: 600,
+                      fontFamily: 'var(--font-ui)',
+                      padding: '2px 6px',
+                      borderRadius: '4px',
+                      backgroundColor: isDark ? 'rgba(41, 98, 255, 0.16)' : 'rgba(41, 98, 255, 0.1)',
+                      color: '#60a5fa',
+                      border: '1px solid rgba(41, 98, 255, 0.3)',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    1 Lot = {formatLotAmount(lotMeta.lotSize)} {lotMeta.unitLabel}
+                  </span>
+                </div>
                 <div
                   style={{
                     display: 'flex',
@@ -3675,7 +5104,14 @@ export const OptionChainModal: React.FC = () => {
                 >
                   <button
                     type="button"
-                    onClick={() => setOrderQty((prev) => Math.max(0.01, Number((prev - 0.1).toFixed(2))))}
+                    data-testid="opt-ticket-qty-dec"
+                    onClick={() =>
+                      setOrderQty((prev) =>
+                        lotMeta.isIntegerLots
+                          ? Math.max(1, Math.round(prev - 1))
+                          : Math.max(0.1, Number((prev - 0.1).toFixed(2)))
+                      )
+                    }
                     style={{
                       border: 'none',
                       background: 'transparent',
@@ -3688,24 +5124,39 @@ export const OptionChainModal: React.FC = () => {
                   </button>
                   <input
                     type="number"
-                    step="0.01"
+                    data-testid="opt-ticket-qty-input"
+                    min={lotMeta.minStep}
+                    step={lotMeta.minStep}
                     value={orderQty}
-                    onChange={(e) => setOrderQty(Math.max(0.001, Number(e.target.value)))}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      if (!Number.isFinite(raw)) return;
+                      setOrderQty(
+                        lotMeta.isIntegerLots
+                          ? Math.max(1, Math.round(raw))
+                          : Math.max(0.01, raw)
+                      );
+                    }}
                     style={{
                       flex: 1,
                       backgroundColor: 'transparent',
                       border: 'none',
                       outline: 'none',
                       color: themeStyles.inputText,
-                      fontFamily: "'JetBrains Mono', Consolas, monospace",
+                      fontFamily: 'var(--font-ui)',
                       fontSize: '12px',
                       textAlign: 'center',
-                      fontWeight: 700,
+                      fontWeight: 600,
                     }}
                   />
                   <button
                     type="button"
-                    onClick={() => setOrderQty((prev) => Number((prev + 0.1).toFixed(2)))}
+                    data-testid="opt-ticket-qty-inc"
+                    onClick={() =>
+                      setOrderQty((prev) =>
+                        lotMeta.isIntegerLots ? Math.round(prev + 1) : Number((prev + 0.1).toFixed(2))
+                      )
+                    }
                     style={{
                       border: 'none',
                       background: 'transparent',
@@ -3717,6 +5168,50 @@ export const OptionChainModal: React.FC = () => {
                     <Plus size={14} />
                   </button>
                 </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    marginTop: '6px',
+                    gap: '6px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', gap: '4px' }}>
+                    {(lotMeta.isIntegerLots ? [1, 2, 5, 10] : [0.1, 0.5, 1, 5]).map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setOrderQty(preset)}
+                        style={{
+                          padding: '2px 6px',
+                          fontSize: '10px',
+                          fontWeight: 600,
+                          fontFamily: 'var(--font-ui)',
+                          borderRadius: '4px',
+                          border: `1px solid ${orderQty === preset ? '#2962ff' : themeStyles.inputBorder}`,
+                          backgroundColor: orderQty === preset ? 'rgba(41, 98, 255, 0.2)' : 'transparent',
+                          color: orderQty === preset ? '#60a5fa' : themeStyles.subtextColor,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <span
+                    data-testid="opt-ticket-total-units"
+                    style={{
+                      fontSize: '10.5px',
+                      fontWeight: 600,
+                      fontFamily: 'var(--font-ui)',
+                      color: themeStyles.titleColor,
+                    }}
+                  >
+                    Total: {formatLotAmount(orderQty * lotMeta.lotSize)} {lotMeta.unitLabel}
+                  </span>
+                </div>
               </div>
 
               {/* Details Metric Box */}
@@ -3726,26 +5221,38 @@ export const OptionChainModal: React.FC = () => {
                   borderRadius: '6px',
                   padding: '10px',
                   fontSize: '11px',
-                  fontFamily: "'JetBrains Mono', Consolas, monospace",
+                  fontFamily: 'var(--font-ui)',
                   display: 'flex',
                   flexDirection: 'column',
                   gap: '6px',
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: themeStyles.subtextColor }}>Lot Size:</span>
+                  <span style={{ fontWeight: 600, color: themeStyles.titleColor }}>
+                    1 Lot = {formatLotAmount(lotMeta.lotSize)} {lotMeta.unitLabel}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: themeStyles.subtextColor }}>Total Qty:</span>
+                  <span style={{ fontWeight: 600, color: '#00e5ff' }}>
+                    {formatLotAmount(orderQty * lotMeta.lotSize)} {lotMeta.unitLabel}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span style={{ color: themeStyles.subtextColor }}>LTP:</span>
-                  <span style={{ fontWeight: 700, color: themeStyles.titleColor }}>${formatPrice(selectedContract.price)}</span>
+                  <span style={{ fontWeight: 600, color: themeStyles.titleColor }}>{currencySymbol}{formatPrice(selectedContract.price)}</span>
                 </div>
                 {selectedContract.iv !== undefined && (
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span style={{ color: themeStyles.subtextColor }}>IV:</span>
-                    <span style={{ fontWeight: 700, color: themeStyles.titleColor }}>{selectedContract.iv}%</span>
+                    <span style={{ fontWeight: 600, color: themeStyles.titleColor }}>{selectedContract.iv}%</span>
                   </div>
                 )}
                 {selectedContract.delta !== undefined && (
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span style={{ color: themeStyles.subtextColor }}>Delta (Δ):</span>
-                    <span style={{ fontWeight: 700, color: selectedContract.type === 'CALL' ? '#089981' : '#f23645' }}>
+                    <span style={{ fontWeight: 600, color: selectedContract.type === 'CALL' ? '#089981' : '#f23645' }}>
                       {selectedContract.delta}
                     </span>
                   </div>
@@ -3753,7 +5260,7 @@ export const OptionChainModal: React.FC = () => {
                 {selectedContract.gamma !== undefined && (
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span style={{ color: themeStyles.subtextColor }}>Gamma (Γ):</span>
-                    <span style={{ fontWeight: 700, color: '#f59e0b' }}>
+                    <span style={{ fontWeight: 600, color: '#f59e0b' }}>
                       {selectedContract.gamma}
                     </span>
                   </div>
@@ -3761,7 +5268,7 @@ export const OptionChainModal: React.FC = () => {
                 {selectedContract.theta !== undefined && (
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span style={{ color: themeStyles.subtextColor }}>Theta (Θ):</span>
-                    <span style={{ fontWeight: 700, color: '#f23645' }}>
+                    <span style={{ fontWeight: 600, color: '#f23645' }}>
                       {selectedContract.theta}/day
                     </span>
                   </div>
@@ -3769,15 +5276,15 @@ export const OptionChainModal: React.FC = () => {
                 {selectedContract.vega !== undefined && (
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span style={{ color: themeStyles.subtextColor }}>Vega (V):</span>
-                    <span style={{ fontWeight: 700, color: '#818cf8' }}>
-                      +${selectedContract.vega}/1% IV
+                    <span style={{ fontWeight: 600, color: '#818cf8' }}>
+                      +{currencySymbol}{selectedContract.vega}/1% IV
                     </span>
                   </div>
                 )}
                 <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: `1px solid ${themeStyles.orderCardBorder}`, paddingTop: '5px' }}>
                   <span style={{ color: themeStyles.subtextColor }}>Est. Total:</span>
-                  <span style={{ fontWeight: 800, color: '#2962ff' }}>
-                    ${(orderQty * (orderType === 'MARKET' ? selectedContract.price : (orderPrice || selectedContract.price))).toFixed(2)}
+                  <span data-testid="opt-ticket-est-total" style={{ fontWeight: 600, color: '#2962ff' }}>
+                    {currencySymbol}{(orderQty * lotMeta.lotSize * (orderType === 'MARKET' ? selectedContract.price : (orderPrice || selectedContract.price))).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>
                 </div>
               </div>
@@ -3792,7 +5299,7 @@ export const OptionChainModal: React.FC = () => {
                   padding: '10px 14px',
                   backgroundColor: selectedContract.side === 'BUY' ? '#089981' : '#f23645',
                   color: '#ffffff',
-                  fontWeight: 800,
+                  fontWeight: 600,
                   fontSize: '13px',
                   borderRadius: '8px',
                   border: 'none',
@@ -3814,11 +5321,11 @@ export const OptionChainModal: React.FC = () => {
           style={{
             backgroundColor: themeStyles.footerBg,
             borderTop: `1px solid ${themeStyles.footerBorder}`,
-            padding: '10px 18px',
+            padding: '4px 14px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            fontSize: '11px',
+            fontSize: '10px',
             color: themeStyles.footerText,
             flexShrink: 0,
           }}
@@ -3865,36 +5372,79 @@ export const OptionChainModal: React.FC = () => {
             </span>
             <span style={{ width: '1px', height: '12px', backgroundColor: themeStyles.footerBorder }} />
             <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <span style={{ fontSize: '8.5px', fontWeight: 800, padding: '1px 3px', borderRadius: '2px', backgroundColor: '#089981', color: '#ffffff', lineHeight: '10px' }}>RES</span>
+              <span style={{ fontSize: '8.5px', fontWeight: 600, padding: '1px 3px', borderRadius: '2px', backgroundColor: '#089981', color: '#ffffff', lineHeight: '10px' }}>RES</span>
               Resistance Wall
             </span>
             <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <span style={{ fontSize: '8.5px', fontWeight: 800, padding: '1px 3px', borderRadius: '2px', backgroundColor: '#f23645', color: '#ffffff', lineHeight: '10px' }}>SUP</span>
+              <span style={{ fontSize: '8.5px', fontWeight: 600, padding: '1px 3px', borderRadius: '2px', backgroundColor: '#f23645', color: '#ffffff', lineHeight: '10px' }}>SUP</span>
               Support Wall
             </span>
             <span style={{ width: '1px', height: '12px', backgroundColor: themeStyles.footerBorder }} />
             <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <span style={{ fontSize: '8.5px', fontWeight: 800, padding: '1px 3px', borderRadius: '2px', backgroundColor: 'rgba(8, 153, 129, 0.16)', color: '#089981', border: '1px solid rgba(8, 153, 129, 0.35)', lineHeight: '10px' }}>LB</span>
+              <span style={{ fontSize: '8.5px', fontWeight: 600, padding: '1px 3px', borderRadius: '2px', backgroundColor: 'rgba(8, 153, 129, 0.16)', color: '#089981', border: '1px solid rgba(8, 153, 129, 0.35)', lineHeight: '10px' }}>LB</span>
               Long Buildup
             </span>
             <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <span style={{ fontSize: '8.5px', fontWeight: 800, padding: '1px 3px', borderRadius: '2px', backgroundColor: 'rgba(242, 54, 69, 0.16)', color: '#f23645', border: '1px solid rgba(242, 54, 69, 0.35)', lineHeight: '10px' }}>SB</span>
+              <span style={{ fontSize: '8.5px', fontWeight: 600, padding: '1px 3px', borderRadius: '2px', backgroundColor: 'rgba(242, 54, 69, 0.16)', color: '#f23645', border: '1px solid rgba(242, 54, 69, 0.35)', lineHeight: '10px' }}>SB</span>
               Short Buildup
             </span>
             <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <span style={{ fontSize: '8.5px', fontWeight: 800, padding: '1px 3px', borderRadius: '2px', backgroundColor: 'rgba(0, 229, 255, 0.16)', color: '#00e5ff', border: '1px solid rgba(0, 229, 255, 0.35)', lineHeight: '10px' }}>SC</span>
+              <span style={{ fontSize: '8.5px', fontWeight: 600, padding: '1px 3px', borderRadius: '2px', backgroundColor: 'rgba(0, 229, 255, 0.16)', color: '#00e5ff', border: '1px solid rgba(0, 229, 255, 0.35)', lineHeight: '10px' }}>SC</span>
               Short Covering
             </span>
             <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <span style={{ fontSize: '8.5px', fontWeight: 800, padding: '1px 3px', borderRadius: '2px', backgroundColor: 'rgba(245, 158, 11, 0.16)', color: '#f59e0b', border: '1px solid rgba(245, 158, 11, 0.35)', lineHeight: '10px' }}>LU</span>
+              <span style={{ fontSize: '8.5px', fontWeight: 600, padding: '1px 3px', borderRadius: '2px', backgroundColor: 'rgba(245, 158, 11, 0.16)', color: '#f59e0b', border: '1px solid rgba(245, 158, 11, 0.35)', lineHeight: '10px' }}>LU</span>
               Long Unwinding
             </span>
           </div>
-          <div style={{ fontSize: '11px', fontFamily: "'JetBrains Mono', Consolas, monospace" }}>
+          <div style={{ fontSize: '11px', fontFamily: 'var(--font-ui)' }}>
             Feed: {data?.dataProvenance === 'EXCHANGE_REAL' ? 'Real Exchange Feed' : (data?.status === 'UNAVAILABLE' ? 'Unavailable' : 'Modeled')} · Click any Strike or LTP to place order
           </div>
         </div>
       </div>
+  );
+
+  if (embedded) {
+    return (
+      <div
+        className="option-chain-workspace-embedded"
+        data-testid="option-chain-workspace-embedded"
+        style={{
+          flex: 1,
+          width: '100%',
+          height: '100%',
+          minWidth: 0,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+          backgroundColor: themeStyles.containerBg,
+        }}
+      >
+        {containerContent}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="option-chain-overlay"
+      data-testid="option-chain-modal"
+      onClick={closeOptionChain}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 10000,
+        backgroundColor: isFullscreen ? themeStyles.containerBg : themeStyles.overlayBg,
+        backdropFilter: isFullscreen ? 'none' : 'blur(5px)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: isFullscreen ? 0 : '20px',
+        boxSizing: 'border-box',
+      }}
+    >
+      {containerContent}
     </div>
   );
 };

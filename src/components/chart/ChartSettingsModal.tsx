@@ -7,6 +7,7 @@ import {
   CandlestickChart,
   Check,
   ChevronDown,
+  GripHorizontal,
   Info,
   Layers,
   Pencil,
@@ -40,6 +41,9 @@ import { TradingViewColorPicker } from '../common/TradingViewColorPicker';
 type SettingsSectionId =
   | 'symbol'
   | 'renko'
+  | 'range-bars'
+  | 'volume-bars'
+  | 'delta-bars'
   | 'status-line'
   | 'scales'
   | 'canvas'
@@ -57,6 +61,9 @@ interface NavSectionMeta {
 const NAV_SECTIONS: ReadonlyArray<NavSectionMeta> = [
   { id: 'symbol', label: 'Symbol', testId: 'settings-nav-symbol', icon: <CandlestickChart size={15} /> },
   { id: 'renko', label: 'Renko', testId: 'settings-nav-renko', icon: <SlidersHorizontal size={15} /> },
+  { id: 'range-bars', label: 'Range Bars', testId: 'settings-nav-range-bars', icon: <SlidersHorizontal size={15} /> },
+  { id: 'volume-bars', label: 'Volume Bars', testId: 'settings-nav-volume-bars', icon: <SlidersHorizontal size={15} /> },
+  { id: 'delta-bars', label: 'Delta Bars', testId: 'settings-nav-delta-bars', icon: <SlidersHorizontal size={15} /> },
   { id: 'status-line', label: 'Status line', testId: 'settings-nav-status-line', icon: <Activity size={15} /> },
   { id: 'scales', label: 'Scales and lines', testId: 'settings-nav-scales', icon: <SlidersHorizontal size={15} /> },
   { id: 'canvas', label: 'Canvas', testId: 'settings-nav-canvas', icon: <Layers size={15} /> },
@@ -122,6 +129,9 @@ const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string }> = [
   { id: 'volume-candles', label: 'Volume Candles' },
   { id: 'heikin-ashi', label: 'Heikin Ashi' },
   { id: 'renko', label: 'Renko' },
+  { id: 'range-bars', label: 'Range Bars' },
+  { id: 'volume-bars', label: 'Volume Bars' },
+  { id: 'delta-bars', label: 'Delta Bars' },
 ];
 
 const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartSettings>> = {
@@ -162,6 +172,9 @@ const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartS
     'renkoLockedAtrBoxes',
     'renkoLockedAnchors',
   ],
+  'range-bars': ['rangeBarMode', 'rangeBarSize', 'rangeBarWickless', 'bullishColor', 'bearishColor'],
+  'volume-bars': ['volumeBarSize', 'bullishColor', 'bearishColor'],
+  'delta-bars': ['deltaBarSize', 'bullishColor', 'bearishColor'],
   'status-line': [
     'statusShowSymbol',
     'statusShowExchange',
@@ -514,7 +527,7 @@ const LineWidthStepper: React.FC<LineWidthStepperProps> = ({
           textAlign: 'center',
           fontSize: 12,
           fontWeight: 600,
-          fontFamily: 'monospace',
+          fontFamily: 'var(--font-ui)',
           color: disabled ? 'var(--color-text-muted, #787b86)' : 'var(--color-text-primary, #d1d4dc)',
           userSelect: 'none',
         }}
@@ -578,6 +591,9 @@ export const ChartSettingsModal: React.FC = () => {
   const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
 
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('symbol');
+  const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const dragStartRef = useRef<{ mouseX: number; mouseY: number; origX: number; origY: number } | null>(null);
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [newTemplateName, setNewTemplateName] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -606,15 +622,25 @@ export const ChartSettingsModal: React.FC = () => {
       setTemplateMenuOpen(false);
       setPendingOverwriteConfirm(null);
       setRenamingId(null);
+      setDragOffset({ x: 0, y: 0 });
       if (
         settingsModalSection &&
         NAV_SECTIONS.some((sec) => sec.id === settingsModalSection)
       ) {
         setActiveSection(settingsModalSection as SettingsSectionId);
+      } else if (
+        activeChartType === 'renko' ||
+        activeChartType === 'range-bars' ||
+        activeChartType === 'volume-bars' ||
+        activeChartType === 'delta-bars'
+      ) {
+        setActiveSection(activeChartType);
+      } else {
+        setActiveSection('symbol');
       }
     }
     prevOpenRef.current = isSettingsModalOpen;
-  }, [isSettingsModalOpen, chartSettings, settingsModalSection]);
+  }, [isSettingsModalOpen, chartSettings, settingsModalSection, activeChartType]);
 
   useEffect(() => {
     if (!templateMenuOpen) return;
@@ -639,6 +665,45 @@ export const ChartSettingsModal: React.FC = () => {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   });
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!dragStartRef.current) return;
+      const dx = e.clientX - dragStartRef.current.mouseX;
+      const dy = e.clientY - dragStartRef.current.mouseY;
+      setDragOffset({
+        x: dragStartRef.current.origX + dx,
+        y: dragStartRef.current.origY + dy,
+      });
+    };
+    const onUp = () => {
+      if (!dragStartRef.current) return;
+      dragStartRef.current = null;
+      setIsDragging(false);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
+  const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button') || target.closest('input') || target.closest('select')) {
+      return;
+    }
+    e.preventDefault();
+    dragStartRef.current = {
+      mouseX: e.clientX,
+      mouseY: e.clientY,
+      origX: dragOffset.x,
+      origY: dragOffset.y,
+    };
+    setIsDragging(true);
+  };
 
   if (!isSettingsModalOpen) {
     return null;
@@ -793,10 +858,19 @@ export const ChartSettingsModal: React.FC = () => {
         className="tv-settings-modal"
         data-testid="chart-settings-modal"
         onClick={(e) => e.stopPropagation()}
+        style={{ transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)` }}
       >
-        {/* Header */}
-        <div className="tv-settings-header">
-          <h2 className="tv-settings-title">Settings</h2>
+        {/* Header (Movable via Mouse Drag) */}
+        <div
+          className="tv-settings-header"
+          data-testid="chart-settings-header"
+          onMouseDown={handleHeaderMouseDown}
+          style={{ cursor: isDragging ? 'grabbing' : 'grab', userSelect: 'none' }}
+        >
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <GripHorizontal size={15} color="#868993" />
+            <h2 className="tv-settings-title">Settings</h2>
+          </div>
           <button
             type="button"
             className="tv-settings-close-btn"
@@ -987,6 +1061,148 @@ export const ChartSettingsModal: React.FC = () => {
                 <div className="tv-settings-group">
                   <div className="tv-settings-group-label">Renko Bricks &amp; ATR</div>
                   {renderRenkoControls()}
+                </div>
+              </div>
+            )}
+
+            {/* 1C. RANGE BARS */}
+            {activeSection === 'range-bars' && (
+              <div data-testid="settings-section-range-bars" className="tv-settings-group">
+                <div className="tv-settings-group">
+                  <div className="tv-settings-group-label">Range Bars (GoCharting Style)</div>
+                  <SettingSelectRow
+                    label="Range Sizing Mode"
+                    value={chartSettings.rangeBarMode ?? 'auto'}
+                    testId="setting-range-bar-mode"
+                    options={[
+                      { value: 'auto', label: 'Auto ATR Dynamic' },
+                      { value: 'fixed', label: 'Fixed Price Range' },
+                    ]}
+                    onChange={(val) =>
+                      applyAndPersist({
+                        rangeBarMode: val as 'auto' | 'fixed',
+                        ...(val === 'fixed' && !(chartSettings.rangeBarSize && chartSettings.rangeBarSize > 0)
+                          ? { rangeBarSize: 50 }
+                          : {}),
+                      })
+                    }
+                  />
+                  {(chartSettings.rangeBarMode ?? 'auto') === 'fixed' && (
+                    <div className="tv-setting-row">
+                      <span>Fixed Range Size</span>
+                      <RenkoNumericInput
+                        value={chartSettings.rangeBarSize && chartSettings.rangeBarSize > 0 ? chartSettings.rangeBarSize : 50}
+                        testId="setting-range-bar-size"
+                        ariaLabel="Fixed Range Size"
+                        allowDecimal
+                        min={0.0001}
+                        onCommit={(v) => applyAndPersist({ rangeBarSize: v })}
+                      />
+                    </div>
+                  )}
+                  <SettingToggleRow
+                    label="Wickless Solid Bricks (GoCharting)"
+                    checked={chartSettings.rangeBarWickless !== false}
+                    onChange={(v) => applyAndPersist({ rangeBarWickless: v })}
+                    testId="setting-range-bar-wickless"
+                  />
+                  <div className="tv-setting-row">
+                    <span>Bar Colors (Up / Down)</span>
+                    <div className="tv-setting-controls">
+                      <TradingViewColorPicker
+                        color={chartSettings.bullishColor}
+                        showOpacity={false}
+                        testId="setting-range-bull-color"
+                        ariaLabel="Range up bar color"
+                        onApply={(hex) => applyAndPersist({ bullishColor: hex })}
+                      />
+                      <TradingViewColorPicker
+                        color={chartSettings.bearishColor}
+                        showOpacity={false}
+                        testId="setting-range-bear-color"
+                        ariaLabel="Range down bar color"
+                        onApply={(hex) => applyAndPersist({ bearishColor: hex })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 1D. VOLUME BARS */}
+            {activeSection === 'volume-bars' && (
+              <div data-testid="settings-section-volume-bars" className="tv-settings-group">
+                <div className="tv-settings-group">
+                  <div className="tv-settings-group-label">Volume Bars</div>
+                  <div className="tv-setting-row">
+                    <span>Volume Threshold (0 = Auto)</span>
+                    <RenkoNumericInput
+                      value={chartSettings.volumeBarSize ?? 0}
+                      testId="setting-volume-bar-size"
+                      ariaLabel="Volume Bar Threshold"
+                      allowDecimal
+                      min={0}
+                      onCommit={(v) => applyAndPersist({ volumeBarSize: v })}
+                    />
+                  </div>
+                  <div className="tv-setting-row">
+                    <span>Bar Colors (Up / Down)</span>
+                    <div className="tv-setting-controls">
+                      <TradingViewColorPicker
+                        color={chartSettings.bullishColor}
+                        showOpacity={false}
+                        testId="setting-volbar-bull-color"
+                        ariaLabel="Volume bar up color"
+                        onApply={(hex) => applyAndPersist({ bullishColor: hex })}
+                      />
+                      <TradingViewColorPicker
+                        color={chartSettings.bearishColor}
+                        showOpacity={false}
+                        testId="setting-volbar-bear-color"
+                        ariaLabel="Volume bar down color"
+                        onApply={(hex) => applyAndPersist({ bearishColor: hex })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 1E. DELTA BARS */}
+            {activeSection === 'delta-bars' && (
+              <div data-testid="settings-section-delta-bars" className="tv-settings-group">
+                <div className="tv-settings-group">
+                  <div className="tv-settings-group-label">Delta Bars</div>
+                  <div className="tv-setting-row">
+                    <span>Net Delta Threshold (0 = Auto)</span>
+                    <RenkoNumericInput
+                      value={chartSettings.deltaBarSize ?? 0}
+                      testId="setting-delta-bar-size"
+                      ariaLabel="Delta Bar Threshold"
+                      allowDecimal
+                      min={0}
+                      onCommit={(v) => applyAndPersist({ deltaBarSize: v })}
+                    />
+                  </div>
+                  <div className="tv-setting-row">
+                    <span>Delta Polarity Colors (+Δ / −Δ)</span>
+                    <div className="tv-setting-controls">
+                      <TradingViewColorPicker
+                        color={chartSettings.bullishColor}
+                        showOpacity={false}
+                        testId="setting-deltabar-bull-color"
+                        ariaLabel="Positive delta bar color"
+                        onApply={(hex) => applyAndPersist({ bullishColor: hex })}
+                      />
+                      <TradingViewColorPicker
+                        color={chartSettings.bearishColor}
+                        showOpacity={false}
+                        testId="setting-deltabar-bear-color"
+                        ariaLabel="Negative delta bar color"
+                        onApply={(hex) => applyAndPersist({ bearishColor: hex })}
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -1769,7 +1985,7 @@ export const ChartSettingsModal: React.FC = () => {
                           border: '1px solid rgba(34, 197, 94, 0.3)',
                           padding: '1px 5px',
                           borderRadius: '3px',
-                          fontWeight: 700,
+                          fontWeight: 600,
                         }}
                       >
                         SIMULATED EXECUTION ACTIVE
@@ -1828,7 +2044,10 @@ export const ChartSettingsModal: React.FC = () => {
                   <SettingToggleRow
                     label="Executed trades"
                     checked={chartSettings.tradingShowExecutedTrades}
-                    onChange={(v) => applyAndPersist({ tradingShowExecutedTrades: v })}
+                    onChange={(v) => {
+                      useAppStore.getState().setHistoricalTradeLevelsVisible(v);
+                      applyAndPersist({ tradingShowExecutedTrades: v });
+                    }}
                     testId="setting-trading-executed"
                   />
                 </div>
@@ -1886,7 +2105,10 @@ export const ChartSettingsModal: React.FC = () => {
                   <SettingToggleRow
                     label="Execution markers"
                     checked={chartSettings.tradingShowExecutionMarkers}
-                    onChange={(v) => applyAndPersist({ tradingShowExecutionMarkers: v })}
+                    onChange={(v) => {
+                      useAppStore.getState().setHistoricalTradeLevelsVisible(v);
+                      applyAndPersist({ tradingShowExecutionMarkers: v });
+                    }}
                     testId="setting-trading-exec-markers"
                   />
                 </div>

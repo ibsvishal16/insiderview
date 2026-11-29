@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import json
 import math
+import time
 from typing import Any
 
 import httpx
 
 from app.db import CandleInput, DatabaseManager, parse_timeframe
 from app.diagnostics import log_event
+from app.market_data.http_pool import close_shared_http_clients
 from app.market_data.aggregator import (
     FUTURES_CAPABILITY_MATRIX,
     SPOT_CAPABILITY_MATRIX,
@@ -22,7 +25,12 @@ from app.market_data.aggregator import (
     compute_utc_bucket_end_ms,
     compute_utc_bucket_start_ms,
     detect_missing_intervals,
+    find_earliest_unexplained_gap_ms,
     get_timeframe_duration_ms,
+    has_unexplained_forex_gap,
+    has_unexplained_indian_gap,
+    is_forex_weekend_closed,
+    is_indian_market_closed,
     resolve_timeframe_capability,
 )
 from app.market_data.inner_footprint_engine import (
@@ -54,6 +62,7 @@ from app.market_data.exness import (
     ExnessInstrumentDiscovery,
     ExnessLiveMarketData,
     ExnessProvider,
+    ExnessQuoteOverflowEvent,
     ExnessQuoteTick,
     FOREX_CAPABILITY_MATRIX,
 )
@@ -64,7 +73,10 @@ from app.market_data.fyers import (
     FyersHistoricalCandles,
     FyersLiveFeed,
     FyersProvider,
+    resolve_fyers_timeframe_capability,
 )
+from app.market_data.fyers.catalog import lookup_fyers_option_contract
+from app.market_data.fyers.symbols import normalize_fyers_symbol
 from app.market_data.coindcx_discovery import (
     COINDCX_ALLOWED_SYMBOLS,
     CoinDCXFuturesAdapter,
@@ -76,10 +88,19 @@ from app.market_data.coindcx_ws import (
     ActiveSubscription,
     AdapterConnectionStatus,
     CoinDCXFuturesWebSocketAdapter,
+    CoinDCXOverflowEvent,
     CoinDCXSpotWebSocketAdapter,
     StreamConnectionState,
     encode_socketio_event,
     parse_engineio_frame,
+)
+from app.market_data.performance_profiles import (
+    BackendPerformanceConfig,
+    BackendPerformanceProfileType,
+    detect_optimal_hardware_profile,
+    get_active_performance_config,
+    get_active_profile_name,
+    set_active_performance_profile,
 )
 from app.market_data.trade_processor import (
     LiveTradeProcessor,
@@ -109,14 +130,39 @@ from app.market_data.orderbook_engine import (
 from app.market_data.heatmap_store import (
     HeatmapSnapshotCollector,
 )
+from app.market_data.byte_budget import AggregateByteBudgetManager
+from app.market_data.subscription_scheduler import (
+    SubscriptionRequest,
+    SubscriptionScheduler,
+    SubscriptionSchedulerConfig,
+    SubscriptionSchedulerMetrics,
+    TokenBucket,
+)
 from app.market_data.binance import (
     BINANCE_ALLOWED_SYMBOLS,
     BINANCE_CRYPTO_SYMBOLS,
+    BinanceFeedInterruptionEvent,
+    BinanceOverflowEvent,
+    BinanceRestRateLimitError,
     BinanceWebSocketAdapter,
+    fetch_binance_agg_trades,
     fetch_binance_klines,
     fetch_binance_klines_range,
     fetch_binance_orderbook_snapshot,
     fetch_binance_recent_trades,
+    verify_binance_data_witness,
+)
+from app.market_data.binance.client import is_binance_rest_in_cooldown
+
+
+CANONICAL_INTEGRITY_STATUSES: tuple[str, ...] = (
+    "PROVIDER_COMPLETENESS_UNKNOWN",
+    "NO_KNOWN_LOCAL_LOSS",
+    "DEGRADED_LOCAL_OVERFLOW",
+    "DEGRADED_DISCONNECT_GAP",
+    "DEGRADED_UNKNOWN_ATTRIBUTION",
+    "UNCERTAIN_CRASH_GAP",
+    "RECONCILED_OHLCV_CONDITIONAL",
 )
 
 
@@ -208,11 +254,13 @@ class MarketDataService:
         orderbook_engine: OrderBookEngine | None = None,
         timesales_store: TimeSalesStore | None = None,
         heatmap_collector: HeatmapSnapshotCollector | None = None,
+        byte_budget: AggregateByteBudgetManager | None = None,
     ) -> None:
         self.spot_discovery = spot_discovery or CoinDCXSpotAdapter()
         self.futures_discovery = futures_discovery or CoinDCXFuturesAdapter()
         self.candle_coordinator = candle_coordinator or HistoricalCandleCoordinator()
-        self.exness_provider = exness_provider or ExnessProvider()
+        self.byte_budget = byte_budget or AggregateByteBudgetManager()
+        self.exness_provider = exness_provider or ExnessProvider(byte_budget=self.byte_budget)
         self.fyers_provider = fyers_provider or FyersProvider()
         self.discovery_summary = DiscoveryStatusSummary()
 
@@ -221,13 +269,15 @@ class MarketDataService:
         self.footprint_engine = footprint_engine or FootprintAggregatorEngine()
         self.orderbook_engine = orderbook_engine or OrderBookEngine()
         self.timesales_store = timesales_store or TimeSalesStore()
-        self.heatmap_collector = heatmap_collector
+        self.heatmap_collector = heatmap_collector or HeatmapSnapshotCollector()
         self.spot_ws = spot_ws or CoinDCXSpotWebSocketAdapter(
             trade_processor=self.trade_processor,
             on_trade_callback=self._on_live_trade,
             on_depth_callback=self._on_live_depth_event,
             on_state_change=self._on_ws_state_change,
             on_reconnected=self._on_ws_reconnected,
+            on_overflow_callback=self._on_coindcx_overflow,
+            byte_budget=self.byte_budget,
         )
         self.futures_ws = futures_ws or CoinDCXFuturesWebSocketAdapter(
             trade_processor=self.trade_processor,
@@ -235,20 +285,47 @@ class MarketDataService:
             on_depth_callback=self._on_live_depth_event,
             on_state_change=self._on_ws_state_change,
             on_reconnected=self._on_ws_reconnected,
+            on_overflow_callback=self._on_coindcx_overflow,
+            byte_budget=self.byte_budget,
         )
+        if self.spot_ws.on_overflow_callback is None:
+            self.spot_ws.on_overflow_callback = self._on_coindcx_overflow
+        if self.futures_ws.on_overflow_callback is None:
+            self.futures_ws.on_overflow_callback = self._on_coindcx_overflow
         self.binance_spot_ws = BinanceWebSocketAdapter(
             product_type="SPOT",
+            byte_budget=self.byte_budget,
+            witness_verifier=verify_binance_data_witness,
             on_trade_callback=self._on_live_trade,
             on_depth_callback=self._on_live_depth_event,
             on_candle_callback=self._on_binance_candle,
             on_state_change=self._on_ws_state_change,
+            on_reconnected=self._on_binance_ws_reconnected,
+            on_overflow_callback=self._on_binance_overflow,
+            on_feed_interruption_callback=self._on_binance_feed_interruption,
         )
         self.binance_futures_ws = BinanceWebSocketAdapter(
             product_type="FUTURES",
+            stream_mode="market",
+            byte_budget=self.byte_budget,
+            witness_verifier=verify_binance_data_witness,
             on_trade_callback=self._on_live_trade,
             on_depth_callback=self._on_live_depth_event,
             on_candle_callback=self._on_binance_candle,
             on_state_change=self._on_ws_state_change,
+            on_reconnected=self._on_binance_ws_reconnected,
+            on_overflow_callback=self._on_binance_overflow,
+            on_feed_interruption_callback=self._on_binance_feed_interruption,
+        )
+        # USD-M Futures routes @depth@100ms over /public/ws separately from /market/ws (@aggTrade/@kline)
+        self.binance_futures_depth_ws = BinanceWebSocketAdapter(
+            product_type="FUTURES",
+            stream_mode="depth",
+            byte_budget=self.byte_budget,
+            witness_verifier=verify_binance_data_witness,
+            on_depth_callback=self._on_live_depth_event,
+            on_state_change=self._on_ws_state_change,
+            on_overflow_callback=self._on_binance_overflow,
         )
 
         self._runtime_db: DatabaseManager | None = None
@@ -257,6 +334,9 @@ class MarketDataService:
         self._active_view_timeframes: dict[str, set[str]] = {}
         self._footprint_flush_task: asyncio.Task[None] | None = None
         self._footprint_flush_interval_sec: float = 0.25
+        self._persistence_retry_delay_sec: float = 0.05
+        self._pending_degraded_candles: dict[tuple[str, str, int], CandleInput] = {}
+        self._pending_stream_incidents: dict[str, str] = {}
         self._recent_trades_fetcher = fetch_coindcx_recent_trades
         self._orderbook_snapshot_fetcher = fetch_coindcx_orderbook_snapshot
         self._orderbook_broadcast_tasks: dict[str, asyncio.Task[None]] = {}
@@ -265,17 +345,426 @@ class MarketDataService:
         self._orderbook_broadcast_interval_sec: float = 0.10
         self._inner_fp_cache: OrderedDict[tuple[str, str, int], dict[str, Any]] = OrderedDict()
         self._inner_fp_cache_max: int = 4000
+        self._fyers_subscriptions: dict[str, dict[str, Any]] = {}
+        self._fyers_forming_bars: dict[tuple[str, str], dict[str, Any]] = {}
+        self._fyers_last_cum_vol: dict[str, float] = {}
+        self._fyers_depth_seq: dict[str, int] = {}
+        self._fyers_trade_seq: dict[str, int] = {}
+        self._fyers_explicit_token_pending: bool = False
+        self._indian_tail_synced_at: dict[tuple[str, str], float] = {}
+        self._fyers_exhausted_before_ms: dict[tuple[str, str], int] = {}
         self._wire_exness_callbacks()
+        self._wire_fyers_callbacks()
+
+    def _wire_fyers_callbacks(self) -> None:
+        """Wire FYERS live tick, 5-level depth, and state change callbacks to local WS broadcaster."""
+        if self.fyers_provider is not None:
+            self.fyers_provider.set_callbacks(
+                on_tick_callback=self._on_fyers_tick,
+                on_depth_callback=self._on_fyers_depth,
+                on_state_change_callback=self._on_fyers_state_change,
+            )
+
+    def _seed_fyers_forming_bar(self, bar: dict[str, Any], *, product_type: str) -> None:
+        inst_id = str(bar.get("instrumentId") or "").upper()
+        tf = str(bar.get("timeframe") or "")
+        open_time_ms = int(bar.get("openTimeMs", 0))
+        if not inst_id or not tf or open_time_ms <= 0:
+            return
+        series_key = (inst_id, tf)
+        existing = self._fyers_forming_bars.get(series_key)
+        if existing is None or int(existing.get("openTimeMs", 0)) < open_time_ms:
+            self._fyers_forming_bars[series_key] = {
+                "instrumentId": inst_id,
+                "symbol": str(bar.get("symbol") or inst_id.split(":")[-1]),
+                "productType": product_type,
+                "timeframe": tf,
+                "openTimeMs": open_time_ms,
+                "closeTimeMs": int(bar.get("closeTimeMs") or compute_utc_bucket_end_ms(open_time_ms, tf)),
+                "open": float(bar["open"]),
+                "high": float(bar["high"]),
+                "low": float(bar["low"]),
+                "close": float(bar["close"]),
+                "volume": float(bar.get("volume") or 0.0),
+                "isComplete": False,
+                "volumeUnit": "INR / Shares",
+                "source": "fyers_ws",
+            }
+
+    async def _on_fyers_state_change(self, state: str, error: str | None) -> None:
+        """Broadcast FYERS WebSocket connection state changes."""
+        if self._runtime_ws_manager is None:
+            return
+        active_subs = list(self._fyers_subscriptions.values())
+        if not active_subs and not any(k.startswith("FYERS:") for k in self._active_view_timeframes):
+            return
+        product_type = active_subs[0]["productType"] if active_subs else "STOCK"
+        await self._runtime_ws_manager.broadcast(
+            "stream_status_changed",
+            {
+                "provider": "FYERS",
+                "productType": product_type,
+                "state": state,
+                "error": error,
+                "adapterStatus": self.fyers_provider.get_stream_status(),
+                "streamStatus": self.get_stream_status(),
+            },
+        )
+
+    async def _on_fyers_depth(self, depth_payload: dict[str, Any]) -> None:
+        """Ingest FYERS 5-level HSM market depth (`dp|...`) into OrderBook & Heatmap."""
+        raw_symbol = str(depth_payload.get("symbol") or "").strip()
+        meta = self._fyers_subscriptions.get(raw_symbol)
+        if meta is None:
+            return
+
+        inst_id = meta["instrumentId"]
+        symbol = meta["symbol"]
+        product_type = meta["productType"]
+        if product_type == "INDEX":
+            return
+
+        bids: list[tuple[float, float]] = []
+        for lvl in depth_payload.get("bids") or []:
+            p = float(lvl.get("price") or 0.0)
+            q = float(lvl.get("quantity") or 0.0)
+            if p > 0 and q > 0 and math.isfinite(p) and math.isfinite(q):
+                bids.append((p, q))
+
+        asks: list[tuple[float, float]] = []
+        for lvl in depth_payload.get("asks") or []:
+            p = float(lvl.get("price") or 0.0)
+            q = float(lvl.get("quantity") or 0.0)
+            if p > 0 and q > 0 and math.isfinite(p) and math.isfinite(q):
+                asks.append((p, q))
+
+        if not bids and not asks:
+            return
+
+        recv_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        ts_ms = int(depth_payload.get("timestamp_ms") or recv_ms)
+        tick_size = float(meta.get("tickSize") or 0.05) or 0.05
+        book = self.orderbook_engine.ensure_book(
+            instrument_id=inst_id,
+            symbol=symbol,
+            provider="FYERS",
+            product_type=product_type,  # type: ignore[arg-type]
+            provider_pair=meta.get("providerSymbol") or raw_symbol,
+            tick_size=tick_size,
+        )
+        seq = self._fyers_depth_seq.get(inst_id, 0) + 1
+        self._fyers_depth_seq[inst_id] = seq
+        had_snap = book.snapshot_count > 0
+        outcome = book.apply_rest_snapshot(
+            bids=bids,
+            asks=asks,
+            vs=seq,
+            ts_ms=ts_ms,
+            now_ms=recv_ms,
+        )
+        if had_snap and outcome.updated:
+            book.update_count += 1
+            book.invalidate_view_cache()
+
+        if outcome.updated or outcome.sync_status == "STALE":
+            self._schedule_orderbook_broadcast(inst_id)
+            await self._capture_heatmap_snapshot(book, now_ms=ts_ms)
+
+    async def _on_fyers_tick(self, tick: dict[str, Any]) -> None:
+        """Aggregate FYERS live ticks into quotes, forming candles, Quote-Rule Tape/Footprint, and WS broadcasts."""
+        raw_symbol = str(tick.get("symbol") or "").strip()
+        meta = self._fyers_subscriptions.get(raw_symbol)
+        if meta is None:
+            return
+
+        inst_id = meta["instrumentId"]
+        symbol = meta["symbol"]
+        product_type = meta["productType"]
+        price = float(tick.get("price") or 0.0)
+        if price <= 0 or not math.isfinite(price):
+            return
+        bid = float(tick.get("bid") or price)
+        ask = float(tick.get("ask") or price)
+        ts_ms = int(tick.get("timestamp_ms") or tick.get("timestamp") or int(datetime.now(timezone.utc).timestamp() * 1000))
+        recv_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+        # Convert cumulative daily volume to non-negative tick delta when available
+        cum_vol = float(tick.get("vol_traded_today") or 0.0)
+        delta_vol = 0.0
+        if cum_vol > 0:
+            prev_cum = self._fyers_last_cum_vol.get(inst_id)
+            if prev_cum is not None and cum_vol >= prev_cum:
+                delta_vol = cum_vol - prev_cum
+            self._fyers_last_cum_vol[inst_id] = cum_vol
+        elif tick.get("quantity"):
+            delta_vol = max(0.0, float(tick["quantity"]))
+
+        if self._runtime_ws_manager is not None:
+            await self._runtime_ws_manager.broadcast(
+                "live_quote_update",
+                {
+                    "instrumentId": inst_id,
+                    "symbol": symbol,
+                    "productType": product_type,
+                    "bid": bid,
+                    "ask": ask,
+                    "mid": price,
+                    "spread": round(max(0.0, ask - bid), 4),
+                    "timestampMs": ts_ms,
+                    "provider": "FYERS",
+                },
+            )
+
+        # Seed top-1 L1 BBO into OrderBook if dp| depth snapshot hasn't arrived yet
+        if product_type != "INDEX" and tick.get("has_valid_bbo"):
+            bid_sz = float(tick.get("bid_size") or 0.0)
+            ask_sz = float(tick.get("ask_size") or 0.0)
+            if bid > 0 and ask > bid and bid_sz > 0 and ask_sz > 0:
+                existing_book = self.orderbook_engine.get_book(inst_id)
+                if existing_book is not None and existing_book.sync_status == "UNINITIALIZED":
+                    seq = self._fyers_depth_seq.get(inst_id, 0) + 1
+                    self._fyers_depth_seq[inst_id] = seq
+                    outcome = existing_book.apply_rest_snapshot(
+                        bids=[(bid, bid_sz)],
+                        asks=[(ask, ask_sz)],
+                        vs=seq,
+                        ts_ms=ts_ms,
+                        now_ms=recv_ms,
+                    )
+                    if outcome.updated:
+                        self._schedule_orderbook_broadcast(inst_id)
+
+        # Emit Quote-Rule classified trade into Time & Sales + Footprint for non-INDEX FYERS feeds
+        if delta_vol > 0 and product_type != "INDEX":
+            raw_maker = tick.get("is_buyer_maker")
+            if raw_maker is True or raw_maker is False:
+                is_buyer_maker: bool | None = bool(raw_maker)
+            else:
+                side_str = str(tick.get("side") or "").upper()
+                if side_str == "BUY":
+                    is_buyer_maker = False
+                elif side_str == "SELL":
+                    is_buyer_maker = True
+                else:
+                    is_buyer_maker = None
+
+            t_seq = self._fyers_trade_seq.get(inst_id, 0) + 1
+            self._fyers_trade_seq[inst_id] = t_seq
+            trade_evt = NormalizedTradeEvent(
+                instrument_id=inst_id,
+                symbol=symbol,
+                provider="FYERS",
+                product_type=product_type,  # type: ignore[arg-type]
+                provider_pair=str(meta.get("providerSymbol") or raw_symbol),
+                trade_id=f"fyers:{inst_id}:{ts_ms}:{t_seq}",
+                has_explicit_trade_id=False,
+                price=price,
+                quantity=delta_vol,
+                timestamp_ms=ts_ms,
+                receive_timestamp_ms=recv_ms,
+                is_buyer_maker=is_buyer_maker,
+                raw_metadata={
+                    "aggressorMethod": "QUOTE_RULE_L1_BBO",
+                    "bid": bid,
+                    "ask": ask,
+                    "hasValidBbo": bool(tick.get("has_valid_bbo")),
+                    "oi": float(tick.get("oi") or 0.0),
+                },
+            )
+            tick_size = float(meta.get("tickSize") or 0.05) or 0.05
+            # Record core intraday timeframes automatically so NSE Footprint history persists across TF switches
+            fp_tfs = set(self._active_view_timeframes.get(inst_id, ())) | {"1m", "3m", "5m", "15m"}
+            for fp_tf in fp_tfs:
+                self.footprint_engine.register_series(
+                    instrument_id=inst_id,
+                    symbol=symbol,
+                    product_type=product_type,  # type: ignore[arg-type]
+                    timeframe=fp_tf,
+                    tick_size=tick_size,
+                    provider="FYERS",
+                )
+            fp_updates = self.footprint_engine.apply_trade(
+                trade_evt,
+                provenance_override="FYERS_QUOTE_RULE_LIVE_WS",
+            )
+            if fp_updates:
+                self._schedule_footprint_flush()
+                if self._runtime_ws_manager is not None:
+                    for fp in fp_updates:
+                        for completed in fp.completed_candles:
+                            await self._runtime_ws_manager.broadcast(
+                                "live_footprint_update",
+                                {
+                                    "instrumentId": fp.instrument_id,
+                                    "symbol": fp.symbol,
+                                    "productType": fp.product_type,
+                                    "timeframe": fp.timeframe,
+                                    "candleOpenMs": int(completed["candleOpenMs"]),
+                                    "priceLevel": fp.price_level,
+                                    "tickSize": fp.tick_size,
+                                    "cluster": None,
+                                    "candle": completed,
+                                    "wasRollover": True,
+                                    "wasOutOfOrder": False,
+                                },
+                            )
+                        await self._runtime_ws_manager.broadcast(
+                            "live_footprint_update",
+                            {
+                                "instrumentId": fp.instrument_id,
+                                "symbol": fp.symbol,
+                                "productType": fp.product_type,
+                                "timeframe": fp.timeframe,
+                                "candleOpenMs": fp.candle_open_ms,
+                                "priceLevel": fp.price_level,
+                                "tickSize": fp.tick_size,
+                                "cluster": fp.cluster,
+                                "candle": fp.candle,
+                                "wasRollover": fp.was_rollover,
+                                "wasOutOfOrder": fp.was_out_of_order,
+                            },
+                        )
+            ts_record = self.timesales_store.record_trade(trade_evt, source="LIVE_WS")
+            if ts_record is not None and self._runtime_ws_manager is not None:
+                await self._runtime_ws_manager.broadcast("live_trade_update", ts_record)
+
+        active_view_tfs = set(self._active_view_timeframes.get(inst_id, ()))
+        if not active_view_tfs:
+            return
+        tracked_tfs = set(active_view_tfs) | {
+            k_tf for (k_id, k_tf) in self._fyers_forming_bars.keys() if k_id == inst_id
+        } | {"1m"}
+
+        for tf in sorted(tracked_tfs):
+            bucket_start_ms = compute_utc_bucket_start_ms(ts_ms, tf)
+            bucket_end_ms = compute_utc_bucket_end_ms(bucket_start_ms, tf)
+            series_key = (inst_id, tf)
+            existing = self._fyers_forming_bars.get(series_key)
+
+            if existing is not None and bucket_start_ms < int(existing["openTimeMs"]):
+                # Ignore stale snapshot timestamps older than latest seeded historical bar
+                continue
+
+            completed_bar: dict[str, Any] | None = None
+            if existing is None:
+                bar: dict[str, Any] = {
+                    "instrumentId": inst_id,
+                    "symbol": symbol,
+                    "productType": product_type,
+                    "timeframe": tf,
+                    "openTimeMs": bucket_start_ms,
+                    "closeTimeMs": bucket_end_ms,
+                    "open": price,
+                    "high": price,
+                    "low": price,
+                    "close": price,
+                    "volume": delta_vol,
+                    "isComplete": False,
+                    "volumeUnit": "INR / Shares",
+                    "source": "fyers_ws",
+                }
+            elif bucket_start_ms == int(existing["openTimeMs"]):
+                bar = {
+                    **existing,
+                    "high": max(float(existing["high"]), price),
+                    "low": min(float(existing["low"]), price),
+                    "close": price,
+                    "volume": float(existing.get("volume") or 0.0) + delta_vol,
+                    "isComplete": False,
+                }
+            else:
+                completed_bar = {**existing, "isComplete": True}
+                if self._runtime_db is not None:
+                    try:
+                        await self._runtime_db.insert_candle(
+                            CandleInput(
+                                symbol=inst_id,
+                                timeframe=tf,
+                                open_time_ms=int(completed_bar["openTimeMs"]),
+                                open=float(completed_bar["open"]),
+                                high=float(completed_bar["high"]),
+                                low=float(completed_bar["low"]),
+                                close=float(completed_bar["close"]),
+                                volume=float(completed_bar.get("volume") or 0.0),
+                                is_complete=True,
+                                source="fyers_ws",
+                            ),
+                            upsert=True,
+                        )
+                    except BinanceRestRateLimitError as exc:
+                        # Never retry inside a Binance REST ban/cooldown window; retrying escalates IP bans.
+                        book.resync_retry_count += 1
+                        book.clear_buffer()
+                        book.mark_stale(f"Order-book resync paused: {exc}")
+                        if self.heatmap_collector is not None:
+                            self.heatmap_collector.record_gap_start(book.instrument_id, reason="RESYNC_FAILED")
+                        self._schedule_orderbook_broadcast(book.instrument_id)
+                        return
+                    except Exception as exc:
+                        log_event("fyers_candle_persist_error", f"Failed to persist FYERS bar for {inst_id}: {exc}", level=20)
+                if self._runtime_cache is not None:
+                    self._runtime_cache.upsert_candle(inst_id, tf, completed_bar)
+                bar = {
+                    "instrumentId": inst_id,
+                    "symbol": symbol,
+                    "productType": product_type,
+                    "timeframe": tf,
+                    "openTimeMs": bucket_start_ms,
+                    "closeTimeMs": bucket_end_ms,
+                    "open": price,
+                    "high": price,
+                    "low": price,
+                    "close": price,
+                    "volume": delta_vol,
+                    "isComplete": False,
+                    "volumeUnit": "INR / Shares",
+                    "source": "fyers_ws",
+                }
+
+            self._fyers_forming_bars[series_key] = bar
+            if self._runtime_cache is not None:
+                self._runtime_cache.upsert_candle(inst_id, tf, bar)
+
+            if tf not in active_view_tfs:
+                continue
+
+            if self._runtime_ws_manager is not None:
+                await self._runtime_ws_manager.broadcast(
+                    "live_candle_update",
+                    {
+                        "instrumentId": inst_id,
+                        "symbol": symbol,
+                        "productType": product_type,
+                        "timeframe": tf,
+                        "volumeUnit": "INR / Shares",
+                        "candle": bar,
+                        "completedCandle": completed_bar,
+                        "wasRollover": completed_bar is not None,
+                        "hasIncompleteVolume": False,
+                    },
+                )
 
     def _wire_exness_callbacks(self) -> None:
-        """Wire Exness live quote, forming candle, and state change callbacks to local broadcaster and DB."""
+        """Wire Exness live quote, forming candle, state change, and overflow callbacks to local broadcaster and DB."""
         if self.exness_provider and hasattr(self.exness_provider, "live_market_data"):
             self.exness_provider.live_market_data.on_quote_callback = self._on_exness_quote
             self.exness_provider.live_market_data.on_candle_callback = self._on_exness_candle
             self.exness_provider.live_market_data.on_state_change_callback = self._on_exness_state_change
+            self.exness_provider.live_market_data.on_overflow_callback = self._on_exness_overflow
+            if getattr(self.exness_provider.live_market_data, "byte_budget", None) is None:
+                self.exness_provider.live_market_data.byte_budget = self.byte_budget
 
     async def _on_exness_state_change(self, state: str, error: str | None) -> None:
         """Broadcast Exness live stream connection state changes."""
+        if self.exness_provider and hasattr(self.exness_provider, "live_market_data"):
+            live_md = self.exness_provider.live_market_data
+            if live_md and hasattr(live_md, "disconnect_incidents"):
+                for inc in live_md.disconnect_incidents:
+                    start_ms = inc.get("start_ms")
+                    if start_ms is not None:
+                        meta_key = f"stream_incident:EXNESS:FOREX:{start_ms}"
+                        self._pending_stream_incidents[meta_key] = json.dumps(inc)
+                await self.flush_stream_incidents()
         if self._runtime_ws_manager is not None:
             active_channels: list[str] = []
             if self.exness_provider and hasattr(self.exness_provider, "live_market_data"):
@@ -326,22 +815,22 @@ class MarketDataService:
         symbol = bar["symbol"]
 
         if bar.get("isComplete") and self._runtime_db is not None:
+            quality = str(bar.get("dataQuality") or "NO_KNOWN_LOCAL_LOSS")
+            base_source = str(bar.get("source") or "EXNESS_API_LIVE_QUOTES")
+            final_source = base_source if f"_{quality}" in base_source else f"{base_source}_{quality}"
             try:
                 await self._runtime_db.insert_candle(
                     CandleInput(
-                        instrument_id=inst_id,
-                        symbol=symbol,
-                        product_type=bar.get("productType", "FOREX"),
+                        symbol=inst_id,
                         timeframe=timeframe,
                         open_time_ms=int(bar["openTimeMs"]),
                         open=float(bar["open"]),
                         high=float(bar["high"]),
                         low=float(bar["low"]),
                         close=float(bar["close"]),
-                        volume=float(bar.get("volume", 0.0)),
-                        tick_count=int(bar.get("tickCount", 1)),
+                        volume=0.0,
                         is_complete=True,
-                        source=str(bar.get("source") or "EXNESS_API_LIVE_QUOTES"),
+                        source=final_source[:64],
                     ),
                     upsert=True,
                 )
@@ -379,7 +868,13 @@ class MarketDataService:
             return
 
         raw_sym = inst_id.split(":")[-1] if ":" in inst_id else inst_id
-        product_type = "FUTURES" if ":FUTURES:" in inst_id else "SPOT"
+        product_type: ProductTypeLiteral = "FUTURES" if ":FUTURES:" in inst_id else "SPOT"
+        base_currency = (
+            raw_sym[:-4]
+            if raw_sym.upper().endswith("USDT") and len(raw_sym) > 4
+            else raw_sym
+        )
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
         candle_payload = {
             "instrumentId": inst_id,
@@ -397,27 +892,45 @@ class MarketDataService:
             "source": bar.get("source", f"BINANCE_{product_type}_WS"),
         }
 
+        reconciled = self.candle_engine.reconcile_authoritative_kline(
+            instrument_id=inst_id,
+            symbol=raw_sym,
+            product_type=product_type,
+            base_currency=base_currency,
+            timeframe=timeframe,
+            kline_bar=candle_payload,
+            watermark_ms=now_ms,
+            provider="BINANCE",
+        )
+        if reconciled is not None:
+            candle_payload = reconciled
+
         if self._runtime_cache is not None:
             self._runtime_cache.upsert_candle(inst_id, timeframe, candle_payload)
 
-        if bar.get("isComplete") and self._runtime_db is not None:
+        if candle_payload.get("isComplete") and self._runtime_db is not None:
             try:
                 await self._runtime_db.insert_candle(
                     CandleInput(
                         symbol=inst_id,
                         timeframe=timeframe,
-                        open_time_ms=int(bar["openTimeMs"]),
-                        open=float(bar["open"]),
-                        high=float(bar["high"]),
-                        low=float(bar["low"]),
-                        close=float(bar["close"]),
-                        volume=float(bar["volume"]),
+                        open_time_ms=int(candle_payload["openTimeMs"]),
+                        open=float(candle_payload["open"]),
+                        high=float(candle_payload["high"]),
+                        low=float(candle_payload["low"]),
+                        close=float(candle_payload["close"]),
+                        volume=float(candle_payload["volume"]),
                         is_complete=True,
-                        source=candle_payload["source"],
-                    )
+                        source=str(candle_payload["source"]),
+                    ),
+                    upsert=True,
                 )
             except Exception as exc:
                 log_event("binance_candle_persist_error", f"Failed to persist Binance bar for {inst_id}: {exc}", level=20)
+
+        active_tfs = self._active_view_timeframes.get(inst_id)
+        if active_tfs and timeframe not in active_tfs:
+            return
 
         if self._runtime_ws_manager is not None:
             await self._runtime_ws_manager.broadcast(
@@ -427,10 +940,10 @@ class MarketDataService:
                     "symbol": raw_sym,
                     "productType": product_type,
                     "timeframe": timeframe,
-                    "volumeUnit": "Base Currency",
+                    "volumeUnit": candle_payload.get("volumeUnit", "Base Currency"),
                     "candle": candle_payload,
-                    "completedCandle": candle_payload if bar.get("isComplete") else None,
-                    "wasRollover": bool(bar.get("isComplete", False)),
+                    "completedCandle": candle_payload if candle_payload.get("isComplete") else None,
+                    "wasRollover": bool(candle_payload.get("isComplete", False)),
                     "hasIncompleteVolume": False,
                 },
             )
@@ -447,15 +960,21 @@ class MarketDataService:
         self._runtime_cache = cache
         self._runtime_ws_manager = ws_manager
         self._wire_exness_callbacks()
+        self._wire_fyers_callbacks()
 
     def get_stream_status(self) -> dict[str, Any]:
-        """Return live WebSocket status for CoinDCX Spot/Futures and isolated Exness Forex."""
+        """Return live WebSocket status for CoinDCX, Binance, Exness, and FYERS streams."""
         return {
             "spot": self.spot_ws.get_status().model_dump(),
             "futures": self.futures_ws.get_status().model_dump(),
             "binanceSpot": {"state": self.binance_spot_ws.state, "subscriptions": self.binance_spot_ws.get_subscription_count()},
-            "binanceFutures": {"state": self.binance_futures_ws.state, "subscriptions": self.binance_futures_ws.get_subscription_count()},
+            "binanceFutures": {
+                "state": self.binance_futures_ws.state,
+                "depthState": self.binance_futures_depth_ws.state,
+                "subscriptions": self.binance_futures_ws.get_subscription_count(),
+            },
             "exness": self.exness_provider.live_market_data.get_status().model_dump(),
+            "fyers": self.fyers_provider.get_stream_status(),
             "activeViewTimeframes": {
                 k: sorted(v) for k, v in self._active_view_timeframes.items()
             },
@@ -463,8 +982,11 @@ class MarketDataService:
         }
 
     async def stop_live_streams(self) -> None:
-        """Cleanly shut down CoinDCX Spot/Futures WebSockets, flush Footprint batches, and stop Exness."""
+        """Cleanly shut down CoinDCX, Binance, Exness, and FYERS live streams."""
         self._active_view_timeframes.clear()
+        self._fyers_subscriptions.clear()
+        self._fyers_forming_bars.clear()
+        self._fyers_last_cum_vol.clear()
         for task_map in (self._orderbook_broadcast_tasks, self._orderbook_resync_tasks):
             for t in task_map.values():
                 t.cancel()
@@ -472,12 +994,67 @@ class MarketDataService:
         if self._footprint_flush_task is not None:
             self._footprint_flush_task.cancel()
             self._footprint_flush_task = None
+        await self.flush_stream_incidents()
+        await self.flush_degraded_candles()
         await self.flush_footprint_batches()
         await self.spot_ws.stop()
         await self.futures_ws.stop()
         await self.binance_spot_ws.stop()
         await self.binance_futures_ws.stop()
+        await self.binance_futures_depth_ws.stop()
         await self.exness_provider.stop()
+        await self.fyers_provider.stop()
+        await close_shared_http_clients()
+
+    def pending_degraded_candle_count(self) -> int:
+        """Return the number of degraded candles pending SQLite WAL persistence."""
+        return len(self._pending_degraded_candles)
+
+    def pending_stream_incident_count(self) -> int:
+        """Return the number of unidentifiable stream incidents pending SQLite persistence."""
+        return len(self._pending_stream_incidents)
+
+    async def flush_stream_incidents(self) -> int:
+        """Persist queued unidentifiable stream incidents into SQLite application_metadata."""
+        if self._runtime_db is None or not self._pending_stream_incidents:
+            return 0
+        written = 0
+        keys_to_remove: list[str] = []
+        for key, val in list(self._pending_stream_incidents.items()):
+            try:
+                await self._runtime_db.set_metadata(key, val)
+                keys_to_remove.append(key)
+                written += 1
+            except Exception as exc:
+                log_event(
+                    "stream_incident_persist_error",
+                    f"Failed to persist stream incident {key}: {exc}",
+                    level=30,
+                )
+        for key in keys_to_remove:
+            self._pending_stream_incidents.pop(key, None)
+        return written
+
+    async def flush_degraded_candles(self) -> int:
+        """Persist queued degraded candles to SQLite WAL with atomic upsert."""
+        if self._runtime_db is None or not self._pending_degraded_candles:
+            return 0
+        written = 0
+        keys_to_remove: list[tuple[str, str, int]] = []
+        for key, candle_input in list(self._pending_degraded_candles.items()):
+            try:
+                await self._runtime_db.insert_candle(candle_input, upsert=True)
+                keys_to_remove.append(key)
+                written += 1
+            except Exception as exc:
+                log_event(
+                    "live_candle_overflow_persist_error",
+                    f"Failed to persist degraded candle for {candle_input.symbol} ({candle_input.timeframe}): {exc}",
+                    level=30,
+                )
+        for key in keys_to_remove:
+            self._pending_degraded_candles.pop(key, None)
+        return written
 
     async def flush_footprint_batches(self) -> dict[str, int]:
         """Drain and persist queued dirty Footprint clusters and statuses into SQLite WAL."""
@@ -487,6 +1064,7 @@ class MarketDataService:
         try:
             return await self._runtime_db.upsert_footprint_batch(clusters, statuses)
         except Exception as exc:
+            self.footprint_engine.requeue_dirty_batches(clusters, statuses)
             log_event(
                 "footprint_persist_error",
                 f"Failed to persist footprint batch ({len(clusters)} clusters): {exc}",
@@ -494,8 +1072,40 @@ class MarketDataService:
             )
             return {"clustersWritten": 0, "statusesWritten": 0}
 
-    def _schedule_footprint_flush(self) -> None:
-        """Schedule asynchronous SQLite persistence without blocking live trade processing."""
+    async def flush_heatmap_snapshots(self) -> int:
+        """Persist queued L2 Heatmap snapshots cleanly into SQLite WAL."""
+        if self._runtime_db is None or self.heatmap_collector is None or self.heatmap_collector.pending_count() == 0:
+            return 0
+        try:
+            return await self.heatmap_collector.flush_to_db(self._runtime_db)
+        except Exception as exc:
+            log_event("heatmap_persist_error", f"Failed to flush heatmap snapshots: {exc}", level=30)
+            return 0
+
+    async def _capture_heatmap_snapshot(
+        self,
+        book: InstrumentOrderBook,
+        *,
+        now_ms: int | None = None,
+        force: bool = False,
+    ) -> dict[str, Any] | None:
+        """Sample synchronized L2 depth into HeatmapSnapshotCollector, schedule DB flush, and broadcast live."""
+        if self.heatmap_collector is None:
+            return None
+        col = self.heatmap_collector.capture_from_book(book, now_ms=now_ms, force=force)
+        if col is None:
+            return None
+        if self._runtime_db is not None and self.heatmap_collector.pending_count() > 0:
+            self._schedule_persistence_flush(delay_sec=0.5)
+        if self._runtime_ws_manager is not None:
+            try:
+                await self._runtime_ws_manager.broadcast("live_heatmap_update", col)
+            except Exception as exc:
+                log_event("heatmap_broadcast_error", f"Heatmap WS broadcast failed for {book.instrument_id}: {exc}", level=20)
+        return col
+
+    def _schedule_persistence_flush(self, delay_sec: float = 0.0) -> None:
+        """Schedule asynchronous SQLite persistence with automatic retry for pending items."""
         if self._runtime_db is None:
             return
         if self._footprint_flush_task is not None and not self._footprint_flush_task.done():
@@ -505,21 +1115,44 @@ class MarketDataService:
         except RuntimeError:
             return
 
-        async def _delayed_flush() -> None:
-            try:
-                if self.footprint_engine.pending_dirty_count() < 64:
-                    await asyncio.sleep(self._footprint_flush_interval_sec)
-                await self.flush_footprint_batches()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log_event(
-                    "footprint_flush_loop_error",
-                    f"Async footprint flush error: {exc}",
-                    level=30,
-                )
+        async def _run_flush_loop() -> None:
+            if delay_sec > 0:
+                await asyncio.sleep(delay_sec)
+            while True:
+                # 1. Drain unidentifiable stream incidents
+                if self._pending_stream_incidents:
+                    await self.flush_stream_incidents()
 
-        self._footprint_flush_task = loop.create_task(_delayed_flush())
+                # 2. Drain degraded candles
+                if self._pending_degraded_candles:
+                    await self.flush_degraded_candles()
+
+                # 3. Drain footprint batches
+                if self.footprint_engine.pending_dirty_count() > 0:
+                    await self.flush_footprint_batches()
+
+                # 4. Drain queued L2 heatmap snapshots
+                if self.heatmap_collector is not None and self.heatmap_collector.pending_count() > 0:
+                    await self.flush_heatmap_snapshots()
+
+                has_pending = (
+                    len(self._pending_stream_incidents) > 0
+                    or len(self._pending_degraded_candles) > 0
+                    or self.footprint_engine.pending_dirty_count() > 0
+                    or (self.heatmap_collector is not None and self.heatmap_collector.pending_count() > 0)
+                )
+                if not has_pending:
+                    break
+
+                # Automatic retry backoff
+                await asyncio.sleep(self._persistence_retry_delay_sec)
+
+        self._footprint_flush_task = loop.create_task(_run_flush_loop())
+
+    def _schedule_footprint_flush(self) -> None:
+        """Backward-compatible alias scheduling persistence flush."""
+        delay = self._footprint_flush_interval_sec if self.footprint_engine.pending_dirty_count() < 64 else 0.0
+        self._schedule_persistence_flush(delay_sec=delay)
 
     async def refresh_coindcx_catalog(
         self,
@@ -668,6 +1301,512 @@ class MarketDataService:
         )
         return self.discovery_summary
 
+    def _compute_has_more_before(
+        self,
+        *,
+        provider: str,
+        timeframe: str,
+        inst_id: str,
+        rows: list[dict[str, Any]],
+        limit: int,
+        has_older_in_db: bool,
+        cap: Any = None,
+        now_ms: int,
+        is_tail_query: bool = True,
+        backfilled_count: int | None = None,
+        end_time_ms: int | None = None,
+        upstream_error: str | None = None,
+    ) -> bool:
+        if has_older_in_db:
+            return True
+        if provider not in ("COINDCX", "BINANCE", "EXNESS_API", "FYERS"):
+            return False
+        if cap is not None and getattr(cap, "source_timeframe", None) == "TRADE":
+            return False
+        earliest_ms = int(rows[0]["openTimeMs"]) if rows else None
+        if provider == "FYERS":
+            exhausted_ms = self._fyers_exhausted_before_ms.get((inst_id, timeframe))
+            if exhausted_ms is not None and (earliest_ms is None or earliest_ms <= exhausted_ms):
+                return False
+            if (
+                not is_tail_query
+                and end_time_ms is not None
+                and backfilled_count == 0
+                and not upstream_error
+                and self.fyers_provider is not None
+                and self.fyers_provider.candles_cooldown_remaining_seconds <= 0
+            ):
+                self._fyers_exhausted_before_ms[(inst_id, timeframe)] = int(end_time_ms)
+                return False
+            if not rows:
+                return False
+            horizon_ms = (10 if timeframe in ("1D", "1W", "1M", "12M") else 3) * 366 * 86_400_000
+            return bool(len(rows) >= limit or (earliest_ms is not None and earliest_ms > now_ms - horizon_ms))
+
+        three_years_ms = 3 * 366 * 86_400_000
+        within_three_years = bool(earliest_ms is not None and earliest_ms > now_ms - three_years_ms)
+        return bool(len(rows) >= limit or within_three_years)
+
+    @staticmethod
+    def _fyers_ist_date_range(
+        start_time_ms: int | None,
+        end_time_ms: int | None,
+    ) -> tuple[str | None, str | None]:
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
+        from_date = (
+            datetime.fromtimestamp(start_time_ms / 1000.0, tz=ist_tz).strftime("%Y-%m-%d")
+            if start_time_ms is not None and start_time_ms > 0
+            else None
+        )
+        to_date = (
+            datetime.fromtimestamp(end_time_ms / 1000.0, tz=ist_tz).strftime("%Y-%m-%d")
+            if end_time_ms is not None and end_time_ms > 0
+            else None
+        )
+        return from_date, to_date
+
+    @staticmethod
+    def _fyers_lower_candidate_timeframes(target_tf: str) -> list[str]:
+        try:
+            target_dur = get_timeframe_duration_ms(target_tf)
+            _, unit = parse_timeframe(target_tf)
+        except Exception:
+            return []
+        if unit in ("s", "m"):
+            pool = ["30m", "15m", "10m", "5m", "3m", "2m", "1m"]
+        elif unit == "h":
+            pool = ["1h", "30m", "15m", "5m", "1m"]
+        elif unit == "D":
+            pool = ["1D", "1h", "15m", "5m", "1m"]
+        elif unit == "W":
+            pool = ["1D", "1h", "15m", "5m", "1m"]
+        else:
+            pool = ["1M", "1D", "1h", "15m", "5m", "1m"]
+
+        out: list[str] = []
+        for tf in pool:
+            if tf == target_tf:
+                continue
+            try:
+                if get_timeframe_duration_ms(tf) < target_dur:
+                    out.append(tf)
+            except Exception:
+                continue
+        return out
+
+    async def _has_fresher_fyers_lower_data(
+        self,
+        *,
+        db: DatabaseManager,
+        cache: BoundedMarketCache,
+        inst_id: str,
+        target_tf: str,
+        target_candles: list[dict[str, Any]],
+    ) -> bool:
+        if not target_candles:
+            return True
+        latest_target = target_candles[-1]
+        latest_ms = int(latest_target.get("openTimeMs") or 0)
+        if latest_ms <= 0:
+            return True
+        latest_end_ms = compute_utc_bucket_end_ms(latest_ms, target_tf)
+
+        # 1. Live WS forming bar check across target & 1m
+        for probe_tf in (target_tf, "1m"):
+            fb = self._fyers_forming_bars.get((inst_id, probe_tf))
+            if fb:
+                fb_ms = int(fb.get("openTimeMs") or 0)
+                if fb_ms >= latest_end_ms:
+                    return True
+                if fb_ms >= latest_ms and float(fb.get("close") or 0.0) != float(latest_target.get("close") or 0.0):
+                    return True
+
+        # 2. Check key finer timeframes in cache / SQLite for newer buckets or newer post-close tail bars
+        probe_list = self._fyers_lower_candidate_timeframes(target_tf)
+        cap = resolve_fyers_timeframe_capability(target_tf)
+        if not cap.is_native and cap.source_timeframe not in probe_list:
+            probe_list = [cap.source_timeframe, *probe_list]
+
+        target_ingested = str(latest_target.get("ingestedAt") or "")
+        for src_tf in probe_list:
+            src_latest_row: dict[str, Any] | None = None
+            cached_src = cache.get_series(inst_id, src_tf)
+            if cached_src:
+                src_latest_row = cached_src[-1]
+            else:
+                db_src = await db.get_candles(inst_id, src_tf, limit=1)
+                if db_src:
+                    src_latest_row = db_src[-1]
+            if not src_latest_row:
+                continue
+            src_ms = int(src_latest_row.get("openTimeMs") or 0)
+            if src_ms >= latest_end_ms:
+                return True
+            src_ingested = str(src_latest_row.get("ingestedAt") or "")
+            if src_ms >= latest_ms and src_ingested and target_ingested and src_ingested > target_ingested:
+                return True
+        return False
+
+    async def _reconcile_fyers_tail_from_finer_timeframes(
+        self,
+        *,
+        db: DatabaseManager,
+        cache: BoundedMarketCache,
+        inst_id: str,
+        target_tf: str,
+        persisted: list[dict[str, Any]],
+        limit: int,
+        start_time_ms: int | None = None,
+        end_time_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Keep a FYERS timeframe synchronized with fresher finer-timeframe DB bars and live forming bars."""
+        target_cap = resolve_fyers_timeframe_capability(target_tf)
+        candidates = self._fyers_lower_candidate_timeframes(target_tf)
+        if not target_cap.is_native and target_cap.source_timeframe in candidates:
+            candidates = [target_cap.source_timeframe] + [c for c in candidates if c != target_cap.source_timeframe]
+
+        upserts: dict[int, CandleInput] = {}
+        persisted_by_ts: dict[int, dict[str, Any]] = {int(c["openTimeMs"]): c for c in persisted}
+
+        # When target series has zero rows, build full history from finest available source series
+        if not persisted:
+            for src_tf in candidates:
+                src_rows = await db.get_candles(
+                    inst_id,
+                    src_tf,
+                    limit=min(5000, max(500, limit * 8)),
+                    start_time_ms=start_time_ms,
+                    end_time_ms=end_time_ms,
+                )
+                if not src_rows:
+                    continue
+                src_inputs = [
+                    CandleInput(
+                        symbol=inst_id,
+                        timeframe=src_tf,
+                        open_time_ms=int(r["openTimeMs"]),
+                        open=float(r["open"]),
+                        high=float(r["high"]),
+                        low=float(r["low"]),
+                        close=float(r["close"]),
+                        volume=float(r.get("volume") or 0.0),
+                        is_complete=bool(r.get("isComplete", True)),
+                        source=str(r.get("source") or "fyers_rest"),
+                    )
+                    for r in src_rows
+                ]
+                agg_bars, _ = aggregate_candles(
+                    src_inputs,
+                    source_timeframe=src_tf,
+                    target_timeframe=target_tf,
+                    source_label="FYERS_AGGREGATION",
+                )
+                for b in agg_bars:
+                    upserts[b.open_time_ms] = b
+                break
+        else:
+            latest_target = persisted[-1]
+            latest_ms = int(latest_target["openTimeMs"])
+            tail_start_ms = compute_utc_bucket_start_ms(latest_ms, target_tf)
+
+            candidate_tails: list[tuple[str, list[dict[str, Any]]]] = []
+            for src_tf in candidates:
+                src_tail = await db.get_candles(
+                    inst_id,
+                    src_tf,
+                    limit=2000,
+                    start_time_ms=tail_start_ms,
+                    end_time_ms=end_time_ms,
+                )
+                if src_tail:
+                    candidate_tails.append((src_tf, src_tail))
+
+            candidate_tails.sort(
+                key=lambda item: (
+                    str(item[1][-1].get("ingestedAt") or ""),
+                    int(item[1][-1].get("openTimeMs") or 0),
+                )
+            )
+            ist_tz = timezone(timedelta(hours=5, minutes=30))
+
+            for src_tf, src_tail in candidate_tails:
+                src_inputs = [
+                    CandleInput(
+                        symbol=inst_id,
+                        timeframe=src_tf,
+                        open_time_ms=int(r["openTimeMs"]),
+                        open=float(r["open"]),
+                        high=float(r["high"]),
+                        low=float(r["low"]),
+                        close=float(r["close"]),
+                        volume=float(r.get("volume") or 0.0),
+                        is_complete=bool(r.get("isComplete", True)),
+                        source=str(r.get("source") or "fyers_rest"),
+                    )
+                    for r in src_tail
+                ]
+                agg_bars, _ = aggregate_candles(
+                    src_inputs,
+                    source_timeframe=src_tf,
+                    target_timeframe=target_tf,
+                    source_label="FYERS_SYNC",
+                )
+                src_last_ms = int(src_tail[-1]["openTimeMs"])
+                src_ing = str(src_tail[-1].get("ingestedAt") or "")
+                try:
+                    src_tf_ms = get_timeframe_duration_ms(src_tf)
+                except ValueError:
+                    src_tf_ms = 60_000
+                src_last_ist = datetime.fromtimestamp(src_last_ms / 1000.0, tz=ist_tz)
+                src_session_close_ms = int(
+                    datetime(
+                        src_last_ist.year,
+                        src_last_ist.month,
+                        src_last_ist.day,
+                        15,
+                        30,
+                        0,
+                        tzinfo=ist_tz,
+                    ).timestamp()
+                    * 1000
+                )
+                src_reached_session_close = (
+                    src_tf_ms < 86_400_000
+                    and (src_last_ms + max(src_tf_ms, 5 * 60_000) >= src_session_close_ms)
+                )
+
+                for b in agg_bars:
+                    b_end_ms = compute_utc_bucket_end_ms(b.open_time_ms, target_tf)
+                    existing_bar = persisted_by_ts.get(b.open_time_ms)
+                    if existing_bar is None:
+                        in_same_bucket = [
+                            p for p in persisted if b.open_time_ms <= int(p["openTimeMs"]) < b_end_ms
+                        ]
+                        existing_bar = in_same_bucket[-1] if in_same_bucket else None
+                    if existing_bar is None:
+                        if b.open_time_ms > latest_ms:
+                            upserts[b.open_time_ms] = b
+                    elif int(existing_bar["openTimeMs"]) >= latest_ms:
+                        # Merge tail safely so high/low/volume never shrink and close reflects fresher intraday bars
+                        existing_ing = str(existing_bar.get("ingestedAt") or "")
+                        is_strictly_newer = bool(src_ing and existing_ing and src_ing > existing_ing)
+                        has_wider_intraday_range = (
+                            float(b.high) > float(existing_bar["high"])
+                            or float(b.low) < float(existing_bar["low"])
+                        )
+                        should_update = src_last_ms >= int(existing_bar["openTimeMs"]) and (
+                            is_strictly_newer
+                            or (src_reached_session_close and has_wider_intraday_range)
+                        )
+                        if should_update:
+                            target_ts = int(existing_bar["openTimeMs"])
+                            merged = CandleInput(
+                                symbol=inst_id,
+                                timeframe=target_tf,
+                                open_time_ms=target_ts,
+                                open=float(existing_bar["open"]),
+                                high=max(float(existing_bar["high"]), float(b.high)),
+                                low=min(float(existing_bar["low"]), float(b.low)),
+                                close=float(b.close),
+                                volume=max(float(existing_bar.get("volume") or 0.0), float(b.volume)),
+                                is_complete=bool(existing_bar.get("isComplete", True) and b.is_complete),
+                                source=f"fyers_sync_{src_tf}",
+                            )
+                            upserts[target_ts] = merged
+                            persisted_by_ts[target_ts] = {
+                                **existing_bar,
+                                "high": merged.high,
+                                "low": merged.low,
+                                "close": merged.close,
+                                "volume": merged.volume,
+                                "ingestedAt": src_ing or existing_ing,
+                            }
+
+        if upserts:
+            ordered_upserts = [upserts[k] for k in sorted(upserts.keys())]
+            await db.insert_candles_batch(ordered_upserts)
+            persisted = await db.get_candles(
+                inst_id,
+                target_tf,
+                limit=limit,
+                start_time_ms=start_time_ms,
+                end_time_ms=end_time_ms,
+            )
+
+        # Also overlay active live WS forming bar if it is in/ahead of the current tail
+        if end_time_ms is None:
+            fb = self._fyers_forming_bars.get((inst_id, target_tf)) or self._fyers_forming_bars.get((inst_id, "1m"))
+            if fb:
+                fb_ms = int(fb.get("openTimeMs") or 0)
+                fb_bucket_ms = compute_utc_bucket_start_ms(fb_ms, target_tf) if fb_ms > 0 else 0
+                if fb_bucket_ms > 0:
+                    if persisted and int(persisted[-1]["openTimeMs"]) == fb_bucket_ms:
+                        last = dict(persisted[-1])
+                        last["high"] = max(float(last["high"]), float(fb["high"]))
+                        last["low"] = min(float(last["low"]), float(fb["low"]))
+                        last["close"] = float(fb["close"])
+                        last["volume"] = max(float(last.get("volume") or 0.0), float(fb.get("volume") or 0.0))
+                        last["isComplete"] = False
+                        persisted = [*persisted[:-1], last]
+                    elif not persisted or fb_bucket_ms > int(persisted[-1]["openTimeMs"]):
+                        persisted = [
+                            *persisted,
+                            {
+                                "instrumentId": inst_id,
+                                "symbol": fb.get("symbol") or inst_id.split(":")[-1],
+                                "provider": "FYERS",
+                                "productType": fb.get("productType") or "STOCK",
+                                "timeframe": target_tf,
+                                "openTimeMs": fb_bucket_ms,
+                                "open": float(fb["open"]),
+                                "high": float(fb["high"]),
+                                "low": float(fb["low"]),
+                                "close": float(fb["close"]),
+                                "volume": float(fb.get("volume") or 0.0),
+                                "isComplete": False,
+                                "source": "fyers_ws",
+                                "ingestedAt": datetime.now(timezone.utc).isoformat(),
+                            },
+                        ]
+                        if limit > 0 and len(persisted) > limit:
+                            persisted = persisted[-limit:]
+
+        return persisted
+
+    async def _get_fyers_option_candles(
+        self,
+        *,
+        db: DatabaseManager,
+        opt_meta: dict[str, Any],
+        timeframe: str,
+        limit: int,
+        start_time_ms: int | None,
+        end_time_ms: int | None,
+    ) -> dict[str, Any]:
+        """Fetch live historical candles for an NSE F&O option contract via FYERS without mutating SQLite."""
+        inst_id = str(opt_meta["id"])
+        symbol = str(opt_meta["symbol"])
+        provider_sym = str(opt_meta["providerSymbol"])
+        cov = CandleCoverageMetadata(
+            instrumentId=inst_id,
+            symbol=symbol,
+            provider="FYERS",
+            productType="OPTIONS",
+            timeframe=timeframe,
+            isAggregated=False,
+            sourceTimeframe=timeframe,
+        ).model_dump()
+
+        if not getattr(self.fyers_provider.config, "is_configured", False):
+            return {
+                "instrumentId": inst_id,
+                "symbol": symbol,
+                "provider": "FYERS",
+                "productType": "OPTIONS",
+                "timeframe": timeframe,
+                "count": 0,
+                "candles": [],
+                "gaps": [],
+                "coverage": cov,
+            }
+
+        opt_cache: dict[tuple[str, str, int, int | None, int | None], tuple[float, dict[str, Any]]] = getattr(
+            self, "_fyers_option_candles_cache", {}
+        )
+        self._fyers_option_candles_cache = opt_cache
+        cache_key = (inst_id, timeframe, int(limit), start_time_ms, end_time_ms)
+        now_mono = time.monotonic()
+        cached_entry = opt_cache.get(cache_key)
+        if cached_entry and (now_mono - cached_entry[0]) < 15.0:
+            return cached_entry[1]
+
+        try:
+            fyers_from_date, fyers_to_date = self._fyers_ist_date_range(start_time_ms, end_time_ms)
+            bars = await self.fyers_provider.fetch_candles(
+                symbol=symbol,
+                timeframe=timeframe,
+                from_date=fyers_from_date,
+                to_date=fyers_to_date,
+                limit=limit,
+                provider_symbol=provider_sym,
+            )
+            await self._persist_fyers_cooldown_if_needed(db=db)
+            if bars:
+                norm_candles: list[dict[str, Any]] = []
+                for b in bars:
+                    open_ms = int(b.get("open_time_ms") or b.get("openTimeMs") or 0)
+                    if open_ms <= 0:
+                        continue
+                    norm_candles.append(
+                        {
+                            "instrumentId": inst_id,
+                            "symbol": symbol,
+                            "provider": "FYERS",
+                            "productType": "OPTIONS",
+                            "timeframe": timeframe,
+                            "openTimeMs": open_ms,
+                            "open": float(b["open"]),
+                            "high": float(b["high"]),
+                            "low": float(b["low"]),
+                            "close": float(b["close"]),
+                            "volume": float(b.get("volume", 0.0)),
+                            "volumeAvailable": bool(b.get("volume_available", b.get("volumeAvailable", True))),
+                            "volumeUnit": "Contracts / Shares",
+                            "isComplete": bool(b.get("is_complete", b.get("isComplete", True))),
+                            "source": "FYERS_API",
+                            "ingestedAt": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+                norm_candles.sort(key=lambda c: c["openTimeMs"])
+                if limit > 0 and len(norm_candles) > limit:
+                    norm_candles = norm_candles[-limit:]
+                if norm_candles:
+                    earliest_ms = norm_candles[0]["openTimeMs"]
+                    latest_ms = norm_candles[-1]["openTimeMs"]
+                    res_payload = {
+                        "instrumentId": inst_id,
+                        "symbol": symbol,
+                        "provider": "FYERS",
+                        "productType": "OPTIONS",
+                        "timeframe": timeframe,
+                        "count": len(norm_candles),
+                        "candles": norm_candles,
+                        "gaps": [],
+                        "hasMoreBefore": bool(start_time_ms or len(norm_candles) >= max(50, limit - 5)),
+                        "coverage": {
+                            **cov,
+                            "earliestCandleMs": earliest_ms,
+                            "latestCandleMs": latest_ms,
+                            "retrievedCount": len(norm_candles),
+                            "completeCandlesCount": sum(1 for c in norm_candles if c["isComplete"]),
+                            "isRangeFullyCovered": True,
+                            "volumeAvailable": True,
+                            "volumeUnit": "Contracts / Shares",
+                        },
+                    }
+                    if len(opt_cache) >= 64:
+                        opt_cache.clear()
+                    opt_cache[cache_key] = (now_mono, res_payload)
+                    return res_payload
+        except Exception as opt_exc:
+            log_event(
+                "fyers_option_candle_fetch_error",
+                f"FYERS option candle fetch failed for {provider_sym}: {opt_exc}",
+                level=20,
+            )
+
+        return {
+            "instrumentId": inst_id,
+            "symbol": symbol,
+            "provider": "FYERS",
+            "productType": "OPTIONS",
+            "timeframe": timeframe,
+            "count": 0,
+            "candles": [],
+            "gaps": [],
+            "coverage": cov,
+        }
+
     async def get_or_backfill_candles(
         self,
         *,
@@ -680,10 +1819,25 @@ class MarketDataService:
         end_time_ms: int | None = None,
         auto_backfill: bool = False,
         force_refresh: bool = False,
+        provider: str | None = None,
+        product_type: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
-        """Retrieve historical candles for an instrument from Cache -> SQLite -> CoinDCX API."""
-        inst = await db.get_instrument_by_id_or_symbol(identifier)
+        """Retrieve historical candles for an instrument from Cache -> SQLite -> Provider API."""
+        opt_meta = lookup_fyers_option_contract(identifier)
+        if opt_meta is not None:
+            return await self._get_fyers_option_candles(
+                db=db,
+                opt_meta=opt_meta,
+                timeframe=timeframe,
+                limit=limit,
+                start_time_ms=start_time_ms,
+                end_time_ms=end_time_ms,
+            )
+
+        inst = await db.get_instrument_by_id_or_symbol(
+            identifier, provider=provider, product_type=product_type
+        )
         if inst is None:
             return {
                 "instrumentId": identifier,
@@ -716,69 +1870,149 @@ class MarketDataService:
         # 1. Check Tier-1 in-memory cache if standard tail query
         if not force_refresh and is_tail_query:
             cached = cache.get_series(inst_id, timeframe)
-            if cached and (len(cached) >= limit or not auto_backfill):
-                sliced = cached[-limit:] if limit > 0 else cached
-                gaps = await db.get_data_gaps(inst_id, timeframe)
-                cap = (
-                    resolve_timeframe_capability(product_type, timeframe)  # type: ignore[arg-type]
-                    if product_type in ("SPOT", "FUTURES")
-                    else None
-                )
-                complete_cnt = sum(1 for c in sliced if c.get("isComplete", True))
-                incomplete_cnt = len(sliced) - complete_cnt
+            if cached:
                 now_ms_cache = int(datetime.now(timezone.utc).timestamp() * 1000)
-                three_years_ms = 3 * 366 * 86_400 * 1000
-                earliest_cached_ms = int(sliced[0]["openTimeMs"]) if sliced else None
-                within_three_years = bool(
-                    earliest_cached_ms is not None
-                    and earliest_cached_ms > now_ms_cache - three_years_ms
+                current_bucket_start_ms_cache = compute_utc_bucket_start_ms(now_ms_cache, timeframe)
+                tf_dur_cache = get_timeframe_duration_ms(timeframe)
+                is_forex_exness_cache = provider in ("EXNESS_API", "FYERS") or product_type in ("FOREX", "STOCK", "INDEX", "OPTIONS")
+                is_cached_fresh = bool(
+                    int(cached[-1]["openTimeMs"]) >= (current_bucket_start_ms_cache - tf_dur_cache)
+                    and not bool(cached[-1].get("hasIncompleteVolume", False))
                 )
-                has_older_in_db = (
-                    await db.has_candles_before(inst_id, timeframe, int(sliced[0]["openTimeMs"]))
-                    if sliced
-                    else False
+                if not is_cached_fresh and is_forex_exness_cache and cached:
+                    if provider == "FYERS":
+                        is_cached_fresh = is_indian_market_closed(
+                            now_ms_cache,
+                            int(cached[-1]["openTimeMs"]),
+                            timeframe=timeframe,
+                            latest_ingested_at_iso=str(cached[-1].get("ingestedAt") or ""),
+                        )
+                    else:
+                        is_cached_fresh = is_forex_weekend_closed(now_ms_cache, int(cached[-1]["openTimeMs"]), symbol)
+                is_crypto = provider in ("BINANCE", "COINDCX") or (
+                    provider not in ("FYERS", "EXNESS_API")
+                    and product_type in ("SPOT", "FUTURES")
                 )
-                has_more_before = bool(
-                    has_older_in_db
-                    or (
-                        provider == "COINDCX"
-                        and cap is not None
-                        and cap.source_timeframe != "TRADE"
-                        and (len(sliced) >= limit or within_three_years)
+                is_cached_continuous = True
+                if is_crypto and len(cached) >= 2 and tf_dur_cache > 0:
+                    span_ms = int(cached[-1]["openTimeMs"]) - int(cached[0]["openTimeMs"])
+                    expected_span = (len(cached) - 1) * tf_dur_cache
+                    slack_ms = (33 * 86_400_000 - tf_dur_cache) if timeframe == "1M" else 0
+                    if span_ms > expected_span + slack_ms:
+                        is_cached_continuous = False
+                elif provider == "FYERS" and len(cached) >= 2 and tf_dur_cache > 0:
+                    is_cached_continuous = not has_unexplained_indian_gap(cached, timeframe)
+                elif is_forex_exness_cache and len(cached) >= 2 and tf_dur_cache > 0:
+                    is_cached_continuous = not has_unexplained_forex_gap(cached, timeframe, symbol)
+
+                indian_synced_recently = (
+                    provider == "FYERS"
+                    and (time.monotonic() - self._indian_tail_synced_at.get((inst_id, timeframe), 0.0)) < 60.0
+                )
+                has_fresher_fyers_lower = (
+                    provider == "FYERS"
+                    and await self._has_fresher_fyers_lower_data(
+                        db=db,
+                        cache=cache,
+                        inst_id=inst_id,
+                        target_tf=timeframe,
+                        target_candles=cached,
                     )
                 )
-                coverage = CandleCoverageMetadata(
-                    instrumentId=inst_id,
-                    symbol=symbol,
-                    provider=provider,
-                    productType=product_type,  # type: ignore[arg-type]
-                    timeframe=timeframe,
-                    isAggregated=bool(cap and not cap.is_native),
-                    sourceTimeframe=cap.source_timeframe if cap else timeframe,
-                    earliestCandleMs=sliced[0]["openTimeMs"] if sliced else None,
-                    latestCandleMs=sliced[-1]["openTimeMs"] if sliced else None,
-                    retrievedCount=len(sliced),
-                    persistedCount=len(sliced),
-                    completeCandlesCount=complete_cnt,
-                    incompleteBucketsCount=incomplete_cnt,
-                    gapsDetected=len(gaps),
-                    hasIncompleteVolume=incomplete_cnt > 0,
-                    isRangeFullyCovered=bool(sliced) and len(gaps) == 0 and incomplete_cnt == 0,
-                    volumeUnit=vol_unit,
-                    volumeComparableAcrossProducts=False,
+                if has_fresher_fyers_lower and cached and (is_cached_fresh or indian_synced_recently) and is_cached_continuous:
+                    cached = await self._reconcile_fyers_tail_from_finer_timeframes(
+                        db=db,
+                        cache=cache,
+                        inst_id=inst_id,
+                        target_tf=timeframe,
+                        persisted=cached,
+                        limit=max(limit, len(cached)),
+                    )
+                    if cached and (limit >= 50 or timeframe in ("1W", "1M", "12M")):
+                        cache.put_series(inst_id, timeframe, cached)
+                    has_fresher_fyers_lower = False
+
+                cache_satisfies_tail = (
+                    (not has_fresher_fyers_lower)
+                    and (
+                        (not auto_backfill)
+                        or (
+                            is_cached_fresh
+                            and is_cached_continuous
+                            and (
+                                provider not in ("COINDCX", "EXNESS_API", "BINANCE", "FYERS")
+                                or (
+                                    provider == "FYERS"
+                                    and (len(cached) >= min(limit, 25) or indian_synced_recently)
+                                )
+                                or len(cached) >= limit
+                            )
+                        )
+                        or (indian_synced_recently and is_cached_continuous)
+                    )
                 )
-                return {
-                    "instrumentId": inst_id,
-                    "symbol": symbol,
-                    "provider": provider,
-                    "productType": product_type,
-                    "timeframe": timeframe,
-                    "count": len(sliced),
-                    "candles": sliced,
-                    "gaps": gaps,
-                    "hasMoreBefore": has_more_before,
-                    "coverage": coverage.model_dump(),
-                }
+                if cache_satisfies_tail and (
+                    len(cached) >= limit
+                    or not auto_backfill
+                    or provider == "FYERS"
+                ):
+                    sliced = cached[-limit:] if limit > 0 else cached
+                    gaps = await db.get_data_gaps(inst_id, timeframe)
+                    cap = (
+                        resolve_timeframe_capability(product_type, timeframe)  # type: ignore[arg-type]
+                        if provider in ("BINANCE", "COINDCX") and product_type in ("SPOT", "FUTURES")
+                        else None
+                    )
+                    complete_cnt = sum(1 for c in sliced if c.get("isComplete", True))
+                    incomplete_cnt = len(sliced) - complete_cnt
+                    has_older_in_db = (
+                        await db.has_candles_before(inst_id, timeframe, int(sliced[0]["openTimeMs"]))
+                        if sliced
+                        else False
+                    )
+                    has_more_before = self._compute_has_more_before(
+                        provider=provider,
+                        timeframe=timeframe,
+                        inst_id=inst_id,
+                        rows=sliced,
+                        limit=limit,
+                        has_older_in_db=has_older_in_db,
+                        cap=cap,
+                        now_ms=now_ms_cache,
+                        is_tail_query=True,
+                    )
+                    coverage = CandleCoverageMetadata(
+                        instrumentId=inst_id,
+                        symbol=symbol,
+                        provider=provider,
+                        productType=product_type,  # type: ignore[arg-type]
+                        timeframe=timeframe,
+                        isAggregated=bool(cap and not cap.is_native),
+                        sourceTimeframe=cap.source_timeframe if cap else timeframe,
+                        earliestCandleMs=sliced[0]["openTimeMs"] if sliced else None,
+                        latestCandleMs=sliced[-1]["openTimeMs"] if sliced else None,
+                        retrievedCount=len(sliced),
+                        persistedCount=len(sliced),
+                        completeCandlesCount=complete_cnt,
+                        incompleteBucketsCount=incomplete_cnt,
+                        gapsDetected=len(gaps),
+                        hasIncompleteVolume=incomplete_cnt > 0,
+                        isRangeFullyCovered=bool(sliced) and len(gaps) == 0 and incomplete_cnt == 0,
+                        volumeUnit=vol_unit,
+                        volumeComparableAcrossProducts=False,
+                    )
+                    return {
+                        "instrumentId": inst_id,
+                        "symbol": symbol,
+                        "provider": provider,
+                        "productType": product_type,
+                        "timeframe": timeframe,
+                        "count": len(sliced),
+                        "candles": sliced,
+                        "gaps": gaps,
+                        "hasMoreBefore": has_more_before,
+                        "coverage": coverage.model_dump(),
+                    }
 
         # 2. Check Tier-2 SQLite storage (supports both tail and cursor/range pagination)
         stored_candles = await db.get_candles(
@@ -790,9 +2024,23 @@ class MarketDataService:
         )
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         current_bucket_start_ms = compute_utc_bucket_start_ms(now_ms, timeframe)
+        tf_duration_ms = get_timeframe_duration_ms(timeframe)
+        is_forex_exness = provider in ("EXNESS_API", "FYERS") or product_type in ("FOREX", "STOCK", "INDEX", "OPTIONS")
         is_stored_fresh = bool(
-            stored_candles and int(stored_candles[-1]["openTimeMs"]) >= current_bucket_start_ms
+            stored_candles
+            and int(stored_candles[-1]["openTimeMs"]) >= (current_bucket_start_ms - tf_duration_ms)
+            and not bool(stored_candles[-1].get("hasIncompleteVolume", False))
         )
+        if not is_stored_fresh and is_forex_exness and stored_candles:
+            if provider == "FYERS":
+                is_stored_fresh = is_indian_market_closed(
+                    now_ms,
+                    int(stored_candles[-1]["openTimeMs"]),
+                    timeframe=timeframe,
+                    latest_ingested_at_iso=str(stored_candles[-1].get("ingestedAt") or ""),
+                )
+            else:
+                is_stored_fresh = is_forex_weekend_closed(now_ms, int(stored_candles[-1]["openTimeMs"]), symbol)
         if provider == "COINDCX" and product_type in ("SPOT", "FUTURES"):
             cap_for_product = resolve_timeframe_capability(product_type, timeframe)  # type: ignore[arg-type]
         elif provider == "BINANCE":
@@ -804,21 +2052,82 @@ class MarketDataService:
         else:
             cap_for_product = None
 
+        is_crypto = provider in ("BINANCE", "COINDCX") or (
+            provider not in ("FYERS", "EXNESS_API")
+            and product_type in ("SPOT", "FUTURES")
+        )
+        is_stored_continuous = True
+        if is_crypto and len(stored_candles) >= 2 and tf_duration_ms > 0:
+            span_ms = int(stored_candles[-1]["openTimeMs"]) - int(stored_candles[0]["openTimeMs"])
+            expected_span = (len(stored_candles) - 1) * tf_duration_ms
+            slack_ms = (33 * 86_400_000 - tf_duration_ms) if timeframe == "1M" else 0
+            if span_ms > expected_span + slack_ms:
+                is_stored_continuous = False
+        elif provider == "FYERS" and len(stored_candles) >= 2 and tf_duration_ms > 0:
+            is_stored_continuous = not has_unexplained_indian_gap(stored_candles, timeframe)
+        elif is_forex_exness and len(stored_candles) >= 2 and tf_duration_ms > 0:
+            is_stored_continuous = not has_unexplained_forex_gap(stored_candles, timeframe, symbol)
+
+        indian_synced_recently_db = (
+            provider == "FYERS"
+            and (time.monotonic() - self._indian_tail_synced_at.get((inst_id, timeframe), 0.0)) < 60.0
+        )
+        has_fresher_fyers_db_lower = (
+            provider == "FYERS"
+            and is_tail_query
+            and await self._has_fresher_fyers_lower_data(
+                db=db,
+                cache=cache,
+                inst_id=inst_id,
+                target_tf=timeframe,
+                target_candles=stored_candles,
+            )
+        )
+        if has_fresher_fyers_db_lower and stored_candles and (is_stored_fresh or indian_synced_recently_db) and is_stored_continuous:
+            stored_candles = await self._reconcile_fyers_tail_from_finer_timeframes(
+                db=db,
+                cache=cache,
+                inst_id=inst_id,
+                target_tf=timeframe,
+                persisted=stored_candles,
+                limit=limit,
+                start_time_ms=start_time_ms,
+                end_time_ms=end_time_ms,
+            )
+            has_fresher_fyers_db_lower = False
+
         sqlite_satisfies_tail = (
             is_tail_query
             and bool(stored_candles)
-            and (len(stored_candles) >= min(120, limit) or not auto_backfill)
+            and (not has_fresher_fyers_db_lower)
             and (
-                (not auto_backfill or is_stored_fresh)
-                or provider not in ("COINDCX", "EXNESS_API", "BINANCE")
+                (not auto_backfill and len(stored_candles) >= min(60, limit))
+                or (
+                    is_stored_fresh
+                    and is_stored_continuous
+                    and (
+                        provider not in ("COINDCX", "EXNESS_API", "BINANCE", "FYERS")
+                        or (
+                            provider == "FYERS"
+                            and (len(stored_candles) >= min(limit, 25) or indian_synced_recently_db)
+                        )
+                        or len(stored_candles) >= limit
+                    )
+                )
+                or (indian_synced_recently_db and is_stored_continuous)
             )
         )
-        sqlite_satisfies_range = (not is_tail_query) and bool(stored_candles) and (
-            len(stored_candles) >= limit
-            or not auto_backfill
-            or provider not in ("COINDCX", "EXNESS_API", "BINANCE")
-            or product_type not in ("SPOT", "FUTURES", "FOREX", "STOCK", "INDEX")
-            or (cap_for_product is not None and cap_for_product.source_timeframe == "TRADE")
+        sqlite_satisfies_range = (
+            (not is_tail_query)
+            and bool(stored_candles)
+            and is_stored_continuous
+            and (
+                len(stored_candles) >= limit
+                or not auto_backfill
+                or provider not in ("COINDCX", "EXNESS_API", "BINANCE", "FYERS")
+                or product_type not in ("SPOT", "FUTURES", "FOREX", "STOCK", "INDEX")
+                or (cap_for_product is not None and cap_for_product.source_timeframe == "TRADE")
+            )
         )
         if not force_refresh and (sqlite_satisfies_tail or sqlite_satisfies_range):
             if stored_candles and is_tail_query:
@@ -827,25 +2136,21 @@ class MarketDataService:
             cap = cap_for_product
             complete_cnt = sum(1 for c in stored_candles if c.get("isComplete", True))
             incomplete_cnt = len(stored_candles) - complete_cnt
-            three_years_ms = 3 * 366 * 86_400 * 1000
-            earliest_stored_ms = int(stored_candles[0]["openTimeMs"]) if stored_candles else None
-            within_three_years = bool(
-                earliest_stored_ms is not None
-                and earliest_stored_ms > now_ms - three_years_ms
-            )
             has_older_in_db = (
                 await db.has_candles_before(inst_id, timeframe, int(stored_candles[0]["openTimeMs"]))
                 if stored_candles
                 else False
             )
-            has_more_before = bool(
-                has_older_in_db
-                or (
-                    provider == "COINDCX"
-                    and cap is not None
-                    and cap.source_timeframe != "TRADE"
-                    and (len(stored_candles) >= limit or within_three_years)
-                )
+            has_more_before = self._compute_has_more_before(
+                provider=provider,
+                timeframe=timeframe,
+                inst_id=inst_id,
+                rows=stored_candles,
+                limit=limit,
+                has_older_in_db=has_older_in_db,
+                cap=cap,
+                now_ms=now_ms,
+                is_tail_query=is_tail_query,
             )
             coverage = CandleCoverageMetadata(
                 instrumentId=inst_id,
@@ -883,18 +2188,20 @@ class MarketDataService:
             }
 
         # 3. Backfill from Binance Spot or Futures historical REST endpoint
+        binance_backfill_error: str | None = None
         if provider == "BINANCE" and product_type in ("SPOT", "FUTURES"):
             try:
                 fetched_bars = await fetch_binance_klines(
                     symbol=symbol,
                     timeframe=timeframe,
                     product_type=product_type,
-                    limit=limit,
+                    limit=max(limit, 500) if is_tail_query else limit,
                     start_time_ms=start_time_ms,
                     end_time_ms=end_time_ms,
                     client=http_client,
                 )
                 if fetched_bars:
+                    backfill_now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
                     inputs = [
                         CandleInput(
                             symbol=inst_id,
@@ -905,7 +2212,10 @@ class MarketDataService:
                             low=float(b["low"]),
                             close=float(b["close"]),
                             volume=float(b["volume"]),
-                            is_complete=True,
+                            is_complete=bool(
+                                compute_utc_bucket_end_ms(int(b["open_time_ms"]), timeframe)
+                                <= backfill_now_ms
+                            ),
                             source=b["source"],
                         )
                         for b in fetched_bars
@@ -919,7 +2229,7 @@ class MarketDataService:
                     start_time_ms=start_time_ms,
                     end_time_ms=end_time_ms,
                 )
-                if persisted and is_tail_query:
+                if persisted and is_tail_query and limit >= 100:
                     cache.put_series(inst_id, timeframe, persisted)
 
                 gaps = await db.get_data_gaps(inst_id, timeframe)
@@ -964,6 +2274,7 @@ class MarketDataService:
                     "coverage": coverage.model_dump(),
                 }
             except Exception as exc:
+                binance_backfill_error = str(exc)
                 log_event(
                     "binance_candle_backfill_error",
                     f"Failed to backfill Binance {inst_id} ({timeframe}): {exc}",
@@ -1004,7 +2315,7 @@ class MarketDataService:
                     start_time_ms=start_time_ms,
                     end_time_ms=end_time_ms,
                 )
-                if persisted and is_tail_query:
+                if persisted and is_tail_query and limit >= 100:
                     cache.put_series(inst_id, timeframe, persisted)
                 gaps = await db.get_data_gaps(inst_id, timeframe)
                 coverage.persistedCount = len(persisted)
@@ -1092,12 +2403,36 @@ class MarketDataService:
                 }
 
         if provider == "EXNESS_API" and product_type in ("FOREX", "STOCK", "INDEX"):
+            # Expand small tail/watchlist fetches to bridge gaps seamlessly without punching Swiss-cheese holes
+            effective_exness_limit = limit
+            if tf_duration_ms > 0:
+                if is_tail_query:
+                    max_cap = 5000 if limit >= 100 else 1000
+                    if stored_candles:
+                        latest_ms = int(stored_candles[-1]["openTimeMs"])
+                        bridge_bars = max(limit, int((now_ms - latest_ms) // tf_duration_ms) + 6)
+                        earliest_gap_ms = find_earliest_unexplained_gap_ms(stored_candles, timeframe, symbol)
+                        gap_bars = (
+                            max(limit, int((now_ms - earliest_gap_ms) // tf_duration_ms) + 8)
+                            if earliest_gap_ms is not None
+                            else limit
+                        )
+                        effective_exness_limit = min(max_cap, max(limit, bridge_bars, gap_bars))
+                    else:
+                        effective_exness_limit = min(max_cap, max(limit, 48))
+                elif not is_stored_continuous and stored_candles:
+                    span_bars = int(
+                        ((end_time_ms or int(stored_candles[-1]["openTimeMs"])) - int(stored_candles[0]["openTimeMs"]))
+                        // tf_duration_ms
+                    ) + 12
+                    effective_exness_limit = min(5000, max(limit, span_bars))
+
             exness_res = await self.exness_provider.historical_candles.retrieve_candles(
                 instrument_id=inst_id,
                 symbol=symbol,
                 provider_symbol=str(inst.get("providerSymbol") or symbol),
                 timeframe=timeframe,
-                limit=limit,
+                limit=effective_exness_limit,
                 start_time_ms=start_time_ms,
                 end_time_ms=end_time_ms,
                 http_client=http_client,
@@ -1107,6 +2442,10 @@ class MarketDataService:
             coverage = exness_res["coverage"]
             if bars:
                 await db.insert_candles_batch([b.to_candle_input() for b in bars])
+                if len(bars) >= 2 and not detected_gaps:
+                    await db.resolve_data_gaps_in_range(
+                        inst_id, timeframe, int(bars[0].open_time_ms), int(bars[-1].open_time_ms)
+                    )
             if detected_gaps:
                 await db.insert_data_gaps_batch(detected_gaps)
 
@@ -1114,11 +2453,16 @@ class MarketDataService:
             # check if SQLite already has source candles (e.g. 1m, 1h, 1D) and aggregate deterministically
             if not bars:
                 persisted_check = await db.get_candles(inst_id, timeframe, limit=1)
-                if not persisted_check:
+                allow_local_agg = (not persisted_check) or bool(
+                    cap_for_product and not cap_for_product.is_native and not is_stored_fresh
+                )
+                if allow_local_agg:
                     count_tf, unit_tf = parse_timeframe(timeframe)
                     candidate_sources = []
-                    if unit_tf in ("m", "h"):
-                        candidate_sources = ["1h", "1m"] if unit_tf == "h" else ["1m"]
+                    if unit_tf == "s":
+                        candidate_sources = ["1s", "5s", "15s"]
+                    elif unit_tf in ("m", "h"):
+                        candidate_sources = ["1h", "1m"] if unit_tf == "h" else ["5m", "1m"]
                     elif unit_tf in ("D", "W", "M"):
                         candidate_sources = ["1D", "1h", "1m"]
 
@@ -1138,7 +2482,6 @@ class MarketDataService:
                             end_time_ms=end_time_ms,
                         )
                         if src_candles:
-                            from app.market_data.aggregator import aggregate_candles
                             src_inputs = [
                                 CandleInput(
                                     symbol=inst_id,
@@ -1148,7 +2491,7 @@ class MarketDataService:
                                     high=float(c["high"]),
                                     low=float(c["low"]),
                                     close=float(c["close"]),
-                                    volume=float(c.get("volume", 0.0)),
+                                    volume=float(c.get("volume") or 0.0),
                                     is_complete=bool(c.get("isComplete", True)),
                                     source=str(c.get("source", "LOCAL_AGGREGATION")),
                                 )
@@ -1174,7 +2517,13 @@ class MarketDataService:
                 end_time_ms=end_time_ms,
             )
             if persisted and is_tail_query:
-                cache.put_series(inst_id, timeframe, persisted)
+                if limit >= 100:
+                    cache.put_series(inst_id, timeframe, persisted)
+                else:
+                    # Keep cache backed by full recent series rather than truncating to Watchlist limit=2
+                    full_tail = await db.get_candles(inst_id, timeframe, limit=500)
+                    if full_tail:
+                        cache.put_series(inst_id, timeframe, full_tail)
             gaps = await db.get_data_gaps(inst_id, timeframe)
             coverage.persistedCount = len(persisted)
             has_older_in_db = (
@@ -1203,29 +2552,112 @@ class MarketDataService:
 
         if provider == "FYERS":
             try:
-                raw_candles = await self.fyers_provider.fetch_candles(
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    limit=limit,
-                )
+                fyers_cap = resolve_fyers_timeframe_capability(timeframe)
+                fyers_provider_symbol = str(inst.get("providerSymbol") or symbol)
+                raw_candles: list[dict[str, Any]] = []
 
-                if raw_candles:
-                    inputs = [
-                        CandleInput(
-                            symbol=inst_id,
-                            timeframe=timeframe,
-                            open_time_ms=int(b["open_time_ms"]),
-                            open=float(b["open"]),
-                            high=float(b["high"]),
-                            low=float(b["low"]),
-                            close=float(b["close"]),
-                            volume=float(b["volume"]),
-                            is_complete=True,
-                            source="fyers_rest",
+                if not fyers_cap.is_native and fyers_cap.source_timeframe != timeframe:
+                    # Sync the underlying native FYERS timeframe once, then aggregate deterministically
+                    try:
+                        tf_ratio = max(
+                            1,
+                            get_timeframe_duration_ms(timeframe)
+                            // max(1, get_timeframe_duration_ms(fyers_cap.source_timeframe)),
                         )
-                        for b in raw_candles
-                    ]
-                    await db.insert_candles_batch(inputs)
+                    except Exception:
+                        tf_ratio = 4
+                    needed_src = min(5000, max(limit * tf_ratio, 400))
+                    src_start_ms = (
+                        compute_utc_bucket_start_ms(start_time_ms, timeframe)
+                        if start_time_ms is not None and start_time_ms > 0
+                        else None
+                    )
+                    src_resp = await self.get_or_backfill_candles(
+                        db=db,
+                        cache=cache,
+                        identifier=inst_id,
+                        timeframe=fyers_cap.source_timeframe,
+                        limit=needed_src,
+                        start_time_ms=src_start_ms,
+                        end_time_ms=end_time_ms,
+                        auto_backfill=auto_backfill,
+                        force_refresh=force_refresh,
+                    )
+                    src_rows = list(src_resp.get("candles") or [])
+                    if not src_rows:
+                        src_rows = await db.get_candles(
+                            inst_id,
+                            fyers_cap.source_timeframe,
+                            limit=needed_src,
+                            start_time_ms=src_start_ms,
+                            end_time_ms=end_time_ms,
+                        )
+                    if src_rows:
+                        src_inputs = [
+                            CandleInput(
+                                symbol=inst_id,
+                                timeframe=fyers_cap.source_timeframe,
+                                open_time_ms=int(r["openTimeMs"]),
+                                open=float(r["open"]),
+                                high=float(r["high"]),
+                                low=float(r["low"]),
+                                close=float(r["close"]),
+                                volume=float(r.get("volume") or 0.0),
+                                is_complete=bool(r.get("isComplete", True)),
+                                source=str(r.get("source") or "fyers_rest"),
+                            )
+                            for r in src_rows
+                        ]
+                        agg_inputs, detected_agg_gaps = aggregate_candles(
+                            src_inputs,
+                            source_timeframe=fyers_cap.source_timeframe,
+                            target_timeframe=timeframe,
+                            source_label="FYERS_AGGREGATION",
+                        )
+                        if agg_inputs:
+                            await db.insert_candles_batch(agg_inputs)
+                            raw_candles = [
+                                {
+                                    "open_time_ms": b.open_time_ms,
+                                    "open": b.open,
+                                    "high": b.high,
+                                    "low": b.low,
+                                    "close": b.close,
+                                    "volume": b.volume,
+                                }
+                                for b in agg_inputs
+                            ]
+                        if detected_agg_gaps:
+                            await db.insert_data_gaps_batch(detected_agg_gaps)
+                else:
+                    fyers_from_date, fyers_to_date = self._fyers_ist_date_range(start_time_ms, end_time_ms)
+                    raw_candles = await self.fyers_provider.fetch_candles(
+                        symbol=symbol,
+                        timeframe=timeframe,
+                        from_date=fyers_from_date,
+                        to_date=fyers_to_date,
+                        limit=limit,
+                        provider_symbol=fyers_provider_symbol,
+                    )
+                    await self._persist_fyers_cooldown_if_needed(db=db)
+
+                    if raw_candles:
+                        inputs = [
+                            CandleInput(
+                                symbol=inst_id,
+                                timeframe=timeframe,
+                                open_time_ms=int(b["open_time_ms"]),
+                                open=float(b["open"]),
+                                high=float(b["high"]),
+                                low=float(b["low"]),
+                                close=float(b["close"]),
+                                volume=float(b["volume"]),
+                                is_complete=True,
+                                source="fyers_rest",
+                            )
+                            for b in raw_candles
+                        ]
+                        await db.insert_candles_batch(inputs)
 
                 persisted = await db.get_candles(
                     inst_id,
@@ -1234,8 +2666,21 @@ class MarketDataService:
                     start_time_ms=start_time_ms,
                     end_time_ms=end_time_ms,
                 )
+                if is_tail_query:
+                    persisted = await self._reconcile_fyers_tail_from_finer_timeframes(
+                        db=db,
+                        cache=cache,
+                        inst_id=inst_id,
+                        target_tf=timeframe,
+                        persisted=persisted,
+                        limit=limit,
+                        start_time_ms=start_time_ms,
+                        end_time_ms=end_time_ms,
+                    )
                 if persisted and is_tail_query:
-                    cache.put_series(inst_id, timeframe, persisted)
+                    self._indian_tail_synced_at[(inst_id, timeframe)] = time.monotonic()
+                    if limit >= 50 or timeframe in ("1W", "1M", "12M"):
+                        cache.put_series(inst_id, timeframe, persisted)
 
                 gaps = await db.get_data_gaps(inst_id, timeframe)
                 has_older_in_db = (
@@ -1243,30 +2688,44 @@ class MarketDataService:
                     if persisted
                     else False
                 )
-                has_more_before = bool(has_older_in_db or len(raw_candles) >= limit)
+                now_ms_fyers = int(datetime.now(timezone.utc).timestamp() * 1000)
+                has_more_before = self._compute_has_more_before(
+                    provider="FYERS",
+                    timeframe=timeframe,
+                    inst_id=inst_id,
+                    rows=persisted,
+                    limit=limit,
+                    has_older_in_db=has_older_in_db,
+                    cap=None,
+                    now_ms=now_ms_fyers,
+                    is_tail_query=is_tail_query,
+                    backfilled_count=len(persisted),
+                    end_time_ms=end_time_ms,
+                    upstream_error=self.fyers_provider.last_candles_error,
+                )
                 coverage = CandleCoverageMetadata(
                     instrumentId=inst_id,
                     symbol=symbol,
                     provider="FYERS",
                     productType=product_type,  # type: ignore[arg-type]
                     timeframe=timeframe,
-                    isAggregated=False,
-                    sourceTimeframe=timeframe,
+                    isAggregated=not fyers_cap.is_native,
+                    sourceTimeframe=fyers_cap.source_timeframe,
                     requestedStartMs=start_time_ms,
                     requestedEndMs=end_time_ms,
                     earliestCandleMs=persisted[0]["openTimeMs"] if persisted else None,
                     latestCandleMs=persisted[-1]["openTimeMs"] if persisted else None,
                     retrievedCount=len(persisted),
                     persistedCount=len(persisted),
-                    completeCandlesCount=len(persisted),
-                    incompleteBucketsCount=0,
+                    completeCandlesCount=sum(1 for c in persisted if c.get("isComplete", True)),
+                    incompleteBucketsCount=sum(1 for c in persisted if not c.get("isComplete", True)),
                     gapsDetected=len(gaps),
-                    hasIncompleteVolume=False,
+                    hasIncompleteVolume=any(not c.get("isComplete", True) for c in persisted),
                     isRangeFullyCovered=bool(persisted) and len(gaps) == 0,
                     volumeUnit="INR / Shares",
                     volumeComparableAcrossProducts=True,
                 )
-                return {
+                result: dict[str, Any] = {
                     "instrumentId": inst_id,
                     "symbol": symbol,
                     "provider": "FYERS",
@@ -1278,14 +2737,28 @@ class MarketDataService:
                     "hasMoreBefore": has_more_before,
                     "coverage": coverage.model_dump(),
                 }
+                if not persisted and self.fyers_provider.last_candles_error:
+                    result["error"] = self.fyers_provider.last_candles_error
+                return result
             except Exception as exc:
                 log_event(
                     "fyers_candle_backfill_error",
                     f"Failed to backfill FYERS {inst_id} ({timeframe}): {exc}",
                     level=30,
                 )
+                return {
+                    "instrumentId": inst_id,
+                    "symbol": symbol,
+                    "provider": "FYERS",
+                    "productType": product_type,
+                    "timeframe": timeframe,
+                    "count": len(stored_candles),
+                    "candles": stored_candles,
+                    "gaps": await db.get_data_gaps(inst_id, timeframe),
+                    "error": f"FYERS historical load error: {exc}",
+                }
 
-        return {
+        fallback_result: dict[str, Any] = {
             "instrumentId": inst_id,
             "symbol": symbol,
             "provider": provider,
@@ -1310,6 +2783,11 @@ class MarketDataService:
                 volumeComparableAcrossProducts=False,
             ).model_dump(),
         }
+        if binance_backfill_error and (
+            not stored_candles or not is_stored_continuous or not is_stored_fresh
+        ):
+            fallback_result["error"] = binance_backfill_error
+        return fallback_result
 
     async def subscribe_live_series(
         self,
@@ -1334,14 +2812,18 @@ class MarketDataService:
            and drains any trades that arrived during the transition.
         """
         self.bind_runtime(db=db, cache=cache, ws_manager=self._runtime_ws_manager)
-        inst = await db.get_instrument_by_id_or_symbol(identifier)
-        if inst is None:
-            return {
-                "status": "NOT_FOUND",
-                "instrumentId": identifier,
-                "timeframe": timeframe,
-                "streamState": "DISCONNECTED",
-            }
+        opt_meta = lookup_fyers_option_contract(identifier)
+        if opt_meta is not None:
+            inst = opt_meta
+        else:
+            inst = await db.get_instrument_by_id_or_symbol(identifier)
+            if inst is None:
+                return {
+                    "status": "NOT_FOUND",
+                    "instrumentId": identifier,
+                    "timeframe": timeframe,
+                    "streamState": "DISCONNECTED",
+                }
 
         inst_id = str(inst["id"])
         symbol = str(inst["symbol"])
@@ -1374,22 +2856,16 @@ class MarketDataService:
             ex_sub["channelName"] = f"ticks:{symbol}"
 
             # Seed forming bar from latest candle if present in cache or DB to preserve Open/High/Low during handoff
-            if auto_backfill:
-                hist_resp = await self.get_or_backfill_candles(
-                    db=db,
-                    cache=cache,
-                    identifier=inst_id,
-                    timeframe=timeframe,
-                    limit=10,
-                    auto_backfill=auto_backfill,
-                )
-                candles = hist_resp.get("candles") or []
-                if candles:
-                    self.exness_provider.live_market_data.seed_forming_bar(candles[-1])
-            elif cache is not None:
+            seeded = False
+            if cache is not None:
                 cached = cache.get_series(inst_id, timeframe)
                 if cached:
                     self.exness_provider.live_market_data.seed_forming_bar(cached[-1])
+                    seeded = True
+            if not seeded and db is not None:
+                db_candles = await db.get_candles(inst_id, timeframe, limit=1)
+                if db_candles:
+                    self.exness_provider.live_market_data.seed_forming_bar(db_candles[-1])
 
             ex_sub["streamStatus"] = self.get_stream_status()
             return ex_sub
@@ -1409,6 +2885,7 @@ class MarketDataService:
                 product_type=product_type,  # type: ignore[arg-type]
                 base_currency=base_currency,
                 timeframe=timeframe,
+                provider=provider,
             )
             self.footprint_engine.register_series(
                 instrument_id=inst_id,
@@ -1429,14 +2906,17 @@ class MarketDataService:
 
             ws_adapter = self.binance_futures_ws if product_type == "FUTURES" else self.binance_spot_ws
             await ws_adapter.start()
-            await ws_adapter.subscribe(inst_id, symbol)
+            await ws_adapter.subscribe(inst_id, symbol, timeframe=timeframe)
+            if product_type == "FUTURES":
+                await self.binance_futures_depth_ws.start()
+                await self.binance_futures_depth_ws.subscribe(inst_id, symbol, timeframe=timeframe)
 
             # Trigger immediate orderbook snapshot fetch for this instrument
             book = self.orderbook_engine.get_book(inst_id)
             if book:
                 self._schedule_orderbook_resync(book, requested_depth=1000)
 
-            # Retrieve historical candles
+            # Retrieve historical candles (automatically heal stale/gapped caches)
             hist_resp = await self.get_or_backfill_candles(
                 db=db,
                 cache=cache,
@@ -1447,7 +2927,42 @@ class MarketDataService:
             )
             snapshot_watermark_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
             hist_candles = list(hist_resp.get("candles") or [])
-            forming_authoritative = bool(auto_backfill) and not hist_resp.get("error")
+            tf_dur_ms = get_timeframe_duration_ms(timeframe)
+            curr_bucket_ms = compute_utc_bucket_start_ms(snapshot_watermark_ms, timeframe)
+            has_gap_in_hist = False
+            if len(hist_candles) >= 2 and tf_dur_ms > 0:
+                span_ms = int(hist_candles[-1]["openTimeMs"]) - int(hist_candles[0]["openTimeMs"])
+                expected_span = (len(hist_candles) - 1) * tf_dur_ms
+                slack_ms = (33 * 86_400_000 - tf_dur_ms) if timeframe == "1M" else 0
+                has_gap_in_hist = span_ms > expected_span + slack_ms
+            is_stale_hist = (
+                not hist_candles
+                or int(hist_candles[-1]["openTimeMs"]) < (curr_bucket_ms - tf_dur_ms)
+            )
+            did_heal_backfill = bool(auto_backfill)
+            if not auto_backfill and (is_stale_hist or has_gap_in_hist):
+                healed_resp = await self.get_or_backfill_candles(
+                    db=db,
+                    cache=cache,
+                    identifier=inst_id,
+                    timeframe=timeframe,
+                    limit=limit,
+                    auto_backfill=True,
+                )
+                if not healed_resp.get("error") and healed_resp.get("candles"):
+                    hist_resp = healed_resp
+                    hist_candles = list(healed_resp.get("candles") or [])
+                    snapshot_watermark_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+                    did_heal_backfill = True
+            latest_has_curr_rest = bool(
+                hist_candles
+                and int(hist_candles[-1]["openTimeMs"]) >= curr_bucket_ms
+                and not bool(hist_candles[-1].get("hasIncompleteVolume", False))
+            )
+            forming_authoritative = (
+                (did_heal_backfill or latest_has_curr_rest)
+                and not hist_resp.get("error")
+            )
             buffered_updates = self.candle_engine.complete_historical_transition(
                 instrument_id=inst_id,
                 symbol=symbol,
@@ -1458,6 +2973,7 @@ class MarketDataService:
                 snapshot_watermark_ms=snapshot_watermark_ms,
                 now_ms=snapshot_watermark_ms,
                 forming_snapshot_authoritative=forming_authoritative,
+                provider=provider,
             )
             for upd in buffered_updates:
                 await self._persist_and_broadcast_candle_update(upd)
@@ -1473,6 +2989,63 @@ class MarketDataService:
                 "streamState": ws_adapter.state,
                 "streamStatus": self.get_stream_status(),
                 "historicalCount": len(hist_candles),
+            }
+
+        if provider == "FYERS" and product_type in ("STOCK", "INDEX", "FUTURES", "OPTIONS"):
+            tf_set = self._active_view_timeframes.setdefault(inst_id, set())
+            tf_set.clear() if exclusive_view else None
+            tf_set.add(timeframe)
+
+            fyers_sym = normalize_fyers_symbol(symbol, str(inst.get("providerSymbol") or ""))
+            tick_size = float(inst.get("pipSize") or 0.05) or 0.05
+            self._fyers_subscriptions[fyers_sym] = {
+                "instrumentId": inst_id,
+                "symbol": symbol,
+                "productType": product_type,
+                "providerSymbol": fyers_sym,
+                "tickSize": tick_size,
+            }
+            if product_type != "INDEX":
+                self.footprint_engine.register_series(
+                    instrument_id=inst_id,
+                    symbol=symbol,
+                    product_type=product_type,  # type: ignore[arg-type]
+                    timeframe=timeframe,
+                    tick_size=tick_size,
+                    provider="FYERS",
+                )
+                self.orderbook_engine.ensure_book(
+                    instrument_id=inst_id,
+                    symbol=symbol,
+                    provider="FYERS",
+                    product_type=product_type,  # type: ignore[arg-type]
+                    provider_pair=fyers_sym,
+                    tick_size=tick_size,
+                )
+
+            seeded = False
+            if cache is not None:
+                cached = cache.get_series(inst_id, timeframe)
+                if cached:
+                    self._seed_fyers_forming_bar(cached[-1], product_type=product_type)
+                    seeded = True
+            if not seeded and db is not None:
+                db_candles = await db.get_candles(inst_id, timeframe, limit=1)
+                if db_candles:
+                    self._seed_fyers_forming_bar(db_candles[-1], product_type=product_type)
+
+            fyers_sub = await self.fyers_provider.subscribe(symbol, provider_symbol=fyers_sym)
+            return {
+                "status": fyers_sub.get("status", "SUBSCRIBED"),
+                "instrumentId": inst_id,
+                "symbol": symbol,
+                "provider": provider,
+                "productType": product_type,
+                "timeframe": timeframe,
+                "channelName": fyers_sub.get("channelName", fyers_sym),
+                "streamState": fyers_sub.get("streamState", "DISCONNECTED"),
+                "error": fyers_sub.get("error"),
+                "streamStatus": self.get_stream_status(),
             }
 
         if provider != "COINDCX" or product_type not in ("SPOT", "FUTURES"):
@@ -1625,10 +3198,22 @@ class MarketDataService:
             self.timesales_store.clear_instrument(inst_id)
             if "EXNESS" in inst_id:
                 await self.exness_provider.live_market_data.unsubscribe(inst_id)
+            elif inst_id.startswith("FYERS:"):
+                for tf_key in [k for k in self._fyers_forming_bars if k[0] == inst_id]:
+                    self._fyers_forming_bars.pop(tf_key, None)
+                self._fyers_last_cum_vol.pop(inst_id, None)
+                matching_syms = [
+                    f_sym for f_sym, meta in list(self._fyers_subscriptions.items())
+                    if meta.get("instrumentId") == inst_id
+                ]
+                for f_sym in matching_syms:
+                    self._fyers_subscriptions.pop(f_sym, None)
+                    await self.fyers_provider.unsubscribe(f_sym, provider_symbol=f_sym)
             elif inst_id.startswith("BINANCE:SPOT:"):
                 await self.binance_spot_ws.unsubscribe(inst_id)
             elif inst_id.startswith("BINANCE:FUTURES:"):
                 await self.binance_futures_ws.unsubscribe(inst_id)
+                await self.binance_futures_depth_ws.unsubscribe(inst_id)
             elif inst_id.startswith("COINDCX:SPOT:"):
                 await self.spot_ws.unsubscribe(inst_id)
             elif inst_id.startswith("COINDCX:FUTURES:"):
@@ -1636,11 +3221,21 @@ class MarketDataService:
             else:
                 await self.binance_spot_ws.unsubscribe(inst_id)
                 await self.binance_futures_ws.unsubscribe(inst_id)
+                await self.binance_futures_depth_ws.unsubscribe(inst_id)
                 await self.spot_ws.unsubscribe(inst_id)
                 await self.futures_ws.unsubscribe(inst_id)
                 await self.exness_provider.live_market_data.unsubscribe(inst_id)
+                matching_syms = [
+                    f_sym for f_sym, meta in list(self._fyers_subscriptions.items())
+                    if meta.get("instrumentId") == inst_id
+                ]
+                for f_sym in matching_syms:
+                    self._fyers_subscriptions.pop(f_sym, None)
+                    await self.fyers_provider.unsubscribe(f_sym, provider_symbol=f_sym)
         elif "EXNESS" in inst_id:
             await self.exness_provider.live_market_data.unsubscribe(inst_id, timeframe)
+        elif inst_id.startswith("FYERS:") and timeframe is not None:
+            self._fyers_forming_bars.pop((inst_id, timeframe), None)
 
         return {
             "status": "UNSUBSCRIBED",
@@ -1651,6 +3246,24 @@ class MarketDataService:
 
     async def _on_live_trade(self, trade: NormalizedTradeEvent) -> None:
         """Callback invoked by `spot_ws` / `futures_ws` when a validated trade arrives."""
+        # BIN-04: Ingestion-level native identity deduplication safeguard
+        if trade.provider == "BINANCE" and not trade.raw_metadata.get("_dedup_checked"):
+            ws_adapter = self.binance_futures_ws if trade.product_type == "FUTURES" else self.binance_spot_ws
+            ev_type = "aggTrade" if trade.is_aggregated else "trade"
+            res = ws_adapter.deduplicator.check_and_record(
+                product_type=trade.product_type,
+                instrument_id=trade.instrument_id,
+                event_type=ev_type,
+                native_id=trade.trade_id,
+                price=trade.price,
+                quantity=trade.quantity,
+                is_buyer_maker=trade.is_buyer_maker,
+                timestamp_ms=trade.timestamp_ms,
+            )
+            if not res.is_accepted:
+                return
+            trade.raw_metadata["_dedup_checked"] = True
+
         updates = self.candle_engine.apply_trade(trade)
         for upd in updates:
             await self._persist_and_broadcast_candle_update(upd)
@@ -1698,6 +3311,826 @@ class MarketDataService:
         if ts_record is not None and self._runtime_ws_manager is not None:
             await self._runtime_ws_manager.broadcast("live_trade_update", ts_record)
 
+    async def _on_coindcx_overflow(self, event: CoinDCXOverflowEvent) -> None:
+        """Handle out-of-band overflow incident and propagate data-quality degradation.
+
+        Guarantees:
+        - Exact canonical 7-state integrity contract:
+          1. PROVIDER_COMPLETENESS_UNKNOWN
+          2. NO_KNOWN_LOCAL_LOSS
+          3. DEGRADED_LOCAL_OVERFLOW
+          4. DEGRADED_DISCONNECT_GAP
+          5. DEGRADED_UNKNOWN_ATTRIBUTION
+          6. UNCERTAIN_CRASH_GAP
+          7. RECONCILED_OHLCV_CONDITIONAL
+        - Incident classification (incidentType = LOCAL_QUEUE_OVERFLOW) and integrity status are separated.
+        - Conservative handling of missing/invalid timestamps and unknown instruments:
+          Does not invent an affected bucket or arbitrarily degrade unrelated candles.
+          Preserves stream-level DEGRADED_UNKNOWN_ATTRIBUTION with available provenance.
+        - Persistence retry: Failed database writes remain pending in memory and retry cleanly without lost degradation.
+        - Temporal finality: Closed candles retain isComplete=True with volume degradation flagged.
+        - Idempotence: Repeated overflows do not duplicate source suffixes or clear degradation.
+        """
+        # 1. Conservative handling when exact bucket identification is impossible
+        is_unknown_inst = (
+            event.attribution_confidence == "UNKNOWN"
+            or not event.instrument_id
+        )
+        is_missing_ts = event.dropped_timestamp_ms is None
+        is_invalid_ts = (
+            not is_missing_ts
+            and (event.dropped_timestamp_ms <= 0 or not math.isfinite(event.dropped_timestamp_ms))
+        )
+
+        if is_unknown_inst or is_missing_ts or is_invalid_ts:
+            if is_unknown_inst:
+                conf = "UNKNOWN"
+                target_inst = None
+            elif is_missing_ts:
+                conf = "MISSING_TIMESTAMP"
+                target_inst = event.instrument_id
+            else:
+                conf = "INVALID_TIMESTAMP"
+                target_inst = event.instrument_id
+
+            incident_payload = {
+                "provider": event.provider,
+                "productType": event.product_type,
+                "instrumentId": target_inst,
+                "droppedTimestampMs": event.dropped_timestamp_ms,
+                "receiveTimestampMs": event.receive_timestamp_ms,
+                "reason": event.reason,
+                "incidentType": "LOCAL_QUEUE_OVERFLOW",
+                "attributionConfidence": conf,
+                "droppedCount": event.dropped_count,
+                "integrityStatus": "DEGRADED_UNKNOWN_ATTRIBUTION",
+            }
+
+            meta_key = f"stream_incident:{event.provider}:{event.product_type}:{event.receive_timestamp_ms}"
+            self._pending_stream_incidents[meta_key] = json.dumps(incident_payload)
+            await self.flush_stream_incidents()
+            self._schedule_persistence_flush()
+
+            if self._runtime_ws_manager is not None:
+                try:
+                    await self._runtime_ws_manager.broadcast(
+                        "stream_overflow_incident",
+                        incident_payload,
+                    )
+                except Exception as exc:
+                    log_event(
+                        "overflow_ws_broadcast_error",
+                        f"Failed to broadcast overflow incident ({conf}): {exc}",
+                        level=20,
+                    )
+            return
+
+        inst_id = event.instrument_id
+        target_ts = event.dropped_timestamp_ms
+
+        # 2. Degrade in RealTimeCandleEngine (synchronous in-memory)
+        degraded_candles = self.candle_engine.mark_local_overflow(
+            instrument_id=inst_id,
+            timestamp_ms=target_ts,
+        )
+
+        # 3. Degrade in FootprintAggregatorEngine (synchronous in-memory)
+        degraded_footprints = self.footprint_engine.mark_local_overflow(
+            instrument_id=inst_id,
+            timestamp_ms=target_ts,
+        )
+
+        # 4. Update in-memory caches
+        if self._runtime_cache is not None:
+            for c in degraded_candles:
+                tf = str(c.get("timeframe") or "")
+                if tf:
+                    self._runtime_cache.upsert_candle(inst_id, tf, c)
+
+        # 5. Stage degraded candles for persistence retry with commit verification
+        for c in degraded_candles:
+            tf = str(c.get("timeframe") or "")
+            if not tf:
+                continue
+            open_ms = int(c["openTimeMs"])
+            src = str(c.get("source") or f"COINDCX_{event.product_type}_LIVE_WS")
+            if "LOCAL_OVERFLOW" not in src:
+                src = f"{src}_DEGRADED_LOCAL_OVERFLOW"
+            candle_input = CandleInput(
+                symbol=inst_id,
+                timeframe=tf,
+                open_time_ms=open_ms,
+                open=float(c["open"]),
+                high=float(c["high"]),
+                low=float(c["low"]),
+                close=float(c["close"]),
+                volume=float(c["volume"]),
+                is_complete=bool(c.get("isComplete", False)),
+                source=src,
+            )
+            self._pending_degraded_candles[(inst_id, tf, open_ms)] = candle_input
+
+        # Attempt immediate flush of degraded candles to SQLite WAL
+        await self.flush_degraded_candles()
+
+        # 6. Schedule async persistence flush with automatic retry for remaining candles and footprints
+        self._schedule_persistence_flush()
+
+        # 7. WebSocket / UI notifications
+        if self._runtime_ws_manager is not None:
+            # Broadcast degraded candle updates
+            for c in degraded_candles:
+                tf = str(c.get("timeframe") or "")
+                try:
+                    await self._runtime_ws_manager.broadcast(
+                        "live_candle_update",
+                        {
+                            "instrumentId": inst_id,
+                            "symbol": c.get("symbol") or inst_id,
+                            "productType": event.product_type,
+                            "timeframe": tf,
+                            "volumeUnit": c.get("volumeUnit", "Base Currency"),
+                            "candle": c,
+                            "integrityStatus": "DEGRADED_LOCAL_OVERFLOW",
+                        },
+                    )
+                except Exception as exc:
+                    log_event(
+                        "overflow_candle_ws_broadcast_error",
+                        f"Candle overflow broadcast failed for {inst_id}: {exc}",
+                        level=20,
+                    )
+
+            # Broadcast degraded footprint updates
+            for fp_candle in degraded_footprints:
+                tf = str(fp_candle.get("timeframe") or "")
+                try:
+                    await self._runtime_ws_manager.broadcast(
+                        "live_footprint_update",
+                        {
+                            "instrumentId": inst_id,
+                            "symbol": fp_candle.get("symbol") or inst_id,
+                            "productType": event.product_type,
+                            "timeframe": tf,
+                            "candleOpenMs": int(fp_candle["candleOpenMs"]),
+                            "priceLevel": 0.0,
+                            "tickSize": float(fp_candle.get("tickSize") or 1.0),
+                            "cluster": None,
+                            "candle": fp_candle,
+                            "wasRollover": False,
+                            "wasOutOfOrder": False,
+                            "integrityStatus": "DEGRADED_LOCAL_OVERFLOW",
+                        },
+                    )
+                except Exception as exc:
+                    log_event(
+                        "overflow_footprint_ws_broadcast_error",
+                        f"Footprint overflow broadcast failed for {inst_id}: {exc}",
+                        level=20,
+                    )
+
+            # Broadcast specific overflow incident notification
+            try:
+                await self._runtime_ws_manager.broadcast(
+                    "stream_overflow_incident",
+                    {
+                        "provider": event.provider,
+                        "productType": event.product_type,
+                        "instrumentId": inst_id,
+                        "droppedTimestampMs": event.dropped_timestamp_ms,
+                        "receiveTimestampMs": event.receive_timestamp_ms,
+                        "reason": event.reason,
+                        "incidentType": "LOCAL_QUEUE_OVERFLOW",
+                        "attributionConfidence": event.attribution_confidence,
+                        "droppedCount": event.dropped_count,
+                        "integrityStatus": "DEGRADED_LOCAL_OVERFLOW",
+                    },
+                )
+            except Exception as exc:
+                log_event(
+                    "overflow_incident_ws_broadcast_error",
+                    f"Incident overflow broadcast failed for {inst_id}: {exc}",
+                    level=20,
+                )
+
+    async def _on_exness_overflow(self, event: ExnessQuoteOverflowEvent) -> None:
+        """Handle out-of-band Exness quote overflow incident and propagate data-quality degradation.
+
+        Guarantees:
+        - Exact canonical 7-state integrity contract (DEGRADED_LOCAL_OVERFLOW).
+        - Separates incident classification (incidentType = LOCAL_QUEUE_OVERFLOW) from integrity status.
+        - Conservative handling of missing/invalid timestamps and unknown symbols (DEGRADED_UNKNOWN_ATTRIBUTION).
+        - Preserves Forex OTC semantics: volumeAvailable=False, executed volume=None, zero footprint manipulation.
+        - Stages degraded candles into pending persistence queue and schedules retry flush.
+        """
+        is_unknown_inst = (
+            event.attribution_confidence == "UNKNOWN"
+            or not event.instrument_id
+        )
+        is_missing_ts = event.dropped_timestamp_ms is None
+        is_invalid_ts = (
+            not is_missing_ts
+            and (event.dropped_timestamp_ms <= 0 or not math.isfinite(event.dropped_timestamp_ms))
+        )
+
+        if is_unknown_inst or is_missing_ts or is_invalid_ts:
+            conf = "UNKNOWN" if is_unknown_inst else ("MISSING_TIMESTAMP" if is_missing_ts else "INVALID_TIMESTAMP")
+            target_inst = None if is_unknown_inst else event.instrument_id
+            incident_payload = {
+                "provider": event.provider,
+                "productType": event.product_type,
+                "instrumentId": target_inst,
+                "droppedTimestampMs": event.dropped_timestamp_ms,
+                "receiveTimestampMs": event.receive_timestamp_ms,
+                "reason": event.reason,
+                "incidentType": "LOCAL_QUEUE_OVERFLOW",
+                "attributionConfidence": conf,
+                "droppedCount": event.dropped_count,
+                "integrityStatus": "DEGRADED_UNKNOWN_ATTRIBUTION",
+            }
+            meta_key = f"stream_incident:{event.provider}:{event.product_type}:{event.receive_timestamp_ms}"
+            self._pending_stream_incidents[meta_key] = json.dumps(incident_payload)
+            await self.flush_stream_incidents()
+            self._schedule_persistence_flush()
+
+            if self._runtime_ws_manager is not None:
+                try:
+                    await self._runtime_ws_manager.broadcast("stream_incident", incident_payload)
+                except Exception:
+                    pass
+            return
+
+        # Confirmed instrument and timestamp: degrade affected active candles
+        inst_id = event.instrument_id
+        dropped_ts = int(event.dropped_timestamp_ms)
+        active_tfs = self._active_view_timeframes.get(inst_id) or {"1m"}
+        degraded_candles: list[dict[str, Any]] = []
+
+        for tf in sorted(active_tfs):
+            bucket_ms = compute_utc_bucket_start_ms(dropped_ts, tf)
+            series_key = (inst_id, tf)
+            existing_bar = None
+            if self.exness_provider and hasattr(self.exness_provider, "live_market_data"):
+                existing_bar = self.exness_provider.live_market_data._forming_bars.get(series_key)
+
+            if existing_bar is not None and int(existing_bar.get("openTimeMs", 0)) == bucket_ms:
+                existing_bar["dataQuality"] = "DEGRADED_LOCAL_OVERFLOW"
+                existing_bar["completenessStatus"] = "DEGRADED_LOCAL_OVERFLOW"
+                existing_bar["hasIncompleteVolume"] = True
+                existing_bar["has_missing_data"] = True
+                src = str(existing_bar.get("source", "EXNESS_API_LIVE_QUOTES"))
+                if "LOCAL_OVERFLOW" not in src:
+                    src = f"{src}_DEGRADED_LOCAL_OVERFLOW"
+                    existing_bar["source"] = src
+                degraded_candles.append(dict(existing_bar))
+
+                candle_input = CandleInput(
+                    symbol=inst_id,
+                    timeframe=tf,
+                    open_time_ms=bucket_ms,
+                    open=float(existing_bar["open"]),
+                    high=float(existing_bar["high"]),
+                    low=float(existing_bar["low"]),
+                    close=float(existing_bar["close"]),
+                    volume=float(existing_bar.get("volume", 0.0)),
+                    is_complete=bool(existing_bar.get("isComplete", False)),
+                    source=src,
+                    data_quality="DEGRADED_LOCAL_OVERFLOW",
+                    has_incomplete_volume=True,
+                    completeness_status="DEGRADED_LOCAL_OVERFLOW",
+                    has_missing_data=True,
+                )
+                self._pending_degraded_candles[(inst_id, tf, bucket_ms)] = candle_input
+
+        # Update Tier-1 LRU cache
+        if self._runtime_cache is not None:
+            for c in degraded_candles:
+                tf = str(c.get("timeframe") or "")
+                if tf:
+                    self._runtime_cache.upsert_candle(inst_id, tf, c)
+
+        await self.flush_degraded_candles()
+        self._schedule_persistence_flush()
+
+        # Broadcast UI notifications
+        if self._runtime_ws_manager is not None:
+            for c in degraded_candles:
+                tf = str(c.get("timeframe") or "")
+                try:
+                    await self._runtime_ws_manager.broadcast(
+                        "live_candle_update",
+                        {
+                            "instrumentId": inst_id,
+                            "symbol": c.get("symbol") or inst_id,
+                            "productType": event.product_type,
+                            "timeframe": tf,
+                            "volumeUnit": c.get("volumeUnit", EXNESS_VOLUME_UNAVAILABLE_UNIT),
+                            "candle": c,
+                            "integrityStatus": "DEGRADED_LOCAL_OVERFLOW",
+                        },
+                    )
+                except Exception:
+                    pass
+
+            try:
+                await self._runtime_ws_manager.broadcast(
+                    "stream_overflow_incident",
+                    {
+                        "provider": event.provider,
+                        "productType": event.product_type,
+                        "instrumentId": inst_id,
+                        "droppedTimestampMs": event.dropped_timestamp_ms,
+                        "receiveTimestampMs": event.receive_timestamp_ms,
+                        "reason": event.reason,
+                        "incidentType": "LOCAL_QUEUE_OVERFLOW",
+                        "attributionConfidence": event.attribution_confidence,
+                        "droppedCount": event.dropped_count,
+                        "integrityStatus": "DEGRADED_LOCAL_OVERFLOW",
+                    },
+                )
+            except Exception:
+                pass
+
+    async def _on_binance_overflow(self, event: BinanceOverflowEvent) -> None:
+        """Handle out-of-band Binance overflow incident and propagate data-quality degradation.
+
+        Guarantees:
+        - Strict canonical 7-state integrity contract:
+          1. PROVIDER_COMPLETENESS_UNKNOWN
+          2. NO_KNOWN_LOCAL_LOSS
+          3. DEGRADED_LOCAL_OVERFLOW
+          4. DEGRADED_DISCONNECT_GAP
+          5. DEGRADED_UNKNOWN_ATTRIBUTION
+          6. UNCERTAIN_CRASH_GAP
+          7. RECONCILED_OHLCV_CONDITIONAL
+        - Depth overflow: Immediately marks affected local orderbook STALE (needs_resync=True),
+          broadcasts stale state to UI, and schedules orderbook resync via REST snapshot.
+        - Trade / AggTrade overflow: Degrades in-memory candle and footprint to DEGRADED_LOCAL_OVERFLOW,
+          updates cache, persists to database if bound, and broadcasts to UI.
+        - Conservative handling of missing/invalid timestamps and unknown instruments:
+          Produces a system-level DEGRADED_UNKNOWN_ATTRIBUTION incident without corrupting unrelated instruments.
+        """
+        is_unknown_inst = (
+            event.attribution_confidence == "UNKNOWN"
+            or not event.instrument_id
+        )
+        is_missing_ts = event.dropped_timestamp_ms is None
+        is_invalid_ts = (
+            not is_missing_ts
+            and (event.dropped_timestamp_ms <= 0 or not math.isfinite(event.dropped_timestamp_ms))
+        )
+
+        if is_unknown_inst or (event.event_type in ("TRADE", "AGG_TRADE") and (is_missing_ts or is_invalid_ts)):
+            conf = "UNKNOWN" if is_unknown_inst else ("MISSING_TIMESTAMP" if is_missing_ts else "INVALID_TIMESTAMP")
+            target_inst = None if is_unknown_inst else event.instrument_id
+            incident_payload = {
+                "provider": "BINANCE",
+                "productType": event.product_type,
+                "instrumentId": target_inst,
+                "eventType": event.event_type,
+                "droppedTimestampMs": event.dropped_timestamp_ms,
+                "receiveTimestampMs": event.receive_timestamp_ms,
+                "reason": event.reason,
+                "incidentType": "LOCAL_QUEUE_OVERFLOW",
+                "attributionConfidence": conf,
+                "droppedCount": event.dropped_count,
+                "integrityStatus": "DEGRADED_UNKNOWN_ATTRIBUTION",
+            }
+            if self._runtime_ws_manager is not None:
+                try:
+                    await self._runtime_ws_manager.broadcast("stream_incident", incident_payload)
+                except Exception:
+                    pass
+            return
+
+        inst_id = event.instrument_id
+        assert inst_id is not None
+
+        # 1. Depth Event Overflow: Invalidate local orderbook state immediately (BIN-07 / BIN-01)
+        if event.event_type == "DEPTH":
+            book = self.orderbook_engine.get_book(inst_id)
+            if book is not None:
+                book.mark_stale(f"Local queue overflow ({event.reason}) - depth update dropped")
+                self._schedule_orderbook_broadcast(inst_id)
+                self._schedule_orderbook_resync(book)
+            if self._runtime_ws_manager is not None:
+                try:
+                    await self._runtime_ws_manager.broadcast(
+                        "stream_overflow_incident",
+                        {
+                            "provider": "BINANCE",
+                            "productType": event.product_type,
+                            "instrumentId": inst_id,
+                            "eventType": "DEPTH",
+                            "droppedTimestampMs": event.dropped_timestamp_ms,
+                            "receiveTimestampMs": event.receive_timestamp_ms,
+                            "reason": event.reason,
+                            "incidentType": "LOCAL_QUEUE_OVERFLOW",
+                            "attributionConfidence": event.attribution_confidence,
+                            "droppedCount": event.dropped_count,
+                            "integrityStatus": "DEGRADED_LOCAL_OVERFLOW",
+                        },
+                    )
+                except Exception:
+                    pass
+            return
+
+        # 2. Trade / AggTrade Event Overflow: Mark candle & footprint degraded
+        target_ts = int(event.dropped_timestamp_ms)
+        degraded_candles = self.candle_engine.mark_local_overflow(
+            instrument_id=inst_id,
+            timestamp_ms=target_ts,
+        )
+        degraded_footprints = self.footprint_engine.mark_local_overflow(
+            instrument_id=inst_id,
+            timestamp_ms=target_ts,
+        )
+
+        if self._runtime_cache is not None:
+            for c in degraded_candles:
+                tf = str(c.get("timeframe") or "")
+                if tf:
+                    self._runtime_cache.upsert_candle(inst_id, tf, c)
+
+        if self._runtime_db is not None:
+            for c in degraded_candles:
+                tf = str(c.get("timeframe") or "")
+                if not tf:
+                    continue
+                open_ms = int(c["openTimeMs"])
+                src = str(c.get("source") or f"BINANCE_{event.product_type}_WS")
+                if "LOCAL_OVERFLOW" not in src:
+                    src = f"{src}_DEGRADED_LOCAL_OVERFLOW"
+                try:
+                    await self._runtime_db.insert_candle(
+                        CandleInput(
+                            symbol=inst_id,
+                            timeframe=tf,
+                            open_time_ms=open_ms,
+                            open=float(c["open"]),
+                            high=float(c["high"]),
+                            low=float(c["low"]),
+                            close=float(c["close"]),
+                            volume=float(c["volume"]),
+                            is_complete=bool(c.get("isComplete", False)),
+                            source=src,
+                            data_quality="DEGRADED_LOCAL_OVERFLOW",
+                            has_incomplete_volume=True,
+                        ),
+                        upsert=True,
+                    )
+                except Exception as exc:
+                    log_event("binance_degraded_candle_persist_error", f"Persist error: {exc}", level=20)
+
+        if self._runtime_ws_manager is not None:
+            for c in degraded_candles:
+                tf = str(c.get("timeframe") or "")
+                try:
+                    await self._runtime_ws_manager.broadcast(
+                        "live_candle_update",
+                        {
+                            "instrumentId": inst_id,
+                            "symbol": c.get("symbol") or inst_id,
+                            "productType": event.product_type,
+                            "timeframe": tf,
+                            "volumeUnit": c.get("volumeUnit", "Base Currency"),
+                            "candle": c,
+                            "integrityStatus": "DEGRADED_LOCAL_OVERFLOW",
+                        },
+                    )
+                except Exception:
+                    pass
+
+            for fp_candle in degraded_footprints:
+                tf = str(fp_candle.get("timeframe") or "")
+                try:
+                    await self._runtime_ws_manager.broadcast(
+                        "live_footprint_update",
+                        {
+                            "instrumentId": inst_id,
+                            "symbol": fp_candle.get("symbol") or inst_id,
+                            "productType": event.product_type,
+                            "timeframe": tf,
+                            "candleOpenMs": int(fp_candle["candleOpenMs"]),
+                            "priceLevel": 0.0,
+                            "tickSize": float(fp_candle.get("tickSize") or 1.0),
+                            "cluster": None,
+                            "candle": fp_candle,
+                            "wasRollover": False,
+                            "wasOutOfOrder": False,
+                            "integrityStatus": "DEGRADED_LOCAL_OVERFLOW",
+                        },
+                    )
+                except Exception:
+                    pass
+
+            try:
+                await self._runtime_ws_manager.broadcast(
+                    "stream_overflow_incident",
+                    {
+                        "provider": "BINANCE",
+                        "productType": event.product_type,
+                        "instrumentId": inst_id,
+                        "eventType": event.event_type,
+                        "droppedTimestampMs": event.dropped_timestamp_ms,
+                        "receiveTimestampMs": event.receive_timestamp_ms,
+                        "reason": event.reason,
+                        "incidentType": "LOCAL_QUEUE_OVERFLOW",
+                        "attributionConfidence": event.attribution_confidence,
+                        "droppedCount": event.dropped_count,
+                        "integrityStatus": "DEGRADED_LOCAL_OVERFLOW",
+                    },
+                )
+            except Exception:
+                pass
+
+    async def _on_binance_feed_interruption(self, event: BinanceFeedInterruptionEvent) -> None:
+        """Handle Binance feed interruption incident and propagate data-quality degradation / gap classification.
+
+        Guarantees:
+        - Decoupled transport, heartbeat, and per-instrument feed health classification.
+        - Records incident into SQLite application_metadata (via _pending_stream_incidents).
+        - Depth gaps: marks local orderbook stale, schedules snapshot resync, assigns HISTORICAL_DEPTH_UNAVAILABLE.
+        - Trade gaps: marks active forming candles DEGRADED_DISCONNECT_GAP, schedules REST aggTrades recovery task.
+        - Conservative handling of unknown instruments and timestamps.
+        """
+        target_inst = event.instrument_id
+        inst_key = target_inst or "SYSTEM"
+        incident_key = f"stream_incident:BINANCE:{event.product_type}:{inst_key}:{event.start_time_ms}"
+
+        incident_record = {
+            "provider": "BINANCE",
+            "productType": event.product_type,
+            "instrumentId": target_inst,
+            "symbol": event.symbol,
+            "interruptionType": event.interruption_type,
+            "startTimeMs": event.start_time_ms,
+            "endTimeMs": event.end_time_ms,
+            "lastKnownTradeId": str(event.last_known_trade_id or ""),
+            "lastKnownDepthUpdateId": event.last_known_depth_update_id,
+            "applicableIntegrityStatus": event.applicable_integrity_status,
+            "recoveryFidelity": event.recovery_fidelity,
+            "details": event.details,
+            "recordedAt": datetime.now(timezone.utc).isoformat(),
+        }
+        self._pending_stream_incidents[incident_key] = json.dumps(incident_record)
+
+        if self._runtime_db is not None:
+            try:
+                await self._runtime_db.set_metadata(incident_key, json.dumps(incident_record))
+            except Exception as exc:
+                log_event("binance_incident_persist_error", f"Failed to persist Binance incident {incident_key}: {exc}", level=20)
+
+        # Broadcast incident to UI
+        if self._runtime_ws_manager is not None:
+            try:
+                await self._runtime_ws_manager.broadcast("stream_incident", incident_record)
+            except Exception:
+                pass
+
+        if not target_inst:
+            return
+
+        # 1. Depth Gap Invalidation: Historical depth diffs are unavailable from exchange REST
+        book = self.orderbook_engine.get_book(target_inst)
+        if book is not None:
+            book.mark_stale(f"Binance feed interruption ({event.interruption_type}): {event.details}")
+            if self.heatmap_collector is not None:
+                self.heatmap_collector.record_gap_start(
+                    target_inst,
+                    reason=str(event.interruption_type),
+                    ts_ms=event.start_time_ms,
+                )
+            self._schedule_orderbook_broadcast(target_inst)
+            self._schedule_orderbook_resync(book)
+
+        # 2. Trade Gap / Candle Degradation
+        target_ts = event.start_time_ms
+        degraded_candles = self.candle_engine.mark_local_overflow(
+            instrument_id=target_inst,
+            timestamp_ms=target_ts,
+        )
+        degraded_footprints = self.footprint_engine.mark_local_overflow(
+            instrument_id=target_inst,
+            timestamp_ms=target_ts,
+        )
+
+        if self._runtime_cache is not None:
+            for c in degraded_candles:
+                tf = str(c.get("timeframe") or "")
+                if tf:
+                    c["integrityStatus"] = "DEGRADED_DISCONNECT_GAP"
+                    self._runtime_cache.upsert_candle(target_inst, tf, c)
+
+        if self._runtime_ws_manager is not None:
+            for c in degraded_candles:
+                tf = str(c.get("timeframe") or "")
+                try:
+                    await self._runtime_ws_manager.broadcast(
+                        "live_candle_update",
+                        {
+                            "instrumentId": target_inst,
+                            "symbol": c.get("symbol") or target_inst,
+                            "productType": event.product_type,
+                            "timeframe": tf,
+                            "volumeUnit": c.get("volumeUnit", "Base Currency"),
+                            "candle": c,
+                            "integrityStatus": "DEGRADED_DISCONNECT_GAP",
+                        },
+                    )
+                except Exception:
+                    pass
+
+        # 3. Schedule trade recovery if symbol and trade id / timestamps available
+        if event.symbol and (event.last_known_trade_id is not None or event.start_time_ms > 0):
+            asyncio.create_task(self._recover_binance_trade_gap(event))
+
+    async def _recover_binance_trade_gap(self, event: BinanceFeedInterruptionEvent) -> None:
+        """Fetch missing aggregate trades from REST to reconcile candle and footprint data."""
+        if not event.symbol or not event.instrument_id:
+            return
+
+        clean_sym = event.symbol
+        inst_id = event.instrument_id
+        is_futures = event.product_type == "FUTURES"
+        ws_adapter = self.binance_futures_ws if is_futures else self.binance_spot_ws
+
+        from_id: int | None = None
+        if event.last_known_trade_id and is_futures:
+            try:
+                from_id = int(str(event.last_known_trade_id)) + 1
+            except ValueError:
+                from_id = None
+
+        try:
+            accepted_trades: list[NormalizedTradeEvent] = []
+            fidelity = "AGGREGATE_TRADES_RECOVERED"
+            has_partial_overlap = False
+
+            if is_futures:
+                trades = await fetch_binance_agg_trades(
+                    symbol=clean_sym,
+                    product_type="FUTURES",
+                    from_id=from_id,
+                    start_time_ms=event.start_time_ms if from_id is None else None,
+                    limit=1000,
+                )
+                for t in trades:
+                    res = ws_adapter.deduplicator.check_and_record(
+                        product_type="FUTURES",
+                        instrument_id=inst_id,
+                        event_type="aggTrade",
+                        native_id=t.trade_id,
+                        price=t.price,
+                        quantity=t.quantity,
+                        is_buyer_maker=t.is_buyer_maker,
+                        timestamp_ms=t.timestamp_ms,
+                    )
+                    if res.is_accepted:
+                        t.raw_metadata["_dedup_checked"] = True
+                        await self._on_live_trade(t)
+                        accepted_trades.append(t)
+            else:
+                # SPOT recovery: try recent raw trades first if gap is small/recent
+                recovered_raw = False
+                try:
+                    raw_trades = await fetch_binance_recent_trades(
+                        symbol=clean_sym,
+                        product_type="SPOT",
+                        limit=500,
+                    )
+                    if raw_trades:
+                        last_id_num = int(str(event.last_known_trade_id)) if event.last_known_trade_id else None
+                        for t in raw_trades:
+                            try:
+                                t_num = int(t.trade_id)
+                                if last_id_num is not None and t_num <= last_id_num:
+                                    continue
+                            except ValueError:
+                                pass
+                            res = ws_adapter.deduplicator.check_and_record(
+                                product_type="SPOT",
+                                instrument_id=inst_id,
+                                event_type="trade",
+                                native_id=t.trade_id,
+                                price=t.price,
+                                quantity=t.quantity,
+                                is_buyer_maker=t.is_buyer_maker,
+                                timestamp_ms=t.timestamp_ms,
+                            )
+                            if res.is_accepted:
+                                t.raw_metadata["_dedup_checked"] = True
+                                await self._on_live_trade(t)
+                                accepted_trades.append(t)
+                        recovered_raw = len(accepted_trades) > 0
+                        if recovered_raw:
+                            fidelity = "INDIVIDUAL_TRADES_RECOVERED"
+                except Exception as raw_err:
+                    log_event("binance_spot_raw_recovery_warning", f"Raw trade recovery failed: {raw_err}", level=20)
+
+                # Fallback to aggTrades if raw trades were not used
+                if not recovered_raw:
+                    trades = await fetch_binance_agg_trades(
+                        symbol=clean_sym,
+                        product_type="SPOT",
+                        start_time_ms=event.start_time_ms,
+                        limit=1000,
+                    )
+                    for t in trades:
+                        overlap = ws_adapter.deduplicator.check_spot_agg_overlap(
+                            inst_id, t.first_trade_id, t.last_trade_id
+                        )
+                        if overlap == "COVERED":
+                            continue
+                        elif overlap == "PARTIAL_OVERLAP":
+                            has_partial_overlap = True
+                            log_event(
+                                "binance_spot_recovery_partial_overlap",
+                                f"Spot aggTrade {t.trade_id} [{t.first_trade_id}, {t.last_trade_id}] partially overlaps with raw trades; dropping to prevent volume double-counting.",
+                                level=30,
+                            )
+                            continue
+                        else:  # DISJOINT
+                            t.raw_metadata["_dedup_checked"] = True
+                            await self._on_live_trade(t)
+                            accepted_trades.append(t)
+                    fidelity = "AGGREGATE_TRADES_RECOVERED"
+
+            if not accepted_trades and not has_partial_overlap:
+                return
+
+            inst_key = inst_id or "SYSTEM"
+            incident_key = f"stream_incident:BINANCE:{event.product_type}:{inst_key}:{event.start_time_ms}"
+            details_str = (
+                f"Recovered {len(accepted_trades)} trades via REST ({fidelity})"
+                if not has_partial_overlap
+                else f"Recovered {len(accepted_trades)} trades; partial overlap detected and dropped"
+            )
+            updated_record = {
+                "provider": "BINANCE",
+                "productType": event.product_type,
+                "instrumentId": inst_id,
+                "symbol": clean_sym,
+                "interruptionType": event.interruption_type,
+                "startTimeMs": event.start_time_ms,
+                "endTimeMs": int(time.time() * 1000),
+                "lastKnownTradeId": str(event.last_known_trade_id or ""),
+                "recoveredTradesCount": len(accepted_trades),
+                "applicableIntegrityStatus": "DEGRADED_DISCONNECT_GAP",
+                "recoveryFidelity": fidelity,
+                "details": details_str,
+                "resolvedAt": datetime.now(timezone.utc).isoformat(),
+            }
+            self._pending_stream_incidents[incident_key] = json.dumps(updated_record)
+            if self._runtime_db is not None:
+                await self._runtime_db.set_metadata(incident_key, json.dumps(updated_record))
+
+        except Exception as exc:
+            log_event(
+                "binance_trade_recovery_error",
+                f"Failed to recover Binance trades for {inst_id}: {exc}",
+                level=20,
+            )
+
+    async def detect_startup_data_gaps(
+        self,
+        symbol_or_id: str,
+        timeframe: str = "1m",
+    ) -> dict[str, Any] | None:
+        """Detect offline gaps on application startup and record in `data_gaps` table."""
+        if self._runtime_db is None:
+            return None
+
+        inst_id, clean_sym, prov, prod = await self._runtime_db._resolve_candle_identity(symbol_or_id)
+        if prov != "BINANCE":
+            return None
+
+        candles = await self._runtime_db.get_candles(inst_id, timeframe, limit=1)
+        if not candles:
+            return None
+
+        latest_candle = candles[-1]
+        from app.db import parse_timeframe
+        count, unit = parse_timeframe(timeframe)
+        mult = 60_000 if unit == "m" else (3600_000 if unit == "h" else (86400_000 if unit == "d" else 60_000))
+        tf_ms = count * mult
+        open_ms = int(latest_candle.get("openTimeMs") or latest_candle.get("open_time_ms") or 0)
+        last_close_ms = int(latest_candle.get("closeTimeMs") or latest_candle.get("close_time_ms") or (open_ms + tf_ms))
+        now_ms = int(time.time() * 1000)
+
+        if (now_ms - last_close_ms) > (2 * tf_ms):
+            gap_record = {
+                "instrument_id": inst_id,
+                "symbol": clean_sym,
+                "timeframe": timeframe,
+                "gap_start_ms": last_close_ms,
+                "gap_end_ms": now_ms,
+                "notes": "COLD_REOPEN_OFFLINE_GAP: Application was offline during interval",
+            }
+            await self._runtime_db.insert_data_gaps_batch([gap_record])
+            return gap_record
+        return None
+
     async def _on_live_depth_event(
         self,
         product_type: ProductTypeLiteral,
@@ -1705,21 +4138,44 @@ class MarketDataService:
         event_name: str,
         payload: Any,
         recv_ms: int,
-    ) -> None:
-        """Process incoming CoinDCX Level-2 snapshot/delta frame with sequence validation."""
+        handle: Any | None = None,
+    ) -> bool:
+        """Process incoming Level-2 snapshot/delta frame with sequence validation and buffering."""
         book = self.orderbook_engine.get_book(instrument_id)
         if book is None or book.product_type != product_type:
-            return
+            if handle is not None and hasattr(handle, "is_released") and not handle.is_released:
+                handle.release_sync()
+            return False
+
+        # If book is currently in pre-snapshot buffering mode, buffer the event
+        if book.is_buffering:
+            outcome = book.buffer_event(
+                event_name=event_name,
+                payload=payload,
+                recv_ms=recv_ms,
+                handle=handle,
+                est_bytes=handle.reserved_bytes if (handle is not None and hasattr(handle, "reserved_bytes")) else 0,
+            )
+            if outcome.needs_resync:
+                self._schedule_orderbook_resync(book)
+            return outcome.reason is not None and "Buffered event" in outcome.reason
+
         outcome = self.orderbook_engine.apply_ws_event(
             instrument_id=instrument_id,
             event_name=event_name,
             payload=payload,
             recv_ms=recv_ms,
+            handle=handle,
+            est_bytes=handle.reserved_bytes if (handle is not None and hasattr(handle, "reserved_bytes")) else 0,
         )
         if outcome.needs_resync:
             self._schedule_orderbook_resync(book)
         if outcome.updated or outcome.sync_status == "STALE":
             self._schedule_orderbook_broadcast(instrument_id)
+            await self._capture_heatmap_snapshot(book, now_ms=recv_ms)
+        if handle is not None and hasattr(handle, "is_released") and not handle.is_released:
+            handle.release_sync()
+        return False
 
     def _schedule_orderbook_broadcast(self, instrument_id: str) -> None:
         """Coalesce high-frequency depth updates cleanly (~10Hz) to prevent IPC/UI thrashing."""
@@ -1752,11 +4208,26 @@ class MarketDataService:
 
         self._orderbook_broadcast_tasks[key] = loop.create_task(_emit())
 
-    def _schedule_orderbook_resync(self, book: InstrumentOrderBook, *, requested_depth: int = 200) -> None:
+    def _schedule_orderbook_resync(
+        self,
+        book: InstrumentOrderBook,
+        *,
+        requested_depth: int = 200,
+        max_retries: int = 3,
+    ) -> None:
         key = book.instrument_id
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        if now_ms - self._last_ob_resync_ms.get(key, 0) < 1500:
-            return
+        if book.provider == "BINANCE":
+            if is_binance_rest_in_cooldown(book.product_type):  # type: ignore[arg-type]
+                return
+            last_resync = self._last_ob_resync_ms.get(key, 0)
+            if (
+                last_resync > 0
+                and book.sync_status != "UNINITIALIZED"
+                and (now_ms - last_resync) < 5_000
+            ):
+                # Cap automatic Binance depth snapshot frequency to avoid rate-limit weight storms
+                return
         existing = self._orderbook_resync_tasks.get(key)
         if existing is not None and not existing.done():
             return
@@ -1768,36 +4239,75 @@ class MarketDataService:
 
         async def _resync() -> None:
             try:
-                if book.provider == "BINANCE":
-                    snap = await fetch_binance_orderbook_snapshot(
-                        symbol=book.symbol,
-                        product_type=book.product_type,
-                        requested_depth=min(requested_depth, book.supported_max_depth),
-                    )
-                else:
-                    snap = await self._orderbook_snapshot_fetcher(
-                        provider_pair=book.provider_pair,
-                        product_type=book.product_type,
-                        requested_depth=min(requested_depth, book.supported_max_depth),
-                    )
-                self.orderbook_engine.apply_rest_snapshot(
-                    instrument_id=book.instrument_id,
-                    symbol=book.symbol,
-                    provider=book.provider,
-                    product_type=book.product_type,
-                    provider_pair=book.provider_pair,
-                    tick_size=book.tick_size,
-                    bids=snap["bids"],
-                    asks=snap["asks"],
-                    vs=int(snap.get("vs") or 0),
-                    ts_ms=int(snap.get("ts") or now_ms),
-                )
-                self._schedule_orderbook_broadcast(book.instrument_id)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                book.mark_stale(f"Order-book resync failed: {exc}")
-                self._schedule_orderbook_broadcast(book.instrument_id)
+                attempt = 0
+                while attempt < max_retries:
+                    attempt += 1
+                    generation = book.start_snapshot_sync()
+                    self._schedule_orderbook_broadcast(book.instrument_id)
+                    try:
+                        if book.provider == "BINANCE":
+                            snap = await fetch_binance_orderbook_snapshot(
+                                symbol=book.symbol,
+                                product_type=book.product_type,
+                                requested_depth=min(requested_depth, book.supported_max_depth),
+                            )
+                        else:
+                            snap = await self._orderbook_snapshot_fetcher(
+                                provider_pair=book.provider_pair,
+                                product_type=book.product_type,
+                                requested_depth=min(requested_depth, book.supported_max_depth),
+                            )
+
+                        outcome = book.apply_snapshot_and_replay(
+                            bids=snap["bids"],
+                            asks=snap["asks"],
+                            vs=int(snap.get("vs") or 0),
+                            ts_ms=int(snap.get("ts") or now_ms),
+                            generation=generation,
+                        )
+                        if outcome.updated and outcome.sync_status == "SYNCHRONIZED":
+                            self._schedule_orderbook_broadcast(book.instrument_id)
+                            await self._capture_heatmap_snapshot(book, force=True)
+                            return
+                        if outcome.needs_resync:
+                            book.resync_retry_count += 1
+                            if attempt < max_retries:
+                                backoff = min(2.0, 0.2 * (2 ** (attempt - 1)))
+                                await asyncio.sleep(backoff)
+                                continue
+                            else:
+                                book.mark_stale(
+                                    f"Order-book resync exhausted {max_retries} retries: {outcome.reason}"
+                                )
+                                if self.heatmap_collector is not None:
+                                    self.heatmap_collector.record_gap_start(book.instrument_id, reason="RESYNC_FAILED")
+                                self._schedule_orderbook_broadcast(book.instrument_id)
+                                return
+                    except asyncio.CancelledError:
+                        book.clear_buffer()
+                        raise
+                    except BinanceRestRateLimitError as exc:
+                        # Never retry inside a Binance REST ban/cooldown window; retrying escalates IP bans.
+                        book.resync_retry_count += 1
+                        book.clear_buffer()
+                        book.mark_stale(f"Order-book resync paused: {exc}")
+                        if self.heatmap_collector is not None:
+                            self.heatmap_collector.record_gap_start(book.instrument_id, reason="RESYNC_FAILED")
+                        self._schedule_orderbook_broadcast(book.instrument_id)
+                        return
+                    except Exception as exc:
+                        book.resync_retry_count += 1
+                        book.clear_buffer()
+                        if attempt < max_retries:
+                            backoff = min(2.0, 0.2 * (2 ** (attempt - 1)))
+                            await asyncio.sleep(backoff)
+                            continue
+                        else:
+                            book.mark_stale(f"Order-book resync failed: {exc}")
+                            if self.heatmap_collector is not None:
+                                self.heatmap_collector.record_gap_start(book.instrument_id, reason="RESYNC_FAILED")
+                            self._schedule_orderbook_broadcast(book.instrument_id)
+                            return
             finally:
                 self._orderbook_resync_tasks.pop(key, None)
 
@@ -1885,6 +4395,8 @@ class MarketDataService:
                 status="STALE",
             )
             for inst_id in affected:
+                if self.heatmap_collector is not None:
+                    self.heatmap_collector.record_gap_start(inst_id, reason="WS_DISCONNECT")
                 self._schedule_orderbook_broadcast(inst_id)
         if self._runtime_ws_manager is not None:
             await self._runtime_ws_manager.broadcast(
@@ -1895,6 +4407,66 @@ class MarketDataService:
                     "streamStatus": self.get_stream_status(),
                 },
             )
+
+    async def _on_binance_ws_reconnected(
+        self,
+        product_type: ProductTypeLiteral,
+        active_subs: list[Any],
+        disconnect_ms: int | None,
+        reconnect_ms: int,
+    ) -> None:
+        """Backfill missed Binance historical candles after a WS disconnect/sleep and notify open charts."""
+        if self._runtime_db is None or self._runtime_cache is None:
+            return
+
+        for sub in active_subs:
+            inst_id = getattr(sub, "instrument_id", None)
+            symbol = getattr(sub, "symbol", None)
+            if not inst_id:
+                continue
+            book = self.orderbook_engine.get_book(inst_id)
+            if book is not None:
+                self._schedule_orderbook_resync(book, requested_depth=1000)
+            tfs = sorted(self._active_view_timeframes.get(inst_id) or {"1m"})
+            for tf in tfs:
+                try:
+                    resp = await self.get_or_backfill_candles(
+                        db=self._runtime_db,
+                        cache=self._runtime_cache,
+                        identifier=inst_id,
+                        timeframe=tf,
+                        limit=200,
+                        auto_backfill=True,
+                        force_refresh=True,
+                    )
+                    candles = list(resp.get("candles") or [])
+                    snapshot_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+                    if candles and not resp.get("error"):
+                        reconciled_list = self.candle_engine.reconcile_rest_snapshot_on_reconnect(
+                            instrument_id=inst_id,
+                            timeframe=tf,
+                            rest_candles=candles,
+                            snapshot_watermark_ms=snapshot_ms,
+                        )
+                        for reconciled in reconciled_list:
+                            self._runtime_cache.upsert_candle(inst_id, tf, reconciled)
+                        if self._runtime_ws_manager is not None:
+                            await self._runtime_ws_manager.broadcast(
+                                "candles_reconciled",
+                                {
+                                    "instrumentId": inst_id,
+                                    "symbol": symbol or inst_id,
+                                    "productType": product_type,
+                                    "timeframe": tf,
+                                    "candles": candles,
+                                },
+                            )
+                except Exception as exc:
+                    log_event(
+                        "binance_reconnect_backfill_error",
+                        f"Reconnect backfill failed for {inst_id} ({tf}): {exc}",
+                        level=30,
+                    )
 
     async def _on_ws_reconnected(
         self,
@@ -2099,7 +4671,7 @@ class MarketDataService:
         inst_id, symbol, provider, product_type, tick_size = await self._resolve_footprint_target(
             db, identifier
         )
-        if product_type == "FOREX" or provider not in ("COINDCX", "BINANCE"):
+        if product_type in ("FOREX", "INDEX") or provider not in ("COINDCX", "BINANCE", "FYERS"):
             return {
                 "instrumentId": inst_id,
                 "symbol": symbol,
@@ -2113,7 +4685,7 @@ class MarketDataService:
                 "historicalFootprintAvailable": False,
                 "aggressorMethod": "UNAVAILABLE",
                 "provenance": "UNAVAILABLE",
-                "limitation": "Footprint Bid/Ask aggregation requires genuine executed trades (supported for COINDCX and BINANCE). Use Footprint (Inner Candle) for 1m-derived intra-candle footprint.",
+                "limitation": "Footprint Bid/Ask aggregation requires genuine executed trades (supported for COINDCX, BINANCE, and FYERS non-index instruments). Use Footprint (Inner Candle) for 1m-derived intra-candle footprint.",
                 "availability": await db.get_footprint_availability(
                     inst_id, timeframe, start_time_ms=start_time_ms, end_time_ms=end_time_ms
                 ),
@@ -2179,7 +4751,9 @@ class MarketDataService:
             "hasData": len(ordered) > 0,
             "historicalFootprintAvailable": False,
             "aggressorMethod": (
-                "EXCHANGE_MAKER_FLAG" if ordered else "EXCHANGE_MAKER_FLAG_ON_LIVE_CAPTURE"
+                "QUOTE_RULE_L1_BBO"
+                if provider == "FYERS"
+                else ("EXCHANGE_MAKER_FLAG" if ordered else "EXCHANGE_MAKER_FLAG_ON_LIVE_CAPTURE")
             ),
             "provenance": ordered[-1]["provenance"] if ordered else "NO_CAPTURED_TRADES_YET",
             "limitation": availability["historicalLimitation"],
@@ -2213,8 +4787,8 @@ class MarketDataService:
         base_currency = str(inst_row.get("baseCurrency") or "") if inst_row else ""
 
         safe_limit = max(1, min(200, int(limit)))
-        if timeframe in ("1D", "1d"):
-            safe_limit = max(15, safe_limit)
+        if timeframe in ("1D", "1d", "1W", "1w", "1M", "1m_month"):
+            safe_limit = min(5, safe_limit)
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
         # 1. Enumerate target parent bucket open timestamps
@@ -2242,15 +4816,6 @@ class MarketDataService:
                     break
                 cur = prev
             bucket_opens.reverse()
-
-        if timeframe in ("1D", "1d") and len(bucket_opens) < 15 and bucket_opens:
-            first_open = bucket_opens[0]
-            while len(bucket_opens) < 15:
-                prev = compute_utc_bucket_start_ms(first_open - 1, timeframe)
-                if prev >= first_open:
-                    break
-                bucket_opens.insert(0, prev)
-                first_open = prev
 
         # 2. Check LRU cache for closed COMPLETE parent buckets
         cached_results: dict[int, dict[str, Any]] = {}
@@ -2398,7 +4963,7 @@ class MarketDataService:
                             start_time_ms=r_start,
                             end_time_ms=r_end,
                             max_bars=35_000,
-                            max_concurrency=4,
+                            max_concurrency=2,
                             client=pooled_client,
                         )
                         if fetched_bars:
@@ -3302,39 +5867,56 @@ class MarketDataService:
         *,
         db: DatabaseManager,
         identifier: str,
+        provider: str | None = None,
+        product_type: str | None = None,
         depth: int = 50,
         aggregation_step: float = 0.0,
         force_refresh: bool = False,
         http_client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
         """Return synchronized or honestly flagged live Order Book depth for Spot/Futures."""
-        inst = await db.get_instrument_by_id_or_symbol(identifier)
+        inst = await db.get_instrument_by_id_or_symbol(identifier, provider=provider, product_type=product_type)
         if inst is None:
             clean = identifier.strip().upper()
             parts = clean.split(":")
-            inst_id = clean
-            symbol = parts[-1] if parts else clean
-            provider = parts[0] if len(parts) >= 3 else "UNKNOWN"
-            product_type = parts[1] if len(parts) >= 3 else "SPOT"
+            if len(parts) >= 3:
+                inst_id = clean
+                symbol = parts[-1] if parts else clean
+                resolved_provider = parts[0]
+                resolved_product = parts[1]
+            elif provider and product_type:
+                resolved_provider = provider.strip().upper()
+                resolved_product = product_type.strip().upper()
+                symbol = clean
+                inst_id = f"{resolved_provider}:{resolved_product}:{symbol}"
+            else:
+                inst_id = clean
+                symbol = clean
+                resolved_provider = provider.strip().upper() if provider else "UNKNOWN"
+                resolved_product = product_type.strip().upper() if product_type else "SPOT"
             provider_pair = ""
             tick_size = 0.01
         else:
             inst_id = str(inst["id"])
             symbol = str(inst["symbol"])
-            provider = str(inst["dataProvider"])
-            product_type = str(inst["productType"])
+            resolved_provider = str(inst["dataProvider"])
+            resolved_product = str(inst["productType"])
             provider_pair = str(inst["providerPair"])
             tick_size = float(inst.get("pipSize") or 0.01) or 0.01
 
-        if provider not in ("COINDCX", "BINANCE") or product_type not in ("SPOT", "FUTURES"):
+        if (
+            resolved_provider not in ("COINDCX", "BINANCE", "FYERS")
+            or (resolved_provider == "FYERS" and resolved_product == "INDEX")
+            or (resolved_provider != "FYERS" and resolved_product not in ("SPOT", "FUTURES"))
+        ):
             return {
                 "instrumentId": inst_id,
                 "symbol": symbol,
-                "provider": provider,
-                "productType": product_type,
+                "provider": resolved_provider,
+                "productType": resolved_product,
                 "tickSize": tick_size,
                 "status": "UNAVAILABLE",
-                "statusReason": "Level-2 order book is available only for CoinDCX and Binance Spot/Futures instruments.",
+                "statusReason": "Level-2 order book is available only for CoinDCX and Binance Spot/Futures (and FYERS Equity/F&O/MCX) instruments.",
                 "sequence": None,
                 "exchangeTimestampMs": None,
                 "updatedAtMs": None,
@@ -3359,67 +5941,107 @@ class MarketDataService:
         book = self.orderbook_engine.ensure_book(
             instrument_id=inst_id,
             symbol=symbol,
-            provider=provider,
-            product_type=product_type,  # type: ignore[arg-type]
+            provider=resolved_provider,
+            product_type=resolved_product,  # type: ignore[arg-type]
             provider_pair=effective_pair,
             tick_size=tick_size,
         )
 
         # Ensure live depth websocket subscription is active for this instrument
-        if provider == "BINANCE":
-            ws_adapter = self.binance_futures_ws if product_type == "FUTURES" else self.binance_spot_ws
-            if inst_id not in ws_adapter._subscriptions:
-                await ws_adapter.start()
-                await ws_adapter.subscribe(inst_id, symbol)
-        elif provider == "COINDCX":
-            cdcx_ws = self.futures_ws if product_type == "FUTURES" else self.spot_ws
+        if resolved_provider == "BINANCE":
+            if resolved_product == "FUTURES":
+                if inst_id not in self.binance_futures_ws._subscriptions:
+                    await self.binance_futures_ws.start()
+                    await self.binance_futures_ws.subscribe(inst_id, symbol)
+                if inst_id not in self.binance_futures_depth_ws._subscriptions:
+                    await self.binance_futures_depth_ws.start()
+                    await self.binance_futures_depth_ws.subscribe(inst_id, symbol)
+            else:
+                if inst_id not in self.binance_spot_ws._subscriptions:
+                    await self.binance_spot_ws.start()
+                    await self.binance_spot_ws.subscribe(inst_id, symbol)
+        elif resolved_provider == "COINDCX":
+            cdcx_ws = self.futures_ws if resolved_product == "FUTURES" else self.spot_ws
             if effective_pair and inst_id not in cdcx_ws._subscriptions:
                 await cdcx_ws.subscribe(
                     instrument_id=inst_id,
                     symbol=symbol,
                     provider_pair=effective_pair,
                 )
+        elif resolved_provider == "FYERS" and self.fyers_provider is not None:
+            raw_prov_sym = str(inst.get("providerSymbol") or "") if inst else provider_pair
+            fyers_sym = normalize_fyers_symbol(symbol, raw_prov_sym or None)
+            if fyers_sym not in self._fyers_subscriptions:
+                self._fyers_subscriptions[fyers_sym] = {
+                    "instrumentId": inst_id,
+                    "symbol": symbol,
+                    "productType": resolved_product,
+                    "providerSymbol": fyers_sym,
+                    "tickSize": tick_size,
+                }
+            if fyers_sym not in self.fyers_provider.live_feed.subscribed_symbols:
+                await self.fyers_provider.subscribe(symbol, provider_symbol=fyers_sym)
         need_rest = (
-            force_refresh
-            or book.sync_status in ("UNINITIALIZED", "STALE", "RESYNCING")
-            or (
-                depth > 50
-                and (len(book.bids) < min(depth, book.supported_max_depth) or len(book.asks) < min(depth, book.supported_max_depth))
+            resolved_provider in ("COINDCX", "BINANCE")
+            and (
+                force_refresh
+                or book.sync_status in ("UNINITIALIZED", "STALE", "RESYNCING")
+                or (
+                    depth > 50
+                    and (len(book.bids) < min(depth, book.supported_max_depth) or len(book.asks) < min(depth, book.supported_max_depth))
+                )
             )
         )
         if need_rest:
             try:
-                if provider == "BINANCE":
+                if resolved_provider == "BINANCE":
+                    generation = book.start_snapshot_sync()
                     snap = await fetch_binance_orderbook_snapshot(
                         symbol=symbol,
-                        product_type=product_type,  # type: ignore[arg-type]
+                        product_type=resolved_product,  # type: ignore[arg-type]
                         requested_depth=depth,
                         client=http_client,
                     )
                 elif provider_pair:
+                    generation = None
                     snap = await self._orderbook_snapshot_fetcher(
                         provider_pair=provider_pair,
-                        product_type=product_type,  # type: ignore[arg-type]
+                        product_type=resolved_product,  # type: ignore[arg-type]
                         requested_depth=depth,
                         client=http_client,
                     )
                 else:
+                    generation = None
                     snap = None
 
                 if snap is not None:
-                    self.orderbook_engine.apply_rest_snapshot(
-                        instrument_id=inst_id,
-                        symbol=symbol,
-                        provider=provider,
-                        product_type=product_type,  # type: ignore[arg-type]
-                        provider_pair=provider_pair,
-                        tick_size=tick_size,
-                        bids=snap["bids"],
-                        asks=snap["asks"],
-                        vs=int(snap.get("vs") or 0),
-                        ts_ms=int(snap.get("ts") or int(datetime.now(timezone.utc).timestamp() * 1000)),
-                    )
+                    if resolved_provider == "BINANCE" and generation is not None:
+                        outcome = book.apply_snapshot_and_replay(
+                            bids=snap["bids"],
+                            asks=snap["asks"],
+                            vs=int(snap.get("vs") or 0),
+                            ts_ms=int(snap.get("ts") or int(datetime.now(timezone.utc).timestamp() * 1000)),
+                            generation=generation,
+                        )
+                        if outcome.needs_resync:
+                            self._schedule_orderbook_resync(book, requested_depth=max(depth, 1000))
+                    else:
+                        self.orderbook_engine.apply_rest_snapshot(
+                            instrument_id=inst_id,
+                            symbol=symbol,
+                            provider=resolved_provider,
+                            product_type=resolved_product,  # type: ignore[arg-type]
+                            provider_pair=provider_pair,
+                            tick_size=tick_size,
+                            bids=snap["bids"],
+                            asks=snap["asks"],
+                            vs=int(snap.get("vs") or 0),
+                            ts_ms=int(snap.get("ts") or int(datetime.now(timezone.utc).timestamp() * 1000)),
+                        )
+                    if book.sync_status == "SYNCHRONIZED":
+                        await self._capture_heatmap_snapshot(book, force=True)
             except Exception as exc:
+                book.clear_buffer()
                 if book.sync_status == "UNINITIALIZED":
                     book.mark_stale(f"Initial order-book snapshot unavailable: {exc}", status="UNAVAILABLE")
                 else:
@@ -3453,20 +6075,24 @@ class MarketDataService:
             product_type = str(inst["productType"])
             provider_pair = str(inst["providerPair"])
 
-        if provider not in ("COINDCX", "BINANCE") or product_type not in ("SPOT", "FUTURES"):
+        if (
+            provider not in ("COINDCX", "BINANCE", "FYERS")
+            or (provider == "FYERS" and product_type == "INDEX")
+            or (provider != "FYERS" and product_type not in ("SPOT", "FUTURES"))
+        ):
             return {
                 "instrumentId": inst_id,
                 "symbol": symbol,
                 "provider": provider,
                 "productType": product_type,
                 "available": False,
-                "reason": "Executed Time & Sales tape is available only for CoinDCX & Binance Spot/Futures instruments.",
+                "reason": "Executed Time & Sales tape is available only for CoinDCX, Binance, and FYERS Equity/F&O/MCX instruments.",
                 "count": 0,
                 "trades": [],
             }
 
         trades = self.timesales_store.get_trades(inst_id, limit=limit)
-        if not trades and seed_recent:
+        if not trades and seed_recent and provider in ("BINANCE", "COINDCX"):
             try:
                 if provider == "BINANCE":
                     recent = await fetch_binance_recent_trades(
@@ -3552,7 +6178,7 @@ class MarketDataService:
             api_secret=api_secret,
             rest_base_url=curr.rest_base_url,
             ws_url=curr.ws_url,
-            symbol_suffix=curr.symbol_suffix,
+            symbol_suffix=curr.symbol_suffix if curr.symbol_suffix is not None else "",
         )
         self.exness_provider.update_config(new_cfg)
         self._wire_exness_callbacks()
@@ -3605,8 +6231,31 @@ class MarketDataService:
         log_event("exness_legacy_purged", "Purged plaintext Exness credentials from SQLite settings")
         return {"purged": True}
 
+    async def _persist_fyers_cooldown_if_needed(self, *, db: DatabaseManager | None = None) -> None:
+        """Persist or clear non-secret FYERS OTP HTTP 429 cooldown state across backend restarts."""
+        target_db = db or self._runtime_db
+        if target_db is None:
+            return
+        try:
+            state = self.fyers_provider.auth_manager.export_cooldown_state()
+            await target_db.upsert_setting("fyers_auth_cooldown", state or {}, "provider")
+        except Exception:
+            pass
+
     async def load_saved_fyers_config(self, db: DatabaseManager) -> None:
         """Load persistent non-secret FYERS configuration from SQLite on startup."""
+        try:
+            cd_row = await db.get_setting("fyers_auth_cooldown")
+            cd_data = (cd_row.get("value") or cd_row.get("value_json")) if isinstance(cd_row, dict) else None
+            if isinstance(cd_data, dict) and cd_data.get("untilEpochSec"):
+                self.fyers_provider.auth_manager.restore_cooldown_state(
+                    fyers_id=str(cd_data.get("fyersId") or ""),
+                    until_epoch_sec=float(cd_data["untilEpochSec"]),
+                    reason=str(cd_data.get("reason") or "") or None,
+                )
+        except Exception:
+            pass
+
         row = await db.get_setting("fyers_config")
         if not row:
             return
@@ -3644,18 +6293,36 @@ class MarketDataService:
     ) -> bool:
         """Inject credentials decrypted by Electron safeStorage into backend memory only."""
         curr = self.fyers_provider.config
+        eff_secret = (secret_key or "").strip()
+        eff_pin = (pin or "").strip()
+        eff_totp = (totp_key or "").strip()
+        eff_token = (access_token or "").strip() or None
+
+        # Preserve a just-verified in-memory token when saving matching credentials
+        # without an explicit manual accessToken override, avoiding duplicate logins.
+        same_secrets = (
+            eff_secret == curr.secret_key
+            and eff_pin == curr.pin
+            and eff_totp == curr.totp_key
+        )
+        resolved_token = eff_token if eff_token is not None else (curr.access_token if same_secrets else None)
+        resolved_expires_at = curr.token_expires_at if (resolved_token and same_secrets and eff_token is None) else None
+        self._fyers_explicit_token_pending = eff_token is not None
+
         cfg = FyersConfig(
             enabled=curr.enabled,
             app_id=curr.app_id,
-            secret_key=secret_key or "",
+            secret_key=eff_secret,
             fyers_id=curr.fyers_id,
-            pin=pin or "",
-            totp_key=totp_key or "",
-            access_token=access_token or None,
-            token_expires_at=None,
+            pin=eff_pin,
+            totp_key=eff_totp,
+            access_token=resolved_token,
+            token_expires_at=resolved_expires_at,
         )
         self.fyers_provider.update_config(cfg)
-        if cfg.enabled and cfg.is_configured:
+        if cfg.enabled and cfg.is_configured and (
+            self.fyers_provider.auth_manager.is_token_valid() or bool(self._fyers_subscriptions)
+        ):
             await self.fyers_provider.start()
         log_event("fyers_runtime_credentials_injected", "Injected runtime FYERS credentials into memory")
         return True
@@ -3744,7 +6411,7 @@ class MarketDataService:
         eff_account_id = account_id if account_id is not None else curr.account_id
         eff_rest_url = rest_base_url if rest_base_url is not None else curr.rest_base_url
         eff_ws_url = ws_url if ws_url is not None else curr.ws_url
-        eff_suffix = symbol_suffix if symbol_suffix is not None else curr.symbol_suffix
+        eff_suffix = symbol_suffix if symbol_suffix is not None else (curr.symbol_suffix or "")
 
         new_cfg = ExnessConfig(
             enabled=enabled,
@@ -3800,6 +6467,12 @@ class MarketDataService:
             ws_url = str(payload.get("wsUrl") or payload.get("ws_url") or "") or curr.ws_url
             env = str(payload.get("environment") or curr.environment or "real")
 
+            suffix = (
+                str(payload.get("symbolSuffix") or payload.get("symbol_suffix") or "")
+                if ("symbolSuffix" in payload or "symbol_suffix" in payload)
+                else (curr.symbol_suffix or "")
+            )
+
             test_cfg = ExnessConfig(
                 enabled=True,
                 environment=env,  # type: ignore[arg-type]
@@ -3808,6 +6481,7 @@ class MarketDataService:
                 api_secret=raw_sec or None,
                 rest_base_url=rest_url or None,
                 ws_url=ws_url or None,
+                symbol_suffix=suffix,
             )
             temp_provider = ExnessProvider(test_cfg)
             return await temp_provider.test_connection(http_client=http_client)
@@ -3816,7 +6490,27 @@ class MarketDataService:
 
     def get_fyers_config_view(self) -> dict[str, Any]:
         """Return masked FYERS provider configuration view."""
-        return self.fyers_provider.config.to_view()
+        return self.fyers_provider.config.to_view(
+            last_error=self.fyers_provider.auth_manager.last_error,
+            cooldown_remaining_sec=self.fyers_provider.auth_manager.cooldown_remaining_seconds(),
+        )
+
+    def get_fyers_runtime_session(self) -> dict[str, Any]:
+        """Return in-memory active FYERS JWT token strictly for main-process DPAPI caching."""
+        cfg = self.fyers_provider.config
+        return {
+            "hasSession": bool(cfg.access_token and self.fyers_provider.auth_manager.is_token_valid()),
+            "accessToken": cfg.access_token or "",
+            "tokenExpiresAt": cfg.token_expires_at,
+        }
+
+    @staticmethod
+    def _resolve_fyers_field(candidate: Any, fallback: str | None) -> str:
+        """Return trimmed credential candidate unless blank or masked with asterisks."""
+        value = str(candidate).strip() if candidate is not None else ""
+        if not value or value.startswith("***"):
+            return (fallback or "").strip()
+        return value
 
     async def configure_fyers(
         self,
@@ -3832,22 +6526,39 @@ class MarketDataService:
     ) -> dict[str, Any]:
         """Update and persist FYERS configuration."""
         curr = self.fyers_provider.config
-        eff_app_id = app_id if app_id and not app_id.startswith("***") else curr.app_id
-        eff_secret = secret_key if secret_key and not secret_key.startswith("***") else curr.secret_key
-        eff_fyers_id = fyers_id if fyers_id is not None else curr.fyers_id
-        eff_pin = pin if pin and not pin.startswith("***") else curr.pin
-        eff_totp = totp_key if totp_key and not totp_key.startswith("***") else curr.totp_key
-        eff_token = access_token if access_token and not access_token.startswith("***") else curr.access_token
+        eff_app_id = self._resolve_fyers_field(app_id, curr.app_id)
+        eff_secret = self._resolve_fyers_field(secret_key, curr.secret_key)
+        eff_fyers_id = fyers_id.strip() if fyers_id is not None else curr.fyers_id
+        eff_pin = self._resolve_fyers_field(pin, curr.pin)
+        eff_totp = self._resolve_fyers_field(totp_key, curr.totp_key)
+        explicit_token = self._resolve_fyers_field(access_token, None) or None
+
+        credentials_unchanged = (
+            eff_app_id == curr.app_id
+            and eff_secret == curr.secret_key
+            and eff_fyers_id == curr.fyers_id
+            and eff_pin == curr.pin
+            and eff_totp == curr.totp_key
+        )
+        pending_explicit_token = self._fyers_explicit_token_pending
+        self._fyers_explicit_token_pending = False
+        if explicit_token is not None:
+            resolved_token = explicit_token
+        elif pending_explicit_token or credentials_unchanged:
+            resolved_token = curr.access_token
+        else:
+            resolved_token = None
+        resolved_expires_at = curr.token_expires_at if (resolved_token and explicit_token is None and not pending_explicit_token) else None
 
         new_cfg = FyersConfig(
             enabled=enabled,
-            app_id=eff_app_id.strip() if eff_app_id else "",
-            secret_key=eff_secret.strip() if eff_secret else "",
-            fyers_id=eff_fyers_id.strip() if eff_fyers_id else "",
-            pin=eff_pin.strip() if eff_pin else "",
-            totp_key=eff_totp.strip() if eff_totp else "",
-            access_token=eff_token.strip() if eff_token else curr.access_token,
-            token_expires_at=curr.token_expires_at,
+            app_id=eff_app_id,
+            secret_key=eff_secret,
+            fyers_id=eff_fyers_id,
+            pin=eff_pin,
+            totp_key=eff_totp,
+            access_token=resolved_token,
+            token_expires_at=resolved_expires_at,
         )
         self.fyers_provider.update_config(new_cfg)
 
@@ -3859,12 +6570,14 @@ class MarketDataService:
         await db.upsert_setting("fyers_config", db_payload, "provider")
 
         if enabled and new_cfg.is_configured:
-            await self.fyers_provider.auth_manager.login()
+            ok_tok, _, _ = await self.fyers_provider.auth_manager.get_valid_token()
+            await self._persist_fyers_cooldown_if_needed(db=db)
             try:
                 await db.sync_fyers_catalog()
             except Exception:
                 pass
-            await self.fyers_provider.start()
+            if ok_tok:
+                await self.fyers_provider.start()
         else:
             await self.fyers_provider.stop()
 
@@ -3873,9 +6586,12 @@ class MarketDataService:
     async def clear_fyers_config(self, *, db: DatabaseManager) -> dict[str, Any]:
         """Clear active FYERS session and remove credentials from SQLite."""
         await self.fyers_provider.stop()
+        self.fyers_provider.auth_manager.clear_cooldown()
+        self._fyers_explicit_token_pending = False
         empty_cfg = FyersConfig()
         self.fyers_provider.update_config(empty_cfg)
         await db.upsert_setting("fyers_config", {}, "provider")
+        await db.upsert_setting("fyers_auth_cooldown", {}, "provider")
         return self.get_fyers_config_view()
 
     async def test_fyers_connection(
@@ -3886,24 +6602,39 @@ class MarketDataService:
         """Test authentication with FYERS API v3."""
         if payload and any(payload.values()):
             curr = self.fyers_provider.config
-            raw_app_id = str(payload.get("appId") or payload.get("app_id") or "") or curr.app_id
-            raw_secret = str(payload.get("secretKey") or payload.get("secret_key") or "") or curr.secret_key
-            raw_fyers_id = str(payload.get("fyersId") or payload.get("fyers_id") or "") or curr.fyers_id
-            raw_pin = str(payload.get("pin") or "") or curr.pin
-            raw_totp = str(payload.get("totpKey") or payload.get("totp_key") or "") or curr.totp_key
-            raw_token = str(payload.get("accessToken") or payload.get("access_token") or "") or curr.access_token
+            raw_app_id = self._resolve_fyers_field(payload.get("appId") or payload.get("app_id"), curr.app_id)
+            raw_secret = self._resolve_fyers_field(payload.get("secretKey") or payload.get("secret_key"), curr.secret_key)
+            raw_fyers_id = self._resolve_fyers_field(payload.get("fyersId") or payload.get("fyers_id"), curr.fyers_id)
+            raw_pin = self._resolve_fyers_field(payload.get("pin"), curr.pin)
+            raw_totp = self._resolve_fyers_field(payload.get("totpKey") or payload.get("totp_key"), curr.totp_key)
+            explicit_token = self._resolve_fyers_field(payload.get("accessToken") or payload.get("access_token"), None)
+            same_creds = (
+                raw_app_id == curr.app_id
+                and raw_secret == curr.secret_key
+                and raw_fyers_id == curr.fyers_id
+                and raw_pin == curr.pin
+                and raw_totp == curr.totp_key
+            )
+            use_existing_session = bool(
+                not explicit_token
+                and same_creds
+                and curr.access_token
+                and self.fyers_provider.auth_manager.is_token_valid()
+            )
+            raw_token = explicit_token or (curr.access_token if use_existing_session else None)
 
             test_cfg = FyersConfig(
                 enabled=True,
-                app_id=raw_app_id.strip() if raw_app_id else "",
-                secret_key=raw_secret.strip() if raw_secret else "",
-                fyers_id=raw_fyers_id.strip() if raw_fyers_id else "",
-                pin=raw_pin.strip() if raw_pin else "",
-                totp_key=raw_totp.strip() if raw_totp else "",
-                access_token=raw_token.strip() if raw_token else None,
+                app_id=raw_app_id,
+                secret_key=raw_secret,
+                fyers_id=raw_fyers_id,
+                pin=raw_pin,
+                totp_key=raw_totp,
+                access_token=raw_token or None,
+                token_expires_at=curr.token_expires_at if use_existing_session else None,
             )
             temp_provider = FyersProvider(test_cfg)
-            res = await temp_provider.test_connection()
+            res = await temp_provider.test_connection(prefer_direct_token=bool(explicit_token or use_existing_session))
             if res.get("success"):
                 curr.app_id = test_cfg.app_id
                 curr.secret_key = test_cfg.secret_key
@@ -3912,17 +6643,38 @@ class MarketDataService:
                 curr.totp_key = test_cfg.totp_key
                 curr.access_token = test_cfg.access_token
                 curr.token_expires_at = test_cfg.token_expires_at
+                self.fyers_provider.auth_manager.clear_cooldown()
                 self.fyers_provider.update_config(curr)
+                await self._persist_fyers_cooldown_if_needed()
+                await self.fyers_provider.start()
+            else:
+                cd_state = temp_provider.auth_manager.export_cooldown_state()
+                if cd_state:
+                    self.fyers_provider.auth_manager.restore_cooldown_state(
+                        fyers_id=str(cd_state.get("fyersId") or raw_fyers_id),
+                        until_epoch_sec=float(cd_state["untilEpochSec"]),
+                        reason=str(cd_state.get("reason") or "") or None,
+                    )
+                    await self._persist_fyers_cooldown_if_needed()
             return res
 
-        return await self.fyers_provider.test_connection()
+        direct_res = await self.fyers_provider.test_connection(
+            prefer_direct_token=bool(
+                self.fyers_provider.config.access_token and self.fyers_provider.auth_manager.is_token_valid()
+            )
+        )
+        await self._persist_fyers_cooldown_if_needed()
+        return direct_res
 
 
 
 __all__ = [
     "ActiveSubscription",
     "AdapterConnectionStatus",
+    "BackendPerformanceConfig",
+    "BackendPerformanceProfileType",
     "BoundedMarketCache",
+    "CANONICAL_INTEGRITY_STATUSES",
     "CandleCoverageMetadata",
     "CandleUpdateResult",
     "CoinDCXFuturesAdapter",
@@ -3959,6 +6711,11 @@ __all__ = [
     "RealTimeCandleEngine",
     "SPOT_CAPABILITY_MATRIX",
     "StreamConnectionState",
+    "SubscriptionRequest",
+    "SubscriptionScheduler",
+    "SubscriptionSchedulerConfig",
+    "SubscriptionSchedulerMetrics",
+    "TokenBucket",
     "TIMEFRAME_DURATION_MS",
     "TimeframeCapability",
     "TradeProcessorStats",
@@ -3969,6 +6726,7 @@ __all__ = [
     "detect_missing_intervals",
     "encode_socketio_event",
     "fetch_coindcx_recent_trades",
+    "is_indian_market_closed",
     "map_price_to_tick_level",
     "normalize_timestamp_ms",
     "parse_coindcx_recent_trades",

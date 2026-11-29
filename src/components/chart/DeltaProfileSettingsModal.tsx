@@ -26,7 +26,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
   const updateDrawing = useAppStore((s) => s.updateDrawing);
 
   const appTheme = useAppStore((s) => s.appTheme);
-  const isDark = appTheme === 'dark';
+  const isDark = appTheme !== 'light';
 
   const isAdp = target === 'adp';
   const toolTitle = isAdp ? 'Anchored Delta Profile' : 'Fixed Range Delta Profile';
@@ -121,7 +121,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
           boxShadow: '0 20px 40px rgba(0,0,0,0.4)',
           overflow: 'hidden',
           color: themeColors.text,
-          fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+          fontFamily: 'var(--font-ui)',
           fontSize: 13,
         }}
       >
@@ -197,7 +197,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                   border: 'none',
                   borderBottom: isActive ? `2px solid ${themeColors.tabActiveIndicator}` : '2px solid transparent',
                   color: isActive ? themeColors.tabActiveText : themeColors.subText,
-                  fontWeight: isActive ? 600 : 400,
+                  fontWeight: 600,
                   cursor: 'pointer',
                   fontSize: 13,
                 }}
@@ -215,7 +215,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
               {/* Volume Source / Calculation Mode */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div>
-                  <div style={{ fontWeight: 500 }}>Volume Source / Mode</div>
+                  <div style={{ fontWeight: 600 }}>Volume Source / Mode</div>
                   <div style={{ fontSize: 11, color: themeColors.subText }}>
                     {localDraft.calculationMode === 'intrabar_1m'
                       ? 'Calculates delta from 1m intrabar volume breakdown'
@@ -252,7 +252,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
               {/* Ticks Per Row */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div>
-                  <div style={{ fontWeight: 500 }}>Price Aggregation (Ticks / Row)</div>
+                  <div style={{ fontWeight: 600 }}>Price Aggregation (Ticks / Row)</div>
                   <div style={{ fontSize: 11, color: themeColors.subText }}>
                     Integer multiple of exchange tick size
                   </div>
@@ -286,7 +286,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
               {/* Profile Width % */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div>
-                  <div style={{ fontWeight: 500 }}>Profile Width</div>
+                  <div style={{ fontWeight: 600 }}>Profile Width</div>
                   <div style={{ fontSize: 11, color: themeColors.subText }}>
                     Percentage of chart or range ({localDraft.widthPercent}%)
                   </div>
@@ -311,7 +311,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                   alignItems: 'center',
                   gap: 10,
                   cursor: 'pointer',
-                  fontWeight: 500,
+                  fontWeight: 600,
                 }}
               >
                 <input
@@ -329,7 +329,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                   alignItems: 'center',
                   gap: 10,
                   cursor: 'pointer',
-                  fontWeight: 500,
+                  fontWeight: 600,
                 }}
               >
                 <input
@@ -347,7 +347,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                   alignItems: 'center',
                   gap: 10,
                   cursor: 'pointer',
-                  fontWeight: 500,
+                  fontWeight: 600,
                 }}
               >
                 <input
@@ -365,7 +365,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                   alignItems: 'center',
                   gap: 10,
                   cursor: 'pointer',
-                  fontWeight: 500,
+                  fontWeight: 600,
                 }}
               >
                 <input
@@ -382,7 +382,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
               {/* Positive Delta Color */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span style={{ fontWeight: 500 }}>Positive Delta Color (+Ask)</span>
+                <span style={{ fontWeight: 600 }}>Positive Delta Color (+Ask)</span>
                 <TradingViewColorPicker
                   color={localDraft.positiveColor}
                   onApply={(c: string) => setLocalDraft((d) => ({ ...d, positiveColor: c }))}
@@ -391,7 +391,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
 
               {/* Negative Delta Color */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span style={{ fontWeight: 500 }}>Negative Delta Color (-Bid)</span>
+                <span style={{ fontWeight: 600 }}>Negative Delta Color (-Bid)</span>
                 <TradingViewColorPicker
                   color={localDraft.negativeColor}
                   onApply={(c: string) => setLocalDraft((d) => ({ ...d, negativeColor: c }))}
@@ -401,7 +401,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
               {/* Opacity */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div>
-                  <div style={{ fontWeight: 500 }}>Histogram Opacity</div>
+                  <div style={{ fontWeight: 600 }}>Histogram Opacity</div>
                   <div style={{ fontSize: 11, color: themeColors.subText }}>
                     {Math.round(localDraft.opacity * 100)}%
                   </div>
@@ -430,14 +430,14 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{ fontWeight: 500 }}>Delta POC Color</span>
+                  <span style={{ fontWeight: 600 }}>Delta POC Color</span>
                   <TradingViewColorPicker
                     color={localDraft.pocColor}
                     onApply={(c: string) => setLocalDraft((d) => ({ ...d, pocColor: c }))}
                   />
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{ fontWeight: 500 }}>POC Line Style</span>
+                  <span style={{ fontWeight: 600 }}>POC Line Style</span>
                   <select
                     value={localDraft.pocLineStyle}
                     onChange={(e) =>
@@ -478,7 +478,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                       checked={localDraft.showBox}
                       onChange={(e) => setLocalDraft((d) => ({ ...d, showBox: e.target.checked }))}
                     />
-                    <span style={{ fontWeight: 500 }}>Show Range Background Box</span>
+                    <span style={{ fontWeight: 600 }}>Show Range Background Box</span>
                   </label>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }}>
                     <input
@@ -486,7 +486,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                       checked={localDraft.showBorder}
                       onChange={(e) => setLocalDraft((d) => ({ ...d, showBorder: e.target.checked }))}
                     />
-                    <span style={{ fontWeight: 500 }}>Show Boundary Lines</span>
+                    <span style={{ fontWeight: 600 }}>Show Boundary Lines</span>
                   </label>
                 </div>
               )}
@@ -496,7 +496,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
           {activeTab === 'coordinates' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div>
-                <div style={{ fontWeight: 500 }}>{isAdp ? 'Anchor Bar Index' : 'Start Bar Index (#1)'}</div>
+                <div style={{ fontWeight: 600 }}>{isAdp ? 'Anchor Bar Index' : 'Start Bar Index (#1)'}</div>
                 <div style={{ fontSize: 11, color: themeColors.subText }}>
                   Current bar index: {localDraft.coordinateBar1 ?? 0}
                 </div>
@@ -522,7 +522,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
 
               {!isAdp && (
                 <div>
-                  <div style={{ fontWeight: 500 }}>End Bar Index (#2)</div>
+                  <div style={{ fontWeight: 600 }}>End Bar Index (#2)</div>
                   <div style={{ fontSize: 11, color: themeColors.subText }}>
                     Current bar index: {localDraft.coordinateBar2 ?? Math.max(0, (candles?.length ?? 1) - 1)}
                   </div>

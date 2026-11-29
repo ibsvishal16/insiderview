@@ -1,0 +1,55 @@
+{
+  "trackedPids": [
+    11948,
+    12456,
+    14568,
+    15704,
+    20948,
+    22568,
+    26572
+  ],
+  "discoveredProcesses": [
+    {
+      "pid": 11948,
+      "name": "conhost.exe",
+      "role": "Descendant Process",
+      "creationDate": "/Date(1795110072957)/"
+    },
+    {
+      "pid": 12456,
+      "name": "electron.exe",
+      "role": "Electron GPU",
+      "creationDate": "/Date(1795110072869)/"
+    },
+    {
+      "pid": 14568,
+      "name": "electron.exe",
+      "role": "Electron Renderer",
+      "creationDate": "/Date(1795110072937)/"
+    },
+    {
+      "pid": 15704,
+      "name": "python.exe",
+      "role": "Python Sidecar",
+      "creationDate": "/Date(1795110072947)/"
+    },
+    {
+      "pid": 20948,
+      "name": "python.exe",
+      "role": "Python Sidecar",
+      "creationDate": "/Date(1795110072973)/"
+    },
+    {
+      "pid": 22568,
+      "name": "electron.exe",
+      "role": "Electron Utility",
+      "creationDate": "/Date(1795110072903)/"
+    },
+    {
+      "pid": 26572,
+      "name": "electron.exe",
+      "role": "Electron Main",
+      "creationDate": "/Date(1795110072656)/"
+    }
+  ]
+}

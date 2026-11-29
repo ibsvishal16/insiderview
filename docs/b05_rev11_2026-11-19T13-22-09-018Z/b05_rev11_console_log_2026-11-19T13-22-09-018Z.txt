@@ -1,0 +1,11 @@
+[2026-11-19T13:22:09.113Z] Persistent Native Process Sampler started successfully.
+[2026-11-19T13:22:09.113Z] Spawning native Electron binary...
+[2026-11-19T13:22:09.121Z] Electron Main spawned with PID: 10252
+[2026-11-19T13:22:09.121Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T13:22:09.760Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T13:22:09.776Z] Discovered Initial Process Tree: PIDs [10252, 7972, 8384, 11216, 19816, 21892, 22500]
+[2026-11-19T13:22:09.777Z] Waiting for React application and window.__appStore hydration...
+[2026-11-19T13:22:39.914Z] BENCHMARK RUNNER FATAL ERROR: CRITICAL TIMEOUT: window.__appStore failed to hydrate after 30000ms.
+Error: CRITICAL TIMEOUT: window.__appStore failed to hydrate after 30000ms.
+    at ensureAuthenticatedWorkspace (file:///E:/Insiderview-Desktop/scripts/benchmark_b05_production_orderbook.mjs:276:11)
+    at async main (file:///E:/Insiderview-Desktop/scripts/benchmark_b05_production_orderbook.mjs:733:3)

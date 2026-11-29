@@ -209,26 +209,31 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
           <span
+            data-testid={`slot-badge-${slotIndex}`}
             style={{
               padding: '1px 5px',
               borderRadius: '3px',
-              background: isActive ? '#2962FF' : 'rgba(255, 255, 255, 0.1)',
-              color: '#FFFFFF',
-              fontWeight: 700,
+              background: isActive
+                ? 'var(--accent-primary, #2962FF)'
+                : isDark
+                  ? 'rgba(255, 255, 255, 0.12)'
+                  : '#e2e8f0',
+              color: isActive ? '#FFFFFF' : isDark ? '#FFFFFF' : '#1e293b',
+              fontWeight: 600,
               fontSize: '10px',
               letterSpacing: '0.3px',
             }}
           >
             #{slotIndex + 1}{isActive ? ' ACTIVE' : ''}
           </span>
-          <span style={{ fontWeight: 600, color: isDark ? '#D1D4DC' : '#131722' }}>
+          <span style={{ fontWeight: 600, color: isDark ? '#D1D4DC' : '#0f172a' }}>
             {tab.symbol}
           </span>
-          <span style={{ color: '#787B86', fontSize: '10px' }}>
+          <span style={{ color: isDark ? '#787B86' : '#475569', fontSize: '10px' }}>
             {tab.timeframe}
           </span>
           {lastPrice !== null && (
-            <span style={{ color: '#089981', fontWeight: 600, marginLeft: 4 }}>
+            <span style={{ color: isDark ? '#089981' : '#047857', fontWeight: 600, marginLeft: 4 }}>
               ${lastPrice.toFixed(2)}
             </span>
           )}
@@ -241,9 +246,20 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
               type="button"
               onClick={(e) => handleTimeframeChange(e, tf)}
               style={{
-                background: tab.timeframe === tf ? 'rgba(41, 98, 255, 0.2)' : 'transparent',
-                border: tab.timeframe === tf ? '1px solid #2962FF' : 'none',
-                color: tab.timeframe === tf ? '#2962FF' : '#787B86',
+                background:
+                  tab.timeframe === tf
+                    ? 'var(--accent-primary-muted, rgba(41, 98, 255, 0.16))'
+                    : 'transparent',
+                border:
+                  tab.timeframe === tf
+                    ? '1px solid var(--accent-primary, #2962FF)'
+                    : 'none',
+                color:
+                  tab.timeframe === tf
+                    ? 'var(--accent-primary, #2962FF)'
+                    : isDark
+                      ? '#787B86'
+                      : '#475569',
                 borderRadius: '3px',
                 padding: '1px 4px',
                 fontSize: '10px',
@@ -266,7 +282,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
               style={{
                 background: 'transparent',
                 border: 'none',
-                color: '#787B86',
+                color: isDark ? '#787B86' : '#475569',
                 cursor: 'pointer',
                 display: 'flex',
                 alignItems: 'center',

@@ -184,6 +184,117 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
         {toolMeta?.label ?? drawing.tool}
       </span>
 
+      {/* 1-Click Unified Profile Mode Switcher (Volume vs Delta) */}
+      {(drawing.tool === 'frvp' || drawing.tool === 'frdp' || drawing.tool === 'avp' || drawing.tool === 'adp') && (
+        <div
+          data-testid="dqt-profile-mode-group"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 2,
+            background: 'rgba(255, 255, 255, 0.08)',
+            borderRadius: 4,
+            padding: 2,
+            marginLeft: 4,
+          }}
+        >
+          <button
+            type="button"
+            data-testid="dqt-profile-mode-vol"
+            title="Switch to Volume Profile"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (drawing.tool === 'frdp') onUpdate({ tool: 'frvp' });
+              if (drawing.tool === 'adp') onUpdate({ tool: 'avp' });
+            }}
+            style={{
+              background: (drawing.tool === 'frvp' || drawing.tool === 'avp') ? '#2962FF' : 'transparent',
+              color: (drawing.tool === 'frvp' || drawing.tool === 'avp') ? '#FFFFFF' : '#848E9C',
+              border: 'none',
+              borderRadius: 3,
+              padding: '2px 6px',
+              fontSize: '10px',
+              fontWeight: 600,
+              cursor: (drawing.tool === 'frvp' || drawing.tool === 'avp') ? 'default' : 'pointer',
+            }}
+          >
+            VOL
+          </button>
+          <button
+            type="button"
+            data-testid="dqt-profile-mode-delta"
+            title="Switch to Delta Profile"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (drawing.tool === 'frvp') onUpdate({ tool: 'frdp' });
+              if (drawing.tool === 'avp') onUpdate({ tool: 'adp' });
+            }}
+            style={{
+              background: (drawing.tool === 'frdp' || drawing.tool === 'adp') ? '#F23645' : 'transparent',
+              color: (drawing.tool === 'frdp' || drawing.tool === 'adp') ? '#FFFFFF' : '#848E9C',
+              border: 'none',
+              borderRadius: 3,
+              padding: '2px 6px',
+              fontSize: '10px',
+              fontWeight: 600,
+              cursor: (drawing.tool === 'frdp' || drawing.tool === 'adp') ? 'default' : 'pointer',
+            }}
+          >
+            DELTA
+          </button>
+        </div>
+      )}
+
+      {/* 1-Click StdDev Band Toggles for Anchored VWAP */}
+      {drawing.tool === 'avwap' && (
+        <div
+          data-testid="dqt-avwap-bands-group"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 2,
+            background: 'rgba(255, 255, 255, 0.08)',
+            borderRadius: 4,
+            padding: 2,
+            marginLeft: 4,
+          }}
+        >
+          {(
+            [
+              { key: 'avwapBand1Enabled', label: '±1σ', def: true },
+              { key: 'avwapBand2Enabled', label: '±2σ', def: true },
+              { key: 'avwapBand3Enabled', label: '±3σ', def: false },
+            ] as const
+          ).map((b) => {
+            const on = (drawing[b.key] ?? b.def) === true;
+            return (
+              <button
+                key={b.key}
+                type="button"
+                data-testid={`dqt-${b.key}`}
+                title={`Toggle ${b.label} Band`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUpdate({ [b.key]: !on });
+                }}
+                style={{
+                  background: on ? '#2962FF' : 'transparent',
+                  color: on ? '#FFFFFF' : '#848E9C',
+                  border: 'none',
+                  borderRadius: 3,
+                  padding: '2px 5px',
+                  fontSize: '10px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {b.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       <div className="dqt-divider" />
 
       {/* Stroke / Primary color */}

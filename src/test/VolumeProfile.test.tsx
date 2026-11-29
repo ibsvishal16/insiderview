@@ -11,9 +11,20 @@ import {
   VolumeProfileCanvasOverlay,
   type VolumeProfileCanvasHandle,
 } from '../components/chart/VolumeProfileCanvasOverlay';
-import { RightMarketDock } from '../components/layout/RightMarketDock';
+import { RightMarketDock, computeLayersPopoverTop } from '../components/layout/RightMarketDock';
 import { useAppStore } from '../store/useAppStore';
-import { DEFAULT_VOLUME_PROFILE_SETTINGS, type CanonicalCandle, type Instrument, type VolumeProfileSettings } from '../types/market';
+import {
+  DEFAULT_VOLUME_PROFILE_SETTINGS,
+  DEFAULT_FRVP_SETTINGS,
+  DEFAULT_SVP_SETTINGS,
+  DEFAULT_PVP_SETTINGS,
+  DEFAULT_AVP_SETTINGS,
+  DEFAULT_ADP_SETTINGS,
+  DEFAULT_FRDP_SETTINGS,
+  type CanonicalCandle,
+  type Instrument,
+  type VolumeProfileSettings,
+} from '../types/market';
 
 function makeCandle(data: Partial<CanonicalCandle> & { open: number; high: number; low: number; close: number; volume: number; openTimeMs: number }): CanonicalCandle {
   return {
@@ -140,9 +151,14 @@ describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
   it('toggles Volume Profile ON and OFF from RightMarketDock Layers popover', () => {
     render(<RightMarketDock />);
 
-    // Open Layers popover
+    // Open Layers popover and expand Volume Profile section
     const layersBtn = screen.getByTestId('chart-layers-dropdown-btn');
     fireEvent.click(layersBtn);
+    const vpSectionBtn = screen.getByTestId('layers-section-volumeProfile');
+    expect(vpSectionBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('layer-toggle-volume-profile')).toBeNull();
+    fireEvent.click(vpSectionBtn);
+    expect(vpSectionBtn).toHaveAttribute('aria-expanded', 'true');
 
     // Volume Profile toggle button must be present
     const vpToggle = screen.getByTestId('layer-toggle-volume-profile');
@@ -156,6 +172,179 @@ describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
     // Click toggle again to disable
     fireEvent.click(vpToggle);
     expect(useAppStore.getState().volumeProfileSettings.enabled).toBe(false);
+
+    // Click section header again to collapse Volume Profile back cleanly
+    fireEvent.click(vpSectionBtn);
+    expect(vpSectionBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('layer-toggle-volume-profile')).toBeNull();
+  });
+
+  it('centers Chart Layers popover opposite the Layers button and adjusts upward/downward symmetrically as sections expand', () => {
+    // 1. Unit geometry check across collapsed -> expanded -> clamped heights
+    expect(
+      computeLayersPopoverTop({
+        anchorCenterY: 450,
+        popoverHeight: 240,
+        viewportHeight: 800,
+      }),
+    ).toBe(330); // Centered around 450 ([330..570]) instead of jumping to top 86
+
+    expect(
+      computeLayersPopoverTop({
+        anchorCenterY: 450,
+        popoverHeight: 420,
+        viewportHeight: 800,
+      }),
+    ).toBe(240); // Grew 90px upward and 90px downward around 450 ([240..660])
+
+    expect(
+      computeLayersPopoverTop({
+        anchorCenterY: 450,
+        popoverHeight: 740,
+        viewportHeight: 800,
+      }),
+    ).toBe(76); // Clamped to topSafeMargin when taller than available space
+
+    // 2. DOM integration check in RightMarketDock
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+
+    render(<RightMarketDock />);
+    const layersBtn = screen.getByTestId('chart-layers-dropdown-btn');
+    vi.spyOn(layersBtn, 'getBoundingClientRect').mockReturnValue({
+      x: 1200,
+      y: 426,
+      top: 426,
+      bottom: 474,
+      left: 1200,
+      right: 1244,
+      width: 44,
+      height: 48,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    fireEvent.click(layersBtn);
+    const popover = screen.getByTestId('chart-layers-popover');
+
+    let currentHeight = 240;
+    Object.defineProperty(popover, 'offsetHeight', {
+      configurable: true,
+      get: () => currentHeight,
+    });
+    Object.defineProperty(popover, 'clientHeight', {
+      configurable: true,
+      get: () => currentHeight - 2,
+    });
+    Object.defineProperty(popover, 'scrollHeight', {
+      configurable: true,
+      get: () => currentHeight - 2,
+    });
+
+    // Expanding Volume Profile grows popover upward & downward around button center (450)
+    currentHeight = 420;
+    fireEvent.click(screen.getByTestId('layers-section-volumeProfile'));
+    expect(popover.style.top).toBe('240px');
+
+    // Collapsing back re-centers compact popover right across from Layers button (450 - 240/2 = 330)
+    currentHeight = 240;
+    fireEvent.click(screen.getByTestId('layers-section-volumeProfile'));
+    expect(popover.style.top).toBe('330px');
+
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
+  });
+
+  it('portals Chart Layers popover into app-shell for Zen theme and keeps Studio collapsed rail centered cleanly', () => {
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+
+    // 1. Zen Floating Canvas inside .app-shell -> popover is portaled into .app-shell (escaping .right-watchlist blur/overflow)
+    useAppStore.setState({
+      uiStyle: 'zen',
+      workspaceLayout: { ...useAppStore.getState().workspaceLayout, watchlistCollapsed: true },
+    });
+    const { unmount } = render(
+      <div className="app-shell" data-ui-style="zen">
+        <RightMarketDock />
+      </div>,
+    );
+    const zenLayersBtn = screen.getByTestId('chart-layers-dropdown-btn');
+    vi.spyOn(zenLayersBtn, 'getBoundingClientRect').mockReturnValue({
+      top: 416,
+      bottom: 464,
+      height: 48,
+      left: 1200,
+      right: 1244,
+      width: 44,
+      x: 1200,
+      y: 416,
+      toJSON: () => ({}),
+    } as DOMRect);
+    fireEvent.click(zenLayersBtn);
+
+    const zenPopover = screen.getByTestId('chart-layers-popover');
+    expect(zenPopover.parentElement).toHaveClass('app-shell');
+    expect(zenPopover.closest('.right-watchlist')).toBeNull();
+    unmount();
+
+    // 2. Studio Sidebar collapsed -> stays centered across from Layers icon (NOT pinned at top 78px)
+    useAppStore.setState({
+      uiStyle: 'studio',
+      workspaceLayout: { ...useAppStore.getState().workspaceLayout, watchlistCollapsed: true },
+    });
+    const { unmount: unmountStudio } = render(
+      <div className="app-shell" data-ui-style="studio">
+        <RightMarketDock />
+      </div>,
+    );
+    const studioLayersBtn = screen.getByTestId('chart-layers-dropdown-btn');
+    vi.spyOn(studioLayersBtn, 'getBoundingClientRect').mockReturnValue({
+      top: 426,
+      bottom: 474,
+      height: 48,
+      left: 1200,
+      right: 1244,
+      width: 44,
+      x: 1200,
+      y: 426,
+      toJSON: () => ({}),
+    } as DOMRect);
+    fireEvent.click(studioLayersBtn);
+
+    const studioPopover = screen.getByTestId('chart-layers-popover');
+    expect(studioPopover.style.top).toBe('330px');
+    expect(studioPopover.style.right).toBe('50px');
+    unmountStudio();
+
+    // 3. Command Deck (dock on LEFT edge) -> opens Layers popover to the RIGHT via left placement (never off-screen left)
+    useAppStore.setState({
+      uiStyle: 'command',
+      workspaceLayout: { ...useAppStore.getState().workspaceLayout, watchlistCollapsed: true },
+    });
+    render(
+      <div className="app-shell" data-ui-style="command" data-theme="light">
+        <RightMarketDock />
+      </div>,
+    );
+    const cmdLayersBtn = screen.getByTestId('chart-layers-dropdown-btn');
+    vi.spyOn(cmdLayersBtn, 'getBoundingClientRect').mockReturnValue({
+      top: 390,
+      bottom: 426,
+      height: 36,
+      left: 10,
+      right: 48,
+      width: 38,
+      x: 10,
+      y: 390,
+      toJSON: () => ({}),
+    } as DOMRect);
+    fireEvent.click(cmdLayersBtn);
+
+    const cmdPopover = screen.getByTestId('chart-layers-popover');
+    expect(cmdPopover.parentElement).toHaveClass('app-shell');
+    expect(cmdPopover.style.left).toBe('50px');
+    expect(cmdPopover.style.right).toBe('auto');
+
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
   });
 
   it('renders institutional HUD and handles flip placement & close', () => {
@@ -323,5 +512,35 @@ describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
       />,
     );
     expect(screen.getByTestId('volume-profile-overlay')).toBeInTheDocument();
+  });
+
+  it('all volume profile variants default to yellow (#FACC15) for POC color', () => {
+    // 1. VRVP (Visible Range Volume Profile)
+    expect(DEFAULT_VOLUME_PROFILE_SETTINGS.pocColor).toBe('#FACC15');
+    expect(DEFAULT_VOLUME_PROFILE_SETTINGS.developingPocColor).toBe('#FACC15');
+
+    // 2. FRVP (Fixed Range Volume Profile)
+    expect(DEFAULT_FRVP_SETTINGS.pocColor).toBe('#FACC15');
+
+    // 3. SVP (Session Volume Profile)
+    expect(DEFAULT_SVP_SETTINGS.pocColor).toBe('#FACC15');
+
+    // 4. PVP (Periodic Volume Profile)
+    expect(DEFAULT_PVP_SETTINGS.pocColor).toBe('#FACC15');
+
+    // 5. AVP (Anchored Volume Profile)
+    expect(DEFAULT_AVP_SETTINGS.pocColor).toBe('#FACC15');
+
+    // 6. ADP (Anchored Delta Profile) & FRDP
+    expect(DEFAULT_ADP_SETTINGS.pocColor).toBe('#FACC15');
+    expect(DEFAULT_FRDP_SETTINGS.pocColor).toBe('#FACC15');
+
+    // 7. Store state initialization
+    const state = useAppStore.getState();
+    expect(state.volumeProfileSettings.pocColor).toBe('#FACC15');
+    expect(state.frvpSettings.pocColor).toBe('#FACC15');
+    expect(state.svpSettings.pocColor).toBe('#FACC15');
+    expect(state.pvpSettings.pocColor).toBe('#FACC15');
+    expect(state.avpSettings.pocColor).toBe('#FACC15');
   });
 });

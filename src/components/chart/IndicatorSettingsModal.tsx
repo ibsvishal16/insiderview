@@ -44,6 +44,65 @@ const LINE_STYLES = [
   { id: 'dotted', label: 'Dotted' },
 ] as const;
 
+/** Segmented Line / Candles style switcher shared between CVD Options and Appearance tabs. */
+function CvdChartStyleToggle({
+  value,
+  onChange,
+  testIdPrefix,
+  inputBg,
+  inputBorder,
+  textColor,
+}: {
+  value: IndicatorConfig['plotType'];
+  onChange: (next: 'line' | 'candles') => void;
+  testIdPrefix: string;
+  inputBg: string;
+  inputBorder: string;
+  textColor: string;
+}) {
+  return (
+    <div
+      style={{
+        display: 'inline-flex',
+        padding: 2,
+        borderRadius: 4,
+        background: inputBg,
+        border: `1px solid ${inputBorder}`,
+        gap: 2,
+      }}
+    >
+      {(
+        [
+          { id: 'line', label: 'Line' },
+          { id: 'candles', label: 'Candles' },
+        ] as const
+      ).map((mode) => {
+        const active = (value ?? 'line') === mode.id;
+        return (
+          <button
+            key={mode.id}
+            type="button"
+            data-testid={`${testIdPrefix}-${mode.id}`}
+            onClick={() => onChange(mode.id)}
+            style={{
+              padding: '4px 12px',
+              borderRadius: 3,
+              border: 'none',
+              cursor: 'pointer',
+              fontSize: 12,
+              fontWeight: 600,
+              background: active ? '#2962FF' : 'transparent',
+              color: active ? '#FFFFFF' : textColor,
+            }}
+          >
+            {mode.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function getDefaultIndicatorConfig(typeId: string): Partial<IndicatorConfig> {
   if (typeId === 'vwap') {
     return {
@@ -90,9 +149,12 @@ export function getDefaultIndicatorConfig(typeId: string): Partial<IndicatorConf
   if (typeId === 'cvd') {
     return {
       color: '#00BCD4',
+      upColor: '#089981',
+      downColor: '#F23645',
       lineWidth: 2,
       lineStyle: 'solid',
       plotType: 'line',
+      resetTimezone: 'UTC',
       showLastValue: true,
       showName: true,
       params: { resetSession: 1, detectDivergence: 0, detectHidden: 1, lookback: 5 },
@@ -208,7 +270,7 @@ export const IndicatorSettingsModal: React.FC = () => {
   const updateIndicator = useAppStore((s) => s.updateIndicator);
   const closeIndicatorSettingsModal = useAppStore((s) => s.closeIndicatorSettingsModal);
   const appTheme = useAppStore((s) => s.appTheme);
-  const isDark = appTheme === 'dark';
+  const isDark = appTheme !== 'light';
 
   const indicator = indicators.find((ind) => ind.id === editingIndicatorId);
 
@@ -232,6 +294,9 @@ export const IndicatorSettingsModal: React.FC = () => {
         ...indicator,
         lineWidth: indicator.lineWidth ?? 2,
         lineStyle: indicator.lineStyle ?? 'solid',
+        plotType: indicator.plotType ?? 'line',
+        upColor: indicator.upColor ?? '#089981',
+        downColor: indicator.downColor ?? '#F23645',
         source: indicator.source ?? 'hlc3',
         period: indicator.period ?? 'Session',
         resetTimezone: indicator.resetTimezone ?? 'UTC',
@@ -387,7 +452,7 @@ export const IndicatorSettingsModal: React.FC = () => {
           display: 'flex',
           flexDirection: 'column',
           color: themeColors.text,
-          fontFamily: '-apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, Ubuntu, sans-serif',
+          fontFamily: 'var(--font-ui)',
           overflow: 'hidden',
           userSelect: 'none',
         }}
@@ -426,7 +491,7 @@ export const IndicatorSettingsModal: React.FC = () => {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span
               data-testid="indicator-settings-title"
-              style={{ fontSize: 16, fontWeight: 700, color: themeColors.text }}
+              style={{ fontSize: 16, fontWeight: 600, color: themeColors.text }}
             >
               {modalTitle}
             </span>
@@ -485,7 +550,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                   borderBottom: isActive ? `2px solid ${themeColors.tabActiveIndicator}` : '2px solid transparent',
                   padding: '10px 0',
                   fontSize: 13,
-                  fontWeight: isActive ? 600 : 500,
+                  fontWeight: 600,
                   color: isActive ? themeColors.tabActiveText : themeColors.subText,
                   cursor: 'pointer',
                   transition: 'color 0.1s, border-color 0.1s',
@@ -518,7 +583,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                 <>
                   {/* Source Dropdown */}
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <label style={{ color: themeColors.text, fontWeight: 500 }}>Source</label>
+                    <label style={{ color: themeColors.text, fontWeight: 600 }}>Source</label>
                     <div style={{ position: 'relative', width: 220 }}>
                       <button
                         type="button"
@@ -578,7 +643,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                                 cursor: 'pointer',
                                 fontSize: 13,
                                 color: draft.source === src.id ? '#2962FF' : themeColors.text,
-                                fontWeight: draft.source === src.id ? 600 : 400,
+                                fontWeight: 600,
                               }}
                             >
                               {src.label}
@@ -591,7 +656,7 @@ export const IndicatorSettingsModal: React.FC = () => {
 
                   {/* Period Dropdown */}
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <label style={{ color: themeColors.text, fontWeight: 500 }}>Period</label>
+                    <label style={{ color: themeColors.text, fontWeight: 600 }}>Period</label>
                     <div style={{ position: 'relative', width: 220 }}>
                       <button
                         type="button"
@@ -649,7 +714,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                                 cursor: 'pointer',
                                 fontSize: 13,
                                 color: draft.period === p.id ? '#2962FF' : themeColors.text,
-                                fontWeight: draft.period === p.id ? 600 : 400,
+                                fontWeight: 600,
                               }}
                             >
                               {p.label}
@@ -662,7 +727,7 @@ export const IndicatorSettingsModal: React.FC = () => {
 
                   {/* Reset TimeZone */}
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <label style={{ color: themeColors.text, fontWeight: 500 }}>Reset TimeZone</label>
+                    <label style={{ color: themeColors.text, fontWeight: 600 }}>Reset TimeZone</label>
                     <div style={{ position: 'relative', width: 220 }}>
                       <button
                         type="button"
@@ -720,7 +785,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                                 cursor: 'pointer',
                                 fontSize: 13,
                                 color: draft.resetTimezone === tz.id ? '#2962FF' : themeColors.text,
-                                fontWeight: draft.resetTimezone === tz.id ? 600 : 400,
+                                fontWeight: 600,
                               }}
                             >
                               {tz.label}
@@ -733,7 +798,7 @@ export const IndicatorSettingsModal: React.FC = () => {
 
                   {/* Standard Deviations Multipliers */}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
-                    <label style={{ color: themeColors.text, fontWeight: 500 }}>Bands Deviations</label>
+                    <label style={{ color: themeColors.text, fontWeight: 600 }}>Bands Deviations</label>
                     <div style={{ display: 'flex', gap: 10 }}>
                       <div style={{ flex: 1 }}>
                         <span style={{ fontSize: 11, color: themeColors.subText }}>Band #1</span>
@@ -820,7 +885,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         borderRadius: 4,
                         color: themeColors.text,
                         fontSize: 13,
-                        fontWeight: 500,
+                        fontWeight: 600,
                         cursor: 'pointer',
                         boxShadow: isDark ? '0 1px 3px rgba(0,0,0,0.3)' : '0 1px 3px rgba(0,0,0,0.08)',
                       }}
@@ -835,7 +900,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                   {draft.typeId === 'macd' ? (
                     <>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>Fast Length</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Fast Length</label>
                         <input
                           type="number"
                           data-testid="indicator-param-fast-period"
@@ -857,7 +922,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>Slow Length</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Slow Length</label>
                         <input
                           type="number"
                           data-testid="indicator-param-slow-period"
@@ -879,7 +944,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>Signal Smoothing</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Signal Smoothing</label>
                         <input
                           type="number"
                           data-testid="indicator-param-signal-period"
@@ -904,7 +969,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                   ) : draft.typeId === 'supertrend' ? (
                     <>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>ATR Period</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>ATR Period</label>
                         <input
                           type="number"
                           data-testid="indicator-param-period"
@@ -926,7 +991,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>ATR Multiplier</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>ATR Multiplier</label>
                         <input
                           type="number"
                           step="0.1"
@@ -952,7 +1017,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                   ) : draft.typeId === 'stoch' ? (
                     <>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>%K Length</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>%K Length</label>
                         <input
                           type="number"
                           data-testid="indicator-param-k-period"
@@ -974,7 +1039,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>%D Smoothing</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>%D Smoothing</label>
                         <input
                           type="number"
                           data-testid="indicator-param-d-period"
@@ -996,7 +1061,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>%K Smoothing</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>%K Smoothing</label>
                         <input
                           type="number"
                           data-testid="indicator-param-smooth-k"
@@ -1021,7 +1086,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                   ) : draft.typeId === 'ichimoku' ? (
                     <>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>Tenkan-sen Period</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Tenkan-sen Period</label>
                         <input
                           type="number"
                           data-testid="indicator-param-tenkan"
@@ -1043,7 +1108,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>Kijun-sen Period</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Kijun-sen Period</label>
                         <input
                           type="number"
                           data-testid="indicator-param-kijun"
@@ -1065,7 +1130,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>Senkou Span B Period</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Senkou Span B Period</label>
                         <input
                           type="number"
                           data-testid="indicator-param-senkou-b"
@@ -1087,7 +1152,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                     </>
-                  ) : draft.typeId === 'obv' || draft.typeId === 'pivot' ? (
+                  ) : draft.typeId === 'cvd' ? null : draft.typeId === 'obv' || draft.typeId === 'pivot' ? (
                     <div style={{ padding: '8px 0', color: themeColors.subText, fontSize: 13 }}>
                       {draft.typeId === 'obv'
                         ? 'On-Balance Volume is calculated continuously from candle close prices and trade volumes.'
@@ -1096,7 +1161,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                   ) : (
                     <>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>Length / Period</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Length / Period</label>
                         <input
                           type="number"
                           data-testid="indicator-param-period"
@@ -1119,7 +1184,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                       </div>
                       {draft.typeId === 'bb' && (
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                          <label style={{ color: themeColors.text, fontWeight: 500 }}>StdDev</label>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>StdDev</label>
                           <input
                             type="number"
                             step="0.5"
@@ -1147,7 +1212,18 @@ export const IndicatorSettingsModal: React.FC = () => {
                   {draft.typeId === 'cvd' && (
                     <>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>Reset on Session (00:00 UTC)</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Chart Style</label>
+                        <CvdChartStyleToggle
+                          value={draft.plotType}
+                          onChange={(plotType) => setDraft({ ...draft, plotType })}
+                          testIdPrefix="indicator-param-cvd-style"
+                          inputBg={themeColors.inputBg}
+                          inputBorder={themeColors.inputBorder}
+                          textColor={themeColors.text}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Reset on Session</label>
                         <input
                           type="checkbox"
                           data-testid="indicator-param-cvd-reset"
@@ -1161,9 +1237,34 @@ export const IndicatorSettingsModal: React.FC = () => {
                           style={{ cursor: 'pointer' }}
                         />
                       </div>
+                      {(draft.params?.resetSession ?? 1) === 1 && (
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>Session Reset Timezone</label>
+                          <select
+                            data-testid="indicator-param-cvd-timezone"
+                            value={draft.resetTimezone ?? 'UTC'}
+                            onChange={(e) => setDraft({ ...draft, resetTimezone: e.target.value })}
+                            style={{
+                              width: 220,
+                              padding: '6px 10px',
+                              borderRadius: 4,
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              color: themeColors.inputText,
+                              fontSize: 13,
+                            }}
+                          >
+                            {TIMEZONES.map((tz) => (
+                              <option key={tz.id} value={tz.id}>
+                                {tz.id === 'Asia/Kolkata' ? 'NSE / IST (09:15 IST)' : tz.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                         <div>
-                          <label style={{ color: themeColors.text, fontWeight: 500, display: 'block' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600, display: 'block' }}>
                             Show Divergence Signals on Chart
                           </label>
                           <span style={{ fontSize: 11, color: themeColors.subText }}>
@@ -1184,7 +1285,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>Include Hidden Divergences</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Include Hidden Divergences</label>
                         <input
                           type="checkbox"
                           data-testid="indicator-param-cvd-hidden-divergence"
@@ -1199,7 +1300,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 500 }}>Pivot Lookback Window</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Pivot Lookback Window</label>
                         <input
                           type="number"
                           min={2}
@@ -1235,7 +1336,67 @@ export const IndicatorSettingsModal: React.FC = () => {
           {/* TAB 2: APPEARANCE */}
           {activeTab === 'appearance' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              {/* Main Line Appearance (Color, Width, Style) */}
+              {draft.typeId === 'cvd' && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '6px 0',
+                    borderBottom: `1px solid ${themeColors.border}`,
+                  }}
+                >
+                  <span style={{ fontWeight: 600, color: themeColors.text }}>Chart Style</span>
+                  <CvdChartStyleToggle
+                    value={draft.plotType}
+                    onChange={(plotType) => setDraft({ ...draft, plotType })}
+                    testIdPrefix="indicator-appearance-cvd-style"
+                    inputBg={themeColors.inputBg}
+                    inputBorder={themeColors.inputBorder}
+                    textColor={themeColors.text}
+                  />
+                </div>
+              )}
+
+              {draft.typeId === 'cvd' && draft.plotType === 'candles' ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                    padding: '6px 0 10px',
+                    borderBottom: `1px solid ${themeColors.border}`,
+                  }}
+                >
+                  {(
+                    [
+                      {
+                        key: 'up',
+                        label: 'Bullish Candle (Up)',
+                        value: draft.upColor || '#089981',
+                        testId: 'indicator-cvd-up-color-picker',
+                        onApply: (col: string) => setDraft({ ...draft, upColor: col }),
+                      },
+                      {
+                        key: 'down',
+                        label: 'Bearish Candle (Down)',
+                        value: draft.downColor || '#F23645',
+                        testId: 'indicator-cvd-down-color-picker',
+                        onApply: (col: string) => setDraft({ ...draft, downColor: col }),
+                      },
+                    ] as const
+                  ).map((row) => (
+                    <div
+                      key={row.key}
+                      style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
+                    >
+                      <span style={{ fontWeight: 600, color: themeColors.text }}>{row.label}</span>
+                      <TradingViewColorPicker color={row.value} testId={row.testId} onApply={row.onApply} />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+              /* Main Line Appearance (Color, Width, Style) */
               <div
                 style={{
                   display: 'flex',
@@ -1385,7 +1546,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                               cursor: 'pointer',
                               fontSize: 12,
                               color: draft.lineStyle === st.id ? '#2962FF' : themeColors.text,
-                              fontWeight: draft.lineStyle === st.id ? 600 : 400,
+                              fontWeight: 600,
                             }}
                           >
                             {st.label}
@@ -1403,6 +1564,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                   />
                 </div>
               </div>
+              )}
 
               {/* Toggles: Last Value & Name */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -1433,7 +1595,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                   <div
                     style={{
                       fontSize: 11,
-                      fontWeight: 700,
+                      fontWeight: 600,
                       color: themeColors.subText,
                       letterSpacing: '0.5px',
                       textTransform: 'uppercase',
@@ -1890,7 +2052,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                 borderRadius: 4,
                 padding: '6px 14px',
                 fontSize: 13,
-                fontWeight: 500,
+                fontWeight: 600,
                 color: themeColors.btnText,
                 cursor: 'pointer',
               }}

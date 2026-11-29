@@ -1,0 +1,2001 @@
+{
+  "metadata": {
+    "timestamp": "2026-11-19T16:45:32.510Z",
+    "platform": "win32",
+    "cpus": 16,
+    "model": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
+    "nodeVersion": "26.13.0",
+    "uncappedLabel": "UNCAPPED_BASELINE (120 Hz)",
+    "cappedLabel": "CAPPED_60FPS_EXPERIMENTAL (60 FPS)"
+  },
+  "uncappedResults": {
+    "1_IDLE_BASELINE": {
+      "name": "1_IDLE_BASELINE",
+      "mode": "UNCAPPED_BASELINE",
+      "durationSec": 8.01,
+      "treeTotalCpuSec": 1.547,
+      "treeEffectiveCpuPct": 19.31,
+      "hostNormalizedCpuPct": 1.21,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.125,
+          "effectiveCpuPct": 1.56,
+          "workingSetMB": 119.63
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.74
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.22
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.203,
+          "effectiveCpuPct": 2.54,
+          "workingSetMB": 76.91
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.28
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 0.266,
+          "effectiveCpuPct": 3.32,
+          "workingSetMB": 195.46
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 0.953,
+          "effectiveCpuPct": 11.9,
+          "workingSetMB": 126.29
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 0,
+        "uiBatchesScheduled": 0,
+        "eventsProcessed": 0,
+        "totalRowRenders": 0,
+        "askRowRenders": 0,
+        "bidRowRenders": 0,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 0,
+          "chartWorkspace": 87,
+          "ohlcHeader": 77,
+          "rightMarketDock": 4,
+          "chartBuySellWidget": 72
+        },
+        "meanFps": 119.88,
+        "fps1PctLow": 117.65,
+        "ftP95Ms": 8.5,
+        "ftP99Ms": 8.5,
+        "totalDomNodes": 643,
+        "renderedAsks": 0,
+        "renderedBids": 0,
+        "orderBookLadderRows": 0,
+        "formatCacheCurrent": {
+          "hits": 0,
+          "misses": 0,
+          "evictions": 0,
+          "totalCalls": 0,
+          "cacheSize": 0,
+          "hitRatioPct": 0
+        },
+        "capStats": {
+          "enabled": false,
+          "targetFps": 60,
+          "totalFramesDispatched": 0,
+          "totalNativeTicks": 0,
+          "totalGatedTicks": 0,
+          "totalCallbacksExecuted": 0,
+          "meanFps": 0,
+          "fps1PctLow": 0,
+          "frameTimeMeanMs": 0,
+          "frameTimeP95Ms": 0,
+          "frameTimeP99Ms": 0,
+          "recentFrameDeltas": [],
+          "eventLatencyMeanMs": 0,
+          "eventLatencyP95Ms": 0,
+          "eventLatencyP99Ms": 0,
+          "eventsReceivedCount": 54,
+          "eventsRenderedCount": 0
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 0,
+          "chartWorkspace": 64,
+          "ohlcHeader": 56,
+          "rightMarketDock": 2,
+          "chartBuySellWidget": 54
+        },
+        "formatCacheSlice": {
+          "hits": 0,
+          "misses": 0,
+          "evictions": 0,
+          "totalCalls": 0,
+          "finalCacheSize": 0,
+          "hitRatioPct": 0
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8107.72,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.14,
+          "ENGINE_IDLE": 3.21,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 96.65
+        },
+        "gcSelfTimeMs": 11.18
+      }
+    },
+    "2_CHART_ONLY": {
+      "name": "2_CHART_ONLY",
+      "mode": "UNCAPPED_BASELINE",
+      "durationSec": 8.01,
+      "treeTotalCpuSec": 1.922,
+      "treeEffectiveCpuPct": 24,
+      "hostNormalizedCpuPct": 1.5,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.156,
+          "effectiveCpuPct": 1.95,
+          "workingSetMB": 118.7
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.74
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.22
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.219,
+          "effectiveCpuPct": 2.73,
+          "workingSetMB": 77.38
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.28
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 0.406,
+          "effectiveCpuPct": 5.07,
+          "workingSetMB": 176.64
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 1.141,
+          "effectiveCpuPct": 14.24,
+          "workingSetMB": 132.95
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 0,
+        "uiBatchesScheduled": 0,
+        "eventsProcessed": 0,
+        "totalRowRenders": 0,
+        "askRowRenders": 0,
+        "bidRowRenders": 0,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 0,
+          "chartWorkspace": 188,
+          "ohlcHeader": 170,
+          "rightMarketDock": 8,
+          "chartBuySellWidget": 161
+        },
+        "meanFps": 119.63,
+        "fps1PctLow": 117.65,
+        "ftP95Ms": 8.4,
+        "ftP99Ms": 8.5,
+        "totalDomNodes": 643,
+        "renderedAsks": 0,
+        "renderedBids": 0,
+        "orderBookLadderRows": 0,
+        "formatCacheCurrent": {
+          "hits": 0,
+          "misses": 0,
+          "evictions": 0,
+          "totalCalls": 0,
+          "cacheSize": 0,
+          "hitRatioPct": 0
+        },
+        "capStats": {
+          "enabled": false,
+          "targetFps": 60,
+          "totalFramesDispatched": 0,
+          "totalNativeTicks": 0,
+          "totalGatedTicks": 0,
+          "totalCallbacksExecuted": 0,
+          "meanFps": 0,
+          "fps1PctLow": 0,
+          "frameTimeMeanMs": 0,
+          "frameTimeP95Ms": 0,
+          "frameTimeP99Ms": 0,
+          "recentFrameDeltas": [],
+          "eventLatencyMeanMs": 0,
+          "eventLatencyP95Ms": 0,
+          "eventLatencyP99Ms": 0,
+          "eventsReceivedCount": 89,
+          "eventsRenderedCount": 0
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 0,
+          "chartWorkspace": 99,
+          "ohlcHeader": 91,
+          "rightMarketDock": 2,
+          "chartBuySellWidget": 89
+        },
+        "formatCacheSlice": {
+          "hits": 0,
+          "misses": 0,
+          "evictions": 0,
+          "totalCalls": 0,
+          "finalCacheSize": 0,
+          "hitRatioPct": 0
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8027.01,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.22,
+          "ENGINE_IDLE": 1.86,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 97.92
+        },
+        "gcSelfTimeMs": 17.85
+      }
+    },
+    "3_ORDERBOOK_FULL_CHURN": {
+      "name": "3_ORDERBOOK_FULL_CHURN",
+      "mode": "UNCAPPED_BASELINE",
+      "durationSec": 8.02,
+      "treeTotalCpuSec": 2.031,
+      "treeEffectiveCpuPct": 25.34,
+      "hostNormalizedCpuPct": 1.58,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.203,
+          "effectiveCpuPct": 2.53,
+          "workingSetMB": 119.86
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.72
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.19
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.141,
+          "effectiveCpuPct": 1.75,
+          "workingSetMB": 77.85
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.16
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 0.344,
+          "effectiveCpuPct": 4.29,
+          "workingSetMB": 181.79
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 1.344,
+          "effectiveCpuPct": 16.76,
+          "workingSetMB": 151.47
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 71,
+        "uiBatchesScheduled": 71,
+        "eventsProcessed": 211,
+        "totalRowRenders": 2138,
+        "askRowRenders": 505,
+        "bidRowRenders": 1633,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 78,
+          "chartWorkspace": 269,
+          "ohlcHeader": 242,
+          "rightMarketDock": 13,
+          "chartBuySellWidget": 229
+        },
+        "meanFps": 119.8,
+        "fps1PctLow": 117.65,
+        "ftP95Ms": 8.4,
+        "ftP99Ms": 8.5,
+        "totalDomNodes": 797,
+        "renderedAsks": 7,
+        "renderedBids": 23,
+        "orderBookLadderRows": 30,
+        "formatCacheCurrent": {
+          "hits": 5335,
+          "misses": 1535,
+          "evictions": 287,
+          "totalCalls": 6870,
+          "cacheSize": 1248,
+          "hitRatioPct": 77.66
+        },
+        "capStats": {
+          "enabled": false,
+          "targetFps": 60,
+          "totalFramesDispatched": 0,
+          "totalNativeTicks": 0,
+          "totalGatedTicks": 0,
+          "totalCallbacksExecuted": 0,
+          "meanFps": 0,
+          "fps1PctLow": 0,
+          "frameTimeMeanMs": 0,
+          "frameTimeP95Ms": 0,
+          "frameTimeP99Ms": 0,
+          "recentFrameDeltas": [],
+          "eventLatencyMeanMs": 0,
+          "eventLatencyP95Ms": 0,
+          "eventLatencyP99Ms": 0,
+          "eventsReceivedCount": 279,
+          "eventsRenderedCount": 0
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 71,
+          "chartWorkspace": 78,
+          "ohlcHeader": 70,
+          "rightMarketDock": 4,
+          "chartBuySellWidget": 66
+        },
+        "formatCacheSlice": {
+          "hits": 5197,
+          "misses": 1259,
+          "evictions": 287,
+          "totalCalls": 6456,
+          "finalCacheSize": 1248,
+          "hitRatioPct": 80.5
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8037.78,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.33,
+          "ENGINE_IDLE": 5.67,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 94
+        },
+        "gcSelfTimeMs": 26.35
+      }
+    },
+    "4_ORDERBOOK_SELECTIVE_DEPTH": {
+      "name": "4_ORDERBOOK_SELECTIVE_DEPTH",
+      "mode": "UNCAPPED_BASELINE",
+      "durationSec": 8.01,
+      "treeTotalCpuSec": 2.266,
+      "treeEffectiveCpuPct": 28.28,
+      "hostNormalizedCpuPct": 1.77,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.219,
+          "effectiveCpuPct": 2.73,
+          "workingSetMB": 118.92
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.72
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.19
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.219,
+          "effectiveCpuPct": 2.73,
+          "workingSetMB": 78.2
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.16
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 0.469,
+          "effectiveCpuPct": 5.85,
+          "workingSetMB": 181.62
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 1.359,
+          "effectiveCpuPct": 16.97,
+          "workingSetMB": 152.25
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 70,
+        "uiBatchesScheduled": 70,
+        "eventsProcessed": 211,
+        "totalRowRenders": 720,
+        "askRowRenders": 352,
+        "bidRowRenders": 368,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 152,
+          "chartWorkspace": 375,
+          "ohlcHeader": 340,
+          "rightMarketDock": 17,
+          "chartBuySellWidget": 323
+        },
+        "meanFps": 119.8,
+        "fps1PctLow": 116.28,
+        "ftP95Ms": 8.5,
+        "ftP99Ms": 8.6,
+        "totalDomNodes": 797,
+        "renderedAsks": 7,
+        "renderedBids": 23,
+        "orderBookLadderRows": 30,
+        "formatCacheCurrent": {
+          "hits": 7913,
+          "misses": 1561,
+          "evictions": 288,
+          "totalCalls": 9474,
+          "cacheSize": 1273,
+          "hitRatioPct": 83.52
+        },
+        "capStats": {
+          "enabled": false,
+          "targetFps": 60,
+          "totalFramesDispatched": 0,
+          "totalNativeTicks": 0,
+          "totalGatedTicks": 0,
+          "totalCallbacksExecuted": 0,
+          "meanFps": 0,
+          "fps1PctLow": 0,
+          "frameTimeMeanMs": 0,
+          "frameTimeP95Ms": 0,
+          "frameTimeP99Ms": 0,
+          "recentFrameDeltas": [],
+          "eventLatencyMeanMs": 0,
+          "eventLatencyP95Ms": 0,
+          "eventLatencyP99Ms": 0,
+          "eventsReceivedCount": 305,
+          "eventsRenderedCount": 0
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 71,
+          "chartWorkspace": 105,
+          "ohlcHeader": 97,
+          "rightMarketDock": 4,
+          "chartBuySellWidget": 93
+        },
+        "formatCacheSlice": {
+          "hits": 2436,
+          "misses": 0,
+          "evictions": 0,
+          "totalCalls": 2436,
+          "finalCacheSize": 1273,
+          "hitRatioPct": 100
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8044.12,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.19,
+          "ENGINE_IDLE": 3.62,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 96.2
+        },
+        "gcSelfTimeMs": 15.04
+      }
+    },
+    "5_COMBINED_CHART_AND_ORDERBOOK": {
+      "name": "5_COMBINED_CHART_AND_ORDERBOOK",
+      "mode": "UNCAPPED_BASELINE",
+      "durationSec": 8.02,
+      "treeTotalCpuSec": 3.156,
+      "treeEffectiveCpuPct": 39.34,
+      "hostNormalizedCpuPct": 2.46,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.203,
+          "effectiveCpuPct": 2.53,
+          "workingSetMB": 118.75
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.72
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.19
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.297,
+          "effectiveCpuPct": 3.7,
+          "workingSetMB": 78.47
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.16
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 0.563,
+          "effectiveCpuPct": 7.01,
+          "workingSetMB": 181.77
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 2.094,
+          "effectiveCpuPct": 26.1,
+          "workingSetMB": 162.91
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 70,
+        "uiBatchesScheduled": 70,
+        "eventsProcessed": 210,
+        "totalRowRenders": 2080,
+        "askRowRenders": 488,
+        "bidRowRenders": 1592,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 224,
+          "chartWorkspace": 475,
+          "ohlcHeader": 431,
+          "rightMarketDock": 19,
+          "chartBuySellWidget": 412
+        },
+        "meanFps": 119.19,
+        "fps1PctLow": 59.88,
+        "ftP95Ms": 8.5,
+        "ftP99Ms": 16.7,
+        "totalDomNodes": 797,
+        "renderedAsks": 7,
+        "renderedBids": 23,
+        "orderBookLadderRows": 30,
+        "formatCacheCurrent": {
+          "hits": 13410,
+          "misses": 2736,
+          "evictions": 1463,
+          "totalCalls": 16146,
+          "cacheSize": 1273,
+          "hitRatioPct": 83.05
+        },
+        "capStats": {
+          "enabled": false,
+          "targetFps": 60,
+          "totalFramesDispatched": 0,
+          "totalNativeTicks": 0,
+          "totalGatedTicks": 0,
+          "totalCallbacksExecuted": 0,
+          "meanFps": 0,
+          "fps1PctLow": 0,
+          "frameTimeMeanMs": 0,
+          "frameTimeP95Ms": 0,
+          "frameTimeP99Ms": 0,
+          "recentFrameDeltas": [],
+          "eventLatencyMeanMs": 0,
+          "eventLatencyP95Ms": 0,
+          "eventLatencyP99Ms": 0,
+          "eventsReceivedCount": 299,
+          "eventsRenderedCount": 0
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 68,
+          "chartWorkspace": 98,
+          "ohlcHeader": 90,
+          "rightMarketDock": 2,
+          "chartBuySellWidget": 88
+        },
+        "formatCacheSlice": {
+          "hits": 5205,
+          "misses": 1143,
+          "evictions": 1143,
+          "totalCalls": 6348,
+          "finalCacheSize": 1273,
+          "hitRatioPct": 81.99
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8039.08,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.45,
+          "ENGINE_IDLE": 6.97,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 92.58
+        },
+        "gcSelfTimeMs": 36.05
+      }
+    },
+    "6_INTERACTION_STRESS": {
+      "name": "6_INTERACTION_STRESS",
+      "mode": "UNCAPPED_BASELINE",
+      "durationSec": 8.02,
+      "treeTotalCpuSec": 4.297,
+      "treeEffectiveCpuPct": 53.56,
+      "hostNormalizedCpuPct": 3.35,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.406,
+          "effectiveCpuPct": 5.06,
+          "workingSetMB": 119.49
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.72
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.19
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.234,
+          "effectiveCpuPct": 2.92,
+          "workingSetMB": 78.67
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.16
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 1.063,
+          "effectiveCpuPct": 13.24,
+          "workingSetMB": 182.13
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 2.594,
+          "effectiveCpuPct": 32.33,
+          "workingSetMB": 177.46
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 2,
+        "uiBatchesScheduled": 0,
+        "eventsProcessed": 0,
+        "totalRowRenders": 30,
+        "askRowRenders": 7,
+        "bidRowRenders": 23,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 233,
+          "chartWorkspace": 833,
+          "ohlcHeader": 781,
+          "rightMarketDock": 23,
+          "chartBuySellWidget": 457
+        },
+        "meanFps": 119.6,
+        "fps1PctLow": 117.65,
+        "ftP95Ms": 8.5,
+        "ftP99Ms": 8.5,
+        "totalDomNodes": 797,
+        "renderedAsks": 7,
+        "renderedBids": 23,
+        "orderBookLadderRows": 30,
+        "formatCacheCurrent": {
+          "hits": 13549,
+          "misses": 2741,
+          "evictions": 1468,
+          "totalCalls": 16290,
+          "cacheSize": 1273,
+          "hitRatioPct": 83.17
+        },
+        "capStats": {
+          "enabled": false,
+          "targetFps": 60,
+          "totalFramesDispatched": 0,
+          "totalNativeTicks": 0,
+          "totalGatedTicks": 0,
+          "totalCallbacksExecuted": 0,
+          "meanFps": 0,
+          "fps1PctLow": 0,
+          "frameTimeMeanMs": 0,
+          "frameTimeP95Ms": 0,
+          "frameTimeP99Ms": 0,
+          "recentFrameDeltas": [],
+          "eventLatencyMeanMs": 0,
+          "eventLatencyP95Ms": 0,
+          "eventLatencyP99Ms": 0,
+          "eventsReceivedCount": 45,
+          "eventsRenderedCount": 0
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 8,
+          "chartWorkspace": 340,
+          "ohlcHeader": 332,
+          "rightMarketDock": 4,
+          "chartBuySellWidget": 44
+        },
+        "formatCacheSlice": {
+          "hits": 48,
+          "misses": 0,
+          "evictions": 0,
+          "totalCalls": 48,
+          "finalCacheSize": 1273,
+          "hitRatioPct": 100
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8042.4,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.36,
+          "ENGINE_IDLE": 8.9,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 90.73
+        },
+        "gcSelfTimeMs": 29.11
+      }
+    }
+  },
+  "cappedResults": {
+    "1_IDLE_BASELINE": {
+      "name": "1_IDLE_BASELINE",
+      "mode": "CAPPED_60FPS_EXPERIMENTAL",
+      "durationSec": 8.01,
+      "treeTotalCpuSec": 1.609,
+      "treeEffectiveCpuPct": 20.09,
+      "hostNormalizedCpuPct": 1.26,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.125,
+          "effectiveCpuPct": 1.56,
+          "workingSetMB": 119.76
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.72
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.19
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.266,
+          "effectiveCpuPct": 3.32,
+          "workingSetMB": 78.81
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.02
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 0.297,
+          "effectiveCpuPct": 3.71,
+          "workingSetMB": 175.78
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 0.922,
+          "effectiveCpuPct": 11.51,
+          "workingSetMB": 175.67
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 0,
+        "uiBatchesScheduled": 0,
+        "eventsProcessed": 0,
+        "totalRowRenders": 0,
+        "askRowRenders": 0,
+        "bidRowRenders": 0,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 239,
+          "chartWorkspace": 907,
+          "ohlcHeader": 844,
+          "rightMarketDock": 27,
+          "chartBuySellWidget": 516
+        },
+        "meanFps": 60.12,
+        "fps1PctLow": 59.17,
+        "ftP95Ms": 16.8,
+        "ftP99Ms": 16.9,
+        "totalDomNodes": 797,
+        "renderedAsks": 7,
+        "renderedBids": 23,
+        "orderBookLadderRows": 30,
+        "formatCacheCurrent": {
+          "hits": 13585,
+          "misses": 2741,
+          "evictions": 1468,
+          "totalCalls": 16326,
+          "cacheSize": 1273,
+          "hitRatioPct": 83.21
+        },
+        "capStats": {
+          "enabled": true,
+          "targetFps": 60,
+          "totalFramesDispatched": 506,
+          "totalNativeTicks": 1008,
+          "totalGatedTicks": 502,
+          "totalCallbacksExecuted": 535,
+          "meanFps": 59.73,
+          "fps1PctLow": 58.82,
+          "frameTimeMeanMs": 16.74,
+          "frameTimeP95Ms": 16.8,
+          "frameTimeP99Ms": 17,
+          "recentFrameDeltas": [
+            16.60000000000582,
+            16.69999999999709,
+            16.59999999999127,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            17,
+            16.39999999999418,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.59999999999127,
+            16.70000000001164,
+            16.59999999999127,
+            16.69999999999709,
+            16.70000000001164,
+            16.69999999999709,
+            16.59999999999127,
+            16.60000000000582,
+            16.69999999999709
+          ],
+          "eventLatencyMeanMs": 9.63,
+          "eventLatencyP95Ms": 28.9,
+          "eventLatencyP99Ms": 53.8,
+          "eventsReceivedCount": 52,
+          "eventsRenderedCount": 52
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 6,
+          "chartWorkspace": 62,
+          "ohlcHeader": 54,
+          "rightMarketDock": 4,
+          "chartBuySellWidget": 50
+        },
+        "formatCacheSlice": {
+          "hits": 36,
+          "misses": 0,
+          "evictions": 0,
+          "totalCalls": 36,
+          "finalCacheSize": 1273,
+          "hitRatioPct": 100
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8051.89,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.06,
+          "ENGINE_IDLE": 2.48,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 97.46
+        },
+        "gcSelfTimeMs": 4.72
+      }
+    },
+    "2_CHART_ONLY": {
+      "name": "2_CHART_ONLY",
+      "mode": "CAPPED_60FPS_EXPERIMENTAL",
+      "durationSec": 8.01,
+      "treeTotalCpuSec": 1.219,
+      "treeEffectiveCpuPct": 15.22,
+      "hostNormalizedCpuPct": 0.95,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.016,
+          "effectiveCpuPct": 0.2,
+          "workingSetMB": 118.99
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.72
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.19
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.125,
+          "effectiveCpuPct": 1.56,
+          "workingSetMB": 78.84
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.02
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 0.156,
+          "effectiveCpuPct": 1.95,
+          "workingSetMB": 173.18
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 0.922,
+          "effectiveCpuPct": 11.51,
+          "workingSetMB": 130.52
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 0,
+        "uiBatchesScheduled": 0,
+        "eventsProcessed": 0,
+        "totalRowRenders": 0,
+        "askRowRenders": 0,
+        "bidRowRenders": 0,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 245,
+          "chartWorkspace": 936,
+          "ohlcHeader": 865,
+          "rightMarketDock": 31,
+          "chartBuySellWidget": 533
+        },
+        "meanFps": 60.08,
+        "fps1PctLow": 59.52,
+        "ftP95Ms": 16.8,
+        "ftP99Ms": 16.8,
+        "totalDomNodes": 797,
+        "renderedAsks": 7,
+        "renderedBids": 23,
+        "orderBookLadderRows": 30,
+        "formatCacheCurrent": {
+          "hits": 13621,
+          "misses": 2741,
+          "evictions": 1468,
+          "totalCalls": 16362,
+          "cacheSize": 1273,
+          "hitRatioPct": 83.25
+        },
+        "capStats": {
+          "enabled": true,
+          "targetFps": 60,
+          "totalFramesDispatched": 507,
+          "totalNativeTicks": 1013,
+          "totalGatedTicks": 506,
+          "totalCallbacksExecuted": 521,
+          "meanFps": 59.91,
+          "fps1PctLow": 59.52,
+          "frameTimeMeanMs": 16.69,
+          "frameTimeP95Ms": 16.8,
+          "frameTimeP99Ms": 16.8,
+          "recentFrameDeltas": [
+            16.69999999999709,
+            16.59999999999127,
+            16.60000000000582,
+            16.80000000000291,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.59999999999127,
+            16.60000000000582,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.60000000000582,
+            16.79999999998836,
+            16.60000000000582,
+            16.60000000000582,
+            16.79999999998836,
+            16.60000000000582,
+            16.69999999999709,
+            16.60000000000582,
+            16.59999999999127,
+            16.70000000001164,
+            16.69999999999709,
+            16.59999999999127,
+            16.70000000001164,
+            16.69999999999709,
+            16.59999999999127
+          ],
+          "eventLatencyMeanMs": 8.49,
+          "eventLatencyP95Ms": 22.5,
+          "eventLatencyP99Ms": 22.5,
+          "eventsReceivedCount": 17,
+          "eventsRenderedCount": 17
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 6,
+          "chartWorkspace": 29,
+          "ohlcHeader": 21,
+          "rightMarketDock": 4,
+          "chartBuySellWidget": 17
+        },
+        "formatCacheSlice": {
+          "hits": 36,
+          "misses": 0,
+          "evictions": 0,
+          "totalCalls": 36,
+          "finalCacheSize": 1273,
+          "hitRatioPct": 100
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8033.25,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.35,
+          "ENGINE_IDLE": 1.63,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 98.02
+        },
+        "gcSelfTimeMs": 28.21
+      }
+    },
+    "3_ORDERBOOK_FULL_CHURN": {
+      "name": "3_ORDERBOOK_FULL_CHURN",
+      "mode": "CAPPED_60FPS_EXPERIMENTAL",
+      "durationSec": 8.01,
+      "treeTotalCpuSec": 3.781,
+      "treeEffectiveCpuPct": 47.2,
+      "hostNormalizedCpuPct": 2.95,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.406,
+          "effectiveCpuPct": 5.07,
+          "workingSetMB": 119.71
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.72
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.19
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.75,
+          "effectiveCpuPct": 9.36,
+          "workingSetMB": 79.01
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.02
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 0.594,
+          "effectiveCpuPct": 7.41,
+          "workingSetMB": 180.52
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 2.031,
+          "effectiveCpuPct": 25.36,
+          "workingSetMB": 155.98
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 67,
+        "uiBatchesScheduled": 68,
+        "eventsProcessed": 204,
+        "totalRowRenders": 2010,
+        "askRowRenders": 469,
+        "bidRowRenders": 1541,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 314,
+          "chartWorkspace": 1118,
+          "ohlcHeader": 1039,
+          "rightMarketDock": 33,
+          "chartBuySellWidget": 705
+        },
+        "meanFps": 59.04,
+        "fps1PctLow": 23.87,
+        "ftP95Ms": 16.8,
+        "ftP99Ms": 41.9,
+        "totalDomNodes": 797,
+        "renderedAsks": 7,
+        "renderedBids": 23,
+        "orderBookLadderRows": 30,
+        "formatCacheCurrent": {
+          "hits": 18910,
+          "misses": 3896,
+          "evictions": 2623,
+          "totalCalls": 22806,
+          "cacheSize": 1273,
+          "hitRatioPct": 82.92
+        },
+        "capStats": {
+          "enabled": true,
+          "targetFps": 60,
+          "totalFramesDispatched": 483,
+          "totalNativeTicks": 949,
+          "totalGatedTicks": 466,
+          "totalCallbacksExecuted": 532,
+          "meanFps": 57.07,
+          "fps1PctLow": 23.87,
+          "frameTimeMeanMs": 17.52,
+          "frameTimeP95Ms": 16.8,
+          "frameTimeP99Ms": 41.9,
+          "recentFrameDeltas": [
+            16.69999999999709,
+            16.5,
+            16.80000000000291,
+            16.60000000000582,
+            16.59999999999127,
+            16.69999999999709,
+            16.70000000001164,
+            16.59999999999127,
+            16.69999999999709,
+            16.70000000001164,
+            16.59999999999127,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.60000000000582,
+            16.79999999998836,
+            16.60000000000582,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.59999999999127,
+            16.70000000001164,
+            16.59999999999127,
+            16.69999999999709,
+            16.70000000001164,
+            16.59999999999127
+          ],
+          "eventLatencyMeanMs": 13.53,
+          "eventLatencyP95Ms": 45.4,
+          "eventLatencyP99Ms": 79.9,
+          "eventsReceivedCount": 376,
+          "eventsRenderedCount": 376
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 66,
+          "chartWorkspace": 180,
+          "ohlcHeader": 172,
+          "rightMarketDock": 2,
+          "chartBuySellWidget": 170
+        },
+        "formatCacheSlice": {
+          "hits": 5076,
+          "misses": 1080,
+          "evictions": 1080,
+          "totalCalls": 6156,
+          "finalCacheSize": 1273,
+          "hitRatioPct": 82.46
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8033.67,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.52,
+          "ENGINE_IDLE": 5.82,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 93.65
+        },
+        "gcSelfTimeMs": 41.89
+      }
+    },
+    "4_ORDERBOOK_SELECTIVE_DEPTH": {
+      "name": "4_ORDERBOOK_SELECTIVE_DEPTH",
+      "mode": "CAPPED_60FPS_EXPERIMENTAL",
+      "durationSec": 8.02,
+      "treeTotalCpuSec": 3.188,
+      "treeEffectiveCpuPct": 39.73,
+      "hostNormalizedCpuPct": 2.48,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.297,
+          "effectiveCpuPct": 3.7,
+          "workingSetMB": 118.83
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.72
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.19
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.531,
+          "effectiveCpuPct": 6.62,
+          "workingSetMB": 79.39
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.02
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 0.438,
+          "effectiveCpuPct": 5.45,
+          "workingSetMB": 180.24
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 1.922,
+          "effectiveCpuPct": 23.95,
+          "workingSetMB": 159.18
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 69,
+        "uiBatchesScheduled": 69,
+        "eventsProcessed": 209,
+        "totalRowRenders": 720,
+        "askRowRenders": 352,
+        "bidRowRenders": 368,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 388,
+          "chartWorkspace": 1225,
+          "ohlcHeader": 1138,
+          "rightMarketDock": 37,
+          "chartBuySellWidget": 800
+        },
+        "meanFps": 59.61,
+        "fps1PctLow": 30.03,
+        "ftP95Ms": 16.8,
+        "ftP99Ms": 33.3,
+        "totalDomNodes": 797,
+        "renderedAsks": 7,
+        "renderedBids": 23,
+        "orderBookLadderRows": 30,
+        "formatCacheCurrent": {
+          "hits": 21506,
+          "misses": 3904,
+          "evictions": 2631,
+          "totalCalls": 25410,
+          "cacheSize": 1273,
+          "hitRatioPct": 84.64
+        },
+        "capStats": {
+          "enabled": true,
+          "targetFps": 60,
+          "totalFramesDispatched": 498,
+          "totalNativeTicks": 984,
+          "totalGatedTicks": 486,
+          "totalCallbacksExecuted": 542,
+          "meanFps": 58.84,
+          "fps1PctLow": 30.03,
+          "frameTimeMeanMs": 16.99,
+          "frameTimeP95Ms": 16.8,
+          "frameTimeP99Ms": 33.3,
+          "recentFrameDeltas": [
+            16.5,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.59999999999127,
+            16.60000000000582,
+            16.80000000000291,
+            16.69999999999709,
+            16.5,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582
+          ],
+          "eventLatencyMeanMs": 9.72,
+          "eventLatencyP95Ms": 26.7,
+          "eventLatencyP99Ms": 46.2,
+          "eventsReceivedCount": 304,
+          "eventsRenderedCount": 304
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 71,
+          "chartWorkspace": 107,
+          "ohlcHeader": 99,
+          "rightMarketDock": 4,
+          "chartBuySellWidget": 95
+        },
+        "formatCacheSlice": {
+          "hits": 2436,
+          "misses": 0,
+          "evictions": 0,
+          "totalCalls": 2436,
+          "finalCacheSize": 1273,
+          "hitRatioPct": 100
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8045.09,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.22,
+          "ENGINE_IDLE": 5.25,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 94.54
+        },
+        "gcSelfTimeMs": 17.39
+      }
+    },
+    "5_COMBINED_CHART_AND_ORDERBOOK": {
+      "name": "5_COMBINED_CHART_AND_ORDERBOOK",
+      "mode": "CAPPED_60FPS_EXPERIMENTAL",
+      "durationSec": 8.02,
+      "treeTotalCpuSec": 3.406,
+      "treeEffectiveCpuPct": 42.5,
+      "hostNormalizedCpuPct": 2.66,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.281,
+          "effectiveCpuPct": 3.51,
+          "workingSetMB": 119.3
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.72
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.19
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.391,
+          "effectiveCpuPct": 4.87,
+          "workingSetMB": 79.55
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 50.02
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 0.672,
+          "effectiveCpuPct": 8.38,
+          "workingSetMB": 182.19
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 2.063,
+          "effectiveCpuPct": 25.73,
+          "workingSetMB": 159.29
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 70,
+        "uiBatchesScheduled": 71,
+        "eventsProcessed": 211,
+        "totalRowRenders": 2100,
+        "askRowRenders": 490,
+        "bidRowRenders": 1610,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 462,
+          "chartWorkspace": 1299,
+          "ohlcHeader": 1204,
+          "rightMarketDock": 41,
+          "chartBuySellWidget": 862
+        },
+        "meanFps": 59.75,
+        "fps1PctLow": 40.16,
+        "ftP95Ms": 16.8,
+        "ftP99Ms": 24.9,
+        "totalDomNodes": 797,
+        "renderedAsks": 7,
+        "renderedBids": 23,
+        "orderBookLadderRows": 30,
+        "formatCacheCurrent": {
+          "hits": 27092,
+          "misses": 5062,
+          "evictions": 3789,
+          "totalCalls": 32154,
+          "cacheSize": 1273,
+          "hitRatioPct": 84.26
+        },
+        "capStats": {
+          "enabled": true,
+          "targetFps": 60,
+          "totalFramesDispatched": 505,
+          "totalNativeTicks": 1001,
+          "totalGatedTicks": 496,
+          "totalCallbacksExecuted": 540,
+          "meanFps": 59.55,
+          "fps1PctLow": 40.16,
+          "frameTimeMeanMs": 16.79,
+          "frameTimeP95Ms": 16.8,
+          "frameTimeP99Ms": 24.9,
+          "recentFrameDeltas": [
+            16.70000000001164,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.59999999999127,
+            16.80000000000291,
+            16.5,
+            16.80000000000291,
+            16.60000000000582,
+            16.59999999999127,
+            16.69999999999709,
+            16.70000000001164,
+            16.5,
+            16.69999999999709,
+            16.59999999999127,
+            16.70000000001164,
+            16.69999999999709,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.59999999999127,
+            16.70000000001164,
+            16.59999999999127
+          ],
+          "eventLatencyMeanMs": 8.13,
+          "eventLatencyP95Ms": 17.6,
+          "eventLatencyP99Ms": 28.7,
+          "eventsReceivedCount": 273,
+          "eventsRenderedCount": 273
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 71,
+          "chartWorkspace": 74,
+          "ohlcHeader": 66,
+          "rightMarketDock": 4,
+          "chartBuySellWidget": 62
+        },
+        "formatCacheSlice": {
+          "hits": 5331,
+          "misses": 1125,
+          "evictions": 1125,
+          "totalCalls": 6456,
+          "finalCacheSize": 1273,
+          "hitRatioPct": 82.57
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8051.6,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.29,
+          "ENGINE_IDLE": 7.25,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 92.46
+        },
+        "gcSelfTimeMs": 23.48
+      }
+    },
+    "6_INTERACTION_STRESS": {
+      "name": "6_INTERACTION_STRESS",
+      "mode": "CAPPED_60FPS_EXPERIMENTAL",
+      "durationSec": 8.02,
+      "treeTotalCpuSec": 6.391,
+      "treeEffectiveCpuPct": 79.66,
+      "hostNormalizedCpuPct": 4.98,
+      "processBreakdown": [
+        {
+          "pid": 17220,
+          "name": "electron.exe",
+          "role": "Electron Main",
+          "netCpuSec": 0.625,
+          "effectiveCpuPct": 7.79,
+          "workingSetMB": 122.9
+        },
+        {
+          "pid": 2828,
+          "name": "conhost.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 7.72
+        },
+        {
+          "pid": 8716,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 4.23
+        },
+        {
+          "pid": 23428,
+          "name": "python.exe",
+          "role": "Python Sidecar",
+          "netCpuSec": 0.578,
+          "effectiveCpuPct": 7.21,
+          "workingSetMB": 79.89
+        },
+        {
+          "pid": 26076,
+          "name": "electron.exe",
+          "role": "Electron Utility",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 53.52
+        },
+        {
+          "pid": 26296,
+          "name": "NhNotifSys.exe",
+          "role": "Descendant Process",
+          "netCpuSec": 0,
+          "effectiveCpuPct": 0,
+          "workingSetMB": 24.61
+        },
+        {
+          "pid": 26592,
+          "name": "electron.exe",
+          "role": "Electron GPU",
+          "netCpuSec": 1.625,
+          "effectiveCpuPct": 20.26,
+          "workingSetMB": 184.5
+        },
+        {
+          "pid": 26708,
+          "name": "electron.exe",
+          "role": "Electron Renderer",
+          "netCpuSec": 3.563,
+          "effectiveCpuPct": 44.41,
+          "workingSetMB": 190.41
+        }
+      ],
+      "browserMetrics": {
+        "uiRenderCommits": 2,
+        "uiBatchesScheduled": 0,
+        "eventsProcessed": 0,
+        "totalRowRenders": 30,
+        "askRowRenders": 7,
+        "bidRowRenders": 23,
+        "componentRenderCountsCurrent": {
+          "orderBookPanel": 468,
+          "chartWorkspace": 1712,
+          "ohlcHeader": 1608,
+          "rightMarketDock": 43,
+          "chartBuySellWidget": 963
+        },
+        "meanFps": 59.16,
+        "fps1PctLow": 23.98,
+        "ftP95Ms": 16.8,
+        "ftP99Ms": 41.7,
+        "totalDomNodes": 797,
+        "renderedAsks": 7,
+        "renderedBids": 23,
+        "orderBookLadderRows": 30,
+        "formatCacheCurrent": {
+          "hits": 27196,
+          "misses": 5084,
+          "evictions": 3811,
+          "totalCalls": 32280,
+          "cacheSize": 1273,
+          "hitRatioPct": 84.25
+        },
+        "capStats": {
+          "enabled": true,
+          "targetFps": 60,
+          "totalFramesDispatched": 492,
+          "totalNativeTicks": 965,
+          "totalGatedTicks": 473,
+          "totalCallbacksExecuted": 835,
+          "meanFps": 58.02,
+          "fps1PctLow": 23.98,
+          "frameTimeMeanMs": 17.24,
+          "frameTimeP95Ms": 16.8,
+          "frameTimeP99Ms": 41.7,
+          "recentFrameDeltas": [
+            16.69999999999709,
+            16.70000000001164,
+            16.59999999999127,
+            16.60000000000582,
+            16.59999999999127,
+            16.80000000000291,
+            16.60000000000582,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.59999999999127,
+            16.70000000001164,
+            16.69999999999709,
+            16.59999999999127,
+            16.70000000001164,
+            16.69999999999709,
+            16.59999999999127,
+            16.70000000001164,
+            16.59999999999127,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.69999999999709,
+            16.69999999999709,
+            16.60000000000582,
+            16.80000000000291,
+            16.5,
+            16.59999999999127
+          ],
+          "eventLatencyMeanMs": 15.92,
+          "eventLatencyP95Ms": 43.9,
+          "eventLatencyP99Ms": 62.6,
+          "eventsReceivedCount": 101,
+          "eventsRenderedCount": 101
+        },
+        "sliceComponentRenders": {
+          "orderBookPanel": 5,
+          "chartWorkspace": 395,
+          "ohlcHeader": 387,
+          "rightMarketDock": 2,
+          "chartBuySellWidget": 101
+        },
+        "formatCacheSlice": {
+          "hits": 30,
+          "misses": 0,
+          "evictions": 0,
+          "totalCalls": 30,
+          "finalCacheSize": 1273,
+          "hitRatioPct": 100
+        }
+      },
+      "v8Profile": {
+        "totalProfileTimeMs": 8058.41,
+        "categoryPercent": {
+          "V8_GARBAGE_COLLECTION": 0.33,
+          "ENGINE_IDLE": 11.19,
+          "REACT_RECONCILIATION": 0,
+          "CHART_CANVAS_DRAW": 0,
+          "OTHER_JS": 88.48
+        },
+        "gcSelfTimeMs": 26.68
+      }
+    }
+  }
+}

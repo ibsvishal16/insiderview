@@ -29,17 +29,30 @@ export {
 
 export {
   IMPLEMENTED_INDICATORS_CATALOG,
+  calculateAnchoredVwapSeries,
   calculateBollingerBands,
   calculateEmaPoints,
   calculateRsiPoints,
   calculateSmaPoints,
   calculateVwapPoints,
+  calculateVwapSeries,
   computeIndicatorSeries,
   getIndicatorMeta,
   type ComputedIndicatorSeries,
   type IndicatorCatalogItem,
   type LinePoint,
+  type VwapSeriesResult,
 } from './indicators';
+
+export {
+  computeCVD,
+  getSessionDayKey,
+  type CVDCandlePoint,
+  type CVDDivergence,
+  type CVDDivergenceType,
+  type CVDOpts,
+  type CVDResult,
+} from './cvd';
 
 export {
   DEFAULT_FIB_LEVELS,
@@ -123,9 +136,14 @@ export {
   ALLOWED_TICK_MULTIPLIERS,
   DEFAULT_FOOTPRINT_SETTINGS,
   FOOTPRINT_RENDERING_ENABLED,
+  aggregateMicroWindowTrades,
   buildFootprintRenderRows,
   computeCandleOrderFlowMetrics,
+  detectAuctionSignals,
   detectDiagonalImbalances,
+  detectStackedImbalances,
+  detectUnfinishedBusiness,
+  evaluateMitigationAndNakedPocs,
   formatFootprintCellVolume,
   formatFootprintVolume,
   groupFootprintLevelsByTickStep,
@@ -134,6 +152,8 @@ export {
   resolveFootprintAvailabilityState,
   sanitizeFootprintSettings,
   snapPriceToTickStep,
+  type AggregatedBigTrade,
+  type RawTradeRecord,
   type FootprintAvailabilityUiState,
   type FootprintCalculatedLevel,
   type FootprintCandleMetrics,
@@ -166,5 +186,17 @@ export {
   type VolumeProfileRow,
   type VolumeProfileType,
 } from './volume-profile';
+
+export {
+  computeMarketProfile,
+  getTpoBracketColor,
+  getTpoBracketLetter,
+  TPO_LETTERS,
+  TPO_RAINBOW_COLORS,
+  type MarketProfileResult,
+  type MarketProfileRow,
+  type MarketProfileSession,
+  type TpoBracket,
+} from './market-profile';
 
 

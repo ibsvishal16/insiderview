@@ -19,7 +19,10 @@
     "test:frontend": "vitest run",
     "test:backend": "backend\\.venv\\Scripts\\pytest.exe backend/tests -v",
     "test:dpapi": "npm.cmd run build:electron && powershell -Command \"$env:ELECTRON_RUN_AS_NODE = $null; .\\node_modules\\.bin\\electron.cmd . --dpapi-test\"",
-    "test": "npm.cmd run test:frontend && npm.cmd run test:backend"
+    "test": "npm.cmd run test:frontend && npm.cmd run test:backend",
+    "predev": "node scripts/patch-lightweight-charts.cjs",
+    "prebuild": "node scripts/patch-lightweight-charts.cjs",
+    "postinstall": "node scripts/patch-lightweight-charts.cjs"
   },
   "dependencies": {
     "lightweight-charts": "^5.0.0",

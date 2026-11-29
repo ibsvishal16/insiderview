@@ -21,6 +21,7 @@ import type {
 export const FyersSettingsModal: React.FC = () => {
   const isOpen = useAppStore((s) => s.isFyersSettingsModalOpen);
   const setIsOpen = useAppStore((s) => s.setFyersSettingsModalOpen);
+  const bumpProviderConfigVersion = useAppStore((s) => s.bumpProviderConfigVersion);
 
   const [isLoading, setIsLoading] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
@@ -62,6 +63,12 @@ export const FyersSettingsModal: React.FC = () => {
         if (cfg.hasSecretKey) setSecretKey('***');
         if (cfg.hasPin) setPin('****');
         if (cfg.hasTotpKey) setTotpKey('***');
+        if (!cfg.hasSession && cfg.lastError) {
+          setTestResult({
+            success: false,
+            message: cfg.lastError,
+          });
+        }
       }
     } catch (err) {
       console.error('Failed to load FYERS config:', err);
@@ -87,6 +94,7 @@ export const FyersSettingsModal: React.FC = () => {
       const res = await backendClient.testFyersConnection(payload);
       setTestResult(res);
       if (res.success) {
+        bumpProviderConfigVersion();
         try {
           const cfg = await backendClient.getFyersConfig();
           if (cfg) setConfigView(cfg);
@@ -122,6 +130,14 @@ export const FyersSettingsModal: React.FC = () => {
       if (updated) {
         setConfigView(updated);
       }
+      bumpProviderConfigVersion();
+      if (updated && !updated.hasSession && updated.lastError) {
+        setTestResult({
+          success: false,
+          message: updated.lastError,
+        });
+        return;
+      }
       setIsOpen(false);
     } catch (err) {
       console.error('Failed to save FYERS config:', err);
@@ -148,6 +164,7 @@ export const FyersSettingsModal: React.FC = () => {
         setTotpKey('');
         setAccessToken('');
         setTestResult(null);
+        bumpProviderConfigVersion();
       }
     } catch (err) {
       console.error('Failed to disconnect FYERS:', err);
@@ -205,7 +222,7 @@ export const FyersSettingsModal: React.FC = () => {
                 <span
                   style={{
                     fontSize: 10,
-                    fontWeight: 700,
+                    fontWeight: 600,
                     padding: '2px 8px',
                     borderRadius: 12,
                     background: isConnected
@@ -300,7 +317,7 @@ export const FyersSettingsModal: React.FC = () => {
                 {/* App ID & FYERS Client ID */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                       App ID (e.g. XXXXXX-100)
                     </label>
                     <input
@@ -313,7 +330,7 @@ export const FyersSettingsModal: React.FC = () => {
                     />
                   </div>
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                       FYERS ID (User ID)
                     </label>
                     <input
@@ -329,7 +346,7 @@ export const FyersSettingsModal: React.FC = () => {
 
                 {/* Secret Key */}
                 <div>
-                  <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                     App Secret Key
                   </label>
                   <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
@@ -365,7 +382,7 @@ export const FyersSettingsModal: React.FC = () => {
                 {/* 4-Digit PIN & TOTP Key */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                       4-Digit Trading PIN
                     </label>
                     <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
@@ -399,7 +416,7 @@ export const FyersSettingsModal: React.FC = () => {
                   </div>
 
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                       TOTP 2FA Key
                     </label>
                     <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
@@ -434,7 +451,7 @@ export const FyersSettingsModal: React.FC = () => {
 
                 {/* Direct Access Token (Optional Alternative) */}
                 <div>
-                  <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                     Direct Access Token (Optional / Manual Override)
                   </label>
                   <input
@@ -531,7 +548,7 @@ export const FyersSettingsModal: React.FC = () => {
                 border: '1px solid #363A45',
                 color: '#fff',
                 fontSize: 12,
-                fontWeight: 500,
+                fontWeight: 600,
                 cursor: 'pointer',
               }}
               onClick={handleTestConnection}

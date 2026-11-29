@@ -1,6 +1,13 @@
-import { describe, expect, it, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, expect, it, beforeEach, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { useAppStore } from '../store/useAppStore';
+import {
+  getOptionStrikeMeta,
+  isIndianOptionSymbol,
+  isOptionSymbolLike,
+  parseOptionContract,
+  recordOptionStrikeMeta,
+} from '../services/trading/OptionPricingEngine';
 import {
   getCategoryTabsForExchange,
   matchesInstrumentCategory,
@@ -289,6 +296,205 @@ describe('Search Category Filter Requirements', () => {
       expect(screen.queryByTestId('category-tab-spot')).not.toBeInTheDocument();
       expect(screen.queryByTestId('category-tab-futures')).not.toBeInTheDocument();
       expect(screen.queryByTestId('category-tab-crypto')).not.toBeInTheDocument();
+    });
+
+    it('prioritizes FYERS NIFTY benchmarks and discovers full NSE equity symbols on search', () => {
+      const fyersSample: Instrument[] = [
+        {
+          id: 'FYERS:STOCK:20MICRONS',
+          symbol: '20MICRONS',
+          displayName: '20 MICRONS LTD',
+          assetCategory: 'STOCK',
+          baseCurrency: '20MICRONS',
+          quoteCurrency: 'INR',
+          dataProvider: 'FYERS',
+          productType: 'STOCK',
+          pipSize: 0.01,
+          pricePrecision: 2,
+          isActive: true,
+          feedStatus: 'OFFLINE_CATALOG',
+        },
+        {
+          id: 'FYERS:STOCK:RELIANCE',
+          symbol: 'RELIANCE',
+          displayName: 'Reliance Industries Ltd',
+          assetCategory: 'STOCK',
+          baseCurrency: 'RELIANCE',
+          quoteCurrency: 'INR',
+          dataProvider: 'FYERS',
+          productType: 'STOCK',
+          pipSize: 0.05,
+          pricePrecision: 2,
+          isActive: true,
+          feedStatus: 'OFFLINE_CATALOG',
+        },
+        {
+          id: 'FYERS:INDEX:NIFTY50',
+          symbol: 'NIFTY 50',
+          displayName: 'Nifty 50 Index',
+          assetCategory: 'INDEX',
+          baseCurrency: 'NIFTY',
+          quoteCurrency: 'INR',
+          dataProvider: 'FYERS',
+          productType: 'INDEX',
+          pipSize: 0.05,
+          pricePrecision: 2,
+          isActive: true,
+          feedStatus: 'OFFLINE_CATALOG',
+        },
+      ];
+
+      const defaultFyers = filterDiscoveryInstruments(fyersSample, {
+        query: '',
+        exchange: 'FYERS',
+        category: 'ALL',
+      });
+      expect(defaultFyers.items.map((i) => i.symbol)).toEqual(['NIFTY 50', 'RELIANCE', '20MICRONS']);
+
+      const searchMicrons = filterDiscoveryInstruments(fyersSample, {
+        query: 'microns',
+        exchange: 'FYERS',
+        category: 'STOCK',
+      });
+      expect(searchMicrons.items.map((i) => i.symbol)).toEqual(['20MICRONS']);
+    });
+
+    it('exposes Futures and Options tabs under FYERS, filters F&O contracts cleanly, and parses NSE option strikes', async () => {
+      expect(getCategoryTabsForExchange('FYERS').map((t) => t.id)).toEqual([
+        'ALL',
+        'STOCK',
+        'INDEX',
+        'FUTURES',
+        'OPTIONS',
+      ]);
+
+      const niftyFuture: Instrument = {
+        id: 'FYERS:FUTURES:NIFTY26DECFUT',
+        symbol: 'NIFTY26DECFUT',
+        displayName: 'NIFTY 29 Dec 26 FUT',
+        assetCategory: 'INDEX',
+        baseCurrency: 'NIFTY',
+        quoteCurrency: 'INR',
+        dataProvider: 'FYERS',
+        productType: 'FUTURES',
+        providerSymbol: 'NSE:NIFTY26DECFUT',
+        pipSize: 0.05,
+        pricePrecision: 2,
+        isActive: true,
+        feedStatus: 'CONNECTED',
+      };
+      const relianceSpot: Instrument = {
+        id: 'FYERS:STOCK:RELIANCE',
+        symbol: 'RELIANCE',
+        displayName: 'Reliance Industries Ltd',
+        assetCategory: 'STOCK',
+        baseCurrency: 'RELIANCE',
+        quoteCurrency: 'INR',
+        dataProvider: 'FYERS',
+        productType: 'STOCK',
+        pipSize: 0.05,
+        pricePrecision: 2,
+        isActive: true,
+        feedStatus: 'CONNECTED',
+      };
+      const niftyOption: Instrument = {
+        id: 'FYERS:OPTIONS:NIFTY26D0125700CE',
+        symbol: 'NIFTY26D0125700CE',
+        displayName: 'NIFTY 01 Dec 26 25700 CE',
+        assetCategory: 'OPTIONS',
+        baseCurrency: 'NIFTY',
+        quoteCurrency: 'INR',
+        dataProvider: 'FYERS',
+        productType: 'OPTIONS',
+        providerSymbol: 'NSE:NIFTY26D0125700CE',
+        pipSize: 0.05,
+        pricePrecision: 2,
+        isActive: true,
+        feedStatus: 'CONNECTED',
+      };
+
+      expect(matchesInstrumentCategory(niftyFuture, 'FUTURES')).toBe(true);
+      expect(matchesInstrumentCategory(niftyFuture, 'INDEX')).toBe(false);
+      expect(matchesInstrumentCategory(niftyFuture, 'STOCK')).toBe(false);
+      expect(matchesInstrumentCategory(niftyFuture, 'CRYPTO')).toBe(false);
+      expect(matchesInstrumentCategory(relianceSpot, 'STOCK')).toBe(true);
+      expect(matchesInstrumentCategory(niftyOption, 'OPTIONS')).toBe(true);
+      expect(formatInstrumentFeedMeta(niftyFuture).badgeText).toBe('FYERS Futures');
+      expect(formatInstrumentFeedMeta(niftyOption).badgeText).toBe('FYERS Option');
+
+      expect(isOptionSymbolLike('NIFTY26D0125700CE')).toBe(true);
+      expect(isOptionSymbolLike('NIFTY26DECFUT')).toBe(false);
+      expect(isIndianOptionSymbol('NSE:NIFTY26D0125700CE')).toBe(true);
+      const parsedWeekly = parseOptionContract('NSE:NIFTY26D0125700CE');
+      expect(parsedWeekly.underlying).toBe('NIFTY');
+      expect(parsedWeekly.underlyingLookupSymbol).toBe('NIFTY 50');
+      expect(parsedWeekly.strike).toBe(25700);
+      expect(parsedWeekly.optionType).toBe('CALL');
+
+      // NSE Option Chain strike quote bridges seamlessly onto FYERS Option symbol for live BS calibration
+      recordOptionStrikeMeta('OPTIDXNIFTY01-12-2026CE25700.00', 12.83, 138.57);
+      const bridgedMeta = getOptionStrikeMeta('NSE:NIFTY26D0125700CE');
+      expect(bridgedMeta?.ltp).toBe(138.57);
+      expect(bridgedMeta?.iv).toBe(12.83);
+
+      const searchOptionsMock = vi.fn().mockResolvedValue({
+        totalMatches: 1,
+        count: 1,
+        totalCatalog: 81705,
+        instruments: [
+          {
+            ...niftyOption,
+            underlying: 'NIFTY',
+            underlyingSpotSymbol: 'NIFTY 50',
+            strike: 25700,
+            optionType: 'CALL',
+            expiryMs: Date.UTC(2026, 11, 1, 10, 0, 0),
+          },
+        ],
+      });
+
+      const prevBridge = (window as any).insiderview;
+      (window as any).insiderview = {
+        ...(prevBridge || {}),
+        fyers: {
+          searchOptions: searchOptionsMock,
+        },
+      };
+
+      try {
+        useAppStore.setState({
+          instruments: [...TEST_INSTRUMENTS, relianceSpot, niftyFuture],
+          selectedExchange: 'FYERS',
+          categoryFilter: 'ALL',
+          isHeaderSearchOpen: true,
+        });
+
+        render(<TopToolbar />);
+
+        expect(screen.getByTestId('category-tab-futures')).toBeInTheDocument();
+        expect(screen.getByTestId('category-tab-options')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByTestId('category-tab-futures'));
+        expect(screen.getByTestId('header-search-result-FYERS:FUTURES:NIFTY26DECFUT')).toBeInTheDocument();
+        expect(screen.queryByTestId('header-search-result-FYERS:STOCK:RELIANCE')).toBeNull();
+
+        fireEvent.click(screen.getByTestId('category-tab-options'));
+        await waitFor(() => {
+          expect(searchOptionsMock).toHaveBeenCalled();
+          expect(
+            screen.getByTestId('header-search-result-FYERS:OPTIONS:NIFTY26D0125700CE'),
+          ).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByTestId('header-search-result-FYERS:OPTIONS:NIFTY26D0125700CE'));
+        expect(useAppStore.getState().selectedInstrumentId).toBe('FYERS:OPTIONS:NIFTY26D0125700CE');
+        expect(useAppStore.getState().selectedSymbol).toBe('NIFTY26D0125700CE');
+        expect(
+          useAppStore.getState().instruments.some((i) => i.id === 'FYERS:OPTIONS:NIFTY26D0125700CE'),
+        ).toBe(true);
+      } finally {
+        (window as any).insiderview = prevBridge;
+      }
     });
   });
 });

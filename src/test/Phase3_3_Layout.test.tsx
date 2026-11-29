@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -361,5 +363,29 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
     expect(screen.getByTestId('header-add-watchlist-COINDCX:SPOT:ETHUSDT')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('header-add-watchlist-COINDCX:SPOT:ETHUSDT'));
     expect(screen.getByTestId('watchlist-item-ETHUSDT')).toBeInTheDocument();
+  });
+
+  it('defines high-contrast Light Mode watchlist symbol, tag, and price pill colors', () => {
+    const globalsCss = readFileSync(resolve(__dirname, '../styles/globals.css'), 'utf8');
+    expect(globalsCss).toContain(".app-shell[data-theme='light'] .wl-symbol");
+    expect(globalsCss).toContain(".app-shell[data-theme='light'] .wl-last.up .wl-last-pill");
+    expect(globalsCss).toContain(".app-shell[data-theme='light'] .wl-last.down .wl-last-pill");
+    expect(globalsCss).toContain(".app-shell[data-theme='light'] .wl-tag.offline");
+    expect(globalsCss).toContain(".app-shell[data-theme='light'] .wl-order-actions");
+    // Ensure .wl-symbol and neutral .wl-last-pill use theme variables rather than hardcoded dark-only light text
+    expect(globalsCss).not.toMatch(/\.wl-symbol\s*\{[^}]*color:\s*#e5e7eb/i);
+    expect(globalsCss).not.toMatch(/\.wl-last-pill\s*\{[^}]*color:\s*#e5e7eb/i);
+  });
+
+  it('keeps LeftDrawingBar icon-only without injected text labels or oversized submenu arrows in studio style', () => {
+    const auraCss = readFileSync(resolve(__dirname, '../styles/aura.css'), 'utf8');
+    expect(auraCss).not.toContain('.left-toolbar .tool-icon-btn::after');
+    expect(auraCss).not.toMatch(/\.app-shell\[data-ui-style='studio'\]\s*\.left-toolbar\s*\{[^}]*width:\s*168px/i);
+    expect(auraCss).not.toMatch(/\.app-shell\[data-ui-style='studio'\]\s*\.left-toolbar\s*\.tool-icon-btn\s+svg\b/);
+    expect(auraCss).toContain(".app-shell[data-ui-style='studio'] .left-toolbar .tool-icon-btn > svg");
+    expect(auraCss).toContain(".app-shell[data-ui-style='studio'] .left-toolbar .tool-corner-arrow svg");
+    expect(auraCss).toContain('--border-strong: rgba(59, 130, 246, 0.50);');
+    expect(auraCss).toContain('border-color: #3b82f6;');
+    expect(auraCss).not.toContain('border-color: #00e676;');
   });
 });

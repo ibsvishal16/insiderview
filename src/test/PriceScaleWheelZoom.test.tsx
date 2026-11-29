@@ -270,6 +270,104 @@ describe('Price Scale Wheel Vertical Zoom & Price/Time Separation', () => {
     expect(center).toBeLessThan(72000);
   });
 
-    
+  it('allows large vertical compression (zoom out) when price is low/near zero without freezing', () => {
+    // Initial range: e.g. low-priced contract min=100, max=1000, span=900
+    controller.setVisiblePriceRange(100, 1000);
+    const initialSpan = 900;
 
+    // Zoom out vertically by factor 0.1 (expand span 10x)
+    controller.zoomPriceByFactor(0.1, 300);
+
+    const expandedRange = controller.getVisiblePriceRange()!;
+    const expandedSpan = expandedRange.maxPrice - expandedRange.minPrice;
+
+    // Span must expand substantially (at least 5x-10x) instead of being choked at centerPrice
+    expect(expandedSpan).toBeGreaterThan(initialSpan * 4);
+    expect(expandedRange.minPrice).toBeGreaterThanOrEqual(0);
+    expect(expandedRange.maxPrice).toBeGreaterThan(initialSpan * 4);
+  });
+
+  it('preserves manual CVD oscillator pane vertical zoom/scale across live ticks and scopes resetPriceScale per pane', async () => {
+    controller.setIndicators([
+      {
+        id: 'cvd-1',
+        typeId: 'cvd',
+        name: 'Cumulative Volume Delta (CVD)',
+        enabled: true,
+        color: '#00BCD4',
+        upColor: '#089981',
+        downColor: '#F23645',
+        lineWidth: 2,
+        lineStyle: 'solid',
+        plotType: 'candles',
+        params: { resetSession: 1, detectDivergence: 0, detectHidden: 1, lookback: 5 },
+      },
+    ]);
+
+    const chart = (
+      controller as unknown as {
+        chart: {
+          panes: () => Array<{
+            getHeight: () => number;
+            priceScale: (id: string) => {
+              options: () => { autoScale?: boolean };
+              getVisibleRange: () => { from: number; to: number } | null;
+            };
+          }>;
+        };
+      }
+    ).chart;
+
+    const panes = chart.panes();
+    expect(panes.length).toBeGreaterThan(1);
+    // jsdom has no CSS table layout engine, so provide Chromium-like pane heights
+    vi.spyOn(panes[0], 'getHeight').mockReturnValue(430);
+    vi.spyOn(panes[1], 'getHeight').mockReturnValue(140);
+
+    const bounds = controller.getPlotAreaBounds();
+    const priceScaleX = bounds.left + bounds.width + 25;
+    const pane1Y = panes[0].getHeight() + Math.floor(panes[1].getHeight() / 2);
+    expect(controller.getPaneIndexAtY(pane1Y)).toBe(1);
+
+    // Wheel zoom in on Pane 1 (CVD Candles) right price scale
+    container.dispatchEvent(
+      new WheelEvent('wheel', {
+        clientX: priceScaleX,
+        clientY: pane1Y,
+        deltaY: -120,
+        cancelable: true,
+        bubbles: true,
+      }),
+    );
+
+    const pane1Scale = panes[1].priceScale('right');
+    expect(pane1Scale.options().autoScale).toBe(false);
+    const zoomedRange = pane1Scale.getVisibleRange();
+    expect(zoomedRange).not.toBeNull();
+
+    // Simulate live WebSocket candle tick updating CVD and triggering renderIndicators()
+    controller.setCandles([
+      ...SAMPLE_CANDLES.slice(0, 2),
+      {
+        ...SAMPLE_CANDLES[2],
+        close: 67650,
+        high: 68100,
+        volume: 260,
+      },
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Manual zoom on Pane 1 must remain intact instead of snapping back to autoScale: true
+    expect(pane1Scale.options().autoScale).toBe(false);
+    const rangeAfterTick = pane1Scale.getVisibleRange();
+    expect(rangeAfterTick?.from).toBeCloseTo(zoomedRange!.from, 4);
+    expect(rangeAfterTick?.to).toBeCloseTo(zoomedRange!.to, 4);
+
+    // Double-click / resetPriceScale(1) resets Pane 1 without clearing Pane 0 manual price lock
+    controller.setVisiblePriceRange(64000, 68000);
+    expect(controller.isPriceLocked()).toBe(true);
+    controller.resetPriceScale(1);
+    expect(pane1Scale.options().autoScale).toBe(true);
+    expect(controller.isPriceLocked()).toBe(true);
+  });
 });

@@ -232,4 +232,63 @@ describe('VWAP Settings Modal & Indicator Status Legend Controls', () => {
     expect(resetVwap?.lineStyle).toBe('solid');
     expect(resetVwap?.bands?.band1Mult).toBe(1);
   });
+
+  it('switches CVD Chart Style between Line and Candles and updates candle colors in IndicatorSettingsModal', () => {
+    act(() => {
+      useAppStore.setState({
+        indicators: [
+          {
+            id: 'cvd-1',
+            typeId: 'cvd',
+            name: 'Cumulative Volume Delta (CVD)',
+            enabled: true,
+            color: '#00BCD4',
+            upColor: '#089981',
+            downColor: '#F23645',
+            lineWidth: 2,
+            lineStyle: 'solid',
+            plotType: 'line',
+            params: { resetSession: 1, detectDivergence: 0, detectHidden: 1, lookback: 5 },
+          },
+        ],
+        isIndicatorSettingsModalOpen: true,
+        editingIndicatorId: 'cvd-1',
+      });
+    });
+
+    render(<IndicatorSettingsModal />);
+
+    expect(screen.getByTestId('indicator-settings-modal')).toBeInTheDocument();
+    // CVD options show Chart Style toggle instead of generic Length / Period
+    expect(screen.queryByTestId('indicator-param-period')).not.toBeInTheDocument();
+    expect(screen.getByTestId('indicator-param-cvd-style-line')).toBeInTheDocument();
+    expect(screen.getByTestId('indicator-param-cvd-style-candles')).toBeInTheDocument();
+
+    // Switch to Candles in Options tab
+    fireEvent.click(screen.getByTestId('indicator-param-cvd-style-candles'));
+
+    // Open Appearance tab -> Candle color pickers appear instead of line width trigger
+    fireEvent.click(screen.getByTestId('indicator-tab-appearance'));
+    expect(screen.getByTestId('indicator-appearance-cvd-style-candles')).toBeInTheDocument();
+    expect(screen.queryByTestId('indicator-width-trigger')).not.toBeInTheDocument();
+    expect(screen.getByTestId('indicator-cvd-up-color-picker')).toBeInTheDocument();
+    expect(screen.getByTestId('indicator-cvd-down-color-picker')).toBeInTheDocument();
+
+    // Change Bullish (Up) candle color
+    fireEvent.click(screen.getByTestId('indicator-cvd-up-color-picker'));
+    fireEvent.change(screen.getByTestId('indicator-cvd-up-color-picker-hex'), { target: { value: '#22C55E' } });
+    fireEvent.click(screen.getByTestId('indicator-cvd-up-color-picker-apply'));
+
+    // Change Bearish (Down) candle color
+    fireEvent.click(screen.getByTestId('indicator-cvd-down-color-picker'));
+    fireEvent.change(screen.getByTestId('indicator-cvd-down-color-picker-hex'), { target: { value: '#FF5252' } });
+    fireEvent.click(screen.getByTestId('indicator-cvd-down-color-picker-apply'));
+
+    // Apply settings and verify store persistence
+    fireEvent.click(screen.getByTestId('indicator-settings-apply-btn'));
+    const updatedCvd = useAppStore.getState().indicators.find((i) => i.id === 'cvd-1');
+    expect(updatedCvd?.plotType).toBe('candles');
+    expect(updatedCvd?.upColor).toBe('#22C55E');
+    expect(updatedCvd?.downColor).toBe('#FF5252');
+  });
 });

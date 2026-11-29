@@ -22,6 +22,7 @@ export interface VolumeBarSource {
   open: number;
   close: number;
   volume?: number | null;
+  volumeAvailable?: boolean;
   direction?: 1 | -1;
 }
 
@@ -74,7 +75,7 @@ export function buildVolumeHistogramData(
       continue;
     }
 
-    if (!isValidVolumeValue(src.volume)) {
+    if (src.volumeAvailable === false || !isValidVolumeValue(src.volume)) {
       missingVolumeCount += 1;
       continue;
     }

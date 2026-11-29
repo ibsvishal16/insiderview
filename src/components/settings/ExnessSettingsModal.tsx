@@ -144,7 +144,11 @@ export const ExnessSettingsModal: React.FC = () => {
       if (updated) {
         setConfigView(updated);
         setTestResult(testRes);
-        await backendClient.refreshInstruments();
+        try {
+          await backendClient.refreshInstruments();
+        } catch (refreshErr) {
+          console.warn('Non-critical catalog refresh warning during Exness save:', refreshErr);
+        }
         // Automatically close modal upon successful save & connection
         setTimeout(() => {
           setIsOpen(false);
@@ -230,7 +234,7 @@ export const ExnessSettingsModal: React.FC = () => {
                 <span
                   style={{
                     fontSize: 10,
-                    fontWeight: 700,
+                    fontWeight: 600,
                     padding: '2px 8px',
                     borderRadius: 12,
                     background: isConnected
@@ -310,7 +314,7 @@ export const ExnessSettingsModal: React.FC = () => {
                 {/* Environment & Account ID Row */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                       Account Environment
                     </label>
                     <select
@@ -325,7 +329,7 @@ export const ExnessSettingsModal: React.FC = () => {
                   </div>
 
                   <div>
-                    <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                    <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                       Account ID / Number
                     </label>
                     <input
@@ -341,7 +345,7 @@ export const ExnessSettingsModal: React.FC = () => {
 
                 {/* API Key */}
                 <div>
-                  <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                     API Key
                   </label>
                   <div style={{ position: 'relative', width: '100%' }}>
@@ -374,7 +378,7 @@ export const ExnessSettingsModal: React.FC = () => {
 
                 {/* API Secret */}
                 <div>
-                  <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                     API Secret
                   </label>
                   <div style={{ position: 'relative', width: '100%' }}>
@@ -408,7 +412,7 @@ export const ExnessSettingsModal: React.FC = () => {
                 {/* REST Base URL - Auto-Discovered & Read-Only */}
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                    <label style={{ fontSize: 11, fontWeight: 500, color: '#787b86' }}>
+                    <label style={{ fontSize: 11, fontWeight: 600, color: '#787b86' }}>
                       REST API Base URL
                     </label>
                     <span style={{ fontSize: 10, color: '#2962ff', fontWeight: 600 }}>
@@ -431,7 +435,7 @@ export const ExnessSettingsModal: React.FC = () => {
                 {/* WebSocket URL - Auto-Discovered & Read-Only */}
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                    <label style={{ fontSize: 11, fontWeight: 500, color: '#787b86' }}>
+                    <label style={{ fontSize: 11, fontWeight: 600, color: '#787b86' }}>
                       WebSocket Stream URL
                     </label>
                     <span style={{ fontSize: 10, color: '#2962ff', fontWeight: 600 }}>
@@ -453,7 +457,7 @@ export const ExnessSettingsModal: React.FC = () => {
 
                 {/* Symbol Suffix */}
                 <div>
-                  <label style={{ display: 'block', fontSize: 11, fontWeight: 500, color: '#787b86', marginBottom: 4 }}>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
                     Symbol Suffix <span style={{ color: '#5d606b' }}>(Optional)</span>
                   </label>
                   <input
@@ -495,7 +499,7 @@ export const ExnessSettingsModal: React.FC = () => {
                       </div>
                     )}
                     {testResult.error && (
-                      <div style={{ fontSize: 10.5, opacity: 0.85, marginTop: 2, fontFamily: 'monospace' }}>
+                      <div style={{ fontSize: 10.5, opacity: 0.85, marginTop: 2, fontFamily: 'var(--font-ui)' }}>
                         Error: {testResult.error}
                       </div>
                     )}
@@ -564,7 +568,7 @@ export const ExnessSettingsModal: React.FC = () => {
                 border: '1px solid #363A45',
                 color: '#fff',
                 fontSize: 12,
-                fontWeight: 500,
+                fontWeight: 600,
                 cursor: 'pointer',
               }}
               onClick={handleTestConnection}

@@ -1,0 +1,71 @@
+{
+  "peakWorkingSetMB": 686.11,
+  "timelineSnapshots": [
+    {
+      "timeMs": 1795095427361,
+      "elapsedSec": 5,
+      "totalWsMB": 664.11,
+      "totalPbMB": 499.57
+    },
+    {
+      "timeMs": 1795095432361,
+      "elapsedSec": 10,
+      "totalWsMB": 654.09,
+      "totalPbMB": 483.04
+    },
+    {
+      "timeMs": 1795095437372,
+      "elapsedSec": 15,
+      "totalWsMB": 633.73,
+      "totalPbMB": 459.37
+    },
+    {
+      "timeMs": 1795095442363,
+      "elapsedSec": 20,
+      "totalWsMB": 651.33,
+      "totalPbMB": 496.25
+    },
+    {
+      "timeMs": 1795095447370,
+      "elapsedSec": 25,
+      "totalWsMB": 658.01,
+      "totalPbMB": 498.44
+    },
+    {
+      "timeMs": 1795095452364,
+      "elapsedSec": 30,
+      "totalWsMB": 669.4,
+      "totalPbMB": 504.91
+    },
+    {
+      "timeMs": 1795095457365,
+      "elapsedSec": 35,
+      "totalWsMB": 673.84,
+      "totalPbMB": 506.4
+    },
+    {
+      "timeMs": 1795095462370,
+      "elapsedSec": 40,
+      "totalWsMB": 678.93,
+      "totalPbMB": 503.97
+    },
+    {
+      "timeMs": 1795095467371,
+      "elapsedSec": 45,
+      "totalWsMB": 678.6,
+      "totalPbMB": 503.42
+    },
+    {
+      "timeMs": 1795095472373,
+      "elapsedSec": 50,
+      "totalWsMB": 686.11,
+      "totalPbMB": 511.13
+    },
+    {
+      "timeMs": 1795095477371,
+      "elapsedSec": 55,
+      "totalWsMB": 683.09,
+      "totalPbMB": 507.92
+    }
+  ]
+}

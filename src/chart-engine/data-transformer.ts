@@ -34,7 +34,7 @@ export function isValidCanonicalCandle(candle: unknown): candle is CanonicalCand
     typeof c.high !== 'number' ||
     typeof c.low !== 'number' ||
     typeof c.close !== 'number' ||
-    typeof c.volume !== 'number'
+    (c.volume !== null && c.volume !== undefined && typeof c.volume !== 'number')
   ) {
     return false;
   }
@@ -43,11 +43,11 @@ export function isValidCanonicalCandle(candle: unknown): candle is CanonicalCand
     !Number.isFinite(c.high) ||
     !Number.isFinite(c.low) ||
     !Number.isFinite(c.close) ||
-    !Number.isFinite(c.volume)
+    (typeof c.volume === 'number' && !Number.isFinite(c.volume))
   ) {
     return false;
   }
-  if (c.open <= 0 || c.high <= 0 || c.low <= 0 || c.close <= 0 || c.volume < 0) {
+  if (c.open <= 0 || c.high <= 0 || c.low <= 0 || c.close <= 0 || (typeof c.volume === 'number' && c.volume < 0)) {
     return false;
   }
   if (c.high < Math.max(c.open, c.close, c.low)) {
@@ -75,7 +75,11 @@ export function transformCanonicalCandles(
       rejectedCount += 1;
       continue;
     }
-    dedupedByTimeSec.set(timeSec, item);
+    const normalizedItem: CanonicalCandle =
+      item.volume === null || item.volume === undefined
+        ? { ...item, volume: 0, volumeAvailable: false }
+        : item;
+    dedupedByTimeSec.set(timeSec, normalizedItem);
   }
 
   const sortedEntries = Array.from(dedupedByTimeSec.entries()).sort((a, b) => a[0] - b[0]);

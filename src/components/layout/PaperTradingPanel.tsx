@@ -14,6 +14,15 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { backendClient } from '../../services/backend-client';
+import {
+  calculateOrderFees,
+  getExchangeSpecification,
+} from '../../services/trading/ExchangeSpecEngine';
+import {
+  extractPaperOptionDisplay,
+  formatPaperTradeDateTime,
+} from '../../services/trading/OptionPricingEngine';
 import type { PaperOrderSide, PaperOrderType } from '../../types/market';
 
 interface PaperTradingPanelProps {
@@ -26,10 +35,18 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
   const paperOrders = useAppStore((s) => s.paperOrders);
   const paperTradeHistory = useAppStore((s) => s.paperTradeHistory);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+  const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
+  const selectedExchange = useAppStore((s) => s.selectedExchange);
+  const instruments = useAppStore((s) => s.instruments);
   const candles = useAppStore((s) => s.candles);
   const currentSnap = useAppStore(
-    (s) => s.tickerSnapshots[s.selectedInstrumentId || s.selectedSymbol]
+    (s) =>
+      s.tickerSnapshots[s.selectedInstrumentId || s.selectedSymbol] ||
+      s.tickerSnapshots[s.selectedSymbol] ||
+      s.tickerSnapshots[`OPTION:${s.selectedSymbol}`]
   );
+  const activeInst = instruments.find((i) => i.id === selectedInstrumentId || i.symbol === selectedSymbol);
+  const spec = getExchangeSpecification(activeInst, selectedSymbol);
   const isReplayActive = useAppStore((s) => s.isReplayActive);
   const replayCutIndex = useAppStore((s) => s.replayCutIndex);
 
@@ -41,8 +58,81 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
 
   // Active view tab in panel
   const [activeTab, setActiveTab] = useState<'trade' | 'positions' | 'orders' | 'history'>('trade');
+  const [exchangeFilter, setExchangeFilter] = useState<string>('AUTO');
   const [isBalanceModalOpen, setIsBalanceModalOpen] = useState(false);
   const [customBalanceInput, setCustomBalanceInput] = useState<string>(String(paperAccount.balance));
+
+  // Effective Exchange Filter for Strict Isolation
+  const effectiveExchange = useMemo(() => {
+    if (exchangeFilter !== 'AUTO') return exchangeFilter;
+    if (selectedExchange && selectedExchange !== 'ALL') return selectedExchange;
+    if (selectedInstrumentId?.toUpperCase().includes('BINANCE') || selectedSymbol.includes('-C') || selectedSymbol.includes('-P')) return 'BINANCE';
+    if (selectedInstrumentId?.toUpperCase().includes('EXNESS')) return 'EXNESS_API';
+    if (selectedInstrumentId?.toUpperCase().includes('COINDCX')) return 'COINDCX';
+    if (selectedInstrumentId?.toUpperCase().includes('FYERS')) return 'FYERS';
+    return 'ALL';
+  }, [exchangeFilter, selectedExchange, selectedInstrumentId, selectedSymbol]);
+
+  // Filter positions strictly by exchange
+  const filteredPositions = useMemo(() => {
+    if (effectiveExchange === 'ALL') return paperPositions;
+    return paperPositions.filter((p) => {
+      const ex = (p.exchange || '').toUpperCase();
+      const inst = (p.instrumentId || '').toUpperCase();
+      if (effectiveExchange === 'EXNESS_API') {
+        return ex.includes('EXNESS') || inst.startsWith('EXNESS');
+      }
+      if (effectiveExchange === 'FYERS' || effectiveExchange === 'INDIAN') {
+        return (
+          ex.includes('FYERS') ||
+          ex.includes('INDIAN') ||
+          inst.startsWith('FYERS')
+        );
+      }
+      return ex.includes(effectiveExchange) || inst.startsWith(effectiveExchange);
+    });
+  }, [paperPositions, effectiveExchange]);
+
+  // Filter open orders strictly by exchange
+  const filteredOpenOrders = useMemo(() => {
+    const active = paperOrders.filter((o) => o.status === 'OPEN');
+    if (effectiveExchange === 'ALL') return active;
+    return active.filter((o) => {
+      const ex = (o.exchange || '').toUpperCase();
+      const inst = (o.instrumentId || '').toUpperCase();
+      if (effectiveExchange === 'EXNESS_API') {
+        return ex.includes('EXNESS') || inst.startsWith('EXNESS');
+      }
+      if (effectiveExchange === 'FYERS' || effectiveExchange === 'INDIAN') {
+        return (
+          ex.includes('FYERS') ||
+          ex.includes('INDIAN') ||
+          inst.startsWith('FYERS')
+        );
+      }
+      return ex.includes(effectiveExchange) || inst.startsWith(effectiveExchange);
+    });
+  }, [paperOrders, effectiveExchange]);
+
+  // Filter trade history strictly by exchange
+  const filteredHistory = useMemo(() => {
+    if (effectiveExchange === 'ALL') return paperTradeHistory;
+    return paperTradeHistory.filter((t) => {
+      const ex = (t.exchange || '').toUpperCase();
+      const inst = (t.instrumentId || '').toUpperCase();
+      if (effectiveExchange === 'EXNESS_API') {
+        return ex.includes('EXNESS') || inst.startsWith('EXNESS');
+      }
+      if (effectiveExchange === 'FYERS' || effectiveExchange === 'INDIAN') {
+        return (
+          ex.includes('FYERS') ||
+          ex.includes('INDIAN') ||
+          inst.startsWith('FYERS')
+        );
+      }
+      return ex.includes(effectiveExchange) || inst.startsWith(effectiveExchange);
+    });
+  }, [paperTradeHistory, effectiveExchange]);
 
   // Order Entry Form State
   const [side, setSide] = useState<PaperOrderSide>('BUY');
@@ -60,17 +150,17 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
   const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
   const currentPrice = currentSnap?.lastPrice ?? lastCandle?.close ?? 50000;
 
-  // Filter open orders
-  const openOrders = useMemo(
-    () => paperOrders.filter((o) => o.status === 'OPEN'),
-    [paperOrders],
-  );
+  const isIndianActive =
+    effectiveExchange === 'FYERS' ||
+    effectiveExchange === 'INDIAN' ||
+    selectedInstrumentId?.toUpperCase().includes('FYERS');
 
   // Format Helpers
-  const formatCurrency = (val: number, decimals = 2) => {
-    return new Intl.NumberFormat('en-US', {
+  const formatCurrency = (val: number, decimals = 2, currencyOverride?: string) => {
+    const isINR = currencyOverride === 'INR' || (!currencyOverride && isIndianActive);
+    return new Intl.NumberFormat(isINR ? 'en-IN' : 'en-US', {
       style: 'currency',
-      currency: 'USD',
+      currency: isINR ? 'INR' : 'USD',
       minimumFractionDigits: decimals,
       maximumFractionDigits: decimals,
     }).format(val);
@@ -125,6 +215,10 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
 
   const totalUnrealizedPnl = paperPositions.reduce((acc, p) => acc + p.unrealizedPnl, 0);
   const realizedPnlSum = paperAccount.balance - paperAccount.initialBalance;
+  const pnlDisplayCurrency =
+    paperPositions.length > 0 && paperPositions.every((p) => p.currency === 'INR')
+      ? 'INR'
+      : paperAccount.currency || 'USD';
 
   return (
     <div
@@ -152,7 +246,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <Wallet size={16} color="#2962ff" />
-            <span style={{ fontWeight: 700, fontSize: '13px', color: '#f0f3fa' }}>Paper Trading</span>
+            <span style={{ fontWeight: 600, fontSize: '13px', color: '#f0f3fa' }}>Paper Trading</span>
             <span
               style={{
                 fontSize: '10px',
@@ -250,7 +344,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
             <div style={{ fontSize: '10px', color: '#787b86' }}>Equity</div>
             <div
               data-testid="paper-equity-val"
-              style={{ fontSize: '14px', fontWeight: 700, color: '#f0f3fa', marginTop: 2 }}
+              style={{ fontSize: '14px', fontWeight: 600, color: '#f0f3fa', marginTop: 2 }}
             >
               {formatCurrency(paperAccount.equity)}
             </div>
@@ -274,7 +368,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
               <span>Balance (Cash)</span>
               <Coins size={11} color="#f59e0b" />
             </div>
-            <div style={{ fontSize: '14px', fontWeight: 700, color: '#f0f3fa', marginTop: 2, textDecoration: 'underline dotted' }}>
+            <div style={{ fontSize: '14px', fontWeight: 600, color: '#f0f3fa', marginTop: 2, textDecoration: 'underline dotted' }}>
               {formatCurrency(paperAccount.balance)}
             </div>
           </div>
@@ -294,7 +388,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
             >
               {totalUnrealizedPnl >= 0 ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
               {totalUnrealizedPnl >= 0 ? '+' : ''}
-              {formatCurrency(totalUnrealizedPnl)}
+              {formatCurrency(totalUnrealizedPnl, 2, pnlDisplayCurrency)}
             </div>
           </div>
           <div style={{ background: '#171b26', padding: '6px 8px', borderRadius: '4px' }}>
@@ -314,7 +408,53 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
         </div>
       </div>
 
-      {/* 2. Subtabs Navigation */}
+      {/* 2a. Exchange Scope Filter Ribbon (Strict Exchange Isolation) */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 4,
+          padding: '4px 8px',
+          background: '#131722',
+          borderBottom: '1px solid #2a2e39',
+          overflowX: 'auto',
+          fontSize: '10px',
+        }}
+      >
+        <span style={{ color: '#787b86', fontWeight: 600, marginRight: 2 }}>Scope:</span>
+        {[
+          { id: 'AUTO', label: `Auto (${effectiveExchange})` },
+          { id: 'ALL', label: 'All' },
+          { id: 'BINANCE', label: 'Binance' },
+          { id: 'EXNESS_API', label: 'Exness' },
+          { id: 'COINDCX', label: 'CoinDCX' },
+          { id: 'INDIAN', label: 'Indian (NSE/MCX)' },
+        ].map((item) => {
+          const isSel = exchangeFilter === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              data-testid={`paper-scope-${item.id.toLowerCase()}`}
+              onClick={() => setExchangeFilter(item.id)}
+              style={{
+                padding: '2px 7px',
+                borderRadius: '3px',
+                border: isSel ? '1px solid #2962ff' : '1px solid #2a2e39',
+                background: isSel ? 'rgba(41, 98, 255, 0.2)' : 'transparent',
+                color: isSel ? '#2962ff' : '#94a3b8',
+                fontWeight: 600,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* 2b. Subtabs Navigation */}
       <div
         className="paper-tabs"
         style={{
@@ -334,7 +474,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
             border: 'none',
             borderBottom: activeTab === 'trade' ? '2px solid #2962ff' : '2px solid transparent',
             color: activeTab === 'trade' ? '#2962ff' : '#787b86',
-            fontWeight: activeTab === 'trade' ? 600 : 500,
+            fontWeight: 600,
             cursor: 'pointer',
             fontSize: '11px',
           }}
@@ -352,12 +492,12 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
             border: 'none',
             borderBottom: activeTab === 'positions' ? '2px solid #2962ff' : '2px solid transparent',
             color: activeTab === 'positions' ? '#2962ff' : '#787b86',
-            fontWeight: activeTab === 'positions' ? 600 : 500,
+            fontWeight: 600,
             cursor: 'pointer',
             fontSize: '11px',
           }}
         >
-          Positions ({paperPositions.length})
+          Positions ({filteredPositions.length})
         </button>
         <button
           type="button"
@@ -370,12 +510,12 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
             border: 'none',
             borderBottom: activeTab === 'orders' ? '2px solid #2962ff' : '2px solid transparent',
             color: activeTab === 'orders' ? '#2962ff' : '#787b86',
-            fontWeight: activeTab === 'orders' ? 600 : 500,
+            fontWeight: 600,
             cursor: 'pointer',
             fontSize: '11px',
           }}
         >
-          Orders ({openOrders.length})
+          Orders ({filteredOpenOrders.length})
         </button>
         <button
           type="button"
@@ -388,12 +528,12 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
             border: 'none',
             borderBottom: activeTab === 'history' ? '2px solid #2962ff' : '2px solid transparent',
             color: activeTab === 'history' ? '#2962ff' : '#787b86',
-            fontWeight: activeTab === 'history' ? 600 : 500,
+            fontWeight: 600,
             cursor: 'pointer',
             fontSize: '11px',
           }}
         >
-          History ({paperTradeHistory.length})
+          History ({filteredHistory.length})
         </button>
       </div>
 
@@ -434,7 +574,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                   border: side === 'BUY' ? '2px solid #2962ff' : '1px solid #363a45',
                   background: side === 'BUY' ? '#2962ff' : '#1e222d',
                   color: '#ffffff',
-                  fontWeight: 700,
+                  fontWeight: 600,
                   fontSize: '13px',
                   cursor: 'pointer',
                   display: 'flex',
@@ -456,7 +596,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                   border: side === 'SELL' ? '2px solid #f23645' : '1px solid #363a45',
                   background: side === 'SELL' ? '#f23645' : '#1e222d',
                   color: '#ffffff',
-                  fontWeight: 700,
+                  fontWeight: 600,
                   fontSize: '13px',
                   cursor: 'pointer',
                   display: 'flex',
@@ -486,7 +626,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                       border: '1px solid #363a45',
                       background: orderType === t ? 'rgba(41, 98, 255, 0.2)' : '#1e222d',
                       color: orderType === t ? '#2962ff' : '#d1d4dc',
-                      fontWeight: orderType === t ? 600 : 400,
+                      fontWeight: 600,
                       cursor: 'pointer',
                       fontSize: '11px',
                     }}
@@ -544,12 +684,15 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: '11px' }}>
                 <span style={{ color: '#787b86' }}>Quantity ({selectedSymbol})</span>
-                <span style={{ color: '#787b86' }}>Est. Value: {formatCurrency(qty * currentPrice)}</span>
+                <span style={{ color: '#787b86' }}>
+                  Est. Value: {formatCurrency(qty * currentPrice * spec.contractMultiplier, 2, spec.currency)} · Fee:{' '}
+                  {formatCurrency(calculateOrderFees(spec, side, currentPrice, qty, selectedSymbol), 2, spec.currency)}
+                </span>
               </div>
               <input
                 type="number"
                 step="any"
-                min="0.0001"
+                min={spec.minStep}
                 data-testid="paper-qty-input"
                 value={qty}
                 onChange={(e) => setQty(parseFloat(e.target.value) || 0)}
@@ -565,7 +708,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                 }}
               />
               <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
-                {[0.01, 0.1, 0.5, 1.0, 5.0].map((chip) => (
+                {(spec.lotPresets.length > 0 ? spec.lotPresets.slice(0, 5) : [0.01, 0.1, 0.5, 1.0, 5.0]).map((chip) => (
                   <button
                     key={chip}
                     type="button"
@@ -664,7 +807,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                 background: side === 'BUY' ? '#2962ff' : '#f23645',
                 border: 'none',
                 color: '#ffffff',
-                fontWeight: 700,
+                fontWeight: 600,
                 fontSize: '13px',
                 cursor: 'pointer',
                 transition: 'opacity 0.15s ease',
@@ -678,18 +821,20 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
         {/* Tab 2: Positions List */}
         {activeTab === 'positions' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {paperPositions.length === 0 ? (
+            {filteredPositions.length === 0 ? (
               <div style={{ textAlign: 'center', padding: '30px 10px', color: '#787b86' }}>
                 <Layers size={28} style={{ opacity: 0.4, marginBottom: 8 }} />
-                <div>No open positions</div>
+                <div>No open positions in {effectiveExchange === 'ALL' ? 'any exchange' : effectiveExchange}</div>
                 <div style={{ fontSize: '11px', marginTop: 4 }}>
                   Open a simulated position using the Order Form or Chart Buy/Sell widget.
                 </div>
               </div>
             ) : (
-              paperPositions.map((pos) => {
+              filteredPositions.map((pos) => {
                 const isBuy = pos.side === 'BUY';
                 const isProfitable = pos.unrealizedPnl >= 0;
+                const optMeta = extractPaperOptionDisplay(pos.symbol, pos.optionDetails);
+                const posCurrSym = pos.currency === 'INR' ? '₹' : '$';
                 return (
                   <div
                     key={pos.id}
@@ -701,12 +846,12 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                       padding: '10px',
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span
                           style={{
                             fontSize: '10px',
-                            fontWeight: 700,
+                            fontWeight: 600,
                             padding: '2px 6px',
                             borderRadius: '3px',
                             background: isBuy ? '#2962ff' : '#f23645',
@@ -715,8 +860,55 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                         >
                           {pos.side}
                         </span>
-                        <span style={{ fontWeight: 700, fontSize: '13px', color: '#f0f3fa' }}>
-                          {pos.symbol}
+                        <span style={{ fontWeight: 600, fontSize: '13px', color: '#f0f3fa' }}>
+                          {optMeta.isOption ? optMeta.underlying : pos.symbol}
+                        </span>
+                        {optMeta.isOption && optMeta.strike !== null && (
+                          <button
+                            type="button"
+                            data-testid="paper-panel-strike-chart-btn"
+                            title={`Open ${optMeta.underlying} ${posCurrSym}${optMeta.strike} ${optMeta.optionTag ?? ''} chart`}
+                            onClick={() => {
+                              void backendClient.openOptionStrikeChart({
+                                symbol: pos.symbol,
+                                instrumentId: pos.instrumentId,
+                                currency: pos.currency,
+                                optionDetails: pos.optionDetails,
+                                referenceLtp: pos.currentPrice,
+                              });
+                            }}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              fontSize: '10px',
+                              fontWeight: 600,
+                              padding: '1px 6px',
+                              borderRadius: '3px',
+                              border: '1px solid rgba(56, 189, 248, 0.3)',
+                              cursor: 'pointer',
+                              background:
+                                optMeta.optionTag === 'CE'
+                                  ? 'rgba(34, 197, 94, 0.16)'
+                                  : 'rgba(242, 54, 69, 0.16)',
+                              color: optMeta.optionTag === 'CE' ? '#22c55e' : '#f23645',
+                            }}
+                          >
+                            {posCurrSym}{optMeta.strike.toLocaleString()} {optMeta.optionTag}
+                          </button>
+                        )}
+                        <span
+                          style={{
+                            fontSize: '9px',
+                            fontWeight: 600,
+                            padding: '1px 5px',
+                            borderRadius: '3px',
+                            background: 'rgba(255, 255, 255, 0.08)',
+                            color: '#94a3b8',
+                            border: '1px solid rgba(255, 255, 255, 0.15)',
+                          }}
+                        >
+                          {pos.exchange || (pos.instrumentId?.split(':')[0]) || 'EXCHANGE'}
                         </span>
                         <span style={{ fontSize: '11px', color: '#787b86' }}>{pos.qty}</span>
                       </div>
@@ -740,6 +932,11 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                       </button>
                     </div>
 
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: '#787b86', marginBottom: 6 }}>
+                      <span>{formatPaperTradeDateTime(pos.entryTimeMs)}</span>
+                      {optMeta.expiryDateLabel && <span>Exp: {optMeta.expiryDateLabel}</span>}
+                    </div>
+
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6, fontSize: '11px' }}>
                       <div>
                         <div style={{ color: '#787b86', fontSize: '10px' }}>Entry</div>
@@ -751,9 +948,9 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                       </div>
                       <div>
                         <div style={{ color: '#787b86', fontSize: '10px' }}>P&L</div>
-                        <div style={{ color: isProfitable ? '#22c55e' : '#f23645', fontWeight: 700 }}>
+                        <div style={{ color: isProfitable ? '#22c55e' : '#f23645', fontWeight: 600 }}>
                           {isProfitable ? '+' : ''}
-                          {formatCurrency(pos.unrealizedPnl)} ({pos.unrealizedPnlPercent.toFixed(2)}%)
+                          {formatCurrency(pos.unrealizedPnl, 2, pos.currency)} ({pos.unrealizedPnlPercent.toFixed(2)}%)
                         </div>
                       </div>
                     </div>
@@ -774,13 +971,16 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
         {/* Tab 3: Open Orders */}
         {activeTab === 'orders' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {openOrders.length === 0 ? (
+            {filteredOpenOrders.length === 0 ? (
               <div style={{ textAlign: 'center', padding: '30px 10px', color: '#787b86' }}>
                 <Clock size={28} style={{ opacity: 0.4, marginBottom: 8 }} />
-                <div>No working orders</div>
+                <div>No working orders in {effectiveExchange === 'ALL' ? 'any exchange' : effectiveExchange}</div>
               </div>
             ) : (
-              openOrders.map((ord) => (
+              filteredOpenOrders.map((ord) => {
+                const optMeta = extractPaperOptionDisplay(ord.symbol, ord.optionDetails);
+                const ordCurrSym = ord.currency === 'INR' ? '₹' : '$';
+                return (
                 <div
                   key={ord.id}
                   data-testid={`paper-order-card-${ord.id}`}
@@ -795,11 +995,11 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                   }}
                 >
                   <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 2 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 2, flexWrap: 'wrap' }}>
                       <span
                         style={{
                           fontSize: '10px',
-                          fontWeight: 700,
+                          fontWeight: 600,
                           padding: '1px 5px',
                           borderRadius: '3px',
                           background: ord.side === 'BUY' ? '#2962ff' : '#f23645',
@@ -808,11 +1008,58 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                       >
                         {ord.side}
                       </span>
-                      <span style={{ fontWeight: 600, color: '#f0f3fa' }}>{ord.symbol}</span>
+                      <span style={{ fontWeight: 600, color: '#f0f3fa' }}>
+                        {optMeta.isOption ? optMeta.underlying : ord.symbol}
+                      </span>
+                      {optMeta.isOption && optMeta.strike !== null && (
+                        <button
+                          type="button"
+                          data-testid="paper-panel-strike-chart-btn"
+                          title={`Open ${optMeta.underlying} ${ordCurrSym}${optMeta.strike} ${optMeta.optionTag ?? ''} chart`}
+                          onClick={() => {
+                            void backendClient.openOptionStrikeChart({
+                              symbol: ord.symbol,
+                              instrumentId: ord.instrumentId,
+                              currency: ord.currency,
+                              optionDetails: ord.optionDetails,
+                              referenceLtp: ord.price,
+                            });
+                          }}
+                          style={{
+                            fontSize: '9.5px',
+                            fontWeight: 600,
+                            padding: '1px 5px',
+                            borderRadius: '3px',
+                            border: '1px solid rgba(56, 189, 248, 0.3)',
+                            cursor: 'pointer',
+                            background:
+                              optMeta.optionTag === 'CE'
+                                ? 'rgba(34, 197, 94, 0.16)'
+                                : 'rgba(242, 54, 69, 0.16)',
+                            color: optMeta.optionTag === 'CE' ? '#22c55e' : '#f23645',
+                          }}
+                        >
+                          {ordCurrSym}{optMeta.strike.toLocaleString()} {optMeta.optionTag}
+                        </button>
+                      )}
+                      <span
+                        style={{
+                          fontSize: '9px',
+                          fontWeight: 600,
+                          padding: '1px 5px',
+                          borderRadius: '3px',
+                          background: 'rgba(255, 255, 255, 0.08)',
+                          color: '#94a3b8',
+                          border: '1px solid rgba(255, 255, 255, 0.15)',
+                        }}
+                      >
+                        {ord.exchange || (ord.instrumentId?.split(':')[0]) || 'EXCHANGE'}
+                      </span>
                       <span style={{ fontSize: '11px', color: '#2962ff' }}>{ord.type}</span>
                     </div>
                     <div style={{ fontSize: '11px', color: '#787b86' }}>
-                      Qty: {ord.qty} @ {formatPrice(ord.price)}
+                      Qty: {ord.qty} @ {ordCurrSym}{formatPrice(ord.price)} · {formatPaperTradeDateTime(ord.createdAtMs)}
+                      {optMeta.expiryDateLabel ? ` · Exp: ${optMeta.expiryDateLabel}` : ''}
                     </div>
                   </div>
 
@@ -833,7 +1080,8 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                     Cancel
                   </button>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         )}
@@ -841,14 +1089,16 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
         {/* Tab 4: Trade History */}
         {activeTab === 'history' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {paperTradeHistory.length === 0 ? (
+            {filteredHistory.length === 0 ? (
               <div style={{ textAlign: 'center', padding: '30px 10px', color: '#787b86' }}>
                 <HistoryIcon size={28} style={{ opacity: 0.4, marginBottom: 8 }} />
-                <div>No closed trades recorded yet</div>
+                <div>No closed trades recorded in {effectiveExchange === 'ALL' ? 'any exchange' : effectiveExchange}</div>
               </div>
             ) : (
-              paperTradeHistory.map((trd) => {
+              filteredHistory.map((trd) => {
                 const isProfitable = trd.realizedPnl >= 0;
+                const optMeta = extractPaperOptionDisplay(trd.symbol, trd.optionDetails);
+                const trdCurrSym = trd.currency === 'INR' ? '₹' : '$';
                 return (
                   <div
                     key={trd.id}
@@ -861,11 +1111,11 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span
                           style={{
                             fontSize: '10px',
-                            fontWeight: 700,
+                            fontWeight: 600,
                             padding: '1px 5px',
                             borderRadius: '3px',
                             background: trd.side === 'BUY' ? '#2962ff' : '#f23645',
@@ -874,19 +1124,66 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                         >
                           {trd.side}
                         </span>
-                        <span style={{ fontWeight: 600, color: '#f0f3fa' }}>{trd.symbol}</span>
+                        <span style={{ fontWeight: 600, color: '#f0f3fa' }}>
+                          {optMeta.isOption ? optMeta.underlying : trd.symbol}
+                        </span>
+                        {optMeta.isOption && optMeta.strike !== null && (
+                          <button
+                            type="button"
+                            data-testid="paper-panel-strike-chart-btn"
+                            title={`Open ${optMeta.underlying} ${trdCurrSym}${optMeta.strike} ${optMeta.optionTag ?? ''} chart`}
+                            onClick={() => {
+                              void backendClient.openOptionStrikeChart({
+                                symbol: trd.symbol,
+                                instrumentId: trd.instrumentId,
+                                currency: trd.currency,
+                                optionDetails: trd.optionDetails,
+                                referenceLtp: trd.exitPrice,
+                              });
+                            }}
+                            style={{
+                              fontSize: '9.5px',
+                              fontWeight: 600,
+                              padding: '1px 5px',
+                              borderRadius: '3px',
+                              border: '1px solid rgba(56, 189, 248, 0.3)',
+                              cursor: 'pointer',
+                              background:
+                                optMeta.optionTag === 'CE'
+                                  ? 'rgba(34, 197, 94, 0.16)'
+                                  : 'rgba(242, 54, 69, 0.16)',
+                              color: optMeta.optionTag === 'CE' ? '#22c55e' : '#f23645',
+                            }}
+                          >
+                            {trdCurrSym}{optMeta.strike.toLocaleString()} {optMeta.optionTag}
+                          </button>
+                        )}
+                        <span
+                          style={{
+                            fontSize: '9px',
+                            fontWeight: 600,
+                            padding: '1px 5px',
+                            borderRadius: '3px',
+                            background: 'rgba(255, 255, 255, 0.08)',
+                            color: '#94a3b8',
+                            border: '1px solid rgba(255, 255, 255, 0.15)',
+                          }}
+                        >
+                          {trd.instrumentId?.split(':')[0] || 'EXCHANGE'}
+                        </span>
                         <span style={{ fontSize: '10px', color: '#787b86' }}>({trd.reason})</span>
                       </div>
-                      <div style={{ fontWeight: 700, color: isProfitable ? '#22c55e' : '#f23645', fontSize: '12px' }}>
+                      <div style={{ fontWeight: 600, color: isProfitable ? '#22c55e' : '#f23645', fontSize: '12px' }}>
                         {isProfitable ? '+' : ''}
-                        {formatCurrency(trd.realizedPnl)}
+                        {formatCurrency(trd.realizedPnl, 2, trd.currency)}
                       </div>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: '#787b86' }}>
                       <span>
-                        {formatPrice(trd.entryPrice)} → {formatPrice(trd.exitPrice)} (Qty: {trd.qty})
+                        {trdCurrSym}{formatPrice(trd.entryPrice)} → {trdCurrSym}{formatPrice(trd.exitPrice)} (Qty: {trd.qty})
+                        {optMeta.expiryDateLabel ? ` · Exp: ${optMeta.expiryDateLabel}` : ''}
                       </span>
-                      <span>{new Date(trd.exitTimeMs).toLocaleTimeString()}</span>
+                      <span>{formatPaperTradeDateTime(trd.exitTimeMs)}</span>
                     </div>
                   </div>
                 );
@@ -956,7 +1253,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                       border: `1px solid ${isSelected ? '#2962ff' : '#363a45'}`,
                       borderRadius: '4px',
                       color: isSelected ? '#2962ff' : '#d1d4dc',
-                      fontWeight: isSelected ? 700 : 500,
+                      fontWeight: 600,
                       fontSize: '10.5px',
                       cursor: 'pointer',
                     }}
@@ -969,7 +1266,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
 
             <div style={{ marginBottom: 14 }}>
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                <span style={{ position: 'absolute', left: 8, color: '#787b86', fontWeight: 700 }}>$</span>
+                <span style={{ position: 'absolute', left: 8, color: '#787b86', fontWeight: 600 }}>$</span>
                 <input
                   type="number"
                   step="any"
@@ -985,7 +1282,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                     borderRadius: '4px',
                     color: '#f0f3fa',
                     fontSize: '13px',
-                    fontWeight: 700,
+                    fontWeight: 600,
                   }}
                 />
               </div>

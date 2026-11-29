@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import time
 from typing import Any
@@ -44,16 +45,25 @@ class WebSocketConnectionManager:
         )
 
     async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        if not self._active_connections:
+            return
         message = {
             "type": event_type,
             "seq": self.next_sequence(),
             "timestampMs": int(time.time() * 1000),
             "payload": payload,
         }
+        # Pre-serialize compact JSON once to avoid re-serializing across N connections
+        raw_message: str | None = None
         stale: list[WebSocket] = []
         for connection in self._active_connections:
             try:
-                await connection.send_json(message)
+                if hasattr(connection, "send_text"):
+                    if raw_message is None:
+                        raw_message = json.dumps(message, separators=(",", ":"))
+                    await connection.send_text(raw_message)
+                else:
+                    await connection.send_json(message)
             except Exception as exc:
                 log_event(
                     "websocket_error",

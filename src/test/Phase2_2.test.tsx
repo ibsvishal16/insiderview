@@ -632,8 +632,9 @@ describe('Phase 2.2 — Advanced Chart Types, Volume & Chart Settings Suite', ()
       expect(getCandlesSpy).toHaveBeenCalledTimes(1);
 
       // Open Settings Modal and switch to Scales and lines section
-      fireEvent.click(screen.getByTestId('toolbar-settings-button'));
-      expect(screen.getByTestId('chart-settings-modal')).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('titlebar-user-badge'));
+      fireEvent.click(screen.getByTestId('menu-chart-settings-btn'));
+      expect(await screen.findByTestId('chart-settings-modal')).toBeInTheDocument();
       fireEvent.click(screen.getByTestId('settings-nav-scales'));
 
       // Toggle Grid Visibility

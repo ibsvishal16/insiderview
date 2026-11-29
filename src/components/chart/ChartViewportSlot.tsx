@@ -7,6 +7,8 @@ export const ChartViewportSlot: React.FC = () => {
   const multiChartLayout = useAppStore((s) => s.multiChartLayout);
   const chartTabs = useAppStore((s) => s.chartTabs);
   const activeTabId = useAppStore((s) => s.activeTabId);
+  const appTheme = useAppStore((s) => s.appTheme);
+  const isDark = appTheme !== 'light';
   const setActiveChartTab = useAppStore((s) => s.setActiveChartTab);
   const setMultiChartLayout = useAppStore((s) => s.setMultiChartLayout);
 
@@ -20,45 +22,22 @@ export const ChartViewportSlot: React.FC = () => {
   const activeTabs = chartTabs.slice(0, slotCount);
 
   // Grid styling based on layout mode
-  const getGridStyle = (): React.CSSProperties => {
-    if (multiChartLayout === '2h') {
-      return {
-        display: 'grid',
-        gridTemplateColumns: '1fr 1fr',
-        gridTemplateRows: '1fr',
-        gap: '4px',
-        width: '100%',
-        height: '100%',
-        padding: '2px',
-        boxSizing: 'border-box',
-        background: '#0B0E14',
-      };
-    }
-    if (multiChartLayout === '2v') {
-      return {
-        display: 'grid',
-        gridTemplateColumns: '1fr',
-        gridTemplateRows: '1fr 1fr',
-        gap: '4px',
-        width: '100%',
-        height: '100%',
-        padding: '2px',
-        boxSizing: 'border-box',
-        background: '#0B0E14',
-      };
-    }
-    // 4x Quad Grid
-    return {
-      display: 'grid',
-      gridTemplateColumns: '1fr 1fr',
-      gridTemplateRows: '1fr 1fr',
-      gap: '4px',
-      width: '100%',
-      height: '100%',
-      padding: '2px',
-      boxSizing: 'border-box',
-      background: '#0B0E14',
-    };
+  const gridTrackMap: Record<'2h' | '2v' | '4x', { cols: string; rows: string }> = {
+    '2h': { cols: '1fr 1fr', rows: '1fr' },
+    '2v': { cols: '1fr', rows: '1fr 1fr' },
+    '4x': { cols: '1fr 1fr', rows: '1fr 1fr' },
+  };
+  const tracks = gridTrackMap[multiChartLayout];
+  const gridStyle: React.CSSProperties = {
+    display: 'grid',
+    gridTemplateColumns: tracks.cols,
+    gridTemplateRows: tracks.rows,
+    gap: '4px',
+    width: '100%',
+    height: '100%',
+    padding: '2px',
+    boxSizing: 'border-box',
+    background: isDark ? '#0B0E14' : 'var(--bg-canvas, #eef2f6)',
   };
 
   return (
@@ -72,7 +51,7 @@ export const ChartViewportSlot: React.FC = () => {
         minWidth: 0,
         minHeight: 0,
         boxSizing: 'border-box',
-        ...getGridStyle(),
+        ...gridStyle,
       }}
     >
       {activeTabs.map((tab, idx) => {
@@ -97,9 +76,13 @@ export const ChartViewportSlot: React.FC = () => {
               minHeight: 0,
               overflow: 'hidden',
               borderRadius: '4px',
-              border: isActive ? '2px solid #2962FF' : '1px solid rgba(255, 255, 255, 0.08)',
+              border: isActive
+                ? '2px solid var(--accent-primary, #2962FF)'
+                : isDark
+                  ? '1px solid rgba(255, 255, 255, 0.08)'
+                  : '1px solid var(--border-strong, #cbd5e1)',
               boxSizing: 'border-box',
-              background: '#0C0E14',
+              background: isDark ? '#0C0E14' : 'var(--bg-panel, #ffffff)',
             }}
           >
             {isActive ? (

@@ -125,7 +125,8 @@ describe('Renko Settings, Brick Colors & Default ATR 1*14', () => {
       expect(useAppStore.getState().isSettingsModalOpen).toBe(true);
     });
 
-    expect(screen.getByTestId('settings-section-renko')).toBeInTheDocument();
+    const renkoSection = await screen.findByTestId('settings-section-renko');
+    expect(renkoSection).toBeInTheDocument();
     expect(screen.getByTestId('setting-renko-bullish-color')).toBeInTheDocument();
     expect(screen.getByTestId('setting-renko-bearish-color')).toBeInTheDocument();
     expect(screen.getByTestId('setting-renko-method')).toHaveValue('ATR');

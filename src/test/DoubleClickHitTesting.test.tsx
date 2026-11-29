@@ -286,4 +286,103 @@ describe('CandlestickChartWorkspace Double-Click Interaction Routing', () => {
     } | undefined;
     expect(controller).toBeDefined();
   });
+
+  it('does not re-fetch 1D anchor candles when live ticks update candles state', async () => {
+    const prevInsiderview = window.insiderview;
+    (window as unknown as Record<string, unknown>).insiderview = {
+      candles: {
+        get: vi.fn().mockResolvedValue({
+          instrumentId: 'FYERS:STOCK:BAJFINANCE',
+          symbol: 'BAJFINANCE',
+          timeframe: '2h',
+          count: 1,
+          candles: [],
+          gaps: [],
+        }),
+      },
+    };
+
+    try {
+      const fetchSpy = vi.spyOn(backendClient, 'fetchCandles').mockImplementation(async (params) => ({
+        instrumentId: params.instrumentId || 'FYERS:STOCK:BAJFINANCE',
+        symbol: params.symbol,
+        timeframe: params.timeframe,
+        count: 1,
+        candles: [
+          {
+            symbol: params.symbol,
+            timeframe: params.timeframe,
+            openTimeMs: 1795600000000,
+            open: 1090,
+            high: 1100,
+            low: 1085,
+            close: 1097.85,
+            volume: 100,
+            isComplete: true,
+            source: 'TEST',
+            ingestedAt: '2026-11-26T00:00:00Z',
+          },
+        ],
+        gaps: [],
+      }));
+
+      useAppStore.setState({
+        selectedSymbol: 'BAJFINANCE',
+        selectedInstrumentId: 'FYERS:STOCK:BAJFINANCE',
+        activeTimeframe: '2h',
+        connectionState: 'CONNECTED',
+        chartSettings: { ...DEFAULT_CHART_SETTINGS, showPeriodSeparators: true },
+        candles: [
+          {
+            symbol: 'BAJFINANCE',
+            timeframe: '2h',
+            openTimeMs: 1795600000000,
+            open: 1090,
+            high: 1100,
+            low: 1085,
+            close: 1095,
+            volume: 100,
+            isComplete: false,
+            source: 'fyers_ws',
+            ingestedAt: '2026-11-26T00:00:00Z',
+          },
+        ],
+      });
+
+      render(<CandlestickChartWorkspace />);
+      await screen.findByTestId('lightweight-chart-container');
+      await waitFor(() => {
+        const calls1D = fetchSpy.mock.calls.filter(([p]) => p.timeframe === '1D');
+        expect(calls1D.length).toBe(1);
+      });
+
+      // Simulate 4 live WebSocket ticks updating candles in store
+      for (let i = 1; i <= 4; i++) {
+        useAppStore.setState({
+          candles: [
+            {
+              symbol: 'BAJFINANCE',
+              timeframe: '2h',
+              openTimeMs: 1795600000000,
+              open: 1090,
+              high: 1100 + i,
+              low: 1085,
+              close: 1095 + i,
+              volume: 100 + i * 10,
+              isComplete: false,
+              source: 'fyers_ws',
+              ingestedAt: '2026-11-26T00:00:00Z',
+            },
+          ],
+        });
+      }
+
+      await waitFor(() => {
+        const calls1D = fetchSpy.mock.calls.filter(([p]) => p.timeframe === '1D');
+        expect(calls1D.length).toBe(1);
+      });
+    } finally {
+      (window as unknown as Record<string, unknown>).insiderview = prevInsiderview;
+    }
+  });
 });

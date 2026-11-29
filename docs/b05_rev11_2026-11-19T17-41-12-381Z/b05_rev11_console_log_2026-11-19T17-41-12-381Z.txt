@@ -1,0 +1,141 @@
+[2026-11-19T17:41:12.638Z] Persistent Native Process Sampler started successfully.
+[2026-11-19T17:41:12.638Z] Spawning native Electron binary...
+[2026-11-19T17:41:12.645Z] Electron Main spawned with PID: 26572
+[2026-11-19T17:41:12.645Z] Connecting to CDP at http://127.0.0.1:9225/json...
+[2026-11-19T17:41:13.301Z] Connected to CDP page: Insiderview Desktop
+[2026-11-19T17:41:13.318Z] Discovered Initial Process Tree: PIDs [26572, 11948, 12456, 14568, 15704, 20948, 22568]
+[2026-11-19T17:41:13.318Z] Waiting for React application and window.__APP_STORE__ hydration...
+[2026-11-19T17:41:13.321Z] Application State: authState=CHECKING, authScreenVisible=true, workspaceVisible=false
+[2026-11-19T17:41:13.321Z] Auth screen active. Initiating deterministic registration workflow...
+[2026-11-19T17:41:13.322Z] Switching to registration tab...
+[2026-11-19T17:41:13.330Z] Waiting for backend connection state (CONNECTED)...
+[2026-11-19T17:41:14.148Z] Backend connection verified (CONNECTED).
+[2026-11-19T17:41:14.148Z] Populating valid benchmark credentials into registration form...
+[2026-11-19T17:41:14.159Z] Registration form submitted. Waiting for authentication and route transition...
+[2026-11-19T17:41:14.570Z] Transient backend initialization message (Internal server error). Waiting for backend stabilization and retrying submit...
+[2026-11-19T17:41:16.596Z] Account already exists notice (An account with this email address already exists.). Switching to sign-in tab...
+[2026-11-19T17:41:17.834Z] Authentication confirmed: userId=a63e0fa6-be09-4ad0-baf7-b883ecc050c8
+[2026-11-19T17:41:17.834Z] Waiting for workspace DOM (.workspace-body) to mount...
+[2026-11-19T17:41:17.835Z] Workspace DOM mounted successfully.
+[2026-11-19T17:41:17.836Z] Verifying isolated benchmark database sandbox...
+[2026-11-19T17:41:17.845Z] Isolated benchmark database verified: C:\Users\ibsvi\AppData\Local\Temp\b05-bench-1795110072382-3p808w\data\market.sqlite3
+[2026-11-19T17:41:17.846Z] Configuring workspace store for Level-2 OrderBook...
+[2026-11-19T17:41:17.869Z] Verifying OrderBookPanel DOM mounting, bounding geometry, and visibility...
+[2026-11-19T17:41:17.870Z] OrderBook Mount Status: {"mounted":true,"visible":true,"hasGeometry":true,"ancestorCheckPassed":true,"dockCollapsed":"false","selectedInstrumentId":"COINDCX:SPOT:BTCUSDT","rightDockTab":"orderbook","authState":"AUTHENTICATED"}
+[2026-11-19T17:41:17.871Z] Verifying active Level-2 OrderBook subscription and pre-stream event delivery...
+[2026-11-19T17:41:18.087Z] OrderBookPanel is verified MOUNTED, VISIBLE, GEOMETRICALLY ACTIVE, and SUBSCRIBED. Pre-stream UI mount gate PASSED.
+[2026-11-19T17:41:18.088Z] 
+================================================================
+[2026-11-19T17:41:18.088Z]  EXECUTING PREFLIGHT READINESS GATES (BENCH-003I-B GATES 01 - 08)
+[2026-11-19T17:41:18.088Z] ================================================================
+[2026-11-19T17:41:18.088Z] [GATE 08] Testing Native Win32 Sampler ping...
+[2026-11-19T17:41:18.088Z] [GATE 08 PASSED] Native Sampler healthy (latency: 0.33ms).
+[2026-11-19T17:41:18.088Z] [GATE 01] Verifying Host Power connection...
+[2026-11-19T17:41:18.089Z] [GATE 01 PASSED] Host AC power verified (Battery = 100%).
+[2026-11-19T17:41:18.089Z] [GATE 03] Verifying CPU Performance Limit...
+[2026-11-19T17:41:18.089Z] [GATE 03 PASSED] CPU Performance Limit verified at 100%.
+[2026-11-19T17:41:18.090Z] [GATE 02] Verifying Host Settle...
+[2026-11-19T17:41:18.090Z] [GATE 02 PASSED] Host background settle verified.
+[2026-11-19T17:41:18.090Z] [GATE 04] Verifying Process Isolation...
+[2026-11-19T17:41:18.090Z] [GATE 04 PASSED] Process isolation verified (Main PID = 26572).
+[2026-11-19T17:41:18.090Z] [GATE 07] Verifying Auth & Workspace State...
+[2026-11-19T17:41:18.091Z] [GATE 07 PASSED] Workspace authenticated and unobstructed.
+[2026-11-19T17:41:18.092Z] [GATE 06] Verifying Candlestick Chart visibility...
+[2026-11-19T17:41:18.093Z] [GATE 06 PASSED] Candlestick chart mounted and visible (906x622px).
+[2026-11-19T17:41:18.093Z] [GATE 05] Verifying OrderBook Market Depth (50+50) & OPT-02 Virtualization...
+[2026-11-19T17:41:18.095Z] [GATE 05 PASSED] OrderBook Virtualization Verified Active: Full Depth (50 Bids + 50 Asks = 100) available in state/pipeline; Mounted DOM Rows = 2 (Observational; Virtualized; Visible ≈ 22).
+[2026-11-19T17:41:18.095Z] [PREFLIGHT SUMMARY] ALL 8 PREFLIGHT READINESS GATES PASSED CLEANLY.
+
+[2026-11-19T17:41:18.095Z] Starting background chart live ticks replay (BTCUSDT 15m)...
+[2026-11-19T17:41:18.096Z] Hooking Chromium hardware requestAnimationFrame timing accumulator...
+[2026-11-19T17:41:18.097Z] Injecting decoupled 25 Hz drift-compensated OrderBook streaming harness into browser context...
+[2026-11-19T17:41:18.098Z] 
+================================================================
+[2026-11-19T17:41:18.098Z]  PHASE 2: CONTROLLED 10.0-SECOND WARM-UP (SEQUESTERED FROM SCORING)
+[2026-11-19T17:41:18.098Z] ================================================================
+[2026-11-19T17:41:18.098Z] Injecting 10.0s warm-up stream (25 Hz, 250 events) to allow V8 JIT & WebGL compile...
+[2026-11-19T17:41:28.251Z] [WARMUP COMPLETE] Dispatched: 250 events in 10000.1ms. Warm-up is strictly excluded from official acceptance window.
+[2026-11-19T17:41:28.261Z] 
+================================================================
+[2026-11-19T17:41:28.262Z]  PHASE 3: OFFICIAL 60.0-SECOND MEASURED ACCEPTANCE BENCHMARK
+[2026-11-19T17:41:28.262Z] ================================================================
+[2026-11-19T17:41:28.262Z] [STREAMING] Launching decoupled 50x50 Level-2 OrderBook stream at 25 Hz for 60 seconds (Target: exactly 1,500 events)...
+[2026-11-19T17:41:30.276Z] [PROCESS LIFECYCLE] PID 11948 (conhost.exe) created before benchmark start (2026-11-19T17:41:12.957Z < 2026-11-19T17:41:28.262Z). Baseline initialCpuSec = 0.00s.
+[2026-11-19T17:41:30.276Z] [PROCESS LIFECYCLE] PID 12456 (electron.exe) created before benchmark start (2026-11-19T17:41:12.869Z < 2026-11-19T17:41:28.262Z). Baseline initialCpuSec = 1.81s.
+[2026-11-19T17:41:30.276Z] [PROCESS LIFECYCLE] PID 14568 (electron.exe) created before benchmark start (2026-11-19T17:41:12.937Z < 2026-11-19T17:41:28.262Z). Baseline initialCpuSec = 3.23s.
+[2026-11-19T17:41:30.277Z] [PROCESS LIFECYCLE] PID 15704 (python.exe) created before benchmark start (2026-11-19T17:41:12.947Z < 2026-11-19T17:41:28.262Z). Baseline initialCpuSec = 0.03s.
+[2026-11-19T17:41:30.277Z] [PROCESS LIFECYCLE] PID 20948 (python.exe) created before benchmark start (2026-11-19T17:41:12.973Z < 2026-11-19T17:41:28.262Z). Baseline initialCpuSec = 2.31s.
+[2026-11-19T17:41:30.277Z] [PROCESS LIFECYCLE] PID 22568 (electron.exe) created before benchmark start (2026-11-19T17:41:12.903Z < 2026-11-19T17:41:28.262Z). Baseline initialCpuSec = 0.08s.
+[2026-11-19T17:41:30.277Z] [PROCESS LIFECYCLE] PID 26572 (electron.exe) created before benchmark start (2026-11-19T17:41:12.656Z < 2026-11-19T17:41:28.262Z). Baseline initialCpuSec = 1.20s.
+[2026-11-19T17:41:30.279Z] [2.01s] Dispatched=51 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=599.77 MB, Tree CPU=0% (Norm: 0%)
+[2026-11-19T17:41:32.273Z] [4.01s] Dispatched=101 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=599.77 MB, Tree CPU=33.66% (Norm: 2.1%)
+[2026-11-19T17:41:34.277Z] [6.01s] Dispatched=151 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=599.77 MB, Tree CPU=40.55% (Norm: 2.53%)
+[2026-11-19T17:41:36.276Z] [8.01s] Dispatched=201 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=600.57 MB, Tree CPU=40.64% (Norm: 2.54%)
+[2026-11-19T17:41:38.279Z] [10.01s] Dispatched=251 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=600.57 MB, Tree CPU=27.3% (Norm: 1.71%)
+[2026-11-19T17:41:40.279Z] [12.01s] Dispatched=301 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=600.57 MB, Tree CPU=23.42% (Norm: 1.46%)
+[2026-11-19T17:41:42.278Z] [14.01s] Dispatched=351 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=600.57 MB, Tree CPU=32.05% (Norm: 2%)
+[2026-11-19T17:41:44.278Z] [16.01s] Dispatched=401 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=600.57 MB, Tree CPU=57.86% (Norm: 3.62%)
+[2026-11-19T17:41:46.275Z] [18.01s] Dispatched=451 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=600.57 MB, Tree CPU=43.01% (Norm: 2.69%)
+[2026-11-19T17:41:48.286Z] [20.02s] Dispatched=501 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=600.57 MB, Tree CPU=28.74% (Norm: 1.8%)
+[2026-11-19T17:41:50.282Z] [22.02s] Dispatched=551 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=601.39 MB, Tree CPU=28.97% (Norm: 1.81%)
+[2026-11-19T17:41:52.279Z] [24.01s] Dispatched=601 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=601.39 MB, Tree CPU=46.97% (Norm: 2.94%)
+[2026-11-19T17:41:54.289Z] [26.02s] Dispatched=651 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=601.39 MB, Tree CPU=48.95% (Norm: 3.06%)
+[2026-11-19T17:41:56.289Z] [28.02s] Dispatched=701 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=619 MB, Tree CPU=117.19% (Norm: 7.32%)
+[2026-11-19T17:41:58.287Z] [30.02s] Dispatched=751 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=625.78 MB, Tree CPU=21.12% (Norm: 1.32%)
+[2026-11-19T17:42:00.286Z] [32.02s] Dispatched=801 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=639.66 MB, Tree CPU=89.85% (Norm: 5.62%)
+[2026-11-19T17:42:02.288Z] [34.02s] Dispatched=851 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=84.33% (Norm: 5.27%)
+[2026-11-19T17:42:04.298Z] [36.01s] Dispatched=901 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=43.16% (Norm: 2.7%)
+[2026-11-19T17:42:06.287Z] [38.02s] Dispatched=951 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=31.14% (Norm: 1.95%)
+[2026-11-19T17:42:08.285Z] [40.02s] Dispatched=1001 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=63.31% (Norm: 3.96%)
+[2026-11-19T17:42:10.336Z] [42.02s] Dispatched=1051 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=85.12% (Norm: 5.32%)
+[2026-11-19T17:42:12.279Z] [44.01s] Dispatched=1101 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=69% (Norm: 4.31%)
+[2026-11-19T17:42:14.290Z] [46.01s] Dispatched=1151 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=22.52% (Norm: 1.41%)
+[2026-11-19T17:42:16.294Z] [48.02s] Dispatched=1201 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=35.88% (Norm: 2.24%)
+[2026-11-19T17:42:18.301Z] [50.02s] Dispatched=1251 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=48.27% (Norm: 3.02%)
+[2026-11-19T17:42:20.288Z] [52.01s] Dispatched=1301 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=29.08% (Norm: 1.82%)
+[2026-11-19T17:42:22.319Z] [54.01s] Dispatched=1351 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=63.29% (Norm: 3.96%)
+[2026-11-19T17:42:24.288Z] [56.01s] Dispatched=1401 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=30.49% (Norm: 1.91%)
+[2026-11-19T17:42:26.302Z] [58.02s] Dispatched=1451 | Rendered Asks=15, Bids=15 | Status=LIVE | PIDs=7 (HEALTHY) | Peak WS RAM=649.74 MB, Tree CPU=27.22% (Norm: 1.7%)
+[2026-11-19T17:42:28.373Z] 
+Retrieving complete raw benchmark telemetry from browser context...
+[2026-11-19T17:42:28.386Z] 
+================================================================
+[2026-11-19T17:42:28.387Z]  B05 PRODUCTION ORDER BOOK BENCHMARK RESULTS (REV 6)
+[2026-11-19T17:42:28.387Z] ================================================================
+[2026-11-19T17:42:28.387Z] Total Events Attempted:         1500
+[2026-11-19T17:42:28.387Z] Total Events Dispatched:        1500
+[2026-11-19T17:42:28.387Z] Active Stream Duration:         60004.8 ms
+[2026-11-19T17:42:28.387Z] First-to-Last Dispatch Span:    59960.4 ms
+[2026-11-19T17:42:28.387Z] Achieved Effective Rate:        25 Hz (Target: 25 Hz)
+[2026-11-19T17:42:28.387Z] Missed Scheduling Slots:        73 (Target: <= 35)
+[2026-11-19T17:42:28.388Z] Max Consecutive Misses:         11 (Target: <= 2)
+[2026-11-19T17:42:28.388Z] Longest Dispatch Gap:           106.5 ms (Target: <= 100 ms)
+[2026-11-19T17:42:28.388Z] Jitter p50 / p95 / p99 / Max:   1.1 / 19.1 / 85.4 / 207.2 ms
+[2026-11-19T17:42:28.388Z] UI Event-to-rAF Latency p95:    8.6 ms (Budget: <= 12.0 ms)
+[2026-11-19T17:42:28.388Z] Active Chart Rendering FPS:     118.65 FPS (1% Low: 40.16064257029051 FPS)
+[2026-11-19T17:42:28.388Z] Peak Sampled WS RAM:            649.74 MB (Budget: <= 1100 MB)
+[2026-11-19T17:42:28.389Z] 
+================================================================
+[2026-11-19T17:42:28.390Z]  EXECUTING POST-STREAM INTEGRATION SCENARIOS A–H
+[2026-11-19T17:42:28.390Z] ================================================================
+[2026-11-19T17:42:28.391Z] [SCENARIO A RESULT] Baseline Stream Synchronization: -> PASS
+[2026-11-19T17:42:28.391Z] [SCENARIO B] Injecting out-of-order delta (seq = 999 < 1000)...
+[2026-11-19T17:42:28.762Z] [SCENARIO B RESULT] Out-of-Order Rejection: Ladder Bid Price=64999.64 (Row=64999.640.50000.5000) -> PASS
+[2026-11-19T17:42:28.762Z] [SCENARIO C] Injecting sequence gap update (seq = 99999)...
+[2026-11-19T17:42:29.122Z] [SCENARIO C RESULT] Sequence Gap Detection: Status=STALE -> PASS
+[2026-11-19T17:42:29.122Z] [SCENARIO D] Testing 3.0s feed silence inactivity watchdog...
+[2026-11-19T17:42:32.533Z] [SCENARIO D DIAGNOSTIC] Watchdog state: {"lastWs":1795110148765,"now":1795110152471,"diff":3706,"orderbookStatus":"STALE","targetId":"COINDCX:SPOT:BTCUSDT","targetSymbol":"BTCUSDT"}
+[2026-11-19T17:42:32.534Z] [SCENARIO D EVENTS] Events recorded: []
+[2026-11-19T17:42:32.534Z] [SCENARIO D RESULT] Inactivity Watchdog: Status=STALE, Elapsed=3706ms -> PASS
+[2026-11-19T17:42:32.535Z] [SCENARIO E] Injecting valid recovery snapshot at new price (68000.0 / 68001.0)...
+[2026-11-19T17:42:32.889Z] [SCENARIO E RESULT] Recovery Snapshot: Badge=LIVE, Bid=68000.005.00005.0000 -> PASS
+[2026-11-19T17:42:32.890Z] [SCENARIO F] Injecting subsequent valid deltas (seq = 100001, 100002)...
+[2026-11-19T17:42:33.253Z] [SCENARIO F RESULT] Subsequent Deltas: Badge=LIVE, Bid=68000.506.00006.0000 -> PASS
+[2026-11-19T17:42:33.253Z] [SCENARIO G] Injecting crossed recovery snapshot (bestBid = 68500 >= bestAsk = 68000)...
+[2026-11-19T17:42:33.622Z] [SCENARIO G RESULT] Crossed Book Rejection: Status=STALE -> PASS
+[2026-11-19T17:42:33.622Z] [SCENARIO H] Testing client stream interruption and snapshot recovery...
+[2026-11-19T17:42:34.345Z] [SCENARIO H RESULT] Disconnect / Recovery: Badge=LIVE, Bid=68100.0010.000010.0000 -> PASS
+[2026-11-19T17:42:34.366Z] Fresh Rev11 telemetry dumped to: E:\Insiderview-Desktop\docs\b05_rev11_2026-11-19T17-41-12-381Z\b05_rev11_telemetry_2026-11-19T17-41-12-381Z.json
+[2026-11-19T17:42:34.366Z] Rev11 artifacts written to directory: E:\Insiderview-Desktop\docs\b05_rev11_2026-11-19T17-41-12-381Z
+[2026-11-19T17:42:34.368Z] Electron binary and native sampler terminated cleanly.
+[2026-11-19T17:42:34.469Z] [WARN] Could not remove sandbox dir: EPERM, Permission denied: 'C:\Users\ibsvi\AppData\Local\Temp\b05-bench-1795110072382-3p808w'

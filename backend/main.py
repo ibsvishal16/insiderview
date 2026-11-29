@@ -38,13 +38,16 @@ def main() -> None:
         parent_pid=args.parent_pid,
     )
     app = create_app(settings)
-    uvicorn.run(
+    config = uvicorn.Config(
         app,
         host="127.0.0.1",
         port=args.port,
         log_level="warning",
         access_log=False,
     )
+    server = uvicorn.Server(config)
+    app.state.uvicorn_server = server
+    server.run()
 
 
 if __name__ == "__main__":

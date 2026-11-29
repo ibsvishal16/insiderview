@@ -145,8 +145,9 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
     }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
 
     if (!candles || candles.length === 0) {
       onBoundsCalculated?.([]);
@@ -325,7 +326,7 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
         const yPoc = controller.priceToCoordinate(res.pocPrice);
         if (yPoc !== null && yPoc >= 0 && yPoc <= h) {
           ctx.save();
-          ctx.strokeStyle = settings.pocColor || '#131722';
+          ctx.strokeStyle = settings.pocColor || '#FACC15';
           ctx.lineWidth = 1.5;
           if (settings.pocLineStyle === 'dashed') ctx.setLineDash([4, 4]);
           else if (settings.pocLineStyle === 'dotted') ctx.setLineDash([2, 2]);

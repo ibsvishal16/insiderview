@@ -293,6 +293,11 @@ export function computeDeltaProfileFromFootprintCandles(
 
   // B. Process Range Candlesticks (For Forex 1m estimation, 1m intrabar mode, or un-cached bars)
   if (hasRangeCandles) {
+    // Reusable Float64Array buffers to eliminate GC allocations per candle in hot path (Zero-GC optimization)
+    const MAX_LEVEL_SLOTS = 256;
+    const reusableLevelPrices = new Float64Array(MAX_LEVEL_SLOTS);
+    const reusableLevelWeights = new Float64Array(MAX_LEVEL_SLOTS);
+
     for (const c of effectiveRangeCandles) {
       // If this candle was already covered by real executed footprint clusters, do not double count
       if (coveredCandleOpenMs.has(c.openTimeMs)) continue;
@@ -338,26 +343,27 @@ export function computeDeltaProfileFromFootprintCandles(
       const bodyMin = Math.min(cOpen, cClose);
       const bodyMax = Math.max(cOpen, cClose);
 
-      // Distribute volume with 2.0x weight inside body, 1.0x on wicks
-      const levelPrices: number[] = [];
-      const levelWeights: number[] = [];
+      // Distribute volume with 2.0x weight inside body, 1.0x on wicks (zero-GC buffer)
+      let levelCount = 0;
       let sumW = 0;
 
       let p = Math.floor(cLow / step) * step;
-      while (p <= cHigh + step * 0.001) {
+      while (p <= cHigh + step * 0.001 && levelCount < MAX_LEVEL_SLOTS) {
         if (p >= cLow - step * 0.001) {
           const w = (p >= bodyMin - step * 0.001 && p <= bodyMax + step * 0.001) ? 2.0 : 1.0;
-          levelPrices.push(p);
-          levelWeights.push(w);
+          reusableLevelPrices[levelCount] = p;
+          reusableLevelWeights[levelCount] = w;
           sumW += w;
+          levelCount++;
         }
         p += step;
       }
 
-      if (sumW === 0 || levelPrices.length === 0) {
-        levelPrices.push(cClose);
-        levelWeights.push(1.0);
+      if (sumW === 0 || levelCount === 0) {
+        reusableLevelPrices[0] = cClose;
+        reusableLevelWeights[0] = 1.0;
         sumW = 1.0;
+        levelCount = 1;
       }
 
       // Institutional buy/sell pressure ratio
@@ -365,9 +371,9 @@ export function computeDeltaProfileFromFootprintCandles(
       const closePos = ((cClose - cLow) / span) * 2.0 - 1.0;
       const buyFraction = Math.max(0.05, Math.min(0.95, 0.5 + 0.35 * bodyRatio + 0.15 * closePos));
 
-      for (let i = 0; i < levelPrices.length; i++) {
-        const lvlP = levelPrices[i];
-        const lvlVol = cVol * (levelWeights[i] / sumW);
+      for (let i = 0; i < levelCount; i++) {
+        const lvlP = reusableLevelPrices[i];
+        const lvlVol = cVol * (reusableLevelWeights[i] / sumW);
         const lvlAsk = lvlVol * buyFraction;
         const lvlBid = lvlVol * (1.0 - buyFraction);
 

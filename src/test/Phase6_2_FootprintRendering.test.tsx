@@ -650,6 +650,24 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
       },
     };
 
+    act(() => {
+      useAppStore.getState().setAuthenticatedSession({
+        authenticated: true,
+        user: {
+          id: 'user-fp',
+          fullName: 'Footprint Tester',
+          email: 'fp@insiderview.local',
+          termsAcceptedAt: '2026-11-10T18:00:00Z',
+          termsVersion: '1.0',
+          isActive: true,
+          createdAt: '2026-11-10T18:00:00Z',
+          updatedAt: '2026-11-10T18:00:00Z',
+          lastLoginAt: '2026-11-10T18:00:00Z',
+          version: 1,
+        },
+      });
+    });
+
     const { unmount } = render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('chart-drawings-svg')).toBeInTheDocument();
@@ -825,14 +843,17 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
       expect(screen.getByTestId('footprint-availability-badge')).toHaveTextContent('PARTIAL · GAP');
     });
 
-    // Switch timeframe to 15m -> shows empty live-wait state honestly (never fabricated!)
+    // Switch timeframe to 15m -> shows empty live-wait state in badge and moves detail into Info popover (no bottom-left banner)
     act(() => {
       useAppStore.getState().setActiveTimeframe('15m');
     });
     await waitFor(() => {
       expect(screen.getByTestId('footprint-availability-badge')).toHaveTextContent('LIVE WAIT (NO HIST)');
-      expect(screen.getByTestId('footprint-empty-banner')).toBeInTheDocument();
+      expect(screen.queryByTestId('footprint-empty-banner')).not.toBeInTheDocument();
     });
+    fireEvent.click(screen.getByTestId('footprint-info-btn'));
+    expect(screen.getByTestId('footprint-info-popover')).toBeInTheDocument();
+    expect(screen.getByTestId('footprint-info-detail-message')).toBeInTheDocument();
 
     // Switch to Forex -> shows FOREX · UNAVAILABLE honestly
     act(() => {
@@ -1018,7 +1039,14 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         onToggleFootprintOff={vi.fn()}
       />,
     );
-    expect(screen.getByText('ESTIMATED · 1m OHLCV')).toBeTruthy();
+    expect(screen.getByTestId('footprint-availability-badge')).toHaveTextContent('Footprint (Intrabar)');
+    expect(screen.queryByTestId('footprint-empty-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('footprint-controls-btn')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('footprint-info-btn'));
+    expect(screen.getByTestId('footprint-info-popover')).toBeInTheDocument();
+    expect(screen.getByTestId('footprint-info-status-tag')).toHaveTextContent('ESTIMATED · 1m OHLCV');
+    expect(screen.getByTestId('footprint-info-metrics')).toBeInTheDocument();
 
     const gapEstCandle: FootprintCandle = {
       ...completeEstCandle,
@@ -1055,8 +1083,90 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         onToggleFootprintOff={vi.fn()}
       />,
     );
-    expect(screen.getByText('ESTIMATED · GAP_DETECTED')).toBeTruthy();
+    expect(screen.getByTestId('footprint-availability-badge')).toHaveTextContent('Footprint (Intrabar)');
+    expect(screen.getByTestId('footprint-info-status-tag')).toHaveTextContent('ESTIMATED · GAP_DETECTED');
+    expect(screen.getByTestId('footprint-info-metrics')).toHaveTextContent('52/60');
 
     unmount();
   }, 25000);
+
+  it('clears the full physical canvas backing buffer at fractional DPR and clips cleanly inside plot borders', () => {
+    const prevDpr = window.devicePixelRatio;
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 1.25 });
+    const getCtxOrig = HTMLCanvasElement.prototype.getContext;
+    const clearCalls: Array<{ w: number; h: number }> = [];
+    const rectCalls: Array<{ w: number; h: number }> = [];
+    const setTransformCalls: number[][] = [];
+    let clipCalled = false;
+
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, contextId: string) {
+      const base = (getCtxOrig.call(this, contextId as any) || {}) as Record<string, any>;
+      return {
+        ...base,
+        canvas: this,
+        setTransform: (...args: number[]) => setTransformCalls.push(args),
+        clearRect: (_x: number, _y: number, cw: number, ch: number) => clearCalls.push({ w: cw, h: ch }),
+        rect: (_x: number, _y: number, rw: number, rh: number) => rectCalls.push({ w: rw, h: rh }),
+        clip: () => {
+          clipCalled = true;
+        },
+      } as any;
+    };
+
+    try {
+      const mockCtrlRef = {
+        current: {
+          getIsDisposed: () => false,
+          getBarSpacing: () => 24,
+          getValidCandles: () => [],
+          getPriceCoordinateMapper: () => null,
+          priceToCoordinate: () => 100,
+          timeToCoordinate: () => 100,
+          subscribeVisibleRangeChange: () => () => {},
+        } as any,
+      };
+
+      const { unmount } = render(
+        <FootprintCanvasOverlay
+          controllerRef={mockCtrlRef}
+          plotBounds={{ left: 0, top: 0, width: 971.6, height: 496.8 }}
+          active
+          innerCandle
+          instrument={CATALOG[0]}
+          selectedSymbol="BTCUSDT"
+          timeframe="1D"
+          settings={DEFAULT_FOOTPRINT_SETTINGS}
+          appTheme="dark"
+          availabilityState={{
+            kind: 'READY',
+            hasData: false,
+            historicalAvailable: true,
+            message: 'ok',
+          }}
+          loading={false}
+          error={null}
+          summaryCandle={null}
+          onUpdateSettings={vi.fn()}
+          onResetSettings={vi.fn()}
+          onToggleFootprintOff={vi.fn()}
+        />,
+      );
+
+      const canvas = screen.getByTestId('footprint-canvas-overlay') as HTMLCanvasElement;
+      expect(canvas.style.width).toBe('971px');
+      expect(canvas.style.height).toBe('496px');
+      // 971 * 1.25 = 1213.75 -> rounded to 1214; clearRect must receive 1214 (full canvas.width), not 971!
+      expect(canvas.width).toBe(1214);
+      expect(canvas.height).toBe(620);
+      expect(setTransformCalls[0]).toEqual([1, 0, 0, 1, 0, 0]);
+      expect(clearCalls[0]).toEqual({ w: 1214, h: 620 });
+      expect(clipCalled).toBe(true);
+      expect(rectCalls).toContainEqual({ w: 970, h: 495 });
+
+      unmount();
+    } finally {
+      HTMLCanvasElement.prototype.getContext = getCtxOrig;
+      Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: prevDpr });
+    }
+  });
 });

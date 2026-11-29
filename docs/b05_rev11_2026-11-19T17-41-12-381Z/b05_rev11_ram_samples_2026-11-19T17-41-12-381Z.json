@@ -1,0 +1,179 @@
+{
+  "peakWorkingSetMB": 649.74,
+  "timelineSnapshots": [
+    {
+      "timeMs": 1795110090275,
+      "elapsedSec": 2,
+      "totalWsMB": 599.77,
+      "totalPbMB": 420.77
+    },
+    {
+      "timeMs": 1795110092271,
+      "elapsedSec": 4,
+      "totalWsMB": 598.56,
+      "totalPbMB": 418.73
+    },
+    {
+      "timeMs": 1795110094275,
+      "elapsedSec": 6,
+      "totalWsMB": 599.51,
+      "totalPbMB": 420.19
+    },
+    {
+      "timeMs": 1795110096274,
+      "elapsedSec": 8,
+      "totalWsMB": 600.57,
+      "totalPbMB": 419.9
+    },
+    {
+      "timeMs": 1795110098277,
+      "elapsedSec": 10,
+      "totalWsMB": 599.91,
+      "totalPbMB": 419.77
+    },
+    {
+      "timeMs": 1795110100278,
+      "elapsedSec": 12,
+      "totalWsMB": 596.37,
+      "totalPbMB": 416.14
+    },
+    {
+      "timeMs": 1795110102277,
+      "elapsedSec": 14,
+      "totalWsMB": 597.43,
+      "totalPbMB": 417.13
+    },
+    {
+      "timeMs": 1795110104275,
+      "elapsedSec": 16,
+      "totalWsMB": 597.45,
+      "totalPbMB": 416.95
+    },
+    {
+      "timeMs": 1795110106273,
+      "elapsedSec": 18,
+      "totalWsMB": 599.36,
+      "totalPbMB": 417.95
+    },
+    {
+      "timeMs": 1795110108284,
+      "elapsedSec": 20,
+      "totalWsMB": 600,
+      "totalPbMB": 418.56
+    },
+    {
+      "timeMs": 1795110110280,
+      "elapsedSec": 22,
+      "totalWsMB": 601.39,
+      "totalPbMB": 420
+    },
+    {
+      "timeMs": 1795110112276,
+      "elapsedSec": 24,
+      "totalWsMB": 600.66,
+      "totalPbMB": 418.99
+    },
+    {
+      "timeMs": 1795110114287,
+      "elapsedSec": 26,
+      "totalWsMB": 600.41,
+      "totalPbMB": 418.25
+    },
+    {
+      "timeMs": 1795110116287,
+      "elapsedSec": 28,
+      "totalWsMB": 619,
+      "totalPbMB": 451.57
+    },
+    {
+      "timeMs": 1795110118285,
+      "elapsedSec": 30,
+      "totalWsMB": 625.78,
+      "totalPbMB": 452.7
+    },
+    {
+      "timeMs": 1795110120285,
+      "elapsedSec": 32,
+      "totalWsMB": 639.66,
+      "totalPbMB": 456.86
+    },
+    {
+      "timeMs": 1795110122286,
+      "elapsedSec": 34,
+      "totalWsMB": 649.74,
+      "totalPbMB": 466.57
+    },
+    {
+      "timeMs": 1795110124277,
+      "elapsedSec": 36,
+      "totalWsMB": 648.59,
+      "totalPbMB": 464.61
+    },
+    {
+      "timeMs": 1795110126284,
+      "elapsedSec": 38,
+      "totalWsMB": 647.73,
+      "totalPbMB": 463.78
+    },
+    {
+      "timeMs": 1795110128283,
+      "elapsedSec": 40,
+      "totalWsMB": 648.05,
+      "totalPbMB": 463.86
+    },
+    {
+      "timeMs": 1795110130284,
+      "elapsedSec": 42,
+      "totalWsMB": 649.49,
+      "totalPbMB": 464.92
+    },
+    {
+      "timeMs": 1795110132277,
+      "elapsedSec": 44,
+      "totalWsMB": 649.2,
+      "totalPbMB": 464.44
+    },
+    {
+      "timeMs": 1795110134289,
+      "elapsedSec": 46,
+      "totalWsMB": 641.89,
+      "totalPbMB": 457.83
+    },
+    {
+      "timeMs": 1795110136292,
+      "elapsedSec": 48,
+      "totalWsMB": 640.56,
+      "totalPbMB": 456.2
+    },
+    {
+      "timeMs": 1795110138299,
+      "elapsedSec": 50,
+      "totalWsMB": 639.65,
+      "totalPbMB": 455.72
+    },
+    {
+      "timeMs": 1795110140287,
+      "elapsedSec": 52,
+      "totalWsMB": 640.33,
+      "totalPbMB": 456.19
+    },
+    {
+      "timeMs": 1795110142287,
+      "elapsedSec": 54,
+      "totalWsMB": 641.19,
+      "totalPbMB": 457
+    },
+    {
+      "timeMs": 1795110144286,
+      "elapsedSec": 56,
+      "totalWsMB": 641.44,
+      "totalPbMB": 457.22
+    },
+    {
+      "timeMs": 1795110146295,
+      "elapsedSec": 58,
+      "totalWsMB": 639.45,
+      "totalPbMB": 455.23
+    }
+  ]
+}
