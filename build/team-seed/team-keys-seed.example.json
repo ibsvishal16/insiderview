@@ -1,0 +1,23 @@
+{
+  "_comment": "Copy this file to build/team-seed/team-keys-seed.json (git-ignored) and fill your team test keys BEFORE running electron-builder. Never commit real keys to Git.",
+  "exness": {
+    "apiKey": "",
+    "apiSecret": "",
+    "accountId": "",
+    "environment": "demo",
+    "symbolSuffix": "m",
+    "restBaseUrl": "",
+    "wsUrl": "",
+    "enabled": true
+  },
+  "fyers": {
+    "appId": "",
+    "secretKey": "",
+    "redirectUri": "http://127.0.0.1:64359/fyers/callback",
+    "clientId": "",
+    "pin": "",
+    "totpKey": "",
+    "accessToken": "",
+    "enabled": true
+  }
+}

@@ -676,6 +676,13 @@ class BinanceWebSocketAdapter:
         self._connection_generation: int = 0
         self._confirmed_streams: set[str] = set()
         self._pending_ack_subscriptions: dict[int, list[str]] = {}
+        self._depth_cb_accepts_recv_ms: bool | None = None
+        if self.on_depth_callback is not None:
+            try:
+                import inspect
+                self._depth_cb_accepts_recv_ms = len(inspect.signature(self.on_depth_callback).parameters) >= 6
+            except Exception:
+                self._depth_cb_accepts_recv_ms = False
 
         self._subscription_scheduler = SubscriptionScheduler(
             config=SubscriptionSchedulerConfig(
@@ -918,8 +925,16 @@ class BinanceWebSocketAdapter:
             await self._send_unsubscribe(self._streams_for_sub(sub))
 
     async def _dispatch_raw_frame(self, payload: str) -> None:
-        if self._ws is not None and not getattr(self._ws, "closed", False):
-            await self._ws.send(payload)
+        ws = self._ws
+        if ws is None:
+            return
+        state = getattr(ws, "state", None)
+        if state is not None and getattr(state, "name", None) is not None:
+            if str(state.name) != "OPEN":
+                return
+        elif getattr(ws, "closed", False):
+            return
+        await ws.send(payload)
 
     def get_subscription_metrics(self) -> SubscriptionSchedulerMetrics:
         """Capture live telemetry snapshot of subscription replay scheduler."""
@@ -938,11 +953,12 @@ class BinanceWebSocketAdapter:
         for i in range(0, len(streams), chunk_size):
             chunk = streams[i : i + chunk_size]
             self._request_id += 1
-            self._pending_ack_subscriptions[self._request_id] = chunk
+            req_id = self._request_id
+            self._pending_ack_subscriptions[req_id] = chunk
             msg = {
                 "method": "SUBSCRIBE",
                 "params": chunk,
-                "id": self._request_id,
+                "id": req_id,
             }
             raw_payload = json.dumps(msg)
             if self._subscription_scheduler.is_running:
@@ -952,11 +968,18 @@ class BinanceWebSocketAdapter:
                     payload=raw_payload,
                     generation=self._connection_generation,
                 )
-                await fut
+                try:
+                    sent = await fut
+                    if sent is False:
+                        self._pending_ack_subscriptions.pop(req_id, None)
+                except Exception:
+                    self._pending_ack_subscriptions.pop(req_id, None)
+                    raise
             else:
                 try:
                     await self._ws.send(raw_payload)
                 except Exception as exc:
+                    self._pending_ack_subscriptions.pop(req_id, None)
                     log_event("binance_ws_sub_error", f"Error sending SUBSCRIBE to Binance WS: {exc}", level=20)
 
     async def _send_unsubscribe(self, streams: list[str]) -> None:
@@ -1010,6 +1033,8 @@ class BinanceWebSocketAdapter:
                     now_ms = int(time.time() * 1000)
                     now_mono = self.clock()
                     self._connection_generation += 1
+                    self._confirmed_streams.clear()
+                    self._pending_ack_subscriptions.clear()
                     self._subscription_scheduler.advance_generation(self._connection_generation)
                     self._subscription_scheduler.start()
                     self._connected_at_mono = now_mono
@@ -1042,7 +1067,7 @@ class BinanceWebSocketAdapter:
                         all_streams.extend(self._streams_for_sub(sub))
 
                     if all_streams:
-                        await self._send_subscribe(all_streams)
+                        asyncio.create_task(self._send_subscribe(all_streams))
 
                     was_reconnect = self._has_connected_once or self._last_disconnect_ms is not None
                     disconnect_at_ms = self._last_disconnect_ms
@@ -1189,13 +1214,27 @@ class BinanceWebSocketAdapter:
                         pass
                 self._reconnect_attempts += 1
                 self._diagnostics.reconnect_attempts = self._reconnect_attempts
-                backoff = min(10.0, 0.5 * (2 ** min(self._reconnect_attempts, 5)))
+                import random
+                backoff = min(15.0, 0.75 * (2 ** min(self._reconnect_attempts, 5))) + random.uniform(0.05, 0.45)
                 log_event(
                     "binance_ws_disconnect",
                     f"Binance {self.product_type} WS disconnected ({exc}); retrying in {backoff:.1f}s",
                     level=30,
                 )
                 await asyncio.sleep(backoff)
+            else:
+                # Guard against tight 0ms reconnect storms after clean closes / serverShutdown / _force_reconnect
+                if self._is_running:
+                    self._state = "RECONNECTING"
+                    self._diagnostics.transport_state = "RECONNECTING"
+                    self._diagnostics.heartbeat_status = "DISCONNECTED"
+                    if self._last_disconnect_ms is None:
+                        self._last_disconnect_ms = int(time.time() * 1000)
+                    self._reconnect_attempts += 1
+                    self._diagnostics.reconnect_attempts = self._reconnect_attempts
+                    import random
+                    backoff = min(10.0, 0.5 * (2 ** min(self._reconnect_attempts, 4))) + random.uniform(0.05, 0.35)
+                    await asyncio.sleep(backoff)
             finally:
                 self._ws = None
 
@@ -1536,9 +1575,7 @@ class BinanceWebSocketAdapter:
                     "product_type": self.product_type,
                     "symbol": sub.symbol,
                 }
-                import inspect
-                sig = inspect.signature(self.on_depth_callback)
-                if len(sig.parameters) >= 6:
+                if self._depth_cb_accepts_recv_ms:
                     retained = await self.on_depth_callback(
                         self.product_type,
                         sub.instrument_id,
@@ -1779,8 +1816,8 @@ class BinanceWebSocketAdapter:
                 await self._force_reconnect("SESSION_ROTATION_24H")
                 return
 
-        # 2. Heartbeat staleness timeout (60s)
-        if self._state == "CONNECTED" and self._last_frame_mono > 0:
+        # 2. Heartbeat staleness timeout (60s) - skip when adapter has zero active subscriptions
+        if self._state == "CONNECTED" and self._subscriptions and self._last_frame_mono > 0:
             time_since_frame = now_mono - self._last_frame_mono
             if time_since_frame > self.heartbeat_timeout_sec:
                 if self._diagnostics.heartbeat_status != "STALE":

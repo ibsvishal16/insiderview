@@ -455,6 +455,11 @@ class RendererFrameCapController {
     }
 
     this.activeCallbacks.delete(handle);
+    for (const [channelId, entry] of this.namedChannelCallbacks.entries()) {
+      if (entry.id === handle) {
+        this.namedChannelCallbacks.delete(channelId);
+      }
+    }
   }
 
   private boundNativeTick(timestamp: DOMHighResTimeStamp): void {

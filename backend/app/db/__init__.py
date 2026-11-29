@@ -322,6 +322,7 @@ class DatabaseManager:
         self.db_path = Path(db_path)
         self._conn: aiosqlite.Connection | None = None
         self.__db_lock: ReentrantAsyncLock | None = None
+        self._instrument_lookup_cache: dict[tuple[str, str | None, str | None], dict[str, Any]] = {}
         self._is_corrupt: bool = False
         self._corruption_reason: str | None = None
         self._is_closing: bool = False
@@ -2209,6 +2210,10 @@ class DatabaseManager:
         raw_prov = provider.strip().upper() if provider else (parts[0] if exact_id else None)
         filter_provider = "EXNESS_API" if raw_prov == "EXNESS" else raw_prov
         filter_product = product_type.strip().upper() if product_type else (parts[1] if exact_id else None)
+        cache_key = (clean, filter_provider, filter_product)
+        cached_inst = self._instrument_lookup_cache.get(cache_key)
+        if cached_inst is not None:
+            return dict(cached_inst)
 
         clauses: list[str] = ["UPPER(data_provider) != 'SAMCO'"]
         params: list[Any] = []
@@ -2284,27 +2289,28 @@ class DatabaseManager:
                             p_prec = 2
                             q_prec = 4
                         now_str = datetime.now(timezone.utc).isoformat()
-                        await self.connection.execute(
-                            """
-                            INSERT INTO instruments (
-                                id, symbol, display_name, asset_category,
-                                base_currency, quote_currency, data_provider,
-                                product_type, provider_symbol, provider_pair,
-                                margin_currency, pip_size, price_precision, quantity_precision,
-                                is_active, feed_status, last_discovered_at, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(id) DO NOTHING;
-                            """,
-                            (
-                                exact_id, sym, f"{sym} ({ptype.title()})", cat,
-                                base_c, quote_c, prov, ptype, sym, sym,
-                                quote_c if ptype in ("FUTURES", "FOREX") else None,
-                                pip_s, p_prec, q_prec, 1, "DISCOVERED",
-                                now_str, now_str,
-                            ),
-                        )
-                        await self.connection.commit()
-                        return {
+                        async with self._db_lock:
+                            await self.connection.execute(
+                                """
+                                INSERT INTO instruments (
+                                    id, symbol, display_name, asset_category,
+                                    base_currency, quote_currency, data_provider,
+                                    product_type, provider_symbol, provider_pair,
+                                    margin_currency, pip_size, price_precision, quantity_precision,
+                                    is_active, feed_status, last_discovered_at, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(id) DO NOTHING;
+                                """,
+                                (
+                                    exact_id, sym, f"{sym} ({ptype.title()})", cat,
+                                    base_c, quote_c, prov, ptype, sym, sym,
+                                    quote_c if ptype in ("FUTURES", "FOREX") else None,
+                                    pip_s, p_prec, q_prec, 1, "DISCOVERED",
+                                    now_str, now_str,
+                                ),
+                            )
+                            await self.connection.commit()
+                        resolved_new = {
                             "id": exact_id,
                             "symbol": sym,
                             "displayName": f"{sym} ({ptype.title()})",
@@ -2321,12 +2327,20 @@ class DatabaseManager:
                             "quantityPrecision": q_prec,
                             "isActive": True,
                             "feedStatus": "DISCOVERED",
-                            "lastDiscoveredAt": datetime.now(timezone.utc).isoformat(),
+                            "lastDiscoveredAt": now_str,
                             "providerMetadataJson": None,
                         }
+                        if len(self._instrument_lookup_cache) >= 1024:
+                            self._instrument_lookup_cache.clear()
+                        self._instrument_lookup_cache[cache_key] = resolved_new
+                        return dict(resolved_new)
             if not r:
                 return None
-            return self._row_to_instrument_dict(r)
+            resolved_row = self._row_to_instrument_dict(r)
+            if len(self._instrument_lookup_cache) >= 1024:
+                self._instrument_lookup_cache.clear()
+            self._instrument_lookup_cache[cache_key] = resolved_row
+            return dict(resolved_row)
 
     def _row_to_instrument_dict(self, r: aiosqlite.Row) -> dict[str, Any]:
         return {

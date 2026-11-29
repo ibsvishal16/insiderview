@@ -58,6 +58,8 @@ export class BackendSupervisor {
   private fyersSyncPromise: Promise<void> | null = null;
   private fyersSyncRetryCount = 0;
   private readonly maxFyersSyncRetries = 3;
+  private teamSeedPromise: Promise<void> | null = null;
+  private teamSeedChecked = false;
   private readonly onStateChange?: (status: BackendHealthStatus) => void;
   private readonly onStreamEvent?: (event: {
     type: string;
@@ -386,6 +388,9 @@ export class BackendSupervisor {
         this.exnessSyncState === 'IDLE' ||
         (this.exnessSyncState === 'FAILED' && this.exnessSyncRetryCount < this.maxExnessSyncRetries);
       this.setState('CONNECTED', null);
+      if (!this.localWs || this.localWs.readyState !== WebSocket.OPEN) {
+        this.connectLocalWebSocket();
+      }
       if (shouldSyncExness) {
         this.syncExnessSecureCredentials().catch(() => {});
       }
@@ -849,7 +854,144 @@ export class BackendSupervisor {
     return backendResult;
   }
 
+  private getTeamSeedMarkerPath(): string | null {
+    try {
+      const userDataPath = app.getPath('userData');
+      if (!userDataPath) return null;
+      return path.join(userDataPath, 'team-seed-applied.json');
+    } catch {
+      return null;
+    }
+  }
+
+  private findTeamSeedFilePath(): string | null {
+    const candidates: string[] = [];
+    try {
+      const userDataPath = app.getPath('userData');
+      if (userDataPath) candidates.push(path.join(userDataPath, 'team-keys-seed.json'));
+    } catch {
+      // Ignore
+    }
+    try {
+      const exePath = app.getPath('exe');
+      if (exePath) candidates.push(path.join(path.dirname(exePath), 'team-keys-seed.json'));
+    } catch {
+      // Ignore
+    }
+    if (typeof process.resourcesPath === 'string' && process.resourcesPath) {
+      candidates.push(path.join(process.resourcesPath, 'team-seed', 'team-keys-seed.json'));
+    }
+    candidates.push(path.join(this.projectRoot, 'build', 'team-seed', 'team-keys-seed.json'));
+    candidates.push(path.join(this.projectRoot, 'team-keys-seed.json'));
+
+    for (const candidate of candidates) {
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // Ignore inaccessible paths
+      }
+    }
+    return null;
+  }
+
+  public async ensureTeamSeedApplied(): Promise<void> {
+    if (this.teamSeedChecked) return;
+    if (this.teamSeedPromise) return this.teamSeedPromise;
+
+    this.teamSeedPromise = (async () => {
+      try {
+        const markerPath = this.getTeamSeedMarkerPath();
+        let marker: { exnessSeeded?: boolean; fyersSeeded?: boolean } = {};
+        if (markerPath && fs.existsSync(markerPath)) {
+          try {
+            marker = JSON.parse(fs.readFileSync(markerPath, 'utf-8')) as typeof marker;
+          } catch {
+            marker = {};
+          }
+        }
+        if (marker.exnessSeeded && marker.fyersSeeded) {
+          this.teamSeedChecked = true;
+          return;
+        }
+
+        const seedPath = this.findTeamSeedFilePath();
+        if (!seedPath) {
+          this.teamSeedChecked = true;
+          return;
+        }
+
+        const raw = JSON.parse(fs.readFileSync(seedPath, 'utf-8')) as {
+          exness?: Record<string, unknown>;
+          fyers?: Record<string, unknown>;
+        };
+
+        let changed = false;
+        const exnessCreds = this.readExnessSecureCredentials();
+        const seedExnessKey = typeof raw.exness?.apiKey === 'string' ? raw.exness.apiKey.trim() : '';
+        const seedExnessSecret = typeof raw.exness?.apiSecret === 'string' ? raw.exness.apiSecret.trim() : '';
+        if (!marker.exnessSeeded && !exnessCreds?.apiKey && seedExnessKey && seedExnessSecret) {
+          try {
+            await this.saveExnessConfig(raw.exness!);
+            marker.exnessSeeded = true;
+            changed = true;
+            logDesktopEvent('team_seed_exness_applied', 'Applied pre-configured Exness team credentials', 'INFO');
+          } catch (err) {
+            logDesktopEvent('team_seed_exness_failed', `Failed applying Exness team seed: ${String(err)}`, 'WARN');
+          }
+        } else if (exnessCreds?.apiKey) {
+          marker.exnessSeeded = true;
+          changed = true;
+        }
+
+        const fyersCreds = this.readFyersSecureCredentials();
+        const seedFyersAppId = typeof raw.fyers?.appId === 'string' ? raw.fyers.appId.trim() : '';
+        const seedFyersSecret = typeof raw.fyers?.secretKey === 'string' ? raw.fyers.secretKey.trim() : '';
+        if (
+          !marker.fyersSeeded &&
+          !fyersCreds?.secretKey &&
+          !fyersCreds?.accessToken &&
+          (seedFyersAppId || seedFyersSecret)
+        ) {
+          try {
+            await this.saveFyersConfig(raw.fyers!);
+            marker.fyersSeeded = true;
+            changed = true;
+            logDesktopEvent('team_seed_fyers_applied', 'Applied pre-configured FYERS team credentials', 'INFO');
+          } catch (err) {
+            logDesktopEvent('team_seed_fyers_failed', `Failed applying FYERS team seed: ${String(err)}`, 'WARN');
+          }
+        } else if (fyersCreds?.secretKey || fyersCreds?.accessToken) {
+          marker.fyersSeeded = true;
+          changed = true;
+        }
+
+        if (changed && markerPath) {
+          try {
+            fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+            fs.writeFileSync(
+              markerPath,
+              JSON.stringify({ ...marker, appliedAt: new Date().toISOString() }, null, 2),
+              'utf-8',
+            );
+          } catch {
+            // Non-fatal marker write error
+          }
+        }
+        this.teamSeedChecked = true;
+      } catch (err) {
+        logDesktopEvent('team_seed_read_failed', `Failed checking team-keys-seed.json: ${String(err)}`, 'WARN');
+      } finally {
+        this.teamSeedPromise = null;
+      }
+    })();
+
+    return this.teamSeedPromise;
+  }
+
   public async syncExnessSecureCredentials(): Promise<void> {
+    await this.ensureTeamSeedApplied();
     // Avoid duplicate concurrent synchronization (single-flight mutex guard)
     if (this.exnessSyncState === 'PENDING' && this.exnessSyncPromise) {
       return this.exnessSyncPromise;
@@ -1066,6 +1208,7 @@ export class BackendSupervisor {
   }
 
   public async syncFyersSecureCredentials(): Promise<void> {
+    await this.ensureTeamSeedApplied();
     if (this.fyersSyncState === 'PENDING' && this.fyersSyncPromise) return this.fyersSyncPromise;
     if (this.fyersSyncState === 'SUCCESS') return;
     this.fyersSyncState = 'PENDING';

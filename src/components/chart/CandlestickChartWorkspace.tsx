@@ -1037,6 +1037,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       pointerDownOnChart = false;
       kickGestureSync(220);
     };
+    let wheelIdleTimer: ReturnType<typeof setTimeout> | null = null;
     const onChartWheel = (e: Event) => {
       const target = (e as WheelEvent).target as HTMLElement | null;
       if (
@@ -1049,7 +1050,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       rendererFrameCapController.setInteractionActive(true);
       kickGestureSync(260);
       historyCheckRef.current();
-      setTimeout(() => {
+      if (wheelIdleTimer) clearTimeout(wheelIdleTimer);
+      wheelIdleTimer = setTimeout(() => {
+        wheelIdleTimer = null;
         if (!pointerDownOnChart) {
           rendererFrameCapController.setInteractionActive(false);
         }
@@ -1623,11 +1626,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             recordLiveCandleUpdate(tickRes.updatedCandle);
             chartPricePublisherRef.current();
             rendererFrameCapController.recordEventReceived('candle');
-            evaluatePaperOrdersAndPositions(
-              tickRes.updatedCandle.close,
-              tickRes.updatedCandle.openTimeMs,
-              effectiveInstrumentId || selectedSymbol,
-            );
           }
         }
 
@@ -1645,7 +1643,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           }
           recordLiveCandleUpdate(rawCandle);
           rendererFrameCapController.recordEventReceived('candle');
-          evaluatePaperOrdersAndPositions(rawCandle.close, rawCandle.openTimeMs, effectiveInstrumentId || selectedSymbol);
           if (drawingsRef.current.some((d) => d.tool === 'avp' || d.tool === 'frvp' || d.tool === 'adp' || d.tool === 'frdp')) {
             const now = Date.now();
             if (now - lastSvgTickTimeRef.current >= 80) {
@@ -1782,11 +1779,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               recordLiveCandleUpdate(mappedCandle);
               chartPricePublisherRef.current();
               rendererFrameCapController.recordEventReceived('candle');
-              evaluatePaperOrdersAndPositions(
-                mappedCandle.close,
-                mappedCandle.openTimeMs,
-                effectiveInstrumentId || `OPTION:${selectedSymbol}`,
-              );
 
               if (mappedCandle.close > 0) {
                 const optSnap: InstrumentTickerSnapshot = {
@@ -1855,7 +1847,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         ) {
           controllerRef.current?.updateCandle(partialCandle);
           recordLiveCandleUpdate(partialCandle);
-          evaluatePaperOrdersAndPositions(partialCandle.close, partialCandle.openTimeMs, effectiveInstrumentId || selectedSymbol);
           if (drawingsRef.current.some((d) => d.tool === 'avp' || d.tool === 'frvp' || d.tool === 'adp' || d.tool === 'frdp')) {
             const now = Date.now();
             if (now - lastSvgTickTimeRef.current >= 80) {
@@ -2318,11 +2309,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       setPlotBounds(bounds);
     }
     setSvgTick((t) => t + 1);
-  }, [indicators, candles, activeInstrument?.dataProvider]);
+  }, [indicators, activeInstrument?.dataProvider]);
 
   useEffect(() => {
     controllerRef.current?.setCustomPythonOverlays(activePythonOverlays, activePythonMarkers);
-  }, [activePythonOverlays, activePythonMarkers, candles]);
+  }, [activePythonOverlays, activePythonMarkers]);
 
   useEffect(() => {
     controllerRef.current?.setCrosshairVisible(activeDrawingTool !== 'cursor');
@@ -2799,7 +2790,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
   useEffect(() => {
     if (!dragMove || drawingsLocked) return;
-    const targetDrawing = drawings.find((d) => d.id === dragMove.drawingId);
+    const targetDrawing = useAppStore.getState().drawings.find((d) => d.id === dragMove.drawingId);
     if (!targetDrawing || targetDrawing.locked) {
       setDragMove(null);
       return;
@@ -2841,11 +2832,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       window.removeEventListener('mousemove', onWindowMouseMove);
       window.removeEventListener('mouseup', onWindowMouseUp);
     };
-  }, [dragMove, drawingsLocked, drawings, resolveCanvasPoint, updateDrawing]);
+  }, [dragMove, drawingsLocked, resolveCanvasPoint, updateDrawing]);
 
   useEffect(() => {
     if (!dragAnchor || drawingsLocked) return;
-    const targetDrawing = drawings.find((d) => d.id === dragAnchor.drawingId);
+    const targetDrawing = useAppStore.getState().drawings.find((d) => d.id === dragAnchor.drawingId);
     if (!targetDrawing || targetDrawing.locked) {
       setDragAnchor(null);
       return;
@@ -2885,7 +2876,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         const minT = Math.min(otherPt.timeSec, newTimeSec);
         const maxT = Math.max(otherPt.timeSec, newTimeSec);
         const { pHigh, pLow } = computeRangePriceBounds(
-          candles,
+          useAppStore.getState().candles,
           minT,
           maxT,
           Math.max(otherPt.price, hit.pt.price),
@@ -2914,11 +2905,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       window.removeEventListener('mousemove', onWindowMouseMove);
       window.removeEventListener('mouseup', onWindowMouseUp);
     };
-  }, [dragAnchor, drawingsLocked, drawings, resolveCanvasPoint, updateDrawing]);
+  }, [dragAnchor, drawingsLocked, resolveCanvasPoint, updateDrawing]);
 
   useEffect(() => {
     if (!dragBoxResize || drawingsLocked) return;
-    const targetDrawing = drawings.find((d) => d.id === dragBoxResize.drawingId);
+    const targetDrawing = useAppStore.getState().drawings.find((d) => d.id === dragBoxResize.drawingId);
     if (!targetDrawing || targetDrawing.locked) {
       setDragBoxResize(null);
       return;
@@ -2967,7 +2958,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       window.removeEventListener('mousemove', onWindowMouseMove);
       window.removeEventListener('mouseup', onWindowMouseUp);
     };
-  }, [dragBoxResize, drawingsLocked, drawings, resolveCanvasPoint, updateDrawing]);
+  }, [dragBoxResize, drawingsLocked, resolveCanvasPoint, updateDrawing]);
 
   const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     if (isReplaySelecting) {

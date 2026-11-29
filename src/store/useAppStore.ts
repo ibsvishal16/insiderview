@@ -292,12 +292,25 @@ function loadInitialPriceAlerts(): PriceAlertItem[] {
   }
 }
 
+let priceAlertsPersistTimer: ReturnType<typeof setTimeout> | null = null;
 function persistPriceAlerts(alerts: PriceAlertItem[]) {
+  if (priceAlertsPersistTimer) {
+    clearTimeout(priceAlertsPersistTimer);
+    priceAlertsPersistTimer = null;
+  }
   try {
     if (typeof window !== 'undefined') {
       window.localStorage?.setItem('insiderview_price_alerts', JSON.stringify(alerts));
     }
   } catch {}
+}
+
+function schedulePersistPriceAlerts(alerts: PriceAlertItem[]) {
+  if (priceAlertsPersistTimer) clearTimeout(priceAlertsPersistTimer);
+  priceAlertsPersistTimer = setTimeout(() => {
+    priceAlertsPersistTimer = null;
+    persistPriceAlerts(alerts);
+  }, 1200);
 }
 
 function loadInitialFavoriteIndicators(): string[] {
@@ -360,12 +373,17 @@ function loadInitialPaperTrading(): {
   };
 }
 
+let paperTradingPersistTimer: ReturnType<typeof setTimeout> | null = null;
 function persistPaperTrading(
   account: PaperAccount,
   positions: PaperPosition[],
   orders: PaperOrder[],
   history: PaperTradeRecord[],
 ) {
+  if (paperTradingPersistTimer) {
+    clearTimeout(paperTradingPersistTimer);
+    paperTradingPersistTimer = null;
+  }
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(
@@ -374,6 +392,19 @@ function persistPaperTrading(
       );
     }
   } catch {}
+}
+
+function schedulePersistPaperTrading(
+  account: PaperAccount,
+  positions: PaperPosition[],
+  orders: PaperOrder[],
+  history: PaperTradeRecord[],
+) {
+  if (paperTradingPersistTimer) clearTimeout(paperTradingPersistTimer);
+  paperTradingPersistTimer = setTimeout(() => {
+    paperTradingPersistTimer = null;
+    persistPaperTrading(account, positions, orders, history);
+  }, 1200);
 }
 
 const PAPER_BUYSELL_WIDGET_STORAGE_KEY = 'insiderview_paper_buysell_widget_open';
@@ -4065,7 +4096,11 @@ export const useAppStore = create<AppState>((set) => {
         equity: accountBalance + totalUnrealized,
       };
 
-      persistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+      if (newHistory.length > 0 || ordersChanged) {
+        persistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+      } else {
+        schedulePersistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+      }
 
       return {
         paperPositions: remainingPositions,
@@ -4325,7 +4360,11 @@ export const useAppStore = create<AppState>((set) => {
         equity: accountBalance + totalUnrealized,
       };
 
-      persistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+      if (newHistory.length > 0 || ordersChanged) {
+        persistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+      } else {
+        schedulePersistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+      }
 
       return {
         paperPositions: remainingPositions,
@@ -4814,10 +4853,12 @@ export const useAppStore = create<AppState>((set) => {
       }));
     }
     const state = useAppStore.getState();
-    for (let i = 0; i < entries.length; i++) {
-      const [key, snap] = entries[i];
-      if (snap.lastPrice > 0) {
-        state.evaluatePriceAlerts(key, snap.lastPrice);
+    if (state.alerts.some((a) => a.status === 'ACTIVE')) {
+      for (let i = 0; i < entries.length; i++) {
+        const [key, snap] = entries[i];
+        if (snap.lastPrice > 0) {
+          useAppStore.getState().evaluatePriceAlerts(key, snap.lastPrice);
+        }
       }
     }
   },
@@ -5838,7 +5879,11 @@ export const useAppStore = create<AppState>((set) => {
       });
 
       if (!changed) return prev;
-      persistPriceAlerts(nextAlerts);
+      if (toastToTrigger) {
+        persistPriceAlerts(nextAlerts);
+      } else {
+        schedulePersistPriceAlerts(nextAlerts);
+      }
 
       return {
         alerts: nextAlerts,

@@ -699,13 +699,11 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       ? `B-${cleanUnd}_USDT`
       : `${cleanUnd}USDT`;
 
-    // Proactively subscribe to real-time WebSocket channel if available
+    // Proactively subscribe to real-time WebSocket channel without hijacking the main chart's exclusive stream
     if (symbolToSub && window.insiderview?.stream?.subscribe) {
-      window.insiderview.stream.subscribe({ symbol: symbolToSub, timeframe: '1m' }).then((subRes) => {
-        if (subRes?.streamState && typeof subRes.streamState === 'string') {
-          useAppStore.getState().setStreamStatus(subRes.streamState as never, (subRes.channelName as string) || symbolToSub, null);
-        }
-      }).catch(() => {});
+      window.insiderview.stream
+        .subscribe({ symbol: symbolToSub, timeframe: '1m', exclusiveView: false })
+        .catch(() => {});
     }
 
     const streamApi = window.insiderview?.stream;
@@ -721,7 +719,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
             setStreamSpotPrice(candle.close);
           }
         }
-      } else if (event.type === 'trade_tick') {
+      } else if (event.type === 'live_trade_update' || event.type === 'trade_tick') {
         const payload = event.payload;
         const price = payload?.price;
         if (typeof price === 'number' && Number.isFinite(price) && price > 0) {

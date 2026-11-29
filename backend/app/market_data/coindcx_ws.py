@@ -508,12 +508,19 @@ class CoinDCXBaseWebSocketAdapter:
                 break
 
         self._sid = None
-        await self._subscription_scheduler.stop()
         await self._set_state("DISCONNECTED", None)
 
     async def _dispatch_subscription_frame(self, frame: str) -> None:
-        if self._ws is not None and not getattr(self._ws, "closed", False):
-            await self._ws.send(frame)
+        ws = self._ws
+        if ws is None:
+            return
+        state = getattr(ws, "state", None)
+        if state is not None and getattr(state, "name", None) is not None:
+            if str(state.name) != "OPEN":
+                return
+        elif getattr(ws, "closed", False):
+            return
+        await ws.send(frame)
 
     async def _send_join(self, channel_name: str) -> None:
         if self._ws is None:
@@ -960,20 +967,23 @@ class CoinDCXBaseWebSocketAdapter:
                         if sub.depth_channel_name:
                             await self._send_join(sub.depth_channel_name)
 
+                    # Run reconnect REST backfill asynchronously so Engine.IO heartbeats never starve
                     if is_reconnect and self.on_reconnected is not None and active_subs:
-                        try:
-                            await self.on_reconnected(
-                                self.product_type,
-                                active_subs,
-                                prev_disconnect_ms,
-                                now_ms,
-                            )
-                        except Exception as exc:
-                            log_event(
-                                "coindcx_ws_reconnect_hook_error",
-                                f"Reconnect hook error on {self.product_type}: {exc}",
-                                level=30,
-                            )
+                        async def _run_reconnect_hook() -> None:
+                            try:
+                                await self.on_reconnected(  # type: ignore[misc]
+                                    self.product_type,
+                                    active_subs,
+                                    prev_disconnect_ms,
+                                    now_ms,
+                                )
+                            except Exception as exc:
+                                log_event(
+                                    "coindcx_ws_reconnect_hook_error",
+                                    f"Reconnect hook error on {self.product_type}: {exc}",
+                                    level=30,
+                                )
+                        asyncio.create_task(_run_reconnect_hook())
 
                     await self._run_active_session(ws)
 

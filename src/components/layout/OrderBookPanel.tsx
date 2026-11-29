@@ -349,7 +349,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
             payload.symbol === targetSymbol ||
             pId?.toUpperCase() === targetId.toUpperCase()
           ) {
-            const incomingSeq = payload.sequence ?? (event as any).seq;
+            const incomingSeq = typeof payload.sequence === 'number' ? payload.sequence : undefined;
             // Out-of-order delta rejection: if sequence is strictly older than highest processed sequence,
             // reject it to protect the ladder from stale/regressed updates.
             if (
@@ -1575,7 +1575,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
             const iceState = icebergLevelsRef.current.get(level.price);
             return (
               <OrderBookRow
-                key={`ask-${idx}`}
+                key={`ask-${level.price}`}
                 testId={`orderbook-ask-row-${idx}`}
                 side="ask"
                 price={level.price}
@@ -1672,7 +1672,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
             const iceState = icebergLevelsRef.current.get(level.price);
             return (
               <OrderBookRow
-                key={`bid-${idx}`}
+                key={`bid-${level.price}`}
                 testId={`orderbook-bid-row-${idx}`}
                 side="bid"
                 price={level.price}

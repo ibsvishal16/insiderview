@@ -426,7 +426,7 @@ export const HeatmapCanvasOverlay = forwardRef<HeatmapCanvasHandle, HeatmapCanva
           return;
         }
         void loadHeatmapHistory();
-      }, 4000);
+      }, 12_000);
 
       const flushPendingWsCol = () => {
         wsFlushTimerRef.current = null;
@@ -608,19 +608,32 @@ export const HeatmapCanvasOverlay = forwardRef<HeatmapCanvasHandle, HeatmapCanva
 
       // Compute exact candle bar interval + time-interpolated X coordinates (zero panning drift!)
       const validCandles = ctrl.getValidCandles?.() ?? [];
-      const activeCandle =
-        validCandles.length > 0
-          ? isReplayActive && typeof replayMaxTimestampMs === 'number' && Number.isFinite(replayMaxTimestampMs)
-            ? [...validCandles].reverse().find((c) => c.openTimeMs <= replayMaxTimestampMs) ??
-              validCandles[validCandles.length - 1]
-            : validCandles[validCandles.length - 1]
-          : null;
+      let activeCandle = validCandles.length > 0 ? validCandles[validCandles.length - 1] : null;
+      if (
+        validCandles.length > 0 &&
+        isReplayActive &&
+        typeof replayMaxTimestampMs === 'number' &&
+        Number.isFinite(replayMaxTimestampMs)
+      ) {
+        for (let i = validCandles.length - 1; i >= 0; i--) {
+          if (validCandles[i].openTimeMs <= replayMaxTimestampMs) {
+            activeCandle = validCandles[i];
+            break;
+          }
+        }
+      }
 
       if (currentCandleOnly && activeCandle && columns.length > 0) {
         if (rightAnchored) {
           // Single clean live depth slab starting right of the active candle (skipping trailing gap markers)
-          const latestValid = [...columns].reverse().find((col) => !col.hasMissingData);
-          columns = [latestValid ?? columns[columns.length - 1]];
+          let latestValid = columns[columns.length - 1];
+          for (let i = columns.length - 1; i >= 0; i--) {
+            if (!columns[i].hasMissingData) {
+              latestValid = columns[i];
+              break;
+            }
+          }
+          columns = [latestValid];
         } else {
           const currentCols = columns.filter((col) => col.timestampMs >= activeCandle.openTimeMs);
           columns = currentCols.length > 0 ? currentCols : [columns[columns.length - 1]];

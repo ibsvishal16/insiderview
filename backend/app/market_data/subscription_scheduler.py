@@ -416,6 +416,9 @@ class SubscriptionScheduler:
     def record_control_frame(self, timestamp: float | None = None) -> None:
         """Record an outgoing WebSocket protocol control frame (PING/PONG) in the rate-limit budget."""
         t = self._clock_fn() if timestamp is None else timestamp
+        cutoff = t - 60.0
+        while self._send_timestamps and self._send_timestamps[0] < cutoff:
+            self._send_timestamps.popleft()
         self._send_timestamps.append(t)
         self._last_send_mono = max(self._last_send_mono, t)
         self._control_frame_count += 1

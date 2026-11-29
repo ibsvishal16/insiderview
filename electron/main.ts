@@ -54,14 +54,19 @@ if (!gotTheLock) {
     logDesktopEvent('unexpected_exception', `Uncaught exception in Electron Main: ${error.message}`, 'ERROR', {
       stack: error.stack,
     });
-    process.exitCode = 1;
-    app.quit();
   });
 
   process.on('unhandledRejection', (reason) => {
-    logDesktopEvent('unexpected_exception', `Unhandled rejection in Electron Main: ${String(reason)}`, 'ERROR');
-    process.exitCode = 1;
-    app.quit();
+    logDesktopEvent('unexpected_rejection', `Unhandled promise rejection in Electron Main: ${String(reason)}`, 'WARN');
+  });
+
+  app.on('child-process-gone', (_event, details) => {
+    logDesktopEvent('child_process_gone', `Electron child process exited (${details.type}): ${details.reason}`, 'WARN', {
+      type: details.type,
+      reason: details.reason,
+      exitCode: details.exitCode,
+      name: details.name,
+    });
   });
 
   app.whenReady().then(async () => {
@@ -164,6 +169,7 @@ if (!gotTheLock) {
       void orchestrator?.requestShutdown({ reason: 'WINDOW_CLOSE' });
     });
 
+    let rendererCrashTimestamps: number[] = [];
     mainWindow.webContents.on('render-process-gone', (_event, details) => {
       logDesktopEvent('renderer_crash', `Renderer process gone: ${details.reason}`, 'ERROR', {
         reason: details.reason,
@@ -172,9 +178,20 @@ if (!gotTheLock) {
       if (orchestrator?.isShuttingDown()) {
         return;
       }
+      const now = Date.now();
+      rendererCrashTimestamps = rendererCrashTimestamps.filter((ts) => now - ts < 30_000);
+      rendererCrashTimestamps.push(now);
+      if (rendererCrashTimestamps.length > 3) {
+        logDesktopEvent('renderer_reload_suppressed', 'Suppressed repeated renderer crash reload loop', 'ERROR');
+        return;
+      }
       if (mainWindow && !mainWindow.isDestroyed() && !isQuitting) {
         logDesktopEvent('renderer_auto_reload', 'Reloading main window after crash', 'WARN');
-        mainWindow.reload();
+        setTimeout(() => {
+          if (mainWindow && !mainWindow.isDestroyed() && !isQuitting) {
+            mainWindow.reload();
+          }
+        }, 400);
       }
     });
 

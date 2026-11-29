@@ -56,14 +56,15 @@ class WebSocketConnectionManager:
         # Pre-serialize compact JSON once to avoid re-serializing across N connections
         raw_message: str | None = None
         stale: list[WebSocket] = []
-        for connection in self._active_connections:
+        # Iterate over a snapshot so concurrent connect/disconnect during awaits never raises RuntimeError
+        for connection in list(self._active_connections):
             try:
                 if hasattr(connection, "send_text"):
                     if raw_message is None:
                         raw_message = json.dumps(message, separators=(",", ":"))
-                    await connection.send_text(raw_message)
+                    await asyncio.wait_for(connection.send_text(raw_message), timeout=2.0)
                 else:
-                    await connection.send_json(message)
+                    await asyncio.wait_for(connection.send_json(message), timeout=2.0)
             except Exception as exc:
                 log_event(
                     "websocket_error",

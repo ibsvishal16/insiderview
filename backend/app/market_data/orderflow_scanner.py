@@ -9,6 +9,12 @@ from typing import Any
 
 import httpx
 
+from app.market_data.binance.client import (
+    BinanceRestRateLimitError,
+    _check_binance_rest_response,
+    is_binance_rest_in_cooldown,
+)
+
 CRYPTO_SCAN_SYMBOLS: tuple[str, ...] = (
     "BTCUSDT",
     "ETHUSDT",
@@ -209,38 +215,66 @@ def analyze_candle_sequence_orderflow(
     }
 
 
-async def _fetch_binance_symbol_snapshot(client: httpx.AsyncClient, symbol: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    kline_url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=1m&limit=24"
-    depth_url = f"https://api.binance.com/api/v3/depth?symbol={symbol}&limit=20"
-    k_res, d_res = await asyncio.gather(
-        client.get(kline_url),
-        client.get(depth_url),
-        return_exceptions=True,
-    )
+async def _fetch_binance_symbol_snapshot(
+    client: httpx.AsyncClient,
+    symbol: str,
+    sem: asyncio.Semaphore | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    if is_binance_rest_in_cooldown("SPOT"):
+        return [], None
+    kline_url = f"https://data-api.binance.vision/api/v3/klines?symbol={symbol}&interval=1m&limit=24"
+    depth_url = f"https://data-api.binance.vision/api/v3/depth?symbol={symbol}&limit=20"
+    if sem is not None:
+        async with sem:
+            if is_binance_rest_in_cooldown("SPOT"):
+                return [], None
+            k_res, d_res = await asyncio.gather(
+                client.get(kline_url),
+                client.get(depth_url),
+                return_exceptions=True,
+            )
+    else:
+        k_res, d_res = await asyncio.gather(
+            client.get(kline_url),
+            client.get(depth_url),
+            return_exceptions=True,
+        )
     bars: list[dict[str, Any]] = []
-    if not isinstance(k_res, Exception) and k_res.status_code == 200:
-        for row in k_res.json():
-            bars.append({
-                "open": float(row[1]),
-                "high": float(row[2]),
-                "low": float(row[3]),
-                "close": float(row[4]),
-                "volume": float(row[5]),
-                "takerBuyVol": float(row[9]),
-            })
+    if not isinstance(k_res, Exception):
+        try:
+            _check_binance_rest_response(k_res, "SPOT")
+            for row in k_res.json():
+                bars.append({
+                    "open": float(row[1]),
+                    "high": float(row[2]),
+                    "low": float(row[3]),
+                    "close": float(row[4]),
+                    "volume": float(row[5]),
+                    "takerBuyVol": float(row[9]),
+                })
+        except BinanceRestRateLimitError:
+            return [], None
+        except Exception:
+            pass
     wall: dict[str, Any] | None = None
-    if not isinstance(d_res, Exception) and d_res.status_code == 200:
-        book = d_res.json()
-        bids = [(float(p), float(q)) for p, q in book.get("bids", [])]
-        asks = [(float(p), float(q)) for p, q in book.get("asks", [])]
-        all_q = [q for _, q in bids + asks]
-        avg_q = sum(all_q) / len(all_q) if all_q else 0.0
-        best_bid = max(bids, key=lambda x: x[1], default=(0.0, 0.0))
-        best_ask = max(asks, key=lambda x: x[1], default=(0.0, 0.0))
-        if best_bid[1] >= best_ask[1] and best_bid[1] >= avg_q * 2.3 and best_bid[1] > 0:
-            wall = {"side": "BID", "price": best_bid[0], "qty": best_bid[1]}
-        elif best_ask[1] >= avg_q * 2.3 and best_ask[1] > 0:
-            wall = {"side": "ASK", "price": best_ask[0], "qty": best_ask[1]}
+    if not isinstance(d_res, Exception):
+        try:
+            _check_binance_rest_response(d_res, "SPOT")
+            book = d_res.json()
+            bids = [(float(p), float(q)) for p, q in book.get("bids", [])]
+            asks = [(float(p), float(q)) for p, q in book.get("asks", [])]
+            all_q = [q for _, q in bids + asks]
+            avg_q = sum(all_q) / len(all_q) if all_q else 0.0
+            best_bid = max(bids, key=lambda x: x[1], default=(0.0, 0.0))
+            best_ask = max(asks, key=lambda x: x[1], default=(0.0, 0.0))
+            if best_bid[1] >= best_ask[1] and best_bid[1] >= avg_q * 2.3 and best_bid[1] > 0:
+                wall = {"side": "BID", "price": best_bid[0], "qty": best_bid[1]}
+            elif best_ask[1] >= avg_q * 2.3 and best_ask[1] > 0:
+                wall = {"side": "ASK", "price": best_ask[0], "qty": best_ask[1]}
+        except BinanceRestRateLimitError:
+            return bars, None
+        except Exception:
+            pass
     return bars, wall
 
 
@@ -316,11 +350,12 @@ async def scan_orderflow_signals(
                 else:
                     missing.append(sym)
 
-            if missing:
+            if missing and not is_binance_rest_in_cooldown("SPOT"):
                 try:
+                    sem = asyncio.Semaphore(3)
                     async with httpx.AsyncClient(timeout=8.0) as client:
                         results = await asyncio.gather(
-                            *(_fetch_binance_symbol_snapshot(client, sym) for sym in missing),
+                            *(_fetch_binance_symbol_snapshot(client, sym, sem=sem) for sym in missing),
                             return_exceptions=True,
                         )
                         for sym, res in zip(missing, results):

@@ -691,15 +691,6 @@ class MarketDataService:
                             ),
                             upsert=True,
                         )
-                    except BinanceRestRateLimitError as exc:
-                        # Never retry inside a Binance REST ban/cooldown window; retrying escalates IP bans.
-                        book.resync_retry_count += 1
-                        book.clear_buffer()
-                        book.mark_stale(f"Order-book resync paused: {exc}")
-                        if self.heatmap_collector is not None:
-                            self.heatmap_collector.record_gap_start(book.instrument_id, reason="RESYNC_FAILED")
-                        self._schedule_orderbook_broadcast(book.instrument_id)
-                        return
                     except Exception as exc:
                         log_event("fyers_candle_persist_error", f"Failed to persist FYERS bar for {inst_id}: {exc}", level=20)
                 if self._runtime_cache is not None:
@@ -1945,14 +1936,14 @@ class MarketDataService:
                                     provider == "FYERS"
                                     and (len(cached) >= min(limit, 25) or indian_synced_recently)
                                 )
-                                or len(cached) >= limit
+                                or len(cached) >= min(limit, 950)
                             )
                         )
                         or (indian_synced_recently and is_cached_continuous)
                     )
                 )
                 if cache_satisfies_tail and (
-                    len(cached) >= limit
+                    len(cached) >= min(limit, 950)
                     or not auto_backfill
                     or provider == "FYERS"
                 ):
@@ -2111,7 +2102,7 @@ class MarketDataService:
                             provider == "FYERS"
                             and (len(stored_candles) >= min(limit, 25) or indian_synced_recently_db)
                         )
-                        or len(stored_candles) >= limit
+                        or len(stored_candles) >= min(limit, 950)
                     )
                 )
                 or (indian_synced_recently_db and is_stored_continuous)
@@ -2189,13 +2180,14 @@ class MarketDataService:
 
         # 3. Backfill from Binance Spot or Futures historical REST endpoint
         binance_backfill_error: str | None = None
+        binance_rate_limited_fallback = False
         if provider == "BINANCE" and product_type in ("SPOT", "FUTURES"):
             try:
                 fetched_bars = await fetch_binance_klines(
                     symbol=symbol,
                     timeframe=timeframe,
                     product_type=product_type,
-                    limit=max(limit, 500) if is_tail_query else limit,
+                    limit=max(limit, 500) if (is_tail_query and limit >= 25) else limit,
                     start_time_ms=start_time_ms,
                     end_time_ms=end_time_ms,
                     client=http_client,
@@ -2273,6 +2265,14 @@ class MarketDataService:
                     "hasMoreBefore": has_more_before,
                     "coverage": coverage.model_dump(),
                 }
+            except BinanceRestRateLimitError as exc:
+                binance_backfill_error = str(exc)
+                binance_rate_limited_fallback = True
+                log_event(
+                    "binance_candle_rate_limit_fallback",
+                    f"Binance REST limited for {inst_id} ({timeframe}); attempting CoinDCX public mirror fallback: {exc}",
+                    level=30,
+                )
             except Exception as exc:
                 binance_backfill_error = str(exc)
                 log_event(
@@ -2281,8 +2281,14 @@ class MarketDataService:
                     level=30,
                 )
 
-        # 4. Backfill from official CoinDCX Spot or Futures historical REST endpoint
-        if provider == "COINDCX" and product_type in ("SPOT", "FUTURES"):
+        # 4. Backfill from official CoinDCX Spot or Futures historical REST endpoint (or Futures mirror fallback during Binance 418/429)
+        if (provider == "COINDCX" or (binance_rate_limited_fallback and product_type == "FUTURES")) and product_type in ("SPOT", "FUTURES"):
+            clean_base = (
+                base_currency.strip().upper()
+                if base_currency
+                else symbol.upper().removesuffix("USDT").removesuffix("USD")
+            )
+            effective_pair = f"B-{clean_base}_USDT" if binance_rate_limited_fallback else provider_pair
             try:
                 backfill_end_ms = (
                     int(stored_candles[0]["openTimeMs"]) - 1
@@ -2293,7 +2299,7 @@ class MarketDataService:
                     await self.candle_coordinator.retrieve_candles(
                         instrument_id=inst_id,
                         symbol=symbol,
-                        provider_pair=provider_pair,
+                        provider_pair=effective_pair,
                         product_type=product_type,  # type: ignore[arg-type]
                         timeframe=timeframe,
                         limit=limit,
@@ -2911,10 +2917,10 @@ class MarketDataService:
                 await self.binance_futures_depth_ws.start()
                 await self.binance_futures_depth_ws.subscribe(inst_id, symbol, timeframe=timeframe)
 
-            # Trigger immediate orderbook snapshot fetch for this instrument
+            # Trigger immediate orderbook snapshot fetch for this instrument (bounded depth to save Binance weight)
             book = self.orderbook_engine.get_book(inst_id)
             if book:
-                self._schedule_orderbook_resync(book, requested_depth=1000)
+                self._schedule_orderbook_resync(book, requested_depth=200)
 
             # Retrieve historical candles (automatically heal stale/gapped caches)
             hist_resp = await self.get_or_backfill_candles(
@@ -2940,7 +2946,7 @@ class MarketDataService:
                 or int(hist_candles[-1]["openTimeMs"]) < (curr_bucket_ms - tf_dur_ms)
             )
             did_heal_backfill = bool(auto_backfill)
-            if not auto_backfill and (is_stale_hist or has_gap_in_hist):
+            if not auto_backfill and is_stale_hist:
                 healed_resp = await self.get_or_backfill_candles(
                     db=db,
                     cache=cache,
@@ -3592,7 +3598,7 @@ class MarketDataService:
                     high=float(existing_bar["high"]),
                     low=float(existing_bar["low"]),
                     close=float(existing_bar["close"]),
-                    volume=float(existing_bar.get("volume", 0.0)),
+                    volume=float(existing_bar.get("volume") or 0.0),
                     is_complete=bool(existing_bar.get("isComplete", False)),
                     source=src,
                     data_quality="DEGRADED_LOCAL_OVERFLOW",
@@ -4426,7 +4432,7 @@ class MarketDataService:
                 continue
             book = self.orderbook_engine.get_book(inst_id)
             if book is not None:
-                self._schedule_orderbook_resync(book, requested_depth=1000)
+                self._schedule_orderbook_resync(book, requested_depth=200)
             tfs = sorted(self._active_view_timeframes.get(inst_id) or {"1m"})
             for tf in tfs:
                 try:
@@ -5988,18 +5994,44 @@ class MarketDataService:
                 or book.sync_status in ("UNINITIALIZED", "STALE", "RESYNCING")
                 or (
                     depth > 50
-                    and (len(book.bids) < min(depth, book.supported_max_depth) or len(book.asks) < min(depth, book.supported_max_depth))
+                    and book.sync_status != "SYNCHRONIZED"
+                    and (len(book.bids) < min(depth, 100) or len(book.asks) < min(depth, 100))
                 )
             )
         )
+        now_ob_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        binance_ob_fallback_pair: str | None = None
+        if need_rest and resolved_provider == "BINANCE":
+            if is_binance_rest_in_cooldown(resolved_product):  # type: ignore[arg-type]
+                last_rest_ms = self._last_ob_resync_ms.get(inst_id, 0)
+                if len(book.bids) == 0 and (now_ob_ms - last_rest_ms) >= 10_000:
+                    clean_base = symbol.upper().removesuffix("USDT").removesuffix("USD")
+                    binance_ob_fallback_pair = f"B-{clean_base}_USDT"
+                else:
+                    need_rest = False
+            elif not force_refresh:
+                last_rest_ms = self._last_ob_resync_ms.get(inst_id, 0)
+                if last_rest_ms > 0 and (now_ob_ms - last_rest_ms) < 10_000:
+                    need_rest = False
         if need_rest:
             try:
-                if resolved_provider == "BINANCE":
+                if resolved_provider == "BINANCE" and binance_ob_fallback_pair is None:
+                    self._last_ob_resync_ms[inst_id] = now_ob_ms
+                    effective_req_depth = depth if force_refresh else min(depth, 100)
                     generation = book.start_snapshot_sync()
                     snap = await fetch_binance_orderbook_snapshot(
                         symbol=symbol,
                         product_type=resolved_product,  # type: ignore[arg-type]
-                        requested_depth=depth,
+                        requested_depth=effective_req_depth,
+                        client=http_client,
+                    )
+                elif binance_ob_fallback_pair is not None:
+                    self._last_ob_resync_ms[inst_id] = now_ob_ms
+                    generation = None
+                    snap = await self._orderbook_snapshot_fetcher(
+                        provider_pair=binance_ob_fallback_pair,
+                        product_type=resolved_product,  # type: ignore[arg-type]
+                        requested_depth=min(depth, 50),
                         client=http_client,
                     )
                 elif provider_pair:
@@ -6024,7 +6056,7 @@ class MarketDataService:
                             generation=generation,
                         )
                         if outcome.needs_resync:
-                            self._schedule_orderbook_resync(book, requested_depth=max(depth, 1000))
+                            self._schedule_orderbook_resync(book, requested_depth=min(max(depth, 100), 200))
                     else:
                         self.orderbook_engine.apply_rest_snapshot(
                             instrument_id=inst_id,

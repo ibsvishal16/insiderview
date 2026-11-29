@@ -4568,11 +4568,13 @@ export class CandlestickChartController {
       } else if (this.activeChartType === 'hollow-candles') {
         liveVolColor = isBullish ? 'rgba(0, 0, 0, 0)' : this.currentSettings.bearishColor;
       } else if (this.activeChartType === 'volume-candles') {
+        const volSampleStart = Math.max(0, this.validCandles.length - 500);
         let sumVol = 0;
         let cntVol = 0;
-        for (const c of this.validCandles) {
-          if (Number.isFinite(c.volume) && c.volume > 0) {
-            sumVol += c.volume;
+        for (let i = volSampleStart; i < this.validCandles.length; i++) {
+          const v = this.validCandles[i].volume;
+          if (Number.isFinite(v) && v > 0) {
+            sumVol += v;
             cntVol += 1;
           }
         }
@@ -4589,13 +4591,17 @@ export class CandlestickChartController {
       this.runTrackedRangeMutation(
         existingIdx >= 0 ? 'controller.updateCandle.existing' : 'controller.updateCandle.newBar',
         () => {
-          this.candleSeries!.applyOptions({
-            priceLineVisible: true,
-            lastValueVisible: true,
-            priceLineColor: isBullish
-              ? this.currentSettings.bullishColor
-              : this.currentSettings.bearishColor,
-          });
+          const nextPriceLineColor = isBullish
+            ? this.currentSettings.bullishColor
+            : this.currentSettings.bearishColor;
+          if ((this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor !== nextPriceLineColor) {
+            (this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor = nextPriceLineColor;
+            this.candleSeries!.applyOptions({
+              priceLineVisible: true,
+              lastValueVisible: true,
+              priceLineColor: nextPriceLineColor,
+            });
+          }
           this.candleSeries!.update({
             time: timeSec as UTCTimestamp,
             open: candle.open,
@@ -4644,10 +4650,6 @@ export class CandlestickChartController {
       this.runTrackedRangeMutation(
         existingIdx >= 0 ? 'controller.updateCandle.barExisting' : 'controller.updateCandle.barNewBar',
         () => {
-          this.barSeries!.applyOptions({
-            priceLineVisible: true,
-            lastValueVisible: true,
-          });
           this.barSeries!.update({
             time: timeSec as UTCTimestamp,
             open: candle.open,
@@ -4692,10 +4694,6 @@ export class CandlestickChartController {
       this.runTrackedRangeMutation(
         existingIdx >= 0 ? 'controller.updateCandle.lineExisting' : 'controller.updateCandle.lineNewBar',
         () => {
-          activeLineSeries?.applyOptions({
-            priceLineVisible: true,
-            lastValueVisible: true,
-          });
           activeLineSeries?.update({
             time: timeSec as UTCTimestamp,
             value: candle.close,

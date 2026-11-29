@@ -13,6 +13,11 @@ extraResources:
     to: backend
     filter:
       - "**/*"
+  - from: build/team-seed
+    to: team-seed
+    filter:
+      - "**/*"
+      - "!*.example.json"
 win:
   icon: build/icon.ico
   target:

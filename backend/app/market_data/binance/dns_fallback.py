@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import socket
+import threading
 import time
 from typing import Any
 import urllib.request
@@ -24,8 +25,23 @@ KNOWN_ISP_BLOCK_IPS = {
 
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
 _DNS_CACHE: dict[str, tuple[list[str], float]] = {}
+_DNS_CACHE_LOCK = threading.Lock()
 _CACHE_TTL_SEC = 300.0  # 5 minutes
 _IS_INSTALLED = False
+
+
+def _resolve_port_num(port: Any) -> int:
+    if isinstance(port, int):
+        return port
+    if isinstance(port, str):
+        p = port.strip().lower()
+        if p.isdigit():
+            return int(p)
+        if p == "https" or p == "wss":
+            return 443
+        if p == "http" or p == "ws":
+            return 80
+    return 0
 
 
 def _resolve_doh(host: str) -> list[str]:
@@ -78,11 +94,12 @@ def _patched_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any
 
     if host_str and ("binance.com" in host_str or "binancefuture.com" in host_str):
         now = time.time()
-        cached = _DNS_CACHE.get(host_str)
+        with _DNS_CACHE_LOCK:
+            cached = _DNS_CACHE.get(host_str)
         if cached and (now - cached[1]) < _CACHE_TTL_SEC:
             ips = cached[0]
             if ips:
-                target_port = int(port) if isinstance(port, (int, str)) and str(port).isdigit() else 0
+                target_port = _resolve_port_num(port)
                 return [
                     (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, target_port))
                     for ip in ips
@@ -90,6 +107,7 @@ def _patched_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any
 
         # Check what system DNS returns first
         use_doh = False
+        hijacked_res = False
         try:
             res = _ORIGINAL_GETADDRINFO(host, port, *args, **kwargs)
             # Inspect resolved IPs
@@ -99,23 +117,29 @@ def _patched_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any
                     ip_str = str(sockaddr[0])
                     if ip_str in KNOWN_ISP_BLOCK_IPS:
                         use_doh = True
+                        hijacked_res = True
                         break
+            if not use_doh:
+                return res
         except socket.gaierror:
             use_doh = True
 
         if use_doh:
             ips = _resolve_doh(host_str)
             if ips:
-                _DNS_CACHE[host_str] = (ips, now)
+                with _DNS_CACHE_LOCK:
+                    _DNS_CACHE[host_str] = (ips, now)
                 log_event(
                     "binance_doh_bypass",
                     f"ISP DNS block detected for {host_str}; bypassed via DoH to {ips[0]}",
                 )
-                target_port = int(port) if isinstance(port, (int, str)) and str(port).isdigit() else 0
+                target_port = _resolve_port_num(port)
                 return [
                     (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, target_port))
                     for ip in ips
                 ]
+            if hijacked_res:
+                raise socket.gaierror(socket.EAI_AGAIN, f"ISP DNS hijack blocked for {host_str} and DoH failed")
 
     return _ORIGINAL_GETADDRINFO(host, port, *args, **kwargs)
 

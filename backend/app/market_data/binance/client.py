@@ -1,7 +1,7 @@
 """Binance Public REST API Client for Level-2 Order Book Snapshots & Klines.
 
 Public Endpoints (Zero authentication or API keys required):
-- Spot REST API: `https://api.binance.com`
+- Spot Public Market Data CDN REST API: `https://data-api.binance.vision`
 - USD-M Futures REST API: `https://fapi.binance.com`
 """
 
@@ -24,7 +24,7 @@ from app.market_data.binance.catalog import resolve_binance_raw_symbol
 from app.market_data.http_pool import acquire_http_client
 from app.market_data.trade_processor import NormalizedTradeEvent, ProductTypeLiteral
 
-BINANCE_SPOT_REST_BASE = "https://api.binance.com"
+BINANCE_SPOT_REST_BASE = "https://data-api.binance.vision"
 BINANCE_FUTURES_REST_BASE = "https://fapi.binance.com"
 DEFAULT_HTTP_TIMEOUT = 10.0
 
@@ -79,7 +79,7 @@ async def _pace_binance_rest_if_heavy(product_type: ProductTypeLiteral) -> None:
         return
     used_weight, recorded_at_ms = entry
     now_ms = int(time.time() * 1000)
-    if now_ms - recorded_at_ms > 60_000:
+    if (now_ms - recorded_at_ms > 60_000) or (int(now_ms // 60_000) != int(recorded_at_ms // 60_000)):
         _binance_used_weight_1m.pop(product_type, None)
         return
     limit = _BINANCE_WEIGHT_LIMIT_1M.get(product_type, 2400)
@@ -307,6 +307,7 @@ async def fetch_binance_orderbook_snapshot(
         url = f"{BINANCE_SPOT_REST_BASE}/api/v3/depth"
 
     _ensure_binance_rest_allowed(product_type)
+    await _pace_binance_rest_if_heavy(product_type)
     params = {"symbol": raw_sym, "limit": limit}
     http, owns_client = acquire_http_client(client, timeout_sec=DEFAULT_HTTP_TIMEOUT)
     try:
@@ -432,6 +433,7 @@ async def fetch_binance_klines(
         params["endTime"] = end_time_ms
 
     _ensure_binance_rest_allowed(product_type)
+    await _pace_binance_rest_if_heavy(product_type)
     http, owns_client = acquire_http_client(client, timeout_sec=DEFAULT_HTTP_TIMEOUT)
     try:
         resp = await http.get(url, params=params)
@@ -510,7 +512,26 @@ async def fetch_binance_klines_range(
     is_futures = product_type == "FUTURES"
     raw_sym = resolve_binance_raw_symbol(clean_sym, product_type)
 
-    step_ms = 1000 * 60_000
+    tf_duration_ms = {
+        "1s": 1_000,
+        "1m": 60_000,
+        "3m": 180_000,
+        "5m": 300_000,
+        "15m": 900_000,
+        "30m": 1_800_000,
+        "1h": 3_600_000,
+        "2h": 7_200_000,
+        "4h": 14_400_000,
+        "6h": 21_600_000,
+        "8h": 28_800_000,
+        "12h": 43_200_000,
+        "1d": 86_400_000,
+        "1D": 86_400_000,
+        "3d": 259_200_000,
+        "1w": 604_800_000,
+        "1W": 604_800_000,
+    }.get(timeframe, 60_000)
+    step_ms = 1000 * tf_duration_ms
     chunk_windows: list[tuple[int, int]] = []
     cur_t = start_time_ms
     while cur_t <= end_time_ms and len(chunk_windows) * 1000 < max_bars:
@@ -717,6 +738,7 @@ async def fetch_binance_agg_trades(
             params["endTime"] = int(end_time_ms)
 
     _ensure_binance_rest_allowed(product_type)
+    await _pace_binance_rest_if_heavy(product_type)
     http, owns_client = acquire_http_client(client, timeout_sec=DEFAULT_HTTP_TIMEOUT)
     try:
         resp = await http.get(endpoint, params=params)

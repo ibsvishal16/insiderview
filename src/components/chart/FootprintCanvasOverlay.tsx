@@ -437,6 +437,14 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       };
     }, [controlsOpen, infoOpen]);
 
+    const ohlcCacheRef = useRef<{
+      candlesRef: readonly CanonicalCandle[];
+      length: number;
+      lastOpenMs: number;
+      ohlcByOpenMs: Map<number, CanonicalCandle>;
+      ohlcBySec: Map<number, CanonicalCandle>;
+    } | null>(null);
+
     const drawCanvas = useCallback(() => {
       rafIdRef.current = 0;
       const canvas = canvasRef.current;
@@ -482,11 +490,33 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       const barSpacing = ctrl.getBarSpacing();
       const colWidth = Math.max(4, Math.min(180, barSpacing * 0.92));
       const validCandles: readonly CanonicalCandle[] = ctrl.getValidCandles();
-      const ohlcByOpenMs = new Map<number, CanonicalCandle>();
-      const ohlcBySec = new Map<number, CanonicalCandle>();
-      for (const c of validCandles) {
-        ohlcByOpenMs.set(c.openTimeMs, c);
-        ohlcBySec.set(Math.floor(c.openTimeMs / 1000), c);
+      const lastOpenMs =
+        validCandles.length > 0 ? validCandles[validCandles.length - 1].openTimeMs : -1;
+      const cachedOhlc = ohlcCacheRef.current;
+      let ohlcByOpenMs: Map<number, CanonicalCandle>;
+      let ohlcBySec: Map<number, CanonicalCandle>;
+      if (
+        cachedOhlc &&
+        cachedOhlc.candlesRef === validCandles &&
+        cachedOhlc.length === validCandles.length &&
+        cachedOhlc.lastOpenMs === lastOpenMs
+      ) {
+        ohlcByOpenMs = cachedOhlc.ohlcByOpenMs;
+        ohlcBySec = cachedOhlc.ohlcBySec;
+      } else {
+        ohlcByOpenMs = new Map<number, CanonicalCandle>();
+        ohlcBySec = new Map<number, CanonicalCandle>();
+        for (const c of validCandles) {
+          ohlcByOpenMs.set(c.openTimeMs, c);
+          ohlcBySec.set(Math.floor(c.openTimeMs / 1000), c);
+        }
+        ohlcCacheRef.current = {
+          candlesRef: validCandles,
+          length: validCandles.length,
+          lastOpenMs,
+          ohlcByOpenMs,
+          ohlcBySec,
+        };
       }
 
       const sharedMapper = ctrl.getPriceCoordinateMapper(

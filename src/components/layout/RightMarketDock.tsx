@@ -1093,11 +1093,16 @@ export const RightMarketDock: React.FC = () => {
         const pool = visibleTargets.length > 0 ? visibleTargets : watchlistInstruments.slice(0, 15);
         if (pool.length === 0) return;
         const nowMs = Date.now();
-        // Poll 4 visible symbols per cycle in round-robin, keeping Exness REST polls <= 1/45s per symbol
+        const liveSnaps = useAppStore.getState().tickerSnapshots;
+        // Poll 4 visible symbols per cycle in round-robin, skipping symbols with fresh live WS updates
         const batch: Instrument[] = [];
         const batchSize = Math.min(4, pool.length);
         for (let i = 0; i < batchSize; i++) {
           const inst = pool[(roundRobinIdx + i) % pool.length];
+          const snap = liveSnaps[inst.id];
+          if (snap && nowMs - snap.updatedAtMs < 15_000) {
+            continue;
+          }
           if (inst.dataProvider === 'EXNESS_API') {
             const lastMs = exnessLastForceMs.get(inst.id) ?? 0;
             if (nowMs - lastMs < 45_000) continue;
@@ -1105,6 +1110,10 @@ export const RightMarketDock: React.FC = () => {
           } else if (inst.dataProvider === 'FYERS') {
             const lastMs = exnessLastForceMs.get(inst.id) ?? 0;
             if (nowMs - lastMs < 120_000) continue;
+            exnessLastForceMs.set(inst.id, nowMs);
+          } else if (inst.dataProvider === 'BINANCE') {
+            const lastMs = exnessLastForceMs.get(inst.id) ?? 0;
+            if (nowMs - lastMs < 30_000) continue;
             exnessLastForceMs.set(inst.id, nowMs);
           }
           batch.push(inst);
@@ -1221,15 +1230,16 @@ export const RightMarketDock: React.FC = () => {
   useEffect(() => {
     if (!colResizeState) return;
 
-    const handlePointerMove = (e: MouseEvent | PointerEvent) => {
+    const handlePointerMove = (e: PointerEvent) => {
       if (!colResizeRef.current) return;
       const deltaX = colResizeRef.current.startX - e.clientX;
       const newWidth = Math.max(32, Math.min(180, colResizeRef.current.startWidth + deltaX));
       const target = colResizeRef.current.target;
+      const latestWidths = useAppStore.getState().watchlistViewPrefs.columnWidths;
 
       updateWatchlistViewPrefs({
         columnWidths: {
-          ...colWidths,
+          ...latestWidths,
           [target]: Math.round(newWidth),
         },
       });
@@ -1243,17 +1253,13 @@ export const RightMarketDock: React.FC = () => {
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
-    window.addEventListener('mousemove', handlePointerMove);
-    window.addEventListener('mouseup', handlePointerUp);
 
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
-      window.removeEventListener('mousemove', handlePointerMove);
-      window.removeEventListener('mouseup', handlePointerUp);
     };
-  }, [colResizeState, colWidths, updateWatchlistViewPrefs]);
+  }, [colResizeState, updateWatchlistViewPrefs]);
 
   const wlGridTemplate = useMemo(() => {
     const tracks = ['minmax(96px, 1fr)'];

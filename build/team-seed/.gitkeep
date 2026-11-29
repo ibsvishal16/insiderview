@@ -1,0 +1,1 @@
+# Keep build/team-seed directory tracked while ignoring *.json secrets
