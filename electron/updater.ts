@@ -86,6 +86,8 @@ interface PersistedUpdateConfig {
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const INSTALLER_VERSION_RE = /(?:setup[-_ ]?|insiderview[-_ ]?desktop[-_ ]?)(?:setup[-_ ]?)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.exe$/i;
 const GENERIC_VERSION_RE = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.exe$/i;
+export const DEFAULT_GITHUB_OWNER = 'ibsvishal16';
+export const DEFAULT_GITHUB_REPO = 'insiderview-releases';
 
 /**
  * Compares two semver strings.
@@ -500,8 +502,8 @@ export class OfflineUpdaterService {
   private readonly appName: string;
   private readonly isPackaged: boolean;
   private configuredFolder: string | null = null;
-  private githubOwner: string | null = null;
-  private githubRepo: string | null = null;
+  private githubOwner: string | null = DEFAULT_GITHUB_OWNER;
+  private githubRepo: string | null = DEFAULT_GITHUB_REPO;
   private githubToken: string | null = null;
   private autoCheckGithub = true;
   private lastCheckedAt: string | null = null;
@@ -530,11 +532,13 @@ export class OfflineUpdaterService {
       if (typeof raw.configuredFolder === 'string' && raw.configuredFolder.trim()) {
         this.configuredFolder = raw.configuredFolder.trim();
       }
-      if (typeof raw.githubOwner === 'string' && raw.githubOwner.trim()) {
-        this.githubOwner = raw.githubOwner.trim();
+      if ('githubOwner' in raw) {
+        this.githubOwner =
+          typeof raw.githubOwner === 'string' && raw.githubOwner.trim() ? raw.githubOwner.trim() : null;
       }
-      if (typeof raw.githubRepo === 'string' && raw.githubRepo.trim()) {
-        this.githubRepo = raw.githubRepo.trim();
+      if ('githubRepo' in raw) {
+        this.githubRepo =
+          typeof raw.githubRepo === 'string' && raw.githubRepo.trim() ? raw.githubRepo.trim() : null;
       }
       if (typeof raw.githubToken === 'string' && raw.githubToken.trim()) {
         this.githubToken = raw.githubToken.trim();

@@ -28,3 +28,7 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Insiderview Desktop
+publish:
+  - provider: github
+    owner: ibsvishal16
+    repo: insiderview-releases

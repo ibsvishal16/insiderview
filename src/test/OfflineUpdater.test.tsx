@@ -256,6 +256,8 @@ releaseNotes: |
       appName: 'Insiderview Desktop',
       isPackaged: true,
     });
+    expect(service.getState().githubRepo).toBe('ibsvishal16/insiderview-releases');
+    expect(service.getState().autoCheckGithub).toBe(true);
 
     const exeBytes = Buffer.from('GITHUB_RELEASE_NSIS_INSTALLER_V040');
     const exeSha = crypto.createHash('sha512').update(exeBytes).digest('base64');
