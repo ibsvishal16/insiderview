@@ -35,7 +35,9 @@ export function validateIpcSender(
       );
       throw new IpcSecurityError('IPC request rejected: Target window unavailable.');
     }
-    const senderWin = BrowserWindow.fromWebContents(event.sender);
+    const senderWin = (typeof BrowserWindow.fromWebContents === 'function'
+      ? BrowserWindow.fromWebContents(event.sender)
+      : null) ?? ([...expectedWindow].find((w) => !w.isDestroyed() && w.webContents === event.sender) ?? null);
     if (!senderWin || !expectedWindow.has(senderWin) || senderWin.isDestroyed()) {
       logDesktopEvent(
         'ipc_security_rejected',

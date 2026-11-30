@@ -1333,7 +1333,10 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
 
     it('calculates realistic Indian broker NSE option charges, direct FYERS option ticks, spot-up Put loss, and Theta decay', () => {
       const refNowMs = Date.parse('2026-11-27T08:01:11Z'); // 13:31:11 IST
-      const frontExpMs = parseOptionExpiryTimestampMs('01-Dec-2026', {
+      vi.useFakeTimers();
+      vi.setSystemTime(refNowMs);
+      try {
+        const frontExpMs = parseOptionExpiryTimestampMs('01-Dec-2026', {
         isIndian: true,
         referenceNowMs: refNowMs,
       });
@@ -1500,8 +1503,11 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
       });
       state = useAppStore.getState();
       expect(state.paperPositions).toHaveLength(0);
-      expect(state.paperTradeHistory[0].realizedPnl).toBeCloseTo((186.65 - 164.75) * 75 - (buyFee + sellFee), 2);
-      expect(state.paperTradeHistory[0].feesPaid).toBeCloseTo(buyFee + sellFee, 2);
+        expect(state.paperTradeHistory[0].realizedPnl).toBeCloseTo((186.65 - 164.75) * 75 - (buyFee + sellFee), 2);
+        expect(state.paperTradeHistory[0].feesPaid).toBeCloseTo(buyFee + sellFee, 2);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('hides historical traded markers by default on startup and toggles them ON/OFF from Paper Trading header', () => {

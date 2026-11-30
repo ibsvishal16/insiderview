@@ -268,6 +268,7 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = ({
 }) => {
   const greenGradId = `ball-3d-green-${scopeId}`;
   const redGradId = `ball-3d-red-${scopeId}`;
+  const shadowFilterId = `ball-3d-shadow-${scopeId}`;
 
   return (
     <svg
@@ -294,6 +295,9 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = ({
           <stop offset="70%" stopColor={sellGradientStops[1]} />
           <stop offset="100%" stopColor={sellGradientStops[2]} />
         </radialGradient>
+        <filter id={shadowFilterId} x="-25%" y="-25%" width="150%" height="150%">
+          <feDropShadow dx="0" dy="1.5" stdDeviation="1.6" floodColor="#000000" floodOpacity="0.45" />
+        </filter>
       </defs>
 
       {enabled &&
@@ -312,6 +316,7 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = ({
                 cy={b.y}
                 r={b.radius}
                 fill={`url(#${isBuy ? greenGradId : redGradId})`}
+                filter={`url(#${shadowFilterId})`}
                 stroke="#ffffff"
                 strokeOpacity={0.35}
                 strokeWidth={0.9}

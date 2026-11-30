@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 import { useAppStore } from '../store/useAppStore';
 import { CandlestickChartWorkspace } from '../components/chart/CandlestickChartWorkspace';
 import { IndicatorSettingsModal } from '../components/chart/IndicatorSettingsModal';
@@ -95,12 +95,12 @@ describe('VWAP Settings Modal & Indicator Status Legend Controls', () => {
     expect(useAppStore.getState().indicators.some((i) => i.id === 'ema-1')).toBe(false);
   });
 
-  it('opens VWAP settings modal on double-click of VWAP title and configures Options, Appearance & View', () => {
+  it('opens VWAP settings modal on double-click of VWAP title and configures Options, Appearance & View', async () => {
     render(<CandlestickChartWorkspace />);
 
     // Double-clicking the VWAP title opens VWAP settings modal
     fireEvent.doubleClick(screen.getByTestId('indicator-status-vwap-1'));
-    expect(screen.getByTestId('indicator-settings-modal')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('indicator-settings-modal')).toBeInTheDocument());
     expect(screen.getByTestId('indicator-settings-title')).toHaveTextContent('VWAP');
 
     // Tab 1: Options (Source, Period, TimeZone, Deviations)
@@ -155,18 +155,18 @@ describe('VWAP Settings Modal & Indicator Status Legend Controls', () => {
     expect(vwapInd?.bands?.band1Mult).toBe(1.5);
   });
 
-  it('opens indicator settings modal on clicking settings gear icon', () => {
+  it('opens indicator settings modal on clicking settings gear icon', async () => {
     render(<CandlestickChartWorkspace />);
 
     fireEvent.click(screen.getByTestId('indicator-settings-btn-vwap-1'));
-    expect(screen.getByTestId('indicator-settings-modal')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('indicator-settings-modal')).toBeInTheDocument());
 
     // Close with close button
     fireEvent.click(screen.getByTestId('indicator-settings-close-btn'));
     expect(screen.queryByTestId('indicator-settings-modal')).not.toBeInTheDocument();
   });
 
-  it('resets VWAP settings to defaults when Reset Defaults is clicked', () => {
+  it('resets VWAP settings to defaults when Reset Defaults is clicked', async () => {
     act(() => {
       useAppStore.setState({
         indicators: [
@@ -211,7 +211,7 @@ describe('VWAP Settings Modal & Indicator Status Legend Controls', () => {
 
     // Open settings modal
     fireEvent.click(screen.getByTestId('indicator-settings-btn-vwap-1'));
-    expect(screen.getByTestId('indicator-settings-modal')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('indicator-settings-modal')).toBeInTheDocument());
     expect(screen.getByTestId('vwap-source-trigger')).toHaveTextContent('Open');
     expect(screen.getByTestId('vwap-period-trigger')).toHaveTextContent('Monthly');
 

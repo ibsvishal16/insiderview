@@ -100,7 +100,7 @@ def _create_live_adapter(
     config = ExnessConfig(
         account_id=account_id,
         api_key=SecretStr("mock_key"),
-        api_secret=SecretStr("e0c29f04c0528646b95764d7dfc999ec76f1c7d191d4e0e5a96dbcdde2ef2bc5"),
+        api_secret=SecretStr("mock_api_secret_for_testing_xyz"),
         ws_url=ws_url,
         stale_quote_timeout_sec=stale_timeout_sec,
     )

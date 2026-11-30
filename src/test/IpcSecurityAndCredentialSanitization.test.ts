@@ -112,7 +112,7 @@ describe('SEC-02: Electron IPC Sender & Frame Validation', () => {
   let mockWindow: any;
   let mockSupervisor: any;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     mockMainFrame = { id: 'main-frame-root' };
     mockSubFrame = { id: 'untrusted-subframe-child' };
 
@@ -150,6 +150,13 @@ describe('SEC-02: Electron IPC Sender & Frame Validation', () => {
       testExnessConnection: vi.fn().mockResolvedValue({ success: false }),
       disconnectExness: vi.fn().mockResolvedValue({ success: true }),
     };
+
+    // Setup BrowserWindow.fromWebContents mock so Set-based sender validation works
+    const { BrowserWindow } = await import('electron');
+    (BrowserWindow as any).fromWebContents = vi.fn((wc: any) => {
+      if (wc === mockWebContents) return mockWindow;
+      return null;
+    });
   });
 
   it('1. Valid main-frame IPC request is accepted', () => {
@@ -316,6 +323,12 @@ describe('SEC-01: Exness Credential Sanitization & Provider Independence', () =>
       }),
     };
 
+    // Setup BrowserWindow.fromWebContents so Set-based sender validation passes
+    const { BrowserWindow } = await import('electron');
+    (BrowserWindow as any).fromWebContents = vi.fn((wc: any) =>
+      wc === mockWebContents ? mockWindow : null,
+    );
+
     registerIpcHandlers(mockWindow as any, mockSupervisor as any);
 
     const listHandler = mockHandlers.get('instruments:list');
@@ -339,7 +352,7 @@ describe('SEC-01: Exness Credential Sanitization & Provider Independence', () =>
 describe('SEC-02B (Unit Tests): Safe Storage, DPAPI Boundary & Disconnect Lifecycle', () => {
   let supervisor: any;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     supervisor = new BackendSupervisor(process.cwd());
   });
 
@@ -539,6 +552,9 @@ describe('SEC-02B (Unit Tests): Safe Storage, DPAPI Boundary & Disconnect Lifecy
   it('12. Safe Migration: read-back / decryption mismatch aborts migration without purging SQLite', async () => {
     mockEncryptionAvailable = true;
 
+    // Bypass team-seed check so readExnessSecureCredentials mock calls are not consumed early
+    supervisor.ensureTeamSeedApplied = vi.fn().mockResolvedValue(undefined);
+
     supervisor.authenticatedGet = vi.fn().mockResolvedValue({
       has_legacy: true,
       apiKey: 'SOURCE_KEY_VALID',
@@ -645,7 +661,7 @@ describe('SEC-02B (Unit Tests): Safe Storage, DPAPI Boundary & Disconnect Lifecy
 describe('SEC-02C (Unit Tests): FYERS DPAPI Storage & Legacy Migration', () => {
   let supervisor: any;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     supervisor = new BackendSupervisor(process.cwd());
   });
 

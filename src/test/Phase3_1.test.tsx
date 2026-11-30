@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { DEFAULT_CHART_SETTINGS } from '../chart-engine';
 import { backendClient } from '../services/backend-client';
+import { historicalDataManager } from '../services/historical-data-manager';
 import { useAppStore } from '../store/useAppStore';
 import type { CanonicalCandle, Instrument } from '../types/market';
 
@@ -77,6 +78,9 @@ const PHASE31_INSTRUMENTS: Instrument[] = [
   },
 ];
 
+// Use a recent timestamp so the LRU freshness check considers these candles valid
+const RECENT_OPEN_TIME_MS = Date.now() - 30 * 60 * 1000; // 30 min ago
+
 const SPOT_BTC_CANDLES: CanonicalCandle[] = [
   {
     instrumentId: 'COINDCX:SPOT:BTCUSDT',
@@ -84,7 +88,7 @@ const SPOT_BTC_CANDLES: CanonicalCandle[] = [
     provider: 'COINDCX',
     productType: 'SPOT',
     timeframe: '1h',
-    openTimeMs: 1704067200000,
+    openTimeMs: RECENT_OPEN_TIME_MS,
     open: 91000.0,
     high: 91500.0,
     low: 90800.0,
@@ -103,7 +107,7 @@ const FUTURES_BTC_CANDLES: CanonicalCandle[] = [
     provider: 'COINDCX',
     productType: 'FUTURES',
     timeframe: '1h',
-    openTimeMs: 1704067200000,
+    openTimeMs: RECENT_OPEN_TIME_MS,
     open: 91300.0,
     high: 91900.0,
     low: 91100.0,
@@ -118,6 +122,7 @@ const FUTURES_BTC_CANDLES: CanonicalCandle[] = [
 describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle Separation', () => {
   beforeEach(() => {
     backendClient.invalidateCache();
+    historicalDataManager.clear();
     delete window.insiderview;
     useAppStore.setState({
       connectionState: 'CONNECTED',
@@ -129,12 +134,24 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
       isRefreshingCatalog: false,
       activeTimeframe: '1h',
       activeChartType: 'candlestick',
+      activeTabId: 'tab-1',
+      chartTabs: [
+        {
+          id: 'tab-1',
+          title: 'BTCUSDT · 1h',
+          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          timeframe: '1h',
+          chartType: 'candlestick',
+        },
+      ],
       indicators: [
         { id: 'volume-test', typeId: 'volume', name: 'Volume', enabled: true, params: {} },
       ],
       candles: [],
       dataGaps: [],
       candleCoverage: null,
+      candleLoadError: null,
       isLoadingCandles: false,
       crosshairData: null,
       chartSettings: { ...DEFAULT_CHART_SETTINGS },

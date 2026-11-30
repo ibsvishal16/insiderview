@@ -406,6 +406,7 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
 
     await waitFor(() => {
       expect(screen.getByTestId('new-watchlist-btn')).toBeInTheDocument();
+      expect(screen.getByTestId('active-symbol-pill')).toBeInTheDocument();
     });
 
     // 1. New user starts with an empty Default Watchlist and NEVER shows full catalog
@@ -416,7 +417,7 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
 
     // 2. Click Add Instrument inside Watchlist -> opens Header Search discovery
     fireEvent.click(screen.getByTestId('watchlist-add-instrument-btn'));
-    expect(screen.getByTestId('symbol-search-dropdown')).toBeInTheDocument();
+    expect(await screen.findByTestId('symbol-search-dropdown')).toBeInTheDocument();
 
     // Filter CoinDCX Futures + search BTCUSDT and open BTCUSDT Futures in chart
     fireEvent.click(screen.getByTestId('exchange-pill-coindcx'));
@@ -673,7 +674,7 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
       showLast: true,
       showChange: true,
       showChangePct: true,
-      showVolume: true,
+      showVolume: false,
       showLogo: false,
       symbolDisplay: 'description',
     });

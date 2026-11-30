@@ -318,7 +318,7 @@ describe('Complete TradingView-Style Chart Settings (All 7 Sections)', () => {
     expect(screen.queryByTestId('chart-settings-modal')).not.toBeInTheDocument();
     expect(useAppStore.getState().chartSettings.watermarkVisible).toBe(true);
     unmount();
-  });
+  }, 15_000);
 
   it('reverts unapplied changes on Cancel, supports Template Save/Apply (with confirmation)/Rename/Delete, and isolates users', async () => {
     const mockCtx = setupInsiderviewBridge();

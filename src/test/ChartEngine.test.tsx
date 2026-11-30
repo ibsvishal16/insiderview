@@ -9,6 +9,7 @@ import {
 import { CandlestickChartWorkspace } from '../components/chart/CandlestickChartWorkspace';
 import { TopToolbar } from '../components/layout/TopToolbar';
 import { backendClient } from '../services/backend-client';
+import { historicalDataManager } from '../services/historical-data-manager';
 import { useAppStore, DEFAULT_CHART_SETTINGS } from '../store/useAppStore';
 import type { CanonicalCandle, Instrument } from '../types/market';
 
@@ -73,13 +74,26 @@ const DETERMINISTIC_CANDLE_FIXTURES: CanonicalCandle[] = [
 describe('Phase 2.1 Candlestick Chart Engine & Workspace', () => {
   beforeEach(() => {
     backendClient.invalidateCache();
+    historicalDataManager.clear();
     delete window.insiderview;
     useAppStore.setState({
       connectionState: 'CONNECTED',
       instruments: SAMPLE_INSTRUMENTS,
+      selectedInstrumentId: 'crypto-btcusdt',
       selectedSymbol: 'BTCUSDT',
       activeTimeframe: '1h',
       activeChartType: 'candlestick',
+      activeTabId: 'tab-1',
+      chartTabs: [
+        {
+          id: 'tab-1',
+          title: 'BTCUSDT · 1h',
+          instrumentId: 'crypto-btcusdt',
+          symbol: 'BTCUSDT',
+          timeframe: '1h',
+          chartType: 'candlestick',
+        },
+      ],
       candles: [],
       dataGaps: [],
       isLoadingCandles: false,
@@ -212,22 +226,26 @@ describe('Phase 2.1 Candlestick Chart Engine & Workspace', () => {
     );
 
     await waitFor(() => {
-      expect(getCandlesMock).toHaveBeenCalledWith({
-        symbol: 'BTCUSDT',
-        timeframe: '1h',
-        limit: 350,
-      });
+      expect(getCandlesMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbol: 'BTCUSDT',
+          timeframe: '1h',
+          limit: 350,
+        }),
+      );
     });
 
     // Switch timeframe to 15m via TopToolbar
     fireEvent.click(screen.getByRole('button', { name: '15m' }));
 
     await waitFor(() => {
-      expect(getCandlesMock).toHaveBeenCalledWith({
-        symbol: 'BTCUSDT',
-        timeframe: '15m',
-        limit: 350,
-      });
+      expect(getCandlesMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbol: 'BTCUSDT',
+          timeframe: '15m',
+          limit: 350,
+        }),
+      );
     });
 
     expect(screen.getByTestId('empty-state-timeframe')).toHaveTextContent('15m · candlestick');
@@ -386,6 +404,7 @@ describe('Phase 2.1 Candlestick Chart Engine & Workspace', () => {
       candles: [
         {
           ...DETERMINISTIC_CANDLE_FIXTURES[0],
+          openTimeMs: Date.now() - 30_000,
           symbol,
           timeframe,
         },

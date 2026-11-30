@@ -720,7 +720,6 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
       'header-indicators-btn',
       'right-dock-tab-orderbook',
       'right-dock-tab-timesales',
-      'right-dock-tab-optionchain',
       'chart-layers-dropdown-btn',
     ]);
 

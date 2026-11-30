@@ -8,6 +8,7 @@ CoinDCX Spot, CoinDCX Futures, Binance Spot, Binance USD-M Futures, and Exness F
 from __future__ import annotations
 
 import asyncio
+import collections
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import random
@@ -196,7 +197,7 @@ class SubscriptionScheduler:
         self._lock: asyncio.Lock = asyncio.Lock()
 
         # Rate-limiting tracking (rolling 1-second window and minimum inter-message spacing)
-        self._send_timestamps: list[float] = []
+        self._send_timestamps: collections.deque[float] = collections.deque()
         self._last_send_mono: float = 0.0
 
         # Active subscriptions per generation: set(channel_or_stream)

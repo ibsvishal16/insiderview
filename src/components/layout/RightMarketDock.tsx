@@ -1253,11 +1253,15 @@ export const RightMarketDock: React.FC = () => {
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
+    window.addEventListener('mousemove', handlePointerMove as unknown as EventListener);
+    window.addEventListener('mouseup', handlePointerUp);
 
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
+      window.removeEventListener('mousemove', handlePointerMove as unknown as EventListener);
+      window.removeEventListener('mouseup', handlePointerUp);
     };
   }, [colResizeState, updateWatchlistViewPrefs]);
 

@@ -845,12 +845,17 @@ export class CandlestickChartController {
     try {
       fn();
     } finally {
+      this.invalidateCoordinateCache();
       this.currentIntendedMutator = prev;
     }
   }
 
   private handleDebugRangeChange(range: { from: number; to: number } | null): void {
-    if (this.isDisposed || !isChartResetDebugEnabled()) {
+    if (this.isDisposed) {
+      return;
+    }
+    this.invalidateCoordinateCache();
+    if (!isChartResetDebugEnabled()) {
       return;
     }
     if (this.activeResetWatchId === null || Date.now() > this.watchPostResetUntilMs) {
@@ -4139,6 +4144,7 @@ export class CandlestickChartController {
     }
 
     // Ensure stale pre-reset / menu-unmount crosshair coordinates remain cleared after settle
+    this.invalidateCoordinateCache();
     this.lastCrosshairState = null;
     if (typeof this.chart.clearCrosshairPosition === 'function') {
       this.chart.clearCrosshairPosition();

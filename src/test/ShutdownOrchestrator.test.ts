@@ -121,6 +121,11 @@ describe('ISTS-3.4: Shutdown Orchestrator & Electron-Sidecar Lifecycle', () => {
     ShutdownOrchestrator = orchestratorMod.ShutdownOrchestrator;
     const ipcMod = await import(ipcModulePath);
     registerIpcHandlers = ipcMod.registerIpcHandlers;
+
+    // Setup BrowserWindow.fromWebContents so Set-based sender validation falls
+    // through to the webContents identity fallback (w.webContents === event.sender)
+    const { BrowserWindow } = await import('electron');
+    (BrowserWindow as any).fromWebContents = vi.fn(() => null);
   });
 
   afterEach(() => {

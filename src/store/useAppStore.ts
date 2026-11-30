@@ -188,6 +188,17 @@ export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayoutSettings = {
   paperBuySellWidgetOpen: true,
 };
 
+function createDefaultChartTab(): ChartTabItem {
+  return {
+    id: 'tab-1',
+    title: 'BTCUSDT · 1h',
+    instrumentId: 'COINDCX:SPOT:BTCUSDT',
+    symbol: 'BTCUSDT',
+    timeframe: '1h',
+    chartType: 'candlestick',
+  };
+}
+
 function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId: string } {
   try {
     if (typeof window !== 'undefined' && window.location?.search) {
@@ -245,14 +256,7 @@ function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId: strin
     }
   } catch {}
 
-  const defaultTab: ChartTabItem = {
-    id: 'tab-1',
-    title: 'BTCUSDT · 1h',
-    instrumentId: 'COINDCX:SPOT:BTCUSDT',
-    symbol: 'BTCUSDT',
-    timeframe: '1h',
-    chartType: 'candlestick',
-  };
+  const defaultTab = createDefaultChartTab();
   return { chartTabs: [defaultTab], activeTabId: defaultTab.id };
 }
 
@@ -1188,7 +1192,7 @@ export function sanitizeWatchlistViewPrefs(
     showVolume: typeof r.showVolume === 'boolean' ? r.showVolume : fallback.showVolume,
     showLogo: typeof r.showLogo === 'boolean' ? r.showLogo : fallback.showLogo,
     symbolDisplay: r.symbolDisplay === 'description' ? 'description' : fallback.symbolDisplay === 'description' ? 'ticker' : fallback.symbolDisplay,
-    columnWidths,
+    ...(columnWidths ? { columnWidths } : {}),
   };
 }
 
@@ -2488,13 +2492,19 @@ function buildCalibratedOptionDetails(
   const isInd = currency === 'INR' || isIndianOptionUnderlying(details.underlyingSymbol || details.contractSymbol);
   const riskFreeRate = details.riskFreeRate ?? (isInd ? 0.07 : 0.045);
   const entrySpot = details.entrySpotPrice && details.entrySpotPrice > 0 ? details.entrySpotPrice : spotPrice;
+  const shouldKeepExistingQuoteTs =
+    Boolean(details.lastExchangeQuoteAtMs && details.lastExchangeQuoteAtMs > 0) &&
+    (preserveExistingAnchor ||
+      !quotePrice ||
+      (details.lastExchangeQuote !== undefined && Math.abs(details.lastExchangeQuote - quotePrice) < 1e-9));
+  const anchorQuoteAtMs = shouldKeepExistingQuoteTs ? details.lastExchangeQuoteAtMs! : nowMs;
   let nextTheta = normalizeSignedOptionTheta(details.theta);
   const effectiveSpot = spotPrice > 0 ? spotPrice : entrySpot;
-  if (effectiveSpot > 0 && details.strike > 0 && details.expiryMs > nowMs) {
+  if (effectiveSpot > 0 && details.strike > 0 && details.expiryMs > anchorQuoteAtMs) {
     const bs = evaluateOptionWithDecay(
       { ...details, riskFreeRate },
       effectiveSpot,
-      nowMs,
+      anchorQuoteAtMs,
     );
     if (Number.isFinite(bs.greeks.theta) && nextTheta === undefined) {
       nextTheta = bs.greeks.theta;
@@ -2511,8 +2521,7 @@ function buildCalibratedOptionDetails(
         : quotePrice > 0
           ? quotePrice
           : details.lastExchangeQuote,
-    lastExchangeQuoteAtMs:
-      preserveExistingAnchor && details.lastExchangeQuoteAtMs ? details.lastExchangeQuoteAtMs : nowMs,
+    lastExchangeQuoteAtMs: anchorQuoteAtMs,
     lastExchangeSpot:
       preserveExistingAnchor && details.lastExchangeSpot && details.lastExchangeSpot > 0
         ? details.lastExchangeSpot
@@ -5131,6 +5140,8 @@ export const useAppStore = create<AppState>((set) => {
     clearUserScopedBoolPref(PAPER_BUYSELL_WIDGET_STORAGE_KEY);
     clearUserScopedBoolPref(PAPER_HISTORICAL_LEVELS_STORAGE_KEY);
     clearUserScopedBoolPref(TRADING_SHOW_BUYSELL_STORAGE_KEY);
+    const defaultTab = createDefaultChartTab();
+    persistChartTabs([defaultTab], defaultTab.id);
     set({
       authState: 'UNAUTHENTICATED',
       currentUser: null,
@@ -5138,6 +5149,8 @@ export const useAppStore = create<AppState>((set) => {
       authSessionExpiresAt: null,
       legacyImportAvailable: false,
       cloudSyncActive: false,
+      chartTabs: [defaultTab],
+      activeTabId: defaultTab.id,
       appTheme: DEFAULT_USER_WORKSPACE_PREFERENCES.theme,
   uiStyle: readSavedUiStyle(),
       watchlists: DEFAULT_WATCHLISTS.map((w) => ({ ...w, symbols: [...w.symbols] })),

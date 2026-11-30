@@ -335,7 +335,7 @@ describe('OrderBook Virtualized Windowing Tests (OPT-02)', () => {
       expect(spreadBar).toBeInTheDocument();
 
       // Top spacer for asks should be present when centered (since top asks are virtualized away)
-      const topAskSpacer = screen.getByTestId('orderbook-asks-top-spacer');
+      const topAskSpacer = await screen.findByTestId('orderbook-asks-top-spacer');
       expect(topAskSpacer).toBeInTheDocument();
 
       // Spread bar sits between asks and bids

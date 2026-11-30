@@ -3045,7 +3045,7 @@ class DatabaseManager:
                 }
 
     async def touch_user_session(self, session_id: str) -> None:
-        async with self._db_lock:
+        async def _do() -> None:
             now_iso = datetime.now(timezone.utc).isoformat()
             await self.connection.execute(
                 "UPDATE user_sessions SET last_seen_at = ? WHERE id = ?;",
@@ -3053,15 +3053,22 @@ class DatabaseManager:
             )
             await self.connection.commit()
 
+        await self.execute_write_with_retry("touch_user_session", _do)
+
     async def revoke_session_by_token_hash(self, token_hash: str) -> bool:
-        async with self._db_lock:
+        result_holder: list[int] = []
+
+        async def _do() -> None:
             now_iso = datetime.now(timezone.utc).isoformat()
             cur = await self.connection.execute(
                 "UPDATE user_sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL;",
                 (now_iso, token_hash),
             )
             await self.connection.commit()
-            return cur.rowcount > 0
+            result_holder.append(cur.rowcount)
+
+        await self.execute_write_with_retry("revoke_session_by_token_hash", _do)
+        return bool(result_holder and result_holder[0] > 0)
 
     async def get_user_workspace_setting(
         self, user_id: str, setting_key: str

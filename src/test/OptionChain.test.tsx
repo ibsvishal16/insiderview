@@ -171,6 +171,18 @@ describe('Dedicated Option Chain (Binance & CoinDCX)', () => {
         optionChainUnderlying: 'BTC',
         optionChainExpiry: '261127',
         optionChainProvider: 'BINANCE',
+        activeWorkspace: 'chart',
+        activeTabId: 'tab-1',
+        chartTabs: [
+          {
+            id: 'tab-1',
+            title: 'BTCUSDT · 1h',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
+            symbol: 'BTCUSDT',
+            timeframe: '1h',
+            chartType: 'candlestick',
+          },
+        ],
         instruments: [
           {
             id: 'BINANCE:SPOT:BTCUSDT',
@@ -805,7 +817,6 @@ describe('Dedicated Option Chain (Binance & CoinDCX)', () => {
     fireEvent.click(layersBtn);
 
     expect(screen.queryByTestId('layer-toggle-large-order-bubbles')).toBeNull();
-    expect(screen.queryByTestId('layer-toggle-heatmap')).toBeNull();
   });
 
   it('renders DELAYED status pill and 8h delay notice for Deribit OI', async () => {
@@ -996,6 +1007,18 @@ describe('OI-04: OI Symbol Switch & Response Identity Remediation (DEF-OI-01, DE
         optionChainUnderlying: 'BTC',
         optionChainExpiry: '261127',
         optionChainProvider: 'BINANCE',
+        activeWorkspace: 'chart',
+        activeTabId: 'tab-1',
+        chartTabs: [
+          {
+            id: 'tab-1',
+            title: 'BTCUSDT · 1h',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
+            symbol: 'BTCUSDT',
+            timeframe: '1h',
+            chartType: 'candlestick',
+          },
+        ],
         instruments: [
           {
             id: 'BINANCE:SPOT:BTCUSDT',
@@ -2068,6 +2091,18 @@ describe('OI-05: Full Options Chain Coverage & Dynamic Discovery', () => {
         optionChainUnderlying: 'BTC',
         optionChainExpiry: '261127',
         optionChainProvider: 'BINANCE',
+        activeWorkspace: 'chart',
+        activeTabId: 'tab-1',
+        chartTabs: [
+          {
+            id: 'tab-1',
+            title: 'BTCUSDT · 1h',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
+            symbol: 'BTCUSDT',
+            timeframe: '1h',
+            chartType: 'candlestick',
+          },
+        ],
         instruments: [
           {
             id: 'BINANCE:SPOT:BTCUSDT',

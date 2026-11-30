@@ -9,6 +9,13 @@ import {
 } from 'lucide-react';
 import type { AlertSeverity, ScannerConfig, UnifiedAlertEvent } from '../../types/scanner';
 
+const MAX_RENDERED_ALERT_CARDS = 200;
+const EVENT_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
 export interface ScannerLiveEventFeedProps {
   alerts: UnifiedAlertEvent[];
   scanners: ScannerConfig[];
@@ -243,7 +250,7 @@ export const ScannerLiveEventFeed: React.FC<ScannerLiveEventFeedProps> = ({
             </p>
           </div>
         ) : (
-          filteredAlerts.map((alert) => {
+          filteredAlerts.slice(0, MAX_RENDERED_ALERT_CARDS).map((alert) => {
             const scannerInfo = alert.scannerId ? scannerNameMap.get(alert.scannerId) : null;
             const isAck = alert.lifecycleState === 'ACKNOWLEDGED';
             const isDismissed = alert.lifecycleState === 'DISMISSED';
@@ -277,7 +284,7 @@ export const ScannerLiveEventFeed: React.FC<ScannerLiveEventFeedProps> = ({
                   </div>
 
                   <span style={{ fontSize: '10px', color: '#848E9C' }}>
-                    {new Date(alert.timestampMs).toLocaleTimeString()}
+                    {EVENT_TIME_FORMATTER.format(alert.timestampMs)}
                   </span>
                 </div>
 
