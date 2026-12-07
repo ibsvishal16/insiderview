@@ -10,7 +10,7 @@ import type { CanonicalCandle } from '../types/market';
 const require = createRequire(import.meta.url);
 
 function extractAdaptiveWickFn(source: string): (barWidth: number, dpr: number) => number {
-  const marker = '/* iv-adaptive-wick */';
+  const marker = '/* iv-adaptive-wick-v3 */';
   const idx = source.indexOf(marker);
   expect(idx).toBeGreaterThan(-1);
   const exprStart = source.indexOf('((__ivBw,__ivDpr)=>', idx);
@@ -37,21 +37,21 @@ describe('Candle Wick Rendering & Adaptive Width Patch', () => {
       const content = fs.readFileSync(path.join(distDir, file), 'utf-8');
       const computeWick = extractAdaptiveWickFn(content);
 
-      // 1x DPI: scales smoothly with candle body width without losing 1px YUV/LCD chroma
+      // 1x DPI: razor-sharp 1px hairline wicks at all zoom levels
       expect(computeWick(3, 1)).toBe(1);
-      expect(computeWick(6, 1)).toBe(2);
-      expect(computeWick(12, 1)).toBe(2);
-      expect(computeWick(19, 1)).toBe(3);
-      expect(computeWick(33, 1)).toBe(3);
+      expect(computeWick(6, 1)).toBe(1);
+      expect(computeWick(12, 1)).toBe(1);
+      expect(computeWick(19, 1)).toBe(1);
+      expect(computeWick(33, 1)).toBe(1);
 
       // Sub-1x browser zoom never collapses wick width to 0
-      expect(computeWick(10, 0.8)).toBe(2);
+      expect(computeWick(10, 0.8)).toBe(1);
       expect(computeWick(4, 0.8)).toBe(1);
 
-      // 2x Retina DPI scales proportionally
+      // 2x Retina DPI stays crisp 1 CSS pixel (2 device pixels)
       expect(computeWick(8, 2)).toBe(2);
-      expect(computeWick(12, 2)).toBe(4);
-      expect(computeWick(38, 2)).toBe(6);
+      expect(computeWick(12, 2)).toBe(2);
+      expect(computeWick(38, 2)).toBe(2);
     }
   });
 
@@ -111,7 +111,7 @@ describe('Candle Wick Rendering & Adaptive Width Patch', () => {
       _internal_barWickColor: '#F23645',
     };
 
-    // Wide 4h zoom (barSpacing=40) -> 3px wick centered in 33px odd body
+    // Wide 4h zoom (barSpacing=40) -> razor-sharp 1px wick centered in odd body
     const renderer = new harness();
     renderer._internal_setData({
       _internal_barSpacing: 40,
@@ -130,12 +130,12 @@ describe('Candle Wick Rendering & Adaptive Width Patch', () => {
     const [upperWick, lowerWick, bodyRect] = fillRectCalls;
     expect(upperWick.fillStyle).toBe('#F23645');
     expect(lowerWick.fillStyle).toBe('#F23645');
-    expect(upperWick.w).toBe(3);
-    expect(lowerWick.w).toBe(3);
+    expect(upperWick.w).toBe(1);
+    expect(lowerWick.w).toBe(1);
     expect(bodyRect.w % 2).toBe(1);
     expect(upperWick.x - bodyRect.x).toBe(bodyRect.x + bodyRect.w - (upperWick.x + upperWick.w));
 
-    // Medium zoom (barSpacing=10) -> 2px wick centered in even body
+    // Medium zoom (barSpacing=10) -> razor-sharp 1px wick centered in odd body
     fillRectCalls.length = 0;
     renderer._internal_setData({
       _internal_barSpacing: 10,
@@ -151,9 +151,9 @@ describe('Candle Wick Rendering & Adaptive Width Patch', () => {
     });
 
     expect(fillRectCalls.length).toBe(3);
-    expect(fillRectCalls[0].w).toBe(2);
-    expect(fillRectCalls[1].w).toBe(2);
-    expect(fillRectCalls[2].w % 2).toBe(0);
+    expect(fillRectCalls[0].w).toBe(1);
+    expect(fillRectCalls[1].w).toBe(1);
+    expect(fillRectCalls[2].w % 2).toBe(1);
     expect(fillRectCalls[0].x - fillRectCalls[2].x).toBe(
       fillRectCalls[2].x + fillRectCalls[2].w - (fillRectCalls[0].x + fillRectCalls[0].w),
     );
@@ -181,7 +181,7 @@ describe('Candle Wick Rendering & Adaptive Width Patch', () => {
       chartType: 'candlestick',
       settings: { ...DEFAULT_CHART_SETTINGS, colorBarsBasedOnPreviousClose: true },
     });
-    expect(candleSeries.candleData[0].wickColor).toBe('#F23645');
+    expect(candleSeries.candleData[0].wickColor).toBe('#F6465D');
 
     const fpSeries = buildChartSeriesForType({
       candles,

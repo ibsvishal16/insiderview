@@ -139,8 +139,8 @@ export const TRADINGVIEW_MIDNIGHT_THEME = Object.freeze({
   textColor: '#8B95A7',
 });
 
-export const DEFAULT_VISIBLE_BARS = 280;
-export const DEFAULT_RIGHT_OFFSET_BARS = 48;
+export const DEFAULT_VISIBLE_BARS = 220;
+export const DEFAULT_RIGHT_OFFSET_BARS = 12;
 
 const WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
@@ -696,11 +696,14 @@ export class CandlestickChartController {
         autoScale: this.currentSettings.autoScale,
         invertScale: this.currentSettings.invertPriceScale,
         mode: scaleMode,
-        tickMarkDensity: 2.8,
+        tickMarkDensity: 2.2,
+        alignLabels: true,
+        entireTextOnly: true,
+        minimumWidth: 68,
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
-            ? Math.max(0.22, this.currentSettings.scaleMarginBottom)
+            ? Math.max(0.18, this.currentSettings.scaleMarginBottom)
             : this.currentSettings.scaleMarginBottom,
         },
       },
@@ -711,11 +714,14 @@ export class CandlestickChartController {
         autoScale: this.currentSettings.autoScale,
         invertScale: this.currentSettings.invertPriceScale,
         mode: scaleMode,
-        tickMarkDensity: 2.8,
+        tickMarkDensity: 2.2,
+        alignLabels: true,
+        entireTextOnly: true,
+        minimumWidth: 68,
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
-            ? Math.max(0.22, this.currentSettings.scaleMarginBottom)
+            ? Math.max(0.18, this.currentSettings.scaleMarginBottom)
             : this.currentSettings.scaleMarginBottom,
         },
       },
@@ -726,7 +732,7 @@ export class CandlestickChartController {
         timeVisible: true,
         secondsVisible: this.secondsVisibleFromTimeframe || this.currentSettings.showSecondsOnAxis,
         rightOffset: DEFAULT_RIGHT_OFFSET_BARS,
-        barSpacing: 4.5,
+        barSpacing: 5.5,
         minBarSpacing: 0.05,
         shiftVisibleRangeOnNewBar: false,
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
@@ -1021,6 +1027,14 @@ export class CandlestickChartController {
     const isLogicalTimeTransition =
       usesLogicalOrderflowTimeMap(prevType) || usesLogicalOrderflowTimeMap(chartType);
     this.renderCurrentSeries(isLogicalTimeTransition);
+    // When leaving Footprint (wide 56px+ cluster spacing) back to normal candlestick/line/HA,
+    // restore crisp TradingView candle width (~8.5px spacing) so candles don't appear oversized.
+    if (prevType === 'footprint' && chartType !== 'footprint' && this.getBarSpacing() > 14) {
+      this.zoomToBarSpacing(5.5);
+      if (this.chart && this.currentSettings.autoScale) {
+        this.chart.priceScale('right').applyOptions({ autoScale: true });
+      }
+    }
   }
 
   public getChartType(): ChartType {
@@ -2072,9 +2086,11 @@ export class CandlestickChartController {
       }
       this.volumeSeries = null;
     }
-    const topMargin = Math.max(0.02, Math.min(0.45, (this.currentSettings.scaleMarginTop ?? 10) / 100));
-    const baseBottom = Math.max(0.02, Math.min(0.45, (this.currentSettings.scaleMarginBottom ?? 8) / 100));
-    const bottomMargin = showVol ? Math.max(baseBottom, 0.22) : baseBottom;
+    const rawTop = this.currentSettings.scaleMarginTop ?? 0.1;
+    const rawBottom = this.currentSettings.scaleMarginBottom ?? 0.08;
+    const topMargin = Math.max(0.04, Math.min(0.45, rawTop > 1 ? rawTop / 100 : rawTop));
+    const baseBottom = Math.max(0.04, Math.min(0.45, rawBottom > 1 ? rawBottom / 100 : rawBottom));
+    const bottomMargin = showVol ? Math.max(baseBottom, 0.18) : baseBottom;
     const margins = { top: topMargin, bottom: bottomMargin };
     this.chart.priceScale('right').applyOptions({ scaleMargins: margins });
     if (
@@ -3028,6 +3044,53 @@ export class CandlestickChartController {
       return null;
     }
 
+    // Symmetric wall-clock UTC time conversion for Renko / Range / Line-Break / Volume / Delta charts
+    // so drawings created or dragged on logical-time charts round-trip cleanly with resolveChartTimeCoordinate().
+    if (
+      usesLogicalOrderflowTimeMap(this.activeChartType) &&
+      this.renkoTimeMap.size > 0 &&
+      this.renderedTimeSecs.length > 0
+    ) {
+      const logical = preciseTime
+        ? this.coordinateToContinuousLogical(x)
+        : this.chart.timeScale().coordinateToLogical(x);
+      if (logical !== null && Number.isFinite(logical)) {
+        const lastIdx = this.renderedTimeSecs.length - 1;
+        const getBrickSec = (idx: number): number => {
+          const logSec = this.renderedTimeSecs[idx];
+          const realMs = this.renkoTimeMap.get(logSec);
+          return realMs !== undefined ? realMs / 1000 : logSec;
+        };
+        const firstSec = getBrickSec(0);
+        const lastSec = getBrickSec(lastIdx);
+        const fallbackStepSec = this.inferFallbackStepSec();
+        const avgBrickSec =
+          lastIdx > 0 ? Math.max(fallbackStepSec, (lastSec - firstSec) / lastIdx) : fallbackStepSec;
+        let realTimeSec: number;
+        if (logical <= 0) {
+          realTimeSec = firstSec + logical * avgBrickSec;
+        } else if (logical >= lastIdx) {
+          const latestSourceSec =
+            this.validCandles.length > 0
+              ? this.validCandles[this.validCandles.length - 1].openTimeMs / 1000
+              : lastSec;
+          const anchorSec = Math.max(lastSec, latestSourceSec);
+          realTimeSec = anchorSec + (logical - lastIdx) * avgBrickSec;
+        } else if (preciseTime) {
+          const leftIdx = Math.floor(logical);
+          const rightIdx = Math.min(lastIdx, leftIdx + 1);
+          const frac = logical - leftIdx;
+          const tLeft = getBrickSec(leftIdx);
+          const tRight = getBrickSec(rightIdx);
+          realTimeSec = tLeft + (tRight - tLeft) * frac;
+        } else {
+          const snappedIdx = Math.max(0, Math.min(lastIdx, Math.round(logical)));
+          realTimeSec = getBrickSec(snappedIdx);
+        }
+        return { timeSec: realTimeSec, price };
+      }
+    }
+
     // Precise continuous time calculation for smooth freehand & TradingView-style drawing (brush, rectangle, trendline)
     if (preciseTime && this.renderedTimeSecs.length > 0) {
       const logical = this.coordinateToContinuousLogical(x);
@@ -3815,10 +3878,14 @@ export class CandlestickChartController {
     if (cached !== undefined) {
       return cached;
     }
-    const exactX = this.chart.timeScale().timeToCoordinate(timeSec as UTCTimestamp);
-    if (exactX !== null && Number.isFinite(exactX)) {
-      if (this._timeCoordCache.size < 2048) this._timeCoordCache.set(timeSec, exactX);
-      return exactX;
+    const useRenkoRealTime =
+      usesLogicalOrderflowTimeMap(this.activeChartType) && this.renkoTimeMap.size > 0;
+    if (!useRenkoRealTime) {
+      const exactX = this.chart.timeScale().timeToCoordinate(timeSec as UTCTimestamp);
+      if (exactX !== null && Number.isFinite(exactX)) {
+        if (this._timeCoordCache.size < 2048) this._timeCoordCache.set(timeSec, exactX);
+        return exactX;
+      }
     }
 
     const arr = this.renderedTimeSecs;
@@ -3827,7 +3894,59 @@ export class CandlestickChartController {
     const fallbackStepSec = this.inferFallbackStepSec();
 
     let res: number | null = null;
-    if (timeSec <= arr[0]) {
+    if (useRenkoRealTime) {
+      const targetMs = timeSec * 1000;
+      const getBrickMs = (idx: number) => this.renkoTimeMap.get(arr[idx]) ?? arr[idx] * 1000;
+      const firstMs = getBrickMs(0);
+      const lastIdx = len - 1;
+      const lastBrickMs = getBrickMs(lastIdx);
+      const latestSourceMs =
+        this.validCandles.length > 0
+          ? this.validCandles[this.validCandles.length - 1].openTimeMs
+          : lastBrickMs;
+
+      if (targetMs <= firstMs) {
+        const avgBrickSec =
+          lastIdx > 0 ? Math.max(fallbackStepSec, (lastBrickMs - firstMs) / 1000 / lastIdx) : fallbackStepSec;
+        const barOffset = (targetMs - firstMs) / 1000 / Math.max(1, avgBrickSec);
+        res = this.interpolateLogicalCoordinate(barOffset);
+      } else if (targetMs >= lastBrickMs) {
+        const anchorMs = Math.max(lastBrickMs, latestSourceMs);
+        const cutoffMs = anchorMs + fallbackStepSec * 1000;
+        if (targetMs <= cutoffMs) {
+          // Underlying candles have already reached this timestamp, even if price hasn't moved
+          // a full Renko box yet — anchor cleanly at the latest brick instead of flying off into empty space.
+          res = this.interpolateLogicalCoordinate(lastIdx);
+        } else {
+          const avgBrickSec =
+            lastIdx > 0 ? Math.max(fallbackStepSec, (lastBrickMs - firstMs) / 1000 / lastIdx) : fallbackStepSec;
+          const barOffset = (targetMs - cutoffMs) / 1000 / Math.max(1, avgBrickSec);
+          res = this.interpolateLogicalCoordinate(lastIdx + Math.min(200, barOffset));
+        }
+      } else {
+        // Binary search real wall-clock brick timestamps
+        let lo = 1;
+        let hi = lastIdx;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (getBrickMs(mid) < targetMs) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+        const tRight = getBrickMs(lo);
+        if (tRight === targetMs) {
+          res = this.interpolateLogicalCoordinate(lo);
+        } else {
+          const leftIdx = lo - 1;
+          const tLeft = getBrickMs(leftIdx);
+          const span = Math.max(1, tRight - tLeft);
+          const frac = (targetMs - tLeft) / span;
+          res = this.interpolateLogicalCoordinate(leftIdx + frac);
+        }
+      }
+    } else if (timeSec <= arr[0]) {
       const barOffset = computeTimeframeBarOffset(arr[0], timeSec, tf, fallbackStepSec);
       res = this.interpolateLogicalCoordinate(barOffset);
     } else {
@@ -3934,7 +4053,11 @@ export class CandlestickChartController {
       renderedCount >= maxDataBars
         ? DEFAULT_RIGHT_OFFSET_BARS
         : Math.max(6, Math.round(dataBarsToShow * (DEFAULT_RIGHT_OFFSET_BARS / maxDataBars)));
-    const visibleBars = Math.max(25, dataBarsToShow + effectiveRightOffset);
+    // Keep sleek TradingView-slim candlestick width (~5.5px barSpacing) even on shorter datasets
+    // while preserving exact 280-bar reset on full datasets.
+    const plotWidth = this.getEffectivePlotWidth();
+    const minBarsForTvWidth = plotWidth > 0 ? Math.max(25, Math.min(240, Math.round(plotWidth / 5.5))) : 25;
+    const visibleBars = Math.max(minBarsForTvWidth, dataBarsToShow + effectiveRightOffset);
     const rightBar = renderedCount - 1 + effectiveRightOffset;
     const leftBar = rightBar - (visibleBars - 1);
     return { from: leftBar, to: rightBar };
@@ -3959,13 +4082,24 @@ export class CandlestickChartController {
       return;
     }
     const priceSpan = maxHigh - minLow;
-    const pad =
+    const rawTop = this.currentSettings.scaleMarginTop ?? 0.1;
+    const rawBottom = this.currentSettings.scaleMarginBottom ?? 0.08;
+    const topFrac = Math.max(0.08, Math.min(0.35, rawTop > 1 ? rawTop / 100 : rawTop));
+    const bottomFrac = Math.max(
+      this.isVolumeActive() ? 0.18 : 0.08,
+      Math.min(0.4, rawBottom > 1 ? rawBottom / 100 : rawBottom),
+    );
+    const topPad =
       priceSpan > 0
-        ? priceSpan * 0.08
+        ? priceSpan * (topFrac / Math.max(0.35, 1 - topFrac - bottomFrac))
+        : Math.max(Math.abs(maxHigh) * 0.005, this.pipSize * 10);
+    const bottomPad =
+      priceSpan > 0
+        ? priceSpan * (bottomFrac / Math.max(0.35, 1 - topFrac - bottomFrac))
         : Math.max(Math.abs(maxHigh) * 0.005, this.pipSize * 10);
     this.chart.priceScale('right').setVisibleRange({
-      from: minLow - pad,
-      to: maxHigh + pad,
+      from: minLow - bottomPad,
+      to: maxHigh + topPad,
     });
   }
 
@@ -4932,7 +5066,7 @@ export class CandlestickChartController {
     let isOverRightPriceScale = false;
     try {
       const rightW = this.chart.priceScale('right').width();
-      if (rightW > 0 && rect && anchorX !== undefined) {
+      if (rightW > 0 && rect && rect.width > rightW && anchorX !== undefined) {
         isOverRightPriceScale = anchorX >= (rect.width - rightW - 4);
       }
     } catch {
@@ -5786,11 +5920,14 @@ export class CandlestickChartController {
         autoScale: this.currentSettings.autoScale,
         invertScale: this.currentSettings.invertPriceScale,
         mode: scaleMode,
-        tickMarkDensity: 2.8,
+        tickMarkDensity: 2.2,
+        alignLabels: true,
+        entireTextOnly: true,
+        minimumWidth: 68,
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
-            ? Math.max(0.22, this.currentSettings.scaleMarginBottom)
+            ? Math.max(0.18, this.currentSettings.scaleMarginBottom)
             : this.currentSettings.scaleMarginBottom,
         },
       },
@@ -5801,11 +5938,14 @@ export class CandlestickChartController {
         autoScale: this.currentSettings.autoScale,
         invertScale: this.currentSettings.invertPriceScale,
         mode: scaleMode,
-        tickMarkDensity: 2.8,
+        tickMarkDensity: 2.2,
+        alignLabels: true,
+        entireTextOnly: true,
+        minimumWidth: 68,
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
-            ? Math.max(0.22, this.currentSettings.scaleMarginBottom)
+            ? Math.max(0.18, this.currentSettings.scaleMarginBottom)
             : this.currentSettings.scaleMarginBottom,
         },
       },

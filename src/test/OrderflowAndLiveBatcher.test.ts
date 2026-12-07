@@ -544,7 +544,8 @@ describe('Step 2: Batched Live IPC Emitter & DuckDB Orderflow Compute Engine', (
         limit: 720,
       });
 
-      expect(fetchSubCandlesMock).toHaveBeenCalledTimes(1);
+      const parentCalls = fetchSubCandlesMock.mock.calls.filter(([req]) => req?.timeframe === '1h');
+      expect(parentCalls).toHaveLength(1);
       const fpCandles = fp.candles as Array<{ candleOpenMs: number; isEstimated: boolean; candleDelta: number }>;
       expect(fpCandles).toHaveLength(720);
       expect(fpCandles[0].candleOpenMs).toBe(start30d);

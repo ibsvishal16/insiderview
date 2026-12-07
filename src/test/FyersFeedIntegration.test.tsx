@@ -289,28 +289,10 @@ describe('FYERS (NSE & BSE) Pure TypeScript HTTP REST Feed', () => {
           },
         });
       }
-      if (url.includes('RELIANCE.NS')) {
+      if (url.includes('/data/history') && url.includes('RELIANCE')) {
         return jsonResponse({
-          chart: {
-            result: [
-              {
-                meta: { regularMarketPrice: 1349.1 },
-                timestamp: [hourStartSec],
-                indicators: {
-                  quote: [
-                    {
-                      open: [1345.0],
-                      high: [1349.8],
-                      low: [1344.5],
-                      close: [1349.1],
-                      volume: [45500],
-                    },
-                  ],
-                },
-              },
-            ],
-            error: null,
-          },
+          s: 'ok',
+          candles: [[hourStartSec, 1345.0, 1349.8, 1344.5, 1349.1, 45500]],
         });
       }
       return jsonResponse({ error: 'not found' }, 404);
@@ -321,7 +303,10 @@ describe('FYERS (NSE & BSE) Pure TypeScript HTTP REST Feed', () => {
       sink: (evt) => events.push(evt),
       flushIntervalMs: 10,
     });
-    const adapter = new FyersRestAdapter({ fetchFn: mockFetch });
+    const adapter = new FyersRestAdapter({
+      fetchFn: mockFetch,
+      getCredentials: () => ({ appId: 'TESTAPP-100', accessToken: 'TEST_TOKEN' }),
+    });
     const manager = new MarketFeedManager({
       storage,
       adapters: [adapter],
@@ -347,7 +332,7 @@ describe('FYERS (NSE & BSE) Pure TypeScript HTTP REST Feed', () => {
         limit: 50,
       });
       expect(candles.count).toBe(1);
-      expect(candles.source).toBe('fyers_public_rest');
+      expect(candles.source).toBe('fyers_rest');
       expect(candles.candles[0].close).toBe(1349.1);
 
       const polled = await manager.pollActiveSubscriptions();
@@ -356,9 +341,10 @@ describe('FYERS (NSE & BSE) Pure TypeScript HTTP REST Feed', () => {
       expect(events.some((e) => e.type === 'live_candle_update')).toBe(true);
       expect(events.some((e) => e.type === 'live_quote_update')).toBe(true);
 
-      // Futures require FYERS OAuth token — clear actionable error
+      // Unauthenticated FYERS adapter fails cleanly with actionable error (zero Yahoo fallback)
+      const unauthAdapter = new FyersRestAdapter({ fetchFn: mockFetch });
       await expect(
-        adapter.fetchCandles({
+        unauthAdapter.fetchCandles({
           instrumentId: 'FYERS:FUTURES:NIFTY26DECFUT',
           symbol: 'NIFTY26DECFUT',
           timeframe: '5m',

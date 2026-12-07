@@ -110,9 +110,12 @@ function toBrokerFuturesResolution(timeframe: string): { resolution: string; sou
     case '1D':
     case '3d':
     case '3D':
+      return { resolution: '1D', sourceMs: 86_400_000, targetMs };
     case '1w':
     case '1W':
-      return { resolution: '1D', sourceMs: 86_400_000, targetMs };
+      return { resolution: '1w', sourceMs: 604_800_000, targetMs };
+    case '1M':
+      return { resolution: '1M', sourceMs: 2_592_000_000, targetMs };
     default:
       return null;
   }
@@ -605,7 +608,7 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
         const fromSec =
           req.startTimeMs && req.startTimeMs > 0
             ? Math.floor(req.startTimeMs / 1000)
-            : toSec - Math.ceil((rawBarsNeeded * resPlan.sourceMs) / 1000);
+            : Math.max(0, toSec - Math.ceil((rawBarsNeeded * resPlan.sourceMs) / 1000));
         const qs = new URLSearchParams({
           pair: brokerPair,
           from: String(fromSec),

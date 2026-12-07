@@ -103,10 +103,6 @@ export function computeNextFyersTokenExpiryIso(nowMs: number = Date.now()): stri
 
 const DEFAULT_FYERS_API_BASE_URL = 'https://api-t1.fyers.in';
 const DEFAULT_SYMBOL_MASTER_BASE_URL = 'https://public.fyers.in/sym_details';
-const DEFAULT_YAHOO_BASE_URLS = [
-  'https://query1.finance.yahoo.com',
-  'https://query2.finance.yahoo.com',
-];
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -417,35 +413,11 @@ interface FyersDepthResponse {
   >;
 }
 
-interface YahooChartResponse {
-  chart?: {
-    result?: Array<{
-      meta?: {
-        regularMarketPrice?: number;
-        bid?: number;
-        ask?: number;
-      };
-      timestamp?: number[];
-      indicators?: {
-        quote?: Array<{
-          open?: Array<number | null>;
-          high?: Array<number | null>;
-          low?: Array<number | null>;
-          close?: Array<number | null>;
-          volume?: Array<number | null>;
-        }>;
-      };
-    }>;
-    error?: { code?: string; description?: string } | null;
-  };
-}
-
 export class FyersRestAdapter implements MarketFeedAdapter {
   public readonly id = 'FYERS';
 
   private readonly fyersApiBaseUrl: string;
   private readonly symbolMasterBaseUrl: string;
-  private readonly yahooBaseUrls: string[];
   private readonly timeoutMs: number;
   private readonly fetchFn: FeedFetchFn;
   private readonly getCredentials?: () => FyersCredentials | null;
@@ -471,13 +443,11 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     { lastVolume: number; lastLtt: number; lastPrice: number; seq: number }
   >();
   private optionsCatalog: CatalogInstrument[] = [];
-  private preferredYahooBaseUrl: string | null = null;
   private readonly pollCache = new Map<string, { candles: StoredCandle[]; fetchedAtMs: number }>();
 
   private status: FeedProviderStatus;
 
   public resetCircuitBreakers(): void {
-    this.preferredYahooBaseUrl = null;
     this.lastTokenRefreshAttemptMs = 0;
   }
 
@@ -492,10 +462,6 @@ export class FyersRestAdapter implements MarketFeedAdapter {
   constructor(options: FyersRestAdapterOptions = {}) {
     this.fyersApiBaseUrl = (options.fyersApiBaseUrl ?? DEFAULT_FYERS_API_BASE_URL).replace(/\/+$/, '');
     this.symbolMasterBaseUrl = (options.symbolMasterBaseUrl ?? DEFAULT_SYMBOL_MASTER_BASE_URL).replace(/\/+$/, '');
-    this.yahooBaseUrls =
-      options.yahooBaseUrls && options.yahooBaseUrls.length > 0
-        ? options.yahooBaseUrls.map((u) => u.replace(/\/+$/, ''))
-        : [...DEFAULT_YAHOO_BASE_URLS];
     this.timeoutMs = Math.max(2_000, options.timeoutMs ?? 6_000);
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.getCredentials = options.getCredentials;
@@ -1366,203 +1332,12 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     return finalCandles.slice(-limit);
   }
 
-  private async fetchCandlesFromPublicFallback(
-    target: FyersTarget,
-    yahooSymbol: string,
-    req: FeedCandleRequest,
-    plan: TimeframePlan,
-    limit: number,
-  ): Promise<StoredCandle[]> {
-    const nowMs = Date.now();
-    const qs = new URLSearchParams({
-      interval: plan.yahooInterval,
-      includePrePost: 'false',
-      events: 'history',
-    });
-
-    if ((req.startTimeMs && req.startTimeMs > 0) || (req.endTimeMs && req.endTimeMs > 0)) {
-      const endMs = req.endTimeMs && req.endTimeMs > 0 ? Math.min(req.endTimeMs, nowMs) : nowMs;
-      const minStartMs = Math.max(0, endMs - plan.maxYahooLookbackMs);
-      const requestedStart =
-        req.startTimeMs && req.startTimeMs > 0
-          ? req.startTimeMs
-          : endMs - Math.min(plan.maxYahooLookbackMs, plan.targetBucketMs * (limit + 10));
-      const startMs = Math.max(minStartMs, Math.min(requestedStart, endMs - plan.sourceBucketMs));
-      qs.set('period1', String(Math.floor(startMs / 1000)));
-      qs.set('period2', String(Math.ceil(endMs / 1000)));
-    } else if (limit <= 10 && (plan.yahooInterval === '1m' || plan.yahooInterval === '5m' || plan.yahooInterval === '60m')) {
-      qs.set('range', plan.yahooInterval === '60m' ? '5d' : '2d');
-    } else {
-      qs.set('range', plan.yahooRange);
-    }
-
-    let payload: YahooChartResponse | null = null;
-    let lastErr: Error | null = null;
-    const isLivePoll =
-      (!req.startTimeMs || req.startTimeMs <= 0) &&
-      (!req.endTimeMs || req.endTimeMs <= 0) &&
-      limit <= 10;
-    const pollCacheKey = `${target.instrumentId}::${req.timeframe}`;
-
-    const orderedYahooUrls =
-      this.preferredYahooBaseUrl && this.yahooBaseUrls.includes(this.preferredYahooBaseUrl)
-        ? [this.preferredYahooBaseUrl, ...this.yahooBaseUrls.filter((u) => u !== this.preferredYahooBaseUrl)]
-        : this.yahooBaseUrls;
-
-    for (const baseUrl of orderedYahooUrls) {
-      const url = `${baseUrl}/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?${qs.toString()}`;
-      try {
-        payload = await this.requestJsonWithTimeout<YahooChartResponse>(url);
-        if (payload?.chart?.error) {
-          throw new Error(
-            `FYERS public REST fallback error (${payload.chart.error.code || 'ERR'}): ${payload.chart.error.description || 'Unknown'}`,
-          );
-        }
-        this.preferredYahooBaseUrl = baseUrl;
-        break;
-      } catch (err) {
-        lastErr = err instanceof Error ? err : new Error(String(err));
-      }
-    }
-
-    if (!payload) {
-      if (isLivePoll) {
-        const stale = this.pollCache.get(pollCacheKey);
-        if (stale && stale.candles.length > 0 && nowMs - stale.fetchedAtMs < 30_000) {
-          return stale.candles.slice(-limit);
-        }
-      }
-      throw lastErr ?? new Error(`Public NSE/BSE candle fetch failed for ${yahooSymbol}`);
-    }
-
-    const result = payload.chart?.result?.[0];
-    const timestamps = result?.timestamp ?? [];
-    const quote = result?.indicators?.quote?.[0];
-    const meta = result?.meta;
-    const opens = quote?.open ?? [];
-    const highs = quote?.high ?? [];
-    const lows = quote?.low ?? [];
-    const closes = quote?.close ?? [];
-    const volumes = quote?.volume ?? [];
-
-    const snap = (v: number) => Math.round(v * 100) / 100;
-    const rawCandles: StoredCandle[] = [];
-
-    for (let i = 0; i < timestamps.length; i += 1) {
-      const tsSec = timestamps[i];
-      const o = opens[i];
-      const h = highs[i];
-      const l = lows[i];
-      const c = closes[i];
-      if (
-        typeof tsSec !== 'number' ||
-        typeof o !== 'number' ||
-        typeof h !== 'number' ||
-        typeof l !== 'number' ||
-        typeof c !== 'number' ||
-        !Number.isFinite(o) ||
-        !Number.isFinite(h) ||
-        !Number.isFinite(l) ||
-        !Number.isFinite(c) ||
-        o <= 0 ||
-        c <= 0
-      ) {
-        continue;
-      }
-      const openTimeMs = tsSec * 1000;
-      const rawVol = volumes[i];
-      const volume = typeof rawVol === 'number' && Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0;
-      const high = snap(Math.max(o, h, l, c));
-      const low = snap(Math.min(o, h, l, c));
-      const close = snap(c);
-
-      // Merge Yahoo's trailing unaligned mid-candle live tick into the previous active bar
-      // (preserves NSE 09:15 IST / :45 UTC bar open timestamps cleanly).
-      const prev = rawCandles.length > 0 ? rawCandles[rawCandles.length - 1] : null;
-      if (prev && openTimeMs >= prev.openTimeMs && openTimeMs < prev.openTimeMs + plan.sourceBucketMs) {
-        prev.high = Math.max(prev.high, high);
-        prev.low = Math.min(prev.low, low);
-        prev.close = close;
-        prev.volume = Math.max(prev.volume, volume);
-        prev.isComplete = prev.openTimeMs + plan.sourceBucketMs <= nowMs;
-        prev.updatedAtMs = nowMs;
-        continue;
-      }
-
-      rawCandles.push({
-        instrumentId: target.instrumentId,
-        symbol: target.symbol,
-        provider: 'FYERS',
-        productType: target.productType,
-        timeframe: plan.yahooNeedsResample ? plan.yahooInterval : req.timeframe,
-        openTimeMs,
-        open: snap(o),
-        high,
-        low,
-        close,
-        volume,
-        tradeCount: 0,
-        isComplete: openTimeMs + plan.sourceBucketMs <= nowMs,
-        source: 'fyers_public_rest',
-        updatedAtMs: nowMs,
-      });
-    }
-
-    let finalCandles = plan.yahooNeedsResample
-      ? resampleCandles(rawCandles, req.timeframe, plan.targetBucketMs, nowMs)
-      : rawCandles.map((c) => ({ ...c, timeframe: req.timeframe }));
-
-    if (req.startTimeMs && req.startTimeMs > 0) {
-      finalCandles = finalCandles.filter((c) => c.openTimeMs >= req.startTimeMs!);
-    }
-    if (req.endTimeMs && req.endTimeMs > 0) {
-      finalCandles = finalCandles.filter((c) => c.openTimeMs <= req.endTimeMs!);
-    }
-    if (finalCandles.length > limit) {
-      finalCandles = finalCandles.slice(finalCandles.length - limit);
-    }
-
-    const latestPrice =
-      typeof meta?.regularMarketPrice === 'number' && Number.isFinite(meta.regularMarketPrice) && meta.regularMarketPrice > 0
-        ? snap(meta.regularMarketPrice)
-        : finalCandles.length > 0
-          ? finalCandles[finalCandles.length - 1].close
-          : null;
-
-    if (latestPrice !== null) {
-      if (finalCandles.length > 0 && !req.endTimeMs) {
-        const lastBar = finalCandles[finalCandles.length - 1];
-        if (!lastBar.isComplete || nowMs - lastBar.openTimeMs < plan.targetBucketMs * 2) {
-          lastBar.close = latestPrice;
-          if (latestPrice > lastBar.high) lastBar.high = latestPrice;
-          if (latestPrice < lastBar.low) lastBar.low = latestPrice;
-          lastBar.updatedAtMs = nowMs;
-        }
-      }
-      this.lastQuotes.set(target.instrumentId, {
-        price: latestPrice,
-        bid: typeof meta?.bid === 'number' && meta.bid > 0 ? snap(meta.bid) : null,
-        ask: typeof meta?.ask === 'number' && meta.ask > 0 ? snap(meta.ask) : null,
-        updatedAtMs: nowMs,
-      });
-    }
-
-    if (isLivePoll && finalCandles.length > 0) {
-      if (this.pollCache.size >= 64) {
-        const oldest = this.pollCache.keys().next().value;
-        if (oldest !== undefined) this.pollCache.delete(oldest);
-      }
-      this.pollCache.set(pollCacheKey, { candles: finalCandles, fetchedAtMs: Date.now() });
-    }
-
-    return finalCandles;
-  }
+  // Yahoo Finance public fallback removed — FYERS adapter strictly uses FYERS v3 API.
 
   public async fetchCandles(req: FeedCandleRequest): Promise<StoredCandle[]> {
     const target = resolveFyersTarget(req.instrumentId || req.symbol);
     const meta = this.catalogMetaById.get(target.instrumentId.toUpperCase());
     const fyersSymbol = meta?.fyersSymbol ?? target.fyersSymbol;
-    const yahooSymbol = meta?.yahooSymbol ?? target.yahooSymbol;
     const plan = FYERS_TIMEFRAME_PLANS[req.timeframe] ?? FYERS_TIMEFRAME_PLANS['5m'];
     const limit = Math.max(1, Math.min(1000, Math.floor(req.limit ?? 500)));
 
@@ -1613,43 +1388,19 @@ export class FyersRestAdapter implements MarketFeedAdapter {
             }
           }
         }
-        if (!yahooSymbol) {
-          this.status.requestsFailed += 1;
-          this.status.status = 'DEGRADED';
-          this.status.lastError = errMsg;
-          throw err;
-        }
-        // Fall through to public NSE/BSE REST fallback if token expired on equities/indices
+        this.status.requestsFailed += 1;
+        this.status.status = 'DEGRADED';
+        this.status.lastError = errMsg;
+        throw err;
       }
     }
 
-    // 2. Zero-Auth Public NSE/BSE REST Fallback for Stocks & Indices
-    if (!yahooSymbol) {
-      const msg = `Connect your FYERS App ID & Access Token in Account → FYERS Settings to stream ${target.symbol} (${target.productType}).`;
-      this.status.requestsFailed += 1;
-      this.status.lastError = msg;
-      throw new Error(msg);
-    }
-
-    try {
-      const candles = await this.fetchCandlesFromPublicFallback(
-        target,
-        yahooSymbol,
-        req,
-        plan,
-        limit,
-      );
-      this.status.requestsSucceeded += 1;
-      this.status.status = 'OK';
-      this.status.lastSyncAt = new Date().toISOString();
-      this.status.lastError = null;
-      return candles;
-    } catch (err) {
-      this.status.requestsFailed += 1;
-      this.status.status = 'DEGRADED';
-      this.status.lastError = err instanceof Error ? err.message : String(err);
-      throw err;
-    }
+    // Strict FYERS v3 API mode (Yahoo Finance fallback permanently removed)
+    const msg = `Connect your FYERS App ID & Access Token in Account → FYERS Settings to stream ${target.symbol} (${target.productType}).`;
+    this.status.requestsFailed += 1;
+    this.status.status = 'DEGRADED';
+    this.status.lastError = msg;
+    throw new Error(msg);
   }
 
   /**

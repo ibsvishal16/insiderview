@@ -94,6 +94,17 @@ export class StorageEngine {
     await this.marketStore.open();
     this.started = true;
 
+    // One-time automatic purge of legacy Yahoo Finance Exness/FYERS candles & Parquet archives -> fresh Dukascopy Swiss ECN data
+    try {
+      const mig = this.appStore.getSetting('migration_purged_legacy_yahoo_v2');
+      if (!mig.value || mig.value.done !== true) {
+        await this.marketStore.purgeLegacyYahooExnessCandles();
+        this.appStore.saveSetting('migration_purged_legacy_yahoo_v2', { done: true, at: new Date().toISOString() }, 'system');
+      }
+    } catch {
+      // Non-fatal — retry on next startup
+    }
+
     this.flushTimer = setInterval(() => {
       void this.flushWriteBuffer().catch(() => {
         // Re-queued safely inside flushWriteBuffer

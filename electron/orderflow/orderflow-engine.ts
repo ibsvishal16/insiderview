@@ -134,6 +134,8 @@ export class OrderflowEngine {
     }
   >();
 
+  private readonly subCandleFetchCooldown = new Map<string, number>();
+
   constructor(storage: StorageEngine, options?: { fetchSubCandles?: SubCandleFetcher }) {
     this.storage = storage;
     this.fetchSubCandles = options?.fetchSubCandles;
@@ -420,8 +422,29 @@ export class OrderflowEngine {
         : 0.28 + 0.42 * Math.exp(-(distNorm * distNorm) * 0.65);
 
       const relPos = totalBinCount > 1 ? ((b - lowBin) / (totalBinCount - 1)) * 2 - 1 : 0; // -1 (low) to +1 (high)
-      const askW = baseWeight * (1 + bullishBias * 0.16 * relPos);
-      const bidW = baseWeight * (1 - bullishBias * 0.16 * relPos);
+      // Realistic auction microstructure:
+      // - Upper wick on a bearish close reflects trapped Ask absorption (askW > bidW)
+      // - Lower wick on a bullish close reflects trapped Bid absorption (bidW > askW)
+      // - Strong directional body expansion carries asymmetric aggression so real impulses reflect orderflow skew
+      const isUpperWick = !inBody && binCenter > bodyHigh;
+      const isLowerWick = !inBody && binCenter < bodyLow;
+      const bodySpanFrac = safeHigh > safeLow ? (bodyHigh - bodyLow) / (safeHigh - safeLow) : 0.5;
+      let askW: number;
+      let bidW: number;
+      if (isUpperWick && bullishBias < 0) {
+        askW = baseWeight * 1.45;
+        bidW = baseWeight * 0.55;
+      } else if (isLowerWick && bullishBias > 0) {
+        askW = baseWeight * 0.55;
+        bidW = baseWeight * 1.45;
+      } else if (inBody && bodySpanFrac >= 0.5) {
+        const skew = 0.26 + 0.14 * Math.abs(relPos);
+        askW = baseWeight * (bullishBias > 0 ? 1 + skew : 1 - skew);
+        bidW = baseWeight * (bullishBias > 0 ? 1 - skew : 1 + skew);
+      } else {
+        askW = baseWeight * (1 + bullishBias * 0.18 * relPos);
+        bidW = baseWeight * (1 - bullishBias * 0.18 * relPos);
+      }
 
       binList.push({ priceLevel, askWeight: Math.max(0.05, askW), bidWeight: Math.max(0.05, bidW) });
       sumAskW += Math.max(0.05, askW);
@@ -461,10 +484,13 @@ export class OrderflowEngine {
     meta: { instrumentId: string; symbol: string; provider: string; productType: string; pipSize: number; pricePrecision: number },
     timeframe: string,
     limit: number,
+    real1mCandles: readonly StoredCandle[] = [],
+    real5mCandles: readonly StoredCandle[] = [],
   ): { candles: FootprintCandleDTO[]; tickSize: number } {
     const slice = storedCandles.slice(-Math.max(1, limit));
     if (slice.length === 0) return { candles: [], tickSize: meta.pipSize };
 
+    const tfMs = Math.max(1_000, getTimeframeMs(timeframe));
     let minP = Infinity;
     let maxP = -Infinity;
     const barSpans: number[] = [];
@@ -484,6 +510,36 @@ export class OrderflowEngine {
     }
     const prec = Math.max(meta.pricePrecision, inferPrecisionFromStep(tickSize));
 
+    const indexSubs = (subs: readonly StoredCandle[]): Map<number, StoredCandle[]> => {
+      const map = new Map<number, StoredCandle[]>();
+      if (subs.length === 0 || tfMs <= 0) return map;
+      for (const s of subs) {
+        const parentOpen = Math.floor(s.openTimeMs / tfMs) * tfMs;
+        let arr = map.get(parentOpen);
+        if (!arr) {
+          arr = [];
+          map.set(parentOpen, arr);
+        }
+        arr.push(s);
+      }
+      return map;
+    };
+    const oneMinByParent = tfMs > 60_000 && tfMs <= 14_400_000 ? indexSubs(real1mCandles) : new Map<number, StoredCandle[]>();
+    const fiveMinByParent = tfMs > 300_000 && tfMs <= 86_400_000 ? indexSubs(real5mCandles) : new Map<number, StoredCandle[]>();
+
+    const hasAdequateCoverage = (subs: StoredCandle[] | undefined, subMs: number, parent: StoredCandle): boolean => {
+      if (!subs || subs.length < 2) return false;
+      if (!parent.isComplete) return true;
+      const expectedCount = Math.max(2, Math.floor(tfMs / subMs));
+      if (subs.length >= Math.max(2, Math.floor(expectedCount * 0.5))) return true;
+      if (parent.volume > 0) {
+        let subVolSum = 0;
+        for (const s of subs) subVolSum += Number.isFinite(s.volume) && s.volume > 0 ? s.volume : 0;
+        if (subVolSum >= parent.volume * 0.5) return true;
+      }
+      return false;
+    };
+
     const candles: FootprintCandleDTO[] = slice.map((c) => {
       const hasTakerSplit =
         typeof c.buyVolume === 'number' &&
@@ -491,7 +547,93 @@ export class OrderflowEngine {
         c.buyVolume >= 0 &&
         (c.buyVolume > 0 || (typeof c.sellVolume === 'number' && Number.isFinite(c.sellVolume) && c.sellVolume > 0));
       const levelsMap = new Map<number, FootprintClusterLevelDTO>();
-      this.distributeCandleIntoLevels(c, tickSize, prec, levelsMap, 1);
+
+      const sub1m = oneMinByParent.get(c.openTimeMs);
+      const sub5m = fiveMinByParent.get(c.openTimeMs);
+      const activeSubs = hasAdequateCoverage(sub1m, 60_000, c)
+        ? sub1m!
+        : hasAdequateCoverage(sub5m, 300_000, c)
+          ? sub5m!
+          : null;
+
+      if (activeSubs) {
+        activeSubs.sort((a, b) => a.openTimeMs - b.openTimeMs);
+        let lastDir = c.close >= c.open ? 1 : -1;
+        let prevClose = activeSubs[0].open;
+        for (const sBar of activeSubs) {
+          const sVol = Number.isFinite(sBar.volume) && sBar.volume > 0 ? sBar.volume : 0;
+          if (sVol <= 0) continue;
+          const sHigh = Math.max(sBar.high, sBar.low, sBar.open, sBar.close);
+          const sLow = Math.min(sBar.high, sBar.low, sBar.open, sBar.close);
+          const sSpan = Math.max(0, sHigh - sLow);
+          const sBody = Math.abs(sBar.close - sBar.open);
+          const bodyFrac = sSpan > 0 ? sBody / sSpan : 1;
+
+          let dir = lastDir;
+          if (sBar.close > sBar.open) dir = 1;
+          else if (sBar.close < sBar.open) dir = -1;
+          else if (sBar.close > prevClose) dir = 1;
+          else if (sBar.close < prevClose) dir = -1;
+          lastDir = dir;
+          prevClose = sBar.close;
+
+          let sAsk: number;
+          let sBid: number;
+          if (
+            typeof sBar.buyVolume === 'number' &&
+            Number.isFinite(sBar.buyVolume) &&
+            sBar.buyVolume >= 0 &&
+            (sBar.buyVolume > 0 || (typeof sBar.sellVolume === 'number' && sBar.sellVolume > 0))
+          ) {
+            // Blend real taker buy/sell with intrabar directional conviction on strong breakout bars
+            const rawAskFrac = Math.max(0, Math.min(1, sBar.buyVolume / sVol));
+            const convFrac = bodyFrac >= 0.6 ? (dir > 0 ? 0.88 : 0.12) : rawAskFrac;
+            const blendedAsk = bodyFrac >= 0.6 ? rawAskFrac * 0.55 + convFrac * 0.45 : rawAskFrac;
+            sAsk = sVol * blendedAsk;
+            sBid = sVol - sAsk;
+          } else {
+            const aggFrac = bodyFrac >= 0.55 ? 0.92 : bodyFrac >= 0.25 ? 0.82 : 0.56;
+            const askFrac = dir > 0 ? aggFrac : 1 - aggFrac;
+            sAsk = sVol * askFrac;
+            sBid = sVol - sAsk;
+          }
+
+          const sLowBin = Math.floor(sLow / tickSize);
+          const sHighBin = Math.floor(sHigh / tickSize);
+          const binCount = Math.max(1, sHighBin - sLowBin + 1);
+          const stepBin = binCount > 14 ? Math.max(1, Math.floor((sHighBin - sLowBin) / 13)) : 1;
+          let count = 0;
+          for (let b = sLowBin; b <= sHighBin; b += stepBin) count++;
+          const shareAsk = sAsk / Math.max(1, count);
+          const shareBid = sBid / Math.max(1, count);
+          for (let b = sLowBin; b <= sHighBin; b += stepBin) {
+            const priceLevel = roundPrice(b * tickSize, prec);
+            let lvl = levelsMap.get(priceLevel);
+            if (!lvl) {
+              lvl = {
+                priceLevel,
+                bidVolume: 0,
+                askVolume: 0,
+                unclassifiedVolume: 0,
+                delta: 0,
+                totalVolume: 0,
+                tradeCount: 0,
+                unclassifiedTradeCount: 0,
+              };
+              levelsMap.set(priceLevel, lvl);
+            }
+            lvl.askVolume += shareAsk;
+            lvl.bidVolume += shareBid;
+            lvl.totalVolume = lvl.askVolume + lvl.bidVolume;
+            lvl.delta = lvl.askVolume - lvl.bidVolume;
+            lvl.tradeCount += Math.max(1, Math.round((sBar.tradeCount ?? 1) / Math.max(1, count)));
+          }
+        }
+      }
+
+      if (levelsMap.size === 0) {
+        this.distributeCandleIntoLevels(c, tickSize, prec, levelsMap, 1);
+      }
 
       const levels = Array.from(levelsMap.values()).sort((a, b) => b.priceLevel - a.priceLevel);
       let totalBidVolume = 0;
@@ -922,11 +1064,12 @@ export class OrderflowEngine {
         : 50;
     const limit = Math.max(1, Math.min(50_000, Math.floor(params.limit ?? spanBasedLimit)));
 
-    // Query captured ticks, stored parent candles, and (for Exness/Forex) stored 1s / 1m / 5m intrabar candles concurrently
-    const wantsReal1m = isExnessForex && tfMs > 60_000;
-    const wantsReal5m = isExnessForex && tfMs > 300_000;
+    // Query captured ticks, stored parent candles, and (for Exness) 1s bars concurrently.
+    // Defer 1m/5m DuckDB scans until needed by candle-backed fallback to avoid wasted queries on tick-backed footprints.
+    const wantsReal1m = tfMs > 60_000 && tfMs <= 14_400_000;
+    const wantsReal5m = tfMs > 300_000 && tfMs <= 86_400_000;
     const recent1mStartMs = Math.max(effectiveStartMs ?? 0, effectiveEndMs - 6 * 86_400_000);
-    const [tickRes, initialCandleRes, stored1sRes, stored1mRes, stored5mRes] = await Promise.all([
+    const [tickRes, initialCandleRes, stored1sRes] = await Promise.all([
       this.storage.getTimeSales({
         instrumentId: meta.instrumentId,
         limit: Math.min(100_000, Math.max(20_000, limit * 400)),
@@ -947,26 +1090,6 @@ export class OrderflowEngine {
             symbol: meta.symbol,
             timeframe: '1s',
             limit: 25_000,
-            startTimeMs: effectiveStartMs,
-            endTimeMs: params.endTimeMs,
-          })
-        : Promise.resolve({ candles: [] as StoredCandle[] }),
-      wantsReal1m
-        ? this.storage.getCandles({
-            instrumentId: meta.instrumentId,
-            symbol: meta.symbol,
-            timeframe: '1m',
-            limit: 10_000,
-            startTimeMs: recent1mStartMs,
-            endTimeMs: params.endTimeMs,
-          })
-        : Promise.resolve({ candles: [] as StoredCandle[] }),
-      wantsReal5m
-        ? this.storage.getCandles({
-            instrumentId: meta.instrumentId,
-            symbol: meta.symbol,
-            timeframe: '5m',
-            limit: 12_000,
             startTimeMs: effectiveStartMs,
             endTimeMs: params.endTimeMs,
           })
@@ -1009,6 +1132,28 @@ export class OrderflowEngine {
       }
 
       if (candleRes.candles.length > 0) {
+        const [stored1mRes, stored5mRes] = await Promise.all([
+          wantsReal1m
+            ? this.storage.getCandles({
+                instrumentId: meta.instrumentId,
+                symbol: meta.symbol,
+                timeframe: '1m',
+                limit: 10_000,
+                startTimeMs: recent1mStartMs,
+                endTimeMs: params.endTimeMs,
+              })
+            : Promise.resolve({ candles: [] as StoredCandle[] }),
+          wantsReal5m
+            ? this.storage.getCandles({
+                instrumentId: meta.instrumentId,
+                symbol: meta.symbol,
+                timeframe: '5m',
+                limit: 12_000,
+                startTimeMs: effectiveStartMs,
+                endTimeMs: params.endTimeMs,
+              })
+            : Promise.resolve({ candles: [] as StoredCandle[] }),
+        ]);
         if (isExnessForex) {
           let real1mCandles = stored1mRes.candles;
           let real5mCandles = stored5mRes.candles;
@@ -1110,11 +1255,67 @@ export class OrderflowEngine {
               'Recent bars use real executed trades; older 30-day Exness bars use real intrabar auction clusters.';
           }
         } else {
+          let real1mCandles = stored1mRes.candles;
+          let real5mCandles = stored5mRes.candles;
+          if (this.fetchSubCandles && (wantsReal1m || wantsReal5m)) {
+            const subNowMs = Date.now();
+            const subFetchPromises: Array<Promise<void>> = [];
+            const key1m = `${meta.instrumentId}::1m::${recent1mStartMs}::${params.endTimeMs ?? 0}`;
+            if (
+              wantsReal1m &&
+              real1mCandles.length < Math.min(200, candleRes.candles.length * 2) &&
+              (this.subCandleFetchCooldown.get(key1m) ?? 0) <= subNowMs
+            ) {
+              this.subCandleFetchCooldown.set(key1m, subNowMs + 60_000);
+              subFetchPromises.push(
+                this.fetchSubCandles({
+                  instrumentId: meta.instrumentId,
+                  symbol: meta.symbol,
+                  timeframe: '1m',
+                  limit: 2_000,
+                  startTimeMs: recent1mStartMs,
+                  endTimeMs: params.endTimeMs,
+                })
+                  .then((fetched1m) => {
+                    if (fetched1m.length > real1mCandles.length) real1mCandles = [...fetched1m];
+                  })
+                  .catch(() => {}),
+              );
+            }
+            const key5m = `${meta.instrumentId}::5m::${effectiveStartMs ?? 0}::${params.endTimeMs ?? 0}`;
+            if (
+              wantsReal5m &&
+              real5mCandles.length < Math.min(300, candleRes.candles.length * 2) &&
+              (this.subCandleFetchCooldown.get(key5m) ?? 0) <= subNowMs
+            ) {
+              this.subCandleFetchCooldown.set(key5m, subNowMs + 60_000);
+              subFetchPromises.push(
+                this.fetchSubCandles({
+                  instrumentId: meta.instrumentId,
+                  symbol: meta.symbol,
+                  timeframe: '5m',
+                  limit: 3_000,
+                  startTimeMs: effectiveStartMs,
+                  endTimeMs: params.endTimeMs,
+                })
+                  .then((fetched5m) => {
+                    if (fetched5m.length > real5mCandles.length) real5mCandles = [...fetched5m];
+                  })
+                  .catch(() => {}),
+              );
+            }
+            if (subFetchPromises.length > 0) {
+              await Promise.all(subFetchPromises);
+            }
+          }
+
           const estimated = this.buildEstimatedFootprintFromCandles(
             candleRes.candles,
             meta,
             params.timeframe,
             limit,
+            real1mCandles,
+            real5mCandles,
           );
           if (tickResult.candles.length === 0) {
             result = estimated;

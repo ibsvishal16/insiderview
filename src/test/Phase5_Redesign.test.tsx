@@ -591,7 +591,7 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     expect(formatCrosshairAxisTime(tueJul)).toBe('Tue 21 Jul 14:30');
     expect(formatCrosshairAxisTime(wedJul)).toBe('Wed 22 Jul 09:45');
     expect(formatCrosshairAxisTime(thuJul)).toBe('Thu 23 Jul 16:10');
-    expect(DEFAULT_VISIBLE_BARS).toBe(280);
+    expect(DEFAULT_VISIBLE_BARS).toBe(220);
 
     // Controller coordinate mapping, initial 80-candle viewport, and anchor-preserving resetView (Case A & Case B)
     const container = document.createElement('div');

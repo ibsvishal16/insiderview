@@ -37,27 +37,30 @@ export interface CoinDcxRestAdapterOptions {
 const DEFAULT_API_BASE_URL = 'https://api.coindcx.com';
 const DEFAULT_PUBLIC_BASE_URL = 'https://public.coindcx.com';
 
+// CoinDCX Spot `/market_data/candles` strictly accepts only: 1m, 15m, 1h, 1d (HTTP 422 BFF-SO-004 otherwise)
 const COINDCX_SPOT_INTERVAL_MAP: Record<string, string> = {
   '1m': '1m',
   '3m': '1m',
-  '5m': '5m',
+  '5m': '1m',
   '15m': '15m',
-  '30m': '30m',
+  '30m': '15m',
   '1h': '1h',
-  '2h': '2h',
-  '4h': '4h',
-  '6h': '6h',
-  '8h': '8h',
-  '12h': '4h',
+  '2h': '1h',
+  '4h': '1h',
+  '6h': '1h',
+  '8h': '1h',
+  '12h': '1h',
   '1d': '1d',
   '1D': '1d',
-  '3d': '3d',
-  '3D': '3d',
-  '1w': '1w',
-  '1W': '1w',
-  '1M': '1M',
+  '3d': '1d',
+  '3D': '1d',
+  '1w': '1d',
+  '1W': '1d',
+  '1M': '1d',
 };
 
+// Verified live against CoinDCX Futures `/market_data/candlesticks`:
+// Native resolutions: 1, 5, 15, 30, 60, 240, 480, 1D, 1w (lowercase!), 1M (120 and uppercase 1W return HTTP 400)
 const COINDCX_FUTURES_RESOLUTION_MAP: Record<string, string> = {
   '1m': '1',
   '3m': '1',
@@ -65,26 +68,32 @@ const COINDCX_FUTURES_RESOLUTION_MAP: Record<string, string> = {
   '15m': '15',
   '30m': '30',
   '1h': '60',
-  '2h': '120',
+  '2h': '60',
   '4h': '240',
-  '6h': '240',
+  '6h': '60',
   '8h': '480',
   '12h': '240',
   '1d': '1D',
   '1D': '1D',
-  '1w': '1W',
-  '1W': '1W',
+  '3d': '1D',
+  '3D': '1D',
+  '1w': '1w',
+  '1W': '1w',
   '1M': '1M',
 };
 
-const RESAMPLE_TARGET_MS: Record<string, { bucketMs: number; factor: number }> = {
+const FUTURES_RESAMPLE_TARGET_MS: Record<string, { bucketMs: number; factor: number }> = {
   '3m': { bucketMs: 180_000, factor: 3 },
-  '6h': { bucketMs: 21_600_000, factor: 1 },
+  '2h': { bucketMs: 7_200_000, factor: 2 },
+  '6h': { bucketMs: 21_600_000, factor: 6 },
   '12h': { bucketMs: 43_200_000, factor: 3 },
+  '3d': { bucketMs: 259_200_000, factor: 3 },
+  '3D': { bucketMs: 259_200_000, factor: 3 },
 };
 
 const INTERVAL_DURATION_MS: Record<string, number> = {
   '1m': 60_000,
+  '3m': 180_000,
   '5m': 300_000,
   '15m': 900_000,
   '30m': 1_800_000,
@@ -93,13 +102,29 @@ const INTERVAL_DURATION_MS: Record<string, number> = {
   '4h': 14_400_000,
   '6h': 21_600_000,
   '8h': 28_800_000,
+  '12h': 43_200_000,
   '1d': 86_400_000,
   '1D': 86_400_000,
   '3d': 259_200_000,
+  '3D': 259_200_000,
   '1w': 604_800_000,
   '1W': 604_800_000,
   '1M': 2_592_000_000,
 };
+
+function alignBucketOpenMs(openTimeMs: number, timeframe: string, bucketMs: number): number {
+  const tf = timeframe.trim();
+  if (tf === '1w' || tf === '1W') {
+    const d = new Date(openTimeMs);
+    const diffToMonday = (d.getUTCDay() + 6) % 7;
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diffToMonday);
+  }
+  if (tf === '1M') {
+    const d = new Date(openTimeMs);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+  }
+  return Math.floor(openTimeMs / bucketMs) * bucketMs;
+}
 
 const CORE_COINDCX_SEEDS: Array<{
   symbol: string;
@@ -683,15 +708,18 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
     target: ReturnType<CoinDcxRestAdapter['resolveRequestTarget']>,
     limit: number,
   ): Promise<StoredCandle[]> {
-    const resampleRule = RESAMPLE_TARGET_MS[req.timeframe.trim()];
-    const needsResample = Boolean(resampleRule && resampleRule.factor > 1);
-    const maxRawFetch = target.productType === 'FUTURES' ? 15_500 : 1_000;
-    const fetchLimit = needsResample ? Math.min(maxRawFetch, limit * resampleRule.factor + 3) : limit;
+    const cleanTf = req.timeframe.trim();
+    const futuresResampleRule = FUTURES_RESAMPLE_TARGET_MS[cleanTf];
     const stats = target.productType === 'FUTURES' ? this.futuresStats : this.spotStats;
     const nowMs = Date.now();
-    const spotInterval = toCoinDcxSpotInterval(req.timeframe);
-    const sourceBarMs = INTERVAL_DURATION_MS[spotInterval] ?? 60_000;
-    const targetBarMs = needsResample ? resampleRule.bucketMs : sourceBarMs;
+    const spotInterval = toCoinDcxSpotInterval(cleanTf);
+    const spotSourceBarMs = INTERVAL_DURATION_MS[spotInterval] ?? 60_000;
+    const targetBarMs = INTERVAL_DURATION_MS[cleanTf] ?? spotSourceBarMs;
+    const spotResampleFactor = Math.max(1, Math.ceil(targetBarMs / Math.max(1, spotSourceBarMs)));
+    const futuresResampleFactor = futuresResampleRule ? futuresResampleRule.factor : 1;
+    const futuresSourceBarMs = futuresResampleRule
+      ? Math.max(60_000, Math.round(futuresResampleRule.bucketMs / futuresResampleRule.factor))
+      : targetBarMs;
 
     let rawRows: Array<{
       time: number;
@@ -701,11 +729,13 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
       close: number;
       volume: number;
     }> = [];
+    let fetchedFromFutures = false;
 
     if (target.productType === 'FUTURES') {
-      const resolution = toCoinDcxFuturesResolution(req.timeframe);
+      const resolution = toCoinDcxFuturesResolution(cleanTf);
+      const futuresFetchLimit = Math.min(15_500, limit * futuresResampleFactor + futuresResampleFactor + 2);
       const toSec = Math.floor((req.endTimeMs && req.endTimeMs > 0 ? req.endTimeMs : nowMs) / 1000);
-      const defaultFromSec = Math.max(0, toSec - Math.ceil((sourceBarMs * (fetchLimit + 2)) / 1000));
+      const defaultFromSec = Math.max(0, toSec - Math.ceil((futuresSourceBarMs * (futuresFetchLimit + 2)) / 1000));
       const fromSec =
         req.startTimeMs && req.startTimeMs > 0
           ? Math.floor(req.startTimeMs / 1000)
@@ -725,6 +755,9 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
           | { data?: Array<Record<string, unknown>>; t?: number[]; o?: number[]; h?: number[]; l?: number[]; c?: number[]; v?: number[] }
         >(`${this.publicBaseUrl}/market_data/candlesticks?${qs.toString()}`, stats);
         rawRows = this.parseCandlePayload(resp);
+        if (rawRows.length > 0) {
+          fetchedFromFutures = true;
+        }
       } catch {
         rawRows = [];
       }
@@ -732,7 +765,7 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
 
     // Spot endpoint (also used as fallback if futures candlesticks returned empty)
     if (rawRows.length === 0) {
-      const spotFetchLimit = Math.min(1_000, fetchLimit);
+      const spotFetchLimit = Math.min(1_000, limit * spotResampleFactor + spotResampleFactor + 2);
       const qs = new URLSearchParams({
         pair: target.pair,
         interval: spotInterval,
@@ -745,7 +778,7 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
         // CoinDCX Spot `/market_data/candles` ignores `endTime` unless `startTime` is also supplied!
         const startMs = hasStart
           ? Math.floor(req.startTimeMs!)
-          : Math.max(0, endMs - sourceBarMs * (spotFetchLimit + 4));
+          : Math.max(0, endMs - spotSourceBarMs * (spotFetchLimit + 4));
         qs.set('startTime', String(startMs));
         qs.set('endTime', String(endMs));
       } else if (hasStart) {
@@ -757,6 +790,10 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
       );
       rawRows = this.parseCandlePayload(resp);
     }
+
+    const needsResample = fetchedFromFutures
+      ? Boolean(futuresResampleRule && futuresResampleRule.factor > 1)
+      : targetBarMs > spotSourceBarMs;
 
     const byOpenMs = new Map<number, StoredCandle>();
     const normalizedRows = rawRows
@@ -774,9 +811,15 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
 
     for (const row of normalizedRows) {
       const bucketOpenMs = needsResample
-        ? Math.floor(row.openTimeMs / targetBarMs) * targetBarMs
+        ? alignBucketOpenMs(row.openTimeMs, cleanTf, targetBarMs)
         : row.openTimeMs;
-      const closeTimeMs = bucketOpenMs + targetBarMs - 1;
+      let closeTimeMs: number;
+      if (cleanTf === '1M') {
+        const d = new Date(bucketOpenMs);
+        closeTimeMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) - 1;
+      } else {
+        closeTimeMs = bucketOpenMs + targetBarMs - 1;
+      }
       const existing = byOpenMs.get(bucketOpenMs);
       if (!existing || !needsResample) {
         byOpenMs.set(bucketOpenMs, {

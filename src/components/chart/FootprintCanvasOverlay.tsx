@@ -332,10 +332,10 @@ function drawCandleAuctionOverlays(params: {
 
     const accent = sig.kind === 'ABSORPTION' ? absColor : exhColor;
     ctx.save();
-    ctx.fillStyle = hexToRgba(accent, 0.16);
+    ctx.fillStyle = hexToRgba(accent, 0.24);
     ctx.fillRect(colLeft + 0.5, rowTop + 0.5, colWidth - 1, Math.max(2, rowH - 1));
     ctx.strokeStyle = accent;
-    ctx.lineWidth = 1.4;
+    ctx.lineWidth = 1.8;
     strokeBox(ctx, colLeft + 0.5, rowTop + 0.5, colWidth - 1, Math.max(2, rowH - 1));
 
     if (colWidth >= 24 && typeof ctx.fillText === 'function') {
@@ -1203,17 +1203,39 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               // Crisp 3px Imbalance edge accent bars (Allrounder ATAS style)
               if (bidImb && drawH >= 4) {
                 ctx.fillStyle = bidImbColor;
-                ctx.fillRect(cellStartX, drawTop, 2.5, drawH);
+                ctx.fillRect(cellStartX, drawTop, 3, drawH);
               }
               if (askImb && drawH >= 4) {
                 ctx.fillStyle = askImbColor;
-                ctx.fillRect(cellStartX + drawW - 2.5, drawTop, 2.5, drawH);
+                ctx.fillRect(cellStartX + drawW - 3, drawTop, 3, drawH);
               }
 
               if (isPocRow) {
                 strokeRoundRect(ctx, cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, pocOutlineColor, 1.2);
               } else if (askImb || bidImb) {
-                strokeRoundRect(ctx, cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, askImb ? askImbColor : bidImbColor, 0.9);
+                strokeRoundRect(ctx, cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, askImb ? askImbColor : bidImbColor, 1.1);
+              }
+            } else if (settings.highlightImbalance && (bidImb || askImb)) {
+              // Text / Minimal cell mode in Volume/Delta: still draw vivid imbalance pill + independent 3px bid/ask accent bars
+              const imbColor = askImb ? askImbColor : bidImbColor;
+              fillRoundRect(
+                ctx,
+                cellStartX,
+                drawTop,
+                drawW,
+                drawH,
+                cellRad,
+                hexToRgba(imbColor, isLight ? 0.18 : 0.26),
+              );
+              if (drawH >= 4) {
+                if (bidImb) {
+                  ctx.fillStyle = bidImbColor;
+                  ctx.fillRect(cellStartX, drawTop, 3, drawH);
+                }
+                if (askImb) {
+                  ctx.fillStyle = askImbColor;
+                  ctx.fillRect(cellStartX + drawW - 3, drawTop, 3, drawH);
+                }
               }
             }
 
@@ -1221,20 +1243,28 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               const centerY = drawTop + drawH * 0.5;
               const isBold = isPocRow || bidImb || askImb;
               const cellFontPx = Math.min(settings.fontSize, rawH >= 11 ? 9 : rawH >= 9 ? 8.2 : 7.4);
-              ctx.font = `${isBold ? 600 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
+              ctx.font = `${bidImb || askImb ? 700 : isBold ? 600 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
               ctx.textAlign = 'center';
               const cellText = isDeltaMode
                 ? `${lv.delta >= 0 ? '+' : '-'}${formatFootprintCellVolume(Math.abs(lv.delta))}`
                 : formatFootprintCellVolume(lv.totalVolume);
-              ctx.fillStyle = isLight
-                ? isDeltaMode
-                  ? lv.delta >= 0
-                    ? '#064e3b'
-                    : '#881337'
-                  : '#0f172a'
-                : isBold
-                  ? '#ffffff'
-                  : '#f1f5f9';
+              ctx.fillStyle = askImb
+                ? isLight
+                  ? '#0f766e'
+                  : askImbColor
+                : bidImb
+                  ? isLight
+                    ? '#be123c'
+                    : bidImbColor
+                  : isLight
+                    ? isDeltaMode
+                      ? lv.delta >= 0
+                        ? '#064e3b'
+                        : '#881337'
+                      : '#0f172a'
+                    : isBold
+                      ? '#ffffff'
+                      : '#f1f5f9';
               ctx.fillText(cellText, Math.round(cellStartX + cellW * 0.5), centerY, cellW - 4);
             }
           }
@@ -1507,7 +1537,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
           typeof ctx.arc === 'function' &&
           typeof ctx.fill === 'function'
         ) {
-          const uaColor = isLight ? '#d97706' : '#fbbf24';
+          const uaColor = settings.unfinishedBusinessColor ?? (isLight ? '#d97706' : '#fbbf24');
           for (const ub of metrics.unfinishedLevels) {
             const markerY = ub.extreme === 'HIGH' ? (yBarHigh !== null ? yBarHigh - 2 : null) : (yBarLow !== null ? yBarLow + 2 : null);
             if (markerY === null) continue;

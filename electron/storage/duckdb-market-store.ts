@@ -1130,6 +1130,55 @@ export class DuckDbMarketStore {
     });
   }
 
+  /**
+   * One-time migration: purges all legacy Yahoo Finance Exness/Forex and FYERS public fallback candles
+   * (plus matching Parquet archives) so charts immediately hydrate fresh Dukascopy Swiss ECN & FYERS v3 data.
+   */
+  public async purgeLegacyYahooExnessCandles(): Promise<{ deletedRows: number; deletedParquetFiles: number }> {
+    if (!this.conn) return { deletedRows: 0, deletedParquetFiles: 0 };
+    return this.withLock(async (conn) => {
+      const whereClause = `
+        ((provider = 'EXNESS_API' OR instrument_id LIKE 'EXNESS:%')
+          AND source NOT IN ('dukascopy_ecn', 'exness_rest_gateway', 'exness_live_1s', 'binance_rest'))
+        OR (provider = 'FYERS' AND source = 'fyers_public_rest')
+      `;
+      const countRow = (
+        await conn.runAndReadAll(`SELECT COUNT(*) AS c FROM candles WHERE ${whereClause}`)
+      ).getRowObjects()[0];
+      const deletedRows = Number(countRow?.c ?? 0);
+      if (deletedRows > 0) {
+        await conn.run(`DELETE FROM candles WHERE ${whereClause}`);
+        try {
+          await conn.run('CHECKPOINT;');
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      // Also clear any archived candle Parquet files for EXNESS so old Yahoo bars never resurface
+      let deletedParquetFiles = 0;
+      const walkAndCleanParquet = (dir: string) => {
+        if (!fs.existsSync(dir)) return;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walkAndCleanParquet(full);
+          } else if (entry.name.endsWith('.parquet') && full.toUpperCase().includes('EXNESS')) {
+            try {
+              fs.unlinkSync(full);
+              deletedParquetFiles += 1;
+            } catch {
+              // Ignore locked archive file
+            }
+          }
+        }
+      };
+      walkAndCleanParquet(path.join(this.parquetRootDir, 'candles'));
+      this.cachedDiskUsage = null;
+      return { deletedRows, deletedParquetFiles };
+    });
+  }
+
   public async stats() {
     if (!this.conn) {
       const disk = this.getDiskUsage(0);

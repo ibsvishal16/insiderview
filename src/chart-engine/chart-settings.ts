@@ -16,8 +16,8 @@ import type {
 export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   // Core / Legacy fields
   backgroundColor: '#0C0E14',
-  bullishColor: '#089981',
-  bearishColor: '#F23645',
+  bullishColor: '#2EBD85',
+  bearishColor: '#F6465D',
   showGrid: true,
   showHorizontalGrid: true,
   showVerticalGrid: true,
@@ -35,8 +35,8 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   renkoAtrPeriod: 14,
   renkoAtrMultiplier: 1.0,
   renkoAtrTimeframe: 'chart',
-  renkoBullishColor: '#089981',
-  renkoBearishColor: '#F23645',
+  renkoBullishColor: '#2EBD85',
+  renkoBearishColor: '#F6465D',
   renkoLockedAtrBoxes: {},
   renkoLockedAnchors: {},
   rangeBarMode: 'auto',
@@ -50,8 +50,8 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   areaTopColor: '#2962FF',
   areaBottomColor: '#2962FF',
   baselineBasePrice: 0,
-  baselineTopLineColor: '#089981',
-  baselineBottomLineColor: '#F23645',
+  baselineTopLineColor: '#2EBD85',
+  baselineBottomLineColor: '#F6465D',
   barThinBars: false,
   barOpenVisible: true,
   lineBreakCount: 3,
@@ -63,10 +63,10 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   candleWickVisible: true,
   bullishColorOpacity: 1.0,
   bearishColorOpacity: 1.0,
-  bullishBorderColor: '#089981',
-  bearishBorderColor: '#F23645',
-  bullishWickColor: '#089981',
-  bearishWickColor: '#F23645',
+  bullishBorderColor: '#2EBD85',
+  bearishBorderColor: '#F6465D',
+  bullishWickColor: '#2EBD85',
+  bearishWickColor: '#F6465D',
   adjustDataForDividends: false,
   precision: 'default',
   timezone: 'UTC',
@@ -94,8 +94,8 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   lockPriceScale: false,
   invertPriceScale: false,
   priceScaleMode: 'regular',
-  scaleMarginTop: 0.06,
-  scaleMarginBottom: 0.04,
+  scaleMarginTop: 0.1,
+  scaleMarginBottom: 0.08,
   timeScaleVisible: true,
   showDateLabels: true,
   showTimeLabels: true,
@@ -522,6 +522,26 @@ export function sanitizeChartSettings(
     next.bearishWickColor = next.bearishColor;
   }
 
+  // Auto-upgrade untouched legacy pre-v0.2.0-beta.2 default candle colors (#089981 / #F23645)
+  // to vibrant HD emerald (#2EBD85) & coral-crimson (#F6465D) when hydrating saved settings.
+  if (
+    isValidHexColor(partial.bullishColor) &&
+    isValidHexColor(partial.bearishColor) &&
+    partial.bullishColor.trim().toUpperCase() === '#089981' &&
+    partial.bearishColor.trim().toUpperCase() === '#F23645' &&
+    base.bullishColor === '#2EBD85' &&
+    base.bearishColor === '#F6465D'
+  ) {
+    next.bullishColor = '#2EBD85';
+    next.bearishColor = '#F6465D';
+    if (next.bullishBorderColor === '#089981') next.bullishBorderColor = '#2EBD85';
+    if (next.bearishBorderColor === '#F23645') next.bearishBorderColor = '#F6465D';
+    if (next.bullishWickColor === '#089981') next.bullishWickColor = '#2EBD85';
+    if (next.bearishWickColor === '#F23645') next.bearishWickColor = '#F6465D';
+    if (next.renkoBullishColor === '#089981') next.renkoBullishColor = '#2EBD85';
+    if (next.renkoBearishColor === '#F23645') next.renkoBearishColor = '#F6465D';
+  }
+
   next.gridOpacity = clampOpacity(partial.gridOpacity, base.gridOpacity, 0.05);
   next.volumeOpacity = clampOpacity(partial.volumeOpacity, base.volumeOpacity, 0.05);
   next.bullishColorOpacity = clampOpacity(partial.bullishColorOpacity, base.bullishColorOpacity, 0.1);
@@ -533,6 +553,16 @@ export function sanitizeChartSettings(
   }
   if (typeof partial.scaleMarginBottom === 'number' && Number.isFinite(partial.scaleMarginBottom)) {
     next.scaleMarginBottom = Math.max(0.01, Math.min(0.35, Number(partial.scaleMarginBottom.toFixed(2))));
+  }
+  // Auto-upgrade untouched legacy default margins (0.06/0.04 or 0.20/0.20) to exact TradingView proportions (0.10 / 0.08)
+  if (
+    ((partial.scaleMarginTop === 0.06 && partial.scaleMarginBottom === 0.04) ||
+      (partial.scaleMarginTop === 0.2 && partial.scaleMarginBottom === 0.2)) &&
+    base.scaleMarginTop === 0.1 &&
+    base.scaleMarginBottom === 0.08
+  ) {
+    next.scaleMarginTop = 0.1;
+    next.scaleMarginBottom = 0.08;
   }
   if (typeof partial.scaleTextSize === 'number' && Number.isFinite(partial.scaleTextSize)) {
     next.scaleTextSize = Math.max(9, Math.min(18, Math.round(partial.scaleTextSize)));

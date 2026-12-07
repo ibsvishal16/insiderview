@@ -33,9 +33,10 @@ export interface ExnessScriptDefinition {
   displayName: string;
   baseCurrency: string;
   quoteCurrency: string;
-  yahooSymbol: string;
+  /** Dukascopy Swiss ECN institutional instrument symbol (e.g. 'EUR/USD', 'XAU/USD', 'LIGHT.CMD/USD'). */
+  dukascopySymbol: string;
   binanceSpotSymbol?: string;
-  /** Live zero-delay Swissquote Spot FX BBO pair (e.g. 'EUR/USD') matching Yahoo Spot FX prices. */
+  /** Live zero-delay Swissquote Spot FX BBO pair (e.g. 'EUR/USD'). */
   swissquotePair?: string;
   /** Standard 1-pip movement unit (e.g. 0.0001 for 5-decimal FX, 0.01 for 3-decimal JPY & Gold/Oil/Crypto). */
   pipSize: number;
@@ -48,37 +49,37 @@ export interface ExnessScriptDefinition {
  * Order matches the user's watchlist specification.
  */
 export const EXNESS_ALLOWED_SCRIPTS: ReadonlyArray<ExnessScriptDefinition> = [
-  { symbol: 'BTCUSD', displayName: 'Bitcoin / US Dollar', baseCurrency: 'BTC', quoteCurrency: 'USD', yahooSymbol: 'BTC-USD', binanceSpotSymbol: 'BTCUSDT', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
-  { symbol: 'ETHUSD', displayName: 'Ethereum / US Dollar', baseCurrency: 'ETH', quoteCurrency: 'USD', yahooSymbol: 'ETH-USD', binanceSpotSymbol: 'ETHUSDT', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
-  { symbol: 'XAUUSD', displayName: 'Gold / US Dollar', baseCurrency: 'XAU', quoteCurrency: 'USD', yahooSymbol: 'GC=F', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
-  { symbol: 'XAGUSD', displayName: 'Silver / US Dollar', baseCurrency: 'XAG', quoteCurrency: 'USD', yahooSymbol: 'SI=F', pipSize: 0.001, pricePrecision: 3, quantityPrecision: 2 },
-  { symbol: 'USOIL', displayName: 'US Crude Oil (WTI)', baseCurrency: 'USOIL', quoteCurrency: 'USD', yahooSymbol: 'CL=F', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
-  { symbol: 'EURUSD', displayName: 'Euro / US Dollar', baseCurrency: 'EUR', quoteCurrency: 'USD', yahooSymbol: 'EURUSD=X', swissquotePair: 'EUR/USD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'GBPUSD', displayName: 'British Pound / US Dollar', baseCurrency: 'GBP', quoteCurrency: 'USD', yahooSymbol: 'GBPUSD=X', swissquotePair: 'GBP/USD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'NZDUSD', displayName: 'New Zealand Dollar / US Dollar', baseCurrency: 'NZD', quoteCurrency: 'USD', yahooSymbol: 'NZDUSD=X', swissquotePair: 'NZD/USD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'AUDUSD', displayName: 'Australian Dollar / US Dollar', baseCurrency: 'AUD', quoteCurrency: 'USD', yahooSymbol: 'AUDUSD=X', swissquotePair: 'AUD/USD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'EURGBP', displayName: 'Euro / British Pound', baseCurrency: 'EUR', quoteCurrency: 'GBP', yahooSymbol: 'EURGBP=X', swissquotePair: 'EUR/GBP', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'EURAUD', displayName: 'Euro / Australian Dollar', baseCurrency: 'EUR', quoteCurrency: 'AUD', yahooSymbol: 'EURAUD=X', swissquotePair: 'EUR/AUD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'GBPAUD', displayName: 'British Pound / Australian Dollar', baseCurrency: 'GBP', quoteCurrency: 'AUD', yahooSymbol: 'GBPAUD=X', swissquotePair: 'GBP/AUD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'USDCAD', displayName: 'US Dollar / Canadian Dollar', baseCurrency: 'USD', quoteCurrency: 'CAD', yahooSymbol: 'USDCAD=X', swissquotePair: 'USD/CAD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'NZDCAD', displayName: 'New Zealand Dollar / Canadian Dollar', baseCurrency: 'NZD', quoteCurrency: 'CAD', yahooSymbol: 'NZDCAD=X', swissquotePair: 'NZD/CAD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'GBPCAD', displayName: 'British Pound / Canadian Dollar', baseCurrency: 'GBP', quoteCurrency: 'CAD', yahooSymbol: 'GBPCAD=X', swissquotePair: 'GBP/CAD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'EURCAD', displayName: 'Euro / Canadian Dollar', baseCurrency: 'EUR', quoteCurrency: 'CAD', yahooSymbol: 'EURCAD=X', swissquotePair: 'EUR/CAD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'AUDCAD', displayName: 'Australian Dollar / Canadian Dollar', baseCurrency: 'AUD', quoteCurrency: 'CAD', yahooSymbol: 'AUDCAD=X', swissquotePair: 'AUD/CAD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'EURJPY', displayName: 'Euro / Japanese Yen', baseCurrency: 'EUR', quoteCurrency: 'JPY', yahooSymbol: 'EURJPY=X', swissquotePair: 'EUR/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
-  { symbol: 'NZDJPY', displayName: 'New Zealand Dollar / Japanese Yen', baseCurrency: 'NZD', quoteCurrency: 'JPY', yahooSymbol: 'NZDJPY=X', swissquotePair: 'NZD/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
-  { symbol: 'GBPJPY', displayName: 'British Pound / Japanese Yen', baseCurrency: 'GBP', quoteCurrency: 'JPY', yahooSymbol: 'GBPJPY=X', swissquotePair: 'GBP/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
-  { symbol: 'USDJPY', displayName: 'US Dollar / Japanese Yen', baseCurrency: 'USD', quoteCurrency: 'JPY', yahooSymbol: 'USDJPY=X', swissquotePair: 'USD/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
-  { symbol: 'CADJPY', displayName: 'Canadian Dollar / Japanese Yen', baseCurrency: 'CAD', quoteCurrency: 'JPY', yahooSymbol: 'CADJPY=X', swissquotePair: 'CAD/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
-  { symbol: 'CHFJPY', displayName: 'Swiss Franc / Japanese Yen', baseCurrency: 'CHF', quoteCurrency: 'JPY', yahooSymbol: 'CHFJPY=X', swissquotePair: 'CHF/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
-  { symbol: 'EURCHF', displayName: 'Euro / Swiss Franc', baseCurrency: 'EUR', quoteCurrency: 'CHF', yahooSymbol: 'EURCHF=X', swissquotePair: 'EUR/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'CADCHF', displayName: 'Canadian Dollar / Swiss Franc', baseCurrency: 'CAD', quoteCurrency: 'CHF', yahooSymbol: 'CADCHF=X', swissquotePair: 'CAD/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'GBPCHF', displayName: 'British Pound / Swiss Franc', baseCurrency: 'GBP', quoteCurrency: 'CHF', yahooSymbol: 'GBPCHF=X', swissquotePair: 'GBP/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'AUDCHF', displayName: 'Australian Dollar / Swiss Franc', baseCurrency: 'AUD', quoteCurrency: 'CHF', yahooSymbol: 'AUDCHF=X', swissquotePair: 'AUD/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'NZDCHF', displayName: 'New Zealand Dollar / Swiss Franc', baseCurrency: 'NZD', quoteCurrency: 'CHF', yahooSymbol: 'NZDCHF=X', swissquotePair: 'NZD/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'GBPNZD', displayName: 'British Pound / New Zealand Dollar', baseCurrency: 'GBP', quoteCurrency: 'NZD', yahooSymbol: 'GBPNZD=X', swissquotePair: 'GBP/NZD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'EURNZD', displayName: 'Euro / New Zealand Dollar', baseCurrency: 'EUR', quoteCurrency: 'NZD', yahooSymbol: 'EURNZD=X', swissquotePair: 'EUR/NZD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
-  { symbol: 'AUDNZD', displayName: 'Australian Dollar / New Zealand Dollar', baseCurrency: 'AUD', quoteCurrency: 'NZD', yahooSymbol: 'AUDNZD=X', swissquotePair: 'AUD/NZD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'BTCUSD', displayName: 'Bitcoin / US Dollar', baseCurrency: 'BTC', quoteCurrency: 'USD', dukascopySymbol: 'BTC/USD', binanceSpotSymbol: 'BTCUSDT', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
+  { symbol: 'ETHUSD', displayName: 'Ethereum / US Dollar', baseCurrency: 'ETH', quoteCurrency: 'USD', dukascopySymbol: 'ETH/USD', binanceSpotSymbol: 'ETHUSDT', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
+  { symbol: 'XAUUSD', displayName: 'Gold / US Dollar', baseCurrency: 'XAU', quoteCurrency: 'USD', dukascopySymbol: 'XAU/USD', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
+  { symbol: 'XAGUSD', displayName: 'Silver / US Dollar', baseCurrency: 'XAG', quoteCurrency: 'USD', dukascopySymbol: 'XAG/USD', pipSize: 0.001, pricePrecision: 3, quantityPrecision: 2 },
+  { symbol: 'USOIL', displayName: 'US Crude Oil (WTI)', baseCurrency: 'USOIL', quoteCurrency: 'USD', dukascopySymbol: 'LIGHT.CMD/USD', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
+  { symbol: 'EURUSD', displayName: 'Euro / US Dollar', baseCurrency: 'EUR', quoteCurrency: 'USD', dukascopySymbol: 'EUR/USD', swissquotePair: 'EUR/USD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'GBPUSD', displayName: 'British Pound / US Dollar', baseCurrency: 'GBP', quoteCurrency: 'USD', dukascopySymbol: 'GBP/USD', swissquotePair: 'GBP/USD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'NZDUSD', displayName: 'New Zealand Dollar / US Dollar', baseCurrency: 'NZD', quoteCurrency: 'USD', dukascopySymbol: 'NZD/USD', swissquotePair: 'NZD/USD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'AUDUSD', displayName: 'Australian Dollar / US Dollar', baseCurrency: 'AUD', quoteCurrency: 'USD', dukascopySymbol: 'AUD/USD', swissquotePair: 'AUD/USD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'EURGBP', displayName: 'Euro / British Pound', baseCurrency: 'EUR', quoteCurrency: 'GBP', dukascopySymbol: 'EUR/GBP', swissquotePair: 'EUR/GBP', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'EURAUD', displayName: 'Euro / Australian Dollar', baseCurrency: 'EUR', quoteCurrency: 'AUD', dukascopySymbol: 'EUR/AUD', swissquotePair: 'EUR/AUD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'GBPAUD', displayName: 'British Pound / Australian Dollar', baseCurrency: 'GBP', quoteCurrency: 'AUD', dukascopySymbol: 'GBP/AUD', swissquotePair: 'GBP/AUD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'USDCAD', displayName: 'US Dollar / Canadian Dollar', baseCurrency: 'USD', quoteCurrency: 'CAD', dukascopySymbol: 'USD/CAD', swissquotePair: 'USD/CAD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'NZDCAD', displayName: 'New Zealand Dollar / Canadian Dollar', baseCurrency: 'NZD', quoteCurrency: 'CAD', dukascopySymbol: 'NZD/CAD', swissquotePair: 'NZD/CAD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'GBPCAD', displayName: 'British Pound / Canadian Dollar', baseCurrency: 'GBP', quoteCurrency: 'CAD', dukascopySymbol: 'GBP/CAD', swissquotePair: 'GBP/CAD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'EURCAD', displayName: 'Euro / Canadian Dollar', baseCurrency: 'EUR', quoteCurrency: 'CAD', dukascopySymbol: 'EUR/CAD', swissquotePair: 'EUR/CAD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'AUDCAD', displayName: 'Australian Dollar / Canadian Dollar', baseCurrency: 'AUD', quoteCurrency: 'CAD', dukascopySymbol: 'AUD/CAD', swissquotePair: 'AUD/CAD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'EURJPY', displayName: 'Euro / Japanese Yen', baseCurrency: 'EUR', quoteCurrency: 'JPY', dukascopySymbol: 'EUR/JPY', swissquotePair: 'EUR/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
+  { symbol: 'NZDJPY', displayName: 'New Zealand Dollar / Japanese Yen', baseCurrency: 'NZD', quoteCurrency: 'JPY', dukascopySymbol: 'NZD/JPY', swissquotePair: 'NZD/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
+  { symbol: 'GBPJPY', displayName: 'British Pound / Japanese Yen', baseCurrency: 'GBP', quoteCurrency: 'JPY', dukascopySymbol: 'GBP/JPY', swissquotePair: 'GBP/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
+  { symbol: 'USDJPY', displayName: 'US Dollar / Japanese Yen', baseCurrency: 'USD', quoteCurrency: 'JPY', dukascopySymbol: 'USD/JPY', swissquotePair: 'USD/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
+  { symbol: 'CADJPY', displayName: 'Canadian Dollar / Japanese Yen', baseCurrency: 'CAD', quoteCurrency: 'JPY', dukascopySymbol: 'CAD/JPY', swissquotePair: 'CAD/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
+  { symbol: 'CHFJPY', displayName: 'Swiss Franc / Japanese Yen', baseCurrency: 'CHF', quoteCurrency: 'JPY', dukascopySymbol: 'CHF/JPY', swissquotePair: 'CHF/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
+  { symbol: 'EURCHF', displayName: 'Euro / Swiss Franc', baseCurrency: 'EUR', quoteCurrency: 'CHF', dukascopySymbol: 'EUR/CHF', swissquotePair: 'EUR/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'CADCHF', displayName: 'Canadian Dollar / Swiss Franc', baseCurrency: 'CAD', quoteCurrency: 'CHF', dukascopySymbol: 'CAD/CHF', swissquotePair: 'CAD/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'GBPCHF', displayName: 'British Pound / Swiss Franc', baseCurrency: 'GBP', quoteCurrency: 'CHF', dukascopySymbol: 'GBP/CHF', swissquotePair: 'GBP/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'AUDCHF', displayName: 'Australian Dollar / Swiss Franc', baseCurrency: 'AUD', quoteCurrency: 'CHF', dukascopySymbol: 'AUD/CHF', swissquotePair: 'AUD/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'NZDCHF', displayName: 'New Zealand Dollar / Swiss Franc', baseCurrency: 'NZD', quoteCurrency: 'CHF', dukascopySymbol: 'NZD/CHF', swissquotePair: 'NZD/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'GBPNZD', displayName: 'British Pound / New Zealand Dollar', baseCurrency: 'GBP', quoteCurrency: 'NZD', dukascopySymbol: 'GBP/NZD', swissquotePair: 'GBP/NZD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'EURNZD', displayName: 'Euro / New Zealand Dollar', baseCurrency: 'EUR', quoteCurrency: 'NZD', dukascopySymbol: 'EUR/NZD', swissquotePair: 'EUR/NZD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
+  { symbol: 'AUDNZD', displayName: 'Australian Dollar / New Zealand Dollar', baseCurrency: 'AUD', quoteCurrency: 'NZD', dukascopySymbol: 'AUD/NZD', swissquotePair: 'AUD/NZD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
 ];
 
 export const EXNESS_SCRIPT_BY_SYMBOL: ReadonlyMap<string, ExnessScriptDefinition> = new Map(
@@ -108,8 +109,7 @@ export interface ExnessRestAdapterOptions {
 }
 
 const DEFAULT_CHART_BASE_URLS = [
-  'https://query1.finance.yahoo.com',
-  'https://query2.finance.yahoo.com',
+  'https://freeserv.dukascopy.com',
 ];
 const DEFAULT_BINANCE_SPOT_BASE_URL = 'https://data-api.binance.vision';
 const DEFAULT_SWISSQUOTE_BBO_BASE_URL = 'https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument';
@@ -119,11 +119,8 @@ const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 interface TimeframeFetchPlan {
-  yahooInterval: string;
+  dukascopyInterval: string;
   binanceInterval: string;
-  defaultRange: string;
-  /** Compact Yahoo range used when `limit <= 10` (live polling) — cuts bandwidth by 85–95%. */
-  pollRange: string;
   maxLookbackMs: number;
   sourceBucketMs: number;
   targetBucketMs: number;
@@ -131,24 +128,24 @@ interface TimeframeFetchPlan {
 }
 
 const TIMEFRAME_PLANS: Record<string, TimeframeFetchPlan> = {
-  '1m': { yahooInterval: '1m', binanceInterval: '1m', defaultRange: '5d', pollRange: '1d', maxLookbackMs: 6 * 86_400_000, sourceBucketMs: 60_000, targetBucketMs: 60_000, needsResample: false },
-  '3m': { yahooInterval: '1m', binanceInterval: '3m', defaultRange: '5d', pollRange: '1d', maxLookbackMs: 6 * 86_400_000, sourceBucketMs: 60_000, targetBucketMs: 180_000, needsResample: true },
-  '5m': { yahooInterval: '5m', binanceInterval: '5m', defaultRange: '1mo', pollRange: '1d', maxLookbackMs: 55 * 86_400_000, sourceBucketMs: 300_000, targetBucketMs: 300_000, needsResample: false },
-  '15m': { yahooInterval: '15m', binanceInterval: '15m', defaultRange: '1mo', pollRange: '1d', maxLookbackMs: 55 * 86_400_000, sourceBucketMs: 900_000, targetBucketMs: 900_000, needsResample: false },
-  '30m': { yahooInterval: '30m', binanceInterval: '30m', defaultRange: '1mo', pollRange: '1d', maxLookbackMs: 55 * 86_400_000, sourceBucketMs: 1_800_000, targetBucketMs: 1_800_000, needsResample: false },
-  '1h': { yahooInterval: '60m', binanceInterval: '1h', defaultRange: '3mo', pollRange: '5d', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 3_600_000, needsResample: false },
-  '2h': { yahooInterval: '60m', binanceInterval: '2h', defaultRange: '6mo', pollRange: '5d', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 7_200_000, needsResample: true },
-  '4h': { yahooInterval: '60m', binanceInterval: '4h', defaultRange: '6mo', pollRange: '5d', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 14_400_000, needsResample: true },
-  '6h': { yahooInterval: '60m', binanceInterval: '6h', defaultRange: '1y', pollRange: '5d', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 21_600_000, needsResample: true },
-  '8h': { yahooInterval: '60m', binanceInterval: '8h', defaultRange: '1y', pollRange: '5d', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 28_800_000, needsResample: true },
-  '12h': { yahooInterval: '60m', binanceInterval: '12h', defaultRange: '1y', pollRange: '5d', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 43_200_000, needsResample: true },
-  '1d': { yahooInterval: '1d', binanceInterval: '1d', defaultRange: '2y', pollRange: '1mo', maxLookbackMs: 5 * 365 * 86_400_000, sourceBucketMs: 86_400_000, targetBucketMs: 86_400_000, needsResample: false },
-  '1D': { yahooInterval: '1d', binanceInterval: '1d', defaultRange: '2y', pollRange: '1mo', maxLookbackMs: 5 * 365 * 86_400_000, sourceBucketMs: 86_400_000, targetBucketMs: 86_400_000, needsResample: false },
-  '3d': { yahooInterval: '1d', binanceInterval: '3d', defaultRange: '5y', pollRange: '1mo', maxLookbackMs: 5 * 365 * 86_400_000, sourceBucketMs: 86_400_000, targetBucketMs: 259_200_000, needsResample: true },
-  '3D': { yahooInterval: '1d', binanceInterval: '3d', defaultRange: '5y', pollRange: '1mo', maxLookbackMs: 5 * 365 * 86_400_000, sourceBucketMs: 86_400_000, targetBucketMs: 259_200_000, needsResample: true },
-  '1w': { yahooInterval: '1wk', binanceInterval: '1w', defaultRange: '5y', pollRange: '1mo', maxLookbackMs: 10 * 365 * 86_400_000, sourceBucketMs: 604_800_000, targetBucketMs: 604_800_000, needsResample: false },
-  '1W': { yahooInterval: '1wk', binanceInterval: '1w', defaultRange: '5y', pollRange: '1mo', maxLookbackMs: 10 * 365 * 86_400_000, sourceBucketMs: 604_800_000, targetBucketMs: 604_800_000, needsResample: false },
-  '1M': { yahooInterval: '1mo', binanceInterval: '1M', defaultRange: '10y', pollRange: '3mo', maxLookbackMs: 20 * 365 * 86_400_000, sourceBucketMs: 2_592_000_000, targetBucketMs: 2_592_000_000, needsResample: false },
+  '1m': { dukascopyInterval: '1MIN', binanceInterval: '1m', maxLookbackMs: 30 * 86_400_000, sourceBucketMs: 60_000, targetBucketMs: 60_000, needsResample: false },
+  '3m': { dukascopyInterval: '1MIN', binanceInterval: '3m', maxLookbackMs: 30 * 86_400_000, sourceBucketMs: 60_000, targetBucketMs: 180_000, needsResample: true },
+  '5m': { dukascopyInterval: '5MIN', binanceInterval: '5m', maxLookbackMs: 60 * 86_400_000, sourceBucketMs: 300_000, targetBucketMs: 300_000, needsResample: false },
+  '15m': { dukascopyInterval: '15MIN', binanceInterval: '15m', maxLookbackMs: 180 * 86_400_000, sourceBucketMs: 900_000, targetBucketMs: 900_000, needsResample: false },
+  '30m': { dukascopyInterval: '30MIN', binanceInterval: '30m', maxLookbackMs: 365 * 86_400_000, sourceBucketMs: 1_800_000, targetBucketMs: 1_800_000, needsResample: false },
+  '1h': { dukascopyInterval: '1HOUR', binanceInterval: '1h', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 3_600_000, needsResample: false },
+  '2h': { dukascopyInterval: '1HOUR', binanceInterval: '2h', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 7_200_000, needsResample: true },
+  '4h': { dukascopyInterval: '4HOUR', binanceInterval: '4h', maxLookbackMs: 1000 * 86_400_000, sourceBucketMs: 14_400_000, targetBucketMs: 14_400_000, needsResample: false },
+  '6h': { dukascopyInterval: '1HOUR', binanceInterval: '6h', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 21_600_000, needsResample: true },
+  '8h': { dukascopyInterval: '1HOUR', binanceInterval: '8h', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 28_800_000, needsResample: true },
+  '12h': { dukascopyInterval: '1HOUR', binanceInterval: '12h', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 43_200_000, needsResample: true },
+  '1d': { dukascopyInterval: '1DAY', binanceInterval: '1d', maxLookbackMs: 5 * 365 * 86_400_000, sourceBucketMs: 86_400_000, targetBucketMs: 86_400_000, needsResample: false },
+  '1D': { dukascopyInterval: '1DAY', binanceInterval: '1d', maxLookbackMs: 5 * 365 * 86_400_000, sourceBucketMs: 86_400_000, targetBucketMs: 86_400_000, needsResample: false },
+  '3d': { dukascopyInterval: '1DAY', binanceInterval: '3d', maxLookbackMs: 5 * 365 * 86_400_000, sourceBucketMs: 86_400_000, targetBucketMs: 259_200_000, needsResample: true },
+  '3D': { dukascopyInterval: '1DAY', binanceInterval: '3d', maxLookbackMs: 5 * 365 * 86_400_000, sourceBucketMs: 86_400_000, targetBucketMs: 259_200_000, needsResample: true },
+  '1w': { dukascopyInterval: '1WEEK', binanceInterval: '1w', maxLookbackMs: 10 * 365 * 86_400_000, sourceBucketMs: 604_800_000, targetBucketMs: 604_800_000, needsResample: false },
+  '1W': { dukascopyInterval: '1WEEK', binanceInterval: '1w', maxLookbackMs: 10 * 365 * 86_400_000, sourceBucketMs: 604_800_000, targetBucketMs: 604_800_000, needsResample: false },
+  '1M': { dukascopyInterval: '1MONTH', binanceInterval: '1M', maxLookbackMs: 20 * 365 * 86_400_000, sourceBucketMs: 2_592_000_000, targetBucketMs: 2_592_000_000, needsResample: false },
 };
 
 export interface ExnessTarget {
@@ -196,7 +193,7 @@ function buildCatalogInstrument(def: ExnessScriptDefinition, discoveredAt: strin
     dataProvider: 'EXNESS_API',
     productType: 'FOREX',
     providerSymbol: def.symbol,
-    providerPair: def.binanceSpotSymbol ?? def.yahooSymbol,
+    providerPair: def.binanceSpotSymbol ?? def.dukascopySymbol,
     marginCurrency: 'USD',
     pipSize: def.pipSize,
     pricePrecision: def.pricePrecision,
@@ -242,31 +239,6 @@ function resampleCandles(
   return Array.from(buckets.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
 }
 
-interface YahooChartResponse {
-  chart?: {
-    result?: Array<{
-      meta?: {
-        regularMarketPrice?: number;
-        chartPreviousClose?: number;
-        regularMarketTime?: number;
-        bid?: number;
-        ask?: number;
-      };
-      timestamp?: number[];
-      indicators?: {
-        quote?: Array<{
-          open?: Array<number | null>;
-          high?: Array<number | null>;
-          low?: Array<number | null>;
-          close?: Array<number | null>;
-          volume?: Array<number | null>;
-        }>;
-      };
-    }>;
-    error?: { code?: string; description?: string } | null;
-  };
-}
-
 interface CachedPollEntry {
   candles: StoredCandle[];
   fetchedAtMs: number;
@@ -287,18 +259,17 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     { price: number; bid: number | null; ask: number | null; updatedAtMs: number }
   >();
   private readonly pollCache = new Map<string, CachedPollEntry>();
+  private readonly formingPeriodCache = new Map<string, { periodStartMs: number; candle: StoredCandle; fetchedAtMs: number }>();
   private readonly inFlightRequests = new Map<string, Promise<StoredCandle[]>>();
   private readonly swissquoteInFlight = new Map<string, Promise<StoredCandle[] | null>>();
   private preferredChartBaseUrl: string | null = null;
   private gatewayCooldownUntilMs = 0;
-  private yahoo429CooldownUntilMs = 0;
 
   private status: FeedProviderStatus;
 
   public resetCircuitBreakers(): void {
     this.preferredChartBaseUrl = null;
     this.gatewayCooldownUntilMs = 0;
-    this.yahoo429CooldownUntilMs = 0;
   }
 
   constructor(options: ExnessRestAdapterOptions = {}) {
@@ -624,7 +595,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
           volume: Number.isFinite(volume) && volume >= 0 ? volume : 0,
           tradeCount: Number.isFinite(tradeCount) && tradeCount >= 0 ? Math.floor(tradeCount) : 0,
           isComplete: Number.isFinite(closeTimeMs) ? closeTimeMs < nowMs : openTimeMs + plan.targetBucketMs <= nowMs,
-          source: 'exness_rest',
+          source: 'binance_rest',
           updatedAtMs: nowMs,
         });
       }
@@ -656,11 +627,15 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     const isLivePoll = isUnbounded && limit <= 10;
     const cacheKey = `${target.instrumentId}::${req.timeframe}::${isLivePoll ? 'poll' : `${limit}:${req.startTimeMs ?? 0}:${req.endTimeMs ?? 0}`}`;
 
-    // Serve hot micro-cache on live Yahoo polls to prevent HTTP 429 rate-limiting during 1s sweeps.
+    // Serve hot micro-cache on live polls to prevent redundant upstream calls during 1s sweeps.
     // For the 26 Spot FX pairs, overlay zero-delay (~1 KB) Swissquote live BBO quotes every second!
-    if (isLivePoll && !def.binanceSpotSymbol && this.minPollIntervalMs > 0) {
+    const effectivePollTtlMs =
+      req.timeframe === '1M' || req.timeframe === '1W' || req.timeframe === '1w'
+        ? Math.max(this.minPollIntervalMs, 60_000)
+        : this.minPollIntervalMs;
+    if (isLivePoll && !def.binanceSpotSymbol && effectivePollTtlMs > 0) {
       const cached = this.pollCache.get(cacheKey);
-      if (cached && Date.now() - cached.fetchedAtMs < this.minPollIntervalMs) {
+      if (cached && Date.now() - cached.fetchedAtMs < effectivePollTtlMs) {
         if (def.swissquotePair && cached.candles.length > 0) {
           const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, cached.candles);
           if (ticked) {
@@ -755,7 +730,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
           volume: 0,
           tradeCount: 0,
           isComplete: false,
-          source: 'exness_rest',
+          source: 'dukascopy_ecn',
           updatedAtMs: nowMs,
         });
       } else {
@@ -816,216 +791,132 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       }
     }
 
-    // 3. Public zero-auth HTTP REST chart feed (query1 -> query2 mirror fallback)
+    // 3. Dukascopy Bank Swiss ECN institutional OHLCV feed (zero Yahoo Finance, real ECN volume)
+    const endMs = req.endTimeMs && req.endTimeMs > 0 ? Math.min(req.endTimeMs, nowMs) : nowMs;
+    const resampleFactor = plan.needsResample
+      ? Math.max(1, Math.ceil(plan.targetBucketMs / Math.max(1, plan.sourceBucketMs)))
+      : 1;
+    const requestedBars = isLivePoll
+      ? Math.max(12, limit * resampleFactor + 4)
+      : Math.min(2_000, Math.max(limit * resampleFactor + 4, 200));
+
     const qs = new URLSearchParams({
-      interval: plan.yahooInterval,
-      includePrePost: 'true',
-      events: 'history',
+      path: 'chart/json3',
+      instrument: def.dukascopySymbol,
+      offer_side: 'B',
+      interval: plan.dukascopyInterval,
+      splits: 'true',
+      stocks: 'true',
+      time_direction: 'P',
+      timestamp: String(Math.floor(endMs)),
+      limit: String(requestedBars),
+      jsonp: 'cb',
     });
 
-    if ((req.startTimeMs && req.startTimeMs > 0) || (req.endTimeMs && req.endTimeMs > 0)) {
-      const endMs = req.endTimeMs && req.endTimeMs > 0 ? Math.min(req.endTimeMs, nowMs) : nowMs;
-      const minStartMs = Math.max(0, endMs - plan.maxLookbackMs);
-      const requestedStart =
-        req.startTimeMs && req.startTimeMs > 0
-          ? req.startTimeMs
-          : endMs - Math.min(plan.maxLookbackMs, plan.targetBucketMs * (limit + 10));
-      const startMs = Math.max(minStartMs, Math.min(requestedStart, endMs - plan.sourceBucketMs));
-      qs.set('period1', String(Math.floor(startMs / 1000)));
-      qs.set('period2', String(Math.ceil(endMs / 1000)));
-    } else if (isLivePoll) {
-      // Compact range across ALL timeframes for live polling (cuts payload size by 85-95%)
-      qs.set('range', plan.pollRange);
-    } else {
-      qs.set('range', plan.defaultRange);
-    }
-
     let lastErr: Error | null = null;
-    let payload: YahooChartResponse | null = null;
+    let rawRows: Array<[number, number, number, number, number, number]> | null = null;
 
     const orderedUrls =
       this.preferredChartBaseUrl && this.chartBaseUrls.includes(this.preferredChartBaseUrl)
         ? [this.preferredChartBaseUrl, ...this.chartBaseUrls.filter((u) => u !== this.preferredChartBaseUrl)]
         : this.chartBaseUrls;
 
-    if (nowMs >= this.yahoo429CooldownUntilMs) {
-      let saw429 = false;
-      for (const baseUrl of orderedUrls) {
-        const url = `${baseUrl}/v8/finance/chart/${encodeURIComponent(def.yahooSymbol)}?${qs.toString()}`;
-        try {
-          payload = await this.requestJsonWithTimeout<YahooChartResponse>(url);
-          if (payload?.chart?.error) {
-            throw new Error(
-              `Exness public REST chart error (${payload.chart.error.code || 'ERR'}): ${payload.chart.error.description || 'Unknown'}`,
-            );
-          }
-          this.preferredChartBaseUrl = baseUrl;
-          this.status.endpoint = baseUrl;
-          break;
-        } catch (err) {
-          lastErr = err instanceof Error ? err : new Error(String(err));
-          if (lastErr.message.includes('HTTP 429')) {
-            saw429 = true;
-          }
+    for (const baseUrl of orderedUrls) {
+      const url = `${baseUrl}/2.0/index.php?${qs.toString()}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      try {
+        const res = await this.fetchFn(url, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json, text/javascript, */*',
+            'User-Agent': USER_AGENT,
+            Referer: 'https://freeserv.dukascopy.com/',
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const body = await res.text().catch(() => '');
+          throw new Error(`HTTP ${res.status} (${url}): ${body.slice(0, 160)}`);
         }
+        const text = (await res.text()).trim();
+        const cleaned = text.replace(/^[a-zA-Z0-9_]+\(/, '').replace(/\);?$/, '');
+        const parsed = JSON.parse(cleaned);
+        if (!Array.isArray(parsed)) {
+          throw new Error('Dukascopy ECN feed returned unexpected non-array payload');
+        }
+        rawRows = parsed as Array<[number, number, number, number, number, number]>;
+        this.preferredChartBaseUrl = baseUrl;
+        this.status.endpoint = baseUrl;
+        break;
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+      } finally {
+        clearTimeout(timer);
       }
-      if (!payload && saw429) {
-        this.yahoo429CooldownUntilMs = Date.now() + 20_000;
-      }
-    } else {
-      lastErr = new Error('Yahoo Finance rate-limit cooldown active (HTTP 429)');
     }
 
-    if (!payload) {
-      // Graceful stale-cache fallback on transient HTTP 429 / network blip during live poll
+    if (!rawRows) {
       const stale = this.pollCache.get(cacheKey);
       if (isLivePoll && stale && stale.candles.length > 0 && nowMs - stale.fetchedAtMs < 60_000) {
         return stale.candles.slice(-limit);
       }
       this.status.requestsFailed += 1;
       this.status.status = 'DEGRADED';
-      this.status.lastError = lastErr?.message ?? 'Exness REST candle fetch failed';
-      throw lastErr ?? new Error('Exness REST candle fetch failed');
+      this.status.lastError = lastErr?.message ?? 'Exness Dukascopy ECN candle fetch failed';
+      throw lastErr ?? new Error('Exness Dukascopy ECN candle fetch failed');
     }
-
-    const result = payload.chart?.result?.[0];
-    const timestamps = result?.timestamp ?? [];
-    const quote = result?.indicators?.quote?.[0];
-    const meta = result?.meta;
-
-    const opens = quote?.open ?? [];
-    const highs = quote?.high ?? [];
-    const lows = quote?.low ?? [];
-    const closes = quote?.close ?? [];
-    const volumes = quote?.volume ?? [];
 
     const roundFactor = 10 ** def.pricePrecision;
     const snap = (v: number) => Math.round(v * roundFactor) / roundFactor;
-
-    // Align timestamps to true timeframe bucket boundaries and merge Yahoo's trailing unaligned live-tick points
-    // (e.g. Yahoo appends a synthetic `13:38:33` O=H=L=C tick after the real `13:00:00` 1h bar).
     const dedupedByTs = new Map<number, StoredCandle>();
-    let lastBucketOpenMs = -1;
-    for (let i = 0; i < timestamps.length; i += 1) {
-      const tsSec = timestamps[i];
-      const o = opens[i];
-      const h = highs[i];
-      const l = lows[i];
-      const c = closes[i];
-      if (
-        typeof tsSec !== 'number' ||
-        typeof o !== 'number' ||
-        typeof h !== 'number' ||
-        typeof l !== 'number' ||
-        typeof c !== 'number' ||
-        !Number.isFinite(o) ||
-        !Number.isFinite(h) ||
-        !Number.isFinite(l) ||
-        !Number.isFinite(c) ||
-        o <= 0 ||
-        c <= 0
-      ) {
-        continue;
-      }
-      const rawOpenTimeMs = tsSec * 1000;
-      let bucketOpenMs: number;
-      if (plan.sourceBucketMs <= 86_400_000) {
-        bucketOpenMs = Math.floor(rawOpenTimeMs / plan.sourceBucketMs) * plan.sourceBucketMs;
-      } else if (
-        lastBucketOpenMs > 0 &&
-        rawOpenTimeMs > lastBucketOpenMs &&
-        rawOpenTimeMs < lastBucketOpenMs + plan.sourceBucketMs
-      ) {
-        bucketOpenMs = lastBucketOpenMs;
-      } else {
-        bucketOpenMs = rawOpenTimeMs;
-      }
+
+    for (const row of rawRows) {
+      if (!Array.isArray(row) || row.length < 5) continue;
+      const rawTs = Number(row[0]);
+      const o = Number(row[1]);
+      const h = Number(row[2]);
+      const l = Number(row[3]);
+      const c = Number(row[4]);
+      const rawVol = Number(row[5] ?? 0);
+      if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
+      if (![o, h, l, c].every((v) => Number.isFinite(v) && v > 0)) continue;
+
+      const openTimeMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+      const bucketOpenMs =
+        plan.sourceBucketMs <= 86_400_000
+          ? Math.floor(openTimeMs / plan.sourceBucketMs) * plan.sourceBucketMs
+          : openTimeMs;
 
       const open = snap(o);
       const close = snap(c);
       const high = snap(Math.max(o, h, l, c));
       const low = snap(Math.min(o, h, l, c));
-      const rawVol = volumes[i];
-      const volume = typeof rawVol === 'number' && Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0;
+      const volume = Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0;
 
-      const existing = dedupedByTs.get(bucketOpenMs);
-      if (existing) {
-        existing.high = Math.max(existing.high, high);
-        existing.low = Math.min(existing.low, low);
-        existing.close = close;
-        existing.volume = Math.max(existing.volume, volume);
-        existing.isComplete = bucketOpenMs + plan.sourceBucketMs <= nowMs;
-        existing.updatedAtMs = nowMs;
-      } else {
-        dedupedByTs.set(bucketOpenMs, {
-          instrumentId: target.instrumentId,
-          symbol: target.symbol,
-          provider: target.provider,
-          productType: target.productType,
-          timeframe: plan.needsResample ? plan.yahooInterval : req.timeframe,
-          openTimeMs: bucketOpenMs,
-          open,
-          high,
-          low,
-          close,
-          volume,
-          tradeCount: 0,
-          isComplete: bucketOpenMs + plan.sourceBucketMs <= nowMs,
-          source: 'exness_rest',
-          updatedAtMs: nowMs,
-        });
-        lastBucketOpenMs = bucketOpenMs;
-      }
+      dedupedByTs.set(bucketOpenMs, {
+        instrumentId: target.instrumentId,
+        symbol: target.symbol,
+        provider: target.provider,
+        productType: target.productType,
+        timeframe: plan.needsResample ? plan.dukascopyInterval : req.timeframe,
+        openTimeMs: bucketOpenMs,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        tradeCount: 0,
+        isComplete: bucketOpenMs + plan.sourceBucketMs <= nowMs,
+        source: 'dukascopy_ecn',
+        updatedAtMs: nowMs,
+      });
     }
 
     const rawCandles = Array.from(dedupedByTs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
-
-    // Yahoo Finance Forex `=X` 1m feed returns 1 snapshot quote per minute where `O === H === L === C`,
-    // which otherwise renders as invisible flat dashes on a 1m chart. Chain `open = prev.close` continuously
-    // whenever >70% of bars are flat snapshots so real minute-to-minute price bodies render cleanly.
-    if (rawCandles.length >= 2 && plan.yahooInterval === '1m') {
-      let flatCount = 0;
-      for (const bar of rawCandles) {
-        if (bar.open === bar.high && bar.high === bar.low && bar.low === bar.close) {
-          flatCount += 1;
-        }
-      }
-      if (flatCount / rawCandles.length >= 0.7) {
-        for (let i = 1; i < rawCandles.length; i += 1) {
-          const prev = rawCandles[i - 1];
-          const cur = rawCandles[i];
-          if (cur.open === cur.high && cur.high === cur.low && cur.low === cur.close) {
-            const chainedOpen = prev.close;
-            cur.open = chainedOpen;
-            cur.high = Math.max(chainedOpen, cur.close);
-            cur.low = Math.min(chainedOpen, cur.close);
-          }
-        }
-      }
-    }
-
     let finalCandles = plan.needsResample
       ? resampleCandles(rawCandles, req.timeframe, plan.targetBucketMs, nowMs)
       : rawCandles.map((c) => ({ ...c, timeframe: req.timeframe }));
-
-    // Merge real-time `meta.regularMarketPrice` into the forming candle so live price & chart stay 100% synced
-    const metaPrice =
-      typeof meta?.regularMarketPrice === 'number' && Number.isFinite(meta.regularMarketPrice) && meta.regularMarketPrice > 0
-        ? snap(meta.regularMarketPrice)
-        : null;
-    if (metaPrice !== null && finalCandles.length > 0 && (!req.endTimeMs || req.endTimeMs <= 0)) {
-      const last = finalCandles[finalCandles.length - 1];
-      const metaTimeMs =
-        typeof meta?.regularMarketTime === 'number' && meta.regularMarketTime > 0
-          ? meta.regularMarketTime * 1000
-          : nowMs;
-      if (!last.isComplete || (metaTimeMs >= last.openTimeMs && metaTimeMs < last.openTimeMs + plan.targetBucketMs)) {
-        last.close = metaPrice;
-        last.high = Math.max(last.high, metaPrice);
-        last.low = Math.min(last.low, metaPrice);
-        last.updatedAtMs = nowMs;
-      }
-    }
 
     if (req.startTimeMs && req.startTimeMs > 0) {
       finalCandles = finalCandles.filter((c) => c.openTimeMs >= req.startTimeMs!);
@@ -1034,27 +925,104 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       finalCandles = finalCandles.filter((c) => c.openTimeMs <= req.endTimeMs!);
     }
 
+    // Dukascopy 1WEEK / 1MONTH endpoints only emit completed periods; synthesize the live forming
+    // current week/month candle from Dukascopy 1DAY bars so 1W/1M match TradingView OANDA to the pip!
+    if (
+      (!req.endTimeMs || req.endTimeMs <= 0) &&
+      (req.timeframe === '1M' || req.timeframe === '1W' || req.timeframe === '1w') &&
+      finalCandles.length > 0
+    ) {
+      const nowDate = new Date(nowMs);
+      const currentPeriodStartMs =
+        req.timeframe === '1M'
+          ? Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1)
+          : Date.UTC(
+              nowDate.getUTCFullYear(),
+              nowDate.getUTCMonth(),
+              nowDate.getUTCDate() - ((nowDate.getUTCDay() + 6) % 7),
+            );
+      const lastBar = finalCandles[finalCandles.length - 1];
+      if (lastBar.openTimeMs < currentPeriodStartMs) {
+        const formingKey = `${target.instrumentId}::${req.timeframe}`;
+        const cachedForming = this.formingPeriodCache.get(formingKey);
+        if (
+          cachedForming &&
+          cachedForming.periodStartMs === currentPeriodStartMs &&
+          nowMs - cachedForming.fetchedAtMs < 60_000
+        ) {
+          finalCandles.push({ ...cachedForming.candle, updatedAtMs: nowMs });
+        } else {
+          try {
+            const dailyBars = await this.fetchCandles({
+              instrumentId: target.instrumentId,
+              symbol: target.symbol,
+              timeframe: '1D',
+              limit: req.timeframe === '1M' ? 35 : 10,
+            });
+            const periodDaily = dailyBars.filter((b) => b.openTimeMs >= currentPeriodStartMs);
+            if (periodDaily.length > 0) {
+              let pHigh = -Infinity;
+              let pLow = Infinity;
+              let pVol = 0;
+              for (const b of periodDaily) {
+                if (b.high > pHigh) pHigh = b.high;
+                if (b.low < pLow) pLow = b.low;
+                pVol += Number.isFinite(b.volume) ? b.volume : 0;
+              }
+              const synthCandle: StoredCandle = {
+                instrumentId: target.instrumentId,
+                symbol: target.symbol,
+                provider: target.provider,
+                productType: target.productType,
+                timeframe: req.timeframe,
+                openTimeMs: currentPeriodStartMs,
+                open: periodDaily[0].open,
+                high: pHigh,
+                low: pLow,
+                close: periodDaily[periodDaily.length - 1].close,
+                volume: pVol,
+                tradeCount: 0,
+                isComplete: false,
+                source: 'dukascopy_ecn',
+                updatedAtMs: nowMs,
+              };
+              this.formingPeriodCache.set(formingKey, {
+                periodStartMs: currentPeriodStartMs,
+                candle: synthCandle,
+                fetchedAtMs: nowMs,
+              });
+              finalCandles.push(synthCandle);
+            }
+          } catch {
+            // Non-fatal: keep completed Dukascopy higher-TF bars if daily synthesis fails
+          }
+        }
+      }
+    }
+
     if (finalCandles.length > limit) {
       finalCandles = finalCandles.slice(finalCandles.length - limit);
     }
 
-    const latestPrice =
-      metaPrice ??
-      (finalCandles.length > 0 ? finalCandles[finalCandles.length - 1].close : null);
+    // Overlay real-time Swissquote BBO onto the live forming candle so live price has 0-second latency
+    if (isLivePoll && def.swissquotePair && finalCandles.length > 0) {
+      const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, finalCandles);
+      if (ticked && ticked.length > 0) {
+        finalCandles = ticked.slice(-limit);
+      }
+    }
 
-    if (latestPrice !== null) {
-      const bid =
-        typeof meta?.bid === 'number' && Number.isFinite(meta.bid) && meta.bid > 0
-          ? snap(meta.bid)
-          : null;
-      const ask =
-        typeof meta?.ask === 'number' && Number.isFinite(meta.ask) && meta.ask > 0
-          ? snap(meta.ask)
-          : null;
+    const latestPrice = finalCandles.length > 0 ? finalCandles[finalCandles.length - 1].close : null;
+    const existingQuote = this.lastQuotes.get(target.instrumentId);
+    if (
+      latestPrice !== null &&
+      (!req.endTimeMs || req.endTimeMs <= 0) &&
+      (!def.swissquotePair || !existingQuote || nowMs - existingQuote.updatedAtMs > 10_000)
+    ) {
       this.lastQuotes.set(target.instrumentId, {
         price: latestPrice,
-        bid,
-        ask,
+        bid: null,
+        ask: null,
         updatedAtMs: nowMs,
       });
     }

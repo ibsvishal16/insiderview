@@ -40,7 +40,6 @@ const FOREX_TTL_MS = 1500;
 const FOREX_PREV_CLOSE_TTL_MS = 10 * 60_000;
 const NSE_FYERS_TTL_MS = 1500;
 const NSE_PUBLIC_TTL_MS = 2500;
-const YAHOO_FALLBACK_TTL_MS = 3500;
 
 const NSE_HEADERS: Record<string, string> = {
   'User-Agent':
@@ -221,28 +220,40 @@ export class LiveQuotesService {
     return this.cryptoInFlight;
   }
 
+  private async fetchDukascopyRows(instrument: string, interval: string, limit: number): Promise<Array<[number, number, number, number, number, number]>> {
+    const url = `https://freeserv.dukascopy.com/2.0/index.php?path=chart%2Fjson3&instrument=${encodeURIComponent(instrument)}&offer_side=B&interval=${encodeURIComponent(interval)}&splits=true&stocks=true&time_direction=P&timestamp=${Date.now()}&limit=${limit}&jsonp=cb`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': NSE_HEADERS['User-Agent'],
+          Referer: 'https://freeserv.dukascopy.com/',
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const raw = (await res.text()).trim();
+      const cleaned = raw.replace(/^[a-zA-Z0-9_]+\(/, '').replace(/\);?$/, '');
+      const parsed = JSON.parse(cleaned);
+      return Array.isArray(parsed) ? (parsed as Array<[number, number, number, number, number, number]>) : [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async getEurUsdPrevClose(): Promise<number | null> {
     const nowMs = Date.now();
     if (this.eurusdPrevCloseCache && nowMs - this.eurusdPrevCloseCache.fetchedAtMs < FOREX_PREV_CLOSE_TTL_MS) {
       return this.eurusdPrevCloseCache.data;
     }
     try {
-      const payload = await this.fetchJson<{
-        chart?: {
-          result?: Array<{
-            meta?: { chartPreviousClose?: number; previousClose?: number; regularMarketPrice?: number };
-          }>;
-        };
-      }>('https://query1.finance.yahoo.com/v8/finance/chart/EURUSD=X?range=5d&interval=1d');
-      const meta = payload?.chart?.result?.[0]?.meta;
-      const prev =
-        typeof meta?.previousClose === 'number' && Number.isFinite(meta.previousClose) && meta.previousClose > 0
-          ? meta.previousClose
-          : typeof meta?.chartPreviousClose === 'number' &&
-              Number.isFinite(meta.chartPreviousClose) &&
-              meta.chartPreviousClose > 0
-            ? meta.chartPreviousClose
-            : null;
+      const rows = await this.fetchDukascopyRows('EUR/USD', '1DAY', 2);
+      const sorted = [...rows]
+        .filter((r) => Array.isArray(r) && typeof r[0] === 'number' && typeof r[4] === 'number' && Number.isFinite(r[4]) && r[4] > 0)
+        .sort((a, b) => a[0] - b[0]);
+      const prevRow = sorted.length >= 2 ? sorted[sorted.length - 2] : sorted[0] ?? null;
+      const prev = prevRow ? prevRow[4] : null;
       if (prev !== null) {
         this.eurusdPrevCloseCache = { data: prev, fetchedAtMs: nowMs };
         return prev;
@@ -304,24 +315,21 @@ export class LiveQuotesService {
           }
         }
       } catch {
-        // Fallback to Yahoo
+        // Fallback to Dukascopy ECN 1MIN
       }
 
-      // Tier 2: Yahoo Finance live EURUSD=X meta
+      // Tier 2: Dukascopy Swiss ECN live EUR/USD 1MIN latest close
       try {
-        const payload = await this.fetchJson<{
-          chart?: {
-            result?: Array<{
-              meta?: { regularMarketPrice?: number; chartPreviousClose?: number; previousClose?: number };
-            }>;
-          };
-        }>('https://query1.finance.yahoo.com/v8/finance/chart/EURUSD=X?range=1d&interval=1m');
-        const meta = payload?.chart?.result?.[0]?.meta;
-        const lp = meta?.regularMarketPrice;
+        const rows = await this.fetchDukascopyRows('EUR/USD', '1MIN', 1);
+        const sorted = [...rows]
+          .filter((r) => Array.isArray(r) && typeof r[0] === 'number' && typeof r[4] === 'number' && Number.isFinite(r[4]) && r[4] > 0)
+          .sort((a, b) => a[0] - b[0]);
+        const lp = sorted[sorted.length - 1]?.[4];
         if (typeof lp === 'number' && Number.isFinite(lp) && lp > 0) {
-          const prev = meta?.previousClose ?? meta?.chartPreviousClose ?? lp;
-          const changeAbs = lp - prev;
-          const changePercent = prev > 0 ? (changeAbs / prev) * 100 : 0;
+          const prevClose = await prevClosePromise;
+          const ref = prevClose && prevClose > 0 ? prevClose : lp;
+          const changeAbs = lp - ref;
+          const changePercent = ref > 0 ? (changeAbs / ref) * 100 : 0;
           const item: LiveBannerQuoteItem = {
             key: 'EURUSD',
             instrumentId: 'EXNESS:FOREX:EURUSD',
@@ -330,7 +338,7 @@ export class LiveQuotesService {
             changeAbs,
             changePercent,
             volume: 0,
-            source: 'YAHOO_FX_REST',
+            source: 'DUKASCOPY_ECN_REST',
             updatedAtMs: Date.now(),
           };
           this.forexCache = { data: item, fetchedAtMs: item.updatedAtMs };
@@ -528,53 +536,6 @@ export class LiveQuotesService {
     return out;
   }
 
-  private async fetchNseViaYahooFallback(missingKeys: string[]): Promise<Record<string, LiveBannerQuoteItem>> {
-    const yahooDefs: Record<string, { yahooSym: string; instrumentId: string; symbol: string }> = {
-      NIFTY50: { yahooSym: '^NSEI', instrumentId: 'FYERS:INDEX:NIFTY50', symbol: 'NIFTY 50' },
-      BANKNIFTY: { yahooSym: '^NSEBANK', instrumentId: 'FYERS:INDEX:BANKNIFTY', symbol: 'BANKNIFTY' },
-      INDIAVIX: { yahooSym: '^INDIAVIX', instrumentId: 'FYERS:INDEX:INDIAVIX', symbol: 'INDIAVIX' },
-    };
-    const out: Record<string, LiveBannerQuoteItem> = {};
-    await Promise.all(
-      missingKeys.map(async (k) => {
-        const def = yahooDefs[k];
-        if (!def) return;
-        try {
-          const payload = await this.fetchJson<{
-            chart?: {
-              result?: Array<{
-                meta?: { regularMarketPrice?: number; chartPreviousClose?: number; previousClose?: number };
-              }>;
-            };
-          }>(
-            `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(def.yahooSym)}?range=1d&interval=1m`,
-          );
-          const meta = payload?.chart?.result?.[0]?.meta;
-          const lp = meta?.regularMarketPrice;
-          if (typeof lp === 'number' && Number.isFinite(lp) && lp > 0) {
-            const prev = meta?.previousClose ?? meta?.chartPreviousClose ?? lp;
-            const changeAbs = lp - prev;
-            const changePercent = prev > 0 ? (changeAbs / prev) * 100 : 0;
-            out[k] = {
-              key: k,
-              instrumentId: def.instrumentId,
-              symbol: def.symbol,
-              lastPrice: Number(lp.toFixed(2)),
-              changeAbs,
-              changePercent,
-              volume: 0,
-              source: 'YAHOO_NSE_REST',
-              updatedAtMs: Date.now(),
-            };
-          }
-        } catch {
-          // Non-fatal
-        }
-      }),
-    );
-    return out;
-  }
-
   private async fetchNseIndicesQuotes(): Promise<Record<string, LiveBannerQuoteItem>> {
     const nowMs = Date.now();
     const hasFyers = Boolean(this.getFyersCredentials?.()?.accessToken);
@@ -605,23 +566,14 @@ export class LiveQuotesService {
             if (nsePublic[k]) out[k] = nsePublic[k];
           }
         } catch {
-          // Fall through to Yahoo
-        }
-      }
-
-      // Tier 3: Yahoo Finance v8 for any remaining missing index
-      const missingAfterNse = ['NIFTY50', 'BANKNIFTY', 'INDIAVIX'].filter((k) => !out[k]);
-      if (missingAfterNse.length > 0) {
-        const yahooFallback = await this.fetchNseViaYahooFallback(missingAfterNse);
-        for (const k of missingAfterNse) {
-          if (yahooFallback[k]) out[k] = yahooFallback[k];
+          // Strict FYERS/NSE mode — no Yahoo fallback
         }
       }
 
       if (Object.keys(out).length > 0) {
         this.nseCache = {
           data: { ...(this.nseCache?.data ?? {}), ...out },
-          fetchedAtMs: Date.now() - (Object.keys(out).length < 3 ? ttl - YAHOO_FALLBACK_TTL_MS : 0),
+          fetchedAtMs: Date.now(),
         };
         return this.nseCache.data;
       }

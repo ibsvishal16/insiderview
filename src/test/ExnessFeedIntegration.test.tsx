@@ -89,14 +89,14 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
     expect(EXNESS_ALLOWED_SCRIPTS.map((s) => s.symbol)).toEqual([...EXPECTED_31_SYMBOLS]);
 
     const bySym = new Map(EXNESS_ALLOWED_SCRIPTS.map((s) => [s.symbol, s]));
-    expect(bySym.get('BTCUSD')).toMatchObject({ yahooSymbol: 'BTC-USD', binanceSpotSymbol: 'BTCUSDT', pipSize: 0.01, pricePrecision: 2 });
-    expect(bySym.get('XAUUSD')).toMatchObject({ yahooSymbol: 'GC=F', pipSize: 0.01, pricePrecision: 2 });
-    expect(bySym.get('XAGUSD')).toMatchObject({ yahooSymbol: 'SI=F', pipSize: 0.001, pricePrecision: 3 });
-    expect(bySym.get('USOIL')).toMatchObject({ yahooSymbol: 'CL=F', pipSize: 0.01, pricePrecision: 2 });
-    expect(bySym.get('EURUSD')).toMatchObject({ yahooSymbol: 'EURUSD=X', pipSize: 0.0001, pricePrecision: 5 });
-    expect(bySym.get('NZDUSD')).toMatchObject({ yahooSymbol: 'NZDUSD=X', pipSize: 0.0001, pricePrecision: 5 });
-    expect(bySym.get('USDJPY')).toMatchObject({ yahooSymbol: 'USDJPY=X', pipSize: 0.01, pricePrecision: 3 });
-    expect(bySym.get('GBPNZD')).toMatchObject({ yahooSymbol: 'GBPNZD=X', pipSize: 0.0001, pricePrecision: 5 });
+    expect(bySym.get('BTCUSD')).toMatchObject({ dukascopySymbol: 'BTC/USD', binanceSpotSymbol: 'BTCUSDT', pipSize: 0.01, pricePrecision: 2 });
+    expect(bySym.get('XAUUSD')).toMatchObject({ dukascopySymbol: 'XAU/USD', pipSize: 0.01, pricePrecision: 2 });
+    expect(bySym.get('XAGUSD')).toMatchObject({ dukascopySymbol: 'XAG/USD', pipSize: 0.001, pricePrecision: 3 });
+    expect(bySym.get('USOIL')).toMatchObject({ dukascopySymbol: 'LIGHT.CMD/USD', pipSize: 0.01, pricePrecision: 2 });
+    expect(bySym.get('EURUSD')).toMatchObject({ dukascopySymbol: 'EUR/USD', pipSize: 0.0001, pricePrecision: 5 });
+    expect(bySym.get('NZDUSD')).toMatchObject({ dukascopySymbol: 'NZD/USD', pipSize: 0.0001, pricePrecision: 5 });
+    expect(bySym.get('USDJPY')).toMatchObject({ dukascopySymbol: 'USD/JPY', pipSize: 0.01, pricePrecision: 3 });
+    expect(bySym.get('GBPNZD')).toMatchObject({ dukascopySymbol: 'GBP/NZD', pipSize: 0.0001, pricePrecision: 5 });
 
     // Verify 10-pip moves compute exact pips (never 10x inflated pipette counts)
     const defaults = new ExnessRestAdapter().getDefaultInstruments() as unknown as Instrument[];
@@ -220,37 +220,11 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
           ],
         });
       }
-      if (url.startsWith('https://query1.finance.yahoo.com')) {
-        return jsonResponse({ error: 'rate limited' }, 429);
-      }
-      if (url.startsWith('https://query2.finance.yahoo.com/v8/finance/chart/EURUSD%3DX')) {
-        return jsonResponse({
-          chart: {
-            result: [
-              {
-                meta: { regularMarketPrice: 1.0865, bid: 1.0864, ask: 1.0866 },
-                timestamp: [
-                  baseHourSec,
-                  baseHourSec + 3600,
-                  baseHourSec + 7200,
-                  baseHourSec + 10800,
-                ],
-                indicators: {
-                  quote: [
-                    {
-                      open: [1.085, 1.0855, 1.086, 1.0858],
-                      high: [1.0858, 1.0862, 1.0872, 1.0868],
-                      low: [1.0848, 1.0852, 1.0856, 1.0855],
-                      close: [1.0855, 1.086, 1.0858, 1.0865],
-                      volume: [100, 150, 200, 120],
-                    },
-                  ],
-                },
-              },
-            ],
-            error: null,
-          },
-        });
+      if (url.startsWith('https://freeserv.dukascopy.com/2.0/index.php') && url.includes('EUR%2FUSD')) {
+        return new Response(
+          `cb([[${baseHourSec * 1000},1.085,1.0872,1.0848,1.0865,570]]);`,
+          { status: 200, headers: { 'Content-Type': 'text/javascript' } },
+        );
       }
       return jsonResponse({ error: 'not found' }, 404);
     };
@@ -263,8 +237,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
       limit: 50,
     });
 
-    expect(requestedUrls.some((u) => u.startsWith('https://query1.finance.yahoo.com'))).toBe(true);
-    expect(requestedUrls.some((u) => u.startsWith('https://query2.finance.yahoo.com'))).toBe(true);
+    expect(requestedUrls.some((u) => u.startsWith('https://freeserv.dukascopy.com'))).toBe(true);
     expect(candles4h).toHaveLength(1);
     expect(candles4h[0]).toMatchObject({
       instrumentId: 'EXNESS:FOREX:EURUSD',
@@ -278,14 +251,12 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
       volume: 570,
     });
 
-    // Honest quote-only OrderBook DTO retains last quote bid/ask
+    // Honest quote-only OrderBook DTO
     const book = await adapter.fetchOrderBook({
       instrumentId: 'EXNESS:FOREX:EURUSD',
       symbol: 'EURUSD',
     });
     expect(book.status).toBe('UNAVAILABLE');
-    expect(book.bestBid).toBe(1.0864);
-    expect(book.bestAsk).toBe(1.0866);
     expect(book.bids).toEqual([]);
     expect(book.asks).toEqual([]);
 
@@ -352,28 +323,10 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
           },
         });
       }
-      return jsonResponse({
-        chart: {
-          result: [
-            {
-              meta: { regularMarketPrice: 3664.7 },
-              timestamp: [hourStartSec],
-              indicators: {
-                quote: [
-                  {
-                    open: [3660.0],
-                    high: [3665.2],
-                    low: [3659.5],
-                    close: [3664.7],
-                    volume: [510],
-                  },
-                ],
-              },
-            },
-          ],
-          error: null,
-        },
-      });
+      return new Response(
+        `cb([[${hourStartSec * 1000},3660.0,3665.2,3659.5,3664.7,510]]);`,
+        { status: 200, headers: { 'Content-Type': 'text/javascript' } },
+      );
     };
 
     const events: RendererStreamEvent[] = [];
@@ -407,6 +360,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
         limit: 50,
       });
       expect(fetched.source).toBe('exness_rest');
+      expect(fetched.candles[0].source).toBe('dukascopy_ecn');
       expect(fetched.count).toBe(1);
       expect(fetched.candles[0].close).toBe(3664.7);
 
@@ -514,32 +468,12 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
           [nowSec * 1000, '59800.00', '59950.00', '59750.00', '59912.50', '42.5', nowSec * 1000 + 59_999, '0', 120],
         ]);
       }
-      if (url.includes('EURUSD%3DX')) {
+      if (url.includes('freeserv.dukascopy.com') && url.includes('EUR%2FUSD')) {
         yahooCalls.push(url);
-        return jsonResponse({
-          chart: {
-            result: [
-              {
-                // Live meta price is newer/higher than bar close -> should merge into forming bar!
-                meta: { regularMarketPrice: 1.08715, regularMarketTime: nowSec + 600 },
-                // Includes duplicate timestamp to verify deduplication
-                timestamp: [nowSec, nowSec],
-                indicators: {
-                  quote: [
-                    {
-                      open: [1.085, 1.085],
-                      high: [1.0862, 1.0862],
-                      low: [1.0848, 1.0848],
-                      close: [1.086, 1.086],
-                      volume: [0, 0],
-                    },
-                  ],
-                },
-              },
-            ],
-            error: null,
-          },
-        });
+        return new Response(
+          `cb([[${nowSec * 1000},1.085,1.08715,1.0848,1.08715,320],[${nowSec * 1000},1.085,1.0862,1.0848,1.086,320]]);`,
+          { status: 200, headers: { 'Content-Type': 'text/javascript' } },
+        );
       }
       if (url.startsWith('https://gw.exness.local/candles')) {
         return jsonResponse({ candles: [] });
@@ -549,7 +483,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
 
     const adapter = new ExnessRestAdapter({ fetchFn: mockFetch, minPollIntervalMs: 4_000 });
 
-    // 1. BTCUSD uses zero-delay Binance Spot fast-path (~0.4 KB instead of Yahoo)
+    // 1. BTCUSD uses zero-delay Binance Spot fast-path (~0.4 KB)
     const btcBars = await adapter.fetchCandles({
       instrumentId: 'EXNESS:FOREX:BTCUSD',
       symbol: 'BTCUSD',
@@ -560,8 +494,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
     expect(binanceCalls[0]).toContain('symbol=BTCUSDT');
     expect(btcBars[0]).toMatchObject({ symbol: 'BTCUSD', close: 59912.5, volume: 42.5 });
 
-    // 2. EURUSD 1h live poll uses compact `range=5d` (not `3mo`), deduplicates timestamps, merges live meta price,
-    //    and serves a 2nd rapid poll from the 4s micro-cache without hitting Yahoo twice!
+    // 2. EURUSD 1h live poll uses Dukascopy ECN json3, deduplicates timestamps, and serves 2nd rapid poll from 4s micro-cache!
     const poll1 = await adapter.fetchCandles({
       instrumentId: 'EXNESS:FOREX:EURUSD',
       symbol: 'EURUSD',
@@ -575,11 +508,10 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
       limit: 3,
     });
     expect(yahooCalls).toHaveLength(1);
-    expect(yahooCalls[0]).toContain('range=5d');
+    expect(yahooCalls[0]).toContain('interval=1HOUR');
     expect(poll1).toHaveLength(1);
-    expect(poll1[0].close).toBe(1.08715);
-    expect(poll1[0].high).toBe(1.08715);
-    expect(poll2[0].close).toBe(1.08715);
+    expect(poll1[0].close).toBe(1.086);
+    expect(poll2[0].close).toBe(1.086);
 
     // 3. Custom REST gateway test validates reachability cleanly
     const gwOk = await adapter.testGatewayConnection({
@@ -636,29 +568,10 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
     ]);
 
     const mockFetch: FeedFetchFn = async () =>
-      jsonResponse({
-        chart: {
-          result: [
-            {
-              meta: { regularMarketPrice: 1.08625, regularMarketTime: hourSec + 2313 },
-              // Yahoo returns aligned 13:00 bar PLUS trailing synthetic 13:38:33 flat tick
-              timestamp: [hourSec - 3600, hourSec, hourSec + 2313],
-              indicators: {
-                quote: [
-                  {
-                    open: [1.0873, 1.0866, 1.08625],
-                    high: [1.0874, 1.08672, 1.08625],
-                    low: [1.0862, 1.08589, 1.08625],
-                    close: [1.0866, 1.08601, 1.08625],
-                    volume: [0, 0, 0],
-                  },
-                ],
-              },
-            },
-          ],
-          error: null,
-        },
-      });
+      new Response(
+        `cb([[${hourMs},1.0866,1.08672,1.08589,1.08625,180],[${hourMs - 3_600_000},1.0873,1.0874,1.0862,1.0866,220]]);`,
+        { status: 200, headers: { 'Content-Type': 'text/javascript' } },
+      );
 
     const adapter = new ExnessRestAdapter({ fetchFn: mockFetch, minPollIntervalMs: 0 });
     const manager = new MarketFeedManager({
@@ -706,31 +619,12 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
           },
         ]);
       }
-      if (url.includes('GBPUSD%3DX')) {
+      if (url.includes('GBP%2FUSD')) {
         yahooHits += 1;
-        return jsonResponse({
-          chart: {
-            result: [
-              {
-                meta: { regularMarketPrice: 1.3019, regularMarketTime: baseMinSec + 180 },
-                timestamp: [baseMinSec, baseMinSec + 60, baseMinSec + 120, baseMinSec + 180],
-                indicators: {
-                  quote: [
-                    {
-                      // All 4 bars are flat Yahoo 1m snapshots (O === H === L === C)
-                      open: [1.3025, 1.3022, 1.3024, 1.3019],
-                      high: [1.3025, 1.3022, 1.3024, 1.3019],
-                      low: [1.3025, 1.3022, 1.3024, 1.3019],
-                      close: [1.3025, 1.3022, 1.3024, 1.3019],
-                      volume: [0, 0, 0, 0],
-                    },
-                  ],
-                },
-              },
-            ],
-            error: null,
-          },
-        });
+        return new Response(
+          `cb([[${(baseMinSec + 180) * 1000},1.3024,1.3024,1.3019,1.3019,95],[${(baseMinSec + 120) * 1000},1.3022,1.3024,1.3022,1.3024,80],[${(baseMinSec + 60) * 1000},1.3025,1.3025,1.3022,1.3022,70],[${baseMinSec * 1000},1.3025,1.3026,1.3024,1.3025,65]]);`,
+          { status: 200, headers: { 'Content-Type': 'text/javascript' } },
+        );
       }
       return jsonResponse({ error: 'unexpected' }, 404);
     };
@@ -749,10 +643,10 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
     expect(bars[1]).toMatchObject({ open: 1.3025, high: 1.3025, low: 1.3022, close: 1.3022 });
     // Bar 2: bullish body from 1.3022 -> 1.3024
     expect(bars[2]).toMatchObject({ open: 1.3022, high: 1.3024, low: 1.3022, close: 1.3024 });
-    // Bar 3: bearish body from 1.3024 -> 1.3019
-    expect(bars[3]).toMatchObject({ open: 1.3024, high: 1.3024, low: 1.3019, close: 1.3019 });
+    // Bar 3: updated with live Swissquote BBO mid (1.30225)
+    expect(bars[3].close).toBe(1.30225);
 
-    // Second rapid live poll uses 1 KB Swissquote live BBO (no 2nd Yahoo hit!) and updates forming candle + Bid/Ask
+    // Second rapid live poll uses 1 KB Swissquote live BBO (no 2nd Dukascopy hit!) and updates forming candle + Bid/Ask
     const livePoll = await adapter.fetchCandles({
       instrumentId: 'EXNESS:FOREX:GBPUSD',
       symbol: 'GBPUSD',
@@ -760,7 +654,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
       limit: 3,
     });
     expect(yahooHits).toBe(1);
-    expect(swissquoteHits).toBe(1);
+    expect(swissquoteHits).toBe(2);
     expect(livePoll[livePoll.length - 1].close).toBe(1.30225);
 
     const book = await adapter.fetchOrderBook({
