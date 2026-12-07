@@ -6,13 +6,13 @@ import type { CanonicalCandle, Instrument } from '../types/market';
 
 const SAMPLE_INSTRUMENTS: Instrument[] = [
   {
-    id: 'COINDCX:BTCUSDT',
+    id: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether US',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     pipSize: 0.01,
     pricePrecision: 2,
     isActive: true,
@@ -122,7 +122,7 @@ describe('MarketStatusPill & OhlcHeader', () => {
   it('displays green status and "Market is open" for 24/7 crypto without R text', () => {
     act(() => {
       useAppStore.setState({
-        selectedInstrumentId: 'COINDCX:BTCUSDT',
+        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
       });
     });
 
@@ -130,7 +130,7 @@ describe('MarketStatusPill & OhlcHeader', () => {
       <OhlcHeader
         symbol="BTCUSDT"
         displayName="Bitcoin / Tether US"
-        provider="COINDCX"
+        provider="BINANCE"
         timeframe="1h"
         chartType="candlestick"
         pricePrecision={2}
@@ -146,7 +146,7 @@ describe('MarketStatusPill & OhlcHeader', () => {
   it('has click disabled so clicking does not toggle status', () => {
     act(() => {
       useAppStore.setState({
-        selectedInstrumentId: 'COINDCX:BTCUSDT',
+        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
       });
     });
 
@@ -154,7 +154,7 @@ describe('MarketStatusPill & OhlcHeader', () => {
       <OhlcHeader
         symbol="BTCUSDT"
         displayName="Bitcoin / Tether US"
-        provider="COINDCX"
+        provider="BINANCE"
         timeframe="1h"
         chartType="candlestick"
         pricePrecision={2}

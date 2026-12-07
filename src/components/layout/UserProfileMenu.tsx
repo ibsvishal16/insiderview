@@ -10,8 +10,10 @@ import {
   Download,
   Globe,
   LogOut,
+  Maximize2,
   Moon,
   Palette,
+  Search,
   Settings,
   Shield,
   Sparkles,
@@ -39,32 +41,8 @@ export const UI_STYLE_PRESETS: ReadonlyArray<{
     swatches: ['#04060b', '#6366f1', '#22d3ee'],
   },
   {
-    id: 'cockpit',
-    name: '2. Quant Cockpit',
-    tagline: 'Left Market Dock · Top Horizontal Drawing Ribbon',
-    swatches: ['#060608', '#3b82f6', '#10b981'],
-  },
-  {
-    id: 'zen',
-    name: '3. Zen Floating Canvas',
-    tagline: '95% Fullscreen Chart · Bottom Floating Action Dock',
-    swatches: ['#060913', '#ec4899', '#a855f7'],
-  },
-  {
-    id: 'studio',
-    name: '4. Studio Sidebar',
-    tagline: 'Compact Left Tools · Top Tabbed Inspector',
-    swatches: ['#080c14', '#2962ff', '#38bdf8'],
-  },
-  {
-    id: 'command',
-    name: '5. Command Deck',
-    tagline: 'Left Watch-Matrix · Bottom Floating Dock · Capsule Header',
-    swatches: ['#060911', '#2962ff', '#38bdf8'],
-  },
-  {
     id: 'bento',
-    name: '6. Bento Matrix OS',
+    name: '2. Bento Matrix OS',
     tagline: 'Hero Chart · Right Bento Hub · Bottom Glass Dock',
     swatches: ['#090c14', '#2962ff', '#06b6d4'],
   },
@@ -99,6 +77,9 @@ export const UserProfileMenu: React.FC = () => {
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const setUserManualModalOpen = useAppStore((s) => s.setUserManualModalOpen);
   const setAiAssistantOpen = useAppStore((s) => s.setAiAssistantOpen);
+  const isZenMode = useAppStore((s) => s.isZenMode);
+  const toggleZenMode = useAppStore((s) => s.toggleZenMode);
+  const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const closeHeaderSearch = useAppStore((s) => s.closeHeaderSearch);
   const clearAuthSessionAndResetWorkspace = useAppStore(
     (s) => s.clearAuthSessionAndResetWorkspace,
@@ -249,6 +230,36 @@ export const UserProfileMenu: React.FC = () => {
           >
             <Settings size={15} color="#2962FF" />
             <span>Chart Settings</span>
+          </button>
+
+          <button
+            type="button"
+            className="profile-menu-item"
+            data-testid="menu-command-palette-btn"
+            onMouseEnter={() => setActiveSub(null)}
+            onClick={() => {
+              setIsOpen(false);
+              setCommandPaletteOpen(true);
+            }}
+          >
+            <Search size={15} color="var(--text-secondary)" />
+            <span style={{ flex: 1 }}>Command Palette</span>
+            <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Ctrl+K</span>
+          </button>
+
+          <button
+            type="button"
+            className="profile-menu-item"
+            data-testid="menu-zen-mode-btn"
+            onMouseEnter={() => setActiveSub(null)}
+            onClick={() => {
+              setIsOpen(false);
+              toggleZenMode();
+            }}
+          >
+            <Maximize2 size={15} color="var(--text-secondary)" />
+            <span style={{ flex: 1 }}>{isZenMode ? 'Exit Focus Mode' : 'Focus / Zen Mode'}</span>
+            <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Shift+F</span>
           </button>
 
           <button

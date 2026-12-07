@@ -73,10 +73,21 @@ export function calculateBlackScholes(
   type: 'CALL' | 'PUT' = 'CALL'
 ): OptionGreeks {
   const isCall = type === 'CALL';
+  if (!Number.isFinite(S) || S <= 0 || !Number.isFinite(K) || K <= 0) {
+    return {
+      price: 0,
+      delta: isCall ? 0.5 : -0.5,
+      gamma: 0,
+      theta: 0,
+      vega: 0,
+      intrinsicValue: 0,
+      extrinsicValue: 0,
+    };
+  }
   const intrinsic = isCall ? Math.max(0, S - K) : Math.max(0, K - S);
 
-  // At or past expiration
-  if (tauYears <= 0.00001 || !Number.isFinite(tauYears)) {
+  // At or past expiration (1e-8 years ~ 0.3 seconds, eliminating 5.26-minute expiry cliff)
+  if (tauYears <= 1e-8 || !Number.isFinite(tauYears)) {
     return {
       price: intrinsic,
       delta: isCall ? (S >= K ? 1.0 : 0.0) : S <= K ? -1.0 : 0.0,
@@ -214,14 +225,14 @@ export function normalizeOptionUnderlyingKey(raw?: string): string {
   let clean = (raw || '').trim().toUpperCase();
   if (!clean) return '';
   clean = clean.replace(/^OPTION:/i, '');
-  clean = clean.replace(/^(?:NSE:|BSE:|MCX:|FYERS:|BINANCE:|DERIBIT:|COINDCX:|DELTA:)(?:INDEX:|STOCK:|FUTURES:|OPTIONS:|FUT:|SPOT:)?/i, '');
+  clean = clean.replace(/^(?:NSE:|BSE:|MCX:|FYERS:|BINANCE:|DERIBIT:)(?:INDEX:|STOCK:|FUTURES:|OPTIONS:|FUT:|SPOT:)?/i, '');
   clean = clean.replace(/^OPTIDX/, '').replace(/^OPTSTK/, '');
-  const nseContractMatch = clean.match(/^([A-Z]+?)\d{2}-\d{2}-\d{4}(?:CE|PE)/);
+  const nseContractMatch = clean.match(/^([A-Z0-9&.-]+?)\d{2}-\d{2}-\d{4}(?:CE|PE)/);
   if (nseContractMatch) {
     clean = nseContractMatch[1];
   } else {
-    // Compact FYERS/NSE option or futures symbol e.g. NIFTY26D0125650PE, BANKNIFTY26DEC53000CE
-    const compactOptMatch = clean.match(/^([A-Z]+?)\d{2}(?:[A-Z]\d{2}|[A-Z]{3}|\d{4})\d+(?:\.\d+)?(?:CE|PE)$/);
+    // Compact FYERS/NSE option or futures symbol e.g. NIFTY26D0125650PE, NIFTYNXT5026DEC70000CE
+    const compactOptMatch = clean.match(/^(NIFTYNXT50|NIFTY50|[A-Z&.-]+?)\d{2}(?:[A-Z]\d{2}|[A-Z]{3}|\d{4})\d+(?:\.\d+)?(?:CE|PE)$/);
     if (compactOptMatch) {
       clean = compactOptMatch[1];
     } else if (clean.includes('-')) {
@@ -325,7 +336,7 @@ export function parseOptionExpiryTimestampMs(
       const p3 = parseInt(raw.slice(4, 6), 10);
       const candidates: number[] = [];
 
-      // Candidate A: YYMMDD (CoinDCX / Deribit short codes e.g. '261127' = 2026-11-27)
+      // Candidate A: YYMMDD (Deribit / Delta short codes e.g. '261127' = 2026-11-27)
       if (p2 >= 1 && p2 <= 12 && p3 >= 1 && p3 <= 31) {
         candidates.push(Date.UTC(2000 + p1, p2 - 1, p3, settleHourUtc, 0, 0));
       }
@@ -423,7 +434,7 @@ export function evaluateAnchoredOptionPrice(
     const bsDelta = bsNow.currentMarkPrice - bsAnchor.currentMarkPrice;
     const minTick = anchorPrice < 1 ? 0.0001 : 0.05;
     return {
-      currentMarkPrice: Math.max(minTick, anchorPrice + bsDelta),
+      currentMarkPrice: Math.max(minTick, bsNow.greeks.intrinsicValue, anchorPrice + bsDelta),
       greeks: bsNow.greeks,
       isExpired: false,
       totalThetaLoss: bsNow.totalThetaLoss,
@@ -466,7 +477,16 @@ export interface RegisteredOptionContractMeta {
   provider?: string;
 }
 
+const MAX_OPTION_CACHE_ENTRIES = 2000;
 const registeredOptionContractMeta = new Map<string, RegisteredOptionContractMeta>();
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_OPTION_CACHE_ENTRIES): void {
+  if (map.size >= limit && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 export function recordOptionContractMeta(
   symbolOrId: string,
@@ -474,10 +494,10 @@ export function recordOptionContractMeta(
 ): void {
   const clean = (symbolOrId || '').replace(/^(?:FYERS:OPTIONS:|OPTION:|NSE:|BSE:)/i, '').trim().toUpperCase();
   if (!clean) return;
-  registeredOptionContractMeta.set(clean, meta);
+  setBoundedMap(registeredOptionContractMeta, clean, meta);
   if (clean.includes(':')) {
     const tail = clean.split(':').pop();
-    if (tail) registeredOptionContractMeta.set(tail, meta);
+    if (tail) setBoundedMap(registeredOptionContractMeta, tail, meta);
   }
 }
 
@@ -502,20 +522,21 @@ export function isOptionSymbolLike(symbol: string, instrumentId?: string): boole
   ) {
     return true;
   }
+  // Explicitly exclude CoinDCX Futures (B-PEPE_USDT, B-CRV_USDT, B-CELO_USDT) and Perpetuals (BTC-PERPETUAL)
+  if (/^B-[A-Z0-9]+_(?:USDT|INR|USD|USDC)$/.test(sym) || sym.endsWith('-PERPETUAL') || sym.endsWith('-PERP')) {
+    return false;
+  }
   const cleanSym = sym.replace(/^(?:FYERS:OPTIONS:|OPTION:|NSE:|BSE:)/, '');
   if (registeredOptionContractMeta.has(cleanSym)) return true;
   if (
-    sym.startsWith('C-') ||
-    sym.startsWith('P-') ||
-    sym.includes('-C') ||
-    sym.includes('-P') ||
-    sym.includes('-CE') ||
-    sym.includes('-PE') ||
+    /^[CP]-[A-Z0-9_]+-\d+(?:\.\d+)?/.test(cleanSym) ||
+    /-(?:\d+(?:\.\d+)?)-(?:C|P|CE|PE)$/.test(cleanSym) ||
+    /-(?:C|P|CE|PE)$/.test(cleanSym) ||
     /^OPT(?:IDX|STK)[A-Z0-9-]+(?:CE|PE)\d/.test(cleanSym)
   ) {
     return true;
   }
-  return /^[A-Z0-9&.-]+?\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|[1-9OND]\d{2})\d+(?:\.\d+)?(?:CE|PE)$/.test(
+  return /^(?:NIFTYNXT50|NIFTY50|[A-Z0-9&.-]+?)\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|[1-9OND]\d{2})\d+(?:\.\d+)?(?:CE|PE)$/.test(
     cleanSym,
   );
 }
@@ -526,15 +547,18 @@ export function isOptionSymbolLike(symbol: string, instrumentId?: string): boole
 export function isIndianOptionSymbol(symbol: string, instrumentId?: string): boolean {
   const sym = (symbol || '').trim().toUpperCase();
   const id = (instrumentId || '').trim().toUpperCase();
+  if (/^B-[A-Z0-9]+_(?:USDT|INR|USD|USDC)$/.test(sym) || sym.endsWith('-PERPETUAL') || sym.endsWith('-PERP')) {
+    return false;
+  }
   if (id.startsWith('FYERS:OPTIONS:')) return true;
   const reg = getOptionContractMeta(sym) ?? getOptionContractMeta(id);
   if (reg?.provider === 'FYERS' || reg?.provider === 'NSE') return true;
   if (sym.startsWith('NSE:') || sym.startsWith('BSE:') || sym.startsWith('OPTIDX') || sym.startsWith('OPTSTK')) {
     return true;
   }
-  if (sym.includes('-CE') || sym.includes('-PE')) return true;
+  if (/-(?:CE|PE)$/.test(sym)) return true;
   const bare = sym.replace(/^(?:OPTION:|NSE:|BSE:)/, '');
-  if (/^[A-Z0-9&.-]+?\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|[1-9OND]\d{2})\d+(?:\.\d+)?(?:CE|PE)$/.test(bare)) {
+  if (/^(?:NIFTYNXT50|NIFTY50|[A-Z0-9&.-]+?)\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|[1-9OND]\d{2})\d+(?:\.\d+)?(?:CE|PE)$/.test(bare)) {
     return true;
   }
   return Array.from(KNOWN_INDIAN_OPTION_UNDERLYINGS).some((u) => bare.startsWith(u));
@@ -615,7 +639,7 @@ export function parseOptionContract(symbol: string): {
       strike = parsedStrike;
     }
   }
-  // Case 1: Delta Exchange format (e.g. C-XAUT-3520-231126 or P-BTC-90000-281126)
+  // Case 1: Hyphenated crypto option format (e.g. C-BTC-90000-281126)
   else if ((parts[0] === 'C' || parts[0] === 'P') && parts.length >= 4) {
     optionType = parts[0] === 'P' ? 'PUT' : 'CALL';
     underlying = parts[1];
@@ -682,7 +706,7 @@ export function parseOptionContract(symbol: string): {
     const isPut = clean.endsWith('PE') || clean.endsWith('-P') || clean.endsWith('P');
     optionType = isPut ? 'PUT' : 'CALL';
     const match = clean.match(
-      /^([A-Z&.-]+?)(\d{2}(?:[A-Z]{3}|[1-9OND]\d{2}))(\d+(?:\.\d+)?)(CE|PE|C|P)$/,
+      /^(NIFTYNXT50|NIFTY50|[A-Z&.-]+?)(\d{2}(?:[A-Z]{3}|[1-9OND]\d{2}))(\d+(?:\.\d+)?)(CE|PE|C|P)$/,
     );
     if (match) {
       underlying = match[1];
@@ -854,10 +878,10 @@ function getCanonicalOptionStrikeKey(symbol: string): string | null {
 export function recordOptionStrikeMeta(symbol: string, iv: number, ltp?: number): void {
   const clean = symbol.replace(/^(?:FYERS:OPTIONS:|OPTION:|NSE:|BSE:)/i, '').trim().toUpperCase();
   const payload = { iv, ltp, updatedAtMs: Date.now() };
-  optionStrikeMetaCache.set(clean, payload);
+  setBoundedMap(optionStrikeMetaCache, clean, payload);
   const specKey = getCanonicalOptionStrikeKey(clean);
   if (specKey) {
-    optionStrikeMetaCache.set(specKey, payload);
+    setBoundedMap(optionStrikeMetaCache, specKey, payload);
   }
 }
 
@@ -1008,10 +1032,13 @@ export function generateOptionCandles(params: {
       const bsHigh = calculateBlackScholes(spotForHigh, parsed.strike, tauYears, ivDecimal, r, parsed.optionType).price;
       const bsLow = calculateBlackScholes(spotForLow, parsed.strike, tauYears, ivDecimal, r, parsed.optionType).price;
 
-      const open = Number(Math.max(0.01, bsOpen).toFixed(2));
-      const close = Number(Math.max(0.01, bsClose).toFixed(2));
-      const high = Number(Math.max(open, close, bsHigh).toFixed(2));
-      const low = Number(Math.max(0.01, Math.min(open, close, bsLow)).toFixed(2));
+      const refPrice = effectiveBasePrice && effectiveBasePrice > 0 ? effectiveBasePrice : parsed.strike;
+      const optDec = refPrice < 1 ? 4 : 2;
+      const minPx = refPrice < 1 ? 0.0001 : 0.01;
+      const open = Number(Math.max(minPx, bsOpen).toFixed(optDec));
+      const close = Number(Math.max(minPx, bsClose).toFixed(optDec));
+      const high = Number(Math.max(open, close, bsHigh).toFixed(optDec));
+      const low = Number(Math.min(open, close, Math.max(minPx, bsLow)).toFixed(optDec));
       const volume = Math.max(1, Math.round(uc.volume * 0.05 + 10));
 
       return {
@@ -1033,24 +1060,26 @@ export function generateOptionCandles(params: {
     });
 
     if (effectiveBasePrice && effectiveBasePrice > 0 && mappedBars.length > 0) {
+      const optDec = effectiveBasePrice < 1 ? 4 : 2;
+      const minPx = effectiveBasePrice < 1 ? 0.0001 : 0.01;
       const lastRaw = mappedBars[mappedBars.length - 1];
       const rawBase = lastRaw && lastRaw.close > 0 ? lastRaw.close : 1;
       const scale = effectiveBasePrice / rawBase;
 
       // Scale all mapped bars smoothly so historical chart has no artificial cliff/drop to 0
       for (const bar of mappedBars) {
-        bar.open = Number(Math.max(0.01, bar.open * scale).toFixed(2));
-        bar.high = Number(Math.max(0.01, bar.high * scale).toFixed(2));
-        bar.low = Number(Math.max(0.01, bar.low * scale).toFixed(2));
-        bar.close = Number(Math.max(0.01, bar.close * scale).toFixed(2));
+        bar.open = Number(Math.max(minPx, bar.open * scale).toFixed(optDec));
+        bar.high = Number(Math.max(minPx, bar.high * scale).toFixed(optDec));
+        bar.low = Number(Math.max(minPx, bar.low * scale).toFixed(optDec));
+        bar.close = Number(Math.max(minPx, bar.close * scale).toFixed(optDec));
         if (bar.high < Math.max(bar.open, bar.close)) bar.high = Math.max(bar.open, bar.close);
         if (bar.low > Math.min(bar.open, bar.close)) bar.low = Math.min(bar.open, bar.close);
       }
       const last = mappedBars[mappedBars.length - 1];
       if (last) {
-        last.close = Number(effectiveBasePrice.toFixed(2));
-        last.high = Number(Math.max(last.high, last.close).toFixed(2));
-        last.low = Number(Math.max(0.01, Math.min(last.low, last.close)).toFixed(2));
+        last.close = Number(effectiveBasePrice.toFixed(optDec));
+        last.high = Number(Math.max(last.high, last.close).toFixed(optDec));
+        last.low = Number(Math.min(last.low, last.close).toFixed(optDec));
       }
     }
     return mappedBars;
@@ -1058,9 +1087,12 @@ export function generateOptionCandles(params: {
 
   // Strategy B: Continuous deterministic spot wave + Black-Scholes pricing
   // Guarantees all timeframes (1m, 5m, 15m, 30m, 1h, 2h, 4h, 1D) align 100% with the exact same price at any timestamp t
+  const refPriceB = effectiveBasePrice && effectiveBasePrice > 0 ? effectiveBasePrice : parsed.strike;
+  const optDecB = refPriceB < 1 ? 4 : 2;
+  const minPxB = refPriceB < 1 ? 0.0001 : 0.01;
   let baseSpot = parsed.strike > 0 ? parsed.strike : 2700;
   if (effectiveBasePrice && effectiveBasePrice > 0) {
-    baseSpot = isCall ? (parsed.strike + effectiveBasePrice * 0.9) : Math.max(1, parsed.strike - effectiveBasePrice * 0.9);
+    baseSpot = isCall ? (parsed.strike + effectiveBasePrice * 0.9) : Math.max(1e-6, parsed.strike - effectiveBasePrice * 0.9);
   }
 
   // Deterministic seed based on symbol
@@ -1077,7 +1109,7 @@ export function generateOptionCandles(params: {
     const w2 = (tMs / (86400000 * 1.5)) * Math.PI * 2 + phase2;
     const w3 = (tMs / (3600000 * 6)) * Math.PI * 2;
     const wave = 0.045 * Math.sin(w1) + 0.02 * Math.cos(w2) + 0.008 * Math.sin(w3);
-    return Math.max(1, baseSpot * (1 + wave));
+    return Math.max(1e-6, baseSpot * (1 + wave));
   };
 
   const now = Math.floor(Date.now() / interval) * interval;
@@ -1120,10 +1152,10 @@ export function generateOptionCandles(params: {
     const bsHigh = calculateBlackScholes(isCall ? sHigh : sLow, parsed.strike, tauClose, ivDecimal, r, parsed.optionType).price;
     const bsLow = calculateBlackScholes(isCall ? sLow : sHigh, parsed.strike, tauClose, ivDecimal, r, parsed.optionType).price;
 
-    const open = Number(bsOpen.toFixed(2));
-    const close = Number(bsClose.toFixed(2));
-    const high = Number(Math.max(open, close, bsHigh).toFixed(2));
-    const low = Number(Math.max(0.01, Math.min(open, close, bsLow)).toFixed(2));
+    const open = Number(Math.max(minPxB, bsOpen).toFixed(optDecB));
+    const close = Number(Math.max(minPxB, bsClose).toFixed(optDecB));
+    const high = Number(Math.max(open, close, bsHigh).toFixed(optDecB));
+    const low = Number(Math.min(open, close, Math.max(minPxB, bsLow)).toFixed(optDecB));
     const volume = Math.round(15 + Math.abs(spotClose - spotOpen) * 10);
 
     generatedBars.push({
@@ -1146,21 +1178,21 @@ export function generateOptionCandles(params: {
 
   if (effectiveBasePrice && effectiveBasePrice > 0 && generatedBars.length > 0) {
     const lastBar = generatedBars[generatedBars.length - 1];
-    const p = Number(effectiveBasePrice.toFixed(2));
+    const p = Number(effectiveBasePrice.toFixed(optDecB));
     if (lastBar && lastBar.close > 0) {
       const scale = p / lastBar.close;
       for (let j = 0; j < generatedBars.length; j++) {
         const b = generatedBars[j];
-        b.open = Number((b.open * scale).toFixed(2));
-        b.close = Number((b.close * scale).toFixed(2));
-        b.high = Number((b.high * scale).toFixed(2));
-        b.low = Number(Math.max(0.01, b.low * scale).toFixed(2));
+        b.open = Number(Math.max(minPxB, b.open * scale).toFixed(optDecB));
+        b.close = Number(Math.max(minPxB, b.close * scale).toFixed(optDecB));
+        b.high = Number(Math.max(b.open, b.close, b.high * scale).toFixed(optDecB));
+        b.low = Number(Math.min(b.open, b.close, Math.max(minPxB, b.low * scale)).toFixed(optDecB));
       }
     }
     if (lastBar) {
       lastBar.close = p;
-      lastBar.high = Number(Math.max(lastBar.high, p).toFixed(2));
-      lastBar.low = Number(Math.max(0.01, Math.min(lastBar.low, p)).toFixed(2));
+      lastBar.high = Number(Math.max(lastBar.high, p).toFixed(optDecB));
+      lastBar.low = Number(Math.min(lastBar.low, p).toFixed(optDecB));
     }
   }
 

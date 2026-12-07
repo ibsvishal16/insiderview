@@ -7,9 +7,25 @@
  * - Point of Control (POC), Value Area High (VAH), Value Area Low (VAL), and Bull/Bear volume split.
  */
 
-import type { CanonicalCandle } from '../types/market';
+import type { CanonicalCandle, FootprintCandle } from '../types/market';
 
 export type VolumeProfileType = 'REAL_VOLUME' | 'INTRA_CANDLE_VOLUME';
+export type VolumeProfileNodeType = 'hvn' | 'lvn' | 'normal';
+export type VolumeProfileShape = 'D' | 'P' | 'b' | 'B';
+
+export const DEFAULT_VP_HVN_Z = 0.95;
+export const DEFAULT_VP_LVN_Z = -0.55;
+
+export interface VolumeProfileNode {
+  rowIndex: number;
+  price: number;
+  priceLow: number;
+  priceHigh: number;
+  volume: number;
+  smoothedVolume: number;
+  zScore: number;
+  type: 'hvn' | 'lvn';
+}
 
 export interface VolumeProfileRow {
   price: number;
@@ -17,6 +33,9 @@ export interface VolumeProfileRow {
   buyVolume: number;
   sellVolume: number;
   totalVolume: number;
+  smoothedVolume: number;
+  zScore: number;
+  nodeType: VolumeProfileNodeType;
   isPoc: boolean;
   inValueArea: boolean;
 }
@@ -32,12 +51,21 @@ export interface VolumeProfileResult {
   totalSellVolume: number;
   valueAreaVolume: number;
   maxRowVolume: number;
+  maxSmoothedVolume: number;
   priceStep: number;
   lowPrice: number;
   highPrice: number;
   volumeType: VolumeProfileType;
   sourceLabel: string;
   candleCount: number;
+  // Institutional Pro Analytics
+  hvnNodes: VolumeProfileNode[];
+  lvnNodes: VolumeProfileNode[];
+  profileShape: VolumeProfileShape;
+  profileShapeLabel: string;
+  meanRowVolume: number;
+  stdRowVolume: number;
+  usedFootprintData: boolean;
 }
 
 export interface VolumeProfileComputeOptions {
@@ -52,6 +80,25 @@ export interface VolumeProfileComputeOptions {
   pricePrecision?: number;
   startBarIndex?: number;
   endBarIndex?: number;
+  // Institutional Pro Options
+  smoothingStrength?: 0 | 3 | 5; // Gaussian kernel size (0 = raw, 3 = light, 5 = institutional smooth)
+  hvnZThreshold?: number; // default 1.25
+  lvnZThreshold?: number; // default -0.65
+  footprintCandlesMap?: Map<number, FootprintCandle>;
+}
+
+export interface DevelopingPocPoint {
+  timeSec: number;
+  pocPrice: number;
+}
+
+export interface NakedPocLevel {
+  sessionId: string;
+  price: number;
+  startTimeMs: number;
+  mitigated: boolean;
+  mitigatedTimeMs: number | null;
+  pocVolume: number;
 }
 
 /**
@@ -82,15 +129,22 @@ export function computeVolumeProfile(
   const precision = options.pricePrecision ?? 2;
   const pipSize = options.pipSize && options.pipSize > 0 ? options.pipSize : 0.0001;
 
-  const isForex = options.productType === 'FOREX' || options.provider === 'EXNESS_API';
-  const isBinance = options.provider === 'BINANCE';
+  const provUpper = (options.provider || '').toUpperCase();
+  const isForex = options.productType === 'FOREX' || provUpper === 'EXNESS_API' || provUpper === 'EXNESS';
+  const isBinance = provUpper === 'BINANCE' || provUpper.startsWith('BINANCE_');
+  const isCoinDcx = provUpper === 'COINDCX' || provUpper.startsWith('COINDCX_');
+  const isFyers = provUpper === 'FYERS';
 
   const volumeType: VolumeProfileType = isForex ? 'INTRA_CANDLE_VOLUME' : 'REAL_VOLUME';
   const sourceLabel = isBinance
     ? 'Binance Real Traded Volume'
-    : isForex
-      ? 'Forex Intra-Candle Derived Volume'
-      : 'Real Traded Volume';
+    : isCoinDcx
+      ? 'CoinDCX Real Traded Volume'
+      : isFyers
+        ? 'FYERS NSE/BSE Traded Volume'
+        : isForex
+          ? 'Forex Intra-Candle Derived Volume'
+          : 'Real Traded Volume';
 
   // 1. Determine price extremes
   let minPrice = Infinity;
@@ -101,8 +155,13 @@ export function computeVolumeProfile(
     if (Number.isFinite(c.high) && c.high > maxPrice && c.high > 0) maxPrice = c.high;
   }
 
-  if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice) || maxPrice <= minPrice) {
+  if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice) || maxPrice < minPrice) {
     return null;
+  }
+  if (maxPrice === minPrice) {
+    const pad = Math.max(pipSize * 5, minPrice * 0.0005, 1e-6);
+    minPrice = Math.max(1e-8, minPrice - pad);
+    maxPrice = maxPrice + pad;
   }
 
   let rowsCount: number;
@@ -121,13 +180,47 @@ export function computeVolumeProfile(
   const rowBuyVol = new Float64Array(rowsCount);
   const rowSellVol = new Float64Array(rowsCount);
   const rowTotalVol = new Float64Array(rowsCount);
+  const footprintMap = options.footprintCandlesMap;
+  let usedFootprintData = false;
 
   // 3. Distribute volume across price rows for each candle
   for (const c of candles) {
+    // 3a. Institutional Footprint-backed exact bid/ask price clusters when available
+    const fpCandle = footprintMap?.get(c.openTimeMs);
+    if (fpCandle && fpCandle.levels && fpCandle.levels.length > 0) {
+      let fpDistributed = false;
+      for (const lvl of fpCandle.levels) {
+        if (!Number.isFinite(lvl.priceLevel)) continue;
+        const bVol = Number.isFinite(lvl.askVolume) && lvl.askVolume > 0 ? lvl.askVolume : 0;
+        const sVol = Number.isFinite(lvl.bidVolume) && lvl.bidVolume > 0 ? lvl.bidVolume : 0;
+        const tot = bVol + sVol;
+        if (tot <= 0) continue;
+        const rIdx = Math.max(0, Math.min(rowsCount - 1, Math.floor((lvl.priceLevel - minPrice) / priceStep)));
+        rowBuyVol[rIdx] += bVol;
+        rowSellVol[rIdx] += sVol;
+        rowTotalVol[rIdx] += tot;
+        fpDistributed = true;
+      }
+      if (fpDistributed) {
+        usedFootprintData = true;
+        continue;
+      }
+    }
+
     const cHigh = c.high;
     const cLow = c.low;
     const cOpen = c.open;
     const cClose = c.close;
+    if (
+      !Number.isFinite(cHigh) ||
+      !Number.isFinite(cLow) ||
+      !Number.isFinite(cOpen) ||
+      !Number.isFinite(cClose) ||
+      cLow <= 0 ||
+      cHigh < cLow
+    ) {
+      continue;
+    }
     const cSpan = Math.max(cHigh - cLow, priceStep * 0.1);
 
     // Candle volume determination
@@ -142,10 +235,17 @@ export function computeVolumeProfile(
 
     if (rawVol <= 0) continue;
 
-    // Aggressor fraction estimation: body direction + close position
-    const bodyRatio = (cClose - cOpen) / cSpan;
-    const closePos = ((cClose - cLow) / cSpan) * 2 - 1;
-    const buyFrac = Math.max(0.05, Math.min(0.95, 0.5 + 0.35 * bodyRatio + 0.15 * closePos));
+    // Aggressor fraction: prefer genuine exchange buyVolume/sellVolume when available; else intrabar estimation
+    const cBuy = typeof c.buyVolume === 'number' && Number.isFinite(c.buyVolume) ? c.buyVolume : 0;
+    const cSell = typeof c.sellVolume === 'number' && Number.isFinite(c.sellVolume) ? c.sellVolume : 0;
+    let buyFrac: number;
+    if (volumeType === 'REAL_VOLUME' && cBuy + cSell > 0) {
+      buyFrac = Math.max(0, Math.min(1, cBuy / (cBuy + cSell)));
+    } else {
+      const bodyRatio = (cClose - cOpen) / cSpan;
+      const closePos = ((cClose - cLow) / cSpan) * 2 - 1;
+      buyFrac = Math.max(0.05, Math.min(0.95, 0.5 + 0.35 * bodyRatio + 0.15 * closePos));
+    }
     const buyVol = rawVol * buyFrac;
     const sellVol = rawVol * (1 - buyFrac);
 
@@ -166,39 +266,25 @@ export function computeVolumeProfile(
       continue;
     }
 
-    let allocatedTotal = 0;
-    let allocatedBuy = 0;
-    let allocatedSell = 0;
+    // Normalize weights properly across touched rows (body rows weighted 2.33x vs wick rows, sum(frac) === 1.0)
+    // Eliminates artificial midpoint volume spikes caused by unnormalized division by rowsTouched.
+    let totalWeight = 0;
+    for (let r = minRowIdx; r <= maxRowIdx; r++) {
+      const rowPrice = minPrice + (r + 0.5) * priceStep;
+      const inBody = bodySpan > 0 && rowPrice >= bodyLow && rowPrice <= bodyHigh;
+      totalWeight += inBody ? 0.70 : (bodySpan > 0 ? 0.30 : 1.0);
+    }
+    const invTotalWeight = totalWeight > 0 ? 1 / totalWeight : 1 / rowsTouched;
 
     for (let r = minRowIdx; r <= maxRowIdx; r++) {
       const rowPrice = minPrice + (r + 0.5) * priceStep;
-      // Determine if row is within candle body
       const inBody = bodySpan > 0 && rowPrice >= bodyLow && rowPrice <= bodyHigh;
       const weight = inBody ? 0.70 : (bodySpan > 0 ? 0.30 : 1.0);
-      const frac = weight / rowsTouched;
+      const frac = weight * invTotalWeight;
 
-      const rVol = rawVol * frac;
-      const rBuy = buyVol * frac;
-      const rSell = sellVol * frac;
-
-      rowBuyVol[r] += rBuy;
-      rowSellVol[r] += rSell;
-      rowTotalVol[r] += rVol;
-
-      allocatedTotal += rVol;
-      allocatedBuy += rBuy;
-      allocatedSell += rSell;
-    }
-
-    // Distribute any rounding residue to center row
-    const centerRow = Math.min(rowsCount - 1, Math.max(0, Math.floor((minRowIdx + maxRowIdx) / 2)));
-    const diffTotal = rawVol - allocatedTotal;
-    const diffBuy = buyVol - allocatedBuy;
-    const diffSell = sellVol - allocatedSell;
-    if (diffTotal > 0) {
-      rowTotalVol[centerRow] += diffTotal;
-      rowBuyVol[centerRow] += Math.max(0, diffBuy);
-      rowSellVol[centerRow] += Math.max(0, diffSell);
+      rowBuyVol[r] += buyVol * frac;
+      rowSellVol[r] += sellVol * frac;
+      rowTotalVol[r] += rawVol * frac;
     }
   }
 
@@ -227,10 +313,11 @@ export function computeVolumeProfile(
   const pocPrice = minPrice + (pocIdx + 0.5) * priceStep;
   const pocVolume = maxRowVolume;
 
-  // 5. Calculate Value Area (70% Volume Area around POC)
+  // 5. Calculate Value Area (70% Volume Area around POC) using contiguous bounds (zero Set allocation)
   const targetVaVolume = totalVolume * vaPct;
-  const vaIndices = new Set<number>([pocIdx]);
   let accumulatedVaVol = pocVolume;
+  let minVaIdx = pocIdx;
+  let maxVaIdx = pocIdx;
   let upIdx = pocIdx + 1;
   let downIdx = pocIdx - 1;
 
@@ -239,11 +326,11 @@ export function computeVolumeProfile(
     const downVol = downIdx >= 0 ? rowTotalVol[downIdx] : -1;
 
     if (upVol >= downVol && upIdx < rowsCount) {
-      vaIndices.add(upIdx);
+      maxVaIdx = upIdx;
       accumulatedVaVol += upVol;
       upIdx++;
     } else if (downIdx >= 0) {
-      vaIndices.add(downIdx);
+      minVaIdx = downIdx;
       accumulatedVaVol += downVol;
       downIdx--;
     } else {
@@ -251,29 +338,195 @@ export function computeVolumeProfile(
     }
   }
 
-  let minVaIdx = pocIdx;
-  let maxVaIdx = pocIdx;
-  for (const idx of vaIndices) {
-    if (idx < minVaIdx) minVaIdx = idx;
-    if (idx > maxVaIdx) maxVaIdx = idx;
-  }
-
   const vahPrice = minPrice + (maxVaIdx + 1) * priceStep;
   const valPrice = minPrice + minVaIdx * priceStep;
 
+  // 5b. Gaussian Kernel Smoothing to eliminate retail tick-rounding noise
+  const kernelSize = options.smoothingStrength ?? 3;
+  const smoothedVol = new Float64Array(rowsCount);
+  if (kernelSize === 5) {
+    const k5 = [0.0625, 0.25, 0.375, 0.25, 0.0625];
+    for (let r = 0; r < rowsCount; r++) {
+      let acc = 0;
+      let wSum = 0;
+      for (let d = -2; d <= 2; d++) {
+        const idx = r + d;
+        if (idx >= 0 && idx < rowsCount) {
+          const w = k5[d + 2];
+          acc += rowTotalVol[idx] * w;
+          wSum += w;
+        }
+      }
+      smoothedVol[r] = wSum > 0 ? acc / wSum : rowTotalVol[r];
+    }
+  } else if (kernelSize === 3) {
+    const k3 = [0.25, 0.5, 0.25];
+    for (let r = 0; r < rowsCount; r++) {
+      let acc = 0;
+      let wSum = 0;
+      for (let d = -1; d <= 1; d++) {
+        const idx = r + d;
+        if (idx >= 0 && idx < rowsCount) {
+          const w = k3[d + 1];
+          acc += rowTotalVol[idx] * w;
+          wSum += w;
+        }
+      }
+      smoothedVol[r] = wSum > 0 ? acc / wSum : rowTotalVol[r];
+    }
+  } else {
+    smoothedVol.set(rowTotalVol);
+  }
+
+  // 5c. Statistical Z-Score + HVN (Acceptance) / LVN (Rejection) Detection
+  let activeRowsCount = 0;
+  let sumSmoothed = 0;
+  let maxSmoothedVolume = 0;
+  for (let r = 0; r < rowsCount; r++) {
+    const sv = smoothedVol[r];
+    if (sv > maxSmoothedVolume) maxSmoothedVolume = sv;
+    if (sv > 0) {
+      sumSmoothed += sv;
+      activeRowsCount++;
+    }
+  }
+  const meanRowVolume = activeRowsCount > 0 ? sumSmoothed / activeRowsCount : 0;
+  let varSum = 0;
+  for (let r = 0; r < rowsCount; r++) {
+    const sv = smoothedVol[r];
+    if (sv > 0) {
+      const diff = sv - meanRowVolume;
+      varSum += diff * diff;
+    }
+  }
+  const stdRowVolume = activeRowsCount > 1 ? Math.sqrt(varSum / activeRowsCount) : 0;
+
+  const hvnZThreshold = options.hvnZThreshold ?? DEFAULT_VP_HVN_Z;
+  const lvnZThreshold = options.lvnZThreshold ?? DEFAULT_VP_LVN_Z;
+  const rowZScores = new Float64Array(rowsCount);
+  const rowNodeTypes: VolumeProfileNodeType[] = new Array(rowsCount).fill('normal');
+
+  for (let r = 0; r < rowsCount; r++) {
+    rowZScores[r] = stdRowVolume > 1e-9 ? (smoothedVol[r] - meanRowVolume) / stdRowVolume : 0;
+  }
+
+  // Identify local HVN peaks & LVN valleys with minimum spacing so adjacent bins merge cleanly
+  const minNodeSpacing = Math.max(2, Math.floor(rowsCount * 0.06));
+  const rawHvns: VolumeProfileNode[] = [];
+  const rawLvns: VolumeProfileNode[] = [];
+
+  for (let r = 1; r < rowsCount - 1; r++) {
+    const sv = smoothedVol[r];
+    const z = rowZScores[r];
+    const prev = smoothedVol[r - 1];
+    const next = smoothedVol[r + 1];
+
+    if (sv > 0 && z >= hvnZThreshold && sv >= prev && sv >= next) {
+      rawHvns.push({
+        rowIndex: r,
+        price: minPrice + (r + 0.5) * priceStep,
+        priceLow: minPrice + r * priceStep,
+        priceHigh: minPrice + (r + 1) * priceStep,
+        volume: rowTotalVol[r],
+        smoothedVolume: sv,
+        zScore: z,
+        type: 'hvn',
+      });
+    } else if (sv > 0 && z <= lvnZThreshold && sv <= prev && sv <= next) {
+      // Ensure LVN is a true interior valley (flanked by meaningful volume above & below)
+      let hasUpperVol = false;
+      let hasLowerVol = false;
+      for (let u = r + 1; u < rowsCount; u++) {
+        if (smoothedVol[u] > meanRowVolume * 0.9) {
+          hasUpperVol = true;
+          break;
+        }
+      }
+      for (let d = r - 1; d >= 0; d--) {
+        if (smoothedVol[d] > meanRowVolume * 0.9) {
+          hasLowerVol = true;
+          break;
+        }
+      }
+      if (hasUpperVol && hasLowerVol) {
+        rawLvns.push({
+          rowIndex: r,
+          price: minPrice + (r + 0.5) * priceStep,
+          priceLow: minPrice + r * priceStep,
+          priceHigh: minPrice + (r + 1) * priceStep,
+          volume: rowTotalVol[r],
+          smoothedVolume: sv,
+          zScore: z,
+          type: 'lvn',
+        });
+      }
+    }
+  }
+
+  // Greedy non-maximum suppression by Z-score strength
+  rawHvns.sort((a, b) => b.zScore - a.zScore);
+  const hvnNodes: VolumeProfileNode[] = [];
+  for (const cand of rawHvns) {
+    if (hvnNodes.every((kept) => Math.abs(kept.rowIndex - cand.rowIndex) >= minNodeSpacing)) {
+      hvnNodes.push(cand);
+      rowNodeTypes[cand.rowIndex] = 'hvn';
+      if (hvnNodes.length >= 4) break;
+    }
+  }
+
+  rawLvns.sort((a, b) => a.zScore - b.zScore);
+  const lvnNodes: VolumeProfileNode[] = [];
+  for (const cand of rawLvns) {
+    if (lvnNodes.every((kept) => Math.abs(kept.rowIndex - cand.rowIndex) >= minNodeSpacing)) {
+      lvnNodes.push(cand);
+      rowNodeTypes[cand.rowIndex] = 'lvn';
+      if (lvnNodes.length >= 3) break;
+    }
+  }
+
+  // 5d. Profile Shape Classification (D / P / b / B)
+  const pocRelativePos = priceSpan > 0 ? (pocPrice - minPrice) / priceSpan : 0.5;
+  let profileShape: VolumeProfileShape = 'D';
+  let profileShapeLabel = 'D-Shape (Balanced)';
+
+  // Check B-Shape (Double Distribution): 2+ strong HVNs separated by an LVN and >= 20% height apart
+  const hasDoubleDist =
+    hvnNodes.length >= 2 &&
+    lvnNodes.length >= 1 &&
+    Math.abs(hvnNodes[0].price - hvnNodes[1].price) >= priceSpan * 0.2 &&
+    lvnNodes.some(
+      (lvn) =>
+        lvn.price > Math.min(hvnNodes[0].price, hvnNodes[1].price) &&
+        lvn.price < Math.max(hvnNodes[0].price, hvnNodes[1].price),
+    );
+
+  if (hasDoubleDist) {
+    profileShape = 'B';
+    profileShapeLabel = 'B-Shape (Double Dist.)';
+  } else if (pocRelativePos >= 0.65) {
+    profileShape = 'P';
+    profileShapeLabel = 'P-Shape (Short Cover)';
+  } else if (pocRelativePos <= 0.35) {
+    profileShape = 'b';
+    profileShapeLabel = 'b-Shape (Liquidation)';
+  }
+
   // 6. Build final structured rows
-  const rows: VolumeProfileRow[] = [];
+  const rows: VolumeProfileRow[] = new Array(rowsCount);
   for (let r = 0; r < rowsCount; r++) {
     const rPrice = minPrice + (r + 0.5) * priceStep;
-    rows.push({
+    rows[r] = {
       price: rPrice,
       priceFormatted: rPrice.toFixed(precision),
       buyVolume: rowBuyVol[r],
       sellVolume: rowSellVol[r],
       totalVolume: rowTotalVol[r],
+      smoothedVolume: smoothedVol[r],
+      zScore: rowZScores[r],
+      nodeType: rowNodeTypes[r],
       isPoc: r === pocIdx,
-      inValueArea: vaIndices.has(r),
-    });
+      inValueArea: r >= minVaIdx && r <= maxVaIdx,
+    };
   }
 
   return {
@@ -287,11 +540,170 @@ export function computeVolumeProfile(
     totalSellVolume,
     valueAreaVolume: accumulatedVaVol,
     maxRowVolume,
+    maxSmoothedVolume,
     priceStep,
     lowPrice: minPrice,
     highPrice: maxPrice,
     volumeType,
-    sourceLabel,
+    sourceLabel: usedFootprintData ? 'Footprint Executed Volume' : sourceLabel,
     candleCount: candles.length,
+    hvnNodes,
+    lvnNodes,
+    profileShape,
+    profileShapeLabel,
+    meanRowVolume,
+    stdRowVolume,
+    usedFootprintData,
   };
+}
+
+/**
+ * Compute Developing POC (dPOC) step path across a sequence of candles.
+ * Shows how institutional fair value migrated bar-by-bar during the range/session.
+ */
+export function computeDevelopingPocPath(
+  candles: CanonicalCandle[],
+  options: Pick<VolumeProfileComputeOptions, 'rowsCount' | 'rowSize' | 'rowsLayout' | 'pipSize' | 'provider' | 'productType'> = {},
+): DevelopingPocPoint[] {
+  if (!candles || candles.length < 2) return [];
+  let minPrice = Infinity;
+  let maxPrice = -Infinity;
+  for (const c of candles) {
+    if (Number.isFinite(c.low) && c.low < minPrice && c.low > 0) minPrice = c.low;
+    if (Number.isFinite(c.high) && c.high > maxPrice && c.high > 0) maxPrice = c.high;
+  }
+  if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice) || maxPrice <= minPrice) return [];
+
+  const pipSize = options.pipSize && options.pipSize > 0 ? options.pipSize : 0.0001;
+  const provUpper = (options.provider || '').toUpperCase();
+  const isForex = options.productType === 'FOREX' || provUpper === 'EXNESS_API' || provUpper === 'EXNESS';
+
+  let rowsCount: number;
+  if (options.rowsLayout === 'ticks_per_row') {
+    const ticks = Math.max(1, options.rowSize ?? 10);
+    rowsCount = Math.min(300, Math.max(10, Math.round((maxPrice - minPrice) / (ticks * pipSize))));
+  } else {
+    rowsCount = Math.max(10, Math.min(300, options.rowSize ?? options.rowsCount ?? 70));
+  }
+
+  const priceStep = (maxPrice - minPrice) / rowsCount;
+  const rowVol = new Float64Array(rowsCount);
+  const points: DevelopingPocPoint[] = [];
+
+  let pocIdx = 0;
+  let maxVol = 0;
+
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i];
+    if (
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close) ||
+      c.low <= 0 ||
+      c.high < c.low
+    ) {
+      continue;
+    }
+    const cSpan = Math.max(c.high - c.low, priceStep * 0.1);
+    const vol =
+      Number.isFinite(c.volume) && c.volume > 0
+        ? c.volume
+        : isForex
+          ? Math.max(1, Math.round(cSpan / pipSize))
+          : 1;
+    const minRow = Math.max(0, Math.min(rowsCount - 1, Math.floor((c.low - minPrice) / priceStep)));
+    const maxRow = Math.max(0, Math.min(rowsCount - 1, Math.floor((c.high - minPrice) / priceStep)));
+    const bodyLow = Math.min(c.open, c.close);
+    const bodyHigh = Math.max(c.open, c.close);
+    const bodySpan = bodyHigh - bodyLow;
+
+    let totalWeight = 0;
+    for (let r = minRow; r <= maxRow; r++) {
+      const rp = minPrice + (r + 0.5) * priceStep;
+      const inBody = bodySpan > 0 && rp >= bodyLow && rp <= bodyHigh;
+      totalWeight += inBody ? 0.7 : bodySpan > 0 ? 0.3 : 1.0;
+    }
+    const invW = totalWeight > 0 ? 1 / totalWeight : 1 / Math.max(1, maxRow - minRow + 1);
+
+    for (let r = minRow; r <= maxRow; r++) {
+      const rp = minPrice + (r + 0.5) * priceStep;
+      const inBody = bodySpan > 0 && rp >= bodyLow && rp <= bodyHigh;
+      const w = inBody ? 0.7 : bodySpan > 0 ? 0.3 : 1.0;
+      rowVol[r] += vol * w * invW;
+      if (rowVol[r] > maxVol) {
+        maxVol = rowVol[r];
+        pocIdx = r;
+      }
+    }
+    const pocPrice = minPrice + (pocIdx + 0.5) * priceStep;
+    const timeSec = Math.floor(c.openTimeMs / 1000);
+    if (
+      points.length === 0 ||
+      Math.abs(points[points.length - 1].pocPrice - pocPrice) > priceStep * 0.25 ||
+      i === candles.length - 1
+    ) {
+      points.push({ timeSec, pocPrice });
+    }
+  }
+
+  return points;
+}
+
+/**
+ * Compute Naked (Untested) POC rays from prior sessions/periods.
+ * Uses binary search to locate the first candle after each session end (O(S * log N)),
+ * and detects both direct bar touches (low <= poc <= high) and overnight/session price gaps across the POC.
+ */
+export function computeNakedPocLevels(
+  sessions: ReadonlyArray<{ id: string; pocPrice: number; pocVolume: number; endTimeMs: number }>,
+  allCandles: CanonicalCandle[],
+): NakedPocLevel[] {
+  if (!sessions.length || !allCandles.length) return [];
+  const levels: NakedPocLevel[] = [];
+  const n = allCandles.length;
+
+  const findFirstAfter = (targetMs: number): number => {
+    let lo = 0;
+    let hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (allCandles[mid].openTimeMs <= targetMs) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+
+  for (const sess of sessions) {
+    if (!Number.isFinite(sess.pocPrice) || sess.pocPrice <= 0) continue;
+    let mitigated = false;
+    let mitigatedTimeMs: number | null = null;
+    const startIdx = findFirstAfter(sess.endTimeMs);
+    let prevClose = startIdx > 0 ? allCandles[startIdx - 1].close : NaN;
+
+    for (let i = startIdx; i < n; i++) {
+      const c = allCandles[i];
+      const directTouch = c.low <= sess.pocPrice && c.high >= sess.pocPrice;
+      const gapCross =
+        Number.isFinite(prevClose) &&
+        ((prevClose < sess.pocPrice && c.open > sess.pocPrice) ||
+          (prevClose > sess.pocPrice && c.open < sess.pocPrice));
+      if (directTouch || gapCross) {
+        mitigated = true;
+        mitigatedTimeMs = c.openTimeMs;
+        break;
+      }
+      prevClose = c.close;
+    }
+    levels.push({
+      sessionId: sess.id,
+      price: sess.pocPrice,
+      startTimeMs: sess.endTimeMs,
+      mitigated,
+      mitigatedTimeMs,
+      pocVolume: sess.pocVolume,
+    });
+  }
+
+  return levels;
 }

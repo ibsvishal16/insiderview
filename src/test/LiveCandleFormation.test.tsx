@@ -111,9 +111,9 @@ describe('BUG-LIVE-CANDLE-002: Frontend Live Candle Formation & Incremental Inge
     const mgr = new HistoricalDataManager();
     const baseMs = 1700000040000;
     const initialCandle = makeCandle(
-      'COINDCX:SPOT:BTCUSDT',
+      'BINANCE:SPOT:BTCUSDT',
       'BTCUSDT',
-      'COINDCX',
+      'BINANCE',
       'SPOT',
       '1m',
       baseMs,
@@ -140,11 +140,11 @@ describe('BUG-LIVE-CANDLE-002: Frontend Live Candle Formation & Incremental Inge
       timeframe: '1m',
     });
 
-    // Incoming backend update with composite ID 'COINDCX:SPOT:BTCUSDT'
+    // Incoming backend update with composite ID 'BINANCE:SPOT:BTCUSDT'
     const liveUpdate = makeCandle(
-      'COINDCX:SPOT:BTCUSDT',
+      'BINANCE:SPOT:BTCUSDT',
       'BTCUSDT',
-      'COINDCX',
+      'BINANCE',
       'SPOT',
       '1m',
       baseMs,
@@ -156,7 +156,7 @@ describe('BUG-LIVE-CANDLE-002: Frontend Live Candle Formation & Incremental Inge
       false,
     );
 
-    const res = mgr.applyLiveCandle('COINDCX:SPOT:BTCUSDT', '1m', liveUpdate);
+    const res = mgr.applyLiveCandle('BINANCE:SPOT:BTCUSDT', '1m', liveUpdate);
     expect(res.updatedWindow).toBe(true);
     expect(res.candles![0].close).toBe(60350.0);
   });

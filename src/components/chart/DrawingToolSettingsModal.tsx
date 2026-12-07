@@ -65,6 +65,11 @@ function extractStylePayload(d: ChartDrawingObject): Partial<DrawingStyleSetting
     targetFillOpacity: d.targetFillOpacity,
     stopFillColor: d.stopFillColor,
     stopFillOpacity: d.stopFillOpacity,
+    infoOpacity: d.infoOpacity,
+    avwapSource: d.avwapSource,
+    avwapBand1Enabled: d.avwapBand1Enabled,
+    avwapBand2Enabled: d.avwapBand2Enabled,
+    avwapBand3Enabled: d.avwapBand3Enabled,
     fibLevels: d.fibLevels ? d.fibLevels.map((lvl) => ({ ...lvl })) : undefined,
     fibShowLevels: d.fibShowLevels,
     fibShowPrice: d.fibShowPrice,
@@ -146,17 +151,19 @@ export const DrawingToolSettingsModal: React.FC = () => {
     return () => document.removeEventListener('mousedown', onDocDown);
   }, [templateMenuOpen]);
 
+  const cancelFnRef = useRef<() => void>(() => {});
+
   useEffect(() => {
     if (!editingDrawingId) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        handleCancel();
+        cancelFnRef.current();
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  });
+  }, [editingDrawingId]);
 
   if (!editingDrawingId || !drawing) {
     return null;
@@ -193,6 +200,7 @@ export const DrawingToolSettingsModal: React.FC = () => {
   const targetFillOpacity = drawing.targetFillOpacity ?? defaults.targetFillOpacity;
   const stopFillColor = drawing.stopFillColor ?? defaults.stopFillColor;
   const stopFillOpacity = drawing.stopFillOpacity ?? defaults.stopFillOpacity;
+  const infoOpacity = drawing.infoOpacity ?? defaults.infoOpacity ?? 0.92;
   const fibLevels: FibLevelConfig[] = drawing.fibLevels && drawing.fibLevels.length > 0
     ? drawing.fibLevels
     : cloneDefaultFibLevels();
@@ -231,6 +239,7 @@ export const DrawingToolSettingsModal: React.FC = () => {
     setTemplateMenuOpen(false);
     setEditingDrawingId(null);
   };
+  cancelFnRef.current = handleCancel;
 
   const handleApply = () => {
     void backendClient.saveUserDrawings();
@@ -255,14 +264,20 @@ export const DrawingToolSettingsModal: React.FC = () => {
 
   const findNearestBarIndex = (timeSec: number): number => {
     if (candles.length === 0) return Math.round(timeSec);
-    let bestIdx = 0;
-    let bestDiff = Infinity;
-    for (let i = 0; i < candles.length; i++) {
-      const diff = Math.abs(Math.floor(candles[i].openTimeMs / 1000) - timeSec);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        bestIdx = i;
-      }
+    const targetMs = timeSec * 1000;
+    let lo = 0;
+    let hi = candles.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (candles[mid].openTimeMs < targetMs) lo = mid + 1;
+      else hi = mid;
+    }
+    let bestIdx = lo;
+    if (
+      lo > 0 &&
+      Math.abs(candles[lo - 1].openTimeMs - targetMs) < Math.abs(candles[lo].openTimeMs - targetMs)
+    ) {
+      bestIdx = lo - 1;
     }
     return bestIdx + 1; // 1-based bar index for trader readability
   };
@@ -284,6 +299,22 @@ export const DrawingToolSettingsModal: React.FC = () => {
       return { timeSec: nextTimeSec, price: priceVal };
     });
     patch({ points: nextPoints });
+  };
+
+  const updatePositionRightEdgeBar = (nextBarOneBased: number) => {
+    if (!Number.isFinite(nextBarOneBased)) return;
+    let nextTimeSec: number;
+    if (candles.length > 0) {
+      const clampedIdx = Math.max(0, Math.min(candles.length - 1, Math.round(nextBarOneBased) - 1));
+      nextTimeSec = Math.floor(candles[clampedIdx].openTimeMs / 1000);
+    } else {
+      nextTimeSec = Math.round(nextBarOneBased);
+    }
+    patch({
+      points: drawing.points.map((pt, idx) =>
+        idx === 1 || idx === 2 ? { ...pt, timeSec: nextTimeSec } : pt,
+      ),
+    });
   };
 
   const shiftBrushOrigin = (nextBarOneBased?: number, nextPrice?: number) => {
@@ -571,28 +602,67 @@ export const DrawingToolSettingsModal: React.FC = () => {
                 <div className="dts-group">
                   <div className="dts-group-title">{isPositionTool ? 'ZONES (PROFIT / STOP)' : 'FILL'}</div>
                   {isPositionTool ? (
-                    <div className="dts-inline-controls">
-                      <TradingViewColorPicker
-                        color={targetFillColor}
-                        opacity={targetFillOpacity}
-                        testId="drawing-appearance-target-fill"
-                        ariaLabel="Profit zone color"
-                        onApply={(hex, op) =>
-                          patch({ targetFillColor: hex, targetFillOpacity: op })
-                        }
-                      />
-                      <span style={{ fontSize: 12.5, marginRight: 10 }}>Target Profit</span>
-                      <TradingViewColorPicker
-                        color={stopFillColor}
-                        opacity={stopFillOpacity}
-                        testId="drawing-appearance-stop-fill"
-                        ariaLabel="Stop loss zone color"
-                        onApply={(hex, op) =>
-                          patch({ stopFillColor: hex, stopFillOpacity: op })
-                        }
-                      />
-                      <span style={{ fontSize: 12.5 }}>Stop Loss</span>
-                    </div>
+                    <>
+                      <div className="dts-inline-controls">
+                        <TradingViewColorPicker
+                          color={targetFillColor}
+                          opacity={targetFillOpacity}
+                          testId="drawing-appearance-target-fill"
+                          ariaLabel="Profit zone color"
+                          onApply={(hex, op) =>
+                            patch({ targetFillColor: hex, targetFillOpacity: op })
+                          }
+                        />
+                        <span style={{ fontSize: 12.5, marginRight: 10 }}>Target Profit</span>
+                        <TradingViewColorPicker
+                          color={stopFillColor}
+                          opacity={stopFillOpacity}
+                          testId="drawing-appearance-stop-fill"
+                          ariaLabel="Stop loss zone color"
+                          onApply={(hex, op) =>
+                            patch({ stopFillColor: hex, stopFillOpacity: op })
+                          }
+                        />
+                        <span style={{ fontSize: 12.5 }}>Stop Loss</span>
+                      </div>
+                      <div className="tv-setting-row" style={{ marginTop: 8 }}>
+                        <label className="tv-setting-check-label">
+                          <input
+                            type="checkbox"
+                            data-testid="drawing-pos-show-stats"
+                            checked={showStats}
+                            onChange={(e) => patch({ showStats: e.target.checked })}
+                          />
+                          <span>Risk/Reward Info Opacity</span>
+                        </label>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <input
+                            type="range"
+                            min={0.05}
+                            max={1}
+                            step={0.05}
+                            style={{ width: 92, accentColor: '#2962FF', cursor: showStats ? 'pointer' : 'not-allowed' }}
+                            disabled={!showStats}
+                            data-testid="drawing-pos-info-opacity"
+                            aria-label="Risk/Reward info opacity"
+                            value={infoOpacity}
+                            onChange={(e) => patch({ infoOpacity: Number(e.target.value) })}
+                          />
+                          <span
+                            data-testid="drawing-pos-info-opacity-pct"
+                            style={{
+                              minWidth: 34,
+                              textAlign: 'right',
+                              fontSize: 11.5,
+                              fontVariantNumeric: 'tabular-nums',
+                              opacity: showStats ? 1 : 0.45,
+                            }}
+                          >
+                            {Math.round(infoOpacity * 100)}%
+                          </span>
+                        </div>
+                      </div>
+                    </>
                   ) : (
                     <div className="tv-setting-row">
                       <label className="tv-setting-check-label">
@@ -1119,7 +1189,8 @@ export const DrawingToolSettingsModal: React.FC = () => {
                   drawing.tool === 'dateRange' ||
                   drawing.tool === 'path' ||
                   drawing.tool === 'fibRetracement' ||
-                  drawing.tool === 'rectangle') && (
+                  drawing.tool === 'rectangle' ||
+                  isPositionTool) && (
                   <div className="tv-setting-row">
                     <span>
                       {drawing.tool === 'measure' ||
@@ -1374,9 +1445,7 @@ export const DrawingToolSettingsModal: React.FC = () => {
                         data-testid="drawing-shape-p1-bar"
                         value={findNearestBarIndex(drawing.points[1].timeSec)}
                         onChange={(e) => {
-                          const barNum = Number(e.target.value);
-                          updatePointCoordinate(1, barNum, undefined);
-                          updatePointCoordinate(2, barNum, undefined);
+                          updatePositionRightEdgeBar(Number(e.target.value));
                         }}
                       />
                     </div>

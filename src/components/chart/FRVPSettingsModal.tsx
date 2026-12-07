@@ -35,8 +35,12 @@ export const FRVPSettingsModal: React.FC = () => {
   const candles = useAppStore((s) => s.candles);
   const updateDrawing = useAppStore((s) => s.updateDrawing);
 
-  const selectedFrvp = drawings.find((d) => d.id === selectedDrawingId && d.tool === 'frvp');
-  const selectedAvp = drawings.find((d) => d.id === selectedDrawingId && d.tool === 'avp');
+  const selectedFrvp =
+    drawings.find((d) => d.id === selectedDrawingId && d.tool === 'frvp') ??
+    drawings.find((d) => d.tool === 'frvp');
+  const selectedAvp =
+    drawings.find((d) => d.id === selectedDrawingId && d.tool === 'avp') ??
+    drawings.find((d) => d.tool === 'avp');
   const activeSettings =
     target === 'vrvp'
       ? vrvpSettings
@@ -121,21 +125,25 @@ export const FRVPSettingsModal: React.FC = () => {
     };
   }, []);
 
+  const candlesRef = useRef(candles);
+  candlesRef.current = candles;
+
   useEffect(() => {
     if (isOpen) {
+      const currentCandles = candlesRef.current;
       let b1 = activeSettings.coordinateBar1;
       let b2 = activeSettings.coordinateBar2;
-      if (target === 'avp' && selectedAvp && selectedAvp.points.length >= 1 && candles.length > 0) {
+      if (target === 'avp' && selectedAvp && selectedAvp.points.length >= 1 && currentCandles.length > 0) {
         const t0 = selectedAvp.points[0].timeSec;
-        const idx0 = candles.findIndex((c) => Math.floor(c.openTimeMs / 1000) >= t0);
-        b1 = idx0 >= 0 ? idx0 : 0;
-      } else if (selectedFrvp && selectedFrvp.points.length >= 2 && candles.length > 0) {
+        const idx0 = currentCandles.findIndex((c) => Math.floor(c.openTimeMs / 1000) >= t0);
+        b1 = idx0 >= 0 ? idx0 : currentCandles.length - 1;
+      } else if (target === 'frvp' && selectedFrvp && selectedFrvp.points.length >= 2 && currentCandles.length > 0) {
         const t0 = Math.min(selectedFrvp.points[0].timeSec, selectedFrvp.points[1].timeSec);
         const t1 = Math.max(selectedFrvp.points[0].timeSec, selectedFrvp.points[1].timeSec);
-        const idx0 = candles.findIndex((c) => Math.floor(c.openTimeMs / 1000) >= t0);
-        const idx1 = candles.findIndex((c) => Math.floor(c.openTimeMs / 1000) >= t1);
+        const idx0 = currentCandles.findIndex((c) => Math.floor(c.openTimeMs / 1000) >= t0);
+        const idx1 = currentCandles.findIndex((c) => Math.floor(c.openTimeMs / 1000) >= t1);
         b1 = idx0 >= 0 ? idx0 : 0;
-        b2 = idx1 >= 0 ? idx1 : candles.length - 1;
+        b2 = idx1 >= 0 ? idx1 : currentCandles.length - 1;
       }
       const defaultSet =
         target === 'vrvp'
@@ -158,7 +166,7 @@ export const FRVPSettingsModal: React.FC = () => {
         },
       });
     }
-  }, [isOpen, activeSettings, selectedFrvp, selectedAvp, candles, target]);
+  }, [isOpen, activeSettings, selectedFrvp, selectedAvp, target]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -219,6 +227,9 @@ export const FRVPSettingsModal: React.FC = () => {
               : DEFAULT_FRVP_SETTINGS;
     setDraft({
       ...defaultSet,
+      hidden: draft.hidden,
+      coordinateBar1: draft.coordinateBar1,
+      coordinateBar2: draft.coordinateBar2,
       visibility: { ...DEFAULT_VOLUME_PROFILE_VISIBILITY },
     });
     setShowTemplateMenu(false);
@@ -429,9 +440,9 @@ export const FRVPSettingsModal: React.FC = () => {
                   type="number"
                   data-testid="frvp-input-row-size"
                   value={draft.rowSize}
-                  min={1}
-                  max={500}
-                  onChange={(e) => setDraft({ ...draft, rowSize: Number(e.target.value) || 70 })}
+                  min={10}
+                  max={300}
+                  onChange={(e) => setDraft({ ...draft, rowSize: Math.min(300, Math.max(10, Number(e.target.value) || 70)) })}
                   style={{
                     background: themeColors.inputBg,
                     border: `1px solid ${themeColors.inputBorder}`,
@@ -504,6 +515,110 @@ export const FRVPSettingsModal: React.FC = () => {
                 <label htmlFor="frvp-extend-right-chk" style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}>
                   Extend Right
                 </label>
+              </div>
+
+              {/* Institutional Pro Section */}
+              <div
+                style={{
+                  marginTop: 10,
+                  paddingTop: 10,
+                  borderTop: `1px solid ${themeColors.border}`,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+                <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: 0.5, color: '#38BDF8', textTransform: 'uppercase' }}>
+                  Institutional Pro (Noise Filter & Levels)
+                </span>
+
+                {/* Institutional Focus Mode (Noise Dimming) */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <input
+                    type="checkbox"
+                    id="vp-institutional-mode-chk"
+                    data-testid="vp-input-institutional-mode"
+                    checked={draft.institutionalMode !== false}
+                    onChange={(e) => setDraft({ ...draft, institutionalMode: e.target.checked })}
+                    style={{ accentColor: '#2962FF', width: 16, height: 16, cursor: 'pointer' }}
+                  />
+                  <label htmlFor="vp-institutional-mode-chk" style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}>
+                    Institutional Focus Mode (Filter Retail Noise)
+                  </label>
+                </div>
+
+                {/* Gaussian Smoothing */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: 13, color: themeColors.text }}>Noise Smoothing (Gaussian)</span>
+                  <select
+                    data-testid="vp-input-smoothing"
+                    value={String(draft.smoothingStrength ?? 3)}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        smoothingStrength: Number(e.target.value) as 0 | 3 | 5,
+                      })
+                    }
+                    style={{
+                      background: themeColors.inputBg,
+                      border: `1px solid ${themeColors.inputBorder}`,
+                      borderRadius: 6,
+                      color: themeColors.inputText,
+                      padding: '6px 10px',
+                      fontSize: 13,
+                      minWidth: 140,
+                    }}
+                  >
+                    <option value="0">Off (Raw)</option>
+                    <option value="3">Light (3-Bin)</option>
+                    <option value="5">Institutional (5-Bin)</option>
+                  </select>
+                </div>
+
+                {/* HVN / LVN Auto Zones */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <input
+                    type="checkbox"
+                    id="vp-hvn-lvn-chk"
+                    data-testid="vp-input-hvn-lvn"
+                    checked={draft.showHvnLvn !== false}
+                    onChange={(e) => setDraft({ ...draft, showHvnLvn: e.target.checked })}
+                    style={{ accentColor: '#2962FF', width: 16, height: 16, cursor: 'pointer' }}
+                  />
+                  <label htmlFor="vp-hvn-lvn-chk" style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}>
+                    Auto HVN (Acceptance) & LVN (Rejection) Levels
+                  </label>
+                </div>
+
+                {/* Naked POC Rays */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <input
+                    type="checkbox"
+                    id="vp-naked-poc-chk"
+                    data-testid="vp-input-naked-poc"
+                    checked={draft.showNakedPoc !== false}
+                    onChange={(e) => setDraft({ ...draft, showNakedPoc: e.target.checked })}
+                    style={{ accentColor: '#2962FF', width: 16, height: 16, cursor: 'pointer' }}
+                  />
+                  <label htmlFor="vp-naked-poc-chk" style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}>
+                    Naked POC (nPOC) Untested Rays
+                  </label>
+                </div>
+
+                {/* Developing POC Path */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <input
+                    type="checkbox"
+                    id="vp-developing-poc-chk"
+                    data-testid="vp-input-developing-poc"
+                    checked={Boolean(draft.showDevelopingPoc)}
+                    onChange={(e) => setDraft({ ...draft, showDevelopingPoc: e.target.checked })}
+                    style={{ accentColor: '#2962FF', width: 16, height: 16, cursor: 'pointer' }}
+                  />
+                  <label htmlFor="vp-developing-poc-chk" style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}>
+                    Developing POC (dPOC) Migration Line
+                  </label>
+                </div>
               </div>
             </div>
           )}
@@ -642,7 +757,7 @@ export const FRVPSettingsModal: React.FC = () => {
                       id="frvp-vah-chk"
                       data-testid="frvp-style-vah-chk"
                       checked={draft.showVah}
-                      onChange={(e) => setDraft({ ...draft, showVah: e.target.checked, showVahValLines: e.target.checked })}
+                      onChange={(e) => setDraft({ ...draft, showVah: e.target.checked, showVahValLines: e.target.checked || draft.showVal })}
                       style={{ accentColor: '#2962FF', width: 15, height: 15, cursor: 'pointer' }}
                     />
                     <label htmlFor="frvp-vah-chk" style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}>
@@ -664,7 +779,7 @@ export const FRVPSettingsModal: React.FC = () => {
                       id="frvp-val-chk"
                       data-testid="frvp-style-val-chk"
                       checked={draft.showVal}
-                      onChange={(e) => setDraft({ ...draft, showVal: e.target.checked, showVahValLines: e.target.checked })}
+                      onChange={(e) => setDraft({ ...draft, showVal: e.target.checked, showVahValLines: draft.showVah || e.target.checked })}
                       style={{ accentColor: '#2962FF', width: 15, height: 15, cursor: 'pointer' }}
                     />
                     <label htmlFor="frvp-val-chk" style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}>

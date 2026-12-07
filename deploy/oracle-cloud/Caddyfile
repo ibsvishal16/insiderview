@@ -1,0 +1,25 @@
+# Insiderview Web Terminal — Caddy Reverse Proxy (Automatic HTTPS + WSS)
+# Replace `:80` with your custom domain (e.g. `terminal.example.com`) for automatic Let's Encrypt TLS.
+
+{$INSIDERVIEW_DOMAIN::80} {
+    encode gzip zstd
+
+    # Reverse-proxy REST v2 API + Server-Sent Events (disable response buffering for AI SSE)
+    handle /api/v2/* {
+        reverse_proxy 127.0.0.1:8000 {
+            flush_interval -1
+        }
+    }
+
+    # Reverse-proxy Multiplexed WebSocket v2 stream (WSS in TLS mode)
+    handle /ws/v2 {
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    # Serve built Vite SPA static assets
+    handle {
+        root * /opt/insiderview/dist
+        try_files {path} /index.html
+        file_server
+    }
+}

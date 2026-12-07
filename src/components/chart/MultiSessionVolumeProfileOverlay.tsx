@@ -1,12 +1,16 @@
-import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import {
+  computeNakedPocLevels,
   computeVolumeProfile,
+  DEFAULT_VP_HVN_Z,
+  DEFAULT_VP_LVN_Z,
   type VolumeProfileResult,
 } from '../../chart-engine/volume-profile';
 import type {
   AppThemeId,
   CanonicalCandle,
+  FootprintCandle,
   Instrument,
   VolumeProfileSettings,
 } from '../../types/market';
@@ -20,6 +24,7 @@ export interface MultiSessionVolumeProfileOverlayProps {
   controllerRef: React.MutableRefObject<CandlestickChartController | null>;
   plotBounds: { left: number; top: number; width: number; height: number };
   candles: CanonicalCandle[];
+  footprintCandlesMapRef?: React.MutableRefObject<Map<number, FootprintCandle>>;
   instrument: Instrument | null;
   mode: 'session' | 'periodic';
   settings: VolumeProfileSettings;
@@ -35,7 +40,14 @@ interface CandleSessionGroup {
 }
 
 export function getTimeframeDurationMinutes(tf: string = '1D'): number {
-  const clean = tf.trim().toLowerCase();
+  const trimmed = tf.trim();
+  if (trimmed.endsWith('M')) {
+    return (parseInt(trimmed, 10) || 1) * 43200;
+  }
+  const clean = trimmed.toLowerCase();
+  if (clean.endsWith('mo')) {
+    return (parseInt(clean, 10) || 1) * 43200;
+  }
   if (clean.endsWith('s')) {
     const sec = parseInt(clean, 10) || 1;
     return sec / 60;
@@ -51,9 +63,6 @@ export function getTimeframeDurationMinutes(tf: string = '1D'): number {
   }
   if (clean.endsWith('w')) {
     return (parseInt(clean, 10) || 1) * 10080;
-  }
-  if (clean.endsWith('mo') || clean.endsWith('m')) {
-    return 43200;
   }
   return 1440;
 }
@@ -76,30 +85,28 @@ export function getPeriodDurationMinutes(period: '1D' | '1W' | '1M' | '4h' | '1h
 }
 
 function getSessionKey(timestampMs: number): string {
-  const d = new Date(timestampMs);
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+  // Fast integer UTC day index (zero Date object allocation per bar across 43,200 bars)
+  return `D:${Math.floor(timestampMs / 86_400_000)}`;
 }
 
 function getPeriodicKey(timestampMs: number, period: '1D' | '1W' | '1M' | '4h' | '1h' = '1W'): string {
-  const d = new Date(timestampMs);
   if (period === '1h') {
-    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}T${String(d.getUTCHours()).padStart(2, '0')}`;
+    return `H1:${Math.floor(timestampMs / 3_600_000)}`;
   }
   if (period === '4h') {
-    const block4h = Math.floor(d.getUTCHours() / 4) * 4;
-    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}T${String(block4h).padStart(2, '0')}`;
+    return `H4:${Math.floor(timestampMs / 14_400_000)}`;
   }
   if (period === '1D') {
     return getSessionKey(timestampMs);
   }
-  if (period === '1M') {
-    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  if (period === '1W') {
+    // Unix epoch 1970-01-01 was a Thursday (+3 days from Monday)
+    const utcDayIdx = Math.floor(timestampMs / 86_400_000);
+    const isoWeekIdx = Math.floor((utcDayIdx + 3) / 7);
+    return `W:${isoWeekIdx}`;
   }
-  // 1W (Week): group by Monday-based ISO week
-  const day = d.getUTCDay() || 7;
-  const monday = new Date(d);
-  monday.setUTCDate(d.getUTCDate() - day + 1);
-  return `${monday.getUTCFullYear()}-W${String(monday.getUTCMonth() + 1).padStart(2, '0')}-${String(monday.getUTCDate()).padStart(2, '0')}`;
+  const d = new Date(timestampMs);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
 export const MultiSessionVolumeProfileOverlay = forwardRef<
@@ -110,6 +117,7 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
     controllerRef,
     plotBounds,
     candles,
+    footprintCandlesMapRef,
     instrument,
     mode,
     settings,
@@ -120,11 +128,36 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
   ref,
 ) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [frameTick, setFrameTick] = useState(0);
   const openFRVPSettingsModal = useAppStore((s) => s.openFRVPSettingsModal);
   const cachedGroupProfilesRef = useRef<Map<string, VolumeProfileResult>>(new Map());
+  const lastNakedPocKeyRef = useRef<string>('');
+  const cachedNakedPocsRef = useRef<ReturnType<typeof computeNakedPocLevels>>([]);
 
   const isEnabled = settings.enabled;
+
+  const groupedSessions = useMemo<CandleSessionGroup[]>(() => {
+    if (!isEnabled || !candles || candles.length === 0) return [];
+    const selectedPeriod = settings.period ?? '1W';
+    const groupsMap = new Map<string, CanonicalCandle[]>();
+    for (let i = 0; i < candles.length; i++) {
+      const c = candles[i];
+      const key =
+        mode === 'session'
+          ? getSessionKey(c.openTimeMs)
+          : getPeriodicKey(c.openTimeMs, selectedPeriod);
+      let arr = groupsMap.get(key);
+      if (!arr) {
+        arr = [];
+        groupsMap.set(key, arr);
+      }
+      arr.push(c);
+    }
+    const out: CandleSessionGroup[] = [];
+    for (const [id, grpCandles] of groupsMap.entries()) {
+      out.push({ id, candles: grpCandles });
+    }
+    return out;
+  }, [isEnabled, candles, mode, settings.period]);
 
   const drawOverlay = useCallback(() => {
     const canvas = canvasRef.current;
@@ -172,25 +205,7 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
       }
     }
 
-    // 1. Group candles into sessions or periods
-    const groupsMap = new Map<string, CanonicalCandle[]>();
-    for (const c of candles) {
-      const key =
-        mode === 'session'
-          ? getSessionKey(c.openTimeMs)
-          : getPeriodicKey(c.openTimeMs, settings.period ?? '1W');
-      let arr = groupsMap.get(key);
-      if (!arr) {
-        arr = [];
-        groupsMap.set(key, arr);
-      }
-      arr.push(c);
-    }
-
-    const groups: CandleSessionGroup[] = Array.from(groupsMap.entries()).map(([id, grpCandles]) => ({
-      id,
-      candles: grpCandles,
-    }));
+    const groups = groupedSessions;
 
     const computedBoxes: Array<{ startX: number; endX: number; top: number; bottom: number }> = [];
 
@@ -219,7 +234,12 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
 
       const candleCount = group.candles.length;
       const lastGroupCandle = candleCount > 0 ? group.candles[candleCount - 1] : null;
-      const groupKey = `${group.id}:${candleCount}:${lastGroupCandle?.close}:${settings.rowSize}:${settings.valueAreaPercent}:${instrument?.symbol ?? ''}:${instrument?.pipSize ?? ''}`;
+      const smoothingStrength = settings.smoothingStrength ?? 3;
+      const institutionalMode = settings.institutionalMode !== false;
+      const hvnZThreshold = settings.hvnZThreshold ?? DEFAULT_VP_HVN_Z;
+      const lvnZThreshold = settings.lvnZThreshold ?? DEFAULT_VP_LVN_Z;
+      const fpSize = footprintCandlesMapRef?.current?.size ?? 0;
+      const groupKey = `${group.id}:${candleCount}:${lastGroupCandle?.close}:${fpSize}:${settings.rowsLayout ?? 'number_of_rows'}:${settings.rowSize}:${settings.volumeMode ?? 'up_down'}:${settings.valueAreaPercent}:${smoothingStrength}:${hvnZThreshold}:${lvnZThreshold}:${instrument?.symbol ?? ''}:${instrument?.pipSize ?? ''}`;
 
       let res = cachedGroupProfilesRef.current.get(groupKey) ?? null;
       if (!res) {
@@ -228,10 +248,20 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
           productType: instrument?.productType,
           pipSize: instrument?.pipSize,
           pricePrecision: instrument?.pricePrecision,
+          rowsLayout: settings.rowsLayout,
+          rowSize: settings.rowSize,
           rowsCount: settings.rowSize,
+          volumeMode: settings.volumeMode,
           valueAreaPercent: settings.valueAreaPercent,
+          smoothingStrength,
+          hvnZThreshold,
+          lvnZThreshold,
+          footprintCandlesMap: footprintCandlesMapRef?.current,
         });
         if (res) {
+          if (cachedGroupProfilesRef.current.size > 500) {
+            cachedGroupProfilesRef.current.clear();
+          }
           cachedGroupProfilesRef.current.set(groupKey, res);
         }
       }
@@ -274,6 +304,14 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
       if (settings.showVolumeProfile ?? true) {
         const isRight = settings.placement === 'right';
         const halfStep = res.priceStep * 0.5;
+        const volMode = settings.volumeMode ?? 'up_down';
+        let maxAbsRowDelta = 1e-9;
+        if (volMode === 'delta') {
+          for (const r of res.rows) {
+            const ad = Math.abs(r.buyVolume - r.sellVolume);
+            if (ad > maxAbsRowDelta) maxAbsRowDelta = ad;
+          }
+        }
 
         for (const row of res.rows) {
           const yCenter = controller.priceToCoordinate(row.price);
@@ -286,14 +324,18 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
           const barTop = Math.min(yTop, yBot);
           const barH = Math.max(1, Math.abs(yBot - yTop) - 0.5);
 
-          const barW = Math.max(1, (row.totalVolume / res.maxRowVolume) * maxBarW);
-          const buyFrac = row.totalVolume > 0 ? row.buyVolume / row.totalVolume : 0.5;
-          const buyW = barW * buyFrac;
-          const sellW = barW - buyW;
-
-          const alpha = row.inValueArea
+          let alpha = row.inValueArea
             ? (settings.valueAreaOpacity ?? 0.65)
             : (settings.outsideValueAreaOpacity ?? 0.22);
+          if (institutionalMode) {
+            if (row.nodeType === 'hvn' || row.isPoc) {
+              alpha = Math.min(0.95, alpha * 1.25);
+            } else if (row.nodeType === 'lvn') {
+              alpha = Math.min(alpha, 0.16);
+            } else if (!row.inValueArea && row.zScore < 0.35) {
+              alpha = Math.min(alpha, 0.12);
+            }
+          }
 
           const upCol = row.inValueArea
             ? (settings.vaUpColor || settings.upVolumeColor || '#00BCD4')
@@ -302,23 +344,75 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
             ? (settings.vaDownColor || settings.downVolumeColor || '#E91E63')
             : (settings.downVolumeColor || '#E91E63');
 
+          const useSmoothed = institutionalMode && smoothingStrength > 0 && res.maxSmoothedVolume > 0;
+          const effVol = useSmoothed ? row.smoothedVolume : row.totalVolume;
+          const barDenom = useSmoothed ? res.maxSmoothedVolume : res.maxRowVolume;
+
           ctx.globalAlpha = alpha;
           if (typeof ctx.fillRect === 'function') {
-            if (isRight) {
-              const barX = startX + boxW - barW;
+            if (volMode === 'delta') {
+              const rowDelta = row.buyVolume - row.sellVolume;
+              const deltaW = Math.max(1, (Math.abs(rowDelta) / maxAbsRowDelta) * maxBarW);
+              const barX = isRight ? startX + boxW - deltaW : startX;
+              ctx.fillStyle = rowDelta >= 0 ? upCol : downCol;
+              ctx.fillRect(barX, barTop, deltaW, barH);
+            } else if (volMode === 'total') {
+              const barW = Math.max(1, (effVol / barDenom) * maxBarW);
+              const barX = isRight ? startX + boxW - barW : startX;
               ctx.fillStyle = upCol;
-              ctx.fillRect(barX, barTop, buyW, barH);
-              ctx.fillStyle = downCol;
-              ctx.fillRect(barX + buyW, barTop, sellW, barH);
+              ctx.fillRect(barX, barTop, barW, barH);
             } else {
-              ctx.fillStyle = upCol;
-              ctx.fillRect(startX, barTop, buyW, barH);
-              ctx.fillStyle = downCol;
-              ctx.fillRect(startX + buyW, barTop, sellW, barH);
+              const barW = Math.max(1, (effVol / barDenom) * maxBarW);
+              const buyFrac = row.totalVolume > 0 ? row.buyVolume / row.totalVolume : 0.5;
+              const buyW = barW * buyFrac;
+              const sellW = barW - buyW;
+              if (isRight) {
+                const barX = startX + boxW - barW;
+                ctx.fillStyle = upCol;
+                ctx.fillRect(barX, barTop, buyW, barH);
+                ctx.fillStyle = downCol;
+                ctx.fillRect(barX + buyW, barTop, sellW, barH);
+              } else {
+                ctx.fillStyle = upCol;
+                ctx.fillRect(startX, barTop, buyW, barH);
+                ctx.fillStyle = downCol;
+                ctx.fillRect(startX + buyW, barTop, sellW, barH);
+              }
             }
           }
         }
         ctx.globalAlpha = 1.0;
+      }
+
+      // Draw HVN / LVN Institutional Levels for this session
+      if (settings.showHvnLvn !== false) {
+        ctx.save();
+        for (const node of res.hvnNodes) {
+          if (Math.abs(node.price - res.pocPrice) <= res.priceStep * 1.25) continue;
+          const yn = controller.priceToCoordinate(node.price);
+          if (yn === null || !Number.isFinite(yn) || yn < 4 || yn > h - 4) continue;
+          ctx.strokeStyle = 'rgba(16, 185, 129, 0.72)';
+          ctx.lineWidth = 1;
+          if (typeof ctx.setLineDash === 'function') ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(startX, yn);
+          ctx.lineTo(startX + boxW, yn);
+          ctx.stroke();
+        }
+        for (const node of res.lvnNodes) {
+          const yn = controller.priceToCoordinate(node.price);
+          if (yn === null || !Number.isFinite(yn) || yn < 4 || yn > h - 4) continue;
+          ctx.strokeStyle = 'rgba(244, 114, 182, 0.62)';
+          ctx.lineWidth = 0.9;
+          if (typeof ctx.setLineDash === 'function') ctx.setLineDash([2, 4]);
+          ctx.beginPath();
+          const lvnX0 = settings.placement === 'right' ? startX + boxW - maxBarW : startX;
+          const lvnX1 = settings.placement === 'right' ? startX + boxW : startX + maxBarW;
+          ctx.moveTo(lvnX0, yn);
+          ctx.lineTo(lvnX1, yn);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
 
       // Draw POC line for this session
@@ -347,10 +441,14 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
           ctx.save();
           ctx.strokeStyle = settings.vahColor || '#38BDF8';
           ctx.lineWidth = 1.25;
-          ctx.setLineDash([4, 4]);
+          if (typeof ctx.setLineDash === 'function') {
+            ctx.setLineDash(
+              settings.vahLineStyle === 'solid' ? [] : settings.vahLineStyle === 'dotted' ? [2, 2] : [4, 4],
+            );
+          }
           ctx.beginPath();
           ctx.moveTo(startX, yVah);
-          ctx.lineTo(startX + boxW, yVah);
+          ctx.lineTo(settings.extendRight ? w : startX + boxW, yVah);
           ctx.stroke();
           ctx.restore();
         }
@@ -363,13 +461,108 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
           ctx.save();
           ctx.strokeStyle = settings.valColor || '#38BDF8';
           ctx.lineWidth = 1.25;
-          ctx.setLineDash([4, 4]);
+          if (typeof ctx.setLineDash === 'function') {
+            ctx.setLineDash(
+              settings.valLineStyle === 'solid' ? [] : settings.valLineStyle === 'dotted' ? [2, 2] : [4, 4],
+            );
+          }
           ctx.beginPath();
           ctx.moveTo(startX, yVal);
-          ctx.lineTo(startX + boxW, yVal);
+          ctx.lineTo(settings.extendRight ? w : startX + boxW, yVal);
           ctx.stroke();
           ctx.restore();
         }
+      }
+    }
+
+    // Draw Naked POC (nPOC) Untested Rays from prior completed sessions (cached per candle/settings key)
+    if (settings.showNakedPoc !== false && groupedSessions.length >= 2) {
+      const smoothingStrength = settings.smoothingStrength ?? 3;
+      const hvnZThreshold = settings.hvnZThreshold ?? DEFAULT_VP_HVN_Z;
+      const lvnZThreshold = settings.lvnZThreshold ?? DEFAULT_VP_LVN_Z;
+      const fpSize = footprintCandlesMapRef?.current?.size ?? 0;
+      const lastCAll = candles[candles.length - 1];
+      const npocKey = `${mode}:${groupedSessions.length}:${candles.length}:${lastCAll?.openTimeMs}:${lastCAll?.close}:${fpSize}:${settings.rowsLayout ?? 'number_of_rows'}:${settings.rowSize}:${settings.valueAreaPercent}:${smoothingStrength}:${instrument?.symbol ?? ''}`;
+      let nakedPocs = cachedNakedPocsRef.current;
+
+      if (npocKey !== lastNakedPocKeyRef.current) {
+        const priorSessions: Array<{ id: string; pocPrice: number; pocVolume: number; endTimeMs: number }> = [];
+        const startGroupIdx = Math.max(0, groupedSessions.length - 15);
+        for (let gi = startGroupIdx; gi < groupedSessions.length - 1; gi++) {
+          const g = groupedSessions[gi];
+          if (!g.candles.length) continue;
+          const lastC = g.candles[g.candles.length - 1];
+          const gk = `${g.id}:${g.candles.length}:${lastC.close}:${fpSize}:${settings.rowsLayout ?? 'number_of_rows'}:${settings.rowSize}:${settings.volumeMode ?? 'up_down'}:${settings.valueAreaPercent}:${smoothingStrength}:${hvnZThreshold}:${lvnZThreshold}:${instrument?.symbol ?? ''}:${instrument?.pipSize ?? ''}`;
+          let cached = cachedGroupProfilesRef.current.get(gk) ?? null;
+          if (!cached) {
+            cached = computeVolumeProfile(g.candles, {
+              provider: instrument?.dataProvider,
+              productType: instrument?.productType,
+              pipSize: instrument?.pipSize,
+              pricePrecision: instrument?.pricePrecision,
+              rowsLayout: settings.rowsLayout,
+              rowSize: settings.rowSize,
+              rowsCount: settings.rowSize,
+              volumeMode: settings.volumeMode,
+              valueAreaPercent: settings.valueAreaPercent,
+              smoothingStrength,
+              hvnZThreshold,
+              lvnZThreshold,
+              footprintCandlesMap: footprintCandlesMapRef?.current,
+            });
+            if (cached) {
+              cachedGroupProfilesRef.current.set(gk, cached);
+            }
+          }
+          if (cached && Number.isFinite(cached.pocPrice)) {
+            priorSessions.push({
+              id: g.id,
+              pocPrice: cached.pocPrice,
+              pocVolume: cached.pocVolume,
+              endTimeMs: lastC.openTimeMs,
+            });
+          }
+        }
+        nakedPocs = computeNakedPocLevels(priorSessions, candles);
+        cachedNakedPocsRef.current = nakedPocs;
+        lastNakedPocKeyRef.current = npocKey;
+      }
+
+      if (nakedPocs.length > 0) {
+        const prec = instrument?.pricePrecision ?? 2;
+        ctx.save();
+        const placedNpocYs: number[] = [];
+        for (const npoc of nakedPocs) {
+          if (npoc.mitigated) continue;
+          const yNpoc = controller.priceToCoordinate(npoc.price);
+          if (yNpoc === null || !Number.isFinite(yNpoc) || yNpoc < 4 || yNpoc > h - 4) continue;
+          const xStartRaw = controller.timeToCoordinate(Math.floor(npoc.startTimeMs / 1000));
+          const xStart = xStartRaw !== null && Number.isFinite(xStartRaw) ? Math.max(0, xStartRaw) : 0;
+          if (xStart >= w) continue;
+
+          ctx.strokeStyle = settings.pocColor || '#FACC15';
+          ctx.globalAlpha = 0.72;
+          ctx.lineWidth = 1.2;
+          if (typeof ctx.setLineDash === 'function') ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(xStart, yNpoc);
+          ctx.lineTo(w, yNpoc);
+          ctx.stroke();
+
+          if (
+            settings.showLabels &&
+            typeof ctx.fillText === 'function' &&
+            placedNpocYs.every((py) => Math.abs(py - yNpoc) >= 12)
+          ) {
+            placedNpocYs.push(yNpoc);
+            ctx.globalAlpha = 0.92;
+            ctx.fillStyle = settings.pocColor || '#FACC15';
+            ctx.font = '600 9.5px "Inter", -apple-system, system-ui, sans-serif';
+            ctx.textAlign = 'right';
+            ctx.fillText(`nPOC ${npoc.price.toFixed(prec)}`, w - 6, yNpoc - 3);
+          }
+        }
+        ctx.restore();
       }
     }
 
@@ -377,6 +570,8 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
   }, [
     candles,
     controllerRef,
+    footprintCandlesMapRef,
+    groupedSessions,
     instrument,
     isEnabled,
     mode,
@@ -387,19 +582,22 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
     timeframe,
   ]);
 
+  const drawOverlayRef = useRef(drawOverlay);
+  drawOverlayRef.current = drawOverlay;
+
   useImperativeHandle(
     ref,
     () => ({
       requestDraw: () => {
-        drawOverlay();
+        drawOverlayRef.current();
       },
     }),
-    [drawOverlay],
+    [],
   );
 
   useEffect(() => {
     drawOverlay();
-  }, [drawOverlay, svgTick, frameTick]);
+  }, [drawOverlay, svgTick]);
 
   useEffect(() => {
     const controller = controllerRef.current;
@@ -410,10 +608,10 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
         rafId = window.requestAnimationFrame(() => {
           rafId = 0;
-          setFrameTick((t) => (t + 1) % 1000000);
+          drawOverlayRef.current();
         });
       } else {
-        setFrameTick((t) => (t + 1) % 1000000);
+        drawOverlayRef.current();
       }
     });
     return () => {
@@ -424,7 +622,7 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
     };
   }, [controllerRef, isEnabled]);
 
-  if (!isEnabled) return null;
+  if (!isEnabled || settings.hidden) return null;
 
   return (
     <div

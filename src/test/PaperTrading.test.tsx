@@ -491,6 +491,125 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
 
       expect(screen.getByTestId('chart-buy-sell-widget')).toBeInTheDocument();
     });
+
+    it('updates BUY and SELL prices in real time on live candle ticks, same-provider aliases, and L1 quotes', () => {
+      const exnessBtc: Instrument = {
+        id: 'EXNESS_API:FOREX:BTCUSD',
+        symbol: 'BTCUSD',
+        displayName: 'Bitcoin / US Dollar (Exness CFD)',
+        assetCategory: 'FOREX',
+        baseCurrency: 'BTC',
+        quoteCurrency: 'USD',
+        dataProvider: 'EXNESS_API',
+        productType: 'FOREX',
+        pricePrecision: 2,
+        pipSize: 0.01,
+        isActive: true,
+        feedStatus: 'ACTIVE',
+      };
+      const binanceBtcUsd: Instrument = {
+        id: 'BINANCE:SPOT:BTCUSD',
+        symbol: 'BTCUSD',
+        displayName: 'Bitcoin / US Dollar Spot',
+        assetCategory: 'CRYPTO',
+        baseCurrency: 'BTC',
+        quoteCurrency: 'USD',
+        dataProvider: 'BINANCE',
+        productType: 'SPOT',
+        pricePrecision: 2,
+        pipSize: 0.01,
+        isActive: true,
+        feedStatus: 'ACTIVE',
+      };
+
+      const baseCandle: CanonicalCandle = {
+        instrumentId: 'BINANCE:SPOT:BTCUSD',
+        symbol: 'BTCUSD',
+        timeframe: '30m',
+        openTimeMs: 1796029200000,
+        open: 59500,
+        high: 59560,
+        low: 59370,
+        close: 59408.81,
+        volume: 100,
+        isComplete: false,
+        source: 'BINANCE_SPOT_WS',
+        ingestedAt: new Date(Date.now() - 2000).toISOString(),
+      };
+
+      act(() => {
+        // Deliberately place EXNESS_API:FOREX:BTCUSD first so naive .find(id || symbol) would pick $25 spread
+        useAppStore.setState({
+          instruments: [exnessBtc, binanceBtcUsd],
+          selectedInstrumentId: 'BINANCE:SPOT:BTCUSD',
+          selectedSymbol: 'BTCUSD',
+          selectedExchange: 'BINANCE',
+        });
+        useAppStore.getState().setCandlesAndGaps([baseCandle], []);
+      });
+
+      render(<ChartBuySellWidget />);
+      const sellBtn = screen.getByTestId('chart-widget-sell-btn');
+      const buyBtn = screen.getByTestId('chart-widget-buy-btn');
+
+      // Should reflect Binance Spot tight spread around 59408.81 (NOT Exness $25 spread 59396.31 / 59421.31)
+      expect(sellBtn).toHaveTextContent('59408.81');
+      expect(buyBtn).toHaveTextContent('59408.81');
+
+      // Simulate real-time candle tick where exchange stream uses BTCUSDT instrumentId alias
+      act(() => {
+        useAppStore.getState().recordLiveCandleUpdate({
+          ...baseCandle,
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          close: 59455.25,
+          ingestedAt: new Date(Date.now() + 500).toISOString(),
+        });
+      });
+
+      expect(sellBtn).toHaveTextContent('59455.25');
+      expect(buyBtn).toHaveTextContent('59455.25');
+
+      // Simulate direct latestLiveCandle state tick without manual snapshot update
+      act(() => {
+        useAppStore.setState({
+          latestLiveCandle: {
+            ...baseCandle,
+            instrumentId: 'binance:spot:btcusd',
+            close: 59472.5,
+            ingestedAt: new Date(Date.now() + 2000).toISOString(),
+          },
+        });
+      });
+
+      expect(sellBtn).toHaveTextContent('59472.50');
+      expect(buyBtn).toHaveTextContent('59472.50');
+
+      // Switch to Exness FX instrument and verify real-time L1 bid/ask quote updates
+      act(() => {
+        useAppStore.setState({
+          instruments: [exnessBtc, binanceBtcUsd],
+          selectedInstrumentId: 'EXNESS_API:FOREX:BTCUSD',
+          selectedSymbol: 'BTCUSD',
+          selectedExchange: 'EXNESS_API',
+          candles: [],
+          latestLiveCandle: null,
+        });
+        useAppStore.getState().setTickerSnapshot('EXNESS_API:FOREX:BTCUSD', {
+          instrumentId: 'EXNESS_API:FOREX:BTCUSD',
+          lastPrice: 59410.0,
+          bidPrice: 59398.2,
+          askPrice: 59421.8,
+          changePercent: 0,
+          volume: 0,
+          isPartial: false,
+          updatedAtMs: Date.now() + 5000,
+        });
+      });
+
+      expect(sellBtn).toHaveTextContent('59398.20');
+      expect(buyBtn).toHaveTextContent('59421.80');
+    });
   });
 
   describe('BottomTradingPanel Component (TradingView Bottom Panel)', () => {
@@ -539,18 +658,18 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
     });
 
     it('adapts theme colors for light mode and dark mode', () => {
-      // 1. Test Light Mode
+      // 1. Test Light Mode — BottomTradingPanel uses CSS theme variables (--bg-panel / --text-bright)
       useAppStore.setState({ isPaperBottomPanelOpen: true, appTheme: 'light' });
       const { unmount } = render(<BottomTradingPanel />);
       const panelLight = screen.getByTestId('bottom-trading-panel');
-      expect(panelLight).toHaveStyle({ background: '#ffffff', color: '#131722' });
+      expect(panelLight).toHaveStyle({ background: 'var(--bg-panel)', color: 'var(--text-bright)' });
       unmount();
 
       // 2. Test Dark Mode
       useAppStore.setState({ isPaperBottomPanelOpen: true, appTheme: 'dark' });
       render(<BottomTradingPanel />);
       const panelDark = screen.getByTestId('bottom-trading-panel');
-      expect(panelDark).toHaveStyle({ background: '#131722', color: '#f0f3fa' });
+      expect(panelDark).toHaveStyle({ background: 'var(--bg-panel)', color: 'var(--text-bright)' });
     });
 
     it('switches tabs to orders, history, and order entry form', () => {

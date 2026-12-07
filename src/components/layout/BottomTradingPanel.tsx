@@ -10,26 +10,67 @@ import {
   SlidersHorizontal,
   Coins,
   Code2,
+  NotebookPen,
+  PlugZap,
+  Radio,
   Sparkles,
+  Unplug,
   X,
 } from 'lucide-react';
+import { LiveTradingDesk } from './LiveTradingDesk';
+import { BrokerConnectPanel } from './BrokerConnectPanel';
+import { TradingBrokerLoginModal } from './TradingBrokerLoginModal';
+import { PanelErrorBoundary } from './PanelErrorBoundary';
+import { TradingJournalPanel } from '../journal/TradingJournalPanel';
+import { AiAssistantModal } from '../ai/AiAssistantModal';
+import { PythonStudioModal } from '../scripts/PythonStudioModal';
 import { useAppStore, formatPnlAmount, formatPnlPercent } from '../../store/useAppStore';
 import { backendClient } from '../../services/backend-client';
+import { toV2CanonicalInstrumentId, v2Bridge } from '../../services/v2-bridge';
 import {
   extractPaperOptionDisplay,
   formatPaperTradeDateTime,
   isIndianOptionUnderlying,
   normalizeOptionUnderlyingKey,
 } from '../../services/trading/OptionPricingEngine';
-import type { PaperOrderSide, PaperOrderType } from '../../types/market';
+import type {
+  PaperBrokerProfile,
+  PaperOrderSide,
+  PaperOrderType,
+  TradingBrokerAccountSummary,
+} from '../../types/market';
+import {
+  convertAmountToAccountCurrency,
+  getExchangeSpecification,
+} from '../../services/trading/ExchangeSpecEngine';
+import {
+  findBestTickerSnapshot,
+  isCandleMatchingChart,
+  resolveActiveInstrument,
+  resolveRealtimeExecutionPrices,
+} from '../../utils/live-price';
 
 export const BottomTradingPanel: React.FC = () => {
   const isPaperBottomPanelOpen = useAppStore((s) => s.isPaperBottomPanelOpen);
+  const bottomTradingMode = useAppStore((s) => s.bottomTradingMode);
   const paperBottomPanelHeight = useAppStore((s) => s.paperBottomPanelHeight);
   const togglePaperBottomPanel = useAppStore((s) => s.togglePaperBottomPanel);
+  const openBottomTradingMode = useAppStore((s) => s.openBottomTradingMode);
+  const toggleTradingPanelFromDock = useAppStore((s) => s.toggleTradingPanelFromDock);
+  const connectedTradingAccount = useAppStore((s) => s.connectedTradingAccount);
+  const paperBrokerProfile = useAppStore((s) => s.paperBrokerProfile);
+  const setPaperBrokerProfile = useAppStore((s) => s.setPaperBrokerProfile);
+  const tickerSnapshots = useAppStore((s) => s.tickerSnapshots);
+  const connectTradingAccount = useAppStore((s) => s.connectTradingAccount);
+  const bumpTradingBrokerVaultVersion = useAppStore((s) => s.bumpTradingBrokerVaultVersion);
+  const openBrokerConnectPanel = useAppStore((s) => s.openBrokerConnectPanel);
+  const disconnectTradingAccount = useAppStore((s) => s.disconnectTradingAccount);
+  const isLiveChartOrderArmed = useAppStore((s) => s.isLiveChartOrderArmed);
   const setPaperBottomPanelHeight = useAppStore((s) => s.setPaperBottomPanelHeight);
-  const setPythonStudioOpen = useAppStore((s) => s.setPythonStudioOpen);
-  const setAiAssistantOpen = useAppStore((s) => s.setAiAssistantOpen);
+  const journalEntriesCount = useAppStore((s) => s.journalEntries.length);
+  const liveActiveCount = useAppStore(
+    (s) => s.liveOrders.filter((o) => o.status === 'OPEN' || o.status === 'FILLED').length,
+  );
   const appTheme = useAppStore((s) => s.appTheme);
 
   const paperAccount = useAppStore((s) => s.paperAccount);
@@ -37,10 +78,35 @@ export const BottomTradingPanel: React.FC = () => {
   const paperOrders = useAppStore((s) => s.paperOrders);
   const paperTradeHistory = useAppStore((s) => s.paperTradeHistory);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
-  const candles = useAppStore((s) => s.candles);
-  const currentSnap = useAppStore(
-    (s) => s.tickerSnapshots[s.selectedInstrumentId || s.selectedSymbol]
+  const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
+  const selectedExchange = useAppStore((s) => s.selectedExchange);
+  const instruments = useAppStore((s) => s.instruments);
+  const activeInst = resolveActiveInstrument(
+    instruments,
+    selectedInstrumentId,
+    selectedSymbol,
+    selectedExchange,
   );
+  const candles = useAppStore((s) => s.candles);
+  const currentSnap = useAppStore((s) =>
+    findBestTickerSnapshot(
+      s.tickerSnapshots,
+      s.selectedInstrumentId,
+      s.selectedSymbol,
+      activeInst?.id,
+    ),
+  );
+  const latestLiveCandle = useAppStore((s) =>
+    isCandleMatchingChart(
+      s.latestLiveCandle,
+      s.selectedInstrumentId,
+      s.selectedSymbol,
+      activeInst?.id,
+    )
+      ? s.latestLiveCandle
+      : null,
+  );
+  const spec = getExchangeSpecification(activeInst, selectedSymbol);
   const isReplayActive = useAppStore((s) => s.isReplayActive);
   const isPaperBuySellWidgetOpen = useAppStore((s) => s.isPaperBuySellWidgetOpen);
   const togglePaperBuySellWidget = useAppStore((s) => s.togglePaperBuySellWidget);
@@ -62,6 +128,7 @@ export const BottomTradingPanel: React.FC = () => {
   const [side, setSide] = useState<PaperOrderSide>('BUY');
   const [orderType, setOrderType] = useState<PaperOrderType>('MARKET');
   const [qty, setQty] = useState<number>(0.1);
+  const [qtyInputText, setQtyInputText] = useState<string>('0.1');
   const [customPrice, setCustomPrice] = useState<string>('');
   const [enableSl, setEnableSl] = useState(false);
   const [slPrice, setSlPrice] = useState<string>('');
@@ -77,10 +144,16 @@ export const BottomTradingPanel: React.FC = () => {
   const isDark = appTheme === 'dark' || appTheme === 'midnight';
 
   // Current Price
-  const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
-  const currentPrice = isReplayActive
-    ? (lastCandle?.close ?? 50000)
-    : (currentSnap?.lastPrice ?? lastCandle?.close ?? 50000);
+  const { basePrice: currentPrice } = resolveRealtimeExecutionPrices({
+    isReplayActive,
+    spec,
+    currentSnap,
+    candles,
+    latestLiveCandle,
+    selectedInstrumentId,
+    selectedSymbol,
+    resolvedInstrumentId: activeInst?.id,
+  });
 
   const openOrders = useMemo(() => paperOrders.filter((o) => o.status === 'OPEN'), [paperOrders]);
 
@@ -152,12 +225,22 @@ export const BottomTradingPanel: React.FC = () => {
       clearInterval(intervalId);
     };
   }, [activeOptionSyncKey, isReplayActive]);
-  const totalUnrealizedPnl = paperPositions.reduce((acc, p) => acc + p.unrealizedPnl, 0);
-  const realizedPnlSum = paperAccount.balance - paperAccount.initialBalance;
   const pnlDisplayCurrency =
     paperPositions.length > 0 && paperPositions.every((p) => p.currency === 'INR')
       ? 'INR'
       : paperAccount.currency || 'USD';
+  const totalUnrealizedPnl = paperPositions.reduce(
+    (acc, p) =>
+      acc +
+      convertAmountToAccountCurrency(
+        p.unrealizedPnl,
+        p.currency,
+        pnlDisplayCurrency,
+        tickerSnapshots,
+      ),
+    0,
+  );
+  const realizedPnlSum = paperAccount.balance - paperAccount.initialBalance;
 
   // Formatters
   const formatCurrency = (val: number, decimals = 2, currencyCode?: string) => {
@@ -172,7 +255,8 @@ export const BottomTradingPanel: React.FC = () => {
     }).format(val);
   };
 
-  const formatPrice = (val: number) => {
+  const formatPrice = (val: number | undefined | null) => {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return '--';
     return val >= 1000 ? val.toFixed(2) : val >= 1 ? val.toFixed(4) : val.toFixed(6);
   };
 
@@ -187,7 +271,8 @@ export const BottomTradingPanel: React.FC = () => {
       const handleMouseMove = (moveEvent: MouseEvent) => {
         if (!isDraggingRef.current) return;
         const delta = startYRef.current - moveEvent.clientY;
-        const nextHeight = Math.max(120, Math.min(500, startHRef.current + delta));
+        const maxAllowed = Math.max(360, Math.min(760, window.innerHeight - 130));
+        const nextHeight = Math.max(120, Math.min(maxAllowed, startHRef.current + delta));
         setPaperBottomPanelHeight(nextHeight);
       };
 
@@ -218,14 +303,34 @@ export const BottomTradingPanel: React.FC = () => {
     const slVal = enableSl && slPrice ? parseFloat(slPrice) : null;
     const tpVal = enableTp && tpPrice ? parseFloat(tpPrice) : null;
 
-    placePaperOrder({
-      side,
-      type: orderType,
-      price: targetPrice,
-      qty,
-      stopLoss: Number.isFinite(slVal) ? slVal : null,
-      takeProfit: Number.isFinite(tpVal) ? tpVal : null,
-    });
+    if (v2Bridge.isActive() && v2Bridge.client) {
+      void v2Bridge.client.tradingStore
+        .submitFromUi({
+          instrumentId: toV2CanonicalInstrumentId(
+            activeInst?.id || selectedInstrumentId || selectedSymbol,
+            activeInst?.dataProvider,
+          ),
+          side,
+          orderType,
+          lotSize: qty,
+          contractSize: spec.contractMultiplier || undefined,
+          entryReferencePrice: targetPrice,
+          requestedPrice: orderType === 'MARKET' ? null : targetPrice,
+          stopLossPrice: Number.isFinite(slVal) ? slVal : null,
+          takeProfitPrice: Number.isFinite(tpVal) ? tpVal : null,
+          pipSize: spec.pipSize,
+        })
+        .catch(() => {});
+    } else {
+      placePaperOrder({
+        side,
+        type: orderType,
+        price: targetPrice,
+        qty,
+        stopLoss: Number.isFinite(slVal) ? slVal : null,
+        takeProfit: Number.isFinite(tpVal) ? tpVal : null,
+      });
+    }
 
     setOrderNotice(`Placed ${side} ${orderType} ${qty} ${selectedSymbol} @ ${formatPrice(targetPrice)}`);
     setTimeout(() => setOrderNotice(null), 3500);
@@ -239,12 +344,12 @@ export const BottomTradingPanel: React.FC = () => {
 
   // Theme-aware color variables (preserves exact surface contract for dark/light/midnight)
   const colors = {
-    bg: appTheme === 'light' ? '#ffffff' : appTheme === 'midnight' ? '#0b101d' : '#131722',
+    bg: 'var(--bg-panel)',
     headerBg: 'var(--bg-panel-elevated)',
     stripBg: 'var(--bg-panel)',
     border: 'var(--border-subtle)',
-    borderSubtle: 'var(--border-strong)',
-    text: appTheme === 'light' ? '#131722' : '#f0f3fa',
+    borderSubtle: 'var(--border-subtle)',
+    text: 'var(--text-bright)',
     textMuted: 'var(--text-muted)',
     textSecondary: 'var(--text-secondary)',
     tabActiveBg: 'var(--bg-hover)',
@@ -253,9 +358,9 @@ export const BottomTradingPanel: React.FC = () => {
     inputBg: 'var(--bg-canvas)',
     inputBorder: 'var(--border-strong)',
     cardBg: 'var(--bg-panel-elevated)',
-    pillBg: 'var(--bg-canvas)',
-    pillBorder: 'var(--border-subtle)',
-    pillText: 'var(--text-primary)',
+    pillBg: 'transparent',
+    pillBorder: 'transparent',
+    pillText: 'var(--text-secondary)',
   };
 
   const renderOptionStrikeCell = (
@@ -326,251 +431,690 @@ export const BottomTradingPanel: React.FC = () => {
     </td>
   );
 
-  // 1. COLLAPSED VIEW: Slim Bottom Strip with Pill Button (TradingView style)
-  if (!isPaperBottomPanelOpen) {
-    return (
-      <div
-        className="bottom-trading-strip collapsed"
-        data-testid="bottom-trading-strip-collapsed"
-        style={{
-          height: '28px',
-          background: colors.stripBg,
-          borderTop: `1px solid ${colors.border}`,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0 12px',
-          userSelect: 'none',
-          zIndex: 20,
-          fontSize: '12px',
-          fontWeight: 300,
-        }}
-      >
-        {/* Left Side: Clickable Pill Tab to open */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <button
-            type="button"
-            className="bottom-panel-toggle-pill"
-            data-testid="bottom-panel-toggle-pill"
-            title="Open Paper Trading Panel"
-            onClick={() => togglePaperBottomPanel()}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              height: '22px',
-              padding: '0 10px',
-              background: colors.pillBg,
-              border: `1px solid ${colors.pillBorder}`,
-              borderRadius: '12px',
-              color: colors.pillText,
-              cursor: 'pointer',
-              fontWeight: 400,
-              fontSize: '12px',
-              boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
-              transition: 'all 0.15s ease',
-            }}
-          >
-            <Wallet size={13} color="#2962ff" />
-            <span>Paper Trading</span>
-            {paperPositions.length > 0 && (
-              <span
-                data-testid="bottom-panel-pill-badge"
-                style={{
-                  fontSize: '11px',
-                  padding: '1px 5px',
-                  borderRadius: '8px',
-                  background: totalUnrealizedPnl >= 0 ? 'rgba(34, 197, 94, 0.15)' : 'rgba(242, 54, 69, 0.15)',
-                  color: totalUnrealizedPnl >= 0 ? '#22c55e' : '#f23645',
-                  fontWeight: 400,
-                }}
-              >
-                {paperPositions.length} Pos ({totalUnrealizedPnl >= 0 ? '+' : ''}{formatCurrency(totalUnrealizedPnl, 2, pnlDisplayCurrency)})
-              </span>
-            )}
-            <ChevronUp size={13} color={colors.textMuted} />
-          </button>
+  const tradingBrokerVaultVersion = useAppStore((s) => s.tradingBrokerVaultVersion);
+  const [liveBrokerSummary, setLiveBrokerSummary] = useState<TradingBrokerAccountSummary | null>(null);
+  const [refreshingLiveBalance, setRefreshingLiveBalance] = useState(false);
 
-          <button
-            type="button"
-            className="bottom-panel-toggle-pill"
-            data-testid="open-python-studio-bottom-btn"
-            title="Open Python Custom Indicator & Strategy Backtester"
-            onClick={() => setPythonStudioOpen(true, 'backtest')}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '5px',
-              height: '22px',
-              padding: '0 10px',
-              background: colors.pillBg,
-              border: `1px solid ${colors.pillBorder}`,
-              borderRadius: '12px',
-              color: colors.pillText,
-              cursor: 'pointer',
-              fontWeight: 400,
-              fontSize: '12px',
-              transition: 'all 0.15s ease',
-            }}
-          >
-            <Code2 size={13} color="#38BDF8" />
-            <span>Python Strategy Tester</span>
-          </button>
+  const handleRefreshLiveBalance = useCallback(async () => {
+    if (
+      connectedTradingAccount !== 'FYERS' &&
+      connectedTradingAccount !== 'EXNESS' &&
+      connectedTradingAccount !== 'COINDCX'
+    ) {
+      return;
+    }
+    const bridge = window.insiderview?.tradingBroker;
+    if (!bridge?.verifyConnection) return;
+    setRefreshingLiveBalance(true);
+    try {
+      const res = await bridge.verifyConnection(connectedTradingAccount);
+      if (res?.summary) {
+        setLiveBrokerSummary(res.summary);
+      }
+      bumpTradingBrokerVaultVersion();
+    } catch {
+      // Ignore refresh failure
+    } finally {
+      setRefreshingLiveBalance(false);
+    }
+  }, [connectedTradingAccount, bumpTradingBrokerVaultVersion]);
 
-          <button
-            type="button"
-            className="bottom-panel-toggle-pill"
-            data-testid="open-ai-assistant-bottom-btn"
-            title="Open Gemini AI Assistant (API + Normal Offline Mode)"
-            onClick={() => setAiAssistantOpen(true)}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '5px',
-              height: '22px',
-              padding: '0 10px',
-              background: colors.pillBg,
-              border: `1px solid ${colors.pillBorder}`,
-              borderRadius: '12px',
-              color: colors.pillText,
-              cursor: 'pointer',
-              fontWeight: 400,
-              fontSize: '12px',
-              transition: 'all 0.15s ease',
-            }}
-          >
-            <Sparkles size={13} color="#38BDF8" />
-            <span>Gemini AI</span>
-          </button>
-        </div>
+  useEffect(() => {
+    const unsub = window.insiderview?.tradingBroker?.onAuthUpdated?.((result) => {
+      bumpTradingBrokerVaultVersion();
+      if (result?.ok && result.broker) {
+        connectTradingAccount(result.broker);
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [bumpTradingBrokerVaultVersion, connectTradingAccount]);
 
-        {/* Right Side: Account Equity Quick Teaser */}
-        <div
+  // Verify any persisted live broker selection against the real encrypted Trading Vault:
+  // never display FYERS LIVE / EXNESS LIVE / COINDCX LIVE or LOCKED if no live account is actually logged in!
+  useEffect(() => {
+    if (
+      connectedTradingAccount !== 'FYERS' &&
+      connectedTradingAccount !== 'EXNESS' &&
+      connectedTradingAccount !== 'COINDCX'
+    ) {
+      setLiveBrokerSummary(null);
+      return;
+    }
+    const bridge = window.insiderview?.tradingBroker;
+    if (!bridge?.listAccounts) return;
+    let active = true;
+    void bridge
+      .listAccounts()
+      .then((list) => {
+        if (!active || !list) return;
+        const summary = list[connectedTradingAccount];
+        if (!summary?.connected) {
+          setLiveBrokerSummary(null);
+          useAppStore.setState({
+            connectedTradingAccount: 'NONE',
+            isLiveChartOrderArmed: false,
+            ...(useAppStore.getState().bottomTradingMode === 'live'
+              ? { bottomTradingMode: 'connect' as const }
+              : {}),
+          });
+          try {
+            window.localStorage.setItem('insiderview_connected_trading_account_v1', 'NONE');
+          } catch {
+            // Ignore storage failures
+          }
+        } else {
+          setLiveBrokerSummary(summary);
+        }
+      })
+      .catch(() => {
+        // Ignore bridge errors in tests
+      });
+    return () => {
+      active = false;
+    };
+  }, [connectedTradingAccount, tradingBrokerVaultVersion]);
+
+  const isTradingTabOpen =
+    isPaperBottomPanelOpen &&
+    (bottomTradingMode === 'paper' ||
+      bottomTradingMode === 'live' ||
+      bottomTradingMode === 'connect');
+  const isLiveConnected =
+    connectedTradingAccount === 'FYERS' ||
+    connectedTradingAccount === 'EXNESS' ||
+    connectedTradingAccount === 'COINDCX';
+
+  const fixedDockBar = (
+    <div
+      className={`bottom-trading-strip ${isPaperBottomPanelOpen ? 'open' : 'collapsed'}`}
+      data-testid={isPaperBottomPanelOpen ? 'bottom-trading-strip-dock' : 'bottom-trading-strip-collapsed'}
+      style={{
+        height: '36px',
+        width: '100%',
+        minWidth: 0,
+        boxSizing: 'border-box',
+        background: colors.stripBg,
+        borderTop: `1px solid ${colors.border}`,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '10px',
+        padding: '0 12px',
+        userSelect: 'none',
+        zIndex: 25,
+        fontSize: '12px',
+        fontWeight: 400,
+        flexShrink: 0,
+        overflow: 'hidden',
+      }}
+    >
+      {/* Left Side: TradingView-Style Clean Flat Bottom Dock Tabs */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', minWidth: 0, height: '100%', flex: 1, overflowX: 'auto', scrollbarWidth: 'none' }}>
+        <button
+          type="button"
+          className="bottom-panel-toggle-pill"
+          data-testid="bottom-panel-toggle-pill"
+          title={
+            isTradingTabOpen
+              ? 'Minimize Trading Panel'
+              : connectedTradingAccount === 'NONE'
+                ? 'Open Trading Panel & Connect Account'
+                : `Open ${connectedTradingAccount === 'PAPER' ? 'Paper Trading' : `${connectedTradingAccount} Live`} Panel`
+          }
+          onClick={() => toggleTradingPanelFromDock()}
           style={{
-            display: 'flex',
+            display: 'inline-flex',
             alignItems: 'center',
-            gap: '14px',
-            color: colors.textSecondary,
+            gap: '6px',
+            height: '100%',
+            padding: '0 10px',
+            background: isTradingTabOpen ? 'var(--bg-hover)' : colors.pillBg,
+            border: 'none',
+            borderTop: `2px solid ${
+              isTradingTabOpen
+                ? isLiveConnected
+                  ? '#F59E0B'
+                  : connectedTradingAccount === 'PAPER'
+                    ? '#089981'
+                    : 'var(--accent-primary)'
+                : 'transparent'
+            }`,
+            borderRadius: 0,
+            color: isTradingTabOpen ? 'var(--text-bright)' : colors.pillText,
+            cursor: 'pointer',
+            fontWeight: isTradingTabOpen ? 600 : 500,
             fontSize: '12px',
-            fontWeight: 300,
+            transition: 'background-color 0.14s ease, color 0.14s ease',
+            whiteSpace: 'nowrap',
           }}
         >
+          {connectedTradingAccount === 'PAPER' ? (
+            <Wallet size={13} color="#089981" />
+          ) : isLiveConnected ? (
+            <Radio size={13} color="#F59E0B" />
+          ) : (
+            <PlugZap size={13} color="var(--text-secondary)" />
+          )}
           <span>
-            Equity: <strong style={{ color: colors.text, fontWeight: 400 }}>{formatCurrency(paperAccount.equity)}</strong>
+            {connectedTradingAccount === 'PAPER'
+              ? 'Paper Trading'
+              : connectedTradingAccount === 'FYERS'
+                ? 'FYERS Live'
+                : connectedTradingAccount === 'COINDCX'
+                  ? 'CoinDCX Live'
+                  : connectedTradingAccount === 'EXNESS'
+                    ? 'Exness Live'
+                    : 'Trading Panel'}
           </span>
-          {isReplayActive && (
+          {connectedTradingAccount === 'NONE' && (
             <span
+              data-testid="bottom-panel-connect-badge"
               style={{
-                fontSize: '9px',
-                background: '#f59e0b',
-                color: '#000000',
-                padding: '1px 4px',
-                borderRadius: '3px',
+                fontSize: '9.5px',
+                padding: '1px 5px',
+                borderRadius: '4px',
+                background: 'var(--bg-panel-elevated)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--text-secondary)',
                 fontWeight: 600,
               }}
             >
-              REPLAY
+              Connect
             </span>
           )}
-        </div>
+          {connectedTradingAccount === 'PAPER' && paperPositions.length > 0 && (
+            <span
+              data-testid="bottom-panel-pill-badge"
+              style={{
+                fontSize: '10.5px',
+                padding: '1px 6px',
+                borderRadius: '4px',
+                background: totalUnrealizedPnl >= 0 ? 'rgba(8, 153, 129, 0.14)' : 'rgba(242, 54, 69, 0.14)',
+                color: totalUnrealizedPnl >= 0 ? '#089981' : '#f23645',
+                fontWeight: 600,
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              {paperPositions.length} Pos ({totalUnrealizedPnl >= 0 ? '+' : ''}{formatCurrency(totalUnrealizedPnl, 2, pnlDisplayCurrency)})
+            </span>
+          )}
+          {isLiveConnected && (
+            <span
+              data-testid="bottom-panel-live-status-badge"
+              style={{
+                fontSize: '9.5px',
+                padding: '1px 5px',
+                borderRadius: '4px',
+                background: isLiveChartOrderArmed ? 'rgba(245, 158, 11, 0.16)' : 'var(--bg-panel-elevated)',
+                color: isLiveChartOrderArmed ? '#FBBF24' : colors.textSecondary,
+                fontWeight: 600,
+              }}
+            >
+              {liveActiveCount > 0 ? `${liveActiveCount} Active` : isLiveChartOrderArmed ? 'ARMED' : 'LOCKED'}
+            </span>
+          )}
+          {isTradingTabOpen ? (
+            <ChevronDown
+              size={13}
+              color={isLiveConnected ? '#FBBF24' : connectedTradingAccount === 'PAPER' ? '#089981' : 'var(--text-bright)'}
+            />
+          ) : (
+            <ChevronUp size={13} color={colors.textMuted} />
+          )}
+        </button>
+
+        <button
+          type="button"
+          className="bottom-panel-toggle-pill"
+          data-testid="bottom-panel-journal-pill"
+          title={
+            isPaperBottomPanelOpen && bottomTradingMode === 'journal'
+              ? 'Minimize Trading Journal'
+              : 'Open Trading Journal in Bottom Panel'
+          }
+          onClick={() => openBottomTradingMode('journal')}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '6px',
+            height: '100%',
+            padding: '0 10px',
+            background:
+              isPaperBottomPanelOpen && bottomTradingMode === 'journal'
+                ? 'var(--bg-hover)'
+                : colors.pillBg,
+            border: 'none',
+            borderTop: `2px solid ${
+              isPaperBottomPanelOpen && bottomTradingMode === 'journal'
+                ? 'var(--accent-primary)'
+                : 'transparent'
+            }`,
+            borderRadius: 0,
+            color:
+              isPaperBottomPanelOpen && bottomTradingMode === 'journal'
+                ? 'var(--text-bright)'
+                : colors.pillText,
+            cursor: 'pointer',
+            fontWeight: isPaperBottomPanelOpen && bottomTradingMode === 'journal' ? 600 : 500,
+            fontSize: '12px',
+            transition: 'background-color 0.14s ease, color 0.14s ease',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <NotebookPen size={13} color="var(--text-secondary)" />
+          <span>Trading Journal</span>
+          {journalEntriesCount > 0 && (
+            <span
+              data-testid="bottom-journal-count-badge"
+              style={{
+                fontSize: '10px',
+                padding: '1px 5px',
+                borderRadius: '4px',
+                background: 'var(--bg-panel-elevated)',
+                color: 'var(--text-primary)',
+                fontFamily: 'var(--font-ui)',
+                fontVariantNumeric: 'tabular-nums',
+                fontWeight: 600,
+              }}
+            >
+              {journalEntriesCount}
+            </span>
+          )}
+          {isPaperBottomPanelOpen && bottomTradingMode === 'journal' ? (
+            <ChevronDown size={13} color="var(--text-bright)" />
+          ) : (
+            <ChevronUp size={13} color={colors.textMuted} />
+          )}
+        </button>
+
+        <button
+          type="button"
+          className="bottom-panel-toggle-pill"
+          data-testid="open-ai-assistant-bottom-btn"
+          title={
+            isPaperBottomPanelOpen && bottomTradingMode === 'ai'
+              ? 'Minimize Gemini AI Assistant'
+              : 'Open Gemini AI Assistant in Bottom Panel'
+          }
+          onClick={() => openBottomTradingMode('ai')}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '5px',
+            height: '100%',
+            padding: '0 10px',
+            background:
+              isPaperBottomPanelOpen && bottomTradingMode === 'ai'
+                ? 'var(--bg-hover)'
+                : colors.pillBg,
+            border: 'none',
+            borderTop: `2px solid ${
+              isPaperBottomPanelOpen && bottomTradingMode === 'ai'
+                ? 'var(--accent-primary)'
+                : 'transparent'
+            }`,
+            borderRadius: 0,
+            color:
+              isPaperBottomPanelOpen && bottomTradingMode === 'ai'
+                ? 'var(--text-bright)'
+                : colors.pillText,
+            cursor: 'pointer',
+            fontWeight: isPaperBottomPanelOpen && bottomTradingMode === 'ai' ? 600 : 500,
+            fontSize: '12px',
+            transition: 'background-color 0.14s ease, color 0.14s ease',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <Sparkles size={13} color="var(--text-secondary)" />
+          <span>Gemini AI</span>
+          {isPaperBottomPanelOpen && bottomTradingMode === 'ai' ? (
+            <ChevronDown size={13} color="var(--text-bright)" />
+          ) : (
+            <ChevronUp size={13} color={colors.textMuted} />
+          )}
+        </button>
+
+        <button
+          type="button"
+          className="bottom-panel-toggle-pill"
+          data-testid="open-python-studio-bottom-btn"
+          title={
+            isPaperBottomPanelOpen && bottomTradingMode === 'python'
+              ? 'Minimize Python Strategy Tester'
+              : 'Open Python Strategy Tester in Bottom Panel'
+          }
+          onClick={() => openBottomTradingMode('python')}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '5px',
+            height: '100%',
+            padding: '0 10px',
+            background:
+              isPaperBottomPanelOpen && bottomTradingMode === 'python'
+                ? 'var(--bg-hover)'
+                : colors.pillBg,
+            border: 'none',
+            borderTop: `2px solid ${
+              isPaperBottomPanelOpen && bottomTradingMode === 'python'
+                ? 'var(--accent-primary)'
+                : 'transparent'
+            }`,
+            borderRadius: 0,
+            color:
+              isPaperBottomPanelOpen && bottomTradingMode === 'python'
+                ? 'var(--text-bright)'
+                : colors.pillText,
+            cursor: 'pointer',
+            fontWeight: isPaperBottomPanelOpen && bottomTradingMode === 'python' ? 600 : 500,
+            fontSize: '12px',
+            transition: 'background-color 0.14s ease, color 0.14s ease',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <Code2 size={13} color="var(--text-secondary)" />
+          <span>Python Strategy Tester</span>
+          {isPaperBottomPanelOpen && bottomTradingMode === 'python' ? (
+            <ChevronDown size={13} color="var(--text-bright)" />
+          ) : (
+            <ChevronUp size={13} color={colors.textMuted} />
+          )}
+        </button>
       </div>
-    );
-  }
 
-  // 2. EXPANDED VIEW: Full Horizontal Trading Panel with Drag Handle
-  return (
-    <div
-      className="bottom-trading-panel expanded"
-      data-testid="bottom-trading-panel"
-      style={{
-        height: `${paperBottomPanelHeight}px`,
-        background: colors.bg,
-        borderTop: `1px solid ${colors.border}`,
-        display: 'flex',
-        flexDirection: 'column',
-        zIndex: 20,
-        position: 'relative',
-        fontSize: '12px',
-        color: colors.text,
-        overflow: 'hidden',
-        userSelect: 'none',
-      }}
-    >
-      {/* A. Top Resizer Handle */}
+      {/* Right Side: Connected Account Quick Switcher + Equity Teaser */}
       <div
-        className="bottom-panel-resizer"
-        data-testid="bottom-panel-resizer"
-        title="Drag up/down to resize trading panel"
-        onMouseDown={handleMouseDown}
         style={{
-          position: 'absolute',
-          top: 0,
-          left: 0,
-          right: 0,
-          height: '5px',
-          cursor: 'ns-resize',
-          zIndex: 30,
-          background: 'transparent',
-        }}
-      />
-
-      {/* B. Header / Summary Bar */}
-      <div
-        className="bottom-panel-header"
-        data-testid="bottom-panel-header"
-        style={{
-          height: '36px',
-          minHeight: '36px',
-          background: colors.headerBg,
-          borderBottom: `1px solid ${colors.border}`,
           display: 'flex',
           alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0 12px',
+          gap: '10px',
+          color: colors.textSecondary,
+          fontSize: '12px',
+          fontWeight: 400,
+          flexShrink: 0,
         }}
       >
-        {/* Left: Title + Mode badges + Account Metrics */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-          {/* Pill Toggle Button */}
-          <button
-            type="button"
-            data-testid="bottom-panel-minimize-btn"
-            title="Minimize Trading Panel"
-            onClick={() => togglePaperBottomPanel()}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              background: 'transparent',
-              border: 'none',
-              color: colors.text,
-              cursor: 'pointer',
-              fontWeight: 600,
-              fontSize: '12px',
-              padding: '2px 4px',
-            }}
+        <button
+          type="button"
+          data-testid="bottom-dock-connect-account-btn"
+          title="Connect or Switch Trading Account (Paper / FYERS / Exness)"
+          onClick={() => openBrokerConnectPanel()}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '5px',
+            height: '24px',
+            padding: '0 8px',
+            borderRadius: '6px',
+            border: `1px solid ${colors.borderSubtle}`,
+            background: 'transparent',
+            color: colors.textSecondary,
+            fontSize: '11px',
+            fontWeight: 600,
+            cursor: 'pointer',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <PlugZap size={11} color="#38BDF8" />
+          <span>{connectedTradingAccount === 'NONE' ? 'Connect Account' : 'Switch Account'}</span>
+        </button>
+        {connectedTradingAccount === 'PAPER' && (
+          <span>
+            Equity: <strong style={{ color: colors.text, fontWeight: 600 }}>{formatCurrency(paperAccount.equity)}</strong>
+          </span>
+        )}
+        {isLiveConnected && liveBrokerSummary?.balanceSummary && (
+          <span
+            data-testid="bottom-dock-live-balance"
+            style={{ color: colors.textSecondary, whiteSpace: 'nowrap' }}
           >
-            <ChevronDown size={14} color={colors.textMuted} />
-            <Wallet size={15} color="#2962ff" />
-            <span>Paper Trading</span>
-          </button>
-
+            Balance: <strong style={{ color: '#34D399', fontWeight: 600 }}>{liveBrokerSummary.balanceSummary}</strong>
+          </span>
+        )}
+        {isReplayActive && (
           <span
             style={{
-              fontSize: '9.5px',
-              background: 'rgba(34, 197, 94, 0.15)',
-              color: '#22c55e',
-              border: '1px solid rgba(34, 197, 94, 0.3)',
-              padding: '1px 6px',
-              borderRadius: '4px',
+              fontSize: '9px',
+              background: '#f59e0b',
+              color: '#000000',
+              padding: '1px 4px',
+              borderRadius: '3px',
               fontWeight: 600,
-              letterSpacing: '0.5px',
             }}
           >
-            SIMULATED
+            REPLAY
           </span>
+        )}
+      </div>
+    </div>
+  );
 
-          {isReplayActive && (
+  // Unified Bottom Dock Shell: Expanded Drawer ALWAYS opens ABOVE the permanently fixed bottom dock strip!
+  return (
+    <div
+      className="bottom-trading-dock-shell"
+      data-testid="bottom-trading-dock-shell"
+      style={{
+        width: '100%',
+        minWidth: 0,
+        boxSizing: 'border-box',
+        display: 'flex',
+        flexDirection: 'column',
+        flexShrink: 0,
+        position: 'relative',
+        zIndex: 20,
+      }}
+    >
+      {isPaperBottomPanelOpen && (
+        <div
+          className="bottom-trading-panel expanded"
+          data-testid="bottom-trading-panel"
+          style={{
+            height: `${paperBottomPanelHeight}px`,
+            width: '100%',
+            minWidth: 0,
+            boxSizing: 'border-box',
+            background: colors.bg,
+            borderTop: `1px solid ${colors.border}`,
+            display: 'flex',
+            flexDirection: 'column',
+            zIndex: 20,
+            position: 'relative',
+            fontSize: '12px',
+            color: colors.text,
+            overflow: 'hidden',
+            userSelect: 'none',
+            flexShrink: 0,
+          }}
+        >
+          {/* A. Top Resizer Handle */}
+          <div
+            className="bottom-panel-resizer"
+            data-testid="bottom-panel-resizer"
+            title="Drag up/down to resize trading panel"
+            onMouseDown={handleMouseDown}
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              right: 0,
+              height: '5px',
+              cursor: 'ns-resize',
+              zIndex: 30,
+              background: 'transparent',
+            }}
+          />
+
+          {/* B. Dedicated Section Header Bar (for Paper Trading & Live Trading — Journal/AI/Python provide their own crisp headers) */}
+          {(bottomTradingMode === 'paper' || bottomTradingMode === 'live') && (
+          <div
+            className="bottom-panel-header"
+            data-testid="bottom-panel-header"
+            style={{
+              height: '36px',
+              minHeight: '36px',
+              width: '100%',
+              minWidth: 0,
+              boxSizing: 'border-box',
+              background: colors.headerBg,
+              borderBottom: `1px solid ${colors.border}`,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+              padding: '0 10px',
+              overflow: 'hidden',
+            }}
+          >
+            {/* Left: Active Section Title + Account Metrics */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1, overflowX: 'auto', scrollbarWidth: 'none', whiteSpace: 'nowrap' }}>
+              <button
+                type="button"
+                data-testid="bottom-panel-minimize-btn"
+                title="Minimize Panel"
+                onClick={() => togglePaperBottomPanel()}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  background: 'transparent',
+                  border: 'none',
+                  color: colors.textMuted,
+                  cursor: 'pointer',
+                  padding: '2px',
+                }}
+              >
+                <ChevronDown size={15} color={colors.textMuted} />
+              </button>
+
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontWeight: 700, fontSize: '12px', color: colors.text }}>
+                {bottomTradingMode === 'live' ? (
+                  <>
+                    <Radio size={13} color="#F59E0B" />
+                    <span>
+                      {connectedTradingAccount === 'FYERS'
+                        ? 'FYERS Live'
+                        : connectedTradingAccount === 'COINDCX'
+                          ? 'CoinDCX Live'
+                          : connectedTradingAccount === 'EXNESS'
+                            ? 'Exness Live'
+                            : 'Live Trading Desk'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Wallet size={13} color="#10B981" />
+                    <span>Paper Trading</span>
+                  </>
+                )}
+              </span>
+
+              <span
+                style={{
+                  fontSize: '9.5px',
+                  background: bottomTradingMode === 'live' ? 'rgba(245, 158, 11, 0.18)' : 'rgba(34, 197, 94, 0.15)',
+                  color: bottomTradingMode === 'live' ? '#FBBF24' : '#22c55e',
+                  border: `1px solid ${bottomTradingMode === 'live' ? 'rgba(245, 158, 11, 0.4)' : 'rgba(34, 197, 94, 0.3)'}`,
+                  padding: '1px 6px',
+                  borderRadius: '4px',
+                  fontWeight: 600,
+                  letterSpacing: '0.5px',
+                }}
+              >
+                {bottomTradingMode === 'live' ? 'CONNECTED · LIVE' : 'CONNECTED · SIMULATED'}
+              </span>
+
+              <button
+                type="button"
+                data-testid="trading-switch-broker-btn"
+                title="Switch Broker or Trading Account"
+                onClick={() => openBrokerConnectPanel()}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  padding: '2px 7px',
+                  borderRadius: '4px',
+                  border: `1px solid ${colors.borderSubtle}`,
+                  background: 'transparent',
+                  color: '#38BDF8',
+                  fontSize: '10.5px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                <PlugZap size={11} />
+                <span>Switch Broker</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="trading-disconnect-btn"
+                title="Disconnect Active Trading Account"
+                onClick={() => disconnectTradingAccount()}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  padding: '2px 7px',
+                  borderRadius: '4px',
+                  border: `1px solid ${colors.borderSubtle}`,
+                  background: 'transparent',
+                  color: '#FB7185',
+                  fontSize: '10.5px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                <Unplug size={11} />
+                <span>Disconnect</span>
+              </button>
+
+              {bottomTradingMode === 'live' && liveBrokerSummary && (
+                <div
+                  data-testid="live-header-balance-bar"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', marginLeft: 4, fontSize: '11.5px' }}
+                >
+                  {liveBrokerSummary.accountId && (
+                    <span>
+                      <span style={{ color: colors.textMuted, marginRight: 4 }}>ID:</span>
+                      <strong style={{ color: colors.text }}>{liveBrokerSummary.accountId}</strong>
+                    </span>
+                  )}
+                  <span>
+                    <span style={{ color: colors.textMuted, marginRight: 4 }}>Live Balance:</span>
+                    <strong style={{ color: '#34D399' }}>
+                      {liveBrokerSummary.balanceSummary || 'Verified'}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="live-refresh-balance-btn"
+                    title="Refresh live balance from broker"
+                    disabled={refreshingLiveBalance}
+                    onClick={() => void handleRefreshLiveBalance()}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '3px',
+                      padding: '2px 6px',
+                      borderRadius: '4px',
+                      border: `1px solid ${colors.borderSubtle}`,
+                      background: 'transparent',
+                      color: colors.textSecondary,
+                      fontSize: '10.5px',
+                      cursor: refreshingLiveBalance ? 'wait' : 'pointer',
+                    }}
+                  >
+                    <RotateCcw size={10} />
+                    <span>{refreshingLiveBalance ? 'Syncing...' : 'Sync Balance'}</span>
+                  </button>
+                </div>
+              )}
+
+          {bottomTradingMode === 'paper' && isReplayActive && (
             <span
               style={{
                 fontSize: '9.5px',
@@ -586,8 +1130,9 @@ export const BottomTradingPanel: React.FC = () => {
             </span>
           )}
 
-          {/* Account Key Figures */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '14px', fontSize: '11.5px', marginLeft: 8 }}>
+          {/* Account Key Figures (Paper Mode) */}
+          {bottomTradingMode === 'paper' && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '14px', fontSize: '11.5px', marginLeft: 4 }}>
             <div>
               <span style={{ color: colors.textMuted, marginRight: 4 }}>Equity:</span>
               <strong style={{ color: colors.text }}>{formatCurrency(paperAccount.equity)}</strong>
@@ -640,10 +1185,49 @@ export const BottomTradingPanel: React.FC = () => {
               </strong>
             </div>
           </div>
+          )}
         </div>
 
         {/* Right: Actions */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, whiteSpace: 'nowrap' }}>
+          {bottomTradingMode === 'paper' && (
+          <>
+          {/* Set Virtual Capital Button */}
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '2px 6px',
+              border: `1px solid ${colors.borderSubtle}`,
+              borderRadius: '4px',
+              fontSize: '10.5px',
+              color: colors.textSecondary,
+            }}
+            title="Choose which broker fee & lot-size rules apply to Paper Trading"
+          >
+            <span style={{ color: colors.textMuted }}>Broker Rules:</span>
+            <select
+              data-testid="paper-broker-profile-select"
+              value={paperBrokerProfile}
+              onChange={(e) => setPaperBrokerProfile(e.target.value as PaperBrokerProfile)}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: colors.text,
+                fontWeight: 700,
+                fontSize: '10.5px',
+                cursor: 'pointer',
+                outline: 'none',
+              }}
+            >
+              <option value="AUTO" style={{ background: colors.bg }}>Auto (Exchange)</option>
+              <option value="FYERS" style={{ background: colors.bg }}>FYERS (₹20 + STT/GST)</option>
+              <option value="COINDCX" style={{ background: colors.bg }}>CoinDCX (Fee + 18% GST)</option>
+              <option value="EXNESS" style={{ background: colors.bg }}>Exness (Lots + Raw Comm)</option>
+            </select>
+          </label>
+
           {/* Set Virtual Capital Button */}
           <button
             type="button"
@@ -784,6 +1368,8 @@ export const BottomTradingPanel: React.FC = () => {
               </button>
             </div>
           )}
+          </>
+          )}
 
           {/* Minimize Chevron */}
           <button
@@ -805,7 +1391,36 @@ export const BottomTradingPanel: React.FC = () => {
           </button>
         </div>
       </div>
+      )}
 
+      {bottomTradingMode === 'connect' ? (
+        <PanelErrorBoundary panelName="Connect Account" resetKey="connect">
+          <BrokerConnectPanel colors={colors} />
+        </PanelErrorBoundary>
+      ) : bottomTradingMode === 'live' ? (
+        <PanelErrorBoundary panelName="Live Trading Desk" resetKey="live">
+          <LiveTradingDesk
+            currentPrice={currentPrice}
+            selectedSymbol={selectedSymbol}
+            selectedInstrumentId={activeInst?.id || selectedInstrumentId || selectedSymbol}
+            currency={paperAccount.currency || 'USD'}
+            colors={colors}
+          />
+        </PanelErrorBoundary>
+      ) : bottomTradingMode === 'journal' ? (
+        <PanelErrorBoundary panelName="Trading Journal" resetKey="journal">
+          <TradingJournalPanel embedded />
+        </PanelErrorBoundary>
+      ) : bottomTradingMode === 'ai' ? (
+        <PanelErrorBoundary panelName="Gemini AI Assistant" resetKey="ai">
+          <AiAssistantModal embedded />
+        </PanelErrorBoundary>
+      ) : bottomTradingMode === 'python' ? (
+        <PanelErrorBoundary panelName="Python Strategy Tester" resetKey="python">
+          <PythonStudioModal embedded />
+        </PanelErrorBoundary>
+      ) : (
+      <>
       {/* C. Subtabs Bar */}
       <div
         className="bottom-panel-nav"
@@ -1034,7 +1649,7 @@ export const BottomTradingPanel: React.FC = () => {
                         </td>
                         <td style={{ padding: '7px 12px', fontSize: '10.5px', color: colors.textSecondary }}>
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                            {pos.theta !== undefined && (
+                            {typeof pos.theta === 'number' && Number.isFinite(pos.theta) && (
                               <span
                                 style={{
                                   color: pos.side === 'SELL' ? '#22c55e' : '#f59e0b',
@@ -1045,7 +1660,7 @@ export const BottomTradingPanel: React.FC = () => {
                                 Θ: {pos.side === 'SELL' ? '+' : '-'}{currSym}{Math.abs(pos.theta).toFixed(2)}/d
                               </span>
                             )}
-                            {pos.feesPaid !== undefined && pos.feesPaid > 0 && (
+                            {typeof pos.feesPaid === 'number' && Number.isFinite(pos.feesPaid) && pos.feesPaid > 0 && (
                               <span style={{ fontSize: '10px', opacity: 0.85 }} title="Indian Broker Brokerage + STT + Exchange Txn + GST">
                                 Fee: {currSym}{pos.feesPaid.toFixed(2)}
                               </span>
@@ -1337,7 +1952,7 @@ export const BottomTradingPanel: React.FC = () => {
                           color: tr.realizedPnl >= 0 ? '#22c55e' : '#f23645',
                         }}
                       >
-                        {tr.realizedPnl >= 0 ? '+' : ''}{trCurrSym}{tr.realizedPnl.toFixed(2)} ({tr.realizedPnlPercent.toFixed(2)}%)
+                        {(Number.isFinite(tr.realizedPnl) ? tr.realizedPnl : 0) >= 0 ? '+' : ''}{trCurrSym}{(Number.isFinite(tr.realizedPnl) ? tr.realizedPnl : 0).toFixed(2)} ({(Number.isFinite(tr.realizedPnlPercent) ? tr.realizedPnlPercent : 0).toFixed(2)}%)
                       </td>
                       <td style={{ padding: '7px 12px' }}>
                         <span
@@ -1437,12 +2052,25 @@ export const BottomTradingPanel: React.FC = () => {
                 <label style={{ fontSize: '11px', color: colors.textSecondary }}>Quantity ({selectedSymbol}):</label>
                 <div style={{ display: 'flex', gap: '6px' }}>
                   <input
-                    type="number"
-                    step="0.001"
-                    min="0.001"
+                    type="text"
+                    inputMode="decimal"
                     data-testid="bottom-form-qty-input"
-                    value={qty}
-                    onChange={(e) => setQty(Math.max(0.0001, parseFloat(e.target.value) || 0))}
+                    value={qtyInputText}
+                    onChange={(e) => {
+                      const raw = e.target.value.replace(/[^0-9.]/g, '');
+                      if ((raw.match(/\./g) || []).length > 1) return;
+                      setQtyInputText(raw);
+                      const parsed = parseFloat(raw);
+                      if (Number.isFinite(parsed) && parsed > 0) {
+                        setQty(parsed);
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = parseFloat(qtyInputText);
+                      const valid = Number.isFinite(parsed) && parsed > 0 ? parsed : 0.1;
+                      setQty(valid);
+                      setQtyInputText(String(valid));
+                    }}
                     style={{
                       width: '100px',
                       padding: '4px 8px',
@@ -1458,7 +2086,10 @@ export const BottomTradingPanel: React.FC = () => {
                       <button
                         key={amt}
                         type="button"
-                        onClick={() => setQty(amt)}
+                        onClick={() => {
+                          setQty(amt);
+                          setQtyInputText(String(amt));
+                        }}
                         style={{
                           padding: '3px 6px',
                           background: qty === amt ? '#2962ff' : colors.cardBg,
@@ -1775,6 +2406,15 @@ export const BottomTradingPanel: React.FC = () => {
           </div>
         </div>
       )}
+      </>
+      )}
+        </div>
+      )}
+
+      {fixedDockBar}
+      <PanelErrorBoundary panelName="Trading Broker Login" variant="modal">
+        <TradingBrokerLoginModal />
+      </PanelErrorBoundary>
     </div>
   );
 };

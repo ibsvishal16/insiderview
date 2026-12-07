@@ -1,0 +1,224 @@
+/**
+ * Shared contracts across Insiderview's 3-Tier Local Storage Architecture:
+ *  1. In-Memory Hot Cache (O(1) Circular Ring-Buffers + LRU Series Map)
+ *  2. SQLite WAL App-State Store (node:sqlite — watchlists, layouts, drawings, alerts, settings, orders)
+ *  3. DuckDB + ZSTD Apache Parquet Market-Data Engine (@duckdb/node-api — Candles, Time & Sales, Large Orders)
+ */
+
+export interface StoredCandle {
+  instrumentId: string;
+  symbol: string;
+  provider: string;
+  productType: string;
+  timeframe: string;
+  openTimeMs: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  buyVolume?: number;
+  sellVolume?: number;
+  tradeCount?: number;
+  isComplete: boolean;
+  source: string;
+  updatedAtMs: number;
+}
+
+export interface TimeSalesTick {
+  tradeId: string;
+  instrumentId: string;
+  symbol: string;
+  provider: string;
+  timestampMs: number;
+  price: number;
+  qty: number;
+  quoteValue: number;
+  side: 'BUY' | 'SELL';
+  isBuyerMaker?: boolean;
+}
+
+export type LargeOrderType = 'WHALE_TRADE' | 'ICEBERG' | 'LIQUIDITY_WALL';
+
+export interface LargeOrderEvent {
+  eventId: string;
+  instrumentId: string;
+  symbol: string;
+  provider: string;
+  timestampMs: number;
+  price: number;
+  qty: number;
+  notionalValue: number;
+  side: 'BUY' | 'SELL';
+  eventType: LargeOrderType;
+  thresholdUsed: number;
+}
+
+export interface QuoteSnapshot {
+  instrumentId: string;
+  symbol: string;
+  lastPrice: number;
+  bid?: number;
+  ask?: number;
+  changeAbs: number;
+  changePercent: number;
+  volume24h: number;
+  updatedAtMs: number;
+}
+
+export interface StoredWatchlist {
+  id: string;
+  name: string;
+  symbols: string[];
+  sortOrder: number;
+  updatedAtMs: number;
+}
+
+export interface StoredPriceAlert {
+  id: string;
+  instrumentId: string;
+  symbol: string;
+  condition: 'CROSS_ABOVE' | 'CROSS_BELOW' | 'GREATER_EQUAL' | 'LESS_EQUAL';
+  targetPrice: number;
+  status: 'ACTIVE' | 'TRIGGERED' | 'CANCELLED';
+  note: string | null;
+  triggeredPrice: number | null;
+  createdAtMs: number;
+  triggeredAtMs: number | null;
+  updatedAtMs: number;
+}
+
+export interface StoredPaperOrder {
+  id: string;
+  instrumentId: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  orderType: 'MARKET' | 'LIMIT' | 'STOP';
+  qty: number;
+  price: number;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  status: 'PENDING' | 'OPEN' | 'FILLED' | 'CANCELLED' | 'REJECTED';
+  fillPrice: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface StoredPaperPosition {
+  id: string;
+  instrumentId: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  qty: number;
+  entryPrice: number;
+  currentPrice: number;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  realizedPnl: number;
+  status: 'OPEN' | 'CLOSED';
+  openedAtMs: number;
+  closedAtMs: number | null;
+  updatedAtMs: number;
+}
+
+export interface CandleQueryFilter {
+  instrumentId: string;
+  symbol?: string;
+  timeframe: string;
+  limit?: number;
+  startTimeMs?: number;
+  endTimeMs?: number;
+}
+
+export interface TimeSalesQueryFilter {
+  instrumentId: string;
+  limit?: number;
+  startTimeMs?: number;
+  endTimeMs?: number;
+  side?: 'BUY' | 'SELL';
+  minQty?: number;
+  minQuoteValue?: number;
+}
+
+export interface LargeOrderQueryFilter {
+  instrumentId?: string;
+  limit?: number;
+  startTimeMs?: number;
+  endTimeMs?: number;
+  side?: 'BUY' | 'SELL';
+  minNotionalValue?: number;
+  eventType?: LargeOrderType;
+}
+
+export interface StoredCatalogInstrument {
+  id: string;
+  symbol: string;
+  displayName: string;
+  assetCategory: 'FOREX' | 'CRYPTO' | 'STOCK' | 'INDEX' | 'OPTIONS';
+  baseCurrency: string;
+  quoteCurrency: string;
+  dataProvider: string;
+  productType: 'SPOT' | 'FUTURES' | 'FOREX' | 'STOCK' | 'INDEX' | 'OPTIONS';
+  providerSymbol: string;
+  providerPair: string;
+  marginCurrency: string | null;
+  pipSize: number;
+  pricePrecision: number;
+  quantityPrecision: number;
+  isActive: boolean;
+  feedStatus: string;
+  lastDiscoveredAt: string | null;
+}
+
+export interface StorageDiskSizeSummary {
+  totalBytes: number;
+  sqliteBytes: number;
+  duckdbBytes: number;
+  parquetBytes: number;
+  parquetFilesCount: number;
+  updatedAtMs: number;
+}
+
+export interface StorageTelemetry {
+  sqlite: {
+    connected: boolean;
+    path: string;
+    journalMode: string;
+    foreignKeys: boolean;
+    sizeBytes: number;
+    walSizeBytes: number;
+    watchlistCount: number;
+    activeAlertCount: number;
+    openPositionCount: number;
+    instrumentCount: number;
+  };
+  duckdb: {
+    connected: boolean;
+    dbPath: string;
+    parquetRootDir: string;
+    dbSizeBytes: number;
+    walSizeBytes: number;
+    candleRows: number;
+    timeSalesRows: number;
+    largeOrderRows: number;
+    parquetFilesCount: number;
+    parquetTotalBytes: number;
+  };
+  hotCache: {
+    candleSeriesCount: number;
+    totalCachedCandles: number;
+    timeSalesStreamsCount: number;
+    totalCachedTicks: number;
+    largeOrderStreamsCount: number;
+    totalCachedLargeOrders: number;
+    quotesCount: number;
+    cacheHits: number;
+    cacheMisses: number;
+  };
+  writeBuffer: {
+    pendingCandles: number;
+    pendingTicks: number;
+    pendingLargeOrders: number;
+    flushesCompleted: number;
+  };
+}

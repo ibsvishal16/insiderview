@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { IndicatorsModal } from '../components/chart/IndicatorsModal';
 import { RightMarketDock } from '../components/layout/RightMarketDock';
+import { TopToolbar } from '../components/layout/TopToolbar';
 import { useAppStore } from '../store/useAppStore';
 
 describe('Indicators, metrics, and strategies Modal', () => {
@@ -109,8 +110,8 @@ describe('Indicators, metrics, and strategies Modal', () => {
     expect(useAppStore.getState().isIndicatorsModalOpen).toBe(false);
   });
 
-  it('opens modal from RightMarketDock Indicators button', () => {
-    render(<RightMarketDock />);
+  it('opens modal from TopToolbar Indicators button and is removed from RightMarketDock rail', () => {
+    render(<TopToolbar />);
 
     const btn = screen.getByTestId('header-indicators-btn');
     expect(btn).toBeInTheDocument();
@@ -119,9 +120,10 @@ describe('Indicators, metrics, and strategies Modal', () => {
     expect(useAppStore.getState().isIndicatorsModalOpen).toBe(true);
   });
 
-  it('verifies indicators tab is removed from RightMarketDock tab bar', () => {
+  it('verifies indicators tab and button are removed from RightMarketDock', () => {
     render(<RightMarketDock />);
     expect(screen.queryByTestId('right-dock-tab-indicators')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('header-indicators-btn')).not.toBeInTheDocument();
   });
 
   it('renders Favorites tab and star buttons next to every indicator/profile', () => {

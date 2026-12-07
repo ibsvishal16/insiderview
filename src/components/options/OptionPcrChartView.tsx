@@ -24,7 +24,7 @@ const formatStrikeLabel = (strike: number): string => {
  * Put/Call Ratio curve with 1.00 neutral threshold, ATM & Max Pain markers,
  * Call vs Put bias bars, and support/resistance top-strike chips.
  */
-export const OptionPcrChartView: React.FC<OptionPcrChartViewProps> = ({
+export const OptionPcrChartView: React.FC<OptionPcrChartViewProps> = React.memo(({
   data,
   strikes,
   strikeRange,
@@ -62,17 +62,21 @@ export const OptionPcrChartView: React.FC<OptionPcrChartViewProps> = ({
     let abovePutOi = 0;
     const spot = data?.spotPrice || 0;
 
+    const atmRow = strikes.find((s) => s.isAtm);
+    const effectiveSpot = spot > 0 ? spot : atmRow?.strike || 0;
     for (const s of strikes) {
-      totalCallOi += s.call.oi || 0;
-      totalPutOi += s.put.oi || 0;
-      totalCallVol += s.call.volume || 0;
-      totalPutVol += s.put.volume || 0;
-      if (!spot || s.strike <= spot) {
-        belowCallOi += s.call.oi || 0;
-        belowPutOi += s.put.oi || 0;
-      } else {
-        aboveCallOi += s.call.oi || 0;
-        abovePutOi += s.put.oi || 0;
+      const cOi = Number.isFinite(s.call.oi) ? s.call.oi : 0;
+      const pOi = Number.isFinite(s.put.oi) ? s.put.oi : 0;
+      totalCallOi += cOi;
+      totalPutOi += pOi;
+      totalCallVol += Number.isFinite(s.call.volume) ? s.call.volume : 0;
+      totalPutVol += Number.isFinite(s.put.volume) ? s.put.volume : 0;
+      if (effectiveSpot > 0 && s.strike <= effectiveSpot) {
+        belowCallOi += cOi;
+        belowPutOi += pOi;
+      } else if (effectiveSpot > 0) {
+        aboveCallOi += cOi;
+        abovePutOi += pOi;
       }
     }
 
@@ -86,8 +90,9 @@ export const OptionPcrChartView: React.FC<OptionPcrChartViewProps> = ({
     const overallVolPcr = totalCallVol > 0 ? totalPutVol / totalCallVol : 0;
     const supportPcr = belowCallOi > 0 ? belowPutOi / belowCallOi : 0;
     const resistancePcr = aboveCallOi > 0 ? abovePutOi / aboveCallOi : 0;
-    const atmRow = strikes.find((s) => s.isAtm);
-    const atmPcr = atmRow && atmRow.call.oi > 0 ? atmRow.put.oi / atmRow.call.oi : overallOiPcr;
+    const atmCallOi = atmRow && Number.isFinite(atmRow.call.oi) ? atmRow.call.oi : 0;
+    const atmPutOi = atmRow && Number.isFinite(atmRow.put.oi) ? atmRow.put.oi : 0;
+    const atmPcr = atmCallOi > 0 ? atmPutOi / atmCallOi : overallOiPcr;
 
     const sentiment =
       overallOiPcr >= 1.2
@@ -160,8 +165,11 @@ export const OptionPcrChartView: React.FC<OptionPcrChartViewProps> = ({
   };
 
   const neutralY = yForRatio(1.0);
-  const atmIdx = points.findIndex((p) => p.row.isAtm);
-  const maxPainIdx = points.findIndex((p) => p.row.strike === data?.maxPainStrike);
+  const atmIdx = useMemo(() => points.findIndex((p) => p.row.isAtm), [points]);
+  const maxPainIdx = useMemo(
+    () => points.findIndex((p) => p.row.strike === data?.maxPainStrike),
+    [points, data?.maxPainStrike],
+  );
   const hoveredPoint = hoveredStrike !== null ? points.find((p) => p.row.strike === hoveredStrike) : null;
 
   const linePath = useMemo(() => {
@@ -488,6 +496,13 @@ export const OptionPcrChartView: React.FC<OptionPcrChartViewProps> = ({
                   onClick={() => onSelectStrike(pt.row)}
                 >
                   <rect
+                    x={xCenter - slotW / 2}
+                    y={margin.top}
+                    width={slotW}
+                    height={plotH}
+                    fill="transparent"
+                  />
+                  <rect
                     x={xCenter - barW / 2}
                     y={barY}
                     width={barW}
@@ -657,4 +672,4 @@ export const OptionPcrChartView: React.FC<OptionPcrChartViewProps> = ({
       </div>
     </div>
   );
-};
+});

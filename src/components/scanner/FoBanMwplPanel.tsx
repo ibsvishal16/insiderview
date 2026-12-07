@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -17,6 +17,7 @@ import type {
   FoBanViewFilter,
 } from '../../types/market';
 import type { StrikePickerBias } from './smart-strike-engine';
+import { openNseSpotChart } from './nse-chart-helper';
 
 export interface FoBanMwplPanelProps {
   onPickStrikesForSymbol?: (symbol: string, bias: StrikePickerBias) => void;
@@ -51,20 +52,27 @@ function getStatusBadgeMeta(item: FoBanMwplItem): { label: string; color: string
   }
 }
 
-export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
+export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = React.memo(({
   onPickStrikesForSymbol,
 }) => {
   const appTheme = useAppStore((s) => s.appTheme);
-  const instruments = useAppStore((s) => s.instruments);
-  const addChartTab = useAppStore((s) => s.addChartTab);
-  const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const { viewFilter, sortBy } = useAppStore((s) => s.scannerPreferences.foBan);
   const updateScannerPreferences = useAppStore((s) => s.updateScannerPreferences);
   const isDark = appTheme !== 'light';
 
   const [data, setData] = useState<FoBanMwplResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const reqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const colors = useMemo(
     () => ({
@@ -81,16 +89,24 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
 
   const loadData = useCallback(
     async (vf: FoBanViewFilter, sb: FoBanSortBy, forceRefresh = false) => {
+      const reqId = ++reqIdRef.current;
       setIsLoading(true);
+      setFetchError(null);
       try {
         const res = await backendClient.fetchFoBanMwpl({
           viewFilter: vf,
           sortBy: sb,
           refresh: forceRefresh,
         });
+        if (!isMountedRef.current || reqId !== reqIdRef.current) return;
         setData(res);
+      } catch (err) {
+        if (!isMountedRef.current || reqId !== reqIdRef.current) return;
+        setFetchError(err instanceof Error ? err.message : 'Unable to load F&O Ban & MWPL scan.');
       } finally {
-        setIsLoading(false);
+        if (isMountedRef.current && reqId === reqIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [],
@@ -105,28 +121,15 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
     const q = searchQuery.trim().toUpperCase();
     if (!q) return items;
     return items.filter(
-      (it) => it.symbol.includes(q) || it.scripName.toUpperCase().includes(q),
+      (it) =>
+        (it.symbol || '').toUpperCase().includes(q) ||
+        (it.scripName || '').toUpperCase().includes(q),
     );
   }, [data?.items, searchQuery]);
 
-  const openStockChart = (item: FoBanMwplItem) => {
-    const clean = item.symbol.trim().toUpperCase();
-    const matched = instruments.find(
-      (i) =>
-        (i.dataProvider || '').toUpperCase() === 'FYERS' &&
-        (i.symbol.toUpperCase() === clean || i.baseCurrency?.toUpperCase() === clean),
-    );
-    const instId = matched?.id || `FYERS:EQUITY:${clean}`;
-    addChartTab({
-      symbol: matched?.symbol || clean,
-      instrumentId: instId,
-      title: `${clean} · 1D`,
-      timeframe: '1D',
-      chartType: 'candlestick',
-      exchange: 'FYERS',
-    });
-    setActiveWorkspace('chart');
-  };
+  const openStockChart = useCallback((item: FoBanMwplItem) => {
+    openNseSpotChart(item.symbol, { timeframe: '1D' });
+  }, []);
 
   const summary = data?.summary;
   const bannedList = data?.bannedSymbols ?? [];
@@ -304,7 +307,7 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
             gap: 12,
           }}
         >
-        {data?.statusReason && (
+        {(fetchError || data?.statusReason) && (
           <div
             style={{
               padding: '8px 12px',
@@ -315,7 +318,7 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
               fontSize: 11.5,
             }}
           >
-            {data.statusReason}
+            {fetchError || data?.statusReason}
           </div>
         )}
 
@@ -433,7 +436,7 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
             </span>
             <span style={{ fontSize: 16, fontWeight: 700, color: colors.text }}>
               {summary?.topSpurtSymbol
-                ? `${summary.topSpurtSymbol} (+${summary.topSpurtPct.toFixed(1)}%)`
+                ? `${summary.topSpurtSymbol} (${Number.isFinite(summary.topSpurtPct) ? `${summary.topSpurtPct > 0 ? '+' : ''}${summary.topSpurtPct.toFixed(1)}%` : '0.0%'})`
                 : '--'}
             </span>
             <span style={{ fontSize: 10, color: colors.subText }}>
@@ -485,7 +488,11 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
                 ) : (
                   filteredItems.map((row) => {
                     const meta = getStatusBadgeMeta(row);
-                    const pctWidth = Math.min(100, Math.max(2, row.mwplPct));
+                    const safeMwplPct = Number.isFinite(row.mwplPct) ? row.mwplPct : 0;
+                    const pctWidth = Math.min(100, Math.max(2, safeMwplPct));
+                    const hasSpurt = typeof row.liveOiSpurtPct === 'number' && Number.isFinite(row.liveOiSpurtPct);
+                    const spurtVal = hasSpurt ? (row.liveOiSpurtPct as number) : null;
+                    const hasOiLimit = Number.isFinite(row.mwplLimit) && row.mwplLimit > 0 && Number.isFinite(row.futEqOi);
                     return (
                       <tr
                         key={row.symbol}
@@ -536,12 +543,12 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
                               />
                             </div>
                             <span style={{ fontWeight: 700, color: meta.color }}>
-                              {row.mwplPct > 0 ? `${row.mwplPct.toFixed(2)}%` : '--'}
+                              {safeMwplPct > 0 ? `${safeMwplPct.toFixed(2)}%` : '--'}
                             </span>
                           </div>
                         </td>
                         <td style={{ padding: '8px 8px', color: colors.subText, fontSize: 11 }}>
-                          {row.mwplLimit > 0
+                          {hasOiLimit
                             ? `${(row.futEqOi / 1e6).toFixed(2)}M / ${(row.mwplLimit / 1e6).toFixed(2)}M`
                             : '--'}
                         </td>
@@ -550,15 +557,15 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
                             padding: '8px 8px',
                             fontWeight: 700,
                             color:
-                              row.liveOiSpurtPct !== null
-                                ? row.liveOiSpurtPct >= 0
+                              spurtVal !== null
+                                ? spurtVal >= 0
                                   ? '#2962FF'
                                   : '#F23645'
                                 : colors.subText,
                           }}
                         >
-                          {row.liveOiSpurtPct !== null
-                            ? `${row.liveOiSpurtPct > 0 ? '+' : ''}${row.liveOiSpurtPct.toFixed(2)}%`
+                          {spurtVal !== null
+                            ? `${spurtVal > 0 ? '+' : ''}${spurtVal.toFixed(2)}%`
                             : '--'}
                         </td>
                         <td
@@ -634,7 +641,12 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
                                 <button
                                   type="button"
                                   data-testid={`fban-strikes-${row.symbol}`}
-                                  onClick={() => onPickStrikesForSymbol(row.symbol, 'BULLISH_BUY')}
+                                  onClick={() =>
+                                    onPickStrikesForSymbol(
+                                      row.symbol,
+                                      spurtVal !== null && spurtVal < 0 ? 'BEARISH_BUY' : 'BULLISH_BUY',
+                                    )
+                                  }
                                   style={{
                                     display: 'inline-flex',
                                     alignItems: 'center',
@@ -668,4 +680,4 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = ({
       </div>
     </div>
   );
-};
+});

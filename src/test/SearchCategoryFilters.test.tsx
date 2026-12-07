@@ -19,13 +19,13 @@ import { TopToolbar } from '../components/layout/TopToolbar';
 
 const TEST_INSTRUMENTS: Instrument[] = [
   {
-    id: 'COINDCX:SPOT:BTCUSDT',
+    id: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether Spot',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     pipSize: 0.01,
     pricePrecision: 2,
@@ -33,13 +33,13 @@ const TEST_INSTRUMENTS: Instrument[] = [
     feedStatus: 'CONNECTED',
   },
   {
-    id: 'COINDCX:FUTURES:ETHUSDT',
+    id: 'BINANCE:FUTURES:ETHUSDT',
     symbol: 'ETHUSDT',
     displayName: 'Ethereum / Tether Futures',
     assetCategory: 'CRYPTO',
     baseCurrency: 'ETH',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'FUTURES',
     pipSize: 0.01,
     pricePrecision: 2,
@@ -136,9 +136,9 @@ describe('Search Category Filter Requirements', () => {
   beforeEach(() => {
     useAppStore.setState({
       instruments: TEST_INSTRUMENTS,
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
       selectedSymbol: 'BTCUSDT',
-      selectedExchange: 'COINDCX',
+      selectedExchange: 'BINANCE',
       categoryFilter: 'ALL',
       activeTimeframe: '15m',
       isHeaderSearchOpen: false,
@@ -146,13 +146,14 @@ describe('Search Category Filter Requirements', () => {
   });
 
   describe('Tab Definitions by Exchange', () => {
-    it('under CoinDCX, removes Forex and Crypto boxes and provides All, Spot, Futures', () => {
-      const tabs = getCategoryTabsForExchange('COINDCX');
+    it('under Binance, provides All and Spot without Futures, Forex, or Crypto boxes (Spot-only scope)', () => {
+      const tabs = getCategoryTabsForExchange('BINANCE');
       const tabIds = tabs.map((t) => t.id);
-      expect(tabIds).toEqual(['ALL', 'SPOT', 'FUTURES']);
-      expect(tabs.map((t) => t.label)).toEqual(['All', 'Spot', 'Futures']);
+      expect(tabIds).toEqual(['ALL', 'SPOT']);
+      expect(tabs.map((t) => t.label)).toEqual(['All', 'Spot']);
 
-      // Forex and Crypto must be absent
+      // Futures, Forex, and Crypto must be absent
+      expect(tabIds).not.toContain('FUTURES');
       expect(tabIds).not.toContain('FOREX');
       expect(tabIds).not.toContain('CRYPTO');
     });
@@ -180,17 +181,17 @@ describe('Search Category Filter Requirements', () => {
   });
 
   describe('Store Exchange Switching and Category Sanitization', () => {
-    it('auto-resets categoryFilter to ALL when switching from FOREX to COINDCX', () => {
+    it('auto-resets categoryFilter to ALL when switching from FOREX to BINANCE', () => {
       useAppStore.setState({ selectedExchange: 'EXNESS_API', categoryFilter: 'FOREX' });
       expect(useAppStore.getState().categoryFilter).toBe('FOREX');
 
-      useAppStore.getState().setSelectedExchange('COINDCX');
-      expect(useAppStore.getState().selectedExchange).toBe('COINDCX');
+      useAppStore.getState().setSelectedExchange('BINANCE');
+      expect(useAppStore.getState().selectedExchange).toBe('BINANCE');
       expect(useAppStore.getState().categoryFilter).toBe('ALL');
     });
 
     it('auto-resets categoryFilter to ALL when switching from SPOT to EXNESS_API', () => {
-      useAppStore.setState({ selectedExchange: 'COINDCX', categoryFilter: 'SPOT' });
+      useAppStore.setState({ selectedExchange: 'BINANCE', categoryFilter: 'SPOT' });
       expect(useAppStore.getState().categoryFilter).toBe('SPOT');
 
       useAppStore.getState().setSelectedExchange('EXNESS_API');
@@ -199,7 +200,7 @@ describe('Search Category Filter Requirements', () => {
     });
 
     it('preserves ALL when switching between exchanges', () => {
-      useAppStore.setState({ selectedExchange: 'COINDCX', categoryFilter: 'ALL' });
+      useAppStore.setState({ selectedExchange: 'BINANCE', categoryFilter: 'ALL' });
       useAppStore.getState().setSelectedExchange('EXNESS_API');
       expect(useAppStore.getState().categoryFilter).toBe('ALL');
     });
@@ -258,21 +259,21 @@ describe('Search Category Filter Requirements', () => {
   });
 
   describe('TopToolbar Popover Rendering Integration', () => {
-    it('renders only All, Spot, Futures when CoinDCX is selected and hides Forex and Crypto', () => {
+    it('renders only All and Spot when Binance is selected and hides Futures, Forex, and Crypto', () => {
       render(<TopToolbar />);
 
       // Open symbol search dropdown
       fireEvent.click(screen.getByTestId('active-symbol-pill'));
 
-      // Ensure CoinDCX is selected
-      fireEvent.click(screen.getByTestId('exchange-pill-coindcx'));
+      // Ensure Binance is selected
+      fireEvent.click(screen.getByTestId('exchange-pill-binance'));
 
-      // Expected tabs under CoinDCX
+      // Expected tabs under Binance
       expect(screen.getByTestId('category-tab-all')).toBeInTheDocument();
       expect(screen.getByTestId('category-tab-spot')).toBeInTheDocument();
-      expect(screen.getByTestId('category-tab-futures')).toBeInTheDocument();
 
-      // Forex and Crypto must NOT exist in the DOM
+      // Futures, Forex and Crypto must NOT exist in the DOM
+      expect(screen.queryByTestId('category-tab-futures')).not.toBeInTheDocument();
       expect(screen.queryByTestId('category-tab-forex')).not.toBeInTheDocument();
       expect(screen.queryByTestId('category-tab-crypto')).not.toBeInTheDocument();
     });

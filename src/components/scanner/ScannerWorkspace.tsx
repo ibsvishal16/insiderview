@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo } from 'react';
 import {
   Activity,
   Ban,
@@ -10,7 +10,6 @@ import {
   PackageCheck,
   Shield,
   TrendingUp,
-  Zap,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
@@ -25,7 +24,6 @@ import { OptionWallScannerPanel } from './OptionWallScannerPanel';
 import { SectorRotationPanel } from './SectorRotationPanel';
 import { SmartStrikePicker } from './SmartStrikePicker';
 import { StrategyPayoffPanel } from './StrategyPayoffPanel';
-import { OrderflowScannerPanel } from './OrderflowScannerPanel';
 import type { StrikePickerBias } from './smart-strike-engine';
 
 interface BannerTickerDef {
@@ -82,7 +80,7 @@ const SCANNER_TOP_BANNER_TICKERS: readonly BannerTickerDef[] = [
     accent: '#F7931A',
     glyph: '₿',
     currencyPrefix: '$',
-    candidateIds: ['BINANCE:SPOT:BTCUSD', 'EXNESS:FOREX:BTCUSD', 'BINANCE:SPOT:BTCUSDT', 'BINANCE:FUTURES:BTCUSDT', 'crypto-btcusdt'],
+    candidateIds: ['BINANCE_SPOT:BTCUSDT', 'BINANCE:SPOT:BTCUSDT', 'BINANCE:SPOT:BTCUSD', 'EXNESS:FOREX:BTCUSD', 'crypto-btcusdt'],
     candidateSymbols: ['BTCUSD', 'BTCUSDT'],
   },
   {
@@ -93,7 +91,7 @@ const SCANNER_TOP_BANNER_TICKERS: readonly BannerTickerDef[] = [
     accent: '#627EEA',
     glyph: 'Ξ',
     currencyPrefix: '$',
-    candidateIds: ['BINANCE:SPOT:ETHUSD', 'EXNESS:FOREX:ETHUSD', 'BINANCE:SPOT:ETHUSDT', 'BINANCE:FUTURES:ETHUSDT', 'crypto-ethusdt'],
+    candidateIds: ['BINANCE_SPOT:ETHUSDT', 'BINANCE:SPOT:ETHUSDT', 'BINANCE:SPOT:ETHUSD', 'EXNESS:FOREX:ETHUSD', 'crypto-ethusdt'],
     candidateSymbols: ['ETHUSD', 'ETHUSDT'],
   },
   {
@@ -124,31 +122,6 @@ function resolveBannerInstrument(
   return null;
 }
 
-function resolveBannerSnapshot(
-  def: BannerTickerDef,
-  matchedInst: Instrument | null,
-  tickerSnapshots: Record<string, InstrumentTickerSnapshot>,
-): InstrumentTickerSnapshot | undefined {
-  const lookupKeys: string[] = [];
-  if (matchedInst) {
-    lookupKeys.push(matchedInst.id, matchedInst.symbol);
-  }
-  lookupKeys.push(...def.candidateIds, ...def.candidateSymbols);
-
-  for (const key of lookupKeys) {
-    if (tickerSnapshots[key]) {
-      return tickerSnapshots[key];
-    }
-  }
-  const upperSet = new Set(lookupKeys.map((k) => k.toUpperCase()));
-  for (const [k, snap] of Object.entries(tickerSnapshots)) {
-    if (upperSet.has(k.toUpperCase())) {
-      return snap;
-    }
-  }
-  return undefined;
-}
-
 function formatBannerPrice(
   value: number | undefined,
   precision: number,
@@ -162,33 +135,207 @@ function formatBannerPrice(
   return `${prefix}${formatted}`;
 }
 
+const BANNER_LIVE_QUOTE_KEYS: Readonly<Record<string, string>> = {
+  nifty50: 'NIFTY50',
+  banknifty: 'BANKNIFTY',
+  indiavix: 'INDIAVIX',
+  btcusd: 'BTCUSDT',
+  ethusd: 'ETHUSDT',
+  eurusd: 'EURUSD',
+};
+
+interface ScannerBannerCardProps {
+  def: BannerTickerDef;
+  matchedInst: Instrument | null;
+  onOpen: (def: BannerTickerDef, matchedInst: Instrument | null) => void;
+}
+
+const ScannerBannerCard: React.FC<ScannerBannerCardProps> = React.memo(({ def, matchedInst, onOpen }) => {
+  const lookupKeys = useMemo(() => {
+    const keys: string[] = [];
+    if (matchedInst) {
+      keys.push(matchedInst.id, matchedInst.symbol);
+    }
+    keys.push(...def.candidateIds, ...def.candidateSymbols);
+    return Array.from(new Set(keys));
+  }, [def, matchedInst]);
+
+  const snap = useAppStore((s) => {
+    const map = s.tickerSnapshots;
+    for (const k of lookupKeys) {
+      if (map[k]) return map[k];
+    }
+    return undefined;
+  });
+
+  const price = snap?.lastPrice;
+  const pct = snap?.changePercent;
+  const hasPct = pct !== undefined && Number.isFinite(pct);
+  const isUp = hasPct ? pct >= 0 : true;
+  const pctColor = hasPct ? (isUp ? '#089981' : '#F23645') : 'var(--text-secondary, #848E9C)';
+  const pctBg = hasPct
+    ? isUp
+      ? 'rgba(8, 153, 129, 0.14)'
+      : 'rgba(242, 54, 69, 0.14)'
+    : 'var(--bg-panel-elevated, rgba(128, 128, 128, 0.12))';
+
+  return (
+    <button
+      type="button"
+      data-testid={`scanner-banner-card-${def.id}`}
+      onClick={() => onOpen(def, matchedInst)}
+      title={`Open ${def.label} chart`}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '10px',
+        padding: '9px 12px',
+        borderRadius: '8px',
+        border: '1px solid var(--border-subtle, rgba(255, 255, 255, 0.09))',
+        background: 'var(--bg-panel-elevated, rgba(255, 255, 255, 0.03))',
+        cursor: 'pointer',
+        textAlign: 'left',
+        minWidth: 0,
+        transition: 'border-color 0.15s ease, transform 0.12s ease',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: '9px', minWidth: 0 }}>
+        <span
+          aria-hidden="true"
+          style={{
+            width: '28px',
+            height: '28px',
+            borderRadius: '7px',
+            background: `${def.accent}20`,
+            color: def.accent,
+            border: `1px solid ${def.accent}44`,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontSize: def.glyph.length > 1 ? '10px' : '13px',
+            fontWeight: 700,
+            flexShrink: 0,
+          }}
+        >
+          {def.glyph}
+        </span>
+        <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+          <span
+            style={{
+              fontSize: '12px',
+              fontWeight: 700,
+              color: 'var(--text-primary, #E1E3E6)',
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {def.label}
+          </span>
+          <span
+            style={{
+              fontSize: '10px',
+              fontWeight: 600,
+              color:
+                def.id === 'indiavix' && price !== undefined && Number.isFinite(price) && price > 0
+                  ? price >= 18
+                    ? '#F23645'
+                    : price < 13
+                      ? '#089981'
+                      : '#F59E0B'
+                  : 'var(--text-secondary, #848E9C)',
+              letterSpacing: '0.02em',
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {def.id === 'indiavix' && price !== undefined && Number.isFinite(price) && price > 0
+              ? `${price >= 18 ? 'HIGH' : price < 13 ? 'LOW' : 'NORMAL'} · ±${(price / 15.8745).toFixed(2)}%/D`
+              : def.tag}
+          </span>
+        </div>
+      </div>
+
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'flex-end',
+          gap: '2px',
+          flexShrink: 0,
+        }}
+      >
+        <span
+          data-testid={`scanner-banner-price-${def.id}`}
+          style={{
+            fontSize: '13px',
+            fontWeight: 700,
+            fontVariantNumeric: 'tabular-nums',
+            color: 'var(--text-primary, #E1E3E6)',
+          }}
+        >
+          {formatBannerPrice(price, def.precision, def.currencyPrefix)}
+        </span>
+        <span
+          data-testid={`scanner-banner-pct-${def.id}`}
+          style={{
+            fontSize: '10px',
+            fontWeight: 700,
+            fontVariantNumeric: 'tabular-nums',
+            padding: '1px 6px',
+            borderRadius: '4px',
+            background: pctBg,
+            color: pctColor,
+          }}
+        >
+          {hasPct ? `${isUp ? '+' : ''}${pct.toFixed(2)}%` : '--'}
+        </span>
+      </div>
+    </button>
+  );
+});
+
 export const ScannerWorkspace: React.FC = () => {
   const instruments = useAppStore((s) => s.instruments);
-  const tickerSnapshots = useAppStore((s) => s.tickerSnapshots);
   const appTheme = useAppStore((s) => s.appTheme);
   const isDark = appTheme !== 'light';
   const activeTool = useAppStore((s) => s.scannerPreferences.activeTool);
   const updateScannerPreferences = useAppStore((s) => s.updateScannerPreferences);
 
-  const launchSmartStrikePicker = (
-    targetMarket: 'NSE' | 'CRYPTO',
-    symbol: string,
-    bias: StrikePickerBias,
-  ) => {
-    const clean = symbol.trim().toUpperCase().replace(/[^A-Z0-9&-]/g, '');
-    const mapped =
-      clean === 'NIFTY50' ? 'NIFTY' : clean === 'NIFTYBANK' ? 'BANKNIFTY' : clean;
-    if (!mapped) return;
-    updateScannerPreferences({
-      activeTool: 'smart-strike-picker',
-      strikePicker: {
-        market: targetMarket,
-        underlying: mapped,
-        selectedExpiry: '',
-        bias,
-      },
-    });
-  };
+  const launchSmartStrikePicker = useCallback(
+    (targetMarket: 'NSE' | 'CRYPTO', symbol: string, bias: StrikePickerBias) => {
+      const clean = symbol.trim().toUpperCase().replace(/[^A-Z0-9&-]/g, '');
+      const mapped =
+        clean === 'NIFTY50' ? 'NIFTY' : clean === 'NIFTYBANK' ? 'BANKNIFTY' : clean;
+      if (!mapped) return;
+      updateScannerPreferences({
+        activeTool: 'smart-strike-picker',
+        strikePicker: {
+          market: targetMarket,
+          underlying: mapped,
+          selectedExpiry: '',
+          bias,
+        },
+      });
+    },
+    [updateScannerPreferences],
+  );
+
+  const handlePickNseStrikes = useCallback(
+    (sym: string, bias: StrikePickerBias) => {
+      launchSmartStrikePicker('NSE', sym, bias);
+    },
+    [launchSmartStrikePicker],
+  );
+
+  const handlePickScriptStrikes = useCallback(
+    (mkt: 'NSE' | 'CRYPTO', sym: string, bias: StrikePickerBias) => {
+      launchSmartStrikePicker(mkt, sym, bias);
+    },
+    [launchSmartStrikePicker],
+  );
 
   const themeColors = useMemo(
     () => ({
@@ -200,12 +347,119 @@ export const ScannerWorkspace: React.FC = () => {
     [isDark],
   );
 
-  // Hydrate initial quotes from cached/historical candles and stream live updates for the 5 banner cards
+  // Real-time 2s live quotes polling via Electron Main (bypasses CSP, zero Python, genuine 24h/daily % change)
+  // with graceful candle/NSE fallback when running outside Electron IPC (e.g. unit tests)
   useEffect(() => {
     let isCancelled = false;
-    const lastFetchByBannerMs = new Map<string, number>();
+    let livePollInFlight = false;
+    let fallbackInFlight = false;
+    const lastLiveQuoteAtByBanner = new Map<string, number>();
 
-    const hydrateTicker = async (def: BannerTickerDef, forceLive: boolean) => {
+    const commitBannerSnapshot = (
+      def: BannerTickerDef,
+      matched: Instrument | null,
+      snap: InstrumentTickerSnapshot,
+    ) => {
+      const batch: Record<string, InstrumentTickerSnapshot> = {};
+      if (matched) {
+        batch[matched.id] = snap;
+        batch[matched.symbol] = snap;
+      }
+      for (const cid of def.candidateIds) {
+        batch[cid] = { ...snap, instrumentId: cid };
+      }
+      for (const csym of def.candidateSymbols) {
+        batch[csym] = snap;
+      }
+      useAppStore.getState().setBatchTickerSnapshots(batch);
+    };
+
+    let cachedInstrumentsRef: Instrument[] | null = null;
+    let resolvedBannerMap = new Map<string, Instrument | null>();
+    const bannerAliasMap = new Map<string, BannerTickerDef>();
+    for (const def of SCANNER_TOP_BANNER_TICKERS) {
+      for (const cid of def.candidateIds) bannerAliasMap.set(cid.toUpperCase(), def);
+      for (const csym of def.candidateSymbols) bannerAliasMap.set(csym.toUpperCase(), def);
+    }
+
+    const getResolvedBannerInstrument = (def: BannerTickerDef, list: Instrument[]): Instrument | null => {
+      if (cachedInstrumentsRef !== list) {
+        cachedInstrumentsRef = list;
+        resolvedBannerMap = new Map();
+        for (const d of SCANNER_TOP_BANNER_TICKERS) {
+          const inst = resolveBannerInstrument(d, list);
+          resolvedBannerMap.set(d.id, inst);
+          if (inst) {
+            bannerAliasMap.set(inst.id.toUpperCase(), d);
+            bannerAliasMap.set(inst.symbol.toUpperCase(), d);
+          }
+        }
+      }
+      return resolvedBannerMap.get(def.id) ?? null;
+    };
+
+    const pollMainLiveQuotes = async (): Promise<Set<string>> => {
+      const filled = new Set<string>();
+      if (isCancelled || livePollInFlight) return filled;
+      livePollInFlight = true;
+      try {
+        const quotes = await backendClient.fetchLiveQuotes([
+          'NIFTY50',
+          'BANKNIFTY',
+          'INDIAVIX',
+          'BTCUSDT',
+          'ETHUSDT',
+          'EURUSD',
+        ]);
+        if (isCancelled || !quotes || typeof quotes !== 'object') return filled;
+        const state = useAppStore.getState();
+        const batch: Record<string, InstrumentTickerSnapshot> = {};
+
+        for (const def of SCANNER_TOP_BANNER_TICKERS) {
+          const qKey = BANNER_LIVE_QUOTE_KEYS[def.id];
+          const q = qKey ? quotes[qKey] : undefined;
+          if (!q || !Number.isFinite(q.lastPrice) || q.lastPrice <= 0) continue;
+          const matched = getResolvedBannerInstrument(def, state.instruments);
+          const targetId = matched?.id ?? q.instrumentId ?? def.candidateIds[0];
+          const snap: InstrumentTickerSnapshot = {
+            instrumentId: targetId,
+            lastPrice: q.lastPrice,
+            changeAbs: Number.isFinite(q.changeAbs) ? q.changeAbs : 0,
+            changePercent: Number.isFinite(q.changePercent) ? q.changePercent : 0,
+            volume: Number.isFinite(q.volume) ? q.volume : 0,
+            isPartial: false,
+            updatedAtMs: q.updatedAtMs || Date.now(),
+          };
+          if (matched) {
+            batch[matched.id] = snap;
+            batch[matched.symbol] = snap;
+          }
+          for (const cid of def.candidateIds) {
+            batch[cid] = { ...snap, instrumentId: cid };
+          }
+          for (const csym of def.candidateSymbols) {
+            batch[csym] = snap;
+          }
+          filled.add(def.id);
+          lastLiveQuoteAtByBanner.set(def.id, Date.now());
+        }
+
+        if (Object.keys(batch).length > 0 && !isCancelled) {
+          useAppStore.getState().setBatchTickerSnapshots(batch);
+        }
+      } catch {
+        // Silent fallback to candle hydration below
+      } finally {
+        livePollInFlight = false;
+      }
+      return filled;
+    };
+
+    const hydrateTickerFallback = async (def: BannerTickerDef, forceLive: boolean) => {
+      // Never overwrite a fresh main-process live quote with stale candle bars
+      const lastLiveMs = lastLiveQuoteAtByBanner.get(def.id) ?? 0;
+      if (Date.now() - lastLiveMs < 15_000) return;
+
       const state = useAppStore.getState();
       const matched = resolveBannerInstrument(def, state.instruments);
       const targetId = matched?.id ?? def.candidateIds[0];
@@ -215,36 +469,25 @@ export const ScannerWorkspace: React.FC = () => {
         def.id === 'nifty50' ||
         def.id === 'banknifty' ||
         def.id === 'indiavix';
-      const isExness = matched?.dataProvider === 'EXNESS_API' || def.id === 'eurusd';
-      const nowMs = Date.now();
-      const minInterval = isFyers ? 60_000 : isExness ? 45_000 : 8_000;
-      if (forceLive && nowMs - (lastFetchByBannerMs.get(def.id) ?? 0) < minInterval) {
-        return;
-      }
-      lastFetchByBannerMs.set(def.id, nowMs);
 
-      const tryFetch = async (timeframe: '1D' | '1h', allowBackfill: boolean) =>
+      const tryFetch = async (timeframe: '1D' | '1h') =>
         backendClient.fetchCandles({
           instrumentId: targetId,
           symbol: targetSym,
           timeframe,
           limit: 2,
-          ...(allowBackfill ? {} : { autoBackfill: false }),
-          ...(forceLive && !isFyers ? { bypassCache: true, forceRefresh: true } : {}),
+          ...(forceLive ? { bypassCache: true, forceRefresh: true } : {}),
         });
 
       try {
-        let resp = await tryFetch('1h', !isFyers);
-        if ((!resp?.candles || resp.candles.length === 0) && isFyers && !forceLive) {
-          resp = await tryFetch('1h', true);
-        }
+        let resp = await tryFetch('1D');
         if (!resp?.candles || resp.candles.length === 0) {
-          resp = await tryFetch('1D', true);
+          resp = await tryFetch('1h');
         }
         if (isCancelled) return;
+        if (Date.now() - (lastLiveQuoteAtByBanner.get(def.id) ?? 0) < 15_000) return;
 
         if (!resp?.candles || resp.candles.length === 0) {
-          // Fallback for INDIA VIX from NSE allIndices (already cached via Sector Rotation endpoint)
           if (def.id === 'indiavix' && typeof backendClient.fetchSectorRotation === 'function') {
             try {
               const sr = await backendClient.fetchSectorRotation({ timeframe: '1D' });
@@ -252,7 +495,7 @@ export const ScannerWorkspace: React.FC = () => {
               if (!isCancelled && vix && Number.isFinite(vix.last) && vix.last > 0) {
                 const pct = Number.isFinite(vix.pct1d) ? vix.pct1d : 0;
                 const changeAbs = pct !== 0 ? vix.last - vix.last / (1 + pct / 100) : 0;
-                const snap: InstrumentTickerSnapshot = {
+                commitBannerSnapshot(def, matched, {
                   instrumentId: targetId,
                   lastPrice: vix.last,
                   changeAbs,
@@ -260,12 +503,6 @@ export const ScannerWorkspace: React.FC = () => {
                   volume: 0,
                   isPartial: false,
                   updatedAtMs: sr.updatedAtMs || Date.now(),
-                };
-                useAppStore.getState().setBatchTickerSnapshots({
-                  [targetId]: snap,
-                  [def.candidateIds[0]]: snap,
-                  [def.candidateSymbols[0]]: snap,
-                  ...(matched?.symbol ? { [matched.symbol]: snap } : {}),
                 });
               }
             } catch {
@@ -273,9 +510,7 @@ export const ScannerWorkspace: React.FC = () => {
             }
             return;
           }
-          // Fallback for NIFTY 50 / BANK NIFTY when FYERS historical candles aren't cached/connected:
-          // NSE public option chain exposes genuine spotPrice via existing IPC without FYERS login.
-          if (def.id === 'nifty50' || def.id === 'banknifty') {
+          if (isFyers && (def.id === 'nifty50' || def.id === 'banknifty')) {
             try {
               const chain = await backendClient.fetchOptionChain({
                 underlying: def.id === 'nifty50' ? 'NIFTY' : 'BANKNIFTY',
@@ -284,7 +519,7 @@ export const ScannerWorkspace: React.FC = () => {
               if (!isCancelled && chain && Number.isFinite(chain.spotPrice) && chain.spotPrice > 0) {
                 const pct = Number.isFinite(chain.spotChange24hPct) ? chain.spotChange24hPct : 0;
                 const changeAbs = pct !== 0 ? chain.spotPrice - chain.spotPrice / (1 + pct / 100) : 0;
-                const snap: InstrumentTickerSnapshot = {
+                commitBannerSnapshot(def, matched, {
                   instrumentId: targetId,
                   lastPrice: chain.spotPrice,
                   changeAbs,
@@ -292,12 +527,6 @@ export const ScannerWorkspace: React.FC = () => {
                   volume: 0,
                   isPartial: false,
                   updatedAtMs: chain.updatedAtMs || Date.now(),
-                };
-                useAppStore.getState().setBatchTickerSnapshots({
-                  [targetId]: snap,
-                  [def.candidateIds[0]]: snap,
-                  [def.candidateSymbols[0]]: snap,
-                  ...(matched?.symbol ? { [matched.symbol]: snap } : {}),
                 });
               }
             } catch {
@@ -319,7 +548,7 @@ export const ScannerWorkspace: React.FC = () => {
         const changeAbs = latest.close - refOpen;
         const changePercent = refOpen > 0 ? (changeAbs / refOpen) * 100 : 0;
 
-        const snap: InstrumentTickerSnapshot = {
+        commitBannerSnapshot(def, matched, {
           instrumentId: targetId,
           lastPrice: latest.close,
           changeAbs,
@@ -327,242 +556,119 @@ export const ScannerWorkspace: React.FC = () => {
           volume: latest.volume ?? 0,
           isPartial: false,
           updatedAtMs: latest.openTimeMs || Date.now(),
-        };
-        const batch: Record<string, InstrumentTickerSnapshot> = {
-          [targetId]: snap,
-          [def.candidateIds[0]]: snap,
-          [def.candidateSymbols[0]]: snap,
-        };
-        if (matched?.symbol) {
-          batch[matched.symbol] = snap;
-        }
-        useAppStore.getState().setBatchTickerSnapshots(batch);
+        });
       } catch {
-        // Ignore transient offline errors; existing cached or WS values remain visible
+        // Ignore transient offline errors
       }
     };
 
-    void Promise.all(SCANNER_TOP_BANNER_TICKERS.map((def) => hydrateTicker(def, false)));
+    const runInitialHydration = async () => {
+      const filled = await pollMainLiveQuotes();
+      if (isCancelled) return;
+      const missing = SCANNER_TOP_BANNER_TICKERS.filter((d) => !filled.has(d.id));
+      if (missing.length > 0 && !fallbackInFlight) {
+        fallbackInFlight = true;
+        try {
+          await Promise.all(missing.map((def) => hydrateTickerFallback(def, false)));
+        } finally {
+          fallbackInFlight = false;
+        }
+      }
+    };
 
-    // Listen to backend/Electron stream events (Forex quotes, Index/Crypto trades & candles)
+    void runInitialHydration();
+
+    // Reflect incoming Main-process quote/trade stream events ONLY for the 6 banner tickers across aliases
     const unsubscribeStream = window.insiderview?.stream?.onEvent?.((event) => {
       if (isCancelled || !event?.payload) return;
       const p = event.payload as Record<string, unknown>;
       const instId = String(p.instrumentId || '').trim();
-      if (!instId) return;
+      const rawSym = String(p.symbol || '').trim();
+      const matchedDef =
+        (instId ? bannerAliasMap.get(instId.toUpperCase()) : undefined) ??
+        (rawSym ? bannerAliasMap.get(rawSym.toUpperCase()) : undefined);
+      if (!matchedDef) return;
 
+      let nextPrice = NaN;
       if (event.type === 'live_quote_update') {
-        const midPrice = Number(p.mid ?? ((Number(p.bid) + Number(p.ask)) / 2));
-        if (!Number.isFinite(midPrice) || midPrice <= 0) return;
-        const prevSnap = useAppStore.getState().tickerSnapshots[instId];
-        const refOpen =
-          prevSnap &&
-          Number.isFinite(prevSnap.lastPrice) &&
-          typeof prevSnap.changeAbs === 'number' &&
-          Number.isFinite(prevSnap.changeAbs)
-            ? prevSnap.lastPrice - prevSnap.changeAbs
-            : midPrice;
-        const changeAbs = midPrice - refOpen;
-        const changePercent = refOpen > 0 ? (changeAbs / refOpen) * 100 : 0;
-        useAppStore.getState().setTickerSnapshot(instId, {
-          instrumentId: instId,
-          lastPrice: midPrice,
-          changeAbs,
-          changePercent,
-          volume: prevSnap?.volume ?? 0,
-          isPartial: false,
-          updatedAtMs: Number(p.timestampMs || Date.now()),
-        });
-      } else if (event.type === 'live_trade') {
-        const price = Number(p.price);
-        if (!Number.isFinite(price) || price <= 0) return;
-        const prevSnap = useAppStore.getState().tickerSnapshots[instId];
-        const refOpen =
-          prevSnap &&
-          Number.isFinite(prevSnap.lastPrice) &&
-          typeof prevSnap.changeAbs === 'number' &&
-          Number.isFinite(prevSnap.changeAbs)
-            ? prevSnap.lastPrice - prevSnap.changeAbs
-            : price;
-        const changeAbs = price - refOpen;
-        const changePercent = refOpen > 0 ? (changeAbs / refOpen) * 100 : 0;
-        useAppStore.getState().setTickerSnapshot(instId, {
-          instrumentId: instId,
-          lastPrice: price,
-          changeAbs,
-          changePercent,
-          volume: prevSnap?.volume ?? Number(p.quantity || 0),
-          isPartial: false,
-          updatedAtMs: Number(p.timestampMs || Date.now()),
-        });
+        const bid = Number(p.bid);
+        const ask = Number(p.ask);
+        const fallbackMid = Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0 ? (bid + ask) / 2 : NaN;
+        nextPrice = Number(p.mid ?? p.lastPrice ?? p.ltp ?? fallbackMid);
+      } else if (event.type === 'live_trade_update' || event.type === 'live_trade') {
+        nextPrice = Number(p.price);
+      } else {
+        return;
       }
-    });
 
-    // Live sub-second public Spot WebSocket ticker for BTCUSD & ETHUSD via Binance Vision
-    // (`data-stream.binance.vision` resolves cleanly without ISP DNS hijacking & uses zero REST weight)
-    let binanceTickerWs: WebSocket | null = null;
-    let wsReconnectTimer: number | null = null;
-    const applyCryptoPairTick = (
-      sym: string,
-      lastPrice: number,
-      changeAbs: number,
-      changePercent: number,
-      volume: number,
-      updatedAtMs: number,
-    ) => {
-      if (!Number.isFinite(lastPrice) || lastPrice <= 0) return;
+      if (!Number.isFinite(nextPrice) || nextPrice <= 0) return;
+      const state = useAppStore.getState();
+      const matchedInst = getResolvedBannerInstrument(matchedDef, state.instruments);
+      const targetId = matchedInst?.id ?? instId ?? matchedDef.candidateIds[0];
+      const prevSnap =
+        state.tickerSnapshots[targetId] ??
+        (instId ? state.tickerSnapshots[instId] : undefined) ??
+        state.tickerSnapshots[matchedDef.candidateIds[0]];
+      const refOpen =
+        prevSnap &&
+        Number.isFinite(prevSnap.lastPrice) &&
+        typeof prevSnap.changeAbs === 'number' &&
+        Number.isFinite(prevSnap.changeAbs)
+          ? prevSnap.lastPrice - prevSnap.changeAbs
+          : nextPrice;
+      const changeAbs = nextPrice - refOpen;
+      const changePercent = refOpen > 0 ? (changeAbs / refOpen) * 100 : 0;
       const snap: InstrumentTickerSnapshot = {
-        instrumentId: `BINANCE:SPOT:${sym}`,
-        lastPrice,
+        instrumentId: targetId,
+        lastPrice: nextPrice,
         changeAbs,
         changePercent,
-        volume,
+        volume: prevSnap?.volume ?? Number(p.quantity || 0),
         isPartial: false,
-        updatedAtMs,
+        updatedAtMs: Number(p.timestampMs || Date.now()),
       };
-      if (sym === 'BTCUSDT') {
-        useAppStore.getState().setBatchTickerSnapshots({
-          'BINANCE:SPOT:BTCUSDT': snap,
-          'BINANCE:SPOT:BTCUSD': { ...snap, instrumentId: 'BINANCE:SPOT:BTCUSD' },
-          BTCUSD: snap,
-          BTCUSDT: snap,
-        });
-      } else if (sym === 'ETHUSDT') {
-        useAppStore.getState().setBatchTickerSnapshots({
-          'BINANCE:SPOT:ETHUSDT': snap,
-          'BINANCE:SPOT:ETHUSD': { ...snap, instrumentId: 'BINANCE:SPOT:ETHUSD' },
-          ETHUSD: snap,
-          ETHUSDT: snap,
-        });
-      }
-    };
+      commitBannerSnapshot(matchedDef, matchedInst, snap);
+      lastLiveQuoteAtByBanner.set(matchedDef.id, Date.now());
+    });
 
-    const pollCryptoVisionRest = async () => {
-      if (isCancelled || typeof fetch === 'undefined') return;
-      try {
-        const res = await fetch(
-          'https://data-api.binance.vision/api/v3/ticker/24hr?symbols=%5B%22BTCUSDT%22%2C%22ETHUSDT%22%5D',
-        );
-        if (!res.ok || isCancelled) return;
-        const rows = (await res.json()) as Array<{
-          symbol?: string;
-          lastPrice?: string;
-          priceChange?: string;
-          priceChangePercent?: string;
-          volume?: string;
-          closeTime?: number;
-        }>;
-        if (!Array.isArray(rows)) return;
-        for (const r of rows) {
-          const sym = r.symbol?.toUpperCase();
-          if (sym !== 'BTCUSDT' && sym !== 'ETHUSDT') continue;
-          const lastPrice = Number(r.lastPrice);
-          const changeAbs = Number(r.priceChange) || 0;
-          const changePercent = Number(r.priceChangePercent) || 0;
-          applyCryptoPairTick(
-            sym,
-            lastPrice,
-            changeAbs,
-            changePercent,
-            Number(r.volume) || 0,
-            Number(r.closeTime) || Date.now(),
-          );
-        }
-      } catch {
-        // Silent fallback when offline or inside unit tests
-      }
-    };
+    // Real-time 2-second live quote refresh loop (pauses when tab/window hidden, single-flight guarded)
+    const livePollTimer = window.setInterval(() => {
+      if (isCancelled || (typeof document !== 'undefined' && document.hidden)) return;
+      void pollMainLiveQuotes();
+    }, 2_000);
 
-    const connectBannerWs = () => {
-      if (isCancelled || typeof WebSocket === 'undefined') return;
-      try {
-        const ws = new WebSocket(
-          'wss://data-stream.binance.vision:9443/stream?streams=btcusdt@miniTicker/ethusdt@miniTicker',
-        );
-        binanceTickerWs = ws;
-        ws.onmessage = (msg) => {
-          if (isCancelled) return;
-          try {
-            const parsed = JSON.parse(String(msg.data)) as {
-              data?: { s?: string; c?: string; o?: string; v?: string; E?: number };
-            };
-            const d = parsed?.data;
-            const sym = d?.s?.toUpperCase();
-            if (sym !== 'BTCUSDT' && sym !== 'ETHUSDT') return;
-            const lastPrice = Number(d?.c);
-            const open24h = Number(d?.o);
-            if (!Number.isFinite(lastPrice) || lastPrice <= 0) return;
-            const changeAbs = Number.isFinite(open24h) && open24h > 0 ? lastPrice - open24h : 0;
-            const changePercent =
-              Number.isFinite(open24h) && open24h > 0 ? (changeAbs / open24h) * 100 : 0;
-            applyCryptoPairTick(
-              sym,
-              lastPrice,
-              changeAbs,
-              changePercent,
-              Number(d?.v) || 0,
-              Number(d?.E) || Date.now(),
-            );
-          } catch {
-            // Ignore malformed ticker frames
-          }
-        };
-        ws.onclose = () => {
-          binanceTickerWs = null;
-          if (!isCancelled) {
-            wsReconnectTimer = window.setTimeout(connectBannerWs, 3000);
-          }
-        };
-        ws.onerror = () => {
-          try {
-            ws.close();
-          } catch {}
-        };
-      } catch {
-        // Fallback to Vision REST polling
-      }
-    };
-    connectBannerWs();
-    void pollCryptoVisionRest();
-
-    const cryptoPollTimer = window.setInterval(() => {
-      if (isCancelled) return;
-      void pollCryptoVisionRest();
-    }, 3_000);
-
-    const refreshTimer = window.setInterval(() => {
-      if (isCancelled) return;
-      void Promise.all(SCANNER_TOP_BANNER_TICKERS.map((def) => hydrateTicker(def, true)));
-    }, 10_000);
+    // Backup fallback refresh every 15s ONLY for any card whose live quote is stale
+    const fallbackTimer = window.setInterval(() => {
+      if (isCancelled || fallbackInFlight || (typeof document !== 'undefined' && document.hidden)) return;
+      const nowMs = Date.now();
+      const staleDefs = SCANNER_TOP_BANNER_TICKERS.filter(
+        (d) => nowMs - (lastLiveQuoteAtByBanner.get(d.id) ?? 0) >= 15_000,
+      );
+      if (staleDefs.length === 0) return;
+      fallbackInFlight = true;
+      void Promise.all(staleDefs.map((def) => hydrateTickerFallback(def, true))).finally(() => {
+        fallbackInFlight = false;
+      });
+    }, 15_000);
 
     return () => {
       isCancelled = true;
-      window.clearInterval(cryptoPollTimer);
-      window.clearInterval(refreshTimer);
-      if (wsReconnectTimer !== null) {
-        window.clearTimeout(wsReconnectTimer);
-      }
-      if (binanceTickerWs) {
-        try {
-          binanceTickerWs.onclose = null;
-          binanceTickerWs.close();
-        } catch {}
-      }
+      window.clearInterval(livePollTimer);
+      window.clearInterval(fallbackTimer);
       unsubscribeStream?.();
     };
   }, []);
 
-  const cards = useMemo(
+  const bannerCards = useMemo(
     () =>
-      SCANNER_TOP_BANNER_TICKERS.map((def) => {
-        const matchedInst = resolveBannerInstrument(def, instruments);
-        const snap = resolveBannerSnapshot(def, matchedInst, tickerSnapshots);
-        return { def, matchedInst, snap };
-      }),
-    [instruments, tickerSnapshots],
+      SCANNER_TOP_BANNER_TICKERS.map((def) => ({
+        def,
+        matchedInst: resolveBannerInstrument(def, instruments),
+      })),
+    [instruments],
   );
 
-  const handleOpenTickerChart = (def: BannerTickerDef, matchedInst: Instrument | null) => {
+  const handleOpenTickerChart = useCallback((def: BannerTickerDef, matchedInst: Instrument | null) => {
     const store = useAppStore.getState();
     const chartTab = store.chartTabs.find(
       (t) => t.tabType !== 'option-chain' && t.tabType !== 'scanner',
@@ -578,7 +684,7 @@ export const ScannerWorkspace: React.FC = () => {
       store.setSelectedSymbol(def.candidateSymbols[0]);
     }
     store.setActiveWorkspace('chart');
-  };
+  }, []);
 
   return (
     <div
@@ -610,136 +716,14 @@ export const ScannerWorkspace: React.FC = () => {
           flexShrink: 0,
         }}
       >
-        {cards.map(({ def, matchedInst, snap }) => {
-          const price = snap?.lastPrice;
-          const pct = snap?.changePercent;
-          const hasPct = pct !== undefined && Number.isFinite(pct);
-          const isUp = hasPct ? pct >= 0 : true;
-          const pctColor = hasPct ? (isUp ? '#089981' : '#F23645') : 'var(--text-secondary, #848E9C)';
-          const pctBg = hasPct
-            ? isUp
-              ? 'rgba(8, 153, 129, 0.14)'
-              : 'rgba(242, 54, 69, 0.14)'
-            : 'var(--bg-panel-elevated, rgba(128, 128, 128, 0.12))';
-
-          return (
-            <button
-              key={def.id}
-              type="button"
-              data-testid={`scanner-banner-card-${def.id}`}
-              onClick={() => handleOpenTickerChart(def, matchedInst)}
-              title={`Open ${def.label} chart`}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '10px',
-                padding: '9px 12px',
-                borderRadius: '8px',
-                border: '1px solid var(--border-subtle, rgba(255, 255, 255, 0.09))',
-                background: 'var(--bg-panel-elevated, rgba(255, 255, 255, 0.03))',
-                cursor: 'pointer',
-                textAlign: 'left',
-                minWidth: 0,
-                transition: 'border-color 0.15s ease, transform 0.12s ease',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '9px', minWidth: 0 }}>
-                <span
-                  aria-hidden="true"
-                  style={{
-                    width: '28px',
-                    height: '28px',
-                    borderRadius: '7px',
-                    background: `${def.accent}20`,
-                    color: def.accent,
-                    border: `1px solid ${def.accent}44`,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontSize: def.glyph.length > 1 ? '10px' : '13px',
-                    fontWeight: 700,
-                    flexShrink: 0,
-                  }}
-                >
-                  {def.glyph}
-                </span>
-                <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-                  <span
-                    style={{
-                      fontSize: '12px',
-                      fontWeight: 700,
-                      color: 'var(--text-primary, #E1E3E6)',
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                    }}
-                  >
-                    {def.label}
-                  </span>
-                  <span
-                    style={{
-                      fontSize: '10px',
-                      fontWeight: 600,
-                      color:
-                        def.id === 'indiavix' && price !== undefined && Number.isFinite(price) && price > 0
-                          ? price >= 18
-                            ? '#F23645'
-                            : price < 13
-                              ? '#089981'
-                              : '#F59E0B'
-                          : 'var(--text-secondary, #848E9C)',
-                      letterSpacing: '0.02em',
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                    }}
-                  >
-                    {def.id === 'indiavix' && price !== undefined && Number.isFinite(price) && price > 0
-                      ? `${price >= 18 ? 'HIGH' : price < 13 ? 'LOW' : 'NORMAL'} · ±${(price / 15.8745).toFixed(2)}%/D`
-                      : def.tag}
-                  </span>
-                </div>
-              </div>
-
-              <div
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'flex-end',
-                  gap: '2px',
-                  flexShrink: 0,
-                }}
-              >
-                <span
-                  data-testid={`scanner-banner-price-${def.id}`}
-                  style={{
-                    fontSize: '13px',
-                    fontWeight: 700,
-                    fontVariantNumeric: 'tabular-nums',
-                    color: 'var(--text-primary, #E1E3E6)',
-                  }}
-                >
-                  {formatBannerPrice(price, def.precision, def.currencyPrefix)}
-                </span>
-                <span
-                  data-testid={`scanner-banner-pct-${def.id}`}
-                  style={{
-                    fontSize: '10px',
-                    fontWeight: 700,
-                    fontVariantNumeric: 'tabular-nums',
-                    padding: '1px 6px',
-                    borderRadius: '4px',
-                    background: pctBg,
-                    color: pctColor,
-                  }}
-                >
-                  {hasPct ? `${isUp ? '+' : ''}${pct.toFixed(2)}%` : '--'}
-                </span>
-              </div>
-            </button>
-          );
-        })}
+        {bannerCards.map(({ def, matchedInst }) => (
+          <ScannerBannerCard
+            key={def.id}
+            def={def}
+            matchedInst={matchedInst}
+            onOpen={handleOpenTickerChart}
+          />
+        ))}
       </div>
 
       {/* Split Workspace Body (IndicatorsModal-style Left Titles | Vertical Divider | Right Output) */}
@@ -822,11 +806,6 @@ export const ScannerWorkspace: React.FC = () => {
               label: 'Results & Events',
               icon: CalendarClock,
             },
-            {
-              id: 'orderflow-scanner' as const,
-              label: 'Orderflow Screener',
-              icon: Zap,
-            },
           ].map((tool) => {
             const active = activeTool === tool.id;
             const Icon = tool.icon;
@@ -877,66 +856,21 @@ export const ScannerWorkspace: React.FC = () => {
           ) : activeTool === 'strategy-payoff' ? (
             <StrategyPayoffPanel />
           ) : activeTool === 'nse-movers' ? (
-            <NseTopMoversPanel
-              onPickStrikesForSymbol={(sym: string, bias: StrikePickerBias) => {
-                launchSmartStrikePicker('NSE', sym, bias);
-              }}
-            />
+            <NseTopMoversPanel onPickStrikesForSymbol={handlePickNseStrikes} />
           ) : activeTool === 'option-walls' ? (
-            <OptionWallScannerPanel
-              onPickStrikesForScript={(mkt, sym, bias) => {
-                launchSmartStrikePicker(mkt, sym, bias);
-              }}
-            />
+            <OptionWallScannerPanel onPickStrikesForScript={handlePickScriptStrikes} />
           ) : activeTool === 'fii-dii' ? (
             <FiiDiiFlowPanel />
           ) : activeTool === 'sector-rotation' ? (
-            <SectorRotationPanel
-              onPickStrikesForSymbol={(sym, bias) => {
-                launchSmartStrikePicker('NSE', sym, bias);
-              }}
-            />
+            <SectorRotationPanel onPickStrikesForSymbol={handlePickNseStrikes} />
           ) : activeTool === 'fo-buildup' ? (
-            <FoBuildupPanel
-              onPickStrikesForSymbol={(sym, bias) => {
-                launchSmartStrikePicker('NSE', sym, bias);
-              }}
-            />
+            <FoBuildupPanel onPickStrikesForSymbol={handlePickNseStrikes} />
           ) : activeTool === 'delivery-scanner' ? (
-            <DeliveryScannerPanel
-              onPickStrikesForSymbol={(sym, bias) => {
-                launchSmartStrikePicker('NSE', sym, bias);
-              }}
-            />
+            <DeliveryScannerPanel onPickStrikesForSymbol={handlePickNseStrikes} />
           ) : activeTool === 'fo-ban' ? (
-            <FoBanMwplPanel
-              onPickStrikesForSymbol={(sym, bias) => {
-                launchSmartStrikePicker('NSE', sym, bias);
-              }}
-            />
-          ) : activeTool === 'orderflow-scanner' ? (
-            <OrderflowScannerPanel
-              onOpenSymbolChart={(sym, instId) => {
-                const store = useAppStore.getState();
-                const matched = store.instruments.find(
-                  (i) =>
-                    (instId && i.id === instId) ||
-                    i.symbol.toUpperCase() === sym.toUpperCase(),
-                );
-                if (matched) {
-                  store.setSelectedInstrument(matched);
-                } else {
-                  store.setSelectedSymbol(sym);
-                }
-                store.setActiveWorkspace('chart');
-              }}
-            />
+            <FoBanMwplPanel onPickStrikesForSymbol={handlePickNseStrikes} />
           ) : (
-            <EventCalendarPanel
-              onPickStrikesForSymbol={(sym, bias) => {
-                launchSmartStrikePicker('NSE', sym, bias);
-              }}
-            />
+            <EventCalendarPanel onPickStrikesForSymbol={handlePickNseStrikes} />
           )}
         </main>
       </div>

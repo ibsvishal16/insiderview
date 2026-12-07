@@ -5,7 +5,7 @@
  * Integrity Guarantees:
  * - Never fabricates Footprint cells from OHLCV candles.
  * - Keeps unclassified volume strictly isolated from Bid, Ask, and Imbalances.
- * - Preserves Spot (`COINDCX:SPOT:*`) vs Futures (`COINDCX:FUTURES:*`) isolation.
+ * - Preserves Spot (`BINANCE:SPOT:*`) vs Futures (`BINANCE:FUTURES:*`) isolation.
  */
 
 import type {
@@ -442,7 +442,7 @@ export function resolveEffectiveTickStep(params: {
         : 1;
     const atrVal =
       params.candles && params.candles.length >= period
-        ? calculateWilderAtr(params.candles, period)
+        ? calculateWilderAtr(params.candles, period, { alreadyValidated: true })
         : null;
     if (atrVal !== null && Number.isFinite(atrVal) && atrVal > 0) {
       const rawStep = atrVal * mult;
@@ -540,12 +540,21 @@ export function detectDiagonalImbalances(
 
   const ratio = Number.isFinite(ratioThreshold) && ratioThreshold >= 1.5 ? ratioThreshold : 3.0;
   const minVol = Number.isFinite(minVolume) && minVolume >= 0 ? minVolume : 0;
-  const tol = tickStep * 1e-3;
+  // Use the effective adjacent step (handles wide-bar stride bins while still rejecting multi-row gaps)
+  let minPositiveGap = Infinity;
+  for (let i = 0; i < sortedLevels.length - 1; i++) {
+    const gap = sortedLevels[i + 1].priceLevel - sortedLevels[i].priceLevel;
+    if (gap > tickStep * 1e-3 && gap < minPositiveGap) {
+      minPositiveGap = gap;
+    }
+  }
+  const effectiveStep = Number.isFinite(minPositiveGap) && minPositiveGap > tickStep ? minPositiveGap : tickStep;
+  const tol = effectiveStep * 0.05;
 
   for (let i = 0; i < sortedLevels.length - 1; i++) {
     const lower = sortedLevels[i];
     const upper = sortedLevels[i + 1];
-    if (Math.abs(upper.priceLevel - lower.priceLevel - tickStep) > tol) {
+    if (Math.abs(upper.priceLevel - lower.priceLevel - effectiveStep) > tol) {
       continue;
     }
     if (
@@ -846,37 +855,80 @@ export function evaluateMitigationAndNakedPocs(params: {
   zones: StackedImbalanceZone[];
   pocs: Array<{ candleOpenMs: number; price: number; volume: number }>;
   unfinishedLevels?: UnfinishedBusinessLevel[];
-  futureBars: Array<{ openTimeMs: number; high: number; low: number }>;
+  futureBars: readonly { openTimeMs: number; high: number; low: number }[];
   tickStep: number;
 }): {
   zones: StackedImbalanceZone[];
   nakedPocs: NakedPocLine[];
   unfinishedLevels: UnfinishedBusinessLevel[];
 } {
-  const sortedBars = [...params.futureBars].sort((a, b) => a.openTimeMs - b.openTimeMs);
+  // Fast check if futureBars is already sorted ascending (avoids O(N log N) copy+sort on 43k bars)
+  let alreadySorted = true;
+  for (let i = 1; i < params.futureBars.length; i++) {
+    if (params.futureBars[i].openTimeMs < params.futureBars[i - 1].openTimeMs) {
+      alreadySorted = false;
+      break;
+    }
+  }
+  const sortedBars = alreadySorted
+    ? params.futureBars
+    : [...params.futureBars].sort((a, b) => a.openTimeMs - b.openTimeMs);
+  const nBars = sortedBars.length;
   const tol = params.tickStep * 0.1;
+
+  // Build O(N) suffix min-low & max-high arrays for O(1) unmitigated short-circuiting
+  const suffixMinLow = new Float64Array(nBars);
+  const suffixMaxHigh = new Float64Array(nBars);
+  if (nBars > 0) {
+    suffixMinLow[nBars - 1] = sortedBars[nBars - 1].low;
+    suffixMaxHigh[nBars - 1] = sortedBars[nBars - 1].high;
+    for (let i = nBars - 2; i >= 0; i--) {
+      const b = sortedBars[i];
+      suffixMinLow[i] = b.low < suffixMinLow[i + 1] ? b.low : suffixMinLow[i + 1];
+      suffixMaxHigh[i] = b.high > suffixMaxHigh[i + 1] ? b.high : suffixMaxHigh[i + 1];
+    }
+  }
+
+  // O(log N) binary search for first index with openTimeMs > afterMs
+  const findFirstAfter = (afterMs: number): number => {
+    let lo = 0;
+    let hi = nBars;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (sortedBars[mid].openTimeMs <= afterMs) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
 
   // 1. Evaluate mitigation for each Stacked Imbalance Zone
   const evaluatedZones: StackedImbalanceZone[] = params.zones.map((zone) => {
     let mitigatedAtMs: number | null = null;
     let isMitigated = false;
+    const startIdx = findFirstAfter(zone.candleOpenMs);
 
-    for (const bar of sortedBars) {
-      if (bar.openTimeMs <= zone.candleOpenMs) continue;
-
+    if (startIdx < nBars) {
       if (zone.side === 'BUY') {
-        // Buy support tested when subsequent bar dips into or below the top edge
-        if (bar.low <= zone.priceTop + tol) {
-          mitigatedAtMs = bar.openTimeMs;
-          isMitigated = true;
-          break;
+        const threshold = zone.priceTop + tol;
+        if (suffixMinLow[startIdx] <= threshold) {
+          for (let i = startIdx; i < nBars; i++) {
+            if (sortedBars[i].low <= threshold) {
+              mitigatedAtMs = sortedBars[i].openTimeMs;
+              isMitigated = true;
+              break;
+            }
+          }
         }
       } else {
-        // Sell resistance tested when subsequent bar rallies into or above the bottom edge
-        if (bar.high >= zone.priceBottom - tol) {
-          mitigatedAtMs = bar.openTimeMs;
-          isMitigated = true;
-          break;
+        const threshold = zone.priceBottom - tol;
+        if (suffixMaxHigh[startIdx] >= threshold) {
+          for (let i = startIdx; i < nBars; i++) {
+            if (sortedBars[i].high >= threshold) {
+              mitigatedAtMs = sortedBars[i].openTimeMs;
+              isMitigated = true;
+              break;
+            }
+          }
         }
       }
     }
@@ -892,15 +944,20 @@ export function evaluateMitigationAndNakedPocs(params: {
   const nakedPocs: NakedPocLine[] = params.pocs.map((poc) => {
     let mitigatedAtMs: number | null = null;
     let isMitigated = false;
+    const startIdx = findFirstAfter(poc.candleOpenMs);
 
-    for (const bar of sortedBars) {
-      if (bar.openTimeMs <= poc.candleOpenMs) continue;
-
-      // POC touched when future bar's range spans the POC price
-      if (bar.low <= poc.price + tol && bar.high >= poc.price - tol) {
-        mitigatedAtMs = bar.openTimeMs;
-        isMitigated = true;
-        break;
+    if (startIdx < nBars) {
+      const hiBound = poc.price + tol;
+      const loBound = poc.price - tol;
+      if (suffixMinLow[startIdx] <= hiBound && suffixMaxHigh[startIdx] >= loBound) {
+        for (let i = startIdx; i < nBars; i++) {
+          const bar = sortedBars[i];
+          if (bar.low <= hiBound && bar.high >= loBound) {
+            mitigatedAtMs = bar.openTimeMs;
+            isMitigated = true;
+            break;
+          }
+        }
       }
     }
 
@@ -917,18 +974,31 @@ export function evaluateMitigationAndNakedPocs(params: {
   const unfinishedLevels: UnfinishedBusinessLevel[] = (params.unfinishedLevels ?? []).map((ub) => {
     let mitigatedAtMs: number | null = null;
     let isMitigated = false;
+    const startIdx = findFirstAfter(ub.candleOpenMs);
 
-    for (const bar of sortedBars) {
-      if (bar.openTimeMs <= ub.candleOpenMs) continue;
-      if (ub.extreme === 'HIGH' && bar.high > ub.price + tol) {
-        mitigatedAtMs = bar.openTimeMs;
-        isMitigated = true;
-        break;
-      }
-      if (ub.extreme === 'LOW' && bar.low < ub.price - tol) {
-        mitigatedAtMs = bar.openTimeMs;
-        isMitigated = true;
-        break;
+    if (startIdx < nBars) {
+      if (ub.extreme === 'HIGH') {
+        const threshold = ub.price + tol;
+        if (suffixMaxHigh[startIdx] > threshold) {
+          for (let i = startIdx; i < nBars; i++) {
+            if (sortedBars[i].high > threshold) {
+              mitigatedAtMs = sortedBars[i].openTimeMs;
+              isMitigated = true;
+              break;
+            }
+          }
+        }
+      } else {
+        const threshold = ub.price - tol;
+        if (suffixMinLow[startIdx] < threshold) {
+          for (let i = startIdx; i < nBars; i++) {
+            if (sortedBars[i].low < threshold) {
+              mitigatedAtMs = sortedBars[i].openTimeMs;
+              isMitigated = true;
+              break;
+            }
+          }
+        }
       }
     }
 
@@ -1131,14 +1201,17 @@ export function mergeLiveFootprintUpdate(
     return false;
   }
 
-  // Deduplicate price levels cleanly in case upstream payload contains unsorted or repeated keys
+  // Deduplicate price levels cleanly in case upstream payload contains unsorted or repeated keys.
+  // If an incremental delta-only event omits `incoming.levels`, preserve existing levels and apply `event.cluster`.
   const levelsByPrice = new Map<number, FootprintClusterLevel>();
-  for (const lv of incoming.levels ?? []) {
+  const sourceLevels =
+    incoming.levels && incoming.levels.length > 0 ? incoming.levels : existing?.levels ?? [];
+  for (const lv of sourceLevels) {
     if (!Number.isFinite(lv.priceLevel) || lv.priceLevel <= 0) continue;
     levelsByPrice.set(lv.priceLevel, { ...lv });
   }
   if (event.cluster && Number.isFinite(event.cluster.priceLevel) && event.cluster.priceLevel > 0) {
-    if (!levelsByPrice.has(event.cluster.priceLevel)) {
+    if (!incoming.levels?.length || !levelsByPrice.has(event.cluster.priceLevel)) {
       levelsByPrice.set(event.cluster.priceLevel, { ...event.cluster });
     }
   }
@@ -1240,7 +1313,14 @@ export function resolveFootprintAvailabilityState(params: {
   if (
     productType === 'FOREX' &&
     !innerCandle &&
-    !candles.some((c) => c.provenance === '1M_OHLCV_ESTIMATED')
+    !candles.some(
+      (c) =>
+        c.provenance === '1M_OHLCV_ESTIMATED' ||
+        c.provenance === 'EXNESS_1S_INTRABAR' ||
+        c.provenance === 'EXNESS_1S_INTRABAR_LIVE' ||
+        c.provenance === 'HYBRID_REAL_AND_1S_INTRABAR' ||
+        c.provenance === 'LOCAL_DUCKDB_TRADES',
+    )
   ) {
     return {
       kind: 'UNSUPPORTED_INSTRUMENT',

@@ -21,7 +21,7 @@ const SAMPLE_INSTRUMENTS: Instrument[] = [
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     pipSize: 0.01,
     pricePrecision: 2,
     isActive: true,

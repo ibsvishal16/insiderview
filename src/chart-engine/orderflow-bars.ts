@@ -20,6 +20,15 @@ export interface OrderflowBarBuildResult {
 }
 
 function estimateCandleDelta(c: CanonicalCandle): number {
+  if (
+    typeof c.buyVolume === 'number' &&
+    typeof c.sellVolume === 'number' &&
+    Number.isFinite(c.buyVolume) &&
+    Number.isFinite(c.sellVolume) &&
+    (c.buyVolume > 0 || c.sellVolume > 0)
+  ) {
+    return c.buyVolume - c.sellVolume;
+  }
   const rec = c as CanonicalCandle & { askVolume?: number; bidVolume?: number };
   if (
     typeof rec.askVolume === 'number' &&
@@ -33,7 +42,9 @@ function estimateCandleDelta(c: CanonicalCandle): number {
   if (vol <= 0) return 0;
   const range = c.high - c.low;
   if (range <= 1e-12) {
-    return c.close >= c.open ? vol * 0.5 : -vol * 0.5;
+    if (c.close > c.open) return vol * 0.5;
+    if (c.close < c.open) return -vol * 0.5;
+    return 0;
   }
   const ratio = Math.max(-1, Math.min(1, ((c.close - c.open) / range) * 0.85 + ((2 * c.close - c.high - c.low) / range) * 0.15));
   return vol * ratio;
@@ -43,9 +54,13 @@ function nextMonotonicTimeSec(rawSec: number, lastSec: number): number {
   return rawSec > lastSec ? rawSec : lastSec + 1;
 }
 
-function resolveAutoRangeSize(candles: readonly CanonicalCandle[], pipSize = 0.01): number {
+function resolveAutoRangeSize(
+  candles: readonly CanonicalCandle[],
+  pipSize = 0.01,
+  alreadyValidated = false,
+): number {
   if (candles.length === 0) return Math.max(pipSize, 1);
-  const lastAtr = calculateWilderAtr(candles, 14);
+  const lastAtr = calculateWilderAtr(candles, 14, { alreadyValidated });
   // Match GoCharting ATR(14) RangeBar granularity (~0.28x candle ATR so 30m BTC yields ~100-150 USD bricks)
   let raw = lastAtr !== null && Number.isFinite(lastAtr) && lastAtr > 0 ? lastAtr * 0.28 : NaN;
   if (!Number.isFinite(raw) || raw <= 0) {
@@ -77,6 +92,7 @@ export function buildRangeBars(
   configuredRangeSize?: number | null,
   pipSize = 0.01,
   wickless = true,
+  alreadyValidated = false,
 ): OrderflowBarBuildResult {
   const timeMap = new Map<number, number>();
   if (candles.length === 0) {
@@ -85,7 +101,7 @@ export function buildRangeBars(
   const rangeSize =
     configuredRangeSize && Number.isFinite(configuredRangeSize) && configuredRangeSize > 0
       ? configuredRangeSize
-      : resolveAutoRangeSize(candles, pipSize);
+      : resolveAutoRangeSize(candles, pipSize, alreadyValidated);
 
   const bars: DerivedOrderflowBar[] = [];
   let lastSec = 0;
@@ -97,6 +113,8 @@ export function buildRangeBars(
   let lastDir: 1 | -1 | 0 = 0;
   let curVol = 0;
   let curDelta = 0;
+  let formingHigh = anchor;
+  let formingLow = anchor;
   let curSourceMs = candles[0].openTimeMs;
   const eps = rangeSize * 1e-9;
 
@@ -107,32 +125,37 @@ export function buildRangeBars(
     lowVal: number,
     isBull: boolean,
     srcMs: number,
+    vol = curVol,
+    delta = curDelta,
   ) => {
     const tSec = nextMonotonicTimeSec(Math.floor(srcMs / 1000), lastSec);
     lastSec = tSec;
     timeMap.set(tSec, srcMs);
     const outOpen = wickless ? (isBull ? lowVal : highVal) : openVal;
     const outClose = closeVal;
+    const outHigh = wickless ? Math.max(outOpen, outClose) : Math.max(highVal, formingHigh, outOpen, outClose);
+    const outLow = wickless ? Math.min(outOpen, outClose) : Math.min(lowVal, formingLow, outOpen, outClose);
     bars.push({
       logicalTimeSec: tSec,
       sourceTimeMs: srcMs,
       open: outOpen,
-      high: wickless ? Math.max(outOpen, outClose) : highVal,
-      low: wickless ? Math.min(outOpen, outClose) : lowVal,
+      high: outHigh,
+      low: outLow,
       close: outClose,
-      volume: curVol,
-      delta: curDelta,
+      volume: vol,
+      delta,
       isBullish: isBull,
     });
-    curVol = 0;
-    curDelta = 0;
+    formingHigh = outClose;
+    formingLow = outClose;
   };
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
     curSourceMs = c.openTimeMs;
-    curVol += Math.max(0, c.volume || 0);
-    curDelta += estimateCandleDelta(c);
+    const candleVol = Math.max(0, c.volume || 0);
+    const candleDelta = estimateCandleDelta(c);
+    const startBarIdx = bars.length;
 
     const path =
       c.close >= c.open
@@ -141,6 +164,8 @@ export function buildRangeBars(
 
     for (const target of path) {
       if (!Number.isFinite(target)) continue;
+      formingHigh = Math.max(formingHigh, target);
+      formingLow = Math.min(formingLow, target);
       let guard = 0;
 
       while (guard < 256) {
@@ -148,7 +173,7 @@ export function buildRangeBars(
         if (lastDir === 0) {
           if (target >= bandHigh + rangeSize - eps) {
             const nextHigh = bandHigh + rangeSize;
-            emitBrick(bandHigh, nextHigh, nextHigh, bandHigh, true, curSourceMs);
+            emitBrick(bandHigh, nextHigh, nextHigh, bandHigh, true, curSourceMs, 0, 0);
             bandLow = bandHigh;
             bandHigh = nextHigh;
             lastDir = 1;
@@ -156,7 +181,7 @@ export function buildRangeBars(
           }
           if (target <= bandLow - rangeSize + eps) {
             const nextLow = bandLow - rangeSize;
-            emitBrick(bandLow, nextLow, bandLow, nextLow, false, curSourceMs);
+            emitBrick(bandLow, nextLow, bandLow, nextLow, false, curSourceMs, 0, 0);
             bandHigh = bandLow;
             bandLow = nextLow;
             lastDir = -1;
@@ -168,14 +193,14 @@ export function buildRangeBars(
         if (lastDir === 1) {
           if (target >= bandHigh + rangeSize - eps) {
             const nextHigh = bandHigh + rangeSize;
-            emitBrick(bandHigh, nextHigh, nextHigh, bandHigh, true, curSourceMs);
+            emitBrick(bandHigh, nextHigh, nextHigh, bandHigh, true, curSourceMs, 0, 0);
             bandLow = bandHigh;
             bandHigh = nextHigh;
             continue;
           }
           if (target <= bandLow + eps) {
             // GoCharting 1x reversal brick shares [bandLow, bandHigh] peak band
-            emitBrick(bandHigh, bandLow, bandHigh, bandLow, false, curSourceMs);
+            emitBrick(bandHigh, bandLow, bandHigh, bandLow, false, curSourceMs, 0, 0);
             lastDir = -1;
             continue;
           }
@@ -185,14 +210,14 @@ export function buildRangeBars(
         // lastDir === -1
         if (target <= bandLow - rangeSize + eps) {
           const nextLow = bandLow - rangeSize;
-          emitBrick(bandLow, nextLow, bandLow, nextLow, false, curSourceMs);
+          emitBrick(bandLow, nextLow, bandLow, nextLow, false, curSourceMs, 0, 0);
           bandHigh = bandLow;
           bandLow = nextLow;
           continue;
         }
         if (target >= bandHigh - eps) {
           // GoCharting 1x reversal brick shares [bandLow, bandHigh] trough band
-          emitBrick(bandLow, bandHigh, bandHigh, bandLow, true, curSourceMs);
+          emitBrick(bandLow, bandHigh, bandHigh, bandLow, true, curSourceMs, 0, 0);
           lastDir = 1;
           continue;
         }
@@ -206,6 +231,27 @@ export function buildRangeBars(
         bandHigh = snapped;
       }
     }
+
+    const emittedCount = bars.length - startBarIdx;
+    if (emittedCount === 0) {
+      curVol += candleVol;
+      curDelta += candleDelta;
+    } else if (emittedCount === 1) {
+      bars[startBarIdx].volume = curVol + candleVol;
+      bars[startBarIdx].delta = curDelta + candleDelta;
+      curVol = 0;
+      curDelta = 0;
+    } else {
+      // Pro-rate multi-brick candle volume & delta evenly across emitted bricks (zero 0-volume phantom bricks)
+      const perBrickVol = candleVol / emittedCount;
+      const perBrickDelta = candleDelta / emittedCount;
+      for (let bIdx = startBarIdx; bIdx < bars.length; bIdx++) {
+        bars[bIdx].volume = perBrickVol + (bIdx === startBarIdx ? curVol : 0);
+        bars[bIdx].delta = perBrickDelta + (bIdx === startBarIdx ? curDelta : 0);
+      }
+      curVol = 0;
+      curDelta = 0;
+    }
   }
 
   // Emit trailing forming brick anchored cleanly at the active close
@@ -214,14 +260,35 @@ export function buildRangeBars(
     const isBull = finalClose >= candles[0].open;
     const fOpen = candles[0].open;
     emitBrick(fOpen, finalClose, Math.max(fOpen, finalClose), Math.min(fOpen, finalClose), isBull, curSourceMs);
+    curVol = 0;
+    curDelta = 0;
   } else if (lastDir === 1 && finalClose > bandHigh + eps) {
     emitBrick(bandHigh, finalClose, finalClose, bandHigh, true, curSourceMs);
+    curVol = 0;
+    curDelta = 0;
   } else if (lastDir === 1 && finalClose < bandHigh - eps) {
     emitBrick(bandHigh, finalClose, bandHigh, finalClose, false, curSourceMs);
+    curVol = 0;
+    curDelta = 0;
   } else if (lastDir === -1 && finalClose < bandLow - eps) {
     emitBrick(bandLow, finalClose, bandLow, finalClose, false, curSourceMs);
+    curVol = 0;
+    curDelta = 0;
   } else if (lastDir === -1 && finalClose > bandLow + eps) {
     emitBrick(bandLow, finalClose, finalClose, bandLow, true, curSourceMs);
+    curVol = 0;
+    curDelta = 0;
+  } else if (curVol > 0 && bars.length > 0) {
+    // Trailing inside-band activity settled right on bandHigh/bandLow: fold volume & delta into active tip bar
+    const tip = bars[bars.length - 1];
+    tip.volume += curVol;
+    tip.delta += curDelta;
+    if (!wickless) {
+      tip.high = Math.max(tip.high, formingHigh);
+      tip.low = Math.min(tip.low, formingLow);
+    }
+    curVol = 0;
+    curDelta = 0;
   }
 
   return { bars, threshold: rangeSize, timeMap };
@@ -236,11 +303,13 @@ export function buildVolumeBars(
   if (candles.length === 0) {
     return { bars: [], threshold: 0, timeMap };
   }
+  const completedForVol = candles.filter((c) => c.isComplete !== false);
+  const volSample = completedForVol.length >= 5 ? completedForVol : candles;
   const threshold =
     configuredThreshold && Number.isFinite(configuredThreshold) && configuredThreshold > 0
       ? configuredThreshold
       : resolveMedianThreshold(
-          candles.map((c) => Math.max(0, c.volume || 0)),
+          volSample.map((c) => Math.max(0, c.volume || 0)),
           2.2,
           100,
         );
@@ -254,6 +323,7 @@ export function buildVolumeBars(
   let curClose = candles[0].close;
   let curVol = 0;
   let curDelta = 0;
+  let started = false;
   let curSourceMs = candles[0].openTimeMs;
 
   const emit = (srcMs: number, vol: number, delta: number) => {
@@ -277,10 +347,11 @@ export function buildVolumeBars(
     const c = candles[i];
     const v = Math.max(0, c.volume || 0);
     const d = estimateCandleDelta(c);
-    if (curVol === 0) {
+    if (!started) {
       curOpen = c.open;
       curHigh = c.high;
       curLow = c.low;
+      started = true;
     } else {
       curHigh = Math.max(curHigh, c.high);
       curLow = Math.min(curLow, c.low);
@@ -294,10 +365,11 @@ export function buildVolumeBars(
       emit(curSourceMs, curVol, curDelta);
       curVol = 0;
       curDelta = 0;
+      started = false;
     }
   }
 
-  if (curVol > 0 || bars.length === 0) {
+  if (started || bars.length === 0) {
     emit(curSourceMs, curVol, curDelta);
   }
 
@@ -314,11 +386,18 @@ export function buildDeltaBars(
     return { bars: [], threshold: 0, timeMap };
   }
   const deltas = candles.map(estimateCandleDelta);
+  const completedAbsDeltas: number[] = [];
+  for (let i = 0; i < candles.length; i++) {
+    if (candles[i].isComplete !== false) {
+      completedAbsDeltas.push(Math.abs(deltas[i]));
+    }
+  }
+  const absDeltaSample = completedAbsDeltas.length >= 5 ? completedAbsDeltas : deltas.map((d) => Math.abs(d));
   const threshold =
     configuredThreshold && Number.isFinite(configuredThreshold) && configuredThreshold > 0
       ? configuredThreshold
       : resolveMedianThreshold(
-          deltas.map((d) => Math.abs(d)),
+          absDeltaSample,
           2.0,
           25,
         );

@@ -44,13 +44,13 @@ describe('INSIDERVIEW BENCHMARK SUITE — ALGORITHMIC MICROBENCHMARKS [B01–B12
     // 2. Store hydration
     useAppStore.setState({
       selectedSymbol: 'BTCUSDT',
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
       activeTabId: 'tab-1',
       chartTabs: [
         {
           id: 'tab-1',
           symbol: 'BTCUSDT',
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           timeframe: '15m',
           chartType: 'candlestick',
           title: 'BTCUSDT · 15m',
@@ -120,10 +120,10 @@ describe('INSIDERVIEW BENCHMARK SUITE — ALGORITHMIC MICROBENCHMARKS [B01–B12
     useAppStore.setState({
       multiChartLayout: '4x',
       chartTabs: [
-        { id: 'tab-1', title: 'BTC · 1m', symbol: 'BTCUSDT', instrumentId: 'COINDCX:SPOT:BTCUSDT', timeframe: '1m', chartType: 'candlestick' },
-        { id: 'tab-2', title: 'ETH · 5m', symbol: 'ETHUSDT', instrumentId: 'COINDCX:SPOT:ETHUSDT', timeframe: '5m', chartType: 'candlestick' },
-        { id: 'tab-3', title: 'SOL · 15m', symbol: 'SOLUSDT', instrumentId: 'COINDCX:SPOT:SOLUSDT', timeframe: '15m', chartType: 'candlestick' },
-        { id: 'tab-4', title: 'BTC Fut · 1h', symbol: 'BTCUSDT', instrumentId: 'COINDCX:FUTURES:B-BTC_USDT', timeframe: '1h', chartType: 'candlestick' },
+        { id: 'tab-1', title: 'BTC · 1m', symbol: 'BTCUSDT', instrumentId: 'BINANCE:SPOT:BTCUSDT', timeframe: '1m', chartType: 'candlestick' },
+        { id: 'tab-2', title: 'ETH · 5m', symbol: 'ETHUSDT', instrumentId: 'BINANCE:SPOT:ETHUSDT', timeframe: '5m', chartType: 'candlestick' },
+        { id: 'tab-3', title: 'SOL · 15m', symbol: 'SOLUSDT', instrumentId: 'BINANCE:SPOT:SOLUSDT', timeframe: '15m', chartType: 'candlestick' },
+        { id: 'tab-4', title: 'BTC Fut · 1h', symbol: 'BTCUSDT', instrumentId: 'BINANCE:FUTURES:B-BTC_USDT', timeframe: '1h', chartType: 'candlestick' },
       ],
     });
 
@@ -201,7 +201,7 @@ describe('INSIDERVIEW BENCHMARK SUITE — ALGORITHMIC MICROBENCHMARKS [B01–B12
 
   // B06: Footprint Tick Clustering Algorithm
   it('[MICROBENCHMARK] B06: Footprint Tick Clustering Algorithm', () => {
-    const trades = replayGen.generateTradesBatch(250, 65000, 'COINDCX:SPOT:BTCUSDT');
+    const trades = replayGen.generateTradesBatch(250, 65000, 'BINANCE:SPOT:BTCUSDT');
 
     const t0 = performance.now();
     const tickBins = new Map<number, { bidVol: number; askVol: number; delta: number; trades: number }>();
@@ -249,15 +249,15 @@ describe('INSIDERVIEW BENCHMARK SUITE — ALGORITHMIC MICROBENCHMARKS [B01–B12
 
   // B08: SQLite Engine Benchmark Source Reference
   it('[MICROBENCHMARK] B08: SQLite Engine Benchmark Source Reference & Test File Existence', () => {
-    // Blocker 5 Requirement: Do not copy fixed telemetry into Vitest assertions.
-    // Verify that the dedicated Python engine benchmark exists and is registered.
-    const pyBenchmarkPath = path.resolve(process.cwd(), 'backend', 'tests', 'test_benchmark_sqlite_engine.py');
-    expect(fs.existsSync(pyBenchmarkPath)).toBe(true);
+    // Verify that the authoritative TypeScript SQLite WAL store and 3-tier storage audit test exist.
+    const sqliteStorePath = path.resolve(process.cwd(), 'electron', 'storage', 'sqlite-app-store.ts');
+    const storageAuditPath = path.resolve(process.cwd(), 'src', 'test', 'StorageAndArchitectureAudit.test.tsx');
+    expect(fs.existsSync(sqliteStorePath)).toBe(true);
+    expect(fs.existsSync(storageAuditPath)).toBe(true);
 
-    const content = fs.readFileSync(pyBenchmarkPath, 'utf-8');
-    expect(content).toContain('test_b08_sqlite_wal_batch_insert_and_query_benchmark');
-    expect(content).toContain('test_b08_footprint_cluster_batch_persistence');
-    console.log(`[MICROBENCHMARK B08] Authoritative SQLite WAL benchmark verified at ${pyBenchmarkPath}`);
+    const storeContent = fs.readFileSync(sqliteStorePath, 'utf-8');
+    expect(storeContent).toContain('journal_mode');
+    console.log(`[MICROBENCHMARK B08] Authoritative SQLite WAL engine verified at ${sqliteStorePath}`);
   });
 
   // B09: UI Interaction Frame Metrics Mathematical Processing
@@ -279,7 +279,7 @@ describe('INSIDERVIEW BENCHMARK SUITE — ALGORITHMIC MICROBENCHMARKS [B01–B12
 
   // B10: In-Memory Trade Deduplication Hash Table Throughput
   it('[MICROBENCHMARK] B10: In-Memory Trade Deduplication Hash Table Throughput', () => {
-    const backlog = replayGen.generateTradesBatch(10000, 65000, 'COINDCX:SPOT:BTCUSDT');
+    const backlog = replayGen.generateTradesBatch(10000, 65000, 'BINANCE:SPOT:BTCUSDT');
 
     const t0 = performance.now();
     const seenMap = new Map<string, boolean>();

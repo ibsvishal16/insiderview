@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import { toV2CanonicalInstrumentId, toV2Timeframe, v2Bridge } from '../../services/v2-bridge';
 import { useAppStore } from '../../store/useAppStore';
 import type {
   PythonScriptDefinition,
@@ -120,10 +121,20 @@ function formatShortDateUtc(sec: number | null | undefined): string {
   });
 }
 
-export const PythonStudioModal: React.FC = () => {
+export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const isOpen = useAppStore((s) => s.isPythonStudioOpen);
   const initialMode = useAppStore((s) => s.pythonStudioInitialMode);
   const setIsOpen = useAppStore((s) => s.setPythonStudioOpen);
+  const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
+  const openBottomTradingMode = useAppStore((s) => s.openBottomTradingMode);
+  const isVisible = embedded || isOpen;
+  const handleClose = useCallback(() => {
+    if (embedded) {
+      setPaperBottomPanelOpen(false);
+    } else {
+      setIsOpen(false);
+    }
+  }, [embedded, setIsOpen, setPaperBottomPanelOpen]);
   const pythonStudioDraft = useAppStore((s) => s.pythonStudioDraft);
   const setAiAssistantOpen = useAppStore((s) => s.setAiAssistantOpen);
   const appTheme = useAppStore((s) => s.appTheme);
@@ -137,6 +148,8 @@ export const PythonStudioModal: React.FC = () => {
   const clearActivePythonOverlays = useAppStore((s) => s.clearActivePythonOverlays);
 
   const isLight = appTheme === 'light';
+  const safeCandles = Array.isArray(candles) ? candles : [];
+  const safeOverlays = Array.isArray(activePythonOverlays) ? activePythonOverlays : [];
 
   const [templates, setTemplates] = useState<PythonScriptDefinition[]>([
     FALLBACK_BACKTEST_TEMPLATE,
@@ -177,12 +190,12 @@ export const PythonStudioModal: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isVisible) return;
     void loadScripts();
-  }, [isOpen, loadScripts]);
+  }, [isVisible, loadScripts]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isVisible) return;
     setMode(initialMode);
     if (initialMode === 'indicator' && selectedId === 'tpl_ema_cross_strategy') {
       const indTpl = templates.find((t) => t.mode === 'indicator') ?? FALLBACK_INDICATOR_TEMPLATE;
@@ -195,11 +208,11 @@ export const PythonStudioModal: React.FC = () => {
       setScriptName(btTpl.name);
       setCode(btTpl.code);
     }
-  }, [isOpen, initialMode]);
+  }, [isVisible, initialMode]);
 
   const appliedDraftNonceRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!isOpen || !pythonStudioDraft) return;
+    if (!isVisible || !pythonStudioDraft) return;
     if (appliedDraftNonceRef.current === pythonStudioDraft.nonce) return;
     appliedDraftNonceRef.current = pythonStudioDraft.nonce;
     setMode(pythonStudioDraft.mode);
@@ -211,16 +224,16 @@ export const PythonStudioModal: React.FC = () => {
     setCode(pythonStudioDraft.code);
     setRunResult(null);
     setStatusMsg('Loaded AI draft code into Python Studio. Click Compile / Run to execute.');
-  }, [isOpen, pythonStudioDraft]);
+  }, [isVisible, pythonStudioDraft]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (embedded || !isOpen) return;
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setIsOpen(false);
     };
     window.addEventListener('keydown', onEsc);
     return () => window.removeEventListener('keydown', onEsc);
-  }, [isOpen, setIsOpen]);
+  }, [embedded, isOpen, setIsOpen]);
 
   const selectScript = (item: PythonScriptDefinition) => {
     setSelectedId(item.id);
@@ -257,7 +270,9 @@ export const PythonStudioModal: React.FC = () => {
         code,
       });
       if (res.ok) {
-        setSavedScripts(res.scripts);
+        if (Array.isArray(res.scripts)) {
+          setSavedScripts(res.scripts);
+        }
         if (res.script) setSelectedId(res.script.id);
         setStatusMsg('Saved script to local SQLite workspace.');
       } else {
@@ -271,7 +286,11 @@ export const PythonStudioModal: React.FC = () => {
   const handleDeleteScript = async (id: string) => {
     const res = await backendClient.deletePythonScript(id);
     if (res.ok) {
-      setSavedScripts(res.scripts);
+      if (Array.isArray(res.scripts)) {
+        setSavedScripts(res.scripts);
+      } else {
+        setSavedScripts((prev) => prev.filter((s) => s.id !== id));
+      }
       removeActivePythonOverlay(id);
       if (selectedId === id) {
         const fallback = templates[0] ?? FALLBACK_BACKTEST_TEMPLATE;
@@ -312,10 +331,110 @@ export const PythonStudioModal: React.FC = () => {
       }
 
       const useChartCandles = rangePreset === 'chart';
+      if (v2Bridge.isActive() && v2Bridge.client && mode === 'backtest') {
+        const instId = toV2CanonicalInstrumentId(selectedInstrumentId || selectedSymbol);
+        const tf = toV2Timeframe(activeTimeframe);
+        const v2Res = await v2Bridge.client.backtestClient.runBacktest({
+          instrument_id: instId,
+          timeframe: tf,
+          code,
+          initial_capital: cap,
+          limit: useChartCandles ? Math.max(50, safeCandles.length) : 1000,
+          ...(startTimeMs !== undefined ? { start_time: new Date(startTimeMs).toISOString() } : {}),
+          ...(endTimeMs !== undefined ? { end_time: new Date(endTimeMs).toISOString() } : {}),
+        });
+        let peakEq = Math.max(1e-6, v2Res.metrics.initial_capital);
+        const mappedEquityCurve = v2Res.equity_curve.map((pt) => {
+          if (pt.equity > peakEq) peakEq = pt.equity;
+          const dd = peakEq > 0 ? ((peakEq - pt.equity) / peakEq) * 100 : 0;
+          return {
+            timeSec: Math.floor(pt.timestamp_ms / 1000),
+            equity: pt.equity,
+            drawdownPct: Number(dd.toFixed(2)),
+          };
+        });
+        const mappedMarkers = v2Res.trade_markers.map((m) => ({
+          timeSec: Math.floor(m.timestamp_ms / 1000),
+          side: m.side,
+          label: `${m.side} (${m.reason})`,
+          color: m.side === 'BUY' ? '#089981' : '#F23645',
+          price: m.price,
+        }));
+        const mappedRes: PythonScriptRunResponse = {
+          ok: true,
+          symbol: selectedSymbol,
+          timeframe: tf,
+          candleCount: v2Res.candles_count,
+          elapsedMs: v2Res.metrics.execution_time_ms,
+          plots: [],
+          markers: mappedMarkers,
+          logs: [`platform_v2 sandbox backtest completed (${v2Res.candles_count} bars)`],
+          backtest: {
+            metrics: {
+              initialCapital: v2Res.metrics.initial_capital,
+              finalEquity: v2Res.metrics.final_equity,
+              netProfit: v2Res.metrics.net_pnl,
+              netProfitPct:
+                v2Res.metrics.initial_capital > 0
+                  ? (v2Res.metrics.net_pnl / v2Res.metrics.initial_capital) * 100
+                  : 0,
+              totalTrades: v2Res.metrics.total_trades,
+              winningTrades: Math.round(
+                (v2Res.metrics.win_rate_pct / 100) * v2Res.metrics.total_trades,
+              ),
+              losingTrades: Math.max(
+                0,
+                v2Res.metrics.total_trades -
+                  Math.round((v2Res.metrics.win_rate_pct / 100) * v2Res.metrics.total_trades),
+              ),
+              winRatePct: v2Res.metrics.win_rate_pct,
+              profitFactor: v2Res.metrics.profit_factor ?? 0,
+              expectancy:
+                v2Res.metrics.total_trades > 0
+                  ? v2Res.metrics.net_pnl / v2Res.metrics.total_trades
+                  : 0,
+              grossProfit: Math.max(0, v2Res.metrics.net_pnl),
+              grossLoss: Math.min(0, v2Res.metrics.net_pnl),
+              maxDrawdown:
+                (v2Res.metrics.initial_capital * v2Res.metrics.max_drawdown_pct) / 100,
+              maxDrawdownPct: v2Res.metrics.max_drawdown_pct,
+              sharpeRatio: v2Res.metrics.sharpe_ratio,
+              avgWin: 0,
+              avgLoss: 0,
+              avgHoldBars: 0,
+            },
+            equityCurve: mappedEquityCurve,
+            trades: v2Res.trades.map((tr, idx) => ({
+              id: idx + 1,
+              side: tr.side === 'BUY' ? 'LONG' : 'SHORT',
+              entryTimeSec: Math.floor(tr.entry_ts_ms / 1000),
+              exitTimeSec: Math.floor(tr.exit_ts_ms / 1000),
+              entryPrice: tr.entry_price,
+              exitPrice: tr.exit_price,
+              qty: tr.lot_size,
+              pnl: tr.pnl,
+              pnlPct:
+                tr.entry_price > 0
+                  ? ((tr.exit_price - tr.entry_price) / tr.entry_price) * 100 * (tr.side === 'BUY' ? 1 : -1)
+                  : 0,
+              exitReason: tr.reason,
+              barsHeld: 1,
+            })),
+            markers: mappedMarkers,
+          },
+        };
+        setRunResult(mappedRes);
+        if (plotOnChart) {
+          setActivePythonOverlay(selectedId, scriptName || 'Python Strategy', [], mappedRes.markers);
+        }
+        setResultTab('summary');
+        return;
+      }
+
       const res = await backendClient.runPythonScript({
         code,
         candles: useChartCandles
-          ? candles.map((c) => ({
+          ? safeCandles.map((c) => ({
               openTimeMs: c.openTimeMs,
               open: c.open,
               high: c.high,
@@ -335,12 +454,28 @@ export const PythonStudioModal: React.FC = () => {
         ...(startTimeMs !== undefined ? { startTimeMs } : {}),
         ...(endTimeMs !== undefined ? { endTimeMs } : {}),
       });
-      setRunResult(res);
-      if (res.ok) {
+      const normalizedRes: PythonScriptRunResponse = {
+        ...res,
+        ok: Boolean(res?.ok),
+        symbol: res?.symbol || selectedSymbol,
+        timeframe: res?.timeframe || activeTimeframe,
+        candleCount: typeof res?.candleCount === 'number' ? res.candleCount : safeCandles.length,
+        plots: Array.isArray(res?.plots) ? res.plots : [],
+        markers: Array.isArray(res?.markers) ? res.markers : [],
+        logs: Array.isArray(res?.logs) ? res.logs : [],
+        backtest: res?.backtest ?? null,
+      };
+      setRunResult(normalizedRes);
+      if (normalizedRes.ok) {
         if (plotOnChart) {
-          setActivePythonOverlay(selectedId, scriptName || 'Python Script', res.plots, res.markers);
+          setActivePythonOverlay(
+            selectedId,
+            scriptName || 'Python Script',
+            normalizedRes.plots,
+            normalizedRes.markers,
+          );
         }
-        if (res.backtest) {
+        if (normalizedRes.backtest) {
           setResultTab('summary');
         } else {
           setResultTab('logs');
@@ -353,7 +488,8 @@ export const PythonStudioModal: React.FC = () => {
     }
   };
 
-  const isPlottedOnChart = activePythonOverlays.some((o) => o.scriptId === selectedId);
+  const safeSavedScripts = Array.isArray(savedScripts) ? savedScripts : [];
+  const isPlottedOnChart = safeOverlays.some((o) => o.scriptId === selectedId);
 
   const equitySvgData = useMemo(() => {
     const curve = runResult?.backtest?.equityCurve ?? [];
@@ -378,7 +514,7 @@ export const PythonStudioModal: React.FC = () => {
     return { width, height, points: coords.join(' '), baseY, isProfit };
   }, [runResult]);
 
-  if (!isOpen) return null;
+  if (!isVisible) return null;
 
   const palette = {
     overlay: isLight ? 'rgba(15, 23, 42, 0.45)' : 'rgba(2, 6, 23, 0.76)',
@@ -393,42 +529,40 @@ export const PythonStudioModal: React.FC = () => {
   };
 
   const bt = runResult?.backtest;
+  const safePlots = Array.isArray(runResult?.plots) ? runResult.plots : [];
+  const safeMarkers = Array.isArray(runResult?.markers) ? runResult.markers : [];
+  const safeLogs = Array.isArray(runResult?.logs) ? runResult.logs : [];
+  const safeBtTrades = Array.isArray(bt?.trades) ? bt.trades : [];
 
-  return (
-    <div
-      data-testid="python-studio-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Python Custom Indicator & Strategy Backtester"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) setIsOpen(false);
-      }}
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 1300,
-        background: palette.overlay,
-        backdropFilter: 'blur(5px)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 18,
-      }}
-    >
+  const studioBody = (
       <div
         data-testid="python-studio-modal"
-        style={{
-          width: 'min(1160px, 96vw)',
-          height: 'min(800px, 92vh)',
-          background: palette.bg,
-          border: `1px solid ${palette.border}`,
-          borderRadius: 12,
-          boxShadow: '0 24px 64px rgba(0, 0, 0, 0.6)',
-          display: 'flex',
-          flexDirection: 'column',
-          overflow: 'hidden',
-          color: palette.text,
-        }}
+        style={
+          embedded
+            ? {
+                width: '100%',
+                height: '100%',
+                flex: 1,
+                minHeight: 0,
+                background: palette.bg,
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+                color: palette.text,
+              }
+            : {
+                width: 'min(1160px, 96vw)',
+                height: 'min(800px, 92vh)',
+                background: palette.bg,
+                border: `1px solid ${palette.border}`,
+                borderRadius: 12,
+                boxShadow: '0 24px 64px rgba(0, 0, 0, 0.6)',
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+                color: palette.text,
+              }
+        }
       >
         {/* Top Studio Bar */}
         <div
@@ -448,7 +582,7 @@ export const PythonStudioModal: React.FC = () => {
             <div>
               <div style={{ fontSize: 14, fontWeight: 600 }}>Python Script Studio &amp; Strategy Backtester</div>
               <div style={{ fontSize: 11, color: palette.subText }}>
-                Target: <strong>{selectedSymbol}</strong> ({activeTimeframe}) · {candles.length} candles loaded
+                Target: <strong>{selectedSymbol}</strong> ({activeTimeframe}) · {safeCandles.length} candles loaded
               </div>
             </div>
           </div>
@@ -458,8 +592,12 @@ export const PythonStudioModal: React.FC = () => {
               type="button"
               data-testid="py-open-ai-btn"
               onClick={() => {
-                setIsOpen(false);
-                setAiAssistantOpen(true);
+                if (embedded) {
+                  openBottomTradingMode('ai');
+                } else {
+                  setIsOpen(false);
+                  setAiAssistantOpen(true);
+                }
               }}
               style={{
                 display: 'inline-flex',
@@ -499,7 +637,7 @@ export const PythonStudioModal: React.FC = () => {
               <span>ta.* Docs</span>
             </button>
 
-            {activePythonOverlays.length > 0 && (
+            {safeOverlays.length > 0 && (
               <button
                 type="button"
                 data-testid="py-clear-chart-btn"
@@ -518,7 +656,7 @@ export const PythonStudioModal: React.FC = () => {
                 }}
               >
                 <EyeOff size={13} />
-                <span>Clear Chart ({activePythonOverlays.length})</span>
+                <span>Clear Chart ({safeOverlays.length})</span>
               </button>
             )}
 
@@ -526,7 +664,7 @@ export const PythonStudioModal: React.FC = () => {
               type="button"
               data-testid="python-studio-close-btn"
               aria-label="Close Python Studio"
-              onClick={() => setIsOpen(false)}
+              onClick={handleClose}
               style={{
                 border: `1px solid ${palette.border}`,
                 background: palette.bg,
@@ -608,13 +746,13 @@ export const PythonStudioModal: React.FC = () => {
               </button>
             </div>
 
-            {savedScripts.length > 0 && (
+            {safeSavedScripts.length > 0 && (
               <div>
                 <div style={{ fontSize: 10.5, fontWeight: 600, color: palette.subText, marginBottom: 5 }}>
-                  MY SAVED SCRIPTS ({savedScripts.length})
+                  MY SAVED SCRIPTS ({safeSavedScripts.length})
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                  {savedScripts.map((sc) => {
+                  {safeSavedScripts.map((sc) => {
                     const active = selectedId === sc.id;
                     return (
                       <div
@@ -789,7 +927,7 @@ export const PythonStudioModal: React.FC = () => {
                           fontSize: 11,
                         }}
                       >
-                        <option value="chart">Chart Bars ({candles.length})</option>
+                        <option value="chart">Chart Bars ({safeCandles.length})</option>
                         <option value="7d">7 Days</option>
                         <option value="30d">30 Days</option>
                         <option value="3m">3 Months</option>
@@ -1105,8 +1243,8 @@ export const PythonStudioModal: React.FC = () => {
                   {(
                     [
                       { id: 'summary', label: 'Backtest Summary & Equity' },
-                      { id: 'trades', label: `Trades (${bt?.trades.length ?? 0})` },
-                      { id: 'logs', label: `Console & Plots (${runResult?.plots.length ?? 0})` },
+                      { id: 'trades', label: `Trades (${safeBtTrades.length})` },
+                      { id: 'logs', label: `Console & Plots (${safePlots.length})` },
                     ] as const
                   ).map((t) => (
                     <button
@@ -1251,12 +1389,12 @@ export const PythonStudioModal: React.FC = () => {
                     </div>
                   ) : (
                     <div style={{ fontSize: 12.5, color: palette.subText }}>
-                      Indicator executed cleanly ({runResult.plots.length} plot series, {runResult.markers.length} signal markers).
+                      Indicator executed cleanly ({safePlots.length} plot series, {safeMarkers.length} signal markers).
                       Switch mode to <strong>Backtester</strong> and call <code>backtest(...)</code> to see P&amp;L and equity curve metrics.
                     </div>
                   )
                 ) : resultTab === 'trades' ? (
-                  bt && bt.trades.length > 0 ? (
+                  bt && safeBtTrades.length > 0 ? (
                     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                       <thead>
                         <tr style={{ textAlign: 'left', color: palette.subText, borderBottom: `1px solid ${palette.border}` }}>
@@ -1271,7 +1409,7 @@ export const PythonStudioModal: React.FC = () => {
                         </tr>
                       </thead>
                       <tbody>
-                        {bt.trades.map((tr) => (
+                        {safeBtTrades.map((tr) => (
                           <tr key={tr.id} style={{ borderBottom: `1px solid ${palette.border}` }}>
                             <td style={{ padding: '6px 8px' }}>{tr.id}</td>
                             <td style={{ padding: '6px 8px', color: tr.side === 'LONG' ? '#10B981' : '#F23645', fontWeight: 600 }}>
@@ -1297,9 +1435,9 @@ export const PythonStudioModal: React.FC = () => {
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
                     <div style={{ color: palette.subText }}>
-                      Plotted Series: {runResult.plots.map((p) => `${p.name} (${p.data.length} pts)`).join(', ') || 'None'}
+                      Plotted Series: {safePlots.map((p) => `${p.name} (${Array.isArray(p.data) ? p.data.length : 0} pts)`).join(', ') || 'None'}
                     </div>
-                    {runResult.logs.length > 0 ? (
+                    {safeLogs.length > 0 ? (
                       <pre
                         style={{
                           margin: 0,
@@ -1312,7 +1450,7 @@ export const PythonStudioModal: React.FC = () => {
                           fontSize: 11.5,
                         }}
                       >
-                        {runResult.logs.join('\n')}
+                        {safeLogs.join('\n')}
                       </pre>
                     ) : (
                       <div style={{ color: palette.subText }}>No print() logs emitted.</div>
@@ -1324,6 +1462,34 @@ export const PythonStudioModal: React.FC = () => {
           </div>
         </div>
       </div>
+  );
+
+  if (embedded) {
+    return studioBody;
+  }
+
+  return (
+    <div
+      data-testid="python-studio-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Python Custom Indicator & Strategy Backtester"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setIsOpen(false);
+      }}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 1300,
+        background: palette.overlay,
+        backdropFilter: 'blur(5px)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 18,
+      }}
+    >
+      {studioBody}
     </div>
   );
 };

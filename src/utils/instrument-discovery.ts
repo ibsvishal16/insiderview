@@ -23,7 +23,6 @@ export const FYERS_CATEGORY_TABS: ReadonlyArray<{ id: CategoryFilter; label: str
 export const BINANCE_CATEGORY_TABS: ReadonlyArray<{ id: CategoryFilter; label: string }> = [
   { id: 'ALL', label: 'All' },
   { id: 'SPOT', label: 'Spot' },
-  { id: 'FUTURES', label: 'Futures' },
 ];
 
 export const COINDCX_CATEGORY_TABS: ReadonlyArray<{ id: CategoryFilter; label: string }> = [
@@ -44,40 +43,6 @@ export const ALL_FEEDS_CATEGORY_TABS: ReadonlyArray<{ id: CategoryFilter; label:
   { id: 'FOREX', label: 'Forex' },
   { id: 'CRYPTO', label: 'Crypto' },
 ];
-
-/**
- * The strict 22 CoinDCX trading pairs shown in the terminal.
- * All other CoinDCX markets are pruned.
- */
-export const COINDCX_ALLOWED_SYMBOLS: ReadonlySet<string> = new Set([
-  'BTCUSDT',
-  'ETHUSDT',
-  'XAUUSDT',
-  'ZECUSDT',
-  'SOLUSDT',
-  'XRPUSDT',
-  'CLUSDT',
-  'BNBUSDT',
-  '1000PEPEUSDT',
-  'PEPEUSDT',
-  'DOGEUSDT',
-  'ENAUSDT',
-  'UNIUSDT',
-  'SUIUSDT',
-  'ADAUSDT',
-  'LINKUSDT',
-  'AVAXUSDT',
-  'AAVEUSDT',
-  'PAXGUSDT',
-  'ARBUSDT',
-  'LTCUSDT',
-  'INJUSDT',
-  'ONDOUSDT',
-]);
-
-export function isAllowedCoinDcxSymbol(symbol: string): boolean {
-  return COINDCX_ALLOWED_SYMBOLS.has(symbol.trim().toUpperCase());
-}
 
 export function getCategoryTabsForExchange(
   exchange: ExchangeFilter,
@@ -117,9 +82,9 @@ export function formatInstrumentFeedMeta(
 ): InstrumentFeedMeta {
   if (!inst) {
     return {
-      provider: 'CoinDCX',
+      provider: 'Binance',
       product: 'Spot',
-      badgeText: 'CoinDCX Spot',
+      badgeText: 'Binance Spot',
       chipClass: 'spot',
       isLiveSupported: true,
     };
@@ -187,31 +152,52 @@ export function formatInstrumentFeedMeta(
       isLiveSupported: true,
     };
   }
-  if (inst.dataProvider === 'BINANCE' || inst.dataProvider === 'Binance') {
-    const isFutures = inst.productType === 'FUTURES';
+  if (inst.dataProvider?.toUpperCase().startsWith('COINDCX')) {
+    const isFut = inst.productType === 'FUTURES' || inst.dataProvider.toUpperCase() === 'COINDCX_FUTURES';
     return {
-      provider: 'Binance',
-      product: isFutures ? 'Futures' : 'Spot',
-      badgeText: isFutures ? 'Binance Futures' : 'Binance Spot',
-      chipClass: isFutures ? 'futures' : 'spot',
+      provider: 'CoinDCX',
+      product: isFut ? 'Futures' : 'Spot',
+      badgeText: isFut ? 'CoinDCX Futures' : 'CoinDCX Spot',
+      chipClass: isFut ? 'futures' : 'spot',
       isLiveSupported: true,
     };
   }
-  if (inst.productType === 'FUTURES') {
+  if (inst.dataProvider?.toUpperCase().startsWith('BINANCE')) {
+    const isFut = inst.productType === 'FUTURES' || inst.dataProvider.toUpperCase() === 'BINANCE_FUTURES';
     return {
-      provider: 'CoinDCX',
+      provider: 'Binance',
+      product: isFut ? 'Futures' : 'Spot',
+      badgeText: isFut ? 'Binance Futures' : 'Binance Spot',
+      chipClass: isFut ? 'futures' : 'spot',
+      isLiveSupported: true,
+    };
+  }
+  if (inst.dataProvider === 'DERIBIT' && inst.productType === 'FUTURES') {
+    return {
+      provider: 'Deribit',
       product: 'Futures',
-      badgeText: 'CoinDCX Futures',
+      badgeText: 'Deribit Futures',
       chipClass: 'futures',
       isLiveSupported: true,
     };
   }
+  if (inst.productType === 'FUTURES') {
+    const provLabel = inst.dataProvider || 'Binance';
+    return {
+      provider: provLabel,
+      product: 'Futures',
+      badgeText: `${provLabel} Futures`,
+      chipClass: 'futures',
+      isLiveSupported: inst.dataProvider === 'BINANCE' || inst.dataProvider === 'DERIBIT',
+    };
+  }
+  const provLabel = inst.dataProvider || 'Binance';
   return {
-    provider: 'CoinDCX',
+    provider: provLabel,
     product: 'Spot',
-    badgeText: 'CoinDCX Spot',
+    badgeText: `${provLabel} Spot`,
     chipClass: 'spot',
-    isLiveSupported: true,
+    isLiveSupported: inst.dataProvider === 'BINANCE',
   };
 }
 
@@ -279,10 +265,17 @@ export function matchesInstrumentExchange(
   exchangeFilter: ExchangeFilter,
 ): boolean {
   if (exchangeFilter === 'ALL') return true;
+  const prov = (inst.dataProvider || '').toUpperCase();
   if (exchangeFilter === 'EXNESS_API') {
-    return inst.dataProvider === 'EXNESS_API' || inst.dataProvider === 'EXNESS';
+    return prov === 'EXNESS_API' || prov === 'EXNESS';
   }
-  return inst.dataProvider === exchangeFilter;
+  if (exchangeFilter === 'BINANCE') {
+    return prov === 'BINANCE' || prov.startsWith('BINANCE_');
+  }
+  if (exchangeFilter === 'COINDCX') {
+    return prov === 'COINDCX' || prov.startsWith('COINDCX_');
+  }
+  return prov === exchangeFilter;
 }
 
 /**
@@ -316,6 +309,43 @@ const FYERS_PRIORITY_SYMBOLS: Readonly<Record<string, number>> = {
 };
 
 /**
+ * Exact 31-script display order for Exness discovery when query is empty.
+ */
+const EXNESS_PRIORITY_SYMBOLS: Readonly<Record<string, number>> = {
+  BTCUSD: 0,
+  ETHUSD: 1,
+  XAUUSD: 2,
+  XAGUSD: 3,
+  USOIL: 4,
+  EURUSD: 5,
+  GBPUSD: 6,
+  NZDUSD: 7,
+  AUDUSD: 8,
+  EURGBP: 9,
+  EURAUD: 10,
+  GBPAUD: 11,
+  USDCAD: 12,
+  NZDCAD: 13,
+  GBPCAD: 14,
+  EURCAD: 15,
+  AUDCAD: 16,
+  EURJPY: 17,
+  NZDJPY: 18,
+  GBPJPY: 19,
+  USDJPY: 20,
+  CADJPY: 21,
+  CHFJPY: 22,
+  EURCHF: 23,
+  CADCHF: 24,
+  GBPCHF: 25,
+  AUDCHF: 26,
+  NZDCHF: 27,
+  GBPNZD: 28,
+  EURNZD: 29,
+  AUDNZD: 30,
+};
+
+/**
  * Filters and ranks the instrument catalog by provider, market type, and query.
  */
 export function filterDiscoveryInstruments(
@@ -330,6 +360,17 @@ export function filterDiscoveryInstruments(
   const q = options.query.trim().toLowerCase();
   const qTokens = q ? q.split(/\s+/).filter(Boolean) : [];
   const filtered = instruments.filter((inst) => {
+    // Exclude removed Delta Exchange entries while keeping Binance, CoinDCX, FYERS, and Exness active
+    const provUpper = (inst.dataProvider || '').toUpperCase();
+    const idUpper = (inst.id || '').toUpperCase();
+    if (
+      provUpper === 'DELTA' ||
+      provUpper === 'DELTA_INDIA' ||
+      idUpper.startsWith('DELTA:') ||
+      idUpper.startsWith('DELTA_INDIA:')
+    ) {
+      return false;
+    }
     // Purge unbacked Stock and Index instruments unless from FYERS provider
     if (
       (inst.assetCategory === 'STOCK' ||
@@ -352,7 +393,11 @@ export function filterDiscoveryInstruments(
     const providerRank: Record<string, number> = {
       FYERS: 0,
       BINANCE: 1,
+      BINANCE_SPOT: 1,
+      BINANCE_FUTURES: 1,
       COINDCX: 2,
+      COINDCX_SPOT: 2,
+      COINDCX_FUTURES: 2,
       EXNESS_API: 3,
     };
     filtered.sort((a, b) => {
@@ -387,6 +432,18 @@ export function filterDiscoveryInstruments(
       const aIdx = a.assetCategory === 'INDEX' ? 0 : 1;
       const bIdx = b.assetCategory === 'INDEX' ? 0 : 1;
       if (aIdx !== bIdx) return aIdx - bIdx;
+      return aSym.localeCompare(bSym);
+    });
+  } else if (options.exchange === 'EXNESS_API') {
+    filtered.sort((a, b) => {
+      const aSym = a.symbol.toUpperCase();
+      const bSym = b.symbol.toUpperCase();
+      const ap = EXNESS_PRIORITY_SYMBOLS[aSym];
+      const bp = EXNESS_PRIORITY_SYMBOLS[bSym];
+      if (ap !== undefined || bp !== undefined) {
+        if (ap !== undefined && bp !== undefined) return ap - bp;
+        return ap !== undefined ? -1 : 1;
+      }
       return aSym.localeCompare(bSym);
     });
   }

@@ -8,11 +8,9 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - package.json
+asarUnpack:
+  - "**/node_modules/@duckdb/**/*"
 extraResources:
-  - from: backend/dist/insiderview-backend
-    to: backend
-    filter:
-      - "**/*"
   - from: build/team-seed
     to: team-seed
     filter:

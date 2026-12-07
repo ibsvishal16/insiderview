@@ -61,7 +61,8 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
   const w = plotBounds.width;
   const h = plotBounds.height;
 
-  const formatPrice = (p: number) => {
+  const formatPrice = (p: number | undefined | null) => {
+    if (typeof p !== 'number' || !Number.isFinite(p)) return '--';
     return p >= 1000 ? p.toFixed(2) : p >= 1 ? p.toFixed(4) : p.toFixed(6);
   };
 
@@ -165,10 +166,15 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
                   }}
                 >
                   {isProfitable ? '+' : ''}
-                  {pos.currency === 'INR'
-                    ? (pos.unrealizedPnl >= 0 ? `₹${pos.unrealizedPnl.toFixed(2)}` : `-₹${Math.abs(pos.unrealizedPnl).toFixed(2)}`)
-                    : (pos.unrealizedPnl >= 0 ? `$${pos.unrealizedPnl.toFixed(2)}` : `-$${Math.abs(pos.unrealizedPnl).toFixed(2)}`)}
-                  {' '}({pos.unrealizedPnlPercent.toFixed(2)}%)
+                  {(() => {
+                    const uPnl = Number.isFinite(pos.unrealizedPnl) ? pos.unrealizedPnl : 0;
+                    const uPct = Number.isFinite(pos.unrealizedPnlPercent) ? pos.unrealizedPnlPercent : 0;
+                    const amt =
+                      pos.currency === 'INR'
+                        ? uPnl >= 0 ? `₹${uPnl.toFixed(2)}` : `-₹${Math.abs(uPnl).toFixed(2)}`
+                        : uPnl >= 0 ? `$${uPnl.toFixed(2)}` : `-$${Math.abs(uPnl).toFixed(2)}`;
+                    return `${amt} (${uPct.toFixed(2)}%)`;
+                  })()}
                 </span>
               )}
 
@@ -373,7 +379,7 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
             <div
               key={`chart-exec-${tr.id}`}
               data-testid={`chart-exec-marker-${tr.id}`}
-              title={`Executed ${tr.side} ${tr.qty} ${tr.symbol} @ ${formatPrice(tr.exitPrice)} (P&L: ${tr.realizedPnl >= 0 ? '+' : ''}$${tr.realizedPnl.toFixed(2)})`}
+              title={`Executed ${tr.side} ${tr.qty} ${tr.symbol} @ ${formatPrice(tr.exitPrice)} (P&L: ${(Number.isFinite(tr.realizedPnl) ? tr.realizedPnl : 0) >= 0 ? '+' : ''}$${(Number.isFinite(tr.realizedPnl) ? tr.realizedPnl : 0).toFixed(2)})`}
               style={{
                 position: 'absolute',
                 top: `${y - 9}px`,

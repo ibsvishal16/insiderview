@@ -19,10 +19,10 @@ const mockSpotInstrument = {
 };
 
 const mockFuturesInstrument = {
-  id: 'COINDCX:FUTURES:B-BTC_USDT',
+  id: 'BINANCE:FUTURES:B-BTC_USDT',
   symbol: 'BTCUSDT',
   displayName: 'BTCUSDT Perpetual Futures',
-  dataProvider: 'COINDCX',
+  dataProvider: 'BINANCE',
   productType: 'FUTURES' as const,
   baseCurrency: 'BTC',
   quoteCurrency: 'USDT',
@@ -303,9 +303,9 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
       const futuresTrade = {
         tradeId: 'futures-large-tx-2',
         hasExplicitTradeId: true,
-        instrumentId: 'COINDCX:FUTURES:B-BTC_USDT',
+        instrumentId: 'BINANCE:FUTURES:B-BTC_USDT',
         symbol: 'BTCUSDT',
-        provider: 'COINDCX',
+        provider: 'BINANCE',
         productType: 'FUTURES',
         timestampMs: 1795000045000,
         receiveTimestampMs: 1795000045050,
@@ -321,9 +321,9 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
         const id = (params.instrumentId || '').toUpperCase();
         if (id.includes('FUTURES') || id.includes('B-BTC_USDT')) {
           return {
-            instrumentId: 'COINDCX:FUTURES:B-BTC_USDT',
+            instrumentId: 'BINANCE:FUTURES:B-BTC_USDT',
             symbol: 'BTCUSDT',
-            provider: 'COINDCX',
+            provider: 'BINANCE',
             productType: 'FUTURES',
             available: true,
             reason: null,
@@ -355,7 +355,7 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
       act(() => {
         useAppStore.setState({
           selectedSymbol: 'BTCUSDT',
-          selectedInstrumentId: 'COINDCX:FUTURES:B-BTC_USDT',
+          selectedInstrumentId: 'BINANCE:FUTURES:B-BTC_USDT',
         });
       });
 
@@ -493,9 +493,9 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
       expect(gradients.length).toBe(2);
       expect(gradients[0].id).not.toBe(gradients[1].id);
 
-      const filters = container.querySelectorAll('filter[id^="ball-3d-shadow-"]');
-      expect(filters.length).toBe(2);
-      expect(filters[0].id).not.toBe(filters[1].id);
+      const redGradients = container.querySelectorAll('radialGradient[id^="ball-3d-red-"]');
+      expect(redGradients.length).toBe(2);
+      expect(redGradients[0].id).not.toBe(redGradients[1].id);
     });
   });
 

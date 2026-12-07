@@ -42,6 +42,8 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     const chartTypeBtn = screen.getByTestId('chart-type-dropdown-btn');
 
     fireEvent.click(chartTypeBtn);
+    expect(screen.getByTestId('chart-type-menu-option-footprint')).toBeInTheDocument();
+    expect(screen.queryByTestId('chart-type-menu-option-footprint-inner')).not.toBeInTheDocument();
     const volCandlesOption = screen.getByTestId('chart-type-menu-option-volume-candles');
     expect(volCandlesOption).toHaveTextContent('Volume Candles');
 
@@ -286,5 +288,45 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
 
     fireEvent.change(screen.getByTestId('setting-range-bar-mode'), { target: { value: 'fixed' } });
     expect(screen.getByTestId('setting-range-bar-size')).toBeInTheDocument();
+  });
+
+  it('places Undo, Redo, and Replay on the right and horizontally scrolls favorite timeframes on wheel', () => {
+    render(<TopToolbar />);
+
+    const strip = screen.getByTestId('favorite-timeframes-strip');
+    const rightGroup = screen.getByTestId('toolbar-right-group');
+    const undoBtn = screen.getByTestId('toolbar-undo-button');
+    const redoBtn = screen.getByTestId('toolbar-redo-button');
+    const replayBtn = screen.getByTestId('toolbar-replay-button');
+    const layoutBtn = screen.getByTestId('toolbar-layout-button');
+
+    expect(rightGroup).toContainElement(undoBtn);
+    expect(rightGroup).toContainElement(redoBtn);
+    expect(rightGroup).toContainElement(replayBtn);
+
+    expect(Boolean(strip.compareDocumentPosition(rightGroup) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(rightGroup.compareDocumentPosition(layoutBtn) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    expect(strip.scrollLeft).toBe(0);
+    fireEvent.wheel(strip, { deltaY: 80 });
+    expect(strip.scrollLeft).toBe(80);
+    fireEvent.wheel(strip, { deltaX: 30, deltaY: 5 });
+    expect(strip.scrollLeft).toBe(110);
+
+    expect(document.querySelector('.tf-slider-prev-btn')).toBeNull();
+    expect(document.querySelector('.tf-slider-next-btn')).toBeNull();
+  });
+
+  it('includes Line break chart type with TradingView icon groups and omits unimplemented chart styles', () => {
+    render(<TopToolbar />);
+    fireEvent.click(screen.getByTestId('chart-type-dropdown-btn'));
+
+    const lineBreakOption = screen.getByTestId('chart-type-menu-option-line-break');
+    expect(lineBreakOption).toHaveTextContent('Line break');
+    expect(screen.queryByTestId('chart-type-menu-option-kagi')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('chart-type-menu-option-columns')).not.toBeInTheDocument();
+
+    fireEvent.click(lineBreakOption);
+    expect(useAppStore.getState().activeChartType).toBe('line-break');
   });
 });

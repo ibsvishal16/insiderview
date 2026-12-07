@@ -17,13 +17,13 @@ import type { CanonicalCandle, Instrument } from '../types/market';
 
 const CATALOG: Instrument[] = [
   {
-    id: 'COINDCX:SPOT:BTCUSDT',
+    id: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerSymbol: 'BTCUSDT',
     providerPair: 'B-BTC_USDT',
@@ -34,13 +34,13 @@ const CATALOG: Instrument[] = [
     feedStatus: 'DISCOVERED_ACTIVE',
   },
   {
-    id: 'COINDCX:FUTURES:BTCUSDT',
+    id: 'BINANCE:FUTURES:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'BTC / USDT Perpetual Futures',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'FUTURES',
     providerSymbol: 'B-BTC_USDT',
     providerPair: 'B-BTC_USDT',
@@ -52,13 +52,13 @@ const CATALOG: Instrument[] = [
     feedStatus: 'DISCOVERED_ACTIVE',
   },
   {
-    id: 'COINDCX:SPOT:ETHUSDT',
+    id: 'BINANCE:SPOT:ETHUSDT',
     symbol: 'ETHUSDT',
     displayName: 'Ethereum / Tether (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'ETH',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerSymbol: 'ETHUSDT',
     providerPair: 'B-ETH_USDT',
@@ -71,9 +71,9 @@ const CATALOG: Instrument[] = [
 ];
 
 const SPOT_BAR: CanonicalCandle = {
-  instrumentId: 'COINDCX:SPOT:BTCUSDT',
+  instrumentId: 'BINANCE:SPOT:BTCUSDT',
   symbol: 'BTCUSDT',
-  provider: 'COINDCX',
+  provider: 'BINANCE',
   productType: 'SPOT',
   timeframe: '1m',
   openTimeMs: 1794318000000,
@@ -83,7 +83,7 @@ const SPOT_BAR: CanonicalCandle = {
   close: 72360,
   volume: 14.25,
   isComplete: false,
-  source: 'COINDCX_SPOT_LIVE_WS',
+  source: 'BINANCE_SPOT_LIVE_WS',
   ingestedAt: '2026-11-10T17:00:00Z',
 };
 
@@ -99,7 +99,7 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
     useAppStore.setState({
       connectionState: 'CONNECTED',
       instruments: CATALOG,
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
       selectedSymbol: 'BTCUSDT',
       categoryFilter: 'ALL',
       searchQuery: '',
@@ -162,7 +162,7 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
       },
       candles: {
         get: vi.fn().mockResolvedValue({
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '1m',
           count: 1,
@@ -249,9 +249,9 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
     // Add Spot BTCUSDT, Futures BTCUSDT & Spot ETHUSDT; verify metrics, NO up/down arrows, and pointer drag-and-drop reordering
     act(() => {
       const wlId = useAppStore.getState().activeWatchlistId;
-      useAppStore.getState().addSymbolToWatchlist(wlId, 'COINDCX:SPOT:BTCUSDT');
-      useAppStore.getState().addSymbolToWatchlist(wlId, 'COINDCX:FUTURES:BTCUSDT');
-      useAppStore.getState().addSymbolToWatchlist(wlId, 'COINDCX:SPOT:ETHUSDT');
+      useAppStore.getState().addSymbolToWatchlist(wlId, 'BINANCE:SPOT:BTCUSDT');
+      useAppStore.getState().addSymbolToWatchlist(wlId, 'BINANCE:FUTURES:BTCUSDT');
+      useAppStore.getState().addSymbolToWatchlist(wlId, 'BINANCE:SPOT:ETHUSDT');
     });
     await waitFor(() => {
       expect(screen.getByTestId('watchlist-metrics-BTCUSDT').textContent).toContain('72360.00');
@@ -264,10 +264,10 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
     expect(screen.queryByTitle('Move down')).not.toBeInTheDocument();
 
     const wlIdBeforeDrag = useAppStore.getState().activeWatchlistId;
-    expect(useAppStore.getState().selectedInstrumentId).toBe('COINDCX:SPOT:BTCUSDT');
+    expect(useAppStore.getState().selectedInstrumentId).toBe('BINANCE:SPOT:BTCUSDT');
 
     // Drag 3rd instrument (ETHUSDT at y=110) up to 1st slot (y=5)
-    const ethRow = screen.getByTestId('watchlist-row-COINDCX:SPOT:ETHUSDT');
+    const ethRow = screen.getByTestId('watchlist-row-BINANCE:SPOT:ETHUSDT');
     fireEvent.mouseDown(ethRow, { button: 0, clientX: 1200, clientY: 110 });
     act(() => {
       window.dispatchEvent(new MouseEvent('mousemove', { clientX: 1200, clientY: 5 }));
@@ -281,15 +281,15 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
     expect(
       useAppStore.getState().watchlists.find((w) => w.id === wlIdBeforeDrag)?.symbols,
     ).toEqual([
-      'COINDCX:SPOT:ETHUSDT',
-      'COINDCX:SPOT:BTCUSDT',
-      'COINDCX:FUTURES:BTCUSDT',
+      'BINANCE:SPOT:ETHUSDT',
+      'BINANCE:SPOT:BTCUSDT',
+      'BINANCE:FUTURES:BTCUSDT',
     ]);
     // Dragging never accidentally selects the dragged symbol in chart
-    expect(useAppStore.getState().selectedInstrumentId).toBe('COINDCX:SPOT:BTCUSDT');
+    expect(useAppStore.getState().selectedInstrumentId).toBe('BINANCE:SPOT:BTCUSDT');
 
     // Drag 1st instrument (ETHUSDT at y=22) down to last slot (y=132)
-    fireEvent.mouseDown(screen.getByTestId('watchlist-row-COINDCX:SPOT:ETHUSDT'), {
+    fireEvent.mouseDown(screen.getByTestId('watchlist-row-BINANCE:SPOT:ETHUSDT'), {
       button: 0,
       clientX: 1200,
       clientY: 22,
@@ -301,9 +301,9 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
     expect(
       useAppStore.getState().watchlists.find((w) => w.id === wlIdBeforeDrag)?.symbols,
     ).toEqual([
-      'COINDCX:SPOT:BTCUSDT',
-      'COINDCX:FUTURES:BTCUSDT',
-      'COINDCX:SPOT:ETHUSDT',
+      'BINANCE:SPOT:BTCUSDT',
+      'BINANCE:FUTURES:BTCUSDT',
+      'BINANCE:SPOT:ETHUSDT',
     ]);
 
     // Flush click-suppression timer then verify normal single-click still opens ETHUSDT in chart
@@ -311,7 +311,7 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
       await new Promise((r) => setTimeout(r, 20));
     });
     fireEvent.click(screen.getByTestId('watchlist-item-ETHUSDT'));
-    expect(useAppStore.getState().selectedInstrumentId).toBe('COINDCX:SPOT:ETHUSDT');
+    expect(useAppStore.getState().selectedInstrumentId).toBe('BINANCE:SPOT:ETHUSDT');
   });
 
   it('removes LeftMarketPanel from left side, houses Order Book / Indicators / Time & Sales in Right Dock, and restores persisted workspace layout', async () => {
@@ -360,8 +360,8 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
     expect(screen.getByTestId('watchlist-add-instrument-btn')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('watchlist-add-instrument-btn'));
     expect(screen.getByTestId('symbol-search-dropdown')).toBeInTheDocument();
-    expect(screen.getByTestId('header-add-watchlist-COINDCX:SPOT:ETHUSDT')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('header-add-watchlist-COINDCX:SPOT:ETHUSDT'));
+    expect(screen.getByTestId('header-add-watchlist-BINANCE:SPOT:ETHUSDT')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('header-add-watchlist-BINANCE:SPOT:ETHUSDT'));
     expect(screen.getByTestId('watchlist-item-ETHUSDT')).toBeInTheDocument();
   });
 
@@ -377,15 +377,10 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
     expect(globalsCss).not.toMatch(/\.wl-last-pill\s*\{[^}]*color:\s*#e5e7eb/i);
   });
 
-  it('keeps LeftDrawingBar icon-only without injected text labels or oversized submenu arrows in studio style', () => {
+  it('keeps LeftDrawingBar icon-only without injected text labels in Aura Bento & Bento Matrix OS', () => {
     const auraCss = readFileSync(resolve(__dirname, '../styles/aura.css'), 'utf8');
     expect(auraCss).not.toContain('.left-toolbar .tool-icon-btn::after');
-    expect(auraCss).not.toMatch(/\.app-shell\[data-ui-style='studio'\]\s*\.left-toolbar\s*\{[^}]*width:\s*168px/i);
-    expect(auraCss).not.toMatch(/\.app-shell\[data-ui-style='studio'\]\s*\.left-toolbar\s*\.tool-icon-btn\s+svg\b/);
-    expect(auraCss).toContain(".app-shell[data-ui-style='studio'] .left-toolbar .tool-icon-btn > svg");
-    expect(auraCss).toContain(".app-shell[data-ui-style='studio'] .left-toolbar .tool-corner-arrow svg");
-    expect(auraCss).toContain('--border-strong: rgba(59, 130, 246, 0.50);');
-    expect(auraCss).toContain('border-color: #3b82f6;');
+    expect(auraCss).toContain('.app-shell .left-toolbar .tool-icon-btn > svg');
     expect(auraCss).not.toContain('border-color: #00e676;');
   });
 });

@@ -181,47 +181,6 @@ describe('VWAP & Session/Replay Orderflow Tools', () => {
     expect(computeReplayCutoffTimestampMs([c1], true)).toBe(t1 + 59_999);
     expect(computeReplayCutoffTimestampMs([c1, c2], false)).toBeNull();
 
-    vi.spyOn(backendClient, 'fetchHeatmapSnapshots').mockResolvedValue({
-      instrumentId: 'BINANCE:SPOT:BTCUSDT',
-      symbol: 'BTCUSDT',
-      provider: 'BINANCE',
-      productType: 'SPOT',
-      available: true,
-      reason: null,
-      priceStep: 0,
-      maxObservedQty: 10,
-      captureRange: { earliestMs: t1, latestMs: t2 + 30_000, snapshotCount: 2 },
-      gaps: [],
-      columns: [
-        {
-          instrumentId: 'BINANCE:SPOT:BTCUSDT',
-          symbol: 'BTCUSDT',
-          provider: 'BINANCE',
-          productType: 'SPOT',
-          timestampMs: t1 + 10_000, // inside c1 replay window
-          tickSize: 1,
-          bestBid: 94990,
-          bestAsk: 95010,
-          midpoint: 95000,
-          bids: [[94990, 4.0]],
-          asks: [[95010, 3.0]],
-        },
-        {
-          instrumentId: 'BINANCE:SPOT:BTCUSDT',
-          symbol: 'BTCUSDT',
-          provider: 'BINANCE',
-          productType: 'SPOT',
-          timestampMs: t2 + 10_000, // future bar c2 — must NOT show while replaying c1!
-          tickSize: 1,
-          bestBid: 95990,
-          bestAsk: 96010,
-          midpoint: 96000,
-          bids: [[95990, 9.0]],
-          asks: [[96010, 9.0]],
-        },
-      ],
-    });
-
     vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
       instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',

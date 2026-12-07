@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   CalendarClock,
@@ -16,6 +16,7 @@ import type {
   EventCalendarWindow,
 } from '../../types/market';
 import type { StrikePickerBias } from './smart-strike-engine';
+import { openNseSpotChart } from './nse-chart-helper';
 
 export interface EventCalendarPanelProps {
   onPickStrikesForSymbol?: (symbol: string, bias: StrikePickerBias) => void;
@@ -48,19 +49,18 @@ function getCategoryMeta(cat: CorporateEventItem['category']): { label: string; 
 }
 
 function formatCountdown(days: number): { label: string; color: string } {
-  if (days <= 0) return { label: 'Today', color: '#F23645' };
+  if (!Number.isFinite(days)) return { label: '--', color: '#848E9C' };
+  if (days < 0) return { label: 'Passed', color: '#848E9C' };
+  if (days === 0) return { label: 'Today', color: '#F23645' };
   if (days === 1) return { label: 'Tomorrow', color: '#F23645' };
-  if (days <= 7) return { label: `In ${days}d`, color: '#F59E0B' };
-  return { label: `In ${days}d`, color: '#848E9C' };
+  if (days <= 7) return { label: `In ${Math.round(days)}d`, color: '#F59E0B' };
+  return { label: `In ${Math.round(days)}d`, color: '#848E9C' };
 }
 
-export const EventCalendarPanel: React.FC<EventCalendarPanelProps> = ({
+export const EventCalendarPanel: React.FC<EventCalendarPanelProps> = React.memo(({
   onPickStrikesForSymbol,
 }) => {
   const appTheme = useAppStore((s) => s.appTheme);
-  const instruments = useAppStore((s) => s.instruments);
-  const addChartTab = useAppStore((s) => s.addChartTab);
-  const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const { windowDays, universe, categoryFilter } = useAppStore(
     (s) => s.scannerPreferences.eventCalendar,
   );
@@ -69,7 +69,17 @@ export const EventCalendarPanel: React.FC<EventCalendarPanelProps> = ({
 
   const [data, setData] = useState<CorporateEventsResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const reqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const colors = useMemo(
     () => ({
@@ -91,7 +101,9 @@ export const EventCalendarPanel: React.FC<EventCalendarPanelProps> = ({
       cat: EventCalendarCategory,
       forceRefresh = false,
     ) => {
+      const reqId = ++reqIdRef.current;
       setIsLoading(true);
+      setFetchError(null);
       try {
         const res = await backendClient.fetchEventCalendar({
           windowDays: win,
@@ -99,9 +111,15 @@ export const EventCalendarPanel: React.FC<EventCalendarPanelProps> = ({
           categoryFilter: cat,
           refresh: forceRefresh,
         });
+        if (!isMountedRef.current || reqId !== reqIdRef.current) return;
         setData(res);
+      } catch (err) {
+        if (!isMountedRef.current || reqId !== reqIdRef.current) return;
+        setFetchError(err instanceof Error ? err.message : 'Unable to load corporate events.');
       } finally {
-        setIsLoading(false);
+        if (isMountedRef.current && reqId === reqIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [],
@@ -117,30 +135,15 @@ export const EventCalendarPanel: React.FC<EventCalendarPanelProps> = ({
     if (!q) return items;
     return items.filter(
       (it) =>
-        it.symbol.includes(q) ||
-        it.company.toUpperCase().includes(q) ||
-        it.title.toUpperCase().includes(q),
+        (it.symbol || '').toUpperCase().includes(q) ||
+        (it.company || '').toUpperCase().includes(q) ||
+        (it.title || '').toUpperCase().includes(q),
     );
   }, [data?.items, searchQuery]);
 
-  const openStockChart = (item: CorporateEventItem) => {
-    const clean = item.symbol.trim().toUpperCase();
-    const matched = instruments.find(
-      (i) =>
-        (i.dataProvider || '').toUpperCase() === 'FYERS' &&
-        (i.symbol.toUpperCase() === clean || i.baseCurrency?.toUpperCase() === clean),
-    );
-    const instId = matched?.id || `FYERS:EQUITY:${clean}`;
-    addChartTab({
-      symbol: matched?.symbol || clean,
-      instrumentId: instId,
-      title: `${clean} · 1D`,
-      timeframe: '1D',
-      chartType: 'candlestick',
-      exchange: 'FYERS',
-    });
-    setActiveWorkspace('chart');
-  };
+  const openStockChart = useCallback((item: CorporateEventItem) => {
+    openNseSpotChart(item.symbol, { timeframe: '1D' });
+  }, []);
 
   const summary = data?.summary;
 
@@ -343,7 +346,7 @@ export const EventCalendarPanel: React.FC<EventCalendarPanelProps> = ({
             gap: 12,
           }}
         >
-          {data?.statusReason && (
+          {(fetchError || data?.statusReason) && (
             <div
               style={{
                 padding: '8px 12px',
@@ -354,7 +357,7 @@ export const EventCalendarPanel: React.FC<EventCalendarPanelProps> = ({
                 fontSize: 11.5,
               }}
             >
-              {data.statusReason}
+              {fetchError || data?.statusReason}
             </div>
           )}
 
@@ -621,4 +624,4 @@ export const EventCalendarPanel: React.FC<EventCalendarPanelProps> = ({
       </div>
     </div>
   );
-};
+});

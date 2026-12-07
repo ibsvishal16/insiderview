@@ -8,12 +8,29 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
+      '@v2': path.resolve(__dirname, './src/v2'),
     },
   },
   server: {
     host: '127.0.0.1',
     port: 5173,
     strictPort: true,
+    watch: {
+      awaitWriteFinish: {
+        stabilityThreshold: 200,
+        pollInterval: 50,
+      },
+      ignored: [
+        '**/data/**',
+        '**/logs/**',
+        '**/dist-electron/**',
+        '**/tauri_terminal/**',
+        '**/*.duckdb*',
+        '**/*.sqlite*',
+        '**/*.parquet',
+        '**/*.db*',
+      ],
+    },
   },
   build: {
     outDir: 'dist',

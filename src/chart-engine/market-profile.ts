@@ -129,14 +129,16 @@ export function computeMarketProfile(
   const bracketDurationMs = Math.max(5, settings.bracketPeriodMinutes || 30) * 60 * 1000;
   const tickMultiplier = Math.max(1, settings.tickSizeMultiplier || 1);
 
-  // 1. Determine optimal price step (tick size)
+  // 1. Determine optimal price step (tick size) — never collapse to 0 on 5-decimal Forex pairs
+  const minPrecisionTick = Math.pow(10, -Math.max(0, Math.min(8, pricePrecision)));
   let minDiff = Infinity;
   for (let i = 1; i < Math.min(candles.length, 100); i++) {
     const diff = Math.abs(candles[i].close - candles[i - 1].close);
-    if (diff > 0.0000001 && diff < minDiff) minDiff = diff;
+    if (diff >= minPrecisionTick * 0.5 && diff < minDiff) minDiff = diff;
   }
-  const baseTick = Number.isFinite(minDiff) && minDiff > 0 ? minDiff : (pipSize > 0 ? pipSize : Math.pow(10, -pricePrecision));
-  const priceStep = Number((baseTick * tickMultiplier).toFixed(pricePrecision));
+  const fallbackTick = pipSize > 0 ? Math.max(pipSize, minPrecisionTick) : minPrecisionTick;
+  const baseTick = Number.isFinite(minDiff) && minDiff > 0 ? Math.max(minDiff, minPrecisionTick) : fallbackTick;
+  const priceStep = Number((baseTick * tickMultiplier).toFixed(pricePrecision)) || minPrecisionTick;
   if (priceStep <= 0) return null;
 
   // 2. Group candles into sessions (Daily UTC or Single Visible Block)
@@ -188,7 +190,7 @@ export function computeMarketProfile(
       for (const c of currentBracketCandles) {
         if (c.high > bHigh) bHigh = c.high;
         if (c.low < bLow) bLow = c.low;
-        bVol += (c.volume ?? 1);
+        bVol += Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 1;
       }
       brackets.push({
         letter,
@@ -278,16 +280,31 @@ export function computeMarketProfile(
       const cLow = Math.floor(c.low / effectivePriceStep) * effectivePriceStep;
       const cHigh = Math.ceil(c.high / effectivePriceStep) * effectivePriceStep;
       const spans = Math.max(1, Math.round((cHigh - cLow) / effectivePriceStep) + 1);
-      const volPerStep = (c.volume ?? 1) / spans;
-      const isUp = c.close >= c.open;
+      const effCandleVol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 1;
+      const volPerStep = effCandleVol / spans;
+      const cBuy = typeof c.buyVolume === 'number' && Number.isFinite(c.buyVolume) ? c.buyVolume : 0;
+      const cSell = typeof c.sellVolume === 'number' && Number.isFinite(c.sellVolume) ? c.sellVolume : 0;
+      const cRange = Math.max(c.high - c.low, effectivePriceStep * 0.1);
+      const buyFrac =
+        cBuy + cSell > 0
+          ? Math.max(0, Math.min(1, cBuy / (cBuy + cSell)))
+          : Math.max(
+              0.05,
+              Math.min(
+                0.95,
+                0.5 + 0.35 * ((c.close - c.open) / cRange) + 0.15 * (((c.close - c.low) / cRange) * 2 - 1),
+              ),
+            );
+      const buyPerStep = volPerStep * buyFrac;
+      const sellPerStep = volPerStep - buyPerStep;
 
       for (let p = cLow; p <= cHigh + 0.000001; p += effectivePriceStep) {
         const roundedP = Number(p.toFixed(pricePrecision));
         const entry = rowMap.get(roundedP);
         if (entry) {
           entry.volume += volPerStep;
-          if (isUp) entry.buyVolume += volPerStep;
-          else entry.sellVolume += volPerStep;
+          entry.buyVolume += buyPerStep;
+          entry.sellVolume += sellPerStep;
           sessTotalVol += volPerStep;
         }
       }
@@ -336,14 +353,24 @@ export function computeMarketProfile(
 
     if (rows.length === 0) continue;
 
-    // Mark POCs
+    // Mark POCs (scale tolerance to effectivePriceStep so 5-decimal Forex rows never collide)
+    const pocTol = Math.max(1e-9, effectivePriceStep * 0.25);
+    let tpoPocMarked = false;
+    let vPocMarked = false;
     for (const r of rows) {
-      if (Math.abs(r.price - tpoPocPrice) < 0.00001) r.isTpoPoc = true;
-      if (Math.abs(r.price - vPocPrice) < 0.00001) r.isVPoc = true;
+      if (!tpoPocMarked && Math.abs(r.price - tpoPocPrice) < pocTol) {
+        r.isTpoPoc = true;
+        tpoPocMarked = true;
+      }
+      if (!vPocMarked && maxVol > 0 && Math.abs(r.price - vPocPrice) < pocTol) {
+        r.isVPoc = true;
+        vPocMarked = true;
+      }
     }
 
-    // C. Value Area Calculation (70% Steidlmayer Algorithm)
-    const targetTpos = Math.floor(totalTpos * ((settings.valueAreaPercent || 70) / 100));
+    // C. Value Area Calculation (70% Steidlmayer Algorithm for both TPO and Volume profiles)
+    const vaRatio = (settings.valueAreaPercent || 70) / 100;
+    const targetTpos = Math.floor(totalTpos * vaRatio);
     const pocIdx = rows.findIndex((r) => r.isTpoPoc);
     let upIdx = pocIdx >= 0 ? pocIdx - 1 : 0;
     let downIdx = pocIdx >= 0 ? pocIdx + 1 : 0;
@@ -355,15 +382,45 @@ export function computeMarketProfile(
       const down2 = (downIdx < rows.length ? rows[downIdx].tpoCount : 0) + (downIdx + 1 < rows.length ? rows[downIdx + 1].tpoCount : 0);
 
       if (upIdx >= 0 && (downIdx >= rows.length || up2 >= down2)) {
-        accumulatedTpos += rows[upIdx].tpoCount;
-        rows[upIdx].inTpoVa = true;
-        upIdx--;
+        // Steidlmayer dual-row expansion: step both evaluated rows on the winning side
+        for (let step = 0; step < 2 && upIdx >= 0 && accumulatedTpos < targetTpos; step++) {
+          accumulatedTpos += rows[upIdx].tpoCount;
+          rows[upIdx].inTpoVa = true;
+          upIdx--;
+        }
       } else if (downIdx < rows.length) {
-        accumulatedTpos += rows[downIdx].tpoCount;
-        rows[downIdx].inTpoVa = true;
-        downIdx++;
+        for (let step = 0; step < 2 && downIdx < rows.length && accumulatedTpos < targetTpos; step++) {
+          accumulatedTpos += rows[downIdx].tpoCount;
+          rows[downIdx].inTpoVa = true;
+          downIdx++;
+        }
       } else {
         break;
+      }
+    }
+
+    // Also compute Volume Value Area (`inVolumeVa`) around `vPocPrice`
+    const vPocIdx = rows.findIndex((r) => r.isVPoc);
+    if (vPocIdx >= 0 && sessTotalVol > 0) {
+      const targetVol = sessTotalVol * vaRatio;
+      let vUp = vPocIdx - 1;
+      let vDown = vPocIdx + 1;
+      let accVol = rows[vPocIdx].volume;
+      rows[vPocIdx].inVolumeVa = true;
+      while (accVol < targetVol && (vUp >= 0 || vDown < rows.length)) {
+        const upVol = vUp >= 0 ? rows[vUp].volume : -1;
+        const downVol = vDown < rows.length ? rows[vDown].volume : -1;
+        if (vUp >= 0 && (vDown >= rows.length || upVol >= downVol)) {
+          accVol += rows[vUp].volume;
+          rows[vUp].inVolumeVa = true;
+          vUp--;
+        } else if (vDown < rows.length) {
+          accVol += rows[vDown].volume;
+          rows[vDown].inVolumeVa = true;
+          vDown++;
+        } else {
+          break;
+        }
       }
     }
 

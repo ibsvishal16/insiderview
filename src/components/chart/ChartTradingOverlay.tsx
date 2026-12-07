@@ -68,7 +68,8 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
     doesPaperTradeMatchChart(t, selectedSymbol, currentInst),
   );
 
-  const formatPrice = (val: number) => {
+  const formatPrice = (val: number | undefined | null) => {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return '--';
     return val >= 1000 ? val.toFixed(2) : val >= 1 ? val.toFixed(pricePrecision) : val.toFixed(6);
   };
 
@@ -247,9 +248,9 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                     }}
                   >
                     {pos.currency === 'INR'
-                      ? `${pos.unrealizedPnl >= 0 ? '+' : '-'}₹${Math.abs(pos.unrealizedPnl).toFixed(2)}`
-                      : formatPnlAmount(pos.unrealizedPnl)}{' '}
-                    ({formatPnlPercent(pos.unrealizedPnlPercent)})
+                      ? `${(Number.isFinite(pos.unrealizedPnl) ? pos.unrealizedPnl : 0) >= 0 ? '+' : '-'}₹${Math.abs(Number.isFinite(pos.unrealizedPnl) ? pos.unrealizedPnl : 0).toFixed(2)}`
+                      : formatPnlAmount(Number.isFinite(pos.unrealizedPnl) ? pos.unrealizedPnl : 0)}{' '}
+                    ({formatPnlPercent(Number.isFinite(pos.unrealizedPnlPercent) ? pos.unrealizedPnlPercent : 0)})
                   </span>
                 )}
 
@@ -1096,7 +1097,7 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
               />
               <div
                 data-testid={`chart-exec-marker-${tr.id}`}
-                title={`Executed ${tr.side} ${tr.qty} ${tr.symbol} @ ${formatPrice(tr.exitPrice)} (P&L: ${tr.realizedPnl >= 0 ? '+' : ''}$${tr.realizedPnl.toFixed(2)})`}
+                title={`Executed ${tr.side} ${tr.qty} ${tr.symbol} @ ${formatPrice(tr.exitPrice)} (P&L: ${(Number.isFinite(tr.realizedPnl) ? tr.realizedPnl : 0) >= 0 ? '+' : ''}$${(Number.isFinite(tr.realizedPnl) ? tr.realizedPnl : 0).toFixed(2)})`}
                 style={{
                   position: 'absolute',
                   top: `${y - 9}px`,

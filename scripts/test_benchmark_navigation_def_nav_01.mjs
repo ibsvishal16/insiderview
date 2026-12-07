@@ -468,7 +468,7 @@ await runTest(7, 'OrderBook UI mount gate: rejects unauthenticated route', async
   dom.window.__appStore = {
     getState: () => ({
       authState: 'UNAUTHENTICATED',
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
     }),
     setSelectedInstrument: () => {},
     setIsOrderBookEnabled: () => {},
@@ -510,7 +510,7 @@ await runTest(8, 'OrderBook UI mount gate: rejects missing/unmounted [data-testi
   dom.window.__appStore = {
     getState: () => ({
       authState: 'AUTHENTICATED',
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
     }),
     setSelectedInstrument: () => {},
     setIsOrderBookEnabled: () => {},
@@ -558,7 +558,7 @@ await runTest(9, 'OrderBook UI mount gate: verifies uncollapsed dock, geometry, 
   Object.defineProperty(obElem, 'offsetWidth', { value: 400 });
   Object.defineProperty(obElem, 'offsetHeight', { value: 600 });
 
-  let storeInstrumentId = 'COINDCX:SPOT:BTCUSDT';
+  let storeInstrumentId = 'BINANCE:SPOT:BTCUSDT';
   dom.window.__appStore = {
     getState: () => ({
       authState: 'AUTHENTICATED',
@@ -582,7 +582,7 @@ await runTest(9, 'OrderBook UI mount gate: verifies uncollapsed dock, geometry, 
   assert.strictEqual(mountInfo.visible, true, 'Must report visible: true');
   assert.strictEqual(mountInfo.hasGeometry, true, 'Must report hasGeometry: true');
   assert.strictEqual(mountInfo.ancestorCheckPassed, true, 'Must report ancestorCheckPassed: true');
-  assert.strictEqual(mountInfo.selectedInstrumentId, 'COINDCX:SPOT:BTCUSDT');
+  assert.strictEqual(mountInfo.selectedInstrumentId, 'BINANCE:SPOT:BTCUSDT');
 
   // Verify rejection if ancestor is hidden
   const hiddenAncestorDom = new JSDOM(`
@@ -629,7 +629,7 @@ await runTest(9, 'OrderBook UI mount gate: verifies uncollapsed dock, geometry, 
       maxWaitMs: 600,
     });
   } catch (err) {
-    if (err.message.includes("Selected instrument is 'BINANCE:ETHUSDT', expected 'COINDCX:SPOT:BTCUSDT'")) {
+    if (err.message.includes("Selected instrument is 'BINANCE:ETHUSDT', expected 'BINANCE:SPOT:BTCUSDT'")) {
       rejected = true;
     }
   }

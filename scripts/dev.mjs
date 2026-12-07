@@ -90,17 +90,21 @@ async function waitForViteReady(timeoutMs = 20000) {
   throw new Error(`Timed out waiting for Vite dev server at ${DEV_URL}`);
 }
 
-function snapshotDistElectron() {
-  const snap = new Map();
-  if (!fs.existsSync(DIST_ELECTRON_DIR)) {
+function snapshotDistElectron(dir = DIST_ELECTRON_DIR, prefix = '', snap = new Map()) {
+  if (!fs.existsSync(dir)) {
     return snap;
   }
-  for (const name of fs.readdirSync(DIST_ELECTRON_DIR)) {
-    if (!name.endsWith('.js')) continue;
-    const full = path.join(DIST_ELECTRON_DIR, name);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      snapshotDistElectron(full, rel, snap);
+      continue;
+    }
+    if (!entry.name.endsWith('.js')) continue;
     try {
       const stat = fs.statSync(full);
-      snap.set(name, `${stat.size}:${Math.floor(stat.mtimeMs)}`);
+      snap.set(rel, `${stat.size}:${Math.floor(stat.mtimeMs)}`);
     } catch {
       // Ignore transient rename during emit
     }
@@ -213,8 +217,8 @@ async function restartElectron() {
 
 function startDistElectronWatcher() {
   lastDistSnapshot = snapshotDistElectron();
-  electronWatcher = fs.watch(DIST_ELECTRON_DIR, { persistent: true }, (_event, filename) => {
-    if (!filename || !filename.endsWith('.js')) return;
+  electronWatcher = fs.watch(DIST_ELECTRON_DIR, { persistent: true, recursive: true }, (_event, filename) => {
+    if (!filename || !String(filename).endsWith('.js')) return;
     if (restartDebounceTimer) {
       clearTimeout(restartDebounceTimer);
     }

@@ -89,17 +89,23 @@ export class TickAggregatorEngine {
     let completedCandle: CanonicalCandle | undefined = undefined;
 
     if (!series.currentCandle) {
-      // Start fresh candle
+      // Start fresh candle (guarantee strictly monotonic second vs previous completed tick bar)
+      const prevBar = series.history.length > 0 ? series.history[series.history.length - 1] : null;
+      const minOpenMs = prevBar ? (Math.floor(prevBar.openTimeMs / 1000) + 1) * 1000 : 0;
+      const safeOpenMs = Math.max(nowMs, minOpenMs);
+      const buyVol = tick.side === 'BUY' ? qty : 0;
+      const sellVol = tick.side === 'SELL' ? qty : 0;
       series.currentTickCount = 1;
       series.currentCandle = {
         symbol: series.symbol,
         timeframe: series.timeframe as Timeframe,
-        openTimeMs: nowMs,
+        openTimeMs: safeOpenMs,
         open: price,
         high: price,
         low: price,
         close: price,
         volume: qty,
+        ...(buyVol > 0 || sellVol > 0 ? { buyVolume: buyVol, sellVolume: sellVol } : {}),
         isComplete: false,
         source: 'TICK_AGGREGATOR',
         ingestedAt: new Date(nowMs).toISOString(),
@@ -113,6 +119,11 @@ export class TickAggregatorEngine {
       if (price < c.low) c.low = price;
       c.close = price;
       c.volume += qty;
+      if (tick.side === 'BUY') {
+        c.buyVolume = (c.buyVolume ?? 0) + qty;
+      } else if (tick.side === 'SELL') {
+        c.sellVolume = (c.sellVolume ?? 0) + qty;
+      }
       c.tickCount = series.currentTickCount;
       c.ingestedAt = new Date(nowMs).toISOString();
     }

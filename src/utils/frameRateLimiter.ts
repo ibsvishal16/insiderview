@@ -21,6 +21,54 @@ import { orderBookFormatCache } from './orderBookFormatCache';
 export type FramePacingPolicy = 'native' | '120fps' | '90fps' | '60fps' | 'adaptive';
 export type HardwarePerformanceProfile = 'low-resource' | 'balanced' | 'high-performance';
 
+export interface HardwareProfileBudgets {
+  profile: HardwarePerformanceProfile;
+  initialCandleLimit: number;
+  secondarySlotLimit: number;
+  maxActiveCandles: number;
+  maxCachedSeries: number;
+  overlayMaxBars: number;
+  overlayRedrawIntervalMs: number;
+  maxConcurrentCharts: number;
+  prefetchThresholdBars: number;
+}
+
+const PROFILE_BUDGETS: Record<HardwarePerformanceProfile, HardwareProfileBudgets> = {
+  'low-resource': {
+    profile: 'low-resource',
+    initialCandleLimit: 250,
+    secondarySlotLimit: 120,
+    maxActiveCandles: 8000,
+    maxCachedSeries: 8,
+    overlayMaxBars: 120,
+    overlayRedrawIntervalMs: 33.3,
+    maxConcurrentCharts: 2,
+    prefetchThresholdBars: 30,
+  },
+  balanced: {
+    profile: 'balanced',
+    initialCandleLimit: 350,
+    secondarySlotLimit: 150,
+    maxActiveCandles: 20000,
+    maxCachedSeries: 16,
+    overlayMaxBars: 250,
+    overlayRedrawIntervalMs: 16.7,
+    maxConcurrentCharts: 4,
+    prefetchThresholdBars: 60,
+  },
+  'high-performance': {
+    profile: 'high-performance',
+    initialCandleLimit: 500,
+    secondarySlotLimit: 250,
+    maxActiveCandles: 35000,
+    maxCachedSeries: 24,
+    overlayMaxBars: 450,
+    overlayRedrawIntervalMs: 0,
+    maxConcurrentCharts: 4,
+    prefetchThresholdBars: 80,
+  },
+};
+
 export interface FrameLimiterMetrics {
   enabled: boolean;
   policy: FramePacingPolicy;
@@ -237,6 +285,14 @@ class RendererFrameCapController {
 
   public getHardwareProfile(): HardwarePerformanceProfile {
     return this.hardwareProfile;
+  }
+
+  /**
+   * Returns concrete rendering, data-window, and overlay budgets for the active
+   * (or specified) hardware performance profile.
+   */
+  public getProfileBudgets(profile: HardwarePerformanceProfile = this.hardwareProfile): Readonly<HardwareProfileBudgets> {
+    return PROFILE_BUDGETS[profile] ?? PROFILE_BUDGETS.balanced;
   }
 
   /**

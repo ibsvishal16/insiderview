@@ -96,10 +96,17 @@ export {
 
 export {
   computeOhlcLegendFromCandle,
+  extractValidSortedCandles,
   isValidCanonicalCandle,
   transformCanonicalCandles,
   type TransformedCandleResult,
 } from './data-transformer';
+
+export {
+  buildLineBreakBars,
+  type LineBreakBar,
+  type LineBreakBuildResult,
+} from './line-break';
 
 export {
   calculateHeikinAshi,
@@ -118,6 +125,7 @@ export {
   calculateWilderAtr,
   getDeterministicOhlcTraversalPath,
   resolveEffectiveRenkoBoxSize,
+  roundRenkoAtrBoxSize,
   type RenkoBrick,
   type RenkoCalculationResult,
 } from './renko';
@@ -131,6 +139,32 @@ export {
   type VolumeHistogramBuildOptions,
   type VolumeHistogramBuildResult,
 } from './volume-series';
+
+export {
+  VOLUME_BUBBLES_DAY_MS,
+  VOLUME_BUBBLES_MIN_LOOKBACK_DAYS,
+  computeBubblePercentile,
+  computeVolumeBubbles,
+  declutterAndPositionBubbles,
+  findContainingCandle,
+  findContainingCandleMs,
+  formatBubblePrice,
+  formatBubbleTimestamp,
+  formatCompactBubbleValue,
+  formatCompactNotional,
+  inferBubbleCandleIntervalMs,
+  isForexInstrument,
+  normalizeAndDeduplicateBubbleTrades,
+  resolveBubbleScreenXY,
+  type BubbleCandidate,
+  type BubbleCoordinateProjector,
+  type PersistedLargeOrderBubble,
+  type PositionedBubble,
+  type StoredBubbleTrade,
+  type VolumeBubbleEngineInput,
+  type VolumeBubbleEngineResult,
+  type VolumeBubbleEngineStats,
+} from './volume-bubbles';
 
 export {
   ALLOWED_TICK_MULTIPLIERS,
@@ -198,5 +232,17 @@ export {
   type MarketProfileSession,
   type TpoBracket,
 } from './market-profile';
+
+export {
+  computeDeltaProfileFromFootprintCandles,
+  formatDeltaProfileVolume,
+  type DeltaProfileComputeOptions,
+  type DeltaProfileCoverageStatus,
+  type DeltaProfileResult,
+  type DeltaProfileRow,
+  type DeltaProfileStatistics,
+  type StackedDeltaImbalanceZone,
+  type TrappedTradersRegime,
+} from './delta-profile';
 
 

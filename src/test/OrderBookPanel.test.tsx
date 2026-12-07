@@ -64,13 +64,12 @@ describe('Live Level-2 Order Book Dock & Panel Integration', () => {
     });
   });
 
-  it('renders Orderbook tab button directly on the right vertical rail below Indicators', () => {
+  it('renders Orderbook tab button directly on the right vertical rail below Alerts', () => {
     render(<RightMarketDock />);
 
-    const indicatorsBtn = screen.getByTestId('header-indicators-btn');
     const orderbookBtn = screen.getByTestId('right-dock-tab-orderbook');
 
-    expect(indicatorsBtn).toBeInTheDocument();
+    expect(screen.queryByTestId('header-indicators-btn')).not.toBeInTheDocument();
     expect(orderbookBtn).toBeInTheDocument();
     expect(orderbookBtn).toHaveTextContent(/book/i);
   });

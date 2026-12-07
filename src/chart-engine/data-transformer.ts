@@ -59,13 +59,57 @@ export function isValidCanonicalCandle(candle: unknown): candle is CanonicalCand
   return true;
 }
 
-export function transformCanonicalCandles(
+export function extractValidSortedCandles(
   rawCandles: readonly unknown[],
-): TransformedCandleResult {
-  const dedupedByTimeSec = new Map<number, CanonicalCandle>();
-  let rejectedCount = 0;
+  alreadyValidated = false,
+): { validCandles: CanonicalCandle[]; rejectedCount: number } {
+  if (alreadyValidated) {
+    return { validCandles: rawCandles as CanonicalCandle[], rejectedCount: 0 };
+  }
+  const len = rawCandles.length;
+  if (len === 0) {
+    return { validCandles: [], rejectedCount: 0 };
+  }
 
-  for (const item of rawCandles) {
+  // Fast monotonic O(N) path (zero Map allocation & zero Array.sort when already strictly ascending)
+  const fastValid: CanonicalCandle[] = [];
+  let prevTimeSec = -1;
+  let rejectedCount = 0;
+  let needsFallbackDedupeOrSort = false;
+
+  for (let i = 0; i < len; i++) {
+    const item = rawCandles[i];
+    if (!isValidCanonicalCandle(item)) {
+      rejectedCount += 1;
+      continue;
+    }
+    const timeSec = Math.floor(item.openTimeMs / 1000);
+    if (timeSec <= 0) {
+      rejectedCount += 1;
+      continue;
+    }
+    if (timeSec <= prevTimeSec) {
+      needsFallbackDedupeOrSort = true;
+      break;
+    }
+    prevTimeSec = timeSec;
+    const normalizedItem: CanonicalCandle =
+      item.volume === null || item.volume === undefined
+        ? { ...item, volume: 0, volumeAvailable: false }
+        : item;
+    fastValid.push(normalizedItem);
+  }
+
+  if (!needsFallbackDedupeOrSort) {
+    return { validCandles: fastValid, rejectedCount };
+  }
+
+  // Fallback path for out-of-order or duplicate timestamps
+  const dedupedByTimeSec = new Map<number, CanonicalCandle>();
+  rejectedCount = 0;
+
+  for (let i = 0; i < len; i++) {
+    const item = rawCandles[i];
     if (!isValidCanonicalCandle(item)) {
       rejectedCount += 1;
       continue;
@@ -83,21 +127,37 @@ export function transformCanonicalCandles(
   }
 
   const sortedEntries = Array.from(dedupedByTimeSec.entries()).sort((a, b) => a[0] - b[0]);
+  const validCandles = new Array<CanonicalCandle>(sortedEntries.length);
+  for (let i = 0; i < sortedEntries.length; i++) {
+    validCandles[i] = sortedEntries[i][1];
+  }
 
-  const validCandles: CanonicalCandle[] = [];
-  const chartBars: CandlestickData<UTCTimestamp>[] = [];
+  return { validCandles, rejectedCount };
+}
+
+export function transformCanonicalCandles(
+  rawCandles: readonly unknown[],
+  options?: { alreadyValidated?: boolean },
+): TransformedCandleResult {
+  const { validCandles, rejectedCount } = extractValidSortedCandles(
+    rawCandles,
+    options?.alreadyValidated,
+  );
+
+  const chartBars = new Array<CandlestickData<UTCTimestamp>>(validCandles.length);
   const byTimeSec = new Map<number, CanonicalCandle>();
 
-  for (const [timeSec, candle] of sortedEntries) {
-    validCandles.push(candle);
+  for (let i = 0; i < validCandles.length; i++) {
+    const candle = validCandles[i];
+    const timeSec = Math.floor(candle.openTimeMs / 1000);
     byTimeSec.set(timeSec, candle);
-    chartBars.push({
+    chartBars[i] = {
       time: timeSec as UTCTimestamp,
       open: candle.open,
       high: candle.high,
       low: candle.low,
       close: candle.close,
-    });
+    };
   }
 
   return {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Compass,
@@ -17,6 +17,7 @@ import type {
   SectorRotationTimeframe,
 } from '../../types/market';
 import type { StrikePickerBias } from './smart-strike-engine';
+import { openNseSpotChart } from './nse-chart-helper';
 
 export interface SectorRotationPanelProps {
   onPickStrikesForSymbol?: (symbol: string, bias: StrikePickerBias) => void;
@@ -44,6 +45,8 @@ function getQuadrantMeta(quadrant: SectorRotationQuadrant): {
       return { label: 'Weakening (Rotating Out)', shortLabel: 'Weakening', color: '#F59E0B' };
     case 'OUTFLOW_LAGGING':
       return { label: 'Lagging (Outflow)', shortLabel: 'Lagging', color: '#F23645' };
+    default:
+      return { label: 'Neutral', shortLabel: 'Neutral', color: '#848E9C' };
   }
 }
 
@@ -52,21 +55,28 @@ function formatSignedPct(val: number | undefined | null): string {
   return `${val > 0 ? '+' : ''}${val.toFixed(2)}%`;
 }
 
-export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
+export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = React.memo(({
   onPickStrikesForSymbol,
 }) => {
   const appTheme = useAppStore((s) => s.appTheme);
-  const instruments = useAppStore((s) => s.instruments);
-  const addChartTab = useAppStore((s) => s.addChartTab);
-  const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const { timeframe, flowFilter } = useAppStore((s) => s.scannerPreferences.sectorRotation);
   const updateScannerPreferences = useAppStore((s) => s.updateScannerPreferences);
   const isDark = appTheme !== 'light';
 
   const [data, setData] = useState<SectorRotationResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<string | null>(null);
   const [hoveredSector, setHoveredSector] = useState<SectorRotationItem | null>(null);
+  const reqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const colors = useMemo(
     () => ({
@@ -84,19 +94,28 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
 
   const loadRotation = useCallback(
     async (tf: SectorRotationTimeframe, forceRefresh = false) => {
+      const reqId = ++reqIdRef.current;
       setIsLoading(true);
+      setFetchError(null);
       try {
         const res = await backendClient.fetchSectorRotation({
           timeframe: tf,
           refresh: forceRefresh,
         });
+        if (!isMountedRef.current || reqId !== reqIdRef.current) return;
         setData(res);
+        setHoveredSector(null);
         setSelectedIndex((prev) => {
           if (prev && res.sectors.some((s) => s.index === prev)) return prev;
           return res.sectors[0]?.index ?? null;
         });
+      } catch (err) {
+        if (!isMountedRef.current || reqId !== reqIdRef.current) return;
+        setFetchError(err instanceof Error ? err.message : 'Unable to load sector rotation.');
       } finally {
-        setIsLoading(false);
+        if (isMountedRef.current && reqId === reqIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [],
@@ -105,6 +124,10 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
   useEffect(() => {
     void loadRotation(timeframe, false);
   }, [timeframe, loadRotation]);
+
+  useEffect(() => {
+    setHoveredSector(null);
+  }, [flowFilter, timeframe]);
 
   const sectors = useMemo(() => data?.sectors ?? [], [data?.sectors]);
 
@@ -115,7 +138,11 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
   }, [sectors, flowFilter]);
 
   const topInflowSectors = useMemo(
-    () => sectors.filter((s) => s.flowDirection === 'INFLOW').slice(0, 3),
+    () =>
+      [...sectors]
+        .filter((s) => s.flowDirection === 'INFLOW')
+        .sort((a, b) => b.flowScore - a.flowScore || b.activeRs - a.activeRs)
+        .slice(0, 3),
     [sectors],
   );
   const topOutflowSectors = useMemo(
@@ -128,8 +155,13 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
   );
 
   const activeSector = useMemo(
-    () => sectors.find((s) => s.index === selectedIndex) ?? sectors[0] ?? null,
-    [sectors, selectedIndex],
+    () =>
+      filteredSectors.find((s) => s.index === selectedIndex) ??
+      filteredSectors[0] ??
+      sectors.find((s) => s.index === selectedIndex) ??
+      sectors[0] ??
+      null,
+    [filteredSectors, sectors, selectedIndex],
   );
 
   const rrgPlot = useMemo(() => {
@@ -145,12 +177,22 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
     let maxAbsX = 2.5;
     let maxAbsY = 2.0;
     for (const s of filteredSectors) {
-      maxAbsX = Math.max(maxAbsX, Math.abs(s.trendRs) * 1.18);
-      maxAbsY = Math.max(maxAbsY, Math.abs(s.momentumRs) * 1.22);
+      if (Number.isFinite(s.trendRs)) {
+        maxAbsX = Math.max(maxAbsX, Math.abs(s.trendRs) * 1.18);
+      }
+      if (Number.isFinite(s.momentumRs)) {
+        maxAbsY = Math.max(maxAbsY, Math.abs(s.momentumRs) * 1.22);
+      }
     }
 
-    const toX = (val: number) => padL + ((val + maxAbsX) / (2 * maxAbsX)) * plotW;
-    const toY = (val: number) => padT + (1 - (val + maxAbsY) / (2 * maxAbsY)) * plotH;
+    const toX = (val: number) => {
+      const safeVal = Number.isFinite(val) ? val : 0;
+      return padL + ((safeVal + maxAbsX) / (2 * maxAbsX)) * plotW;
+    };
+    const toY = (val: number) => {
+      const safeVal = Number.isFinite(val) ? val : 0;
+      return padT + (1 - (safeVal + maxAbsY) / (2 * maxAbsY)) * plotH;
+    };
 
     return {
       W,
@@ -171,33 +213,16 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
   const maxAbsActiveRs = useMemo(() => {
     let m = 1.0;
     for (const s of filteredSectors) {
-      m = Math.max(m, Math.abs(s.activeRs));
+      if (Number.isFinite(s.activeRs)) {
+        m = Math.max(m, Math.abs(s.activeRs));
+      }
     }
     return m;
   }, [filteredSectors]);
 
-  const openStockChart = (sym: string) => {
-    const clean = sym.trim().toUpperCase();
-    const matched = instruments.find((i) => {
-      const ex = (i.dataProvider || '').toUpperCase();
-      return (
-        (ex === 'FYERS' || i.id.toUpperCase().startsWith('FYERS:')) &&
-        (i.symbol.toUpperCase() === clean ||
-          i.baseCurrency?.toUpperCase() === clean ||
-          i.id.toUpperCase() === `FYERS:EQUITY:${clean}`)
-      );
-    });
-    const instId = matched?.id || `FYERS:EQUITY:${clean}`;
-    addChartTab({
-      symbol: matched?.symbol || clean,
-      instrumentId: instId,
-      title: `${clean} · 5m`,
-      timeframe: '5m',
-      chartType: 'candlestick',
-      exchange: 'FYERS',
-    });
-    setActiveWorkspace('chart');
-  };
+  const openStockChart = useCallback((sym: string) => {
+    openNseSpotChart(sym, { timeframe: '5m' });
+  }, []);
 
   const benchPct =
     timeframe === '1D'
@@ -361,7 +386,7 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
             gap: 14,
           }}
         >
-        {data?.statusReason && (
+        {(fetchError || data?.statusReason) && (
           <div
             data-testid="sr-status-banner"
             style={{
@@ -373,7 +398,7 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
               fontSize: 11.5,
             }}
           >
-            {data.statusReason}
+            {fetchError || data?.statusReason}
           </div>
         )}
 
@@ -661,8 +686,9 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
                       strokeWidth={isSelected ? 2 : 1.3}
                     />
                     <text
-                      x={cx + 8}
+                      x={cx > rrgPlot.W - 85 ? cx - 8 : cx + 8}
                       y={cy + 3}
+                      textAnchor={cx > rrgPlot.W - 85 ? 'end' : 'start'}
                       fontSize={9.5}
                       fontWeight={isSelected ? 700 : 600}
                       fill={colors.text}
@@ -696,7 +722,10 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
                   RS: <strong style={{ color: colors.text }}>{formatSignedPct(hoveredSector.activeRs)}</strong>
                 </div>
                 <div style={{ color: colors.subText }}>
-                  Breadth: <strong style={{ color: colors.text }}>{hoveredSector.breadthPct.toFixed(0)}%</strong>{' '}
+                  Breadth:{' '}
+                  <strong style={{ color: colors.text }}>
+                    {Number.isFinite(hoveredSector.breadthPct) ? `${hoveredSector.breadthPct.toFixed(0)}%` : '--'}
+                  </strong>{' '}
                   ({hoveredSector.advances}↑ / {hoveredSector.declines}↓)
                 </div>
               </div>
@@ -725,8 +754,9 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 270, overflowY: 'auto' }}>
               {filteredSectors.map((sec) => {
-                const isPos = sec.activeRs >= 0;
-                const widthPct = Math.min(100, (Math.abs(sec.activeRs) / maxAbsActiveRs) * 100);
+                const safeRs = Number.isFinite(sec.activeRs) ? sec.activeRs : 0;
+                const isPos = safeRs >= 0;
+                const widthPct = Math.min(100, (Math.abs(safeRs) / maxAbsActiveRs) * 100);
                 const qMeta = getQuadrantMeta(sec.quadrant);
                 const isSelected = activeSector?.index === sec.index;
                 return (
@@ -756,18 +786,36 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
                         borderRadius: 4,
                         background: colors.headerBg,
                         overflow: 'hidden',
-                        display: 'flex',
-                        justifyContent: isPos ? 'flex-start' : 'flex-end',
+                        display: 'grid',
+                        gridTemplateColumns: '1fr 1px 1fr',
+                        alignItems: 'center',
                       }}
                     >
-                      <div
-                        style={{
-                          width: `${Math.max(6, widthPct)}%`,
-                          height: '100%',
-                          borderRadius: 4,
-                          background: isPos ? '#089981' : '#F23645',
-                        }}
-                      />
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', height: '100%' }}>
+                        {!isPos && (
+                          <div
+                            style={{
+                              width: `${Math.max(8, widthPct)}%`,
+                              height: '100%',
+                              borderRadius: '4px 0 0 4px',
+                              background: '#F23645',
+                            }}
+                          />
+                        )}
+                      </div>
+                      <div style={{ height: '100%', background: colors.border }} />
+                      <div style={{ display: 'flex', justifyContent: 'flex-start', height: '100%' }}>
+                        {isPos && (
+                          <div
+                            style={{
+                              width: `${Math.max(8, widthPct)}%`,
+                              height: '100%',
+                              borderRadius: '0 4px 4px 0',
+                              background: '#089981',
+                            }}
+                          />
+                        )}
+                      </div>
                     </div>
                     <span
                       style={{
@@ -822,7 +870,7 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              {activeSector.keyStocks.map((sym) => (
+              {(activeSector.keyStocks ?? []).map((sym) => (
                 <div
                   key={sym}
                   style={{
@@ -966,7 +1014,7 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
                           {sec.index}
                         </td>
                         <td style={{ padding: '9px 8px', color: colors.text }}>
-                          {sec.last.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                          {Number.isFinite(sec.last) ? sec.last.toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '--'}
                         </td>
                         <td
                           style={{
@@ -1003,7 +1051,7 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
                           {formatSignedPct(sec.activeRs)}
                         </td>
                         <td style={{ padding: '9px 8px', color: colors.text }}>
-                          {sec.advances}↑ / {sec.declines}↓ ({sec.breadthPct.toFixed(0)}%)
+                          {sec.advances}↑ / {sec.declines}↓ ({Number.isFinite(sec.breadthPct) ? `${sec.breadthPct.toFixed(0)}%` : '--'})
                         </td>
                         <td style={{ padding: '9px 12px', textAlign: 'left' }}>
                           <span
@@ -1032,4 +1080,4 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = ({
       </div>
     </div>
   );
-};
+});

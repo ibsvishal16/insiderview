@@ -329,7 +329,7 @@ describe('Realistic Exchange-Aware Paper Trading Engine', () => {
       expect(fyersPos?.currency).toBe('INR');
     });
 
-    it('calculates real broker P&L & fees across Forex (USDJPY, EURGBP, BTCUSD CFD), Binance (Spot/Futures/Options), and CoinDCX (Spot/Futures/Options)', () => {
+    it('calculates real broker P&L & fees across Forex (USDJPY, EURGBP, BTCUSD CFD) and Binance (Spot/Futures/Options)', () => {
       // 1. Exness Forex Quote Currency -> USD Conversion (USDJPY, EURGBP, XAUUSD, BTCUSD CFD)
       const usdJpySpec = getExchangeSpecification({ dataProvider: 'EXNESS_API', assetCategory: 'FOREX' }, 'EXNESS_API:FOREX:USDJPY');
       expect(usdJpySpec.exchangeType).toBe('EXNESS');
@@ -352,19 +352,19 @@ describe('Realistic Exchange-Aware Paper Trading Engine', () => {
       expect(btcCfdSpec.contractMultiplier).toBe(1);
       expect(btcCfdSpec.fixedFeePerOrder).toBe(0);
 
-      // 2. Binance Spot vs Futures vs Options (must NOT be misclassified by ':' prefix!)
-      const binFutSpec = getExchangeSpecification(
-        { id: 'BINANCE:FUTURES:BTCUSDT', dataProvider: 'BINANCE', assetCategory: 'CRYPTO', productType: 'FUTURES' },
-        'BINANCE:FUTURES:BTCUSDT',
+      // 2. Active Deribit Futures & Spot/Options spec isolation (Binance Futures remains disabled)
+      const deribitFutSpec = getExchangeSpecification(
+        { id: 'DERIBIT:FUTURES:BTC-PERPETUAL', dataProvider: 'DERIBIT', assetCategory: 'CRYPTO', productType: 'FUTURES' },
+        'DERIBIT:FUTURES:BTC-PERPETUAL',
       );
-      expect(binFutSpec.exchangeType).toBe('BINANCE_FUTURES');
-      expect(binFutSpec.currency).toBe('USD');
-      expect(binFutSpec.takerFeeRate).toBe(0.0005); // 0.05% USD-M taker vs Spot 0.10%
-      const binFutPnl = calculatePnL(60000, 61000, 'BUY', 1, binFutSpec, 'BTCUSDT');
-      // 1 BTC * +1000 = $1000 gross; Entry $30 + Exit $30.50 = $60.50 -> Net = $939.50
-      expect(binFutPnl.grossPnl).toBe(1000);
-      expect(binFutPnl.estimatedFees).toBeCloseTo(60.5, 2);
-      expect(binFutPnl.netPnl).toBeCloseTo(939.5, 2);
+      expect(deribitFutSpec.exchangeType).toBe('DERIBIT_FUTURES');
+      expect(deribitFutSpec.currency).toBe('USD');
+      expect(deribitFutSpec.takerFeeRate).toBe(0.0005); // 0.05% Futures taker vs Spot 0.10%
+      const deribitFutPnl = calculatePnL(60000, 61000, 'BUY', 1, deribitFutSpec, 'BTC-PERPETUAL');
+      // 1 unit * +1000 = $1000 gross; Entry $30 + Exit $30.50 = $60.50 -> Net = $939.50
+      expect(deribitFutPnl.grossPnl).toBe(1000);
+      expect(deribitFutPnl.estimatedFees).toBeCloseTo(60.5, 2);
+      expect(deribitFutPnl.netPnl).toBeCloseTo(939.5, 2);
 
       // Binance Options: 0.03% of underlying spot capped at 10% of option premium
       const binOptSpec = getExchangeSpecification({ dataProvider: 'BINANCE', productType: 'OPTIONS' }, 'BTC-25DEC26-90000-C');
@@ -373,34 +373,12 @@ describe('Realistic Exchange-Aware Paper Trading Engine', () => {
       // 0.03% of 90,000 = $27 -> capped at 10% of $20 = $2.00!
       expect(cheapOptFee).toBeCloseTo(2.0, 2);
 
-      // 3. CoinDCX INR Spot (0.50% fee + 18% GST on fee + 1% VDA TDS on SELL ONLY)
-      const coinDcxSpotSpec = getExchangeSpecification({ dataProvider: 'COINDCX', quoteCurrency: 'INR' }, 'BTCINR');
-      expect(coinDcxSpotSpec.exchangeType).toBe('COINDCX');
-      expect(coinDcxSpotSpec.currency).toBe('INR');
-      const coinBuyFee = calculateOrderFees(coinDcxSpotSpec, 'BUY', 5000000, 0.01, 'BTCINR'); // notional ₹50,000
-      // Buy = 0.5% (250) + 18% GST (45) + 0 TDS = ₹295
-      expect(coinBuyFee).toBeCloseTo(295, 2);
-      const coinSellFee = calculateOrderFees(coinDcxSpotSpec, 'SELL', 5000000, 0.01, 'BTCINR');
-      // Sell = ₹295 + 1% VDA TDS (₹500) = ₹795
-      expect(coinSellFee).toBeCloseTo(795, 2);
-
-      // CoinDCX Futures (0.05% taker + 18% GST on fee, ZERO 1% VDA TDS)
-      const coinFutSpec = getExchangeSpecification(
-        { id: 'COINDCX:FUTURES:B-BTC_USDT', dataProvider: 'COINDCX', productType: 'FUTURES', assetCategory: 'CRYPTO' },
-        'COINDCX:FUTURES:B-BTC_USDT',
+      // 3. Deribit Option Contract (multiplier verified without removed Delta Exchange)
+      const btcOptSpec = getExchangeSpecification(
+        { id: 'DERIBIT:OPTIONS:BTC-25DEC26-90000-C', dataProvider: 'DERIBIT', productType: 'OPTIONS' },
+        'BTC-25DEC26-90000-C',
       );
-      expect(coinFutSpec.exchangeType).toBe('COINDCX_FUTURES');
-      expect(coinFutSpec.currency).toBe('USD');
-      const coinFutFee = calculateOrderFees(coinFutSpec, 'SELL', 60000, 1, 'B-BTC_USDT');
-      // 0.05% ($30) + 18% GST ($5.40) = $35.40 (No 1% $600 TDS!)
-      expect(coinFutFee).toBeCloseTo(35.4, 2);
-
-      // CoinDCX / Delta India XAUT Option (0.001 multiplier + 18% GST)
-      const xautOptSpec = getExchangeSpecification(
-        { id: 'COINDCX:OPTIONS:C-XAUT-3550-251226', dataProvider: 'COINDCX', productType: 'OPTIONS' },
-        'C-XAUT-3550-251226',
-      );
-      expect(xautOptSpec.contractMultiplier).toBe(0.001);
+      expect(btcOptSpec.contractMultiplier).toBe(1);
 
       // 4. End-to-End Store Verification for USDJPY Forex Position
       act(() => {
@@ -468,15 +446,11 @@ describe('Realistic Exchange-Aware Paper Trading Engine', () => {
       expect(storeState.paperTradeHistory[0].realizedPnl).toBeCloseTo(10000 / 151.0 - 0.7, 2);
     });
 
-    it('resolves 1-lot option multipliers across NSE (Index & F&O Equity), CoinDCX (Delta India), and Deribit Crypto', () => {
+    it('resolves 1-lot option multipliers across NSE (Index & F&O Equity) and Deribit Crypto', () => {
       expect(resolveOptionLotMeta({ underlying: 'NIFTY', provider: 'NSE' }).lotSize).toBe(75);
       expect(resolveOptionLotMeta({ underlying: 'BANKNIFTY', provider: 'NSE' }).lotSize).toBe(30);
       expect(resolveOptionLotMeta({ underlying: 'RELIANCE', provider: 'NSE' }).lotSize).toBe(500);
       expect(resolveOptionLotMeta({ underlying: 'SBIN', provider: 'NSE' }).lotSize).toBe(750);
-
-      expect(resolveOptionLotMeta({ underlying: 'BTC', provider: 'COINDCX' }).lotSize).toBe(0.001);
-      expect(resolveOptionLotMeta({ underlying: 'ETH', provider: 'COINDCX' }).lotSize).toBe(0.01);
-      expect(resolveOptionLotMeta({ underlying: 'XAUT', provider: 'COINDCX' }).lotSize).toBe(0.001);
 
       expect(resolveOptionLotMeta({ underlying: 'BTC', provider: 'DERIBIT' }).lotSize).toBe(1);
       expect(resolveOptionLotMeta({ underlying: 'ETH', provider: 'DERIBIT' }).lotSize).toBe(0.1);

@@ -1,14 +1,26 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { AlertCircle, ArrowUpCircle, Minus, Square, X } from 'lucide-react';
+import { AlertCircle, ArrowUpCircle, Minimize2, Minus, Square, X } from 'lucide-react';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { TitleBar } from './components/layout/TitleBar';
+import { PanelErrorBoundary } from './components/layout/PanelErrorBoundary';
 import { StartupSplash } from './components/startup/StartupSplash';
 import { backendClient } from './services/backend-client';
-import { useAppStore } from './store/useAppStore';
+import {
+  fetchWebV2HealthAndCatalog,
+  getStoredWebAccessToken,
+  isPlatformV2Enabled,
+  resolveWebBrowserV2Endpoints,
+  setStoredWebAccessToken,
+  v2Bridge,
+} from './services/v2-bridge';
+import { historicalDataManager } from './services/historical-data-manager';
+import { rendererFrameCapController } from './utils/frameRateLimiter';
+import { persistUiSessionSnapshot, useAppStore } from './store/useAppStore';
 import { alertAudioManager } from './utils/alert-audio';
 import type { UnifiedAlertEvent } from './types/scanner';
 import type { ChartType } from './types/market';
 import { parseTimeframeInput } from './utils/timeframe';
+import { buildQuoteTickerSnapshot } from './utils/live-price';
 
 const TopToolbar = lazy(() => import('./components/layout/TopToolbar').then((module) => ({ default: module.TopToolbar })));
 const LeftDrawingBar = lazy(() => import('./components/layout/LeftDrawingBar').then((module) => ({ default: module.LeftDrawingBar })));
@@ -16,6 +28,8 @@ const ChartViewportSlot = lazy(() => import('./components/chart/ChartViewportSlo
 const LegacyImportBanner = lazy(() => import('./components/layout/LegacyImportBanner').then((module) => ({ default: module.LegacyImportBanner })));
 const RightMarketDock = lazy(() => import('./components/layout/RightMarketDock').then((module) => ({ default: module.RightMarketDock })));
 const StatusBar = lazy(() => import('./components/layout/StatusBar').then((module) => ({ default: module.StatusBar })));
+const BottomTradingPanel = lazy(() => import('./components/layout/BottomTradingPanel').then((module) => ({ default: module.BottomTradingPanel })));
+const TradingJournalPanel = lazy(() => import('./components/journal/TradingJournalPanel').then((module) => ({ default: module.TradingJournalPanel })));
 const CreateAlertDialog = lazy(() => import('./components/alerts/CreateAlertDialog').then((module) => ({ default: module.CreateAlertDialog })));
 const TriggeredAlertModal = lazy(() => import('./components/alerts/TriggeredAlertModal').then((module) => ({ default: module.TriggeredAlertModal })));
 const FyersSettingsModal = lazy(() => import('./components/settings/FyersSettingsModal').then((module) => ({ default: module.FyersSettingsModal })));
@@ -26,10 +40,12 @@ const PythonStudioModal = lazy(() => import('./components/scripts/PythonStudioMo
 const AiAssistantModal = lazy(() => import('./components/ai/AiAssistantModal').then((module) => ({ default: module.AiAssistantModal })));
 const OptionChainModal = lazy(() => import('./components/options/OptionChainModal').then((module) => ({ default: module.OptionChainModal })));
 const ScannerWorkspace = lazy(() => import('./components/scanner/ScannerWorkspace').then((module) => ({ default: module.ScannerWorkspace })));
+const CommandPaletteModal = lazy(() => import('./components/layout/CommandPaletteModal').then((module) => ({ default: module.CommandPaletteModal })));
 
 interface GlobalErrorBoundaryState {
   hasError: boolean;
   error: Error | null;
+  componentStack: string | null;
 }
 
 export class GlobalErrorBoundary extends React.Component<
@@ -38,15 +54,30 @@ export class GlobalErrorBoundary extends React.Component<
 > {
   constructor(props: { children: React.ReactNode }) {
     super(props);
-    this.state = { hasError: false, error: null };
+    this.state = { hasError: false, error: null, componentStack: null };
   }
 
-  static getDerivedStateFromError(error: Error): GlobalErrorBoundaryState {
+  static getDerivedStateFromError(error: Error): Partial<GlobalErrorBoundaryState> {
     return { hasError: true, error };
   }
 
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
     console.error('[GlobalErrorBoundary] Interface crash intercepted:', error, errorInfo);
+    const componentStack = errorInfo?.componentStack?.trim() || null;
+    this.setState({ componentStack });
+    try {
+      sessionStorage.setItem(
+        'iv_last_render_crash',
+        JSON.stringify({
+          at: new Date().toISOString(),
+          message: error?.message ?? String(error),
+          stack: error?.stack?.slice(0, 1200) ?? '',
+          componentStack: componentStack?.slice(0, 800) ?? '',
+        }),
+      );
+    } catch {
+      // Ignore storage quota or SSR errors
+    }
   }
 
   handleReload = () => {
@@ -202,7 +233,23 @@ export class GlobalErrorBoundary extends React.Component<
                     wordBreak: 'break-word',
                   }}
                 >
-                  {this.state.error.message}
+                  <div>{this.state.error.message}</div>
+                  {this.state.componentStack && (
+                    <div
+                      data-testid="recovery-component-trace"
+                      style={{
+                        marginTop: '6px',
+                        fontSize: '10px',
+                        color: '#94a3b8',
+                        whiteSpace: 'pre-wrap',
+                        textAlign: 'left',
+                        maxHeight: '72px',
+                        overflow: 'auto',
+                      }}
+                    >
+                      {this.state.componentStack.split('\n').slice(0, 3).join('\n')}
+                    </div>
+                  )}
                 </div>
               )}
               <div style={{ display: 'flex', gap: '10px', justifyContent: 'center' }}>
@@ -262,6 +309,10 @@ const AppContent: React.FC = () => {
   const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
   const appTheme = useAppStore((s) => s.appTheme);
   const uiStyle = useAppStore((s) => s.uiStyle);
+  const isZenMode = useAppStore((s) => s.isZenMode);
+  const setZenMode = useAppStore((s) => s.setZenMode);
+  const toggleZenMode = useAppStore((s) => s.toggleZenMode);
+  const toggleCommandPalette = useAppStore((s) => s.toggleCommandPalette);
   const activeWorkspace = useAppStore((s) => s.activeWorkspace);
   const chartTabs = useAppStore((s) => s.chartTabs);
   const activeTabId = useAppStore((s) => s.activeTabId);
@@ -294,10 +345,19 @@ const AppContent: React.FC = () => {
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('popout') === '1';
   const [splashFinished, setSplashFinished] = useState(isPopoutWindow);
+  const [webAuthRequired, setWebAuthRequired] = useState<boolean>(false);
+  const [webAuthTokenInput, setWebAuthTokenInput] = useState<string>('');
+  const [webAuthError, setWebAuthError] = useState<string | null>(null);
+  const [webAuthRetryTick, setWebAuthRetryTick] = useState<number>(0);
 
   const hasAuthBridge = Boolean(window.insiderview?.auth);
 
   useEffect(() => {
+    const detected = rendererFrameCapController.detectOptimalProfile();
+    rendererFrameCapController.setHardwareProfile(detected);
+    historicalDataManager.applyHardwareProfileBudgets(
+      rendererFrameCapController.getProfileBudgets(detected),
+    );
     const updaterApi = typeof window !== 'undefined' ? window.insiderview?.updater : undefined;
     if (!updaterApi) return;
 
@@ -382,7 +442,98 @@ const AppContent: React.FC = () => {
     let isMounted = true;
     const bridge = window.insiderview;
     if (!bridge) {
-      return;
+      if (!isPlatformV2Enabled()) {
+        return;
+      }
+
+      const webEp = resolveWebBrowserV2Endpoints();
+      let webCatalogLoaded = false;
+
+      const bindWebCallbacks = () => {
+        v2Bridge.registerCallbacks({
+          onStatusBadge: (badge) => {
+            if (!isMounted) return;
+            const st = useAppStore.getState();
+            st.setV2FeedStatus(badge);
+            const mappedStream =
+              badge.status === 'LIVE REST'
+                ? 'CONNECTED'
+                : badge.status === 'DISCONNECTED'
+                  ? 'DISCONNECTED'
+                  : 'RECONNECTING';
+            st.setStreamStatus(mappedStream, st.selectedSymbol, badge.reason ?? null);
+          },
+          onRightPanelChanged: (vm) => {
+            if (!isMounted) return;
+            useAppStore.getState().setV2RightPanel(vm);
+          },
+          onCandleUpdate: (rendered) => {
+            if (!isMounted || rendered.length === 0) return;
+            const latest = rendered[rendered.length - 1];
+            useAppStore.getState().recordLiveCandleUpdate(latest);
+          },
+          onOrderUpdate: (order) => {
+            if (!isMounted) return;
+            useAppStore.getState().applyV2PaperOrder(order);
+          },
+          onPositionUpdate: (pos) => {
+            if (!isMounted) return;
+            useAppStore.getState().applyV2PaperPosition(pos);
+          },
+          onAlertTriggered: (alertEvt) => {
+            if (!isMounted) return;
+            useAppStore.getState().addUnifiedAlert(alertEvt);
+          },
+        });
+      };
+
+      const syncWebMode = async () => {
+        try {
+          const token = getStoredWebAccessToken();
+          const probe = await fetchWebV2HealthAndCatalog(webEp.apiBaseUrl, token);
+          if (!isMounted) return;
+          setBackendStatus(probe.backendStatus);
+
+          if (probe.unauthorized) {
+            setWebAuthRequired(true);
+            setWebAuthError(token ? 'Access token rejected. Please enter a valid token.' : null);
+            return;
+          }
+
+          setWebAuthRequired(false);
+          setWebAuthError(null);
+          if (!webCatalogLoaded && probe.instruments.length > 0) {
+            webCatalogLoaded = true;
+            setInstruments(probe.instruments);
+          }
+          bindWebCallbacks();
+          await v2Bridge.connect({
+            ...webEp,
+            authToken: token || null,
+            onUnauthorized: () => {
+              if (!isMounted) return;
+              setWebAuthRequired(true);
+              setWebAuthError('Session unauthorized (HTTP 401). Re-enter access token.');
+            },
+          });
+        } catch (err) {
+          if (!isMounted) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          setConnectionState('DISCONNECTED', msg);
+        }
+      };
+
+      void syncWebMode();
+      const webPollTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        void syncWebMode();
+      }, 15000);
+
+      return () => {
+        isMounted = false;
+        clearInterval(webPollTimer);
+        void v2Bridge.dispose();
+      };
     }
 
     const loadLegacyOrRestoreSession = async () => {
@@ -399,7 +550,7 @@ const AppContent: React.FC = () => {
         backendClient.loadWorkspaceLayout(),
       ]);
       if (isMounted) {
-        updateChartSettings({ ...savedChart, showVolume: false });
+        updateChartSettings(savedChart);
         setWorkspaceLayout(savedLayout);
       }
     };
@@ -426,6 +577,53 @@ const AppContent: React.FC = () => {
       }
     };
 
+    const maybeConnectV2 = async () => {
+      if (!isPlatformV2Enabled() || !bridge.system.getV2Endpoints) return;
+      try {
+        const ep = await bridge.system.getV2Endpoints();
+        if (!isMounted || !ep?.enabled || !ep.apiBaseUrl) return;
+        v2Bridge.registerCallbacks({
+          onStatusBadge: (badge) => {
+            if (!isMounted) return;
+            const st = useAppStore.getState();
+            st.setV2FeedStatus(badge);
+            const mappedStream =
+              badge.status === 'LIVE REST'
+                ? 'CONNECTED'
+                : badge.status === 'DISCONNECTED'
+                  ? 'DISCONNECTED'
+                  : 'RECONNECTING';
+            st.setStreamStatus(mappedStream, st.selectedSymbol, badge.reason ?? null);
+          },
+          onRightPanelChanged: (vm) => {
+            if (!isMounted) return;
+            useAppStore.getState().setV2RightPanel(vm);
+          },
+          onCandleUpdate: (rendered) => {
+            if (!isMounted || rendered.length === 0) return;
+            const st = useAppStore.getState();
+            const latest = rendered[rendered.length - 1];
+            st.recordLiveCandleUpdate(latest);
+          },
+          onOrderUpdate: (order) => {
+            if (!isMounted) return;
+            useAppStore.getState().applyV2PaperOrder(order);
+          },
+          onPositionUpdate: (pos) => {
+            if (!isMounted) return;
+            useAppStore.getState().applyV2PaperPosition(pos);
+          },
+          onAlertTriggered: (alertEvt) => {
+            if (!isMounted) return;
+            useAppStore.getState().addUnifiedAlert(alertEvt);
+          },
+        });
+        await v2Bridge.connect({ apiBaseUrl: ep.apiBaseUrl });
+      } catch {
+        // Fallback smoothly if endpoint is starting up
+      }
+    };
+
     const syncBackendAndCatalog = async () => {
       if (backendSyncInFlight) return;
       backendSyncInFlight = true;
@@ -435,6 +633,7 @@ const AppContent: React.FC = () => {
         setBackendStatus(status);
 
         if (status.state === 'CONNECTED') {
+          void maybeConnectV2();
           void loadLegacyOrRestoreSession();
           await refreshCatalogIfNeeded(status);
         } else {
@@ -461,6 +660,7 @@ const AppContent: React.FC = () => {
       if (!isMounted) return;
       setBackendStatus(newStatus);
       if (newStatus.state === 'CONNECTED') {
+        void maybeConnectV2();
         void loadLegacyOrRestoreSession();
         void refreshCatalogIfNeeded(newStatus);
       } else {
@@ -473,9 +673,26 @@ const AppContent: React.FC = () => {
           if (!isMounted) return;
           if (event && event.type === 'ALERT_TRIGGERED' && event.payload) {
             useAppStore.getState().addUnifiedAlert(event.payload as unknown as UnifiedAlertEvent);
+            const alertId = typeof event.payload.id === 'string' ? event.payload.id : '';
+            if (alertId && bridge.stream?.confirmAlertDelivery) {
+              void bridge.stream.confirmAlertDelivery({
+                alertId,
+                seq: typeof event.seq === 'number' ? event.seq : 0,
+              }).catch(() => {});
+            }
             try {
               alertAudioManager.playChime('thin');
             } catch {}
+          } else if (event && event.type === 'live_quote_update' && event.payload) {
+            const p = event.payload;
+            const instId = String(p.instrumentId || '').trim();
+            if (instId) {
+              const store = useAppStore.getState();
+              const quoteSnap = buildQuoteTickerSnapshot(p, store.tickerSnapshots[instId]);
+              if (quoteSnap) {
+                store.setTickerSnapshot(quoteSnap.instrumentId, quoteSnap);
+              }
+            }
           }
         })
       : null;
@@ -494,7 +711,31 @@ const AppContent: React.FC = () => {
     const pollInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void syncBackendAndCatalog();
-    }, 15000);
+    }, 10000);
+
+    let hiddenSinceMs = 0;
+    const handleOnline = () => {
+      if (!isMounted) return;
+      void syncBackendAndCatalog();
+      void backendClient.notifyNetworkOnline('window_online').catch(() => {});
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document === 'undefined') return;
+      if (document.hidden) {
+        hiddenSinceMs = Date.now();
+      } else if (hiddenSinceMs > 0 && Date.now() - hiddenSinceMs >= 8_000) {
+        hiddenSinceMs = 0;
+        if (isMounted) {
+          void backendClient.notifyNetworkOnline('visibility_resume').catch(() => {});
+        }
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnline);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     return () => {
       isMounted = false;
@@ -502,7 +743,14 @@ const AppContent: React.FC = () => {
       unsubscribe();
       if (unsubscribeStream) unsubscribeStream();
       if (unsubscribeLegacyLayout) unsubscribeLegacyLayout();
+      void v2Bridge.dispose();
       clearInterval(pollInterval);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [
     clearAuthSessionAndResetWorkspace,
@@ -513,6 +761,7 @@ const AppContent: React.FC = () => {
     setInstruments,
     setWorkspaceLayout,
     updateChartSettings,
+    webAuthRetryTick,
   ]);
 
   // Persist whole-app user-scoped workspace state (profile, layout, chart settings, drawings)
@@ -621,6 +870,7 @@ const AppContent: React.FC = () => {
       }
       const changed =
         state.appTheme !== prev.appTheme ||
+        state.uiStyle !== prev.uiStyle ||
         state.watchlists !== prev.watchlists ||
         state.activeWatchlistId !== prev.activeWatchlistId ||
         state.watchlistViewPrefs !== prev.watchlistViewPrefs ||
@@ -639,8 +889,37 @@ const AppContent: React.FC = () => {
         state.magnetEnabled !== prev.magnetEnabled ||
         state.drawingsLocked !== prev.drawingsLocked ||
         state.drawingsHidden !== prev.drawingsHidden ||
+        state.drawModeLocked !== prev.drawModeLocked ||
+        state.showFavoriteBar !== prev.showFavoriteBar ||
+        state.isCandleVisible !== prev.isCandleVisible ||
+        state.isZenMode !== prev.isZenMode ||
         state.indicators !== prev.indicators ||
-        state.footprintSettings !== prev.footprintSettings;
+        state.footprintSettings !== prev.footprintSettings ||
+        state.isMarketProfileActive !== prev.isMarketProfileActive ||
+        state.marketProfileSettings !== prev.marketProfileSettings ||
+        state.volumeProfileSettings !== prev.volumeProfileSettings ||
+        state.frvpSettings !== prev.frvpSettings ||
+        state.svpSettings !== prev.svpSettings ||
+        state.pvpSettings !== prev.pvpSettings ||
+        state.avpSettings !== prev.avpSettings ||
+        state.adpSettings !== prev.adpSettings ||
+        state.frdpSettings !== prev.frdpSettings ||
+        state.chartTabs !== prev.chartTabs ||
+        state.activeTabId !== prev.activeTabId ||
+        state.multiChartLayout !== prev.multiChartLayout ||
+        state.isPaperBottomPanelOpen !== prev.isPaperBottomPanelOpen ||
+        state.bottomTradingMode !== prev.bottomTradingMode ||
+        state.paperBottomPanelHeight !== prev.paperBottomPanelHeight ||
+        state.paperDefaultQty !== prev.paperDefaultQty ||
+        state.isOrderBookEnabled !== prev.isOrderBookEnabled ||
+        state.isTimeSalesEnabled !== prev.isTimeSalesEnabled ||
+        state.optionChainUnderlying !== prev.optionChainUnderlying ||
+        state.optionChainExpiry !== prev.optionChainExpiry ||
+        state.optionChainProvider !== prev.optionChainProvider ||
+        state.oneClickRequireConfirmation !== prev.oneClickRequireConfirmation ||
+        state.v2TimezoneSelection !== prev.v2TimezoneSelection ||
+        state.savedLogicalRanges !== prev.savedLogicalRanges ||
+        state.chartVisibleLogicalRange !== prev.chartVisibleLogicalRange;
       if (!changed) return;
       profileDirty = true;
       if (profileTimer) clearTimeout(profileTimer);
@@ -665,6 +944,70 @@ const AppContent: React.FC = () => {
       }
     };
   }, [hasAuthBridge, authState, currentUserId]);
+
+  // Mirror full UI session snapshot to localStorage so restart/reopen restores exact layout, panels, overlays & tabs instantly
+  useEffect(() => {
+    let snapTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushSnap = () => {
+      if (snapTimer) {
+        clearTimeout(snapTimer);
+        snapTimer = null;
+      }
+      persistUiSessionSnapshot(useAppStore.getState());
+    };
+    const unsubSnap = useAppStore.subscribe((state, prev) => {
+      const uiChanged =
+        state.activeWorkspace !== prev.activeWorkspace ||
+        state.appTheme !== prev.appTheme ||
+        state.multiChartLayout !== prev.multiChartLayout ||
+        state.workspaceLayout !== prev.workspaceLayout ||
+        state.rightDockTab !== prev.rightDockTab ||
+        state.showFavoriteBar !== prev.showFavoriteBar ||
+        state.isCandleVisible !== prev.isCandleVisible ||
+        state.drawModeLocked !== prev.drawModeLocked ||
+        state.isZenMode !== prev.isZenMode ||
+        state.magnetEnabled !== prev.magnetEnabled ||
+        state.drawingsLocked !== prev.drawingsLocked ||
+        state.drawingsHidden !== prev.drawingsHidden ||
+        state.isMarketProfileActive !== prev.isMarketProfileActive ||
+        state.marketProfileSettings !== prev.marketProfileSettings ||
+        state.footprintSettings !== prev.footprintSettings ||
+        state.volumeProfileSettings !== prev.volumeProfileSettings ||
+        state.frvpSettings !== prev.frvpSettings ||
+        state.svpSettings !== prev.svpSettings ||
+        state.pvpSettings !== prev.pvpSettings ||
+        state.avpSettings !== prev.avpSettings ||
+        state.adpSettings !== prev.adpSettings ||
+        state.frdpSettings !== prev.frdpSettings ||
+        state.isPaperBottomPanelOpen !== prev.isPaperBottomPanelOpen ||
+        state.bottomTradingMode !== prev.bottomTradingMode ||
+        state.paperBottomPanelHeight !== prev.paperBottomPanelHeight ||
+        state.paperDefaultQty !== prev.paperDefaultQty ||
+        state.isOrderBookEnabled !== prev.isOrderBookEnabled ||
+        state.isTimeSalesEnabled !== prev.isTimeSalesEnabled ||
+        state.optionChainUnderlying !== prev.optionChainUnderlying ||
+        state.optionChainExpiry !== prev.optionChainExpiry ||
+        state.optionChainProvider !== prev.optionChainProvider ||
+        state.oneClickRequireConfirmation !== prev.oneClickRequireConfirmation ||
+        state.v2TimezoneSelection !== prev.v2TimezoneSelection ||
+        state.savedLogicalRanges !== prev.savedLogicalRanges ||
+        state.chartVisibleLogicalRange !== prev.chartVisibleLogicalRange;
+      if (!uiChanged) return;
+      if (snapTimer) clearTimeout(snapTimer);
+      snapTimer = setTimeout(() => {
+        snapTimer = null;
+        persistUiSessionSnapshot(useAppStore.getState());
+      }, 100);
+    });
+    window.addEventListener('beforeunload', flushSnap);
+    window.addEventListener('pagehide', flushSnap);
+    return () => {
+      unsubSnap();
+      window.removeEventListener('beforeunload', flushSnap);
+      window.removeEventListener('pagehide', flushSnap);
+      if (snapTimer) clearTimeout(snapTimer);
+    };
+  }, []);
 
   // Global mouse wheel support for HTML range sliders (<input type="range" />)
   useEffect(() => {
@@ -710,6 +1053,38 @@ const AppContent: React.FC = () => {
     };
   }, []);
 
+  // Global Quick Command Palette (Ctrl/Cmd+K) & Focus / Zen Mode (Shift+F)
+  useEffect(() => {
+    const handleGlobalShortcuts = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        !!target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        toggleCommandPalette();
+        return;
+      }
+
+      if (!isEditable && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        toggleZenMode();
+        return;
+      }
+
+      if (!isEditable && e.key === 'Escape' && useAppStore.getState().isZenMode && !useAppStore.getState().isCommandPaletteOpen) {
+        setZenMode(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalShortcuts);
+    return () => window.removeEventListener('keydown', handleGlobalShortcuts);
+  }, [setZenMode, toggleCommandPalette, toggleZenMode]);
+
   if (hasAuthBridge && !isPopoutWindow) {
     if (!splashFinished) {
       return (
@@ -741,15 +1116,51 @@ const AppContent: React.FC = () => {
       )}
     >
       <div
-        className="app-shell"
+        className={`app-shell ${isZenMode ? 'zen-mode' : ''}`}
         data-testid="insiderview-app-shell"
         data-theme={appTheme}
         data-ui-style={uiStyle}
       >
         <TitleBar />
         <LegacyImportBanner />
-        <TopToolbar />
-        {activeWorkspace === 'scanner' || activeTab?.tabType === 'scanner' ? (
+        <PanelErrorBoundary panelName="Top Toolbar" variant="strip">
+          <TopToolbar />
+        </PanelErrorBoundary>
+        {activeWorkspace === 'journal' ? (
+          <div
+            className="workspace-body workspace-body-journal"
+            data-testid="journal-workspace-shell"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              flex: 1,
+              width: '100%',
+              minWidth: 0,
+              minHeight: 0,
+              position: 'relative',
+              overflow: 'hidden',
+            }}
+          >
+            <PanelErrorBoundary
+              panelName="Trading Journal"
+              resetKey={activeWorkspace}
+              onDismiss={() => useAppStore.getState().setActiveWorkspace('chart')}
+            >
+              <Suspense
+                fallback={(
+                  <div role="status" aria-live="polite" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'grid', placeItems: 'center' }}>
+                    Loading trading journal…
+                  </div>
+                )}
+              >
+                <TradingJournalPanel />
+              </Suspense>
+            </PanelErrorBoundary>
+            <PanelErrorBoundary panelName="Bottom Trading Panel" variant="strip">
+              <BottomTradingPanel />
+            </PanelErrorBoundary>
+          </div>
+        ) : activeWorkspace === 'scanner' || activeTab?.tabType === 'scanner' ? (
           <div
             className="workspace-body workspace-body-scanner"
             data-testid="scanner-workspace-shell"
@@ -764,15 +1175,24 @@ const AppContent: React.FC = () => {
               overflow: 'hidden',
             }}
           >
-            <Suspense
-              fallback={(
-                <div role="status" aria-live="polite" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'grid', placeItems: 'center' }}>
-                  Loading scanner workspace…
-                </div>
-              )}
+            <PanelErrorBoundary
+              panelName="Scanner Workspace"
+              resetKey={activeTabId}
+              onDismiss={() => useAppStore.getState().setActiveWorkspace('chart')}
             >
-              <ScannerWorkspace />
-            </Suspense>
+              <Suspense
+                fallback={(
+                  <div role="status" aria-live="polite" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'grid', placeItems: 'center' }}>
+                    Loading scanner workspace…
+                  </div>
+                )}
+              >
+                <ScannerWorkspace />
+              </Suspense>
+            </PanelErrorBoundary>
+            <PanelErrorBoundary panelName="Bottom Trading Panel" variant="strip">
+              <BottomTradingPanel />
+            </PanelErrorBoundary>
           </div>
         ) : activeWorkspace === 'options' || activeTab?.tabType === 'option-chain' ? (
           <div
@@ -788,40 +1208,179 @@ const AppContent: React.FC = () => {
               overflow: 'hidden',
             }}
           >
-            <Suspense
-              fallback={(
-                <div role="status" aria-live="polite" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'grid', placeItems: 'center' }}>
-                  Loading options terminal…
-                </div>
-              )}
+            <PanelErrorBoundary
+              panelName="Option Chain"
+              resetKey={activeTabId}
+              onDismiss={() => useAppStore.getState().setActiveWorkspace('chart')}
             >
-              <OptionChainModal embedded={true} />
-            </Suspense>
+              <Suspense
+                fallback={(
+                  <div role="status" aria-live="polite" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'grid', placeItems: 'center' }}>
+                    Loading options terminal…
+                  </div>
+                )}
+              >
+                <OptionChainModal embedded={true} />
+              </Suspense>
+            </PanelErrorBoundary>
+            <PanelErrorBoundary panelName="Bottom Trading Panel" variant="strip">
+              <BottomTradingPanel />
+            </PanelErrorBoundary>
           </div>
         ) : (
           <div className="workspace-body">
             <LeftDrawingBar />
-            <Suspense
-              fallback={(
-                <div role="status" aria-live="polite" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'grid', placeItems: 'center' }}>
-                  Loading chart…
-                </div>
-              )}
-            >
-              <ChartViewportSlot />
-            </Suspense>
-            <RightMarketDock />
+            <div className="workspace-center-column" data-testid="workspace-center-column">
+              <PanelErrorBoundary panelName="Chart Workspace" resetKey={activeTabId}>
+                <Suspense
+                  fallback={(
+                    <div role="status" aria-live="polite" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'grid', placeItems: 'center' }}>
+                      Loading chart…
+                    </div>
+                  )}
+                >
+                  <ChartViewportSlot />
+                </Suspense>
+              </PanelErrorBoundary>
+              <PanelErrorBoundary panelName="Bottom Trading Panel" variant="strip">
+                <BottomTradingPanel />
+              </PanelErrorBoundary>
+            </div>
+            <PanelErrorBoundary panelName="Market Dock">
+              <RightMarketDock />
+            </PanelErrorBoundary>
           </div>
         )}
-        <StatusBar />
-        <CreateAlertDialog />
-        <TriggeredAlertModal />
-        <ExnessSettingsModal />
-        <FyersSettingsModal />
-        <AppUpdateModal />
-        <UserManualModal />
-        <PythonStudioModal />
-        <AiAssistantModal />
+        <PanelErrorBoundary panelName="Status Bar" variant="strip">
+          <StatusBar />
+        </PanelErrorBoundary>
+        <PanelErrorBoundary panelName="Create Alert" variant="modal" onDismiss={() => useAppStore.getState().closeCreateAlertModal()}>
+          <CreateAlertDialog />
+        </PanelErrorBoundary>
+        <PanelErrorBoundary panelName="Triggered Alert" variant="modal">
+          <TriggeredAlertModal />
+        </PanelErrorBoundary>
+        <PanelErrorBoundary panelName="Exness Settings" variant="modal" onDismiss={() => useAppStore.getState().setExnessSettingsModalOpen(false)}>
+          <ExnessSettingsModal />
+        </PanelErrorBoundary>
+        <PanelErrorBoundary panelName="FYERS Settings" variant="modal" onDismiss={() => useAppStore.getState().setFyersSettingsModalOpen(false)}>
+          <FyersSettingsModal />
+        </PanelErrorBoundary>
+        <PanelErrorBoundary panelName="App Updater" variant="modal" onDismiss={() => setUpdateModalOpen(false)}>
+          <AppUpdateModal />
+        </PanelErrorBoundary>
+        <PanelErrorBoundary panelName="User Manual" variant="modal" onDismiss={() => useAppStore.getState().setUserManualModalOpen(false)}>
+          <UserManualModal />
+        </PanelErrorBoundary>
+        <PanelErrorBoundary panelName="Python Studio" variant="modal" onDismiss={() => useAppStore.getState().setPythonStudioOpen(false)}>
+          <PythonStudioModal />
+        </PanelErrorBoundary>
+        <PanelErrorBoundary panelName="Gemini AI Assistant" variant="modal" onDismiss={() => useAppStore.getState().setAiAssistantOpen(false)}>
+          <AiAssistantModal />
+        </PanelErrorBoundary>
+        <PanelErrorBoundary panelName="Command Palette" variant="modal" onDismiss={() => useAppStore.getState().setCommandPaletteOpen(false)}>
+          <CommandPaletteModal />
+        </PanelErrorBoundary>
+        {isZenMode && (
+          <button
+            type="button"
+            className="zen-mode-exit-pill"
+            data-testid="zen-mode-exit-pill"
+            title="Exit Focus / Zen Mode (Shift+F)"
+            onClick={() => setZenMode(false)}
+          >
+            <Minimize2 size={12} />
+            <span>Exit Focus (Shift+F)</span>
+          </button>
+        )}
+        {webAuthRequired && (
+          <div
+            data-testid="web-auth-token-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Web Access Token Required"
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 1400,
+              backgroundColor: 'rgba(2, 6, 23, 0.78)',
+              backdropFilter: 'blur(4px)',
+              display: 'grid',
+              placeItems: 'center',
+              padding: 16,
+            }}
+          >
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = webAuthTokenInput.trim();
+                if (!clean) {
+                  setWebAuthError('Access token cannot be empty.');
+                  return;
+                }
+                setStoredWebAccessToken(clean);
+                setWebAuthTokenInput('');
+                setWebAuthError(null);
+                setWebAuthRequired(false);
+                setWebAuthRetryTick((n) => n + 1);
+              }}
+              style={{
+                width: 'min(420px, 94vw)',
+                backgroundColor: '#0F172A',
+                border: '1px solid #334155',
+                borderRadius: 12,
+                padding: 20,
+                color: '#F8FAFC',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12,
+                boxShadow: '0 24px 64px rgba(0, 0, 0, 0.55)',
+              }}
+            >
+              <div style={{ fontSize: 15, fontWeight: 700 }}>Insiderview Cloud Access</div>
+              <div style={{ fontSize: 12, color: '#94A3B8', lineHeight: 1.5 }}>
+                This instance is protected by an access token. Enter your <code>INSIDERVIEW_WEB_ACCESS_TOKEN</code> to connect to the REST API.
+              </div>
+              <input
+                type="password"
+                data-testid="web-auth-token-input"
+                value={webAuthTokenInput}
+                onChange={(e) => setWebAuthTokenInput(e.target.value)}
+                placeholder="Enter access token"
+                autoFocus
+                style={{
+                  padding: '9px 12px',
+                  borderRadius: 8,
+                  border: '1px solid #475569',
+                  backgroundColor: '#020617',
+                  color: '#F8FAFC',
+                  fontSize: 13,
+                }}
+              />
+              {webAuthError && (
+                <div style={{ fontSize: 11.5, color: '#F87171' }} data-testid="web-auth-token-error">
+                  {webAuthError}
+                </div>
+              )}
+              <button
+                type="submit"
+                data-testid="web-auth-token-submit"
+                style={{
+                  padding: '9px 14px',
+                  borderRadius: 8,
+                  border: 'none',
+                  backgroundColor: '#2962FF',
+                  color: '#FFFFFF',
+                  fontWeight: 600,
+                  fontSize: 13,
+                  cursor: 'pointer',
+                }}
+              >
+                Connect Terminal
+              </button>
+            </form>
+          </div>
+        )}
         {updaterState?.status === 'update-available' &&
           updaterState.candidate?.isNewerThanCurrent &&
           updaterState.candidate?.version &&

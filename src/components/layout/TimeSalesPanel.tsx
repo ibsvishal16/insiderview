@@ -15,6 +15,11 @@ import { computeReplayCutoffTimestampMs } from '../../utils/timeframe';
 import { useAppStore } from '../../store/useAppStore';
 import type { TimeSalesTradeRecord } from '../../types/market';
 import { aggregateTapeSweeps, computeTapeVelocity } from '../../utils/orderflowDom';
+import {
+  getProviderBadgeStyle,
+  matchesOrderflowTarget,
+  normalizeOrderflowProvider,
+} from '../../utils/orderflowTarget';
 
 export interface TimeSalesPanelProps {
   isCollapsed?: boolean;
@@ -25,6 +30,50 @@ type SideFilter = 'ALL' | 'BUY' | 'SELL';
 
 const SIZE_PRESETS = [0, 0.1, 0.5, 1.0, 5.0] as const;
 const VALUE_PRESETS = [0, 5000, 25000, 100000] as const;
+
+function safeToFixed(value: unknown, decimals: number, fallback = '--'): string {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.max(0, Math.min(20, Math.round(decimals)));
+  return n.toFixed(clamped);
+}
+
+function normalizeTradeRecord(
+  raw: unknown,
+  fallbackInstrumentId: string,
+  fallbackSymbol: string,
+): TimeSalesTradeRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const price = Number(r.price);
+  const quantity = Number(r.quantity !== undefined ? r.quantity : r.qty);
+  if (!Number.isFinite(price) || !Number.isFinite(quantity) || quantity <= 0) {
+    return null;
+  }
+  const timestampMs = Number(r.timestampMs);
+  const rawSide = String(r.aggressorSide ?? r.side ?? 'UNCLASSIFIED').toUpperCase();
+  const aggressorSide: 'BUY' | 'SELL' | 'UNCLASSIFIED' =
+    rawSide === 'BUY' ? 'BUY' : rawSide === 'SELL' ? 'SELL' : 'UNCLASSIFIED';
+  return {
+    tradeId: typeof r.tradeId === 'string' && r.tradeId.length > 0 ? r.tradeId : `${timestampMs || Date.now()}-${price}-${quantity}`,
+    hasExplicitTradeId: typeof r.hasExplicitTradeId === 'boolean' ? r.hasExplicitTradeId : Boolean(r.tradeId),
+    instrumentId: typeof r.instrumentId === 'string' && r.instrumentId ? r.instrumentId : fallbackInstrumentId,
+    symbol: typeof r.symbol === 'string' && r.symbol ? r.symbol : fallbackSymbol,
+    provider: typeof r.provider === 'string' ? r.provider : '',
+    productType: typeof r.productType === 'string' ? r.productType : '',
+    price,
+    quantity,
+    timestampMs: Number.isFinite(timestampMs) && timestampMs > 0 ? timestampMs : Date.now(),
+    receiveTimestampMs:
+      typeof r.receiveTimestampMs === 'number' && Number.isFinite(r.receiveTimestampMs)
+        ? r.receiveTimestampMs
+        : Date.now(),
+    aggressorSide,
+    isOutOfOrder: Boolean(r.isOutOfOrder),
+    isDelayed: Boolean(r.isDelayed),
+    source: typeof r.source === 'string' ? r.source : '',
+  };
+}
 
 function formatTradeTime(ts: number): string {
   if (!ts || !Number.isFinite(ts)) return '--:--:--';
@@ -42,6 +91,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
   const isTimeSalesEnabled = useAppStore((s) => s.isTimeSalesEnabled);
   const isReplayActive = useAppStore((s) => s.isReplayActive);
   const replayCandles = useAppStore((s) => s.candles);
+  const connectionState = useAppStore((s) => s.connectionState);
   const isDark = appTheme !== 'light';
 
   const replayMaxTimestampMs = useMemo(
@@ -59,6 +109,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
   const [isResyncing, setIsResyncing] = useState<boolean>(false);
   const [showLimitMenu, setShowLimitMenu] = useState<boolean>(false);
   const [isConnected, setIsConnected] = useState<boolean>(true);
+  const [unavailableReason, setUnavailableReason] = useState<string | null>(null);
 
   const seenTradeIdsRef = useRef<Set<string>>(new Set());
   const lastWsEventMsRef = useRef<number>(0);
@@ -71,32 +122,24 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
 
   const targetId = activeInstrument?.id || selectedInstrumentId || 'BINANCE:SPOT:BTCUSDT';
   const targetSymbol = activeInstrument?.symbol || targetId.split(':').pop() || 'BTCUSDT';
-  const provider =
-    activeInstrument?.dataProvider ||
-    (targetId.startsWith('BINANCE')
-      ? 'BINANCE'
-      : targetId.startsWith('COINDCX')
-        ? 'COINDCX'
-        : targetId.startsWith('FYERS')
-          ? 'FYERS'
-          : 'OTHER');
+  const provider = normalizeOrderflowProvider(activeInstrument?.dataProvider, targetId);
+  const providerBadgeStyle = getProviderBadgeStyle(provider);
   const isFyersIndex =
-    (provider === 'FYERS' || targetId.startsWith('FYERS:')) &&
+    provider === 'FYERS' &&
     (activeInstrument?.productType === 'INDEX' || targetId.startsWith('FYERS:INDEX:') || targetId.endsWith('-INDEX'));
 
   const isSupported =
     !isFyersIndex &&
-    (provider === 'BINANCE' ||
-      provider === 'COINDCX' ||
-      provider === 'FYERS' ||
-      targetId.includes('BINANCE') ||
-      targetId.includes('COINDCX') ||
-      targetId.startsWith('FYERS:'));
+    (provider === 'BINANCE' || provider === 'COINDCX' || provider === 'FYERS');
 
   // Reset seen trades on instrument switch
   useEffect(() => {
     seenTradeIdsRef.current.clear();
+    lastWsEventMsRef.current = 0;
+    tradeQueueRef.current = [];
     setTrades([]);
+    setUnavailableReason(null);
+    setIsConnected(true);
   }, [targetId]);
 
   // 1. Fetch Time & Sales snapshot
@@ -112,9 +155,16 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
           seedRecent: true,
         });
 
-        if (data && data.trades && Array.isArray(data.trades)) {
+        if (data && data.available === false) {
+          setUnavailableReason(data.reason || 'Live Time & Sales tape is currently unavailable.');
+          setIsConnected(false);
+        } else if (data && data.trades && Array.isArray(data.trades)) {
+          setUnavailableReason(null);
+          const normalizedIncoming = data.trades
+            .map((raw) => normalizeTradeRecord(raw, targetId, targetSymbol))
+            .filter((t): t is TimeSalesTradeRecord => t !== null);
           setTrades((prev) => {
-            const merged = [...data.trades];
+            const merged = [...normalizedIncoming];
             const seen = seenTradeIdsRef.current;
             for (const t of merged) {
               if (t.tradeId) seen.add(t.tradeId);
@@ -147,6 +197,43 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
     }
   }, [fetchTrades, isTimeSalesEnabled, isReplayActive]);
 
+  // 2a. Explicit consumer lease lifecycle for Time & Sales panel
+  useEffect(() => {
+    if (!isTimeSalesEnabled || !isSupported || isReplayActive) return;
+    if (typeof window === 'undefined' || !window.insiderview?.stream?.subscribe) return;
+    const ownerId = 'panel:timesales';
+    void backendClient
+      .subscribeStream?.({
+        instrumentId: targetId,
+        symbol: targetSymbol,
+        timeframe: '1m',
+        exclusiveView: false,
+        autoBackfill: false,
+        ownerId,
+        streamType: 'TRADES',
+        reason: 'timesales_panel',
+      })
+      ?.catch(() => {});
+
+    return () => {
+      void backendClient
+        .unsubscribeStream?.({
+          instrumentId: targetId,
+          ownerId,
+        })
+        ?.catch(() => {});
+    };
+  }, [isTimeSalesEnabled, isSupported, isReplayActive, targetId, targetSymbol, connectionState]);
+
+  useEffect(() => {
+    if (!isSupported || !isTimeSalesEnabled || isReplayActive || typeof window === 'undefined') return;
+    const handleOnline = () => {
+      void fetchTrades(false);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [fetchTrades, isSupported, isTimeSalesEnabled, isReplayActive]);
+
   // 3. Live WebSocket streaming (paused while Historical Replay is active)
   useEffect(() => {
     if (typeof window === 'undefined' || !window.insiderview?.stream?.onEvent) return;
@@ -154,12 +241,24 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
 
     const unsubscribe = window.insiderview.stream.onEvent((event) => {
       if (event.type === 'live_trade_update' && event.payload) {
-        const payload = event.payload as unknown as TimeSalesTradeRecord;
-        const pId = payload.instrumentId || payload.symbol;
+        const normalized = normalizeTradeRecord(event.payload, targetId, targetSymbol);
+        if (!normalized) return;
+        const payload = normalized;
         if (
-          pId === targetId ||
-          payload.symbol === targetSymbol ||
-          pId?.toUpperCase() === targetId.toUpperCase()
+          matchesOrderflowTarget(
+            {
+              instrumentId: payload.instrumentId,
+              symbol: payload.symbol,
+              provider: payload.provider,
+              productType: payload.productType,
+            },
+            {
+              instrumentId: targetId,
+              symbol: targetSymbol,
+              provider,
+              productType: activeInstrument?.productType,
+            },
+          )
         ) {
           if (payload.tradeId && seenTradeIdsRef.current.has(payload.tradeId)) {
             return;
@@ -188,6 +287,8 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
               const queued = tradeQueueRef.current;
               tradeQueueRef.current = [];
               if (queued.length > 0) {
+                setUnavailableReason(null);
+                setIsConnected(true);
                 setTrades((prev) => {
                   const next = [...queued, ...prev];
                   return next.slice(0, limit);
@@ -206,13 +307,14 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
         flushTimerRef.current = null;
       }
     };
-  }, [targetId, targetSymbol, limit, isTimeSalesEnabled, isReplayActive]);
+  }, [targetId, targetSymbol, provider, activeInstrument?.productType, limit, isTimeSalesEnabled, isReplayActive]);
 
   // 4. Smart polling fallback (only polls when WS is inactive and Replay is off)
   useEffect(() => {
     if (!isSupported || !isTimeSalesEnabled || isReplayActive) return;
     const intervalMs = isCollapsed ? 3000 : 1500;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       // Skip redundant polling if live WS events arrived recently
       if (Date.now() - lastWsEventMsRef.current < 2500) {
         return;
@@ -397,7 +499,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
           )}
         </div>
         <div style={{ marginTop: 8, fontSize: 12, opacity: 0.8 }}>
-          Select <code>BTCUSDT</code>, <code>RELIANCE-EQ</code>, or a Futures contract to view live executed trades.
+          Select <code>BTCUSDT</code> (Binance / CoinDCX), <code>RELIANCE-EQ</code>, or a Futures contract to view live executed trades.
         </div>
       </div>
     );
@@ -448,25 +550,27 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
               fontSize: 10,
               padding: '1px 5px',
               borderRadius: 3,
-              background:
-                provider === 'BINANCE'
-                  ? 'rgba(243, 186, 47, 0.15)'
-                  : provider === 'FYERS'
-                    ? 'rgba(16, 185, 129, 0.15)'
-                    : 'rgba(41, 98, 255, 0.15)',
-              color: provider === 'BINANCE' ? '#F3BA2F' : provider === 'FYERS' ? '#10B981' : '#2962FF',
+              background: providerBadgeStyle.background,
+              color: providerBadgeStyle.color,
               fontWeight: 600,
             }}
           >
             {provider}
           </span>
           <span
+            data-testid="timesales-status-badge"
             style={{
               display: 'inline-flex',
               alignItems: 'center',
               gap: 3,
               fontSize: 10,
-              color: !isTimeSalesEnabled ? '#787B86' : isConnected ? '#22C55E' : '#F59E0B',
+              color: !isTimeSalesEnabled
+                ? '#787B86'
+                : unavailableReason
+                  ? '#F59E0B'
+                  : isConnected
+                    ? '#22C55E'
+                    : '#F59E0B',
               fontWeight: 600,
             }}
           >
@@ -479,18 +583,22 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                   ? '#F59E0B'
                   : !isTimeSalesEnabled
                     ? '#787B86'
-                    : isConnected
-                      ? '#22C55E'
-                      : '#F59E0B',
+                    : unavailableReason
+                      ? '#F59E0B'
+                      : isConnected
+                        ? '#22C55E'
+                        : '#F59E0B',
               }}
             />
             {isReplayActive
               ? 'REPLAY'
               : !isTimeSalesEnabled
                 ? 'PAUSED'
-                : isConnected
-                  ? 'LIVE'
-                  : 'SYNCING'}
+                : unavailableReason
+                  ? 'UNAVAILABLE'
+                  : isConnected
+                    ? 'LIVE'
+                    : 'SYNCING'}
           </span>
         </div>
 
@@ -687,17 +795,17 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
           style={{
             display: 'flex',
             flexDirection: 'column',
-            padding: '6px 12px',
-            background: isDark ? '#161922' : '#f0f3f8',
+            padding: '8px 10px',
+            background: 'var(--bg-panel-elevated)',
             borderBottom: `1px solid ${themeColors.border}`,
-            gap: 6,
+            gap: 7,
             fontSize: 11,
           }}
         >
           {/* Row 1: Min Size Filter */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-              <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 600 }}>Min Size:</span>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+              <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 500 }}>Min Size</span>
               <input
                 type="number"
                 data-testid="timesales-min-size-input"
@@ -710,13 +818,14 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                   setMinSize(Number.isFinite(val) && val >= 0 ? val : 0);
                 }}
                 style={{
-                  width: 54,
-                  padding: '2px 4px',
+                  width: 52,
+                  padding: '2px 5px',
                   fontSize: 11,
+                  fontVariantNumeric: 'tabular-nums',
                   background: themeColors.bg,
                   border: `1px solid ${minSize > 0 ? '#2962FF' : themeColors.border}`,
                   color: themeColors.text,
-                  borderRadius: 3,
+                  borderRadius: 5,
                   outline: 'none',
                   textAlign: 'right',
                 }}
@@ -724,7 +833,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
             </div>
 
             {/* Quick Size Chips */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' }}>
               {SIZE_PRESETS.map((preset) => (
                 <button
                   key={`size-chip-${preset}`}
@@ -732,14 +841,15 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                   data-testid={`timesales-size-chip-${preset}`}
                   onClick={() => setMinSize(preset)}
                   style={{
-                    background: minSize === preset ? '#2962FF' : themeColors.cardBg,
-                    color: minSize === preset ? '#ffffff' : themeColors.subText,
-                    border: `1px solid ${minSize === preset ? '#2962FF' : themeColors.border}`,
-                    borderRadius: 3,
-                    padding: '1px 5px',
+                    background: minSize === preset ? 'rgba(41, 98, 255, 0.16)' : 'transparent',
+                    color: minSize === preset ? '#60a5fa' : themeColors.subText,
+                    border: `1px solid ${minSize === preset ? 'rgba(41, 98, 255, 0.45)' : themeColors.border}`,
+                    borderRadius: 5,
+                    padding: '2px 6px',
                     fontSize: 10,
-                    fontWeight: 600,
+                    fontWeight: minSize === preset ? 600 : 500,
                     cursor: 'pointer',
+                    whiteSpace: 'nowrap',
                   }}
                 >
                   {preset === 0 ? 'All' : `${preset}+`}
@@ -749,9 +859,9 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
           </div>
 
           {/* Row 2: Min USD Value Filter & Status Counter */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
-              <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 600 }}>Value:</span>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 500, marginRight: 2 }}>Value</span>
               {VALUE_PRESETS.map((val) => (
                 <button
                   key={`val-chip-${val}`}
@@ -759,14 +869,15 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                   data-testid={`timesales-val-chip-${val}`}
                   onClick={() => setMinValue(val)}
                   style={{
-                    background: minValue === val ? '#2962FF' : themeColors.cardBg,
-                    color: minValue === val ? '#ffffff' : themeColors.subText,
-                    border: `1px solid ${minValue === val ? '#2962FF' : themeColors.border}`,
-                    borderRadius: 3,
-                    padding: '1px 4px',
-                    fontSize: 9,
-                    fontWeight: 600,
+                    background: minValue === val ? 'rgba(41, 98, 255, 0.16)' : 'transparent',
+                    color: minValue === val ? '#60a5fa' : themeColors.subText,
+                    border: `1px solid ${minValue === val ? 'rgba(41, 98, 255, 0.45)' : themeColors.border}`,
+                    borderRadius: 5,
+                    padding: '2px 6px',
+                    fontSize: 10,
+                    fontWeight: minValue === val ? 600 : 500,
                     cursor: 'pointer',
+                    whiteSpace: 'nowrap',
                   }}
                 >
                   {val === 0 ? 'Any $' : `$${val >= 1000 ? `${val / 1000}k` : val}+`}
@@ -780,17 +891,18 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                 data-testid="timesales-speed-meter"
                 title="Speed of Tape (Trades/sec · Vol/sec over 5s window)"
                 style={{
-                  fontSize: 9.5,
-                  color: tapeVelocity.tradesPerSec >= 3 ? '#10b981' : themeColors.subText,
-                  fontWeight: 600,
+                  fontSize: 10,
+                  color: tapeVelocity.tradesPerSec >= 3 ? '#089981' : themeColors.subText,
+                  fontWeight: 500,
                   fontVariantNumeric: 'tabular-nums',
-                  padding: '1px 5px',
-                  borderRadius: 3,
+                  padding: '2px 6px',
+                  borderRadius: 5,
                   background: themeColors.bg,
                   border: `1px solid ${themeColors.border}`,
+                  whiteSpace: 'nowrap',
                 }}
               >
-                {tapeVelocity.tradesPerSec.toFixed(1)}/s · {tapeVelocity.volumePerSec.toFixed(1)}v/s
+                {safeToFixed(tapeVelocity.tradesPerSec, 1, '0.0')}/s · {safeToFixed(tapeVelocity.volumePerSec, 1, '0.0')}v/s
               </span>
 
               {/* Match Counter */}
@@ -798,8 +910,9 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                 data-testid="timesales-filter-count"
                 style={{
                   fontSize: 10,
-                  color: hasActiveFilter ? '#2962FF' : themeColors.subText,
-                  fontWeight: 600,
+                  color: hasActiveFilter ? '#60a5fa' : themeColors.subText,
+                  fontWeight: 500,
+                  fontVariantNumeric: 'tabular-nums',
                 }}
               >
                 {filteredTrades.length}/{trades.length}
@@ -863,39 +976,103 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
         }}
       >
         {tapeRows.length === 0 ? (
-          <div
-            data-testid="timesales-empty-filter-notice"
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              justifyContent: 'center',
-              height: 120,
-              color: themeColors.subText,
-              fontSize: 11,
-              gap: 4,
-            }}
-          >
-            <span>No trades matching order filter.</span>
-            {hasActiveFilter && (
-              <button
-                type="button"
-                onClick={clearFilters}
-                style={{
-                  background: 'transparent',
-                  border: `1px solid ${themeColors.border}`,
-                  color: '#2962FF',
-                  borderRadius: 3,
-                  padding: '2px 8px',
-                  fontSize: 10,
-                  cursor: 'pointer',
-                  marginTop: 4,
-                }}
-              >
-                Reset Order Filter
-              </button>
-            )}
-          </div>
+          unavailableReason && trades.length === 0 ? (
+            <div
+              data-testid="timesales-unavailable-notice"
+              style={{
+                margin: '12px 10px',
+                padding: '10px 12px',
+                borderRadius: 6,
+                background: isDark ? 'rgba(245, 158, 11, 0.08)' : 'rgba(245, 158, 11, 0.10)',
+                border: '1px solid rgba(245, 158, 11, 0.30)',
+                color: themeColors.text,
+                fontSize: 11,
+                lineHeight: '1.5',
+                textAlign: 'center',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <div style={{ color: '#F59E0B', fontWeight: 600 }}>
+                {provider === 'FYERS' ? 'FYERS Live Tape Requires Login' : 'Time & Sales Unavailable'}
+              </div>
+              <div style={{ color: themeColors.subText }}>{unavailableReason}</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                {provider === 'FYERS' && (
+                  <button
+                    type="button"
+                    data-testid="timesales-fyers-auth-btn"
+                    onClick={() => useAppStore.getState().setFyersSettingsModalOpen(true)}
+                    style={{
+                      background: '#10B981',
+                      color: '#FFFFFF',
+                      border: 'none',
+                      borderRadius: 4,
+                      padding: '4px 10px',
+                      fontSize: 11,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Connect FYERS API
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="timesales-retry-btn"
+                  onClick={() => void fetchTrades(true)}
+                  style={{
+                    background: themeColors.cardBg,
+                    color: themeColors.text,
+                    border: `1px solid ${themeColors.border}`,
+                    borderRadius: 4,
+                    padding: '4px 8px',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              data-testid="timesales-empty-filter-notice"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                height: 120,
+                color: themeColors.subText,
+                fontSize: 11,
+                gap: 4,
+              }}
+            >
+              <span>No trades matching order filter.</span>
+              {hasActiveFilter && (
+                <button
+                  type="button"
+                  onClick={clearFilters}
+                  style={{
+                    background: 'transparent',
+                    border: `1px solid ${themeColors.border}`,
+                    color: '#2962FF',
+                    borderRadius: 3,
+                    padding: '2px 8px',
+                    fontSize: 10,
+                    cursor: 'pointer',
+                    marginTop: 4,
+                  }}
+                >
+                  Reset Order Filter
+                </button>
+              )}
+            </div>
+          )
         ) : (
           tapeRows.map((t, idx) => {
             const isBuy = t.aggressorSide === 'BUY';
@@ -981,7 +1158,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                 >
                   {isBuy && <ArrowUp size={10} style={{ opacity: 0.8 }} />}
                   {isSell && <ArrowDown size={10} style={{ opacity: 0.8 }} />}
-                  {t.price.toFixed(pricePrecision)}
+                  {safeToFixed(t.price, pricePrecision)}
                 </span>
                 <span
                   style={{
@@ -991,7 +1168,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                     fontWeight: 600,
                   }}
                 >
-                  {t.quantity.toFixed(qtyPrecision)}
+                  {safeToFixed(t.quantity, qtyPrecision)}
                 </span>
               </div>
             );
@@ -1028,7 +1205,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
               Buy Vol ({metrics.buyCount})
             </span>
             <span style={{ fontSize: 13, fontWeight: 600, color: themeColors.buyColor }}>
-              {metrics.buyVol.toFixed(qtyPrecision)}
+              {safeToFixed(metrics.buyVol, qtyPrecision, '0')}
             </span>
           </div>
 
@@ -1049,7 +1226,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
               Sell Vol ({metrics.sellCount})
             </span>
             <span style={{ fontSize: 13, fontWeight: 600, color: themeColors.sellColor }}>
-              {metrics.sellVol.toFixed(qtyPrecision)}
+              {safeToFixed(metrics.sellVol, qtyPrecision, '0')}
             </span>
           </div>
         </div>
@@ -1067,12 +1244,12 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
             <span style={{ color: themeColors.subText, fontSize: 10 }}>Tape Delta:</span>
             <strong style={{ color: metrics.delta >= 0 ? themeColors.buyColor : themeColors.sellColor }}>
-              {metrics.delta >= 0 ? `+${metrics.delta.toFixed(qtyPrecision)}` : metrics.delta.toFixed(qtyPrecision)}
+              {metrics.delta >= 0 ? `+${safeToFixed(metrics.delta, qtyPrecision, '0')}` : safeToFixed(metrics.delta, qtyPrecision, '0')}
             </strong>
           </div>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
             <span style={{ color: themeColors.subText, fontSize: 10 }}>Total Vol:</span>
-            <strong style={{ color: themeColors.text }}>{metrics.totalVol.toFixed(qtyPrecision)}</strong>
+            <strong style={{ color: themeColors.text }}>{safeToFixed(metrics.totalVol, qtyPrecision, '0')}</strong>
           </div>
         </div>
       </div>

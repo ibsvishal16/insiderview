@@ -146,6 +146,8 @@ export const TradingSessionsOverlay = forwardRef<
   ]);
 
   const [paintTick, setPaintTick] = useState(0);
+  const isVisibleRef = useRef(false);
+  isVisibleRef.current = Boolean(showMaster && isIntradayTf && sessionBoxes.length > 0);
   const isCommittingRef = useRef(true);
   isCommittingRef.current = true;
 
@@ -157,6 +159,7 @@ export const TradingSessionsOverlay = forwardRef<
     ref,
     () => ({
       syncNow: (useFlushSync = false) => {
+        if (!isVisibleRef.current) return;
         const bump = () => setPaintTick((t) => (t + 1) % 1_000_000_000);
         if (useFlushSync && !isCommittingRef.current) {
           try {

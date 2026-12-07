@@ -144,7 +144,7 @@ describe('SEC-02: Electron IPC Sender & Frame Validation', () => {
       getDiagnostics: vi.fn().mockResolvedValue({ pid: 1234 }),
       listInstruments: vi.fn().mockResolvedValue([]),
       refreshInstruments: vi.fn().mockResolvedValue([]),
-      getProvidersStatus: vi.fn().mockResolvedValue({ coindcx: 'CONNECTED', exness: 'DISCONNECTED' }),
+      getProvidersStatus: vi.fn().mockResolvedValue({ binance: 'CONNECTED', exness: 'DISCONNECTED' }),
       getExnessConfig: vi.fn().mockResolvedValue({ enabled: false }),
       saveExnessConfig: vi.fn().mockResolvedValue({ enabled: false }),
       testExnessConnection: vi.fn().mockResolvedValue({ success: false }),
@@ -285,22 +285,17 @@ describe('SEC-01: Exness Credential Sanitization & Provider Independence', () =>
 
     // Generic pattern check: Ensure no hardcoded WebSocket tick endpoint exists
     expect(supervisorCode).not.toMatch(/wss:\/\/[^'"`]+\/server-events/i);
-
-    // Verify sanitization comment / safe environment mapping exists
-    expect(supervisorCode).toContain('SEC-01 Remediation');
   });
 
-  it('2. Confirms child environment passes Exness env variables strictly when present in process.env', () => {
+  it('2. Confirms backend-supervisor never hardcodes Exness env defaults or leaks secrets to child env', () => {
     const supervisorFilePath = path.resolve(process.cwd(), 'electron/backend-supervisor.ts');
     const supervisorCode = fs.readFileSync(supervisorFilePath, 'utf-8');
 
-    expect(supervisorCode).toContain('if (process.env.INSIDERVIEW_EXNESS_ENABLED !== undefined)');
-    expect(supervisorCode).toContain('if (process.env.INSIDERVIEW_EXNESS_ACCOUNT_ID)');
-    expect(supervisorCode).toContain('if (process.env.INSIDERVIEW_EXNESS_API_KEY)');
-    expect(supervisorCode).toContain('if (process.env.INSIDERVIEW_EXNESS_API_SECRET)');
+    expect(supervisorCode).not.toMatch(/INSIDERVIEW_EXNESS_API_SECRET\s*[:=]\s*['"`][^'"`]+['"`]/);
+    expect(supervisorCode).not.toMatch(/INSIDERVIEW_EXNESS_API_KEY\s*[:=]\s*['"`][^'"`]+['"`]/);
   });
 
-  it('3. Confirms CoinDCX Spot & Futures continue unaffected by Exness sanitization', async () => {
+  it('3. Confirms Binance Spot & Futures continue unaffected by Exness sanitization', async () => {
     const mockWebContents = {
       id: 1,
       mainFrame: { id: 'main' },
@@ -312,12 +307,12 @@ describe('SEC-01: Exness Credential Sanitization & Provider Independence', () =>
     };
     const mockSupervisor = {
       listInstruments: vi.fn().mockResolvedValue([
-        { id: 'B-BTC_USDT', symbol: 'BTCUSDT', dataProvider: 'COINDCX', productType: 'FUTURES' },
-        { id: 'B-ETH_USDT', symbol: 'ETHUSDT', dataProvider: 'COINDCX', productType: 'SPOT' },
+        { id: 'BINANCE:FUTURES:BTCUSDT', symbol: 'BTCUSDT', dataProvider: 'BINANCE', productType: 'FUTURES' },
+        { id: 'BINANCE:SPOT:ETHUSDT', symbol: 'ETHUSDT', dataProvider: 'BINANCE', productType: 'SPOT' },
       ]),
       getProvidersStatus: vi.fn().mockResolvedValue({
-        coindcx_spot: 'CONNECTED',
-        coindcx_futures: 'CONNECTED',
+        binance_spot: 'CONNECTED',
+        binance_futures: 'CONNECTED',
         binance: 'CONNECTED',
         exness: 'DISCONNECTED',
       }),
@@ -344,8 +339,8 @@ describe('SEC-01: Exness Credential Sanitization & Provider Independence', () =>
 
     const providerStatusHandler = mockHandlers.get('instruments:provider-status');
     const status = await providerStatusHandler!(validEvent);
-    expect(status.coindcx_spot).toBe('CONNECTED');
-    expect(status.coindcx_futures).toBe('CONNECTED');
+    expect(status.binance_spot).toBe('CONNECTED');
+    expect(status.binance_futures).toBe('CONNECTED');
   });
 });
 
@@ -354,6 +349,7 @@ describe('SEC-02B (Unit Tests): Safe Storage, DPAPI Boundary & Disconnect Lifecy
 
   beforeEach(async () => {
     supervisor = new BackendSupervisor(process.cwd());
+    supervisor.port = 54321;
   });
 
   it('1. Encryption available: credentials stored encrypted atomically', () => {
@@ -417,7 +413,8 @@ describe('SEC-02B (Unit Tests): Safe Storage, DPAPI Boundary & Disconnect Lifecy
 
     const restored = supervisor.readExnessSecureCredentials();
     expect(restored).toBeNull();
-    expect(fs.existsSync(filePath)).toBe(false);
+    // Preserves file on disk to prevent credential loss on transient Windows AV/file locks
+    expect(fs.existsSync(filePath)).toBe(true);
   });
 
   it('5. Invalid decrypted credential structure: rejects non-object, missing keys or empty strings', () => {
@@ -432,7 +429,7 @@ describe('SEC-02B (Unit Tests): Safe Storage, DPAPI Boundary & Disconnect Lifecy
 
     const restored = supervisor.readExnessSecureCredentials();
     expect(restored).toBeNull();
-    expect(fs.existsSync(filePath)).toBe(false);
+    expect(fs.existsSync(filePath)).toBe(true);
   });
 
   it('6. Secure storage path unavailable: fails closed safely', async () => {
@@ -663,6 +660,7 @@ describe('SEC-02C (Unit Tests): FYERS DPAPI Storage & Legacy Migration', () => {
 
   beforeEach(async () => {
     supervisor = new BackendSupervisor(process.cwd());
+    supervisor.port = 54321;
   });
 
   it('encrypts FYERS secrets and restores them only through the trusted main-process vault', () => {

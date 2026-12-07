@@ -620,9 +620,9 @@ async function main() {
     window.__b03ReplayActive = true;
     window.__b03UpdatesSent = 0;
     const tabs = [
-      { symbol: 'BTCUSDT', id: 'COINDCX:SPOT:BTCUSDT', tf: '15m', basePrice: 65000, step: 3.5 },
-      { symbol: 'ETHUSDT', id: 'COINDCX:SPOT:ETHUSDT', tf: '1h', basePrice: 3400, step: 0.8 },
-      { symbol: 'SOLUSDT', id: 'COINDCX:SPOT:SOLUSDT', tf: '4h', basePrice: 180, step: 0.15 },
+      { symbol: 'BTCUSDT', id: 'BINANCE:SPOT:BTCUSDT', tf: '15m', basePrice: 65000, step: 3.5 },
+      { symbol: 'ETHUSDT', id: 'BINANCE:SPOT:ETHUSDT', tf: '1h', basePrice: 3400, step: 0.8 },
+      { symbol: 'SOLUSDT', id: 'BINANCE:SPOT:SOLUSDT', tf: '4h', basePrice: 180, step: 0.15 },
       { symbol: 'CADCHF', id: 'EXNESS:FOREX:CADCHF', tf: '30m', basePrice: 0.65, step: 0.0003 },
     ];
     let currentBarTime = Math.floor(Date.now() / 60000) * 60;
@@ -751,7 +751,7 @@ async function main() {
 
     for (let i = 1; i <= 300; i++) {
       const sym = 'SYM_' + String(i).padStart(3, '0');
-      const id = 'COINDCX:SPOT:' + sym;
+      const id = 'BINANCE:SPOT:' + sym;
       symbolIds.push(id);
       if (!existingInsts.find(e => e.id === id)) {
         newInsts.push({
@@ -759,7 +759,7 @@ async function main() {
           symbol: sym,
           name: 'Benchmark Instrument ' + i,
           productType: 'SPOT',
-          exchange: 'COINDCX',
+          exchange: 'BINANCE',
           baseAsset: sym,
           quoteAsset: 'USDT',
           pricePrecision: 2,
@@ -809,7 +809,7 @@ async function main() {
       const now = Date.now();
       for (let i = 1; i <= 300; i++) {
         const sym = 'SYM_' + String(i).padStart(3, '0');
-        const id = 'COINDCX:SPOT:' + sym;
+        const id = 'BINANCE:SPOT:' + sym;
         const p = 100 + i * 2.5 + (Math.sin(c + i) * 1.5);
         batch[id] = {
           symbol: sym,
@@ -1214,7 +1214,7 @@ async function main() {
         seq: 90000 + t,
         timestampMs: Date.now(),
         payload: {
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '15m',
           candle: {

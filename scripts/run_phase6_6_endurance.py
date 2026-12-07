@@ -3,8 +3,8 @@
 Validates concurrent monitoring across 5 provider streams:
 - Binance Spot (BTCUSDT, ETHUSDT)
 - Binance USD-M Futures (BTCUSDT)
-- CoinDCX Spot (BTCUSDT, ETHUSDT)
-- CoinDCX Futures (BTCUSDT)
+- Binance Spot (BTCUSDT, ETHUSDT, SOLUSDT)
+- Binance Futures (BTCUSDT, ETHUSDT)
 - Exness Forex (EURUSD, GBPUSD - STRICT QUOTE-ONLY)
 
 Workload: 2,640,000 events (matching Phase 4 soak reference scale).
@@ -127,9 +127,9 @@ async def run_endurance():
         ("BINANCE", "SPOT", "BTCUSDT", "TRADES"),
         ("BINANCE", "SPOT", "ETHUSDT", "TRADES"),
         ("BINANCE", "FUTURES", "BTCUSDT", "TRADES"),
-        ("COINDCX", "SPOT", "BTCUSDT", "TRADES"),
-        ("COINDCX", "SPOT", "ETHUSDT", "TRADES"),
-        ("COINDCX", "FUTURES", "BTCUSDT", "TRADES"),
+        ("BINANCE", "SPOT", "SOLUSDT", "TRADES"),
+        ("BINANCE", "SPOT", "XRPUSDT", "TRADES"),
+        ("BINANCE", "FUTURES", "ETHUSDT", "TRADES"),
         ("EXNESS", "FOREX", "EURUSD", "QUOTES"),
         ("EXNESS", "FOREX", "GBPUSD", "QUOTES"),
     ]
@@ -182,8 +182,8 @@ async def run_endurance():
     wall_cfg = ScannerConfig.model_validate({
         "schema_version": 1,
         "scanner_id": "sc-endurance-wall",
-        "name": "CoinDCX Liquidity Wall Radar",
-        "provider": "COINDCX",
+        "name": "Binance Liquidity Wall Radar",
+        "provider": "BINANCE",
         "product_type": "SPOT",
         "instruments": ["BTCUSDT"],
         "conditions": [{"type": "LIQUIDITY_WALL", "operator": "GREATER_THAN_OR_EQUAL", "parameters": {"minimum_volume": 50.0, "depth_distribution_ratio": 3.0}}],
@@ -343,8 +343,6 @@ async def run_endurance():
         "providers_verified": [
             {"provider": "BINANCE", "product_type": "SPOT", "symbols": ["BTCUSDT", "ETHUSDT"], "capabilities": ["TRADES", "DEPTH"]},
             {"provider": "BINANCE", "product_type": "FUTURES", "symbols": ["BTCUSDT"], "capabilities": ["TRADES", "DEPTH"]},
-            {"provider": "COINDCX", "product_type": "SPOT", "symbols": ["BTCUSDT", "ETHUSDT"], "capabilities": ["TRADES", "DEPTH"]},
-            {"provider": "COINDCX", "product_type": "FUTURES", "symbols": ["BTCUSDT"], "capabilities": ["TRADES", "DEPTH"]},
             {"provider": "EXNESS", "product_type": "FOREX", "symbols": ["EURUSD", "GBPUSD"], "capabilities": ["QUOTES"], "notes": "STRICT QUOTE-ONLY"},
         ],
         "verdict": "PASS",

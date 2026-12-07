@@ -182,7 +182,7 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
 
   it('filters dust ticks on multi-candle charts and keeps historical session bubbles bounded to true price', async () => {
     const candles: CanonicalCandle[] = Array.from({ length: 24 }, (_, i) => ({
-      instrumentId: 'COINDCX:FUTURES:B-XAU_USDT',
+      instrumentId: 'BINANCE:FUTURES:B-XAU_USDT',
       symbol: 'XAUUSDT',
       timeframe: '1m',
       openTimeMs: 1795000000000 + i * 60000,
@@ -200,9 +200,9 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
       ...Array.from({ length: 12 }, (_, idx) => ({
         tradeId: `dust-${idx}`,
         hasExplicitTradeId: true,
-        instrumentId: 'COINDCX:FUTURES:B-XAU_USDT',
+        instrumentId: 'BINANCE:FUTURES:B-XAU_USDT',
         symbol: 'XAUUSDT',
-        provider: 'COINDCX',
+        provider: 'BINANCE',
         productType: 'FUTURES',
         timestampMs: 1795000000000 + 23 * 60000 + idx * 500,
         receiveTimestampMs: 1795000000000 + 23 * 60000 + idx * 500,
@@ -216,9 +216,9 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
       {
         tradeId: 'whale-1',
         hasExplicitTradeId: true,
-        instrumentId: 'COINDCX:FUTURES:B-XAU_USDT',
+        instrumentId: 'BINANCE:FUTURES:B-XAU_USDT',
         symbol: 'XAUUSDT',
-        provider: 'COINDCX',
+        provider: 'BINANCE',
         productType: 'FUTURES',
         timestampMs: 1795000000000 + 23 * 60000 + 8000,
         receiveTimestampMs: 1795000000000 + 23 * 60000 + 8000,
@@ -233,9 +233,9 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
 
     const { backendClient } = await import('../services/backend-client');
     vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
-      instrumentId: 'COINDCX:FUTURES:B-XAU_USDT',
+      instrumentId: 'BINANCE:FUTURES:B-XAU_USDT',
       symbol: 'XAUUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'FUTURES',
       available: true,
       reason: null,
@@ -245,7 +245,7 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
 
     useAppStore.setState({
       selectedSymbol: 'XAUUSDT',
-      selectedInstrumentId: 'COINDCX:FUTURES:B-XAU_USDT',
+      selectedInstrumentId: 'BINANCE:FUTURES:B-XAU_USDT',
       chartSettings: {
         ...useAppStore.getState().chartSettings,
         showLargeOrderBubbles: true,
@@ -387,7 +387,7 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
   it('renders identical range-matching bubbles across zoomed-out, normal, and zoomed-in views without extras appearing on zoom', async () => {
     const startMs = 1795000000000;
     const candles1h: CanonicalCandle[] = Array.from({ length: 24 }, (_, i) => ({
-      instrumentId: 'COINDCX:FUTURES:B-XAU_USDT',
+      instrumentId: 'BINANCE:FUTURES:B-XAU_USDT',
       symbol: 'XAUUSDT',
       timeframe: '1h',
       openTimeMs: startMs + i * 3600000,
@@ -403,7 +403,7 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
 
     const { backendClient } = await import('../services/backend-client');
     vi.spyOn(backendClient, 'fetchCandles').mockResolvedValue({
-      instrumentId: 'COINDCX:FUTURES:B-XAU_USDT',
+      instrumentId: 'BINANCE:FUTURES:B-XAU_USDT',
       symbol: 'XAUUSDT',
       timeframe: '1h',
       count: 0,
@@ -411,9 +411,9 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
       gaps: [],
     });
     vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
-      instrumentId: 'COINDCX:FUTURES:B-XAU_USDT',
+      instrumentId: 'BINANCE:FUTURES:B-XAU_USDT',
       symbol: 'XAUUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'FUTURES',
       available: true,
       reason: null,
@@ -427,9 +427,9 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
       const isClusterBar = i >= 16;
       const vol = isClusterBar ? 1300 + (i - 16) * 80 : 100;
       fpMap.set(ts, {
-        instrumentId: 'COINDCX:FUTURES:B-XAU_USDT',
+        instrumentId: 'BINANCE:FUTURES:B-XAU_USDT',
         symbol: 'XAUUSDT',
-        provider: 'COINDCX',
+        provider: 'BINANCE',
         productType: 'FUTURES',
         timeframe: '1h',
         candleOpenMs: ts,
@@ -466,7 +466,7 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
 
     useAppStore.setState({
       selectedSymbol: 'XAUUSDT',
-      selectedInstrumentId: 'COINDCX:FUTURES:B-XAU_USDT',
+      selectedInstrumentId: 'BINANCE:FUTURES:B-XAU_USDT',
       chartSettings: {
         ...useAppStore.getState().chartSettings,
         showLargeOrderBubbles: true,
@@ -823,5 +823,117 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
 
     expect(parentRenderCount).toBe(1);
     expect(Number(screen.getByTestId('chart-volume-bubble-buy').querySelector('circle')!.getAttribute('cx'))).toBe(155);
+  });
+
+  it('controls Volume Bubbles SVG opacity from Layers settings popover and clamps sanitized values', async () => {
+    const { backendClient } = await import('../services/backend-client');
+    const saveSpy = vi.spyOn(backendClient, 'saveChartSettings').mockResolvedValue({} as any);
+    const candles: CanonicalCandle[] = [
+      {
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        timeframe: '1m',
+        openTimeMs: 1795000000000,
+        open: 25600,
+        high: 25650,
+        low: 25590,
+        close: 25640,
+        volume: 120,
+        isComplete: true,
+        source: 'LIVE',
+        ingestedAt: '2026-11-26T00:00:00.000Z',
+      },
+    ];
+    const fpMap = new Map<number, FootprintCandle>();
+    fpMap.set(1795000000000, {
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
+      symbol: 'BTCUSDT',
+      provider: 'BINANCE',
+      productType: 'SPOT',
+      timeframe: '1m',
+      candleOpenMs: 1795000000000,
+      tickSize: 1,
+      captureStartMs: 1795000000000,
+      lastTradeMs: 1795050000000,
+      totalBidVolume: 10,
+      totalAskVolume: 83,
+      totalUnclassifiedVolume: 0,
+      candleDelta: 73,
+      totalVolume: 93,
+      tradeCount: 15,
+      unclassifiedTradeCount: 0,
+      provenance: 'LIVE',
+      aggressorClassification: 'EXACT_TRADE_SIDE',
+      completenessStatus: 'COMPLETE',
+      isComplete: true,
+      hasMissingData: false,
+      updatedAtMs: 1795050000000,
+      levels: [
+        {
+          priceLevel: 25635,
+          bidVolume: 10,
+          askVolume: 83,
+          unclassifiedVolume: 0,
+          delta: 73,
+          totalVolume: 93,
+          tradeCount: 15,
+          unclassifiedTradeCount: 0,
+        },
+      ],
+    });
+    const controllerRef = {
+      current: {
+        timeToCoordinate: () => 220,
+        priceToCoordinate: () => 250,
+      } as any,
+    };
+
+    useAppStore.setState({
+      chartSettings: {
+        ...useAppStore.getState().chartSettings,
+        showLargeOrderBubbles: true,
+        bigTradesMinQty: 50,
+        bigTradesOpacity: 1,
+      },
+    });
+
+    render(
+      <>
+        <RightMarketDock />
+        <VolumeBubblesOverlay
+          controllerRef={controllerRef}
+          plotBounds={{ left: 0, top: 0, width: 900, height: 500 }}
+          candles={candles}
+          footprintCandlesMapRef={{ current: fpMap }}
+          instrument={null}
+          selectedSymbol="BTCUSDT"
+          svgTick={1}
+        />
+      </>,
+    );
+
+    const overlaySvg = await screen.findByTestId('volume-bubbles-overlay');
+    expect(overlaySvg.style.opacity).toBe('1');
+
+    fireEvent.click(screen.getByTestId('chart-layers-dropdown-btn'));
+    fireEvent.click(screen.getByTestId('layers-section-orderflow'));
+    fireEvent.click(screen.getByTestId('layer-btn-bubble-settings'));
+
+    const opacitySlider = screen.getByTestId('layer-bubbles-slider-opacity') as HTMLInputElement;
+    expect(screen.getByTestId('layer-bubbles-opacity-value')).toHaveTextContent('100%');
+
+    act(() => {
+      fireEvent.change(opacitySlider, { target: { value: '0.45' } });
+    });
+
+    expect(useAppStore.getState().chartSettings.bigTradesOpacity).toBe(0.45);
+    expect(screen.getByTestId('layer-bubbles-opacity-value')).toHaveTextContent('45%');
+    expect(screen.getByTestId('volume-bubbles-overlay').style.opacity).toBe('0.45');
+    expect(saveSpy).toHaveBeenCalled();
+
+    act(() => {
+      useAppStore.getState().updateChartSettings({ bigTradesOpacity: 0.01 });
+    });
+    expect(useAppStore.getState().chartSettings.bigTradesOpacity).toBe(0.1);
   });
 });

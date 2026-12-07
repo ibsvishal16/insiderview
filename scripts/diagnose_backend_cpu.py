@@ -34,7 +34,7 @@ from app.market_data.orderbook_engine import (
     OrderBookEngine,
     InstrumentOrderBook,
     _snap_price_bucket,
-    _unwrap_coindcx_depth_payload,
+    _unwrap_depth_payload,
     _extract_side_updates,
 )
 from app.market_data.trade_processor import NormalizedTradeEvent
@@ -111,12 +111,12 @@ def pstats_to_records(stats: pstats.Stats, top_n: int = 25) -> list[dict[str, An
 # -------------------------------------------------------------
 def profile_orderbook_ingestion(event_count: int = 1500):
     engine = OrderBookEngine()
-    instrument_id = "COINDCX:SPOT:BTCUSDT"
+    instrument_id = "BINANCE:SPOT:BTCUSDT"
     now_ms = 1_795_000_000_000
 
     bids_50, asks_50 = generate_test_depth_snapshot(50, 65000.0, 0.5)
     engine.apply_rest_snapshot(
-        instrument_id=instrument_id, symbol="BTCUSDT", provider="COINDCX",
+        instrument_id=instrument_id, symbol="BTCUSDT", provider="BINANCE",
         product_type="SPOT", provider_pair="B-BTC_USDT", tick_size=0.5,
         bids=bids_50, asks=asks_50, vs=1000, ts_ms=now_ms, now_ms=now_ms,
     )
@@ -135,7 +135,7 @@ def profile_orderbook_ingestion(event_count: int = 1500):
 
     engine_prof = OrderBookEngine()
     engine_prof.apply_rest_snapshot(
-        instrument_id=instrument_id, symbol="BTCUSDT", provider="COINDCX",
+        instrument_id=instrument_id, symbol="BTCUSDT", provider="BINANCE",
         product_type="SPOT", provider_pair="B-BTC_USDT", tick_size=0.5,
         bids=bids_50, asks=asks_50, vs=1000, ts_ms=now_ms, now_ms=now_ms,
     )
@@ -172,7 +172,7 @@ def profile_view_transformations(call_count: int = 150):
     for d in [50, 200, 1000]:
         bids, asks = generate_test_depth_snapshot(d, 65000.0, 0.5)
         book = InstrumentOrderBook(
-            instrument_id="COINDCX:SPOT:BTCUSDT", symbol="BTCUSDT", provider="COINDCX",
+            instrument_id="BINANCE:SPOT:BTCUSDT", symbol="BTCUSDT", provider="BINANCE",
             product_type="SPOT", provider_pair="B-BTC_USDT", tick_size=0.5,
             bids={p: q for p, q in bids}, asks={p: q for p, q in asks},
             last_vs=1000, sync_status="SYNCHRONIZED",
@@ -216,7 +216,7 @@ def profile_view_transformations(call_count: int = 150):
 async def profile_websocket_broadcasts(call_count: int = 150):
     bids, asks = generate_test_depth_snapshot(50, 65000.0, 0.5)
     book = InstrumentOrderBook(
-        instrument_id="COINDCX:SPOT:BTCUSDT", symbol="BTCUSDT", provider="COINDCX",
+        instrument_id="BINANCE:SPOT:BTCUSDT", symbol="BTCUSDT", provider="BINANCE",
         product_type="SPOT", provider_pair="B-BTC_USDT", tick_size=0.5,
         bids={p: q for p, q in bids}, asks={p: q for p, q in asks},
         last_vs=1000, sync_status="SYNCHRONIZED",
@@ -263,12 +263,12 @@ async def profile_websocket_broadcasts(call_count: int = 150):
 async def profile_end_to_end_pipeline(event_count: int = 1500, stream_rate_hz: int = 25):
     """Simulates real OrderBook streaming (25 Hz) + coalesced WebSocket emit (10 Hz) + background chart ticks (4 Hz)."""
     engine = OrderBookEngine()
-    instrument_id = "COINDCX:SPOT:BTCUSDT"
+    instrument_id = "BINANCE:SPOT:BTCUSDT"
     now_ms = 1_795_000_000_000
 
     bids_50, asks_50 = generate_test_depth_snapshot(50, 65000.0, 0.5)
     engine.apply_rest_snapshot(
-        instrument_id=instrument_id, symbol="BTCUSDT", provider="COINDCX",
+        instrument_id=instrument_id, symbol="BTCUSDT", provider="BINANCE",
         product_type="SPOT", provider_pair="B-BTC_USDT", tick_size=0.5,
         bids=bids_50, asks=asks_50, vs=1000, ts_ms=now_ms, now_ms=now_ms,
     )
@@ -315,7 +315,7 @@ async def profile_end_to_end_pipeline(event_count: int = 1500, stream_rate_hz: i
         # 3. Concurrent W2 background chart tick every 250 ms (4 Hz)
         if i % 6 == 0:
             mock_trade = NormalizedTradeEvent(
-                instrument_id=instrument_id, symbol="BTCUSDT", provider="COINDCX", product_type="SPOT",
+                instrument_id=instrument_id, symbol="BTCUSDT", provider="BINANCE", product_type="SPOT",
                 provider_pair="B-BTC_USDT", trade_id=f"T{i}", has_explicit_trade_id=True,
                 price=65000.0 + (i % 5) * 0.5, quantity=0.1, timestamp_ms=now_ms + i * 40,
                 receive_timestamp_ms=now_ms + i * 40, is_buyer_maker=(i % 2 == 0),

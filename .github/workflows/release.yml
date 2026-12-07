@@ -22,25 +22,14 @@ jobs:
           node-version: 20
           cache: npm
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Install Node dependencies
         run: npm ci
 
-      - name: Install Python backend dependencies
-        run: |
-          python -m venv backend/.venv
-          backend\.venv\Scripts\python.exe -m pip install --upgrade pip
-          backend\.venv\Scripts\pip.exe install -r backend/requirements.txt pyinstaller
+      - name: Run Typecheck
+        run: npm run typecheck
 
       - name: Build frontend & Electron main
         run: npm run build
-
-      - name: Build Python backend bundle
-        run: npm run build:backend
 
       - name: Package Windows NSIS installer (.exe + latest.yml)
         run: npx electron-builder --win --x64 --publish never
@@ -49,6 +38,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref, '-beta') }}
           generate_release_notes: true
           files: |
             release/*.exe

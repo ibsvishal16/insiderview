@@ -61,7 +61,9 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
   const isHidden = drawing.visible === false;
 
   const toolMeta = DRAWING_TOOLS_META.find((t) => t.id === drawing.tool);
+  const hasFavBarVisible = useAppStore((s) => s.showFavoriteBar && s.favoriteDrawingTools.length > 0);
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const [styleOpen, setStyleOpen] = useState(false);
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -83,17 +85,23 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
   }, [styleOpen]);
 
   useEffect(() => {
+    if (!isDragging) return;
     const onMove = (e: MouseEvent) => {
       if (!dragRef.current) return;
+      const el = barRef.current;
+      const parent = el?.parentElement;
+      const maxX = parent ? Math.max(8, parent.clientWidth - (el?.offsetWidth ?? 280) - 8) : 1400;
+      const maxY = parent ? Math.max(8, parent.clientHeight - (el?.offsetHeight ?? 44) - 8) : 900;
       const dx = e.clientX - dragRef.current.startX;
       const dy = e.clientY - dragRef.current.startY;
       setPos({
-        x: Math.max(8, dragRef.current.origX + dx),
-        y: Math.max(8, dragRef.current.origY + dy),
+        x: Math.max(8, Math.min(maxX, dragRef.current.origX + dx)),
+        y: Math.max(8, Math.min(maxY, dragRef.current.origY + dy)),
       });
     };
     const onUp = () => {
       dragRef.current = null;
+      setIsDragging(false);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -101,9 +109,14 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, []);
+  }, [isDragging]);
 
   const isPositionTool = drawing.tool === 'longPosition' || drawing.tool === 'shortPosition';
+  const isProfileTool =
+    drawing.tool === 'frvp' ||
+    drawing.tool === 'avp' ||
+    drawing.tool === 'adp' ||
+    drawing.tool === 'frdp';
   const isFibTool = drawing.tool === 'fibRetracement';
   const isHorizontalLineTool = drawing.tool === 'hline' || drawing.tool === 'hray';
   const openCreateAlertModal = useAppStore((s) => s.openCreateAlertModal);
@@ -117,7 +130,8 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
     drawing.tool === 'path' ||
     isFibTool;
   const hasTextBgControl = drawing.tool === 'measure' || drawing.tool === 'dateRange';
-  const hasLineControls = drawing.tool !== 'text' && !isPositionTool;
+  const hasStrokeColorControl = !isProfileTool;
+  const hasLineControls = drawing.tool !== 'text' && !isProfileTool;
   const hasTextColorControl =
     drawing.tool === 'text' ||
     drawing.tool === 'measure' ||
@@ -127,6 +141,22 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
     isFibTool ||
     Boolean(drawing.showText);
 
+  const startToolbarDrag = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const el = barRef.current;
+    const parent = el?.parentElement;
+    if (!el || !parent) return;
+    const r = el.getBoundingClientRect();
+    const pr = parent.getBoundingClientRect();
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: pos ? pos.x : r.left - pr.left,
+      origY: pos ? pos.y : r.top - pr.top,
+    };
+    setIsDragging(true);
+  };
+
   return (
     <div
       ref={barRef}
@@ -135,7 +165,9 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
       style={
         pos
           ? { left: `${pos.x}px`, top: `${pos.y}px`, transform: 'none' }
-          : undefined
+          : hasFavBarVisible
+            ? { top: '56px' }
+            : undefined
       }
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
@@ -146,20 +178,7 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
         className="dqt-drag-grip"
         title="Drag toolbar"
         aria-label="Drag toolbar"
-        onMouseDown={(e) => {
-          e.preventDefault();
-          const el = barRef.current;
-          const parent = el?.parentElement;
-          if (!el || !parent) return;
-          const r = el.getBoundingClientRect();
-          const pr = parent.getBoundingClientRect();
-          dragRef.current = {
-            startX: e.clientX,
-            startY: e.clientY,
-            origX: pos ? pos.x : r.left - pr.left,
-            origY: pos ? pos.y : r.top - pr.top,
-          };
-        }}
+        onMouseDown={startToolbarDrag}
       >
         <GripVertical size={13} />
       </button>
@@ -167,19 +186,8 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
       <span
         className="dqt-tool-badge"
         data-testid="dqt-tool-label"
-        style={{ cursor: 'grab', userSelect: 'none' }}
-        onMouseDown={(e) => {
-          e.preventDefault();
-          const r = barRef.current?.getBoundingClientRect();
-          const pr = barRef.current?.parentElement?.getBoundingClientRect();
-          if (!r || !pr) return;
-          dragRef.current = {
-            startX: e.clientX,
-            startY: e.clientY,
-            origX: pos ? pos.x : r.left - pr.left,
-            origY: pos ? pos.y : r.top - pr.top,
-          };
-        }}
+        style={{ cursor: isDragging ? 'grabbing' : 'grab', userSelect: 'none' }}
+        onMouseDown={startToolbarDrag}
       >
         {toolMeta?.label ?? drawing.tool}
       </span>
@@ -298,13 +306,15 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
       <div className="dqt-divider" />
 
       {/* Stroke / Primary color */}
-      <TradingViewColorPicker
-        color={drawing.color}
-        opacity={effectiveOpacity}
-        testId="dqt-stroke-color"
-        ariaLabel="Stroke color"
-        onApply={(color, opacity) => onUpdate({ color, opacity })}
-      />
+      {hasStrokeColorControl && (
+        <TradingViewColorPicker
+          color={drawing.color}
+          opacity={effectiveOpacity}
+          testId="dqt-stroke-color"
+          ariaLabel="Stroke color"
+          onApply={(color, opacity) => onUpdate({ color, opacity })}
+        />
+      )}
 
       {/* Target & Stop colors for Long / Short Position */}
       {isPositionTool && (
@@ -440,9 +450,13 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
             const distTgt = Math.abs(tgt.price - entry.price);
             const distStp = Math.abs(stp.price - entry.price);
             const nextTgtPrice =
-              nextTool === 'longPosition' ? entry.price + distTgt : entry.price - distTgt;
+              nextTool === 'longPosition'
+                ? entry.price + distTgt
+                : Math.max(1e-8, entry.price - distTgt);
             const nextStpPrice =
-              nextTool === 'longPosition' ? entry.price - distStp : entry.price + distStp;
+              nextTool === 'longPosition'
+                ? Math.max(1e-8, entry.price - distStp)
+                : entry.price + distStp;
             onUpdate({
               tool: nextTool,
               points: [
@@ -494,8 +508,14 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
         type="button"
         className={`dqt-btn ${isLocked ? 'active' : ''}`}
         data-testid="drawing-quick-lock"
-        title={drawing.locked ? 'Unlock drawing' : 'Lock drawing position'}
-        aria-label={drawing.locked ? 'Unlock drawing' : 'Lock drawing'}
+        title={
+          globalLocked
+            ? 'All drawings locked globally (unlock in left toolbar)'
+            : drawing.locked
+              ? 'Unlock drawing'
+              : 'Lock drawing position'
+        }
+        aria-label={isLocked ? 'Unlock drawing' : 'Lock drawing'}
         onClick={() => onUpdate({ locked: !drawing.locked })}
       >
         {isLocked ? <Lock size={14} /> : <Unlock size={14} />}

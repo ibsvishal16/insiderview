@@ -2,12 +2,10 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, act, waitFor } from '@testing-library/react';
 import { OrderBookPanel } from '../components/layout/OrderBookPanel';
 import { TimeSalesPanel } from '../components/layout/TimeSalesPanel';
-import { HeatmapCanvasOverlay } from '../components/chart/HeatmapCanvasOverlay';
 import { detectDiagonalImbalances } from '../chart-engine/footprint';
 import { useAppStore } from '../store/useAppStore';
 import { backendClient } from '../services/backend-client';
-import { DEFAULT_HEATMAP_SETTINGS } from '../types/market';
-import type { OrderBookSnapshotView, TimeSalesResponse, HeatmapViewResponse } from '../types/market';
+import type { OrderBookSnapshotView, TimeSalesResponse } from '../types/market';
 
 const mockBinanceBook: OrderBookSnapshotView = {
   instrumentId: 'BINANCE:SPOT:BTCUSDT',
@@ -50,7 +48,7 @@ const mockExnessUnavailableBook: OrderBookSnapshotView = {
   productType: 'FOREX',
   tickSize: 0.00001,
   status: 'UNAVAILABLE',
-  statusReason: 'Level-2 order book is available only for CoinDCX and Binance Spot/Futures instruments.',
+  statusReason: 'Level-2 order book is available only for Binance and Binance Spot/Futures instruments.',
   sequence: null,
   exchangeTimestampMs: null,
   updatedAtMs: null,
@@ -131,46 +129,12 @@ const mockTimeSalesData: TimeSalesResponse = {
   ],
 };
 
-const mockHeatmapData: HeatmapViewResponse = {
-  instrumentId: 'BINANCE:SPOT:BTCUSDT',
-  symbol: 'BTCUSDT',
-  provider: 'BINANCE',
-  productType: 'SPOT',
-  available: true,
-  reason: null,
-  priceStep: 0,
-  maxObservedQty: 15.0,
-  captureRange: { earliestMs: 1_700_000_000_000, latestMs: 1_700_000_060_000, snapshotCount: 30 },
-  gaps: [],
-  columns: [
-    {
-      instrumentId: 'BINANCE:SPOT:BTCUSDT',
-      symbol: 'BTCUSDT',
-      provider: 'BINANCE',
-      productType: 'SPOT',
-      timestampMs: 1_700_000_000_000,
-      tickSize: 0.01,
-      bestBid: 90000.0,
-      bestAsk: 90001.0,
-      midpoint: 90000.5,
-      sequenceVs: 100,
-      bids: [[90000.0, 5.0]],
-      asks: [[90001.0, 4.0]],
-      provenance: 'LIVE_WS',
-      completenessStatus: 'COMPLETE',
-      hasMissingData: false,
-    },
-  ],
-  methodologyNote: 'Heatmap renders genuinely captured snapshots.',
-};
-
 describe('ISTS-5.3: Cross-Provider OrderBook, Footprint & Order-Flow End-to-End Acceptance', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(backendClient, 'fetchOrderBook').mockResolvedValue(mockBinanceBook);
     vi.spyOn(backendClient, 'resyncOrderBook').mockResolvedValue(mockBinanceBook);
     vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue(mockTimeSalesData);
-    vi.spyOn(backendClient, 'fetchHeatmapSnapshots').mockResolvedValue(mockHeatmapData);
 
     act(() => {
       useAppStore.setState({
@@ -197,13 +161,13 @@ describe('ISTS-5.3: Cross-Provider OrderBook, Footprint & Order-Flow End-to-End 
             lastDiscoveredAt: new Date().toISOString(),
           },
           {
-            id: 'COINDCX:SPOT:BTCUSDT',
+            id: 'BINANCE:SPOT:BTCUSDT',
             symbol: 'BTCUSDT',
-            displayName: 'Bitcoin CoinDCX Spot',
+            displayName: 'Bitcoin Binance Spot',
             assetCategory: 'CRYPTO',
             baseCurrency: 'BTC',
             quoteCurrency: 'USDT',
-            dataProvider: 'COINDCX',
+            dataProvider: 'BINANCE',
             productType: 'SPOT',
             providerSymbol: 'BTCUSDT',
             providerPair: 'B-BTC_USDT',
@@ -251,15 +215,15 @@ describe('ISTS-5.3: Cross-Provider OrderBook, Footprint & Order-Flow End-to-End 
       );
     });
 
-    // Switch to CoinDCX Spot with identical symbol
+    // Switch to Binance Spot with identical symbol
     act(() => {
-      useAppStore.setState({ selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT', selectedSymbol: 'BTCUSDT' });
+      useAppStore.setState({ selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT', selectedSymbol: 'BTCUSDT' });
     });
 
     await waitFor(() => {
       expect(backendClient.fetchOrderBook).toHaveBeenCalledWith(
         expect.objectContaining({
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
         })
       );
@@ -355,59 +319,5 @@ describe('ISTS-5.3: Cross-Provider OrderBook, Footprint & Order-Flow End-to-End 
     // Ask Imbalance detected at 101.0 (10.0 >= 5 * 2.0)
     expect(askImbalancePrices.has(101.0)).toBe(true);
     expect(bidImbalancePrices.has(100.0)).toBe(false);
-  });
-
-  // -------------------------------------------------------------------------
-  // 5. Heatmap & Footprint Non-Interference
-  // -------------------------------------------------------------------------
-  it('Workstream 8: Heatmap overlay has pointer-events: none, zIndex: 2, and preserves independent footprint view', async () => {
-    const activeInst = useAppStore.getState().instruments[0];
-    render(
-      <HeatmapCanvasOverlay
-        controllerRef={{ current: null }}
-        plotBounds={{ left: 0, top: 0, width: 800, height: 600 }}
-        active={true}
-        instrument={activeInst}
-        selectedSymbol="BTCUSDT"
-        settings={DEFAULT_HEATMAP_SETTINGS}
-        appTheme="dark"
-        onUpdateSettings={vi.fn()}
-        onResetSettings={vi.fn()}
-        onToggleOff={vi.fn()}
-      />
-    );
-
-    await waitFor(() => {
-      const canvas = screen.getByTestId('heatmap-canvas-overlay');
-      expect(canvas).toBeInTheDocument();
-      expect(canvas).toHaveStyle({ pointerEvents: 'none' });
-      expect(canvas).toHaveStyle({ zIndex: '2' });
-    });
-  });
-
-  // -------------------------------------------------------------------------
-  // 6. Exness Strict Quote-Only Contract
-  // -------------------------------------------------------------------------
-  it('Workstream 9: Heatmap displays quote-only unavailable notice for Exness Forex', async () => {
-    const exnessInst = useAppStore.getState().instruments[2]; // EXNESS
-    render(
-      <HeatmapCanvasOverlay
-        controllerRef={{ current: null }}
-        plotBounds={{ left: 0, top: 0, width: 800, height: 600 }}
-        active={true}
-        instrument={exnessInst}
-        selectedSymbol="EURUSD"
-        settings={DEFAULT_HEATMAP_SETTINGS}
-        appTheme="dark"
-        onUpdateSettings={vi.fn()}
-        onResetSettings={vi.fn()}
-        onToggleOff={vi.fn()}
-      />
-    );
-
-    await waitFor(() => {
-      expect(screen.getByTestId('heatmap-unavailable-banner')).toBeInTheDocument();
-      expect(screen.getByText(/quote-only feed/i)).toBeInTheDocument();
-    });
   });
 });

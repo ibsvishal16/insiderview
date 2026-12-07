@@ -3,7 +3,7 @@ import { RefreshCw, Radio, Check, ChevronDown, Crosshair, Layers, RotateCcw } fr
 import { backendClient } from '../../services/backend-client';
 import { computeReplayCutoffTimestampMs } from '../../utils/timeframe';
 import { useAppStore } from '../../store/useAppStore';
-import type { HeatmapColumn, OrderBookSnapshotView, TimeSalesTradeRecord } from '../../types/market';
+import type { OrderBookSnapshotView, TimeSalesTradeRecord } from '../../types/market';
 import { OrderBookRow, type OrderBookRowProps } from './OrderBookRow';
 import { formatOrderBookNumber } from '../../utils/orderBookFormatCache';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
@@ -22,6 +22,11 @@ import {
   ORDERBOOK_SPREAD_HEIGHT,
   ORDERBOOK_OVERSCAN,
 } from './useOrderBookVirtualization';
+import {
+  getProviderBadgeStyle,
+  matchesOrderflowTarget,
+  normalizeOrderflowProvider,
+} from '../../utils/orderflowTarget';
 
 export {
   OrderBookRow,
@@ -55,14 +60,13 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
   const isOrderBookEnabled = useAppStore((s) => s.isOrderBookEnabled);
   const isReplayActive = useAppStore((s) => s.isReplayActive);
   const replayCandles = useAppStore((s) => s.candles);
+  const connectionState = useAppStore((s) => s.connectionState);
   const isDark = appTheme !== 'light';
 
   const replayMaxTimestampMs = useMemo(
     () => computeReplayCutoffTimestampMs(replayCandles, isReplayActive),
     [isReplayActive, replayCandles],
   );
-  const replaySnapshotsRef = useRef<{ targetId: string; columns: HeatmapColumn[] } | null>(null);
-
   const [depth, setDepth] = useState<number>(50);
   const [aggregationStep, setAggregationStep] = useState<number>(0);
   const [orderbook, setOrderbook] = useState<OrderBookSnapshotView | null>(null);
@@ -125,27 +129,20 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
 
   const targetId = activeInstrument?.id || selectedInstrumentId || 'BINANCE:SPOT:BTCUSDT';
   const targetSymbol = activeInstrument?.symbol || targetId.split(':').pop() || 'BTCUSDT';
-  const provider =
-    activeInstrument?.dataProvider ||
-    (targetId.startsWith('BINANCE')
-      ? 'BINANCE'
-      : targetId.startsWith('COINDCX')
-        ? 'COINDCX'
-        : targetId.startsWith('FYERS')
-          ? 'FYERS'
-          : 'OTHER');
+  const provider = normalizeOrderflowProvider(activeInstrument?.dataProvider, targetId);
+  const providerBadgeStyle = getProviderBadgeStyle(provider);
   const isFyersIndex =
-    (provider === 'FYERS' || targetId.startsWith('FYERS:')) &&
+    provider === 'FYERS' &&
     (activeInstrument?.productType === 'INDEX' || targetId.startsWith('FYERS:INDEX:') || targetId.endsWith('-INDEX'));
 
   const isSupported =
     !isFyersIndex &&
-    (provider === 'BINANCE' ||
-      provider === 'COINDCX' ||
-      provider === 'FYERS' ||
-      targetId.includes('BINANCE') ||
-      targetId.includes('COINDCX') ||
-      targetId.startsWith('FYERS:'));
+    (provider === 'BINANCE' || provider === 'COINDCX' || provider === 'FYERS');
+
+  // Clear stale order book snapshot when switching to a different instrument
+  useEffect(() => {
+    setOrderbook(null);
+  }, [targetId]);
 
   // 1. Fetch Order Book snapshot
   const fetchBook = useCallback(
@@ -160,13 +157,21 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
           aggregationStep,
           forceRefresh,
         });
-        if (data && data.status !== 'UNAVAILABLE') {
-          // If live WS streaming has been active and this is not a manual force-refresh,
-          // ignore background polling to prevent overwriting live feed or stale watchdog state
-          if (!forceRefresh && lastWsEventMsRef.current > 0) {
-            return;
+        if (data) {
+          if (data.status === 'UNAVAILABLE') {
+            setOrderbook((prev) =>
+              prev && prev.instrumentId === data.instrumentId && prev.status === 'SYNCHRONIZED'
+                ? prev
+                : data
+            );
+          } else {
+            // If live WS streaming has been active and this is not a manual force-refresh,
+            // ignore background polling to prevent overwriting live feed or stale watchdog state
+            if (!forceRefresh && lastWsEventMsRef.current > 0) {
+              return;
+            }
+            setOrderbook(data);
           }
-          setOrderbook(data);
         }
       } catch (err) {
         console.warn('[OrderBookPanel] Failed to fetch order book:', err);
@@ -184,112 +189,78 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
     }
   }, [fetchBook, isOrderBookEnabled, isReplayActive]);
 
-  // 2b. Synchronize DOM Order Book to historical captured L2 snapshots when Chart Replay is active
+  // 2a. Explicit consumer lease lifecycle for OrderBook panel
+  useEffect(() => {
+    if (!isOrderBookEnabled || !isSupported || isReplayActive) return;
+    if (typeof window === 'undefined' || !window.insiderview?.stream?.subscribe) return;
+    const ownerId = 'panel:orderbook';
+    void backendClient
+      .subscribeStream?.({
+        instrumentId: targetId,
+        symbol: targetSymbol,
+        timeframe: '1m',
+        exclusiveView: false,
+        autoBackfill: false,
+        ownerId,
+        streamType: 'DEPTH',
+        reason: 'orderbook_panel',
+      })
+      ?.catch(() => {});
+
+    return () => {
+      void backendClient
+        .unsubscribeStream?.({
+          instrumentId: targetId,
+          ownerId,
+        })
+        ?.catch(() => {});
+    };
+  }, [isOrderBookEnabled, isSupported, isReplayActive, targetId, targetSymbol, connectionState]);
+
+  useEffect(() => {
+    if (!isSupported || !isOrderBookEnabled || isReplayActive || typeof window === 'undefined') return;
+    const handleOnline = () => {
+      if (orderbookRef.current?.status === 'STALE') {
+        void fetchBook(true);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [fetchBook, isSupported, isOrderBookEnabled, isReplayActive]);
+
+  // 2b. Synchronize DOM Order Book midpoint to active replay bar when Chart Replay is active
   useEffect(() => {
     if (!isReplayActive || !isSupported || !isOrderBookEnabled || replayMaxTimestampMs === null) {
       return;
     }
-    let cancelled = false;
-
-    const projectReplayColumn = (cols: HeatmapColumn[]) => {
-      let matched: HeatmapColumn | null = null;
-      for (const col of cols) {
-        if (col.hasMissingData) continue;
-        if (col.timestampMs <= replayMaxTimestampMs) {
-          if (!matched || col.timestampMs > matched.timestampMs) {
-            matched = col;
-          }
-        }
-      }
-
-      if (matched) {
-        let bidCum = 0;
-        const bids = (matched.bids ?? []).slice(0, depth).map(([price, quantity]) => {
-          bidCum += quantity;
-          return { price, quantity, total: bidCum };
-        });
-        let askCum = 0;
-        const asks = (matched.asks ?? []).slice(0, depth).map(([price, quantity]) => {
-          askCum += quantity;
-          return { price, quantity, total: askCum };
-        });
-        const bestBid = matched.bestBid ?? (bids[0]?.price ?? 0);
-        const bestAsk = matched.bestAsk ?? (asks[0]?.price ?? 0);
-        const spread = bestBid > 0 && bestAsk > 0 ? Math.max(0, bestAsk - bestBid) : 0;
-        const midpoint = matched.midpoint ?? (bestBid > 0 && bestAsk > 0 ? (bestBid + bestAsk) * 0.5 : (replayCandles[replayCandles.length - 1]?.close ?? 0));
-
-        setOrderbook({
-          instrumentId: targetId,
-          symbol: targetSymbol,
-          provider: provider === 'BINANCE' ? 'BINANCE' : provider === 'FYERS' ? 'FYERS' : 'COINDCX',
-          productType: activeInstrument?.productType || 'SPOT',
-          tickSize: matched.tickSize || activeInstrument?.pipSize || 0.01,
-          status: 'SYNCHRONIZED',
-          statusReason: 'Historical L2 Replay',
-          sequence: 0,
-          exchangeTimestampMs: matched.timestampMs,
-          updatedAtMs: matched.timestampMs,
-          requestedDepth: depth,
-          supportedMaxDepth: 1000,
-          aggregationStep: 0,
-          rawBidCount: bids.length,
-          rawAskCount: asks.length,
-          bestBid,
-          bestAsk,
-          spread,
-          spreadPct: midpoint > 0 ? (spread / midpoint) * 100 : 0,
-          midpoint,
-          totalBidQty: bidCum,
-          totalAskQty: askCum,
-          bids,
-          asks,
-          metrics: { snapshotCount: cols.length, updateCount: 0, gapResyncCount: 0, staleEventsCount: 0 },
-        });
-      } else {
-        const cutClose = replayCandles[replayCandles.length - 1]?.close ?? 0;
-        setOrderbook((prev) =>
-          prev
-            ? {
-                ...prev,
-                status: 'SYNCHRONIZED',
-                statusReason: 'Replay bar has no captured L2 history',
-                midpoint: cutClose || prev.midpoint,
-                bids: [],
-                asks: [],
-                totalBidQty: 0,
-                totalAskQty: 0,
-                updatedAtMs: replayMaxTimestampMs,
-              }
-            : null,
-        );
-      }
-    };
-
-    const cached = replaySnapshotsRef.current;
-    if (cached && cached.targetId === targetId) {
-      projectReplayColumn(cached.columns);
-      return;
-    }
-
-    if (typeof backendClient.fetchHeatmapSnapshots !== 'function') {
-      return;
-    }
-
-    void backendClient
-      .fetchHeatmapSnapshots({ instrumentId: targetId, symbol: targetSymbol, limit: 600 })
-      .then((res) => {
-        if (cancelled) return;
-        const cols = res?.columns ?? [];
-        replaySnapshotsRef.current = { targetId, columns: cols };
-        projectReplayColumn(cols);
-      })
-      .catch(() => {
-        // Ignore replay L2 fetch failure silently
-      });
-
-    return () => {
-      cancelled = true;
-    };
+    const cutClose = replayCandles[replayCandles.length - 1]?.close ?? 0;
+    setOrderbook((prev) => ({
+      instrumentId: targetId,
+      symbol: targetSymbol,
+      provider: provider === 'FYERS' ? 'FYERS' : provider === 'COINDCX' ? 'COINDCX' : 'BINANCE',
+      productType: activeInstrument?.productType || 'SPOT',
+      tickSize: activeInstrument?.pipSize || 0.01,
+      status: 'SYNCHRONIZED',
+      statusReason: 'Historical L2 Replay',
+      sequence: 0,
+      exchangeTimestampMs: replayMaxTimestampMs,
+      updatedAtMs: replayMaxTimestampMs,
+      requestedDepth: depth,
+      supportedMaxDepth: 1000,
+      aggregationStep: 0,
+      rawBidCount: 0,
+      rawAskCount: 0,
+      bestBid: cutClose,
+      bestAsk: cutClose,
+      spread: 0,
+      spreadPct: 0,
+      midpoint: cutClose || prev?.midpoint || 0,
+      totalBidQty: 0,
+      totalAskQty: 0,
+      bids: [],
+      asks: [],
+      metrics: { snapshotCount: 0, updateCount: 0, gapResyncCount: 0, staleEventsCount: 0 },
+    }));
   }, [
     isReplayActive,
     isSupported,
@@ -343,27 +314,35 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
       try {
         if (event.type === 'live_orderbook_update' && event.payload) {
           const payload = event.payload as unknown as OrderBookSnapshotView;
-          const pId = payload.instrumentId || payload.symbol;
           if (
-            pId === targetId ||
-            payload.symbol === targetSymbol ||
-            pId?.toUpperCase() === targetId.toUpperCase()
+            matchesOrderflowTarget(
+              {
+                instrumentId: payload.instrumentId,
+                symbol: payload.symbol,
+                provider: payload.provider,
+                productType: payload.productType,
+              },
+              {
+                instrumentId: targetId,
+                symbol: targetSymbol,
+                provider,
+                productType: activeInstrument?.productType,
+              },
+            )
           ) {
             const incomingSeq = typeof payload.sequence === 'number' ? payload.sequence : undefined;
-            // Out-of-order delta rejection: if sequence is strictly older than highest processed sequence,
-            // reject it to protect the ladder from stale/regressed updates.
-            if (
-              typeof incomingSeq === 'number' &&
-              lastSequenceRef.current > 0 &&
-              incomingSeq < lastSequenceRef.current &&
-              payload.status !== 'STALE'
-            ) {
+            const seqDrop =
+              typeof incomingSeq === 'number' && lastSequenceRef.current > 0
+                ? lastSequenceRef.current - incomingSeq
+                : 0;
+            // Reject small out-of-order jitter within the same sequence epoch, while allowing mirror-failover epoch resets (>= 1,000,000 drop)
+            if (seqDrop > 0 && seqDrop < 1_000_000 && payload.status !== 'STALE') {
               if (typeof window !== 'undefined' && (window as any).__orderBookPipelineCounters) {
                 (window as any).__orderBookPipelineCounters.eventsRejectedValidation++;
               }
               return;
             }
-            if (typeof incomingSeq === 'number' && incomingSeq > lastSequenceRef.current) {
+            if (typeof incomingSeq === 'number' && (incomingSeq > lastSequenceRef.current || seqDrop >= 1_000_000)) {
               lastSequenceRef.current = incomingSeq;
             }
 
@@ -398,14 +377,24 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
           }
         } else if (event.type === 'live_trade_update' && event.payload) {
           const trade = event.payload as unknown as TimeSalesTradeRecord;
-          const tId = trade.instrumentId || trade.symbol;
           if (
             Number.isFinite(trade.price) &&
             Number.isFinite(trade.quantity) &&
             trade.quantity > 0 &&
-            (tId === targetId ||
-              trade.symbol === targetSymbol ||
-              tId?.toUpperCase() === targetId.toUpperCase())
+            matchesOrderflowTarget(
+              {
+                instrumentId: trade.instrumentId,
+                symbol: trade.symbol,
+                provider: trade.provider,
+                productType: trade.productType,
+              },
+              {
+                instrumentId: targetId,
+                symbol: targetSymbol,
+                provider,
+                productType: activeInstrument?.productType,
+              },
+            )
           ) {
             const step = aggStepRef.current > 0 ? aggStepRef.current : (tickSizeRef.current || 0.01);
             const bucketPrice = quantizeDomPrice(trade.price, step, 'nearest');
@@ -479,7 +468,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
         tradeFlushTimerRef.current = null;
       }
     };
-  }, [targetId, targetSymbol, isOrderBookEnabled, isReplayActive]);
+  }, [targetId, targetSymbol, provider, activeInstrument?.productType, isOrderBookEnabled, isReplayActive]);
 
   // Track React render commits of orderbook
   useEffect(() => {
@@ -493,6 +482,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
     if (!isSupported || !isOrderBookEnabled || isReplayActive) return;
     const intervalMs = isCollapsed ? 3000 : 1500;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       // If live WS is streaming or has streamed, skip background polling to prevent stomping live feed / watchdog
       if (lastWsEventMsRef.current > 0) {
         return;
@@ -938,7 +928,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
           )}
         </div>
         <div style={{ marginTop: 8, fontSize: 12, opacity: 0.8 }}>
-          Select <code>BTCUSDT</code>, <code>RELIANCE-EQ</code>, or a Futures contract to view live orderbook.
+          Select <code>BTCUSDT</code> (Binance / CoinDCX), <code>RELIANCE-EQ</code>, or a Futures contract to view live orderbook.
         </div>
       </div>
     );
@@ -989,13 +979,8 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
               fontSize: 10,
               padding: '1px 5px',
               borderRadius: 3,
-              background:
-                provider === 'BINANCE'
-                  ? 'rgba(243, 186, 47, 0.15)'
-                  : provider === 'FYERS'
-                    ? 'rgba(16, 185, 129, 0.15)'
-                    : 'rgba(41, 98, 255, 0.15)',
-              color: provider === 'BINANCE' ? '#F3BA2F' : provider === 'FYERS' ? '#10B981' : '#2962FF',
+              background: providerBadgeStyle.background,
+              color: providerBadgeStyle.color,
               fontWeight: 600,
             }}
           >
@@ -1518,7 +1503,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
               }}
             >
               {(positionPnl?.pnlUsd ?? 0) >= 0 ? '+' : ''}
-              ${positionPnl?.pnlUsd?.toFixed(2)} ({positionPnl?.pnlPct?.toFixed(2)}%)
+              ${Number.isFinite(positionPnl?.pnlUsd) ? positionPnl!.pnlUsd.toFixed(2) : '0.00'} ({Number.isFinite(positionPnl?.pnlPct) ? positionPnl!.pnlPct.toFixed(2) : '0.00'}%)
             </span>
           </div>
         )}
@@ -1556,6 +1541,72 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
           minHeight: 0,
         }}
       >
+        {orderbook?.status === 'UNAVAILABLE' && displayAsks.length === 0 && displayBids.length === 0 && (
+          <div
+            data-testid="orderbook-unavailable-banner"
+            style={{
+              margin: '12px 10px',
+              padding: '10px 12px',
+              borderRadius: 6,
+              background: isDark ? 'rgba(245, 158, 11, 0.08)' : 'rgba(245, 158, 11, 0.10)',
+              border: '1px solid rgba(245, 158, 11, 0.30)',
+              color: themeColors.text,
+              fontSize: 11,
+              lineHeight: '1.5',
+              textAlign: 'center',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 8,
+            }}
+          >
+            <div style={{ color: '#F59E0B', fontWeight: 600 }}>
+              {provider === 'FYERS' ? 'FYERS Live Depth Requires Login' : 'Order Book Unavailable'}
+            </div>
+            <div style={{ color: themeColors.subText }}>
+              {orderbook.statusReason || 'Live Level-2 order book is currently unavailable for this instrument.'}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {provider === 'FYERS' && (
+                <button
+                  type="button"
+                  data-testid="orderbook-fyers-auth-btn"
+                  onClick={() => useAppStore.getState().setFyersSettingsModalOpen(true)}
+                  style={{
+                    background: '#10B981',
+                    color: '#FFFFFF',
+                    border: 'none',
+                    borderRadius: 4,
+                    padding: '4px 10px',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Connect FYERS API
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="orderbook-retry-btn"
+                onClick={() => void fetchBook(true)}
+                style={{
+                  background: themeColors.cardBg,
+                  color: themeColors.text,
+                  border: `1px solid ${themeColors.border}`,
+                  borderRadius: 4,
+                  padding: '4px 8px',
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* A. Asks (Sellers, Red) */}
         <div data-testid="orderbook-asks-container" style={{ display: 'flex', flexDirection: 'column' }}>
           {virtualWindow.topAskSpacer > 0 && (

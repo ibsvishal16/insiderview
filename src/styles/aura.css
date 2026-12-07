@@ -12,16 +12,13 @@ body,
   letter-spacing: -0.006em;
 }
 
-/* Spatial Void Backdrop framing separated floating Bento cards */
+/* Edge-to-Edge TradingView-Style Shell (Zero Gap, Calm Matte Surfaces) */
 .app-shell {
   background-color: var(--bg-canvas);
-  background-image:
-    radial-gradient(ellipse 65% 40% at 18% 0%, rgba(99, 102, 241, 0.14) 0%, transparent 70%),
-    radial-gradient(ellipse 50% 35% at 85% 0%, rgba(34, 211, 238, 0.08) 0%, transparent 65%),
-    radial-gradient(ellipse 50% 40% at 60% 100%, rgba(16, 185, 129, 0.06) 0%, transparent 70%);
+  background-image: none;
   color: var(--text-primary);
-  padding: var(--bento-gap);
-  gap: var(--bento-gap);
+  padding: 0;
+  gap: 0;
 }
 
 .app-shell[data-theme='light'] {
@@ -31,28 +28,27 @@ body,
   --bg-hover: #e2e8f0;
   --bg-glass: rgba(255, 255, 255, 0.90);
   --bg-glass-strong: rgba(255, 255, 255, 0.97);
-  --border-subtle: #e2e8f0;
-  --border-strong: #cbd5e1;
-  background-image:
-    radial-gradient(ellipse 65% 40% at 18% 0%, rgba(79, 70, 229, 0.07) 0%, transparent 70%),
-    radial-gradient(ellipse 50% 35% at 85% 0%, rgba(8, 145, 178, 0.05) 0%, transparent 65%);
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  background-image: none;
 }
 
-/* 1. Detached Pill TitleBar */
+/* 1. Docked Edge-to-Edge TitleBar */
 .titlebar {
   height: var(--titlebar-height);
-  background: linear-gradient(180deg, rgba(22, 29, 46, 0.92) 0%, var(--bg-panel) 100%);
-  border: 1px solid var(--border-subtle);
-  border-radius: 13px;
-  padding: 0 6px 0 8px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  background: var(--bg-panel);
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  padding: 0 6px 0 10px;
+  box-shadow: none;
   position: relative;
   z-index: 98;
   overflow: visible;
 }
 
 .app-shell[data-theme='light'] .titlebar {
-  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  background: var(--bg-panel);
   border-color: var(--border-subtle);
 }
 
@@ -74,7 +70,7 @@ body,
 .titlebar-logo-menu-btn {
   height: 24px;
   padding: 0 7px;
-  border-radius: 7px;
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-bright);
@@ -83,13 +79,13 @@ body,
   gap: 6px;
   cursor: pointer;
   -webkit-app-region: no-drag;
-  transition: all 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .toolbar-profile-btn {
   height: 30px;
   padding: 0 6px 0 3px;
-  border-radius: 999px;
+  border-radius: 10px;
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-panel-elevated);
 }
@@ -122,20 +118,20 @@ body,
   font-weight: var(--font-weight-ui);
   color: var(--text-primary);
   padding: 1px 7px 1px 2px;
-  border-radius: 999px;
-  background-color: var(--accent-primary-muted);
-  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background-color: var(--bg-hover);
+  border: 1px solid var(--border-subtle);
   max-width: 132px;
 }
 
 .titlebar-user-initial {
   width: 17px;
   height: 17px;
-  border-radius: 999px;
-  background: linear-gradient(135deg, var(--accent-primary) 0%, var(--accent-aura) 100%);
+  border-radius: 6px;
+  background: var(--accent-primary);
   color: #ffffff;
   font-size: 10px;
-  font-weight: var(--font-weight-ui);
+  font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -180,14 +176,14 @@ body,
 .titlebar-tab-item {
   height: 24px;
   padding: 0 9px;
-  background-color: rgba(255, 255, 255, 0.02);
+  background-color: transparent;
   border: 1px solid transparent;
-  border-radius: 9px;
+  border-radius: 6px;
   color: var(--text-secondary);
   font-size: 11.5px;
   font-weight: var(--font-weight-ui);
   gap: 7px;
-  transition: all 0.15s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .titlebar-tab-item:hover {
@@ -197,23 +193,23 @@ body,
 }
 
 .titlebar-tab-item.active {
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.18) 0%, rgba(34, 211, 238, 0.10) 100%);
+  background: var(--bg-panel-elevated);
   color: var(--text-bright);
-  border: 1px solid rgba(99, 102, 241, 0.55);
-  border-bottom: 1px solid rgba(99, 102, 241, 0.55);
-  box-shadow: 0 2px 12px rgba(99, 102, 241, 0.22);
-  font-weight: var(--font-weight-ui);
+  border: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  box-shadow: none;
+  font-weight: 500;
 }
 
 .app-shell[data-theme='light'] .titlebar-tab-item,
 .app-shell[data-theme='light'] .titlebar-tab-item:hover {
-  color: #000000;
+  color: #0f172a;
 }
 
 .app-shell[data-theme='light'] .titlebar-tab-item.active {
-  background: linear-gradient(135deg, rgba(79, 70, 229, 0.12) 0%, rgba(8, 145, 178, 0.07) 100%);
-  border-color: rgba(79, 70, 229, 0.45);
-  color: #000000;
+  background: var(--bg-panel-elevated);
+  border-color: var(--border-strong);
+  color: #020617;
 }
 
 .titlebar-tab-dot {
@@ -226,15 +222,15 @@ body,
 }
 
 .titlebar-tab-item.active .titlebar-tab-dot {
-  background-color: var(--accent-aura);
+  background-color: var(--color-bullish);
   opacity: 1;
-  box-shadow: 0 0 8px rgba(34, 211, 238, 0.85);
+  box-shadow: none;
 }
 
 .titlebar-add-tab-btn {
   width: 27px;
   height: 27px;
-  border-radius: 9px;
+  border-radius: 6px;
   border: 1px dashed var(--border-subtle);
 }
 
@@ -247,52 +243,84 @@ body,
   width: 32px;
   height: 24px;
   margin: auto 0;
-  border-radius: 7px;
+  border-radius: 6px;
 }
 
-/* 2. Detached Top Command Dock */
+/* 2. Docked Top Command Bar */
 .top-toolbar {
+  height: var(--top-toolbar-height);
   min-height: var(--top-toolbar-height);
-  height: auto;
   background-color: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
-  border-radius: 11px;
-  padding: 3px 8px;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  padding: 3px 10px;
   gap: 4px;
-  flex-wrap: wrap;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  box-shadow: none;
+}
+
+.top-toolbar > *:not(.header-timeframe-wrap):not(.toolbar-spacer) {
+  flex-shrink: 0;
+}
+
+.toolbar-right-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.workspace-nav-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
 }
 
 .workspace-nav-btn {
   height: 26px;
-  padding: 0 9px;
-  border: none;
-  border-radius: 7px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
   background: transparent;
   color: var(--text-secondary);
   font-size: 11.5px;
   font-weight: var(--font-weight-ui);
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.workspace-nav-btn .workspace-nav-label {
+  display: none;
 }
 
 .workspace-nav-btn:hover {
+  background-color: var(--bg-hover);
   color: var(--text-bright);
 }
 
 .workspace-nav-btn.active {
-  background: linear-gradient(135deg, #6366f1 0%, #4f46e5 100%);
-  color: #ffffff;
-  box-shadow: 0 3px 12px rgba(99, 102, 241, 0.4);
+  background: var(--bg-panel-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-bright);
+  box-shadow: none;
+  font-weight: 500;
 }
 
 .workspace-nav-btn.dropdown-trigger {
   height: 34px;
   padding: 0 11px;
-  border-radius: 9px;
+  border-radius: 8px;
   gap: 6px;
   font-size: 13px;
 }
@@ -311,7 +339,7 @@ body,
   border: none;
   background: transparent;
   color: var(--text-primary);
-  border-radius: 7px;
+  border-radius: 0;
   padding: 7px 10px;
   margin-bottom: 0;
   font-size: 12.5px;
@@ -338,27 +366,27 @@ body,
 }
 
 .toolbar-symbol-pill {
-  height: 34px;
-  padding: 0 12px;
-  border-radius: 9px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  font-size: 14.5px;
-  font-weight: var(--font-weight-ui);
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 6px;
+  background-color: transparent;
+  border: 1px solid transparent;
+  font-size: 14px;
+  font-weight: 500;
   gap: 7px;
-  transition: all 0.15s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .toolbar-symbol-pill:hover,
 .toolbar-symbol-pill.open {
-  border-color: var(--accent-primary);
-  background-color: var(--bg-panel-elevated);
+  border-color: var(--border-subtle);
+  background-color: var(--bg-hover);
 }
 
 .tf-btn {
   height: 30px;
   padding: 0 8px;
-  border-radius: 8px;
+  border-radius: 6px;
   font-size: 12.5px;
 }
 
@@ -383,27 +411,42 @@ body,
 }
 
 .header-timeframe-wrap {
-  min-width: 140px;
+  min-width: 0;
   flex: 0 1 auto;
 }
 
 .tf-slider-wrapper {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
-  overflow: visible;
+  overflow: hidden;
 }
 
 .tf-quick-access-strip {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: 9px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  overflow: visible;
-  white-space: normal;
+  border-radius: 6px;
+  background-color: transparent;
+  border: 1px solid transparent;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  max-width: 100%;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.tf-quick-access-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.tf-quick-access-strip .tf-btn.quick.tf-fav-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .tf-quick-access-strip .tf-btn.quick.tf-fav-btn {
@@ -416,55 +459,58 @@ body,
 }
 
 .tf-btn.active {
-  background: var(--accent-primary-muted);
-  color: #a5b4fc;
-  border: 1px solid rgba(99, 102, 241, 0.45);
+  background: var(--bg-hover);
+  color: var(--text-bright);
+  border: 1px solid var(--border-strong);
+  font-weight: 500;
 }
 
 .app-shell[data-theme='light'] .tf-btn.active {
   color: var(--accent-primary);
+  background: var(--accent-primary-muted);
+  border-color: rgba(79, 70, 229, 0.25);
 }
 
 .toolbar-icon-action {
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
   padding: 0;
-  border-radius: 9px;
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background-color: transparent;
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
-  transition: all 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .toolbar-icon-action:hover {
-  border-color: var(--accent-primary);
+  border-color: var(--border-subtle);
   background-color: var(--bg-hover);
   color: var(--text-bright);
 }
 
 .toolbar-icon-action.active {
-  border-color: var(--accent-primary);
+  border-color: var(--border-strong);
   background: var(--accent-primary-muted);
-  color: var(--accent-aura);
-  box-shadow: 0 0 10px rgba(99, 102, 241, 0.24);
+  color: #a5b4fc;
+  box-shadow: none;
 }
 
 .user-profile-pill {
   height: 30px;
   padding: 0 9px;
-  border-radius: 9px;
+  border-radius: 6px;
   border: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-panel-elevated);
 }
 
 .user-profile-pill:hover,
 .user-profile-pill.open {
-  border-color: var(--accent-primary);
+  border-color: var(--border-strong);
 }
 
 .header-popover,
@@ -475,25 +521,98 @@ body,
   border: 1px solid var(--border-strong) !important;
   border-radius: var(--radius-lg) !important;
   box-shadow: var(--shadow-aura) !important;
-  backdrop-filter: blur(18px);
 }
 
-/* 3. Floating Bento Workspace Gap & Rounded Stage Cards */
+/* TradingView-Style Grouped Chart Type Menu */
+.chart-type-popover {
+  width: 244px !important;
+  padding: 6px !important;
+  gap: 1px !important;
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+}
+
+.chart-type-divider {
+  height: 1px;
+  background-color: var(--border-subtle);
+  margin: 5px 6px;
+}
+
+.chart-type-popover .menu-option-row {
+  margin-bottom: 0;
+  border-radius: 6px;
+  padding-right: 4px;
+}
+
+.chart-type-popover .menu-option-main {
+  padding: 6px 8px;
+  font-size: 13px;
+  font-weight: 400;
+  gap: 10px;
+}
+
+.chart-type-popover .menu-option-row.active {
+  background-color: #f0f3fa !important;
+}
+
+.chart-type-popover .menu-option-row.active .menu-option-main {
+  color: #131722 !important;
+  font-weight: 500;
+}
+
+.chart-type-popover .menu-star-btn {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.chart-type-popover .menu-option-row:hover .menu-star-btn,
+.chart-type-popover .menu-star-btn.fav {
+  opacity: 1;
+}
+
+.app-shell[data-theme='light'] .chart-type-popover .menu-option-row.active {
+  background-color: #131722 !important;
+}
+
+.app-shell[data-theme='light'] .chart-type-popover .menu-option-row.active .menu-option-main {
+  color: #ffffff !important;
+}
+
+/* 3. Edge-to-Edge TradingView Workspace (Zero Gap, Zero Curve) */
 .workspace-body {
-  gap: var(--bento-gap);
+  gap: 0;
   padding: 0;
   overflow: visible;
 }
 
-/* Left Floating Tool Capsule */
+.workspace-center-column {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.workspace-center-column > .chart-workspace,
+.workspace-center-column > [data-testid='multi-chart-grid'] {
+  flex: 1 1 0%;
+  height: auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Left Docked Tool Bar */
 .left-toolbar {
   width: var(--left-toolbar-width, 50px);
   background-color: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
-  border-radius: 12px;
+  border: none;
+  border-right: 1px solid var(--border-subtle);
+  border-radius: 0;
   padding: 6px 0;
-  gap: 3px;
-  box-shadow: var(--shadow-hud);
+  gap: 2px;
+  box-shadow: none;
 }
 
 .app-shell[data-theme='light'] .left-toolbar {
@@ -504,12 +623,12 @@ body,
 .tool-icon-btn {
   width: 38px;
   height: 38px;
-  border-radius: 9px;
+  border-radius: 6px;
   border: 1px solid transparent;
-  transition: all 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
-.app-shell:not([data-ui-style='studio']) .left-toolbar .tool-icon-btn > svg {
+.app-shell .left-toolbar .tool-icon-btn > svg {
   width: 24px;
   height: 24px;
 }
@@ -521,15 +640,15 @@ body,
 }
 
 .tool-icon-btn.active {
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.28) 0%, rgba(34, 211, 238, 0.14) 100%);
-  border-color: rgba(99, 102, 241, 0.55);
-  color: #c7d2fe;
-  box-shadow: 0 2px 10px rgba(99, 102, 241, 0.24);
+  background: var(--accent-primary-muted);
+  border-color: rgba(99, 102, 241, 0.35);
+  color: #a5b4fc;
+  box-shadow: none;
 }
 
 .app-shell[data-theme='light'] .tool-icon-btn.active {
   background: var(--accent-primary-muted);
-  border-color: rgba(79, 70, 229, 0.4);
+  border-color: rgba(79, 70, 229, 0.35);
   color: var(--accent-primary);
 }
 
@@ -540,63 +659,60 @@ body,
   margin: 4px 0;
 }
 
-/* 4. Main Chart Stage Bento Card & Hero OHLC Header */
+/* 4. Main Chart Stage & Hero OHLC Header */
 .chart-workspace {
   background-color: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
-  border-radius: 15px;
-  box-shadow: var(--shadow-hud);
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
   overflow: hidden;
-  background-image:
-    radial-gradient(circle at 50% 0%, rgba(99, 102, 241, 0.08) 0%, transparent 55%),
-    radial-gradient(circle at 90% 90%, rgba(16, 185, 129, 0.05) 0%, transparent 50%);
+  background-image: none;
 }
 
 .chart-header-overlay {
-  min-height: 40px;
+  min-height: 38px;
   height: auto;
-  padding: 5px 12px;
-  background: var(--bg-glass);
-  backdrop-filter: blur(12px);
+  padding: 4px 12px;
+  background: var(--bg-panel);
   border-bottom: 1px solid var(--border-subtle);
   gap: 8px;
 }
 
 .ohlc-avatar-chip {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 12px;
-  font-weight: var(--font-weight-ui);
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.28), rgba(34, 211, 238, 0.18));
-  border: 1px solid rgba(99, 102, 241, 0.45);
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-panel-elevated);
+  border: 1px solid var(--border-subtle);
   color: var(--text-bright);
   flex-shrink: 0;
 }
 
 .chart-symbol-title {
-  font-size: 17px;
-  font-weight: var(--font-weight-ui);
+  font-size: 16px;
+  font-weight: 600;
   letter-spacing: -0.02em;
 }
 
 .ohlc-pill-group {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
 }
 
 .ohlc-metric-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 6px;
-  background-color: rgba(148, 163, 184, 0.08);
-  border: 1px solid var(--border-subtle);
+  gap: 3px;
+  padding: 0;
+  border-radius: 0;
+  background-color: transparent;
+  border: none;
   font-size: 12px;
   font-family: var(--font-ui);
   font-variant-numeric: tabular-nums;
@@ -605,38 +721,47 @@ body,
 .chart-favorites-floating-bar {
   top: 10px;
   right: 78px;
-  padding: 4px 7px;
-  gap: 3px;
-  background: var(--bg-glass-strong);
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  padding: 3px 6px;
+  gap: 2px;
+  background: var(--bg-glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
   box-shadow: var(--shadow-hud);
-  backdrop-filter: blur(16px);
+  opacity: 0.54;
+  transition: opacity 0.18s ease, background-color 0.15s ease;
+}
+
+.chart-favorites-floating-bar:hover,
+.chart-favorites-floating-bar:focus-within {
+  opacity: 1;
 }
 
 .fav-float-btn {
-  width: 30px;
-  height: 30px;
-  min-width: 30px;
-  border-radius: 8px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  border-radius: 5px;
 }
 
 .fav-float-btn.active {
   background: var(--accent-primary-muted);
-  border-color: rgba(99, 102, 241, 0.45);
-  color: #c7d2fe;
+  border-color: rgba(99, 102, 241, 0.35);
+  color: #a5b4fc;
 }
 
-/* 5. Right Market Dock Bento Card & Watchlist Quote Cards + Sparklines */
+/* 5. Right Market Dock & Flat Edge-to-Edge Watchlist */
 .right-watchlist-shell {
   gap: 0;
 }
 
 .right-watchlist {
   background-color: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
-  border-radius: 15px;
-  box-shadow: var(--shadow-hud);
+  border: none;
+  border-left: 1px solid var(--border-subtle);
+  border-radius: 0;
+  box-shadow: none;
   overflow: hidden;
 }
 
@@ -645,43 +770,52 @@ body,
 }
 
 .right-dock-panel-header {
-  background-color: var(--bg-panel-elevated);
+  background-color: var(--bg-panel);
   border-bottom: 1px solid var(--border-subtle);
-  padding: 6px 10px;
-  font-size: 11px;
-  letter-spacing: 0.06em;
+  padding: 5px 10px;
+  font-size: 10.5px;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
 }
 
 .right-vertical-rail {
   width: var(--right-rail-width);
   background-color: var(--bg-panel);
   border-left: 1px solid var(--border-subtle);
-  padding: 6px 2px;
+  padding: 6px 0;
   gap: 4px;
 }
 
 .right-rail-btn {
-  width: 54px;
-  min-height: 44px;
-  border-radius: 9px;
+  width: 36px;
+  min-height: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 6px;
   border: 1px solid transparent;
   color: var(--text-secondary);
 }
 
+.right-vertical-rail .right-rail-btn .right-rail-label {
+  display: none;
+}
+
 .right-rail-btn:hover {
   background-color: var(--bg-hover);
-  border-color: var(--border-subtle);
+  border-color: transparent;
   color: var(--text-bright);
 }
 
 .right-rail-btn.active {
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.24), rgba(34, 211, 238, 0.10));
-  border-color: rgba(99, 102, 241, 0.5);
-  color: #c7d2fe;
-  box-shadow: 0 3px 12px rgba(99, 102, 241, 0.22);
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-bright);
+  box-shadow: none;
 }
 
 .app-shell[data-theme='light'] .right-rail-btn.active {
+  background: var(--accent-primary-muted);
+  border-color: rgba(79, 70, 229, 0.3);
   color: var(--accent-primary);
 }
 
@@ -691,57 +825,183 @@ body,
 }
 
 .search-box {
-  border-radius: 10px;
+  border-radius: 8px;
   padding: 6px 10px;
   background-color: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
 }
 
-/* Modular 46px Watchlist Quote Cards */
+/* TradingView / Allrounder-Style Flat Edge-to-Edge Watchlist */
+.watchlist-collection-bar {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 6px 8px;
+  background-color: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.watchlist-collection-bar .watchlist-select {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background-color: transparent;
+  color: var(--text-bright);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.watchlist-collection-bar .watchlist-select:hover,
+.watchlist-collection-bar .watchlist-select:focus {
+  background-color: var(--bg-hover);
+  border-color: var(--border-subtle);
+  outline: none;
+}
+
+.watchlist-collection-bar .watchlist-select option {
+  background-color: var(--bg-panel-elevated);
+  color: var(--text-bright);
+}
+
+.watchlist-collection-bar .icon-tiny-btn {
+  width: 24px;
+  height: 24px;
+  border: 1px solid transparent;
+  background-color: transparent;
+  border-radius: 5px;
+  color: var(--text-secondary);
+}
+
+.watchlist-collection-bar .wl-manage-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.watchlist-collection-bar:hover .wl-manage-actions,
+.watchlist-collection-bar:focus-within .wl-manage-actions {
+  opacity: 1;
+}
+
+.watchlist-collection-bar .icon-tiny-btn:hover:not(:disabled),
+.watchlist-collection-bar .icon-tiny-btn.active {
+  background-color: var(--bg-hover);
+  border-color: transparent;
+  color: var(--text-bright);
+}
+
+.watchlist-col-headers {
+  display: grid;
+  align-items: center;
+  padding: 0 10px;
+  height: 26px;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: #787b86;
+  background-color: var(--bg-panel-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.wl-col-header-cell.sortable {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.wl-col-header-cell.sortable:hover {
+  color: var(--text-primary);
+}
+
 .watchlist-row {
-  border-bottom: none;
-  padding: 2px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0;
   background: transparent !important;
 }
 
 .watchlist-row:hover {
-  background: transparent !important;
+  background: var(--bg-hover) !important;
 }
 
 .watchlist-row.selected {
-  background: transparent !important;
+  background: rgba(41, 98, 255, 0.14) !important;
   border-left: none !important;
+  box-shadow: inset 2px 0 0 #2962ff;
 }
 
 .watchlist-row .watchlist-item {
-  height: 42px;
-  border-radius: 11px;
-  background-color: rgba(255, 255, 255, 0.025);
-  border: 1px solid rgba(148, 163, 184, 0.09);
+  height: 38px;
+  border-radius: 0;
+  background-color: transparent;
+  border: none;
   padding: 0 10px;
-  transition: all 0.14s ease;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 
 .app-shell[data-theme='light'] .watchlist-row .watchlist-item {
-  background-color: #f8fafc;
-  border-color: #e2e8f0;
+  background-color: transparent;
 }
 
 .watchlist-row:hover .watchlist-item {
-  background-color: var(--bg-hover);
-  border-color: var(--border-strong);
-  transform: translateY(-0.5px);
+  background-color: transparent;
+  transform: none;
 }
 
 .watchlist-row .watchlist-item.selected {
-  background: linear-gradient(135deg, rgba(99, 102, 241, 0.16) 0%, rgba(18, 24, 38, 0.9) 100%);
-  border-color: rgba(99, 102, 241, 0.55);
-  box-shadow: 0 3px 12px rgba(99, 102, 241, 0.16);
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
 }
 
-.app-shell[data-theme='light'] .watchlist-row .watchlist-item.selected {
-  background: linear-gradient(135deg, rgba(79, 70, 229, 0.10) 0%, #ffffff 100%);
-  border-color: rgba(79, 70, 229, 0.45);
+.watchlist-row.selected .wl-symbol {
+  color: #5b8cff;
+}
+
+.wl-avatar {
+  width: 16px;
+  height: 16px;
+  font-size: 8px;
+  font-weight: 700;
+  box-shadow: none;
+}
+
+.wl-symbol {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.wl-cell-num.wl-last {
+  font-weight: 500;
+  color: var(--text-bright);
+  transition: color 0.18s ease;
+}
+
+.wl-cell-num.wl-last.tick-up {
+  color: #089981;
+}
+
+.wl-cell-num.wl-last.tick-down {
+  color: #f23645;
+}
+
+.app-shell[data-theme='light'] .watchlist-row.selected {
+  background: rgba(41, 98, 255, 0.10) !important;
+  box-shadow: inset 2px 0 0 #2962ff;
+}
+
+.app-shell[data-theme='light'] .watchlist-row.selected .wl-symbol {
+  color: #1d4ed8;
 }
 
 .wl-sparkline-svg {
@@ -755,7 +1015,7 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  background-color: var(--bg-panel-elevated);
+  background-color: var(--bg-panel);
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -789,25 +1049,26 @@ body,
   text-overflow: ellipsis;
 }
 
-/* 6. StatusBar Pill Dock & Diagnostics Popover */
+/* 6. StatusBar Dock & Diagnostics Popover */
 .statusbar {
   height: var(--statusbar-height);
   background-color: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
-  border-radius: 9px;
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0;
   padding: 0 10px;
   font-size: 11px;
   position: relative;
   z-index: 30;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  box-shadow: none;
 }
 
 .status-chip-btn {
   height: 18px;
-  padding: 0 9px;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-canvas);
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background-color: transparent;
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: var(--font-weight-ui);
@@ -815,14 +1076,14 @@ body,
   align-items: center;
   gap: 5px;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .status-chip-btn:hover,
 .status-chip-btn.open {
-  border-color: var(--accent-primary);
+  border-color: var(--border-subtle);
   color: var(--text-bright);
-  background-color: var(--bg-panel-elevated);
+  background-color: var(--bg-hover);
 }
 
 .status-clock-btn {
@@ -844,7 +1105,7 @@ body,
   right: 0;
   width: 285px;
   padding: 11px 13px;
-  border-radius: 13px;
+  border-radius: 10px;
   background-color: var(--bg-panel-elevated);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-aura);
@@ -900,7 +1161,8 @@ body,
 }
 
 @media (max-width: 1120px) {
-  .user-profile-name {
+  .user-profile-name,
+  .toolbar-indicators-label {
     display: none;
   }
 }
@@ -969,7 +1231,7 @@ body,
 .profile-submenu-trigger {
   width: 100%;
   justify-content: space-between;
-  border-radius: 7px !important;
+  border-radius: 6px !important;
 }
 
 .profile-sub-left {
@@ -997,7 +1259,6 @@ body,
   background-color: var(--bg-panel-elevated);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-aura);
-  backdrop-filter: blur(18px);
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -1021,7 +1282,7 @@ body,
 .ui-style-card-btn {
   width: 100%;
   padding: 6px 8px;
-  border-radius: 9px;
+  border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   color: var(--text-primary);
@@ -1030,7 +1291,7 @@ body,
   gap: 8px;
   cursor: pointer;
   text-align: left;
-  transition: all 0.13s ease;
+  transition: background-color 0.13s ease, border-color 0.13s ease, color 0.13s ease;
 }
 
 .ui-style-card-btn:hover {
@@ -1048,7 +1309,7 @@ body,
   align-items: center;
   gap: 3px;
   padding: 4px 5px;
-  border-radius: 7px;
+  border-radius: 6px;
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   flex-shrink: 0;
@@ -1080,967 +1341,104 @@ body,
 }
 
 /* ==========================================================================
-   DESIGN 2: QUANT COCKPIT — Left Market Dock + Top Horizontal Drawing Ribbon
-   Flips workspace geometry: VS Code-style Left Activity Dock & Horizontal Tools
-   ========================================================================== */
-.app-shell[data-ui-style='cockpit'] {
-  --bg-canvas: #060608;
-  --bg-panel: #0c0c10;
-  --bg-panel-elevated: #14141a;
-  --bg-hover: #1d1d26;
-  --bg-glass: rgba(12, 12, 16, 0.94);
-  --bg-glass-strong: rgba(16, 16, 22, 0.98);
-  --border-subtle: rgba(255, 255, 255, 0.10);
-  --border-strong: rgba(59, 130, 246, 0.45);
-  --accent-primary: #3b82f6;
-  --accent-primary-hover: #2563eb;
-  --accent-primary-muted: rgba(59, 130, 246, 0.16);
-  --accent-aura: #38bdf8;
-  --accent-aura-muted: rgba(56, 189, 248, 0.14);
-  --color-bullish: #10b981;
-  --color-bearish: #ef4444;
-  padding: 2px;
-  gap: 2px;
-  background-image: none;
-}
-
-/* Structural Grid Flip: Watchlist on LEFT, Horizontal Tools TOP-RIGHT, Chart CENTER-RIGHT */
-.app-shell[data-ui-style='cockpit'] .workspace-body {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  grid-template-rows: 42px minmax(0, 1fr);
-  grid-template-areas:
-    'dock tools'
-    'dock chart';
-  gap: 2px;
-  min-height: 0;
-}
-
-.app-shell[data-ui-style='cockpit'] .right-watchlist-shell {
-  grid-area: dock;
-  flex-direction: row-reverse;
-  height: 100%;
-  min-height: 0;
-}
-
-.app-shell[data-ui-style='cockpit'] .right-watchlist {
-  flex-direction: row-reverse;
-  border-radius: 6px;
-}
-
-.app-shell[data-ui-style='cockpit'] .right-vertical-rail {
-  border-left: none;
-  border-right: 1px solid var(--border-subtle);
-}
-
-/* Drawing Toolbar flips HORIZONTAL directly above the chart */
-.app-shell[data-ui-style='cockpit'] .left-toolbar {
-  grid-area: tools;
-  flex-direction: row;
-  width: 100%;
-  height: 42px;
-  padding: 0 8px;
-  gap: 3px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  justify-content: flex-start;
-  overflow: visible;
-}
-
-.app-shell[data-ui-style='cockpit'] .left-toolbar .tool-icon-btn {
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
-}
-
-.app-shell[data-ui-style='cockpit'] .left-toolbar .tool-sep {
-  width: 1px;
-  height: 22px;
-  margin: 0 4px;
-}
-
-/* Horizontal tool flyouts drop cleanly DOWNWARD */
-.app-shell[data-ui-style='cockpit'] .left-toolbar .drawing-flyout-menu {
-  left: 0;
-  top: calc(100% + 6px) !important;
-  bottom: auto !important;
-}
-
-.app-shell[data-ui-style='cockpit'] .chart-workspace {
-  grid-area: chart;
-  border-radius: 6px;
-}
-
-.app-shell[data-ui-style='cockpit'] .titlebar,
-.app-shell[data-ui-style='cockpit'] .top-toolbar,
-.app-shell[data-ui-style='cockpit'] .statusbar {
-  border-radius: 6px;
-}
-
-/* Buy/Sell widget snaps cleanly to Top-Right inside Chart in Cockpit mode */
-.app-shell[data-ui-style='cockpit'] .chart-buy-sell-widget,
-.app-shell[data-ui-style='cockpit'] .paper-widget-toggle-btn {
-  left: auto !important;
-  right: 76px;
-}
-
-.app-shell[data-ui-style='cockpit'] .workspace-nav-btn.active {
-  background: #2962ff;
-  color: #ffffff;
-  font-weight: var(--font-weight-ui);
-  box-shadow: none;
-}
-
-.app-shell[data-ui-style='cockpit'] .titlebar-tab-item.active,
-.app-shell[data-ui-style='cockpit'] .right-rail-btn.active,
-.app-shell[data-ui-style='cockpit'] .tool-icon-btn.active,
-.app-shell[data-ui-style='cockpit'] .fav-float-btn.active,
-.app-shell[data-ui-style='cockpit'] .toolbar-icon-action.active,
-.app-shell[data-ui-style='cockpit'] .tf-btn.active {
-  background: rgba(59, 130, 246, 0.16);
-  border-color: #3b82f6;
-  color: #60a5fa;
-  box-shadow: none;
-}
-
-.app-shell[data-ui-style='cockpit'] .titlebar-tab-item.active .titlebar-tab-dot {
-  background-color: #3b82f6;
-  box-shadow: 0 0 8px rgba(59, 130, 246, 0.75);
-}
-
-.app-shell[data-ui-style='cockpit'] .watchlist-row .watchlist-item.selected {
-  background: rgba(59, 130, 246, 0.12);
-  border-color: rgba(59, 130, 246, 0.55);
-  box-shadow: inset 2px 0 0 #3b82f6;
-}
-
-/* Light Mode harmonization for Quant Cockpit (Ivory/Slate + Electric Blue Ink) */
-.app-shell[data-ui-style='cockpit'][data-theme='light'] {
-  --bg-canvas: #f1f5f9;
-  --bg-panel: #ffffff;
-  --bg-panel-elevated: #f8fafc;
-  --bg-hover: #e2e8f0;
-  --bg-glass: rgba(255, 255, 255, 0.92);
-  --bg-glass-strong: rgba(255, 255, 255, 0.98);
-  --border-subtle: #e2e8f0;
-  --border-strong: rgba(37, 99, 235, 0.42);
-  --accent-primary: #2563eb;
-  --accent-primary-hover: #1d4ed8;
-  --accent-primary-muted: rgba(37, 99, 235, 0.14);
-  --accent-aura: #0284c7;
-  --accent-aura-muted: rgba(2, 132, 199, 0.12);
-  --color-bullish: #059669;
-  --color-bearish: #e11d48;
-  background-image: none;
-}
-
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .workspace-nav-btn.active {
-  background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%);
-  color: #ffffff;
-}
-
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .titlebar-tab-item,
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .titlebar-tab-item.active {
-  color: #000000;
-}
-
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .titlebar-tab-item.active,
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .right-rail-btn.active,
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .tool-icon-btn.active,
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .fav-float-btn.active,
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .toolbar-icon-action.active,
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .tf-btn.active {
-  background: rgba(37, 99, 235, 0.14);
-  border-color: #2563eb;
-}
-
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .right-rail-btn.active,
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .tool-icon-btn.active,
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .fav-float-btn.active,
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .toolbar-icon-action.active,
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .tf-btn.active {
-  color: #1d4ed8;
-}
-
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .titlebar-tab-item.active .titlebar-tab-dot {
-  background-color: #2563eb;
-}
-
-.app-shell[data-ui-style='cockpit'][data-theme='light'] .watchlist-row .watchlist-item.selected {
-  background: rgba(37, 99, 235, 0.10);
-  border-color: rgba(37, 99, 235, 0.55);
-  box-shadow: inset 2px 0 0 #2563eb;
-}
-
-/* ==========================================================================
-   DESIGN 3: ZEN FLOATING CANVAS — Floating Pill Dock + Clean Non-Overlapping Glass Rails
-   Places TopToolbar as a Bottom-Center Floating Dock ABOVE StatusBar & BELOW Paper Trading
-   ========================================================================== */
-.app-shell[data-ui-style='zen'] {
-  --bg-canvas: #060913;
-  --bg-panel: rgba(14, 21, 38, 0.84);
-  --bg-panel-elevated: rgba(21, 31, 56, 0.94);
-  --bg-hover: rgba(192, 132, 252, 0.16);
-  --bg-glass: rgba(14, 21, 38, 0.78);
-  --bg-glass-strong: rgba(18, 27, 49, 0.92);
-  --border-subtle: rgba(216, 180, 254, 0.16);
-  --border-strong: rgba(236, 72, 153, 0.38);
-  --accent-primary: #ec4899;
-  --accent-primary-hover: #db2777;
-  --accent-primary-muted: rgba(236, 72, 153, 0.18);
-  --accent-aura: #c084fc;
-  --accent-aura-muted: rgba(192, 132, 252, 0.16);
-  background-image:
-    radial-gradient(ellipse 70% 45% at 25% 0%, rgba(236, 72, 153, 0.15) 0%, transparent 70%),
-    radial-gradient(ellipse 55% 40% at 85% 10%, rgba(168, 85, 247, 0.14) 0%, transparent 65%);
-  padding: 3px;
-  gap: 3px;
-}
-
-.app-shell[data-ui-style='zen'] .titlebar {
-  order: 1;
-}
-
-.app-shell[data-ui-style='zen'] .legacy-import-banner {
-  order: 2;
-}
-
-/* Workspace spans clean flex middle row; side rails stay alongside chart (zero price-scale overlap) */
-.app-shell[data-ui-style='zen'] .workspace-body {
-  order: 3;
-  flex: 1;
-  min-height: 0;
-  position: relative;
-  gap: 4px;
-}
-
-/* TopToolbar transforms into a macOS-style FLOATING BOTTOM DOCK below Paper Trading Panel */
-.app-shell[data-ui-style='zen'] .top-toolbar {
-  order: 4;
-  position: relative;
-  bottom: auto;
-  left: auto;
-  transform: none;
-  align-self: center;
-  width: auto;
-  max-width: calc(100vw - 16px);
-  min-height: 36px;
-  height: auto;
-  border-radius: 20px;
-  padding: 3px 10px;
-  z-index: 95;
-  background: rgba(14, 21, 38, 0.86);
-  backdrop-filter: blur(22px);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  box-shadow: 0 14px 36px rgba(2, 6, 23, 0.72);
-}
-
-.app-shell[data-ui-style='zen'] .top-toolbar .toolbar-replay-label,
-.app-shell[data-ui-style='zen'] .top-toolbar .toolbar-ai-label {
-  display: none;
-}
-
-/* Bottom-docked popovers open cleanly UPWARD */
-.app-shell[data-ui-style='zen'] .top-toolbar .header-popover {
-  top: auto !important;
-  bottom: calc(100% + 10px) !important;
-  max-height: 55vh;
-  overflow-y: auto;
-}
-
-/* Keep profile menu & nested side flyouts unclipped and opening UPWARD above bottom dock */
-.app-shell[data-ui-style='zen'] .top-toolbar .profile-popover {
-  max-height: none;
-  overflow: visible !important;
-  background-color: #131c33;
-  backdrop-filter: none;
-  z-index: 1150;
-}
-
-.app-shell[data-ui-style='zen'] .top-toolbar .profile-subflyout {
-  top: auto !important;
-  bottom: -6px !important;
-  background-color: #131c33;
-  backdrop-filter: none;
-  z-index: 1200;
-}
-
-.app-shell[data-ui-style='zen'][data-theme='light'] .top-toolbar .profile-popover,
-.app-shell[data-ui-style='zen'][data-theme='light'] .top-toolbar .profile-subflyout {
-  background-color: #ffffff;
-}
-
-.app-shell[data-ui-style='zen'] .statusbar {
-  order: 5;
-}
-
-.app-shell[data-ui-style='zen'] .chart-workspace {
-  border-radius: 18px;
-}
-
-.app-shell[data-ui-style='zen'] .left-toolbar {
-  position: relative;
-  left: auto;
-  top: auto;
-  transform: none;
-  align-self: center;
-  width: 38px;
-  height: auto;
-  max-height: 100%;
-  padding: 6px 3px;
-  gap: 2px;
-  border-radius: 999px !important;
-  background: rgba(14, 21, 38, 0.84) !important;
-  backdrop-filter: blur(22px);
-  border: 1px solid rgba(255, 255, 255, 0.18) !important;
-  box-shadow: 0 18px 42px rgba(2, 6, 23, 0.72);
-  z-index: 32;
-}
-
-.app-shell[data-ui-style='zen'] .tool-icon-btn {
-  width: 30px;
-  height: 26px;
-  border-radius: 999px;
-}
-
-.app-shell[data-ui-style='zen'] .right-watchlist-shell {
-  position: relative;
-  right: auto;
-  top: auto;
-  bottom: auto;
-  transform: none;
-  height: 100%;
-  z-index: 30;
-}
-
-.app-shell[data-ui-style='zen'] .right-watchlist-shell.collapsed {
-  align-self: center;
-  height: auto;
-  max-height: 100%;
-}
-
-.app-shell[data-ui-style='zen'] .right-watchlist {
-  border-radius: 18px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(14, 21, 38, 0.84);
-  backdrop-filter: blur(22px);
-  box-shadow: 0 20px 50px rgba(2, 6, 23, 0.72);
-}
-
-.app-shell[data-ui-style='zen'] .right-watchlist.collapsed .right-vertical-rail {
-  height: auto;
-  max-height: 100%;
-  background: transparent;
-}
-
-.app-shell[data-ui-style='zen'] .titlebar,
-.app-shell[data-ui-style='zen'] .statusbar {
-  border-radius: 999px;
-  padding-left: 16px;
-  padding-right: 12px;
-}
-
-.app-shell[data-ui-style='zen'] .workspace-nav-btn.active,
-.app-shell[data-ui-style='zen'] .tool-icon-btn.active {
-  background: linear-gradient(135deg, #ec4899 0%, #8b5cf6 100%);
-  color: #ffffff;
-  border-color: transparent;
-  box-shadow: 0 3px 14px rgba(236, 72, 153, 0.42);
-}
-
-.app-shell[data-ui-style='zen'] .titlebar-tab-item.active,
-.app-shell[data-ui-style='zen'] .right-rail-btn.active,
-.app-shell[data-ui-style='zen'] .tf-btn.active {
-  background: linear-gradient(135deg, rgba(236, 72, 153, 0.24), rgba(168, 85, 247, 0.16));
-  border-color: rgba(236, 72, 153, 0.52);
-  color: #fbcfe8;
-}
-
-.app-shell[data-ui-style='zen'] .titlebar-tab-item.active .titlebar-tab-dot {
-  background-color: #f472b6;
-  box-shadow: 0 0 8px #f472b6;
-}
-
-/* Light Mode harmonization for Zen Floating Canvas (Pearl Frosted Glass + Deep Rose Ink) */
-.app-shell[data-ui-style='zen'][data-theme='light'] {
-  --bg-canvas: #f3f4f8;
-  --bg-panel: rgba(255, 255, 255, 0.92);
-  --bg-panel-elevated: rgba(248, 250, 252, 0.97);
-  --bg-hover: rgba(219, 39, 119, 0.08);
-  --bg-glass: rgba(255, 255, 255, 0.88);
-  --bg-glass-strong: rgba(255, 255, 255, 0.96);
-  --border-subtle: rgba(148, 163, 184, 0.28);
-  --border-strong: rgba(219, 39, 119, 0.36);
-  --accent-primary: #db2777;
-  --accent-primary-hover: #be185d;
-  --accent-primary-muted: rgba(219, 39, 119, 0.12);
-  --accent-aura: #7c3aed;
-  --accent-aura-muted: rgba(124, 58, 237, 0.10);
-  background-image:
-    radial-gradient(ellipse 70% 45% at 25% 0%, rgba(236, 72, 153, 0.08) 0%, transparent 70%),
-    radial-gradient(ellipse 55% 40% at 85% 10%, rgba(168, 85, 247, 0.08) 0%, transparent 65%);
-}
-
-.app-shell[data-ui-style='zen'][data-theme='light'] .top-toolbar,
-.app-shell[data-ui-style='zen'][data-theme='light'] .left-toolbar,
-.app-shell[data-ui-style='zen'][data-theme='light'] .right-watchlist {
-  background: rgba(255, 255, 255, 0.92) !important;
-  border-color: rgba(203, 213, 225, 0.85) !important;
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
-}
-
-.app-shell[data-ui-style='zen'][data-theme='light'] .titlebar-tab-item,
-.app-shell[data-ui-style='zen'][data-theme='light'] .titlebar-tab-item.active {
-  color: #000000;
-}
-
-.app-shell[data-ui-style='zen'][data-theme='light'] .titlebar-tab-item.active,
-.app-shell[data-ui-style='zen'][data-theme='light'] .right-rail-btn.active,
-.app-shell[data-ui-style='zen'][data-theme='light'] .tf-btn.active {
-  background: linear-gradient(135deg, rgba(219, 39, 119, 0.14), rgba(139, 92, 246, 0.10));
-  border-color: rgba(219, 39, 119, 0.45);
-}
-
-.app-shell[data-ui-style='zen'][data-theme='light'] .right-rail-btn.active,
-.app-shell[data-ui-style='zen'][data-theme='light'] .tf-btn.active {
-  color: #9d174d;
-}
-
-.app-shell[data-ui-style='zen'][data-theme='light'] .titlebar-tab-item.active .titlebar-tab-dot {
-  background-color: #db2777;
-  box-shadow: 0 0 6px rgba(219, 39, 119, 0.5);
-}
-
-.app-shell[data-ui-style='zen'][data-theme='light'] .watchlist-row .watchlist-item.selected {
-  background: linear-gradient(135deg, rgba(219, 39, 119, 0.10) 0%, #ffffff 100%);
-  border-color: rgba(219, 39, 119, 0.45);
-}
-
-/* ==========================================================================
-   DESIGN 4: STUDIO SIDEBAR — Expanded Labeled Left Tools + Top Tabbed Inspector
-   Notion/Linear-style readable labeled tool drawer & top horizontal dock tabs
-   ========================================================================== */
-.app-shell[data-ui-style='studio'] {
-  --bg-canvas: #02040a;
-  --bg-panel: #080c14;
-  --bg-panel-elevated: #0e1523;
-  --bg-hover: #152036;
-  --bg-glass: rgba(8, 12, 20, 0.92);
-  --bg-glass-strong: rgba(10, 16, 28, 0.97);
-  --border-subtle: rgba(59, 130, 246, 0.22);
-  --border-strong: rgba(59, 130, 246, 0.50);
-  --accent-primary: #3b82f6;
-  --accent-primary-hover: #2563eb;
-  --accent-primary-muted: rgba(59, 130, 246, 0.18);
-  --accent-aura: #38bdf8;
-  --accent-aura-muted: rgba(56, 189, 248, 0.14);
-  --color-bullish: #00e676;
-  --color-bearish: #ff2e63;
-  background-image: radial-gradient(ellipse 60% 35% at 50% 0%, rgba(59, 130, 246, 0.12) 0%, transparent 70%);
-  padding: 3px;
-  gap: 3px;
-}
-
-.app-shell[data-ui-style='studio'] .workspace-body {
-  gap: 3px;
-}
-
-/* Compact Icon-Only Left Drawing Sidebar */
-.app-shell[data-ui-style='studio'] .left-toolbar {
-  width: var(--left-toolbar-width, 40px);
-  align-items: center;
-  padding: 5px 0;
-  gap: 2px;
-  border-radius: 9px;
-}
-
-.app-shell[data-ui-style='studio'] .left-toolbar .tool-btn-wrap {
-  width: auto;
-}
-
-.app-shell[data-ui-style='studio'] .left-toolbar .tool-icon-btn {
-  width: 30px;
-  height: 30px;
-  justify-content: center;
-  padding: 0;
-  border-radius: 6px;
-}
-
-.app-shell[data-ui-style='studio'] .left-toolbar .tool-icon-btn > svg {
-  width: 17px;
-  height: 17px;
-  flex-shrink: 0;
-}
-
-.app-shell[data-ui-style='studio'] .left-toolbar .tool-corner-arrow svg {
-  width: 5px;
-  height: 5px;
-}
-
-.app-shell[data-ui-style='studio'] .left-toolbar .tool-sep {
-  width: 24px;
-  margin: 3px 0;
-}
-
-.app-shell[data-ui-style='studio'] .left-toolbar .drawing-flyout-menu {
-  left: calc(100% + 6px);
-}
-
-/* Convert Right Vertical Rail into a TOP HORIZONTAL TAB STRIP inside the Inspector */
-.app-shell[data-ui-style='studio'] .right-watchlist:not(.collapsed) {
-  flex-direction: column-reverse;
-  border-radius: 10px;
-}
-
-.app-shell[data-ui-style='studio'] .right-watchlist:not(.collapsed) .right-vertical-rail {
-  flex-direction: row;
-  width: 100%;
-  height: 36px;
-  padding: 3px 6px;
-  gap: 4px;
-  border-left: none;
-  border-bottom: 1px solid var(--border-subtle);
-  justify-content: space-between;
-  overflow-y: hidden;
-  overflow-x: auto;
-}
-
-.app-shell[data-ui-style='studio'] .right-watchlist:not(.collapsed) .right-rail-btn {
-  flex: 1;
-  min-width: 34px;
-  min-height: 30px;
-  height: 30px;
-  padding: 0 4px;
-  border-radius: 7px;
-}
-
-.app-shell[data-ui-style='studio'] .right-watchlist:not(.collapsed) .right-rail-btn .right-rail-label {
-  display: none;
-}
-
-.app-shell[data-ui-style='studio'] .titlebar,
-.app-shell[data-ui-style='studio'] .top-toolbar,
-.app-shell[data-ui-style='studio'] .chart-workspace,
-.app-shell[data-ui-style='studio'] .statusbar {
-  border-radius: 10px;
-  background-image: none;
-}
-
-.app-shell[data-ui-style='studio'] .workspace-nav-btn.active {
-  background: #2962ff;
-  color: #ffffff;
-  font-weight: var(--font-weight-ui);
-  box-shadow: 0 0 14px rgba(41, 98, 255, 0.42);
-}
-
-.app-shell[data-ui-style='studio'] .titlebar-tab-item.active,
-.app-shell[data-ui-style='studio'] .tool-icon-btn.active,
-.app-shell[data-ui-style='studio'] .right-rail-btn.active,
-.app-shell[data-ui-style='studio'] .tf-btn.active {
-  background: rgba(59, 130, 246, 0.18);
-  border-color: #3b82f6;
-  color: #60a5fa;
-  box-shadow: none;
-}
-
-.app-shell[data-ui-style='studio'] .titlebar-tab-item.active .titlebar-tab-dot {
-  background-color: #3b82f6;
-  box-shadow: 0 0 8px #3b82f6;
-}
-
-.app-shell[data-ui-style='studio'] .watchlist-row .watchlist-item.selected {
-  background: rgba(59, 130, 246, 0.14);
-  border-color: #3b82f6;
-}
-
-/* Light Mode harmonization for Studio Sidebar (Crisp Alabaster + Electric Blue Ink) */
-.app-shell[data-ui-style='studio'][data-theme='light'] {
-  --bg-canvas: #f1f5f9;
-  --bg-panel: #ffffff;
-  --bg-panel-elevated: #f8fafc;
-  --bg-hover: #e2e8f0;
-  --bg-glass: rgba(255, 255, 255, 0.92);
-  --bg-glass-strong: rgba(255, 255, 255, 0.98);
-  --border-subtle: rgba(37, 99, 235, 0.18);
-  --border-strong: rgba(37, 99, 235, 0.42);
-  --accent-primary: #2563eb;
-  --accent-primary-hover: #1d4ed8;
-  --accent-primary-muted: rgba(37, 99, 235, 0.14);
-  --accent-aura: #0284c7;
-  --accent-aura-muted: rgba(2, 132, 199, 0.12);
-  --color-bullish: #059669;
-  --color-bearish: #e11d48;
-  background-image: none;
-}
-
-.app-shell[data-ui-style='studio'][data-theme='light'] .workspace-nav-btn.active {
-  background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%);
-  color: #ffffff;
-  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.28);
-}
-
-.app-shell[data-ui-style='studio'][data-theme='light'] .titlebar-tab-item,
-.app-shell[data-ui-style='studio'][data-theme='light'] .titlebar-tab-item.active {
-  color: #000000;
-}
-
-.app-shell[data-ui-style='studio'][data-theme='light'] .titlebar-tab-item.active,
-.app-shell[data-ui-style='studio'][data-theme='light'] .tool-icon-btn.active,
-.app-shell[data-ui-style='studio'][data-theme='light'] .right-rail-btn.active,
-.app-shell[data-ui-style='studio'][data-theme='light'] .tf-btn.active {
-  background: rgba(37, 99, 235, 0.12);
-  border-color: #2563eb;
-}
-
-.app-shell[data-ui-style='studio'][data-theme='light'] .tool-icon-btn.active,
-.app-shell[data-ui-style='studio'][data-theme='light'] .right-rail-btn.active,
-.app-shell[data-ui-style='studio'][data-theme='light'] .tf-btn.active {
-  color: #1d4ed8;
-}
-
-.app-shell[data-ui-style='studio'][data-theme='light'] .titlebar-tab-item.active .titlebar-tab-dot {
-  background-color: #2563eb;
-  box-shadow: 0 0 6px rgba(37, 99, 235, 0.55);
-}
-
-.app-shell[data-ui-style='studio'][data-theme='light'] .watchlist-row .watchlist-item.selected {
-  background: rgba(37, 99, 235, 0.10);
-  border-color: #2563eb;
-}
-
-/* ==========================================================================
-   DESIGN 5: COMMAND DECK COCKPIT — Zero Sidebars + Left Watch-Matrix +
-   Floating Bottom Glass Drawing Pill + Capsule Spotlight Header
-   ========================================================================== */
-.app-shell[data-ui-style='command'] {
-  --bg-canvas: #060911;
-  --bg-panel: rgba(11, 17, 32, 0.92);
-  --bg-panel-elevated: #111b33;
-  --bg-hover: rgba(56, 189, 248, 0.14);
-  --bg-glass: rgba(10, 16, 30, 0.86);
-  --bg-glass-strong: rgba(13, 21, 39, 0.96);
-  --border-subtle: rgba(56, 189, 248, 0.20);
-  --border-strong: rgba(41, 98, 255, 0.50);
-  --accent-primary: #2962ff;
-  --accent-primary-hover: #1e53e5;
-  --accent-primary-muted: rgba(41, 98, 255, 0.20);
-  --accent-aura: #38bdf8;
-  --accent-aura-muted: rgba(56, 189, 248, 0.16);
-  --color-bullish: #10b981;
-  --color-bearish: #f23645;
-  padding: 6px;
-  gap: 6px;
-  background-image:
-    radial-gradient(ellipse 65% 38% at 50% 0%, rgba(41, 98, 255, 0.18) 0%, transparent 70%),
-    radial-gradient(ellipse 45% 32% at 88% 12%, rgba(56, 189, 248, 0.10) 0%, transparent 65%);
-}
-
-.app-shell[data-ui-style='command'] .titlebar {
-  border-radius: 14px;
-  background: linear-gradient(180deg, rgba(16, 24, 46, 0.95) 0%, rgba(9, 14, 27, 0.96) 100%);
-  border: 1px solid rgba(56, 189, 248, 0.22);
-  box-shadow: 0 6px 20px rgba(2, 6, 23, 0.45);
-}
-
-/* Detached Floating Command Capsule Header */
-.app-shell[data-ui-style='command'] .top-toolbar {
-  border-radius: 999px;
-  margin: 0 6px;
-  padding: 0 14px;
-  background: linear-gradient(180deg, rgba(15, 23, 44, 0.94) 0%, rgba(10, 15, 30, 0.96) 100%);
-  border: 1px solid rgba(56, 189, 248, 0.26);
-  box-shadow: 0 10px 28px rgba(2, 6, 23, 0.55), 0 0 22px rgba(41, 98, 255, 0.14);
-}
-
-.app-shell[data-ui-style='command'] .symbol-search-btn {
-  min-width: 170px;
-  border-radius: 999px;
-  border: 1px solid rgba(56, 189, 248, 0.30);
-  background: rgba(15, 25, 48, 0.85);
-}
-
-/* Workspace: Left Watch-Matrix Rail + Hero Chart + Bottom Floating Drawing Pill */
-.app-shell[data-ui-style='command'] .workspace-body {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr) 48px;
-  grid-template-areas:
-    'dock chart'
-    'dock tools';
-  gap: 6px;
-  min-height: 0;
-  overflow: visible;
-}
-
-.app-shell[data-ui-style='command'] .right-watchlist-shell {
-  grid-area: dock;
-  flex-direction: row-reverse;
-  height: 100%;
-  min-height: 0;
-}
-
-/* Eliminate right vertical edge bar: turn inspector tabs into sleek top pill strip */
-.app-shell[data-ui-style='command'] .right-watchlist:not(.collapsed) {
-  flex-direction: column-reverse;
-  border-radius: 16px;
-  border: 1px solid rgba(56, 189, 248, 0.22);
-  background: rgba(11, 17, 32, 0.92);
-  box-shadow: 0 14px 36px rgba(2, 6, 23, 0.55);
-}
-
-.app-shell[data-ui-style='command'] .right-watchlist:not(.collapsed) .right-dock-content {
-  width: 100%;
-  height: auto;
-  flex: 1;
-  min-height: 0;
-}
-
-.app-shell[data-ui-style='command'] .right-watchlist:not(.collapsed) .right-vertical-rail {
-  flex-direction: row;
-  width: 100%;
-  height: 38px;
-  padding: 4px 6px;
-  gap: 4px;
-  border-left: none;
-  border-right: none;
-  border-bottom: 1px solid rgba(56, 189, 248, 0.16);
-  justify-content: space-between;
-  overflow-x: auto;
-  overflow-y: hidden;
-}
-
-.app-shell[data-ui-style='command'] .right-watchlist:not(.collapsed) .right-rail-btn {
-  flex: 1;
-  min-width: 30px;
-  min-height: 28px;
-  height: 28px;
-  border-radius: 999px;
-}
-
-.app-shell[data-ui-style='command'] .right-watchlist:not(.collapsed) .right-rail-btn .right-rail-label {
-  display: none;
-}
-
-.app-shell[data-ui-style='command'] .watchlist-row {
-  margin: 4px 6px;
-}
-
-.app-shell[data-ui-style='command'] .watchlist-row .watchlist-item {
-  border-radius: 10px;
-  border: 1px solid rgba(56, 189, 248, 0.12);
-  background: rgba(16, 26, 48, 0.62);
-}
-
-.app-shell[data-ui-style='command'] .chart-workspace {
-  grid-area: chart;
-  border-radius: 16px;
-  border: 1px solid rgba(56, 189, 248, 0.20);
-  box-shadow: inset 0 1px 0 rgba(56, 189, 248, 0.08);
-}
-
-/* Floating Centered Bottom Glass Drawing Capsule (No Left Vertical Toolbar) */
-.app-shell[data-ui-style='command'] .left-toolbar {
-  grid-area: tools;
-  flex-direction: row;
-  justify-self: center;
-  align-self: center;
-  width: fit-content;
-  max-width: calc(100% - 16px);
-  height: 44px;
-  padding: 0 12px;
-  gap: 4px;
-  border-radius: 999px;
-  background: rgba(12, 19, 36, 0.92);
-  backdrop-filter: blur(22px);
-  border: 1px solid rgba(56, 189, 248, 0.30);
-  box-shadow: 0 12px 30px rgba(2, 6, 23, 0.70), 0 0 22px rgba(41, 98, 255, 0.18);
-  overflow: visible;
-  z-index: 65;
-}
-
-.app-shell[data-ui-style='command'] .left-toolbar .tool-icon-btn {
-  width: 34px;
-  height: 34px;
-  border-radius: 999px;
-}
-
-.app-shell[data-ui-style='command'] .left-toolbar .tool-sep {
-  width: 1px;
-  height: 20px;
-  margin: 0 4px;
-}
-
-.app-shell[data-ui-style='command'] .left-toolbar .drawing-flyout-menu {
-  left: 0;
-  top: auto !important;
-  bottom: calc(100% + 10px) !important;
-}
-
-.app-shell[data-ui-style='command'] .left-toolbar .tool-btn-wrap:nth-last-child(-n+4) .drawing-flyout-menu {
-  left: auto;
-  right: 0;
-}
-
-.app-shell[data-ui-style='command'] .statusbar {
-  border-radius: 999px;
-  padding: 0 14px;
-  border: 1px solid rgba(56, 189, 248, 0.18);
-}
-
-.app-shell[data-ui-style='command'] .workspace-nav-btn.active {
-  background: linear-gradient(135deg, #2962ff 0%, #0284c7 100%);
-  color: #ffffff;
-  font-weight: var(--font-weight-ui);
-  box-shadow: 0 0 14px rgba(41, 98, 255, 0.48);
-}
-
-.app-shell[data-ui-style='command'] .titlebar-tab-item.active,
-.app-shell[data-ui-style='command'] .tool-icon-btn.active,
-.app-shell[data-ui-style='command'] .right-rail-btn.active,
-.app-shell[data-ui-style='command'] .tf-btn.active {
-  background: linear-gradient(135deg, rgba(41, 98, 255, 0.28) 0%, rgba(56, 189, 248, 0.20) 100%);
-  border-color: #38bdf8;
-  color: #7dd3fc;
-}
-
-.app-shell[data-ui-style='command'] .watchlist-row .watchlist-item.selected {
-  background: rgba(41, 98, 255, 0.18);
-  border-color: #38bdf8;
-}
-
-.app-shell[data-ui-style='command'][data-theme='light'] {
-  --bg-canvas: #edf3fb;
-  --bg-panel: #ffffff;
-  --bg-panel-elevated: #f8fbff;
-  --bg-hover: #e2ecf9;
-  --bg-glass: rgba(255, 255, 255, 0.92);
-  --bg-glass-strong: rgba(255, 255, 255, 0.98);
-  --border-subtle: rgba(41, 98, 255, 0.18);
-  --border-strong: rgba(41, 98, 255, 0.45);
-  background-image:
-    radial-gradient(ellipse 65% 38% at 50% 0%, rgba(41, 98, 255, 0.08) 0%, transparent 70%);
-}
-
-.app-shell[data-ui-style='command'][data-theme='light'] .titlebar,
-.app-shell[data-ui-style='command'][data-theme='light'] .top-toolbar,
-.app-shell[data-ui-style='command'][data-theme='light'] .left-toolbar,
-.app-shell[data-ui-style='command'][data-theme='light'] .right-watchlist,
-.app-shell[data-ui-style='command'][data-theme='light'] .statusbar,
-.app-shell[data-ui-style='command'][data-theme='light'] .chart-workspace {
-  background: rgba(255, 255, 255, 0.96);
-  border-color: rgba(41, 98, 255, 0.22);
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.07);
-}
-
-.app-shell[data-ui-style='command'][data-theme='light'] .titlebar .header-brand-name,
-.app-shell[data-ui-style='command'][data-theme='light'] .titlebar-logo-menu-btn,
-.app-shell[data-ui-style='command'][data-theme='light'] .titlebar-logo-menu-btn .header-brand-name {
-  color: #0f172a;
-}
-
-.app-shell[data-ui-style='command'][data-theme='light'] .titlebar-tab-item,
-.app-shell[data-ui-style='command'][data-theme='light'] .titlebar-tab-item.active {
-  color: #000000;
-}
-
-.app-shell[data-ui-style='command'][data-theme='light'] .titlebar-tab-item.active {
-  background: linear-gradient(135deg, rgba(41, 98, 255, 0.14) 0%, rgba(56, 189, 248, 0.12) 100%);
-  border-color: #2563eb;
-}
-
-.app-shell[data-ui-style='command'][data-theme='light'] .tool-icon-btn.active,
-.app-shell[data-ui-style='command'][data-theme='light'] .right-rail-btn.active,
-.app-shell[data-ui-style='command'][data-theme='light'] .tf-btn.active {
-  background: linear-gradient(135deg, rgba(41, 98, 255, 0.14) 0%, rgba(56, 189, 248, 0.12) 100%);
-  border-color: #2563eb;
-  color: #1d4ed8;
-}
-
-.app-shell[data-ui-style='command'][data-theme='light'] .symbol-search-btn,
-.app-shell[data-ui-style='command'][data-theme='light'] .watchlist-row .watchlist-item {
-  background: #f8fbff;
-  border-color: #dbeafe;
-}
-
-/* ==========================================================================
    DESIGN 6: SPATIAL BENTO MATRIX OS — Asymmetric Financial OS Cards +
    Hero Chart Left + Right Terminal Hub + Bottom Glass Rounded-Rect Dock
    ========================================================================== */
 .app-shell[data-ui-style='bento'] {
-  --bg-canvas: #090c14;
-  --bg-panel: #0d121f;
-  --bg-panel-elevated: #131b2e;
-  --bg-hover: #1b2540;
-  --bg-glass: rgba(13, 18, 31, 0.92);
-  --bg-glass-strong: rgba(17, 24, 41, 0.97);
-  --border-subtle: #1e293b;
-  --border-strong: rgba(41, 98, 255, 0.50);
+  --bg-canvas: #0d1017;
+  --bg-panel: #131722;
+  --bg-panel-elevated: #1e222d;
+  --bg-hover: #2a2e39;
+  --bg-glass: rgba(19, 23, 34, 0.88);
+  --bg-glass-strong: rgba(19, 23, 34, 0.95);
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(41, 98, 255, 0.42);
   --accent-primary: #2962ff;
-  --accent-primary-hover: #1d4ed8;
-  --accent-primary-muted: rgba(41, 98, 255, 0.20);
-  --accent-aura: #06b6d4;
-  --accent-aura-muted: rgba(6, 182, 212, 0.16);
-  --color-bullish: #10b981;
+  --accent-primary-hover: #1e53e5;
+  --accent-primary-muted: rgba(41, 98, 255, 0.16);
+  --accent-aura: #38bdf8;
+  --accent-aura-muted: rgba(56, 189, 248, 0.14);
+  --color-bullish: #089981;
   --color-bearish: #f23645;
-  padding: 8px;
-  gap: 8px;
-  background-image:
-    radial-gradient(ellipse 55% 32% at 22% 0%, rgba(41, 98, 255, 0.12) 0%, transparent 70%),
-    radial-gradient(ellipse 45% 28% at 80% 100%, rgba(6, 182, 212, 0.09) 0%, transparent 65%);
+  padding: 0;
+  gap: 0;
+  background-image: none;
 }
 
-.app-shell[data-ui-style='bento'] .titlebar,
-.app-shell[data-ui-style='bento'] .top-toolbar,
+.app-shell[data-ui-style='bento'] .titlebar {
+  border-radius: 0;
+  background: var(--bg-panel);
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.app-shell[data-ui-style='bento'] .top-toolbar {
+  border-radius: 0;
+  background: var(--bg-panel);
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
 .app-shell[data-ui-style='bento'] .statusbar {
-  border-radius: 14px;
-  background: #0d121f;
-  border: 1px solid #1e293b;
+  border-radius: 0;
+  background: var(--bg-panel);
+  border: none;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .app-shell[data-ui-style='bento'] .symbol-search-btn {
   min-width: 190px;
-  border-radius: 10px;
+  border-radius: 8px;
   border: 1px solid rgba(41, 98, 255, 0.36);
   background: #131b2e;
 }
 
-/* Bento Grid: Hero Chart on Left/Center + Bottom Glass Pill Dock + Right Terminal Hub */
+/* Bento Grid: Hero Chart on Left/Center + Bottom Edge-to-Edge Tool Bar + Right Terminal Hub */
 .app-shell[data-ui-style='bento'] .workspace-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: minmax(0, 1fr) 48px;
+  grid-template-rows: minmax(0, 1fr) 40px;
   grid-template-areas:
     'chart dock'
     'tools dock';
-  gap: 8px;
+  gap: 0;
   min-height: 0;
   overflow: visible;
 }
 
-.app-shell[data-ui-style='bento'] .chart-workspace {
+.app-shell[data-ui-style='bento'] .workspace-center-column {
   grid-area: chart;
-  border-radius: 16px;
-  background: #0d121f;
-  border: 1px solid #1e293b;
-  box-shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
-/* Figma / macOS Dock Style Floating Drawing Bar centered below Bento Chart */
+.app-shell[data-ui-style='bento'] .chart-workspace {
+  border-radius: 0;
+  background: var(--bg-panel);
+  border: none;
+  box-shadow: none;
+}
+
+/* Edge-to-Edge Docked Drawing Bar below Bento Chart */
 .app-shell[data-ui-style='bento'] .left-toolbar {
   grid-area: tools;
   flex-direction: row;
-  justify-self: center;
-  align-self: center;
-  width: fit-content;
-  max-width: calc(100% - 16px);
-  height: 44px;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  max-width: 100%;
+  height: 40px;
   padding: 0 10px;
-  gap: 4px;
-  border-radius: 14px;
-  background: rgba(13, 18, 31, 0.94);
-  backdrop-filter: blur(18px);
-  border: 1px solid rgba(41, 98, 255, 0.36);
-  box-shadow: 0 12px 30px rgba(2, 6, 23, 0.65), 0 0 20px rgba(41, 98, 255, 0.15);
+  gap: 2px;
+  border-radius: 0;
+  background: var(--bg-panel);
+  backdrop-filter: none;
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  box-shadow: none;
   overflow: visible;
   z-index: 65;
 }
@@ -2048,7 +1446,7 @@ body,
 .app-shell[data-ui-style='bento'] .left-toolbar .tool-icon-btn {
   width: 34px;
   height: 34px;
-  border-radius: 10px;
+  border-radius: 7px;
 }
 
 .app-shell[data-ui-style='bento'] .left-toolbar .tool-sep {
@@ -2060,7 +1458,7 @@ body,
 .app-shell[data-ui-style='bento'] .left-toolbar .drawing-flyout-menu {
   left: 0;
   top: auto !important;
-  bottom: calc(100% + 10px) !important;
+  bottom: calc(100% + 4px) !important;
 }
 
 .app-shell[data-ui-style='bento'] .left-toolbar .tool-btn-wrap:nth-last-child(-n+4) .drawing-flyout-menu {
@@ -2068,7 +1466,7 @@ body,
   right: 0;
 }
 
-/* Right Bento Hub: Top segmented nav rail + crisp separated Bento cards */
+/* Right Bento Hub: Top segmented nav rail + crisp edge-to-edge dock */
 .app-shell[data-ui-style='bento'] .right-watchlist-shell {
   grid-area: dock;
   height: 100%;
@@ -2077,10 +1475,11 @@ body,
 
 .app-shell[data-ui-style='bento'] .right-watchlist:not(.collapsed) {
   flex-direction: column-reverse;
-  border-radius: 16px;
-  background: #0d121f;
-  border: 1px solid #1e293b;
-  box-shadow: 0 14px 36px rgba(2, 6, 23, 0.45);
+  border-radius: 0;
+  background: var(--bg-panel);
+  border: none;
+  border-left: 1px solid var(--border-subtle);
+  box-shadow: none;
 }
 
 .app-shell[data-ui-style='bento'] .right-watchlist:not(.collapsed) .right-dock-content {
@@ -2094,10 +1493,10 @@ body,
   flex-direction: row;
   width: 100%;
   height: 38px;
-  padding: 4px 6px;
-  gap: 4px;
+  padding: 0 4px;
+  gap: 2px;
   border-left: none;
-  border-bottom: 1px solid #1e293b;
+  border-bottom: 1px solid var(--border-subtle);
   justify-content: space-between;
   overflow-x: auto;
   overflow-y: hidden;
@@ -2108,7 +1507,7 @@ body,
   min-width: 30px;
   min-height: 28px;
   height: 28px;
-  border-radius: 9px;
+  border-radius: 6px;
 }
 
 .app-shell[data-ui-style='bento'] .right-watchlist:not(.collapsed) .right-rail-btn .right-rail-label {
@@ -2116,26 +1515,28 @@ body,
 }
 
 .app-shell[data-ui-style='bento'] .watchlist-row {
-  margin: 5px 8px;
+  margin: 0;
 }
 
 .app-shell[data-ui-style='bento'] .watchlist-row .watchlist-item {
-  border-radius: 10px;
-  background: #131b2e;
-  border: 1px solid #1e293b;
+  border-radius: 4px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .app-shell[data-ui-style='bento'] .paper-trading-bottom-panel,
 .app-shell[data-ui-style='bento'] .paper-bottom-collapsed-strip {
-  border-radius: 14px;
-  border: 1px solid #1e293b;
+  border-radius: 0;
+  border: none;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .app-shell[data-ui-style='bento'] .workspace-nav-btn.active {
   background: #2962ff;
   color: #ffffff;
-  font-weight: var(--font-weight-ui);
-  box-shadow: 0 4px 14px rgba(41, 98, 255, 0.40);
+  font-weight: 500;
+  box-shadow: none;
 }
 
 .app-shell[data-ui-style='bento'] .titlebar-tab-item.active,
@@ -2199,9 +1600,10 @@ body,
   color: #1d4ed8;
 }
 
-/* Embedded Options & Scanner Workspaces override grid templates (cockpit/command/bento) so they span 100% height & width */
+/* Embedded Options & Scanner Workspaces override grid templates (bento) so they span 100% height & width */
 .app-shell[data-ui-style] .workspace-body.workspace-body-options,
-.app-shell[data-ui-style] .workspace-body.workspace-body-scanner {
+.app-shell[data-ui-style] .workspace-body.workspace-body-scanner,
+.app-shell[data-ui-style] .workspace-body.workspace-body-journal {
   display: flex !important;
   flex-direction: column !important;
   flex: 1 1 0% !important;
@@ -2219,10 +1621,197 @@ body,
   min-height: 0;
 }
 
-/* Unified Font & Weight Across All UI Styles (Aura, Cockpit, Zen, Studio, Bento) */
+/* Unified Font & Weight Across All UI Styles (Aura Bento, Bento Matrix OS) */
 .app-shell,
 .app-shell[data-ui-style],
-.app-shell[data-ui-style] *:not(svg):not(path):not([data-custom-drawing-font="true"]) {
+.app-shell[data-ui-style] button,
+.app-shell[data-ui-style] input,
+.app-shell[data-ui-style] select,
+.app-shell[data-ui-style] textarea {
   font-family: var(--font-ui);
   font-weight: var(--font-weight-ui);
+}
+
+/* Zen / Focus Mode — Clean Full-Screen Chart */
+.app-shell.zen-mode .left-toolbar,
+.app-shell.zen-mode .right-watchlist-shell,
+.app-shell.zen-mode .bottom-trading-strip,
+.app-shell.zen-mode .paper-trading-bottom-panel,
+.app-shell.zen-mode .statusbar {
+  display: none !important;
+}
+
+.zen-mode-exit-pill {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 1200;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-glass-strong);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--text-bright);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--shadow-hud);
+  opacity: 0.72;
+  transition: opacity 0.16s ease, border-color 0.16s ease;
+}
+
+.zen-mode-exit-pill:hover {
+  opacity: 1;
+  border-color: var(--accent-primary);
+}
+
+/* Quick Command Palette (Ctrl+K) */
+.command-palette-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2200;
+  background: rgba(5, 8, 15, 0.56);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 11vh;
+}
+
+.command-palette-card {
+  width: min(560px, calc(100vw - 32px));
+  background: var(--bg-panel-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-aura);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.command-palette-input-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.command-palette-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--text-bright);
+  font-size: 13.5px;
+  font-family: var(--font-ui);
+}
+
+.command-palette-input::placeholder {
+  color: var(--text-muted);
+}
+
+.command-palette-close-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.command-palette-close-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-bright);
+}
+
+.command-palette-list {
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.command-palette-empty {
+  padding: 20px 12px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.command-palette-item {
+  width: 100%;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+.command-palette-item:hover,
+.command-palette-item.active {
+  background: var(--bg-hover);
+  color: var(--text-bright);
+}
+
+.command-palette-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.command-palette-item-icon {
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.command-palette-item.active .command-palette-item-icon {
+  color: var(--accent-primary);
+}
+
+.command-palette-item-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.command-palette-item-group {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.command-palette-item-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }

@@ -16,7 +16,7 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import type { CanonicalCandle, CrosshairLegendData } from '../types/market';
-import { computeOhlcLegendFromCandle, transformCanonicalCandles } from './data-transformer';
+import { computeOhlcLegendFromCandle, extractValidSortedCandles } from './data-transformer';
 
 export interface LineSeriesBuildResult {
   points: LineData<UTCTimestamp>[];
@@ -25,17 +25,24 @@ export interface LineSeriesBuildResult {
   rejectedCount: number;
 }
 
-export function buildLineSeriesData(rawCandles: readonly unknown[]): LineSeriesBuildResult {
-  const { validCandles, rejectedCount } = transformCanonicalCandles(rawCandles);
-  const points: LineData<UTCTimestamp>[] = [];
+export function buildLineSeriesData(
+  rawCandles: readonly unknown[],
+  options?: { alreadyValidated?: boolean },
+): LineSeriesBuildResult {
+  const { validCandles, rejectedCount } = extractValidSortedCandles(
+    rawCandles,
+    options?.alreadyValidated,
+  );
+  const points = new Array<LineData<UTCTimestamp>>(validCandles.length);
   const legendsByTimeSec = new Map<number, CrosshairLegendData>();
 
-  for (const candle of validCandles) {
+  for (let i = 0; i < validCandles.length; i++) {
+    const candle = validCandles[i];
     const timeSec = Math.floor(candle.openTimeMs / 1000) as UTCTimestamp;
-    points.push({
+    points[i] = {
       time: timeSec,
       value: candle.close,
-    });
+    };
     legendsByTimeSec.set(timeSec, computeOhlcLegendFromCandle(candle));
   }
 

@@ -65,6 +65,7 @@ export const LeftDrawingBar: React.FC = () => {
   const [deleteMenuOpen, setDeleteMenuOpen] = useState(false);
 
   // Active tool selections per group
+  const [lastCursorTool, setLastCursorTool] = useState<DrawingToolId>('crosshair');
   const [lastLineTool, setLastLineTool] = useState<DrawingToolId>('trendline');
   const [lastPosTool, setLastPosTool] = useState<DrawingToolId>('longPosition');
   const [lastShapeTool, setLastShapeTool] = useState<DrawingToolId>('rectangle');
@@ -160,12 +161,22 @@ export const LeftDrawingBar: React.FC = () => {
     };
   }, []);
 
+  const selectedDrawingObj = useMemo(
+    () => (selectedDrawingId ? drawings.find((d) => d.id === selectedDrawingId) ?? null : null),
+    [drawings, selectedDrawingId],
+  );
+  const isSelectedDrawingLocked = Boolean(drawingsLocked || selectedDrawingObj?.locked);
+
   // 1. Crosshairs
   const crosshairTools: DrawingToolItemMeta[] = [
     { id: 'crosshair', label: 'Crosshair', Icon: CrosshairToolIcon },
     { id: 'cursor', label: 'Dot / Arrow (Hide Crosshair)', Icon: CursorToolIcon },
   ];
   const isCrosshairActive = activeDrawingTool === 'crosshair' || activeDrawingTool === 'cursor';
+  const currentCursorTool =
+    crosshairTools.find((t) => t.id === (isCrosshairActive ? activeDrawingTool : lastCursorTool)) ??
+    crosshairTools[0];
+  const ActiveCursorIcon = currentCursorTool.Icon;
 
   // 2. Lines
   const lineTools: DrawingToolItemMeta[] = [
@@ -202,7 +213,10 @@ export const LeftDrawingBar: React.FC = () => {
     { id: 'dateRange', label: 'Date Range', Icon: DateRangeToolIcon },
     { id: 'path', label: 'Path', Icon: PathToolIcon },
   ];
-  const isPosActive = posTools.some((t) => t.id === activeDrawingTool);
+  const isPosActive =
+    !isShapeActive &&
+    activeDrawingTool !== 'measure' &&
+    posTools.some((t) => t.id === activeDrawingTool);
   const currentPosTool = posTools.find((t) => t.id === (isPosActive ? activeDrawingTool : lastPosTool)) ?? posTools[0];
   const ActivePosIcon = currentPosTool.Icon;
 
@@ -265,43 +279,46 @@ export const LeftDrawingBar: React.FC = () => {
       aria-label="Drawing Tools Toolbar"
     >
       {/* 1. Pointer / Crosshair */}
-      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+      <div className={`tool-btn-wrap has-submenu ${crosshairMenuOpen ? 'menu-open' : ''}`}>
         <button
           type="button"
           className={`tool-icon-btn ${isCrosshairActive ? 'active' : ''}`}
           data-testid="drawing-tool-crosshair"
-          title="Crosshair"
-          aria-label="Crosshair"
-          onClick={() => setActiveDrawingTool('crosshair')}
+          title={currentCursorTool.label}
+          aria-label={currentCursorTool.label}
+          onClick={() => setActiveDrawingTool(currentCursorTool.id)}
         >
-          <CrosshairToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
-          <span
-            className="tool-corner-arrow"
-            onClick={(e) => {
-              e.stopPropagation();
-              setCrosshairMenuOpen((v) => !v);
-              setLinesMenuOpen(false);
-              setShapesMenuOpen(false);
-              setPosMenuOpen(false);
-              setBrushTextMenuOpen(false);
-            }}
-          >
-            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
-              <path d="M0 0 L4 2 L0 4 Z" />
-            </svg>
-          </span>
+          <ActiveCursorIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
+        </button>
+        <button
+          type="button"
+          className={`tool-corner-arrow ${crosshairMenuOpen ? 'open' : ''}`}
+          data-testid="drawing-tool-crosshair-trigger"
+          title="More cursor tools"
+          aria-label="More cursor tools"
+          aria-expanded={crosshairMenuOpen}
+          onClick={(e) => {
+            e.stopPropagation();
+            const next = !crosshairMenuOpen;
+            closeAllMenus();
+            setCrosshairMenuOpen(next);
+          }}
+        >
+          <svg width="8" height="8" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+            <path d="M3.2 2 L6.8 5 L3.2 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
         </button>
 
         {crosshairMenuOpen && (
           <div className="drawing-flyout-menu" data-testid="drawing-crosshair-menu">
             <div className="popover-section-title">Cursors</div>
-            {renderFlyoutList(crosshairTools, () => {}, 'drawing-cursor-option')}
+            {renderFlyoutList(crosshairTools, (id) => setLastCursorTool(id), 'drawing-cursor-option')}
           </div>
         )}
       </div>
 
       {/* 2. Trend Lines Group */}
-      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+      <div className={`tool-btn-wrap has-submenu ${linesMenuOpen ? 'menu-open' : ''}`}>
         <button
           type="button"
           className={`tool-icon-btn ${isLineActive ? 'active' : ''}`}
@@ -311,22 +328,24 @@ export const LeftDrawingBar: React.FC = () => {
           onClick={() => setActiveDrawingTool(currentLineTool.id)}
         >
           <ActiveLineIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
-          <span
-            className="tool-corner-arrow tool-sub-caret"
-            data-testid="drawing-tool-lines-trigger"
-            onClick={(e) => {
-              e.stopPropagation();
-              setLinesMenuOpen((v) => !v);
-              setCrosshairMenuOpen(false);
-              setShapesMenuOpen(false);
-              setPosMenuOpen(false);
-              setBrushTextMenuOpen(false);
-            }}
-          >
-            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
-              <path d="M0 0 L4 2 L0 4 Z" />
-            </svg>
-          </span>
+        </button>
+        <button
+          type="button"
+          className={`tool-corner-arrow tool-sub-caret ${linesMenuOpen ? 'open' : ''}`}
+          data-testid="drawing-tool-lines-trigger"
+          title="More trend line tools"
+          aria-label="More trend line tools"
+          aria-expanded={linesMenuOpen}
+          onClick={(e) => {
+            e.stopPropagation();
+            const next = !linesMenuOpen;
+            closeAllMenus();
+            setLinesMenuOpen(next);
+          }}
+        >
+          <svg width="8" height="8" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+            <path d="M3.2 2 L6.8 5 L3.2 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
         </button>
 
         {linesMenuOpen && (
@@ -360,7 +379,7 @@ export const LeftDrawingBar: React.FC = () => {
       </div>
 
       {/* 4. Geometric Shapes (Rectangle / Path) */}
-      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+      <div className={`tool-btn-wrap has-submenu ${shapesMenuOpen ? 'menu-open' : ''}`}>
         <button
           type="button"
           className={`tool-icon-btn ${isShapeActive ? 'active' : ''}`}
@@ -370,21 +389,24 @@ export const LeftDrawingBar: React.FC = () => {
           onClick={() => setActiveDrawingTool(currentShapeTool.id)}
         >
           <ActiveShapeIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
-          <span
-            className="tool-corner-arrow"
-            onClick={(e) => {
-              e.stopPropagation();
-              setShapesMenuOpen((v) => !v);
-              setCrosshairMenuOpen(false);
-              setLinesMenuOpen(false);
-              setPosMenuOpen(false);
-              setBrushTextMenuOpen(false);
-            }}
-          >
-            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
-              <path d="M0 0 L4 2 L0 4 Z" />
-            </svg>
-          </span>
+        </button>
+        <button
+          type="button"
+          className={`tool-corner-arrow ${shapesMenuOpen ? 'open' : ''}`}
+          data-testid="drawing-tool-shapes-trigger"
+          title="More geometric shapes"
+          aria-label="More geometric shapes"
+          aria-expanded={shapesMenuOpen}
+          onClick={(e) => {
+            e.stopPropagation();
+            const next = !shapesMenuOpen;
+            closeAllMenus();
+            setShapesMenuOpen(next);
+          }}
+        >
+          <svg width="8" height="8" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+            <path d="M3.2 2 L6.8 5 L3.2 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
         </button>
 
         {shapesMenuOpen && (
@@ -396,7 +418,7 @@ export const LeftDrawingBar: React.FC = () => {
       </div>
 
       {/* 5. Prediction & Measurement / Trade Position & Volume Profile */}
-      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+      <div className={`tool-btn-wrap has-submenu ${posMenuOpen ? 'menu-open' : ''}`}>
         <button
           type="button"
           className={`tool-icon-btn ${isPosActive ? 'active' : ''}`}
@@ -406,22 +428,24 @@ export const LeftDrawingBar: React.FC = () => {
           onClick={() => setActiveDrawingTool(currentPosTool.id)}
         >
           <ActivePosIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
-          <span
-            className="tool-corner-arrow tool-sub-caret"
-            data-testid="drawing-tool-pos-trigger"
-            onClick={(e) => {
-              e.stopPropagation();
-              setPosMenuOpen((v) => !v);
-              setCrosshairMenuOpen(false);
-              setLinesMenuOpen(false);
-              setShapesMenuOpen(false);
-              setBrushTextMenuOpen(false);
-            }}
-          >
-            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
-              <path d="M0 0 L4 2 L0 4 Z" />
-            </svg>
-          </span>
+        </button>
+        <button
+          type="button"
+          className={`tool-corner-arrow tool-sub-caret ${posMenuOpen ? 'open' : ''}`}
+          data-testid="drawing-tool-pos-trigger"
+          title="More prediction & measurement tools"
+          aria-label="More prediction & measurement tools"
+          aria-expanded={posMenuOpen}
+          onClick={(e) => {
+            e.stopPropagation();
+            const next = !posMenuOpen;
+            closeAllMenus();
+            setPosMenuOpen(next);
+          }}
+        >
+          <svg width="8" height="8" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+            <path d="M3.2 2 L6.8 5 L3.2 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
         </button>
 
         {posMenuOpen && (
@@ -433,7 +457,7 @@ export const LeftDrawingBar: React.FC = () => {
       </div>
 
       {/* 6. Brush */}
-      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+      <div className={`tool-btn-wrap has-submenu ${brushTextMenuOpen ? 'menu-open' : ''}`}>
         <button
           type="button"
           className={`tool-icon-btn ${isBrushTextActive ? 'active' : ''}`}
@@ -443,22 +467,24 @@ export const LeftDrawingBar: React.FC = () => {
           onClick={() => setActiveDrawingTool('brush')}
         >
           <BrushToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
-          <span
-            className="tool-corner-arrow tool-sub-caret"
-            data-testid="drawing-tool-brush-text-trigger"
-            onClick={(e) => {
-              e.stopPropagation();
-              setBrushTextMenuOpen((v) => !v);
-              setCrosshairMenuOpen(false);
-              setLinesMenuOpen(false);
-              setShapesMenuOpen(false);
-              setPosMenuOpen(false);
-            }}
-          >
-            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
-              <path d="M0 0 L4 2 L0 4 Z" />
-            </svg>
-          </span>
+        </button>
+        <button
+          type="button"
+          className={`tool-corner-arrow tool-sub-caret ${brushTextMenuOpen ? 'open' : ''}`}
+          data-testid="drawing-tool-brush-text-trigger"
+          title="More brush & text tools"
+          aria-label="More brush & text tools"
+          aria-expanded={brushTextMenuOpen}
+          onClick={(e) => {
+            e.stopPropagation();
+            const next = !brushTextMenuOpen;
+            closeAllMenus();
+            setBrushTextMenuOpen(next);
+          }}
+        >
+          <svg width="8" height="8" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+            <path d="M3.2 2 L6.8 5 L3.2 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
         </button>
 
         {brushTextMenuOpen && (
@@ -477,7 +503,10 @@ export const LeftDrawingBar: React.FC = () => {
           data-testid="drawing-tool-text"
           title="Text Annotation"
           aria-label="Text Annotation"
-          onClick={() => setActiveDrawingTool('text')}
+          onClick={() => {
+            setActiveSticker(null);
+            setActiveDrawingTool('text');
+          }}
         >
           <TextToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
         </button>
@@ -660,7 +689,7 @@ export const LeftDrawingBar: React.FC = () => {
       <div className="tool-sep" />
 
       {/* 15. Delete / Remove Drawings & Indicators */}
-      <div className="tool-btn-wrap" style={{ position: 'relative' }}>
+      <div className={`tool-btn-wrap has-submenu ${deleteMenuOpen ? 'menu-open' : ''}`}>
         <button
           type="button"
           className={`tool-icon-btn danger ${deleteMenuOpen ? 'active' : ''}`}
@@ -669,40 +698,39 @@ export const LeftDrawingBar: React.FC = () => {
           title="Delete Drawings or Indicators"
           aria-label="Delete Drawings or Indicators"
           onClick={() => {
-            if (selectedDrawingId && !drawingsLocked) {
+            if (selectedDrawingId && !isSelectedDrawingLocked) {
               removeDrawing(selectedDrawingId);
               setSelectedDrawingId(null);
               return;
             }
-            setDeleteMenuOpen((v) => !v);
-            setCrosshairMenuOpen(false);
-            setLinesMenuOpen(false);
-            setShapesMenuOpen(false);
-            setPosMenuOpen(false);
-            setBrushTextMenuOpen(false);
+            const next = !deleteMenuOpen;
+            closeAllMenus();
+            setDeleteMenuOpen(next);
           }}
         >
           <TrashToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
-          <span
-            className="tool-corner-arrow tool-sub-caret"
-            data-testid="drawing-tool-delete-trigger"
-            onClick={(e) => {
-              e.stopPropagation();
-              setDeleteMenuOpen((v) => !v);
-              setCrosshairMenuOpen(false);
-              setLinesMenuOpen(false);
-              setShapesMenuOpen(false);
-              setPosMenuOpen(false);
-              setBrushTextMenuOpen(false);
-            }}
-          >
-            <svg width="4" height="4" viewBox="0 0 4 4" fill="currentColor">
-              <path d="M0 0 L4 2 L0 4 Z" />
-            </svg>
-          </span>
+        </button>
+        <button
+          type="button"
+          className={`tool-corner-arrow tool-sub-caret ${deleteMenuOpen ? 'open' : ''}`}
+          data-testid="drawing-tool-delete-trigger"
+          disabled={!hasDeletableItems}
+          title="Delete options"
+          aria-label="Delete options"
+          aria-expanded={deleteMenuOpen}
+          onClick={(e) => {
+            e.stopPropagation();
+            const next = !deleteMenuOpen;
+            closeAllMenus();
+            setDeleteMenuOpen(next);
+          }}
+        >
+          <svg width="8" height="8" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+            <path d="M3.2 2 L6.8 5 L3.2 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
         </button>
 
-        {selectedDrawingId && !drawingsLocked && (
+        {selectedDrawingId && !isSelectedDrawingLocked && (
           <button
             type="button"
             className="sr-only"
@@ -778,15 +806,25 @@ export const LeftDrawingBar: React.FC = () => {
         )}
       </div>
 
-      {/* Hidden button for backward-compatibility with tests toggleShowFavoriteBar */}
-      <button
-        type="button"
-        data-testid="drawing-toggle-favorites-bar"
-        style={{ display: 'none' }}
-        onClick={toggleShowFavoriteBar}
-        aria-pressed={showFavoriteBar}
-        aria-label="Toggle Favorites"
-      />
+      {/* Visible Favorites Toolbar Toggle so users can always restore it after closing */}
+      <div className="tool-btn-wrap" style={{ marginTop: 'auto', paddingBottom: 4 }}>
+        <button
+          type="button"
+          className={`tool-icon-btn ${showFavoriteBar ? 'active' : ''}`}
+          data-testid="drawing-toggle-favorites-bar"
+          onClick={toggleShowFavoriteBar}
+          aria-pressed={showFavoriteBar}
+          title={showFavoriteBar ? 'Hide Favorites Drawing Bar' : 'Show Favorites Drawing Bar'}
+          aria-label="Toggle Favorites"
+        >
+          <Star
+            size={16}
+            strokeWidth={1.5}
+            fill={showFavoriteBar ? '#F59E0B' : 'none'}
+            color={showFavoriteBar ? '#F59E0B' : 'currentColor'}
+          />
+        </button>
+      </div>
     </aside>
   );
 };

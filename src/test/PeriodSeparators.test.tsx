@@ -423,7 +423,7 @@ describe('Period Separators Engine & Settings', () => {
           close: 3810 + i * 5,
           volume: 1000,
           isComplete: true,
-          source: 'COINDCX',
+          source: 'BINANCE',
           ingestedAt: new Date().toISOString(),
         });
       }
@@ -462,7 +462,7 @@ describe('Period Separators Engine & Settings', () => {
           close: 4098 - i * 2,
           volume: 50,
           isComplete: true,
-          source: 'COINDCX',
+          source: 'BINANCE',
           ingestedAt: new Date().toISOString(),
         });
       }

@@ -7,16 +7,16 @@ import type { CanonicalCandle, Instrument } from '../types/market';
 
 const CATALOG: Instrument[] = [
   {
-    id: 'COINDCX:SPOT:BTCUSDT',
+    id: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerSymbol: 'BTCUSDT',
-    providerPair: 'B-BTC_USDT',
+    providerPair: 'BTCUSDT',
     marginCurrency: null,
     pipSize: 0.01,
     pricePrecision: 2,
@@ -26,16 +26,16 @@ const CATALOG: Instrument[] = [
     lastDiscoveredAt: '2026-11-10T10:00:00Z',
   },
   {
-    id: 'COINDCX:FUTURES:BTCUSDT',
+    id: 'BINANCE:FUTURES:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'BTC / USDT Perpetual Futures',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'FUTURES',
-    providerSymbol: 'B-BTC_USDT',
-    providerPair: 'B-BTC_USDT',
+    providerSymbol: 'BTCUSDT',
+    providerPair: 'BTCUSDT',
     marginCurrency: 'USDT',
     pipSize: 0.1,
     pricePrecision: 2,
@@ -48,9 +48,9 @@ const CATALOG: Instrument[] = [
 
 const INITIAL_SPOT_CANDLES: CanonicalCandle[] = [
   {
-    instrumentId: 'COINDCX:SPOT:BTCUSDT',
+    instrumentId: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
-    provider: 'COINDCX',
+    provider: 'BINANCE',
     productType: 'SPOT',
     timeframe: '1m',
     openTimeMs: 1794318000000,
@@ -60,13 +60,13 @@ const INITIAL_SPOT_CANDLES: CanonicalCandle[] = [
     close: 74020.0,
     volume: 12.5,
     isComplete: true,
-    source: 'COINDCX_SPOT_HISTORICAL',
+    source: 'BINANCE_SPOT_HISTORICAL',
     ingestedAt: '2026-11-10T13:40:00Z',
   },
   {
-    instrumentId: 'COINDCX:SPOT:BTCUSDT',
+    instrumentId: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
-    provider: 'COINDCX',
+    provider: 'BINANCE',
     productType: 'SPOT',
     timeframe: '1m',
     openTimeMs: 1794318060000,
@@ -76,7 +76,7 @@ const INITIAL_SPOT_CANDLES: CanonicalCandle[] = [
     close: 74060.0,
     volume: 4.0,
     isComplete: false,
-    source: 'COINDCX_SPOT_LIVE_WS',
+    source: 'BINANCE_SPOT_LIVE_WS',
     ingestedAt: '2026-11-10T13:41:05Z',
   },
 ];
@@ -112,7 +112,7 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
         errorMessage: null,
       },
       instruments: CATALOG,
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
       indicators: [
         { id: 'volume-test', typeId: 'volume', name: 'Volume', enabled: true, params: {} },
       ],
@@ -165,16 +165,16 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
       },
       candles: {
         get: vi.fn().mockResolvedValue({
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '1m',
           count: INITIAL_SPOT_CANDLES.length,
           candles: INITIAL_SPOT_CANDLES,
           gaps: [],
           coverage: {
-            instrumentId: 'COINDCX:SPOT:BTCUSDT',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
             symbol: 'BTCUSDT',
-            provider: 'COINDCX',
+            provider: 'BINANCE',
             productType: 'SPOT',
             timeframe: '1m',
             isAggregated: false,
@@ -189,10 +189,10 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
       stream: {
         subscribe: vi.fn().mockResolvedValue({
           status: 'SUBSCRIBED',
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '1m',
-          channelName: 'B-BTC_USDT@trades',
+          channelName: 'btcusdt@trade',
           streamState: 'CONNECTED',
         }),
         unsubscribe: vi.fn().mockResolvedValue({ status: 'UNSUBSCRIBED' }),
@@ -222,18 +222,16 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
 
     await waitFor(() => {
       expect(screen.getByTestId('ohlc-close').textContent).toBe('74060.00');
-      expect(screen.getByTestId('live-stream-status').textContent).toContain(
-        'WS Stream: CONNECTED (B-BTC_USDT@trades)',
-      );
+      expect(screen.getByTestId('live-stream-status').textContent).toContain('Binance · LIVE');
     });
 
-    expect(screen.getByTestId('chart-stream-badge').textContent).toBe('LIVE WS');
+    expect(screen.getByTestId('chart-stream-badge').textContent).toBe('LIVE REST');
 
-    // Emit a live candle update for COINDCX:SPOT:BTCUSDT (1m)
+    // Emit a live candle update for BINANCE:SPOT:BTCUSDT (1m)
     const updatedLiveCandle: CanonicalCandle = {
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'SPOT',
       timeframe: '1m',
       openTimeMs: 1794318060000,
@@ -243,7 +241,7 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
       close: 74195.25,
       volume: 8.75,
       isComplete: false,
-      source: 'COINDCX_SPOT_LIVE_WS',
+      source: 'BINANCE_SPOT_LIVE_WS',
       ingestedAt: '2026-11-10T13:41:20Z',
     };
 
@@ -254,7 +252,7 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
           seq: 1,
           timestampMs: 1794318080000,
           payload: {
-            instrumentId: 'COINDCX:SPOT:BTCUSDT',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
             symbol: 'BTCUSDT',
             productType: 'SPOT',
             timeframe: '1m',
@@ -283,14 +281,14 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
           seq: 2,
           timestampMs: 1794318081000,
           payload: {
-            instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+            instrumentId: 'BINANCE:FUTURES:BTCUSDT',
             symbol: 'BTCUSDT',
             productType: 'FUTURES',
             timeframe: '1m',
             volumeUnit: 'BTC (Futures Contract Qty)',
             candle: {
               ...updatedLiveCandle,
-              instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+              instrumentId: 'BINANCE:FUTURES:BTCUSDT',
               productType: 'FUTURES',
               close: 99999.99,
             },
@@ -306,7 +304,7 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByTestId('chart-stream-badge').textContent).toBe('LIVE WS');
+      expect(screen.getByTestId('chart-stream-badge').textContent).toBe('LIVE REST');
     });
 
     act(() => {
@@ -319,7 +317,7 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
             productType: 'SPOT',
             adapterStatus: {
               state: 'RECONNECTING',
-              active_channels: ['B-BTC_USDT@trades'],
+              active_channels: ['btcusdt@trade'],
               last_error: 'Simulated connection drop',
             },
           },
@@ -332,7 +330,7 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
       expect(banner.textContent).toContain('Live WebSocket RECONNECTING');
       expect(banner.textContent).toContain('Simulated connection drop');
       expect(screen.getByTestId('live-stream-status').textContent).toContain(
-        'WS Stream: RECONNECTING',
+        'Binance · RECONNECTING',
       );
     });
   });

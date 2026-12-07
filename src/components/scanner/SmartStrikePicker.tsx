@@ -208,11 +208,15 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
       for (const inst of instruments) {
         const prov = (inst.dataProvider || '').toUpperCase();
         const combined = `${inst.id} ${inst.symbol} ${inst.providerSymbol || ''}`.toUpperCase();
+        const symUpper = (inst.symbol || '').trim().toUpperCase();
+        const isOptionContract =
+          inst.assetCategory === 'OPTIONS' ||
+          /\d+(?:CE|PE)$/.test(symUpper) ||
+          /-(?:C|P)$/.test(symUpper);
         if (
           (prov === 'FYERS' || prov === 'NSE' || combined.includes('NSE:')) &&
           !combined.includes('BSE:') &&
-          !combined.includes('CE') &&
-          !combined.includes('PE')
+          !isOptionContract
         ) {
           addSym(inst.baseCurrency || inst.symbol);
         }
@@ -221,7 +225,7 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
       CRYPTO_PRESETS.forEach((p) => addSym(p.id, p.label));
       supportedApiUnderlyings.forEach((s) => addSym(s));
       for (const inst of instruments) {
-        if (inst.assetCategory === 'CRYPTO' || inst.dataProvider === 'BINANCE' || inst.dataProvider === 'COINDCX') {
+        if (inst.assetCategory === 'CRYPTO' || inst.dataProvider === 'BINANCE') {
           addSym(inst.baseCurrency || inst.symbol);
         }
       }
@@ -255,8 +259,19 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
     [isDark],
   );
 
+  const loadReqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const loadChain = useCallback(
     async (targetMarket: PickerMarket, targetUnderlying: string, expiryOverride?: string) => {
+      const reqId = ++loadReqIdRef.current;
       const provider = targetMarket === 'NSE' ? 'NSE' : 'DERIBIT';
       setIsLoading(true);
       setErrorMsg(null);
@@ -266,6 +281,7 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
           provider,
           ...(expiryOverride ? { expiry: expiryOverride } : {}),
         });
+        if (!isMountedRef.current || reqId !== loadReqIdRef.current) return;
         setChain(snap);
         if (
           snap?.selectedExpiry &&
@@ -280,9 +296,12 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
           setErrorMsg(snap.statusReason);
         }
       } catch (err) {
+        if (!isMountedRef.current || reqId !== loadReqIdRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : 'Unable to load option chain data.');
       } finally {
-        setIsLoading(false);
+        if (isMountedRef.current && reqId === loadReqIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [updateScannerPreferences],
@@ -302,6 +321,7 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
     const nextUnd = normalizeSearchUnderlying(externalTarget.underlying, targetMarket);
     if (!nextUnd) return;
     selectedExpiryRef.current = '';
+    setChain(null);
     setSearchInput(nextUnd);
     setIsSearchOpen(false);
     updateScannerPreferences({
@@ -318,6 +338,7 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
     if (nextMarket === market) return;
     const defaultUnd = nextMarket === 'NSE' ? 'NIFTY' : 'BTC';
     selectedExpiryRef.current = '';
+    setChain(null);
     setSearchInput(defaultUnd);
     setIsSearchOpen(false);
     updateScannerPreferences({
@@ -338,6 +359,7 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
       void loadChain(market, normalized, selectedExpiry || undefined);
     } else {
       selectedExpiryRef.current = '';
+      setChain(null);
       updateScannerPreferences({
         strikePicker: {
           underlying: normalized,
@@ -360,21 +382,27 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
   const topPick = rankedStrikes[0] ?? null;
 
   const handleOpenStrikeChart = (pick: RankedSmartStrike) => {
-    useAppStore.getState().setTickerSnapshot(pick.symbol, {
-      instrumentId: `OPTION:${pick.symbol}`,
+    const exchange = market === 'NSE' ? 'FYERS' : 'DERIBIT';
+    const instrumentId = `OPTION:${pick.symbol}`;
+    const snap = {
+      instrumentId,
       lastPrice: pick.ltp,
       changeAbs: 0,
       changePercent: 0,
       volume: pick.volume,
       isPartial: false,
       updatedAtMs: Date.now(),
-    });
+    };
+    const storeState = useAppStore.getState();
+    storeState.setTickerSnapshot(pick.symbol, snap);
+    storeState.setTickerSnapshot(instrumentId, snap);
     addChartTab({
       symbol: pick.symbol,
-      instrumentId: `OPTION:${pick.symbol}`,
+      instrumentId,
       title: pick.symbol,
       timeframe: '1m',
       chartType: 'candlestick',
+      exchange,
     });
     setActiveWorkspace('chart');
   };
@@ -382,9 +410,7 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
   const handleOpenOptionChain = () => {
     setOptionChainProvider(underlyingMeta.provider);
     setOptionChainUnderlying(underlyingMeta.id);
-    if (selectedExpiry) {
-      setOptionChainExpiry(selectedExpiry);
-    }
+    setOptionChainExpiry(selectedExpiry || '');
     setActiveWorkspace('options');
   };
 
@@ -853,7 +879,12 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
               </strong>
             </span>
             <span>
-              PCR: <strong style={{ color: colors.text }}>{chain.pcrRatio.toFixed(2)}</strong>
+              PCR:{' '}
+              <strong style={{ color: colors.text }}>
+                {typeof chain.pcrRatio === 'number' && Number.isFinite(chain.pcrRatio)
+                  ? chain.pcrRatio.toFixed(2)
+                  : '--'}
+              </strong>
             </span>
             {chain.callGammaWallStrike && (
               <span>
@@ -978,11 +1009,14 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
               <div>
                 <div style={{ fontSize: 10, color: colors.subText }}>DELTA / IV</div>
                 <div style={{ fontSize: 13, fontWeight: 700, color: colors.text }}>
-                  Δ {topPick.delta.toFixed(2)} · {topPick.iv.toFixed(1)}%
+                  Δ {Number.isFinite(topPick.delta) ? topPick.delta.toFixed(2) : '--'} ·{' '}
+                  {Number.isFinite(topPick.iv) ? `${topPick.iv.toFixed(1)}%` : '--'}
                 </div>
               </div>
               <div>
-                <div style={{ fontSize: 10, color: colors.subText }}>1-LOT COST ({topPick.lotSize}x)</div>
+                <div style={{ fontSize: 10, color: colors.subText }}>
+                  {bias === 'NEUTRAL_SELL' ? '1-LOT CREDIT' : '1-LOT COST'} ({topPick.lotSize}x)
+                </div>
                 <div style={{ fontSize: 13, fontWeight: 700, color: colors.text }}>
                   {formatMoney(topPick.capitalPerLot, underlyingMeta.currency)}
                 </div>
@@ -1057,7 +1091,7 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
               <span>Rank</span>
               <span>Strike / Tags</span>
               <span>LTP</span>
-              <span>1-Lot Cost</span>
+              <span>{bias === 'NEUTRAL_SELL' ? '1-Lot Credit' : '1-Lot Cost'}</span>
               <span>Delta / IV</span>
               <span>Liquidity / OI</span>
               <span style={{ textAlign: 'right' }}>Action</span>
@@ -1139,9 +1173,11 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
 
                 <div style={{ display: 'flex', flexDirection: 'column', fontSize: 11 }}>
                   <span style={{ color: colors.text, fontWeight: 600 }}>
-                    Δ {row.delta.toFixed(2)}
+                    Δ {Number.isFinite(row.delta) ? row.delta.toFixed(2) : '--'}
                   </span>
-                  <span style={{ color: colors.subText }}>IV {row.iv.toFixed(1)}%</span>
+                  <span style={{ color: colors.subText }}>
+                    IV {Number.isFinite(row.iv) ? `${row.iv.toFixed(1)}%` : '--'}
+                  </span>
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', fontSize: 11 }}>
@@ -1156,7 +1192,9 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
                       fontWeight: 600,
                     }}
                   >
-                    {row.spreadPct !== null ? `${row.spreadPct.toFixed(2)}% spr` : row.liquidityLabel}
+                    {typeof row.spreadPct === 'number' && Number.isFinite(row.spreadPct)
+                      ? `${row.spreadPct.toFixed(2)}% spr`
+                      : row.liquidityLabel}
                   </span>
                   <span style={{ color: colors.subText }}>OI {formatCompact(row.oi)}</span>
                 </div>

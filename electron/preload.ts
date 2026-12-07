@@ -11,6 +11,11 @@ export interface BackendStatusDTO {
     foreignKeys: boolean;
     schemaVersion: string;
     instrumentCount: number;
+    totalSizeBytes?: number;
+    sqliteSizeBytes?: number;
+    duckdbSizeBytes?: number;
+    parquetSizeBytes?: number;
+    parquetFilesCount?: number;
   } | null;
   lastCheckedAt: string;
   errorMessage: string | null;
@@ -46,6 +51,10 @@ const insiderviewBridge = Object.freeze({
   system: Object.freeze({
     getStatus: (): Promise<BackendStatusDTO> => ipcRenderer.invoke('system:get-status'),
     getDiagnostics: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('system:get-diagnostics'),
+    getV2Endpoints: (): Promise<{
+      enabled: boolean;
+      apiBaseUrl: string | null;
+    }> => ipcRenderer.invoke('system:get-v2-endpoints'),
     onStatusChanged: (callback: (status: BackendStatusDTO) => void): (() => void) => {
       const listener = (_event: Electron.IpcRendererEvent, payload: BackendStatusDTO) => {
         callback(payload);
@@ -90,6 +99,58 @@ const insiderviewBridge = Object.freeze({
       underlying?: string;
       limit?: number;
     }): Promise<Record<string, unknown>> => ipcRenderer.invoke('fyers:search-options', params),
+  }),
+  tradingBroker: Object.freeze({
+    listAccounts: (): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:list-accounts'),
+    saveCredentials: (
+      broker: 'FYERS' | 'EXNESS' | 'COINDCX',
+      payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:save-credentials', { broker, payload }),
+    startOAuthLogin: (
+      broker: 'FYERS' | 'EXNESS' | 'COINDCX',
+      opts?: {
+        appId?: string;
+        appSecret?: string;
+        redirectUri?: string;
+        partnerLoginUrl?: string;
+      },
+    ): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:start-oauth-login', { broker, ...(opts || {}) }),
+    verifyConnection: (broker: 'FYERS' | 'EXNESS' | 'COINDCX'): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:verify-connection', { broker }),
+    disconnectAccount: (
+      broker: 'FYERS' | 'EXNESS' | 'COINDCX',
+      wipeSecrets = false,
+    ): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:disconnect-account', { broker, wipeSecrets }),
+    placeOrder: (params: {
+      broker: 'FYERS' | 'EXNESS' | 'COINDCX';
+      symbol: string;
+      instrumentId?: string;
+      side: 'BUY' | 'SELL';
+      orderType: 'MARKET' | 'LIMIT' | 'STOP';
+      qty: number;
+      price?: number;
+      stopLoss?: number | null;
+      takeProfit?: number | null;
+    }): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:place-order', params),
+    cancelOrder: (
+      broker: 'FYERS' | 'EXNESS' | 'COINDCX',
+      brokerOrderId: string,
+    ): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:cancel-order', { broker, brokerOrderId }),
+    onAuthUpdated: (callback: (result: Record<string, unknown>) => void): (() => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, payload: Record<string, unknown>) => {
+        callback(payload);
+      };
+      ipcRenderer.on('trading-broker:auth-updated', listener);
+      return () => {
+        ipcRenderer.removeListener('trading-broker:auth-updated', listener);
+      };
+    },
   }),
   candles: Object.freeze({
     get: (params: {
@@ -168,16 +229,6 @@ const insiderviewBridge = Object.freeze({
       aggregationStep?: number;
     }) => ipcRenderer.invoke('orderbook:resync', params),
   }),
-  heatmap: Object.freeze({
-    get: (params: {
-      instrumentId?: string;
-      symbol: string;
-      startTimeMs?: number;
-      endTimeMs?: number;
-      priceStep?: number;
-      limit?: number;
-    }) => ipcRenderer.invoke('heatmap:get', params),
-  }),
   timesales: Object.freeze({
     get: (params: {
       instrumentId?: string;
@@ -194,6 +245,9 @@ const insiderviewBridge = Object.freeze({
       spotPrice?: number;
       spot_price?: number;
     }) => ipcRenderer.invoke('options:chain', params),
+  }),
+  quotes: Object.freeze({
+    batch: (params?: { symbols?: string[] }) => ipcRenderer.invoke('quotes:batch', params),
   }),
   scanner: Object.freeze({
     nseMovers: (params?: {
@@ -261,12 +315,30 @@ const insiderviewBridge = Object.freeze({
       timeframe: string;
       exclusiveView?: boolean;
       autoBackfill?: boolean;
+      ownerId?: string;
+      streamType?: string;
+      reason?: string;
     }): Promise<Record<string, unknown>> => ipcRenderer.invoke('stream:subscribe', params),
     unsubscribe: (params: {
       instrumentId: string;
       timeframe?: string;
+      ownerId?: string;
     }): Promise<Record<string, unknown>> => ipcRenderer.invoke('stream:unsubscribe', params),
+    releaseOwner: (params: {
+      ownerId: string;
+      instrumentId?: string;
+      timeframe?: string;
+    }): Promise<Record<string, unknown>> => ipcRenderer.invoke('stream:release-owner', params),
+    getLeases: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('stream:leases'),
     getStatus: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('stream:status'),
+    notifyNetworkOnline: (params?: {
+      reason?: string;
+    }): Promise<{ ok: boolean; polledLeases: number }> =>
+      ipcRenderer.invoke('stream:notify-network-online', params),
+    confirmAlertDelivery: (params: {
+      alertId: string;
+      seq?: number;
+    }): Promise<{ acknowledged: boolean }> => ipcRenderer.invoke('stream:confirm-alert-delivery', params),
     onEvent: (
       callback: (event: {
         type: string;
@@ -365,6 +437,30 @@ const insiderviewBridge = Object.freeze({
     selectInstaller: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('updater:select-installer'),
     install: (): Promise<{ started: boolean; fileName: string; version: string | null }> =>
       ipcRenderer.invoke('updater:install'),
+  }),
+  storage: Object.freeze({
+    getTelemetry: (): Promise<Record<string, unknown> | null> =>
+      ipcRenderer.invoke('storage:telemetry'),
+    getLargeOrders: (filter?: {
+      instrumentId?: string;
+      limit?: number;
+      startTimeMs?: number;
+      endTimeMs?: number;
+      side?: 'BUY' | 'SELL';
+      minNotionalValue?: number;
+    }): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('storage:large-orders', filter),
+    archiveParquet: (options?: {
+      pruneBeforeMs?: number;
+    }): Promise<{ exportedFiles: string[]; prunedRows: number }> =>
+      ipcRenderer.invoke('storage:archive-parquet', options),
+    ingestCandles: (candles: Array<Record<string, unknown>>): Promise<{ ingested: number }> =>
+      ipcRenderer.invoke('storage:ingest-candles', candles),
+    ingestTimeSales: (params: {
+      ticks: Array<Record<string, unknown>>;
+      largeOrderThreshold?: number;
+    }): Promise<{ ingested: number }> =>
+      ipcRenderer.invoke('storage:ingest-timesales', params),
   }),
 });
 

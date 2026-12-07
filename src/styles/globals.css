@@ -93,7 +93,7 @@ body,
   cursor: grab;
   max-width: 220px;
   min-width: 90px;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   user-select: none;
   position: relative;
   -webkit-app-region: no-drag;
@@ -177,7 +177,7 @@ body,
   color: var(--text-muted);
   cursor: pointer;
   padding: 0;
-  transition: all 0.12s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .titlebar-tab-close-btn:hover {
@@ -197,7 +197,7 @@ body,
   color: var(--text-secondary);
   cursor: pointer;
   margin-left: 4px;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   -webkit-app-region: no-drag;
 }
 
@@ -257,7 +257,7 @@ body,
   gap: 8px;
   flex-shrink: 0;
   position: relative;
-  z-index: 35;
+  z-index: 80;
   overflow: visible;
 }
 
@@ -302,7 +302,7 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  transition: all 0.12s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .tf-btn:hover {
@@ -336,7 +336,7 @@ body,
   gap: 2px;
   flex-shrink: 0;
   position: relative;
-  z-index: 25;
+  z-index: 65;
   overflow: visible;
 }
 
@@ -399,21 +399,78 @@ body,
   color: #131722;
 }
 
+/* TradingView-style hoverable right-edge chevron strip for drawing tool submenus */
 .tool-corner-arrow {
   position: absolute;
-  bottom: 2px;
-  right: 2px;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  width: 10px;
+  height: 32px;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: inherit;
-  opacity: 0.6;
+  border: 1px solid transparent;
+  border-left: none;
+  border-radius: 0 4px 4px 0;
+  background: transparent;
+  color: var(--text-secondary);
+  opacity: 0;
   cursor: pointer;
-  padding: 2px;
+  padding: 0;
+  z-index: 68;
+  transition:
+    right 0.12s ease,
+    width 0.12s ease,
+    opacity 0.12s ease,
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease,
+    box-shadow 0.12s ease;
 }
 
-.tool-corner-arrow:hover {
+.tool-btn-wrap.has-submenu:hover .tool-corner-arrow:not(:disabled),
+.tool-btn-wrap.menu-open .tool-corner-arrow:not(:disabled),
+.tool-corner-arrow:focus-visible {
+  right: -11px;
+  width: 14px;
+  height: 32px;
   opacity: 1;
+  background-color: var(--bg-panel);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+  box-shadow: 2px 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+.tool-corner-arrow:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  color: var(--accent-primary);
+}
+
+.tool-corner-arrow.open:not(:disabled) {
+  background-color: var(--bg-hover);
+  color: var(--accent-primary);
+  border-color: var(--accent-primary-muted, var(--border-subtle));
+}
+
+.tool-corner-arrow:disabled {
+  opacity: 0;
+  cursor: default;
+  pointer-events: none;
+}
+
+[data-theme="light"] .tool-btn-wrap.has-submenu:hover .tool-corner-arrow:not(:disabled),
+[data-theme="light"] .tool-btn-wrap.menu-open .tool-corner-arrow:not(:disabled) {
+  background-color: #FFFFFF;
+  border-color: #D1D4DC;
+  color: #131722;
+  box-shadow: 2px 2px 8px rgba(15, 23, 42, 0.12);
+}
+
+[data-theme="light"] .tool-corner-arrow:hover:not(:disabled),
+[data-theme="light"] .tool-corner-arrow.open:not(:disabled) {
+  background-color: #F0F3FA;
+  color: #2962FF;
 }
 
 /* 4. Center Chart Workspace */
@@ -497,7 +554,7 @@ body,
   cursor: default;
   pointer-events: auto;
   flex-shrink: 0;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   user-select: none;
   vertical-align: middle;
 }
@@ -956,15 +1013,24 @@ body,
 }
 
 .watchlist-resizer {
-  width: 6px;
+  width: 2px;
   flex-shrink: 0;
   height: 100%;
   position: relative;
   cursor: col-resize;
   touch-action: none;
   user-select: none;
-  background-color: var(--bg-panel);
+  background-color: var(--border-subtle);
   z-index: 30;
+}
+
+.watchlist-resizer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  right: -3px;
 }
 
 .watchlist-resizer::after {
@@ -1525,6 +1591,7 @@ body.iv-reordering-watchlist {
 /* Left Drawing Tool Favorites */
 .tool-btn-wrap {
   position: relative;
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2659,7 +2726,7 @@ body.iv-reordering-watchlist {
   font-size: 13px;
   font-weight: 300;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   user-select: none;
 }
 
@@ -2789,7 +2856,7 @@ body.iv-reordering-watchlist {
   display: flex;
   align-items: center;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   position: relative;
   gap: 3px;
   overflow: hidden;
@@ -2808,7 +2875,7 @@ body.iv-reordering-watchlist {
   cursor: pointer;
   flex-shrink: 0;
   padding: 0;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   z-index: 2;
 }
 
@@ -2823,7 +2890,8 @@ body.iv-reordering-watchlist {
   align-items: center;
   gap: 3px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
+  max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
   white-space: nowrap;
@@ -2963,7 +3031,7 @@ body.iv-reordering-watchlist {
   color: #94a3b8;
   border-radius: 6px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .symbol-search-modal-close:hover {
@@ -3032,7 +3100,7 @@ body.iv-reordering-watchlist {
   background-color: rgba(255, 255, 255, 0.05);
   color: #94a3b8;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   white-space: nowrap;
 }
 
@@ -3227,7 +3295,7 @@ body.iv-reordering-watchlist {
   padding: 0;
   border-radius: 6px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   color: #64748b;
 }
 
@@ -3429,7 +3497,7 @@ body.iv-reordering-watchlist {
   border-radius: 4px;
   font-family: var(--font-ui);
   letter-spacing: 0.03em;
-  transition: all 0.12s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
   cursor: pointer;
 }
 
@@ -3491,6 +3559,24 @@ body.iv-reordering-watchlist {
 
 .layers-accordion-trigger.open {
   color: var(--accent-primary);
+  background-color: var(--bg-hover);
+}
+
+.layers-flyout-trigger.open .layers-accordion-arrow.expanded {
+  transform: translateX(-2px);
+}
+
+.layers-flyout-card {
+  min-width: 268px;
+  max-width: 315px;
+  padding: 8px 6px 10px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.35) transparent;
+}
+
+.layer-sub-row.flyout-open {
+  background-color: var(--bg-hover);
 }
 
 .layers-accordion-title-wrap {
@@ -3527,6 +3613,10 @@ body.iv-reordering-watchlist {
 
 .layers-accordion-arrow.expanded {
   transform: rotate(180deg);
+}
+
+.layers-flyout-trigger .layers-accordion-arrow.expanded {
+  transform: translateX(-2px);
 }
 
 .layers-accordion-content {
@@ -3571,7 +3661,7 @@ body.iv-reordering-watchlist {
   background-color: var(--bg-canvas);
   color: var(--text-secondary);
   cursor: pointer;
-  transition: all 0.12s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .layer-vh-btn:hover:not(.active) {
@@ -3864,7 +3954,7 @@ body.iv-reordering-watchlist {
   align-items: center;
   justify-content: center;
   border-radius: 4px;
-  transition: all 0.12s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .menu-star-btn:hover {
@@ -3901,7 +3991,7 @@ body.iv-reordering-watchlist {
   border-radius: 6px;
   overflow: hidden;
   height: 36px;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .tf-grid-cell:hover:not(.unavailable) {
@@ -4044,7 +4134,7 @@ body.iv-reordering-watchlist {
   border: 1px solid var(--accent-primary, #2962ff);
   background-color: var(--accent-primary, #2962ff);
   color: #ffffff;
-  transition: all 0.12s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .custom-tf-add-btn:hover {
@@ -4292,9 +4382,9 @@ body.iv-reordering-watchlist {
 
 .drawing-flyout-menu {
   position: absolute;
-  left: 50px;
+  left: 46px;
   top: 0;
-  z-index: 60;
+  z-index: 72;
   width: 276px;
   background-color: var(--bg-panel);
   border: 1px solid var(--border-subtle);
@@ -4805,11 +4895,11 @@ body.iv-reordering-watchlist {
 }
 
 .watchlist-empty-card {
-  margin: 18px 12px;
+  margin: 16px 10px;
   padding: 18px 14px;
-  border-radius: 6px;
-  border: 1px dashed var(--border-subtle);
-  background-color: rgba(255, 255, 255, 0.015);
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background-color: rgba(255, 255, 255, 0.02);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -5797,10 +5887,9 @@ body.iv-reordering-watchlist {
   gap: 4px;
   padding: 4px 6px;
   border-radius: 6px;
-  background: rgba(19, 23, 34, 0.88);
+  background: rgba(19, 23, 34, 0.94);
   border: 1px solid #2A2E39;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(6px);
   transition: opacity 0.16s ease;
 }
 
@@ -6385,20 +6474,21 @@ body.iv-reordering-watchlist {
  * -------------------------------------------------------------------------- */
 .drawing-quick-toolbar {
   position: absolute;
-  top: 14px;
+  top: 10px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 25;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  background: rgba(22, 27, 38, 0.96);
-  border: 1px solid #3B4254;
+  gap: 5px;
+  padding: 4px 8px;
+  background: var(--bg-glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
-  backdrop-filter: blur(8px);
-  color: #F1F5F9;
+  box-shadow: var(--shadow-hud);
+  color: var(--text-bright);
   font-family: var(--font-ui);
   user-select: none;
   -webkit-font-smoothing: antialiased;
@@ -6496,19 +6586,20 @@ body.iv-reordering-watchlist {
 /* Floating Favorite Drawing Tools Bar (inside Chart Workspace) */
 .chart-favorites-floating-bar {
   position: absolute;
-  top: 14px;
-  right: 88px;
+  top: 10px;
+  right: 78px;
   z-index: 24;
   display: inline-flex;
   align-items: center;
   gap: 2px;
   padding: 3px 6px;
-  background: #1E222D;
-  border: 1px solid #2A2E39;
+  background: var(--bg-glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(8px);
-  color: #F1F5F9;
+  box-shadow: var(--shadow-hud);
+  color: var(--text-bright);
   user-select: none;
 }
 
@@ -7806,7 +7897,7 @@ body.iv-reordering-watchlist {
   font-size: 10.5px;
   font-weight: var(--font-weight-ui);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .custom-ob-ctrl-btn:hover:not(:disabled) {
@@ -8071,9 +8162,8 @@ body.iv-reordering-watchlist {
   gap: 6px;
   padding: 2px 7px;
   border-radius: 4px;
-  background: rgba(19, 23, 34, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.05);
-  backdrop-filter: blur(4px);
+  background: rgba(19, 23, 34, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   color: #D1D4DC;
   cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease;
@@ -8364,7 +8454,7 @@ a[href*="tradingview.com"] {
 }
 
 /* ==========================================================================
-   Option Chain Modal & Table Grid (Binance & CoinDCX)
+   Option Chain Modal & Table Grid (Deribit, Binance & NSE)
    ========================================================================== */
 
 .option-chain-overlay {
@@ -8494,7 +8584,7 @@ a[href*="tradingview.com"] {
   border: none;
   border-radius: 6px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .option-chain-pill-btn:hover {
@@ -8567,7 +8657,7 @@ a[href*="tradingview.com"] {
   border-radius: 7px;
   color: #787b86;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .option-chain-icon-btn:hover {
@@ -8692,7 +8782,7 @@ a[href*="tradingview.com"] {
   font-weight: var(--font-weight-ui);
   padding: 3px 7px;
   border-radius: 4px;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   border: none;
   font-family: var(--font-ui);
   font-size: inherit;

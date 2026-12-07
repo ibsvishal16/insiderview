@@ -24,7 +24,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
     useAppStore.setState({
       authState: 'AUTHENTICATED',
       currentUser: { id: 'test-user', email: 'test@example.com', fullName: 'Test User' } as any,
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
       selectedSymbol: 'BTCUSDT',
       activeTimeframe: '1h',
       chartVisibleLogicalRange: null,
@@ -39,7 +39,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
   });
 
   it('1. Rapid repeated zoom events: consolidates 20 updates into a single timer', async () => {
-    const seriesKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const seriesKey = 'BINANCE:SPOT:BTCUSDT:1h';
     for (let i = 0; i < 20; i++) {
       backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 100 - i, to: 200 + i });
       vi.advanceTimersByTime(20);
@@ -57,7 +57,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
   });
 
   it('2. Rapid horizontal scrolling: preserves latest resting range across continuous pan', async () => {
-    const seriesKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const seriesKey = 'BINANCE:SPOT:BTCUSDT:1h';
     for (let i = 0; i < 15; i++) {
       backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 50 + i * 5, to: 150 + i * 5 });
       vi.advanceTimersByTime(50);
@@ -72,7 +72,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
   });
 
   it('3. 1000ms trailing debounce: restarts timer on intermediate updates before 1000ms', async () => {
-    const seriesKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const seriesKey = 'BINANCE:SPOT:BTCUSDT:1h';
     backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 10, to: 50 });
 
     // Advance 600ms (not yet expired)
@@ -94,7 +94,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
   });
 
   it('4. Latest chart position is eventually saved: store and backend match final resting position', async () => {
-    const seriesKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const seriesKey = 'BINANCE:SPOT:BTCUSDT:1h';
     backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 300, to: 450 });
     await vi.advanceTimersByTimeAsync(1000);
 
@@ -114,7 +114,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
         }),
     );
 
-    const seriesKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const seriesKey = 'BINANCE:SPOT:BTCUSDT:1h';
     // Trigger initial save
     backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 10, to: 20 });
     await vi.advanceTimersByTimeAsync(1000);
@@ -142,7 +142,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
   });
 
   it('6. Symbol changes during a pending save: flushes previous symbol without contaminating new symbol', async () => {
-    const btcKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const btcKey = 'BINANCE:SPOT:BTCUSDT:1h';
     backendClient.scheduleSaveChartLogicalRange(btcKey, { from: 500, to: 600 });
 
     // Before timer fires, symbol change triggers flush
@@ -153,18 +153,18 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
 
     // New symbol (ETH) starts clean; does not inherit BTC's range
     useAppStore.setState({
-      selectedInstrumentId: 'COINDCX:SPOT:ETHUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:ETHUSDT',
       selectedSymbol: 'ETHUSDT',
       chartVisibleLogicalRange: null,
     });
 
-    const ethKey = 'COINDCX:SPOT:ETHUSDT:1h';
+    const ethKey = 'BINANCE:SPOT:ETHUSDT:1h';
     expect(useAppStore.getState().savedLogicalRanges[ethKey]).toBeUndefined();
     expect(useAppStore.getState().chartVisibleLogicalRange).toBeNull();
   });
 
   it('7. Timeframe changes during a pending save: flushes timeframe range cleanly', async () => {
-    const tf1h = 'COINDCX:SPOT:BTCUSDT:1h';
+    const tf1h = 'BINANCE:SPOT:BTCUSDT:1h';
     backendClient.scheduleSaveChartLogicalRange(tf1h, { from: 200, to: 300 });
 
     // Switching timeframe flushes 1h
@@ -173,7 +173,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
 
     // Switch to 15m
     useAppStore.setState({ activeTimeframe: '15m' });
-    const tf15m = 'COINDCX:SPOT:BTCUSDT:15m';
+    const tf15m = 'BINANCE:SPOT:BTCUSDT:15m';
     backendClient.scheduleSaveChartLogicalRange(tf15m, { from: 1000, to: 1200 });
     await vi.advanceTimersByTimeAsync(1000);
 
@@ -184,7 +184,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
   });
 
   it('8. Component unmount and cleanup: flushPendingLogicalRange commits pending state immediately', async () => {
-    const seriesKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const seriesKey = 'BINANCE:SPOT:BTCUSDT:1h';
     backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 75, to: 150 });
     expect(saveKeySpy).not.toHaveBeenCalled();
 
@@ -208,7 +208,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
       return { ok: true, key: 'workspace_profile' };
     });
 
-    const seriesKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const seriesKey = 'BINANCE:SPOT:BTCUSDT:1h';
     backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 100, to: 200 });
     await vi.advanceTimersByTimeAsync(1000);
 
@@ -218,7 +218,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
   });
 
   it('10. Recovery after temporary database contention: subsequent saves succeed cleanly', async () => {
-    const seriesKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const seriesKey = 'BINANCE:SPOT:BTCUSDT:1h';
 
     backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 10, to: 20 });
     await vi.advanceTimersByTimeAsync(1000);
@@ -231,7 +231,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
   });
 
   it('11. No stale position overwrites a newer position: latest evaluated state wins', async () => {
-    const seriesKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const seriesKey = 'BINANCE:SPOT:BTCUSDT:1h';
     backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 1, to: 10 });
     vi.advanceTimersByTime(200);
     backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 2, to: 20 });
@@ -245,7 +245,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
   });
 
   it('12. No lost final chart position: flushAllWorkspaceState flushes pending range on shutdown', async () => {
-    const seriesKey = 'COINDCX:SPOT:BTCUSDT:1h';
+    const seriesKey = 'BINANCE:SPOT:BTCUSDT:1h';
     backendClient.scheduleSaveChartLogicalRange(seriesKey, { from: 88, to: 99 });
     expect(saveKeySpy).not.toHaveBeenCalled();
 
@@ -256,5 +256,24 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
     const savedProfile = savedKeys.find((k) => k.key === 'workspace_profile');
     expect(savedProfile).toBeDefined();
     expect((savedProfile!.value as any).chartVisibleLogicalRange).toEqual({ from: 88, to: 99 });
+  });
+
+  it('13. Fast close flush skips redundant identical workspace saves once already persisted', async () => {
+    const firstOk = await backendClient.flushAllWorkspaceState();
+    expect(firstOk).toBe(true);
+    const initialCalls = saveKeySpy.mock.calls.length;
+    expect(initialCalls).toBe(5);
+
+    // Second flush with identical unchanged state must perform zero extra IPC/DB writes
+    const secondOk = await backendClient.flushAllWorkspaceState();
+    expect(secondOk).toBe(true);
+    expect(saveKeySpy.mock.calls.length).toBe(initialCalls);
+
+    // Mutate only chartSettings -> flush saves only the modified key
+    useAppStore.getState().updateChartSettings({ bigTradesOpacity: 0.5 });
+    const thirdOk = await backendClient.flushAllWorkspaceState();
+    expect(thirdOk).toBe(true);
+    expect(saveKeySpy.mock.calls.length).toBe(initialCalls + 1);
+    expect(savedKeys[savedKeys.length - 1].key).toBe('chart_settings');
   });
 });

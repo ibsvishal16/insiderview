@@ -177,43 +177,43 @@ async function main() {
     await cdp.eval(`document.querySelector('[data-testid="active-symbol-pill"]')?.click()`);
     await new Promise((r) => setTimeout(r, 800));
 
-    // Click CoinDCX pill
-    log('Clicking CoinDCX exchange pill...');
-    await cdp.eval(`document.querySelector('[data-testid="exchange-pill-coindcx"]')?.click()`);
+    // Click Binance pill
+    log('Clicking Binance exchange pill...');
+    await cdp.eval(`document.querySelector('[data-testid="exchange-pill-binance"]')?.click()`);
     await new Promise((r) => setTimeout(r, 600));
 
-    // Check CoinDCX tabs
-    const coindcxTabs = await cdp.eval(`
+    // Check Binance tabs
+    const binanceTabs = await cdp.eval(`
       Array.from(document.querySelectorAll('.discovery-category-tabs .category-tab')).map(el => el.textContent.trim())
     `);
-    log(`CoinDCX Category Tabs in DOM: ${JSON.stringify(coindcxTabs)}`);
+    log(`Binance Category Tabs in DOM: ${JSON.stringify(binanceTabs)}`);
 
     // Click Futures tab
-    log('Clicking Futures tab under CoinDCX...');
+    log('Clicking Futures tab under Binance...');
     await cdp.eval(`document.querySelector('[data-testid="category-tab-futures"]')?.click()`);
     await new Promise((r) => setTimeout(r, 600));
 
     const futuresSymbols = await cdp.eval(`
       Array.from(document.querySelectorAll('.symbol-result-open-btn')).map(el => el.getAttribute('data-instrument-id') || el.textContent.trim())
     `);
-    log(`CoinDCX Futures symbols displayed: ${JSON.stringify(futuresSymbols)} (count: ${futuresSymbols.length})`);
-    await cdp.captureScreenshot('coindcx_futures_pairs.png');
+    log(`Binance Futures symbols displayed: ${JSON.stringify(futuresSymbols)} (count: ${futuresSymbols.length})`);
+    await cdp.captureScreenshot('binance_futures_pairs.png');
 
     // Click Spot tab
-    log('Clicking Spot tab under CoinDCX...');
+    log('Clicking Spot tab under Binance...');
     await cdp.eval(`document.querySelector('[data-testid="category-tab-spot"]')?.click()`);
     await new Promise((r) => setTimeout(r, 600));
 
     const spotSymbols = await cdp.eval(`
       Array.from(document.querySelectorAll('.symbol-result-open-btn')).map(el => el.getAttribute('data-instrument-id') || el.textContent.trim())
     `);
-    log(`CoinDCX Spot symbols displayed: ${JSON.stringify(spotSymbols)} (count: ${spotSymbols.length})`);
-    await cdp.captureScreenshot('coindcx_spot_pairs.png');
+    log(`Binance Spot symbols displayed: ${JSON.stringify(spotSymbols)} (count: ${spotSymbols.length})`);
+    await cdp.captureScreenshot('binance_spot_pairs.png');
 
     // Click All tab
     await cdp.eval(`document.querySelector('[data-testid="category-tab-all"]')?.click()`);
     await new Promise((r) => setTimeout(r, 400));
-    await cdp.captureScreenshot('search_tabs_coindcx.png');
+    await cdp.captureScreenshot('search_tabs_binance.png');
 
     // Click Exness pill
     log('Clicking Exness exchange pill...');
@@ -229,14 +229,14 @@ async function main() {
     await cdp.captureScreenshot('search_tabs_exness.png');
 
     log('================ VERIFICATION SUMMARY ================');
-    log(`CoinDCX Tabs: ${JSON.stringify(coindcxTabs)} (Expected: ["All","Spot","Futures"])`);
+    log(`Binance Tabs: ${JSON.stringify(binanceTabs)} (Expected: ["All","Spot","Futures"])`);
     log(`Exness Tabs:  ${JSON.stringify(exnessTabs)} (Expected: ["All","Forex","Stock","Index"])`);
 
-    const ok1 = JSON.stringify(coindcxTabs) === JSON.stringify(['All', 'Spot', 'Futures']);
+    const ok1 = JSON.stringify(binanceTabs) === JSON.stringify(['All', 'Spot', 'Futures']);
     const ok2 = JSON.stringify(exnessTabs) === JSON.stringify(['All', 'Forex', 'Stock', 'Index']);
 
     if (ok1 && ok2) {
-      log('RESULT: 100% SUCCESS! CoinDCX Forex & Crypto removed. Exness shows All, Forex, Stock, Index.');
+      log('RESULT: 100% SUCCESS! Binance shows All, Spot, Futures. Exness shows All, Forex, Stock, Index.');
     } else {
       log('RESULT: FAILED verification mismatch');
     }

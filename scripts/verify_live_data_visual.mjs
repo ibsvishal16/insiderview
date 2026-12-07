@@ -201,10 +201,10 @@ async function main() {
     await new Promise((r) => setTimeout(r, 2000));
     await cdp.captureScreenshot('bug_live_candle_002_binance_chart_active.png');
 
-    // 4. Capture CoinDCX active chart
-    log('Capturing CoinDCX chart state...');
+    // 4. Capture Binance active chart
+    log('Capturing Binance chart state...');
     await new Promise((r) => setTimeout(r, 1000));
-    await cdp.captureScreenshot('bug_live_candle_002_coindcx_chart_active.png');
+    await cdp.captureScreenshot('bug_live_candle_002_binance_chart_active.png');
 
     // 5. Capture Exness Forex state (settings / quote indicator / zero volume)
     log('Capturing Exness quote connection state...');

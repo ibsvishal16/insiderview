@@ -103,7 +103,7 @@ export const ScannerLibraryPanel: React.FC<ScannerLibraryPanelProps> = ({
   isLoading = false,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
-  const [providerFilter, setProviderFilter] = useState<'ALL' | 'BINANCE' | 'COINDCX' | 'EXNESS'>('ALL');
+  const [providerFilter, setProviderFilter] = useState<'ALL' | 'BINANCE' | 'EXNESS'>('ALL');
 
   const filteredScanners = scanners.filter((s) => {
     const matchesQuery =
@@ -218,7 +218,7 @@ export const ScannerLibraryPanel: React.FC<ScannerLibraryPanelProps> = ({
 
         {/* Provider filter pills */}
         <div style={{ display: 'flex', gap: '4px' }}>
-          {(['ALL', 'BINANCE', 'COINDCX', 'EXNESS'] as const).map((p) => (
+          {(['ALL', 'BINANCE', 'EXNESS'] as const).map((p) => (
             <button
               key={p}
               type="button"

@@ -27,8 +27,9 @@ import type {
   RenkoLockedAnchor,
 } from '../types/market';
 import { DEFAULT_CHART_SETTINGS, hexToRgba } from './chart-settings';
-import { computeOhlcLegendFromCandle, transformCanonicalCandles } from './data-transformer';
+import { computeOhlcLegendFromCandle, extractValidSortedCandles } from './data-transformer';
 import { calculateHeikinAshi } from './heikin-ashi';
+import { buildLineBreakBars } from './line-break';
 import { buildLineSeriesData } from './line-series';
 import {
   buildRenkoAtrLockKey,
@@ -45,6 +46,7 @@ import { buildVolumeHistogramData, isValidVolumeValue } from './volume-series';
 export function usesLogicalOrderflowTimeMap(chartType: ChartType): boolean {
   return (
     chartType === 'renko' ||
+    chartType === 'line-break' ||
     chartType === 'range-bars' ||
     chartType === 'volume-bars' ||
     chartType === 'delta-bars'
@@ -56,6 +58,7 @@ export interface ChartPipelineOutput {
   candleData: CandlestickData<UTCTimestamp>[];
   lineData: LineData<UTCTimestamp>[];
   volumeData: HistogramData<UTCTimestamp>[];
+  derivedIndicatorCandles?: CanonicalCandle[];
   legendsByTimeSec: Map<number, CrosshairLegendData>;
   renkoTimeMap: Map<number, number>;
   effectiveRenkoBoxSize: number | null;
@@ -71,16 +74,18 @@ export function buildChartSeriesForType(params: {
   settings?: Partial<ChartSettings>;
   pipSize?: number;
   renkoSeriesKey?: string;
+  alreadyValidated?: boolean;
 }): ChartPipelineOutput {
   const settings: ChartSettings = {
     ...DEFAULT_CHART_SETTINGS,
     ...params.settings,
   };
-  const { validCandles } = transformCanonicalCandles(params.candles);
+  const { validCandles } = extractValidSortedCandles(params.candles, params.alreadyValidated);
 
   const candleData: CandlestickData<UTCTimestamp>[] = [];
   let lineData: LineData<UTCTimestamp>[] = [];
   let volumeData: HistogramData<UTCTimestamp>[] = [];
+  let derivedIndicatorCandles: CanonicalCandle[] | undefined;
   const legendsByTimeSec = new Map<number, CrosshairLegendData>();
   let renkoTimeMap = new Map<number, number>();
   let effectiveRenkoBoxSize: number | null = null;
@@ -110,8 +115,7 @@ export function buildChartSeriesForType(params: {
     params.chartType === 'hollow-candles' ||
     params.chartType === 'bar' ||
     params.chartType === 'volume-candles' ||
-    params.chartType === 'footprint' ||
-    params.chartType === 'footprint-inner'
+    params.chartType === 'footprint'
   ) {
     let meanVolume = 0;
     if (params.chartType === 'volume-candles' && validCandles.length > 0) {
@@ -142,12 +146,13 @@ export function buildChartSeriesForType(params: {
           : c.close >= validCandles[i - 1].close
         : c.close >= c.open;
 
-      if (params.chartType === 'footprint' || params.chartType === 'footprint-inner') {
+      if (params.chartType === 'footprint') {
         barItem.color = 'rgba(0, 0, 0, 0)';
         barItem.borderColor = 'rgba(0, 0, 0, 0)';
         barItem.wickColor = 'rgba(0, 0, 0, 0)';
       } else if (params.chartType === 'hollow-candles') {
-        barItem.color = isUp ? 'rgba(0, 0, 0, 0)' : bearBodyColor;
+        const isHollow = c.close >= c.open;
+        barItem.color = isHollow ? 'rgba(0, 0, 0, 0)' : isUp ? bullBodyColor : bearBodyColor;
         barItem.borderColor = isUp ? bullBorderColor : bearBorderColor;
         barItem.wickColor = isUp ? bullWickColor : bearWickColor;
       } else if (params.chartType === 'bar') {
@@ -156,8 +161,11 @@ export function buildChartSeriesForType(params: {
         const volRatio =
           meanVolume > 0 && isValidVolumeValue(c.volume) && c.volume > 0
             ? c.volume / meanVolume
-            : 0.5;
-        const volAlpha = Math.max(0.16, Math.min(1, 0.2 + volRatio * 0.45));
+            : meanVolume <= 0
+              ? 1.0
+              : 0.5;
+        const volAlpha =
+          meanVolume <= 0 ? 1.0 : Math.max(0.16, Math.min(1, 0.2 + volRatio * 0.45));
         const bodyHex = isUp ? settings.bullishColor : settings.bearishColor;
         barItem.color = settings.candleBodyVisible
           ? hexToRgba(bodyHex, volAlpha * (isUp ? settings.bullishColorOpacity : settings.bearishColorOpacity))
@@ -178,14 +186,14 @@ export function buildChartSeriesForType(params: {
     params.chartType === 'area' ||
     params.chartType === 'baseline'
   ) {
-    const lineBuilt = buildLineSeriesData(validCandles);
+    const lineBuilt = buildLineSeriesData(validCandles, { alreadyValidated: true });
     lineData = lineBuilt.points;
     for (const [k, v] of lineBuilt.legendsByTimeSec.entries()) {
       legendsByTimeSec.set(k, v);
     }
     volumeData = buildVolumeHistogramData(validCandles, volOptions).bars;
   } else if (params.chartType === 'heikin-ashi') {
-    const haBars = calculateHeikinAshi(validCandles);
+    const haBars = calculateHeikinAshi(validCandles, { alreadyValidated: true });
     for (let i = 0; i < haBars.length; i++) {
       const b = haBars[i];
       const timeSec = b.timeSec as UTCTimestamp;
@@ -218,10 +226,76 @@ export function buildChartSeriesForType(params: {
         volume: isValidVolumeValue(b.volume) ? b.volume : null,
         change,
         changePercent,
-        isBullish: b.close >= b.open,
+        isBullish: isBull,
       });
     }
     volumeData = buildVolumeHistogramData(haBars, volOptions).bars;
+  } else if (params.chartType === 'line-break') {
+    const lbResult = buildLineBreakBars(validCandles, settings.lineBreakCount ?? 3, {
+      alreadyValidated: true,
+    });
+    renkoTimeMap = lbResult.timeMap;
+    const baseSym = validCandles[0]?.symbol || 'SYMBOL';
+    const baseTf = validCandles[0]?.timeframe || '1m';
+    derivedIndicatorCandles = new Array<CanonicalCandle>(lbResult.bars.length);
+
+    for (let i = 0; i < lbResult.bars.length; i++) {
+      const b = lbResult.bars[i];
+      const timeSec = b.logicalTimeSec as UTCTimestamp;
+      const isBull = b.isBullish;
+      const bodyColor = isBull ? bullBodyColor : bearBodyColor;
+      const borderColor = isBull ? bullBorderColor : bearBorderColor;
+      candleData.push({
+        time: timeSec,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        color: bodyColor,
+        borderColor,
+        wickColor: 'rgba(0, 0, 0, 0)',
+      });
+      const change = b.close - b.open;
+      const changePercent = b.open > 0 ? (change / b.open) * 100 : 0;
+      legendsByTimeSec.set(timeSec, {
+        timeMs: b.sourceTimeMs,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: isValidVolumeValue(b.volume) ? b.volume : null,
+        change,
+        changePercent,
+        isBullish: isBull,
+      });
+      const buyVol = b.delta >= 0 ? (b.volume + b.delta) * 0.5 : Math.max(0, (b.volume + b.delta) * 0.5);
+      const sellVol = Math.max(0, b.volume - buyVol);
+      derivedIndicatorCandles[i] = {
+        symbol: baseSym,
+        timeframe: baseTf,
+        openTimeMs: b.logicalTimeSec * 1000,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: b.volume,
+        buyVolume: buyVol,
+        sellVolume: sellVol,
+        isComplete: i < lbResult.bars.length - 1,
+        source: 'DERIVED_LINE_BREAK',
+        ingestedAt: '',
+      };
+    }
+    volumeData = buildVolumeHistogramData(
+      lbResult.bars.map((b) => ({
+        timeSec: b.logicalTimeSec,
+        open: b.open,
+        close: b.close,
+        volume: b.volume,
+        direction: b.direction,
+      })),
+      volOptions,
+    ).bars;
   } else if (params.chartType === 'renko') {
     effectiveRenkoBoxSize = resolveEffectiveRenkoBoxSize({
       candles: validCandles,
@@ -229,9 +303,11 @@ export function buildChartSeriesForType(params: {
       configuredBoxSize: settings.renkoBoxSize,
       atrPeriod: settings.renkoAtrPeriod,
       atrMultiplier: settings.renkoAtrMultiplier,
+      atrTimeframe: settings.renkoAtrTimeframe,
       pipSize: params.pipSize,
       lockedAtrBoxes: settings.renkoLockedAtrBoxes,
       seriesKey: params.renkoSeriesKey,
+      alreadyValidated: true,
     });
     if (settings.renkoMethod === 'ATR') {
       renkoAtrLockKey = buildRenkoAtrLockKey(
@@ -239,6 +315,7 @@ export function buildChartSeriesForType(params: {
         settings.renkoAtrPeriod,
         settings.renkoAtrMultiplier,
         params.renkoSeriesKey,
+        settings.renkoAtrTimeframe,
       );
     } else if (validCandles.length > 0 && effectiveRenkoBoxSize !== null) {
       const first = validCandles[0];
@@ -251,6 +328,7 @@ export function buildChartSeriesForType(params: {
       effectiveRenkoBoxSize,
       lockedAnchor,
       settings.renkoSource,
+      { alreadyValidated: true, wicks: settings.renkoWicks !== false },
     );
     renkoTimeMap = renkoResult.logicalTimeMap;
     renkoAnchor = renkoResult.resolvedAnchor ?? null;
@@ -258,8 +336,12 @@ export function buildChartSeriesForType(params: {
 
     const renkoUpColor = settings.renkoBullishColor || settings.bullishColor;
     const renkoDownColor = settings.renkoBearishColor || settings.bearishColor;
+    const baseSym = validCandles[0]?.symbol || 'SYMBOL';
+    const baseTf = validCandles[0]?.timeframe || '1m';
+    derivedIndicatorCandles = new Array<CanonicalCandle>(renkoResult.bricks.length);
 
-    for (const brick of renkoResult.bricks) {
+    for (let i = 0; i < renkoResult.bricks.length; i++) {
+      const brick = renkoResult.bricks[i];
       const timeSec = brick.logicalTimeSec as UTCTimestamp;
       const isBull = brick.direction === 1;
       const brickColor = isBull ? renkoUpColor : renkoDownColor;
@@ -286,6 +368,19 @@ export function buildChartSeriesForType(params: {
         changePercent,
         isBullish: isBull,
       });
+      derivedIndicatorCandles[i] = {
+        symbol: baseSym,
+        timeframe: baseTf,
+        openTimeMs: brick.logicalTimeSec * 1000,
+        open: brick.open,
+        high: brick.high,
+        low: brick.low,
+        close: brick.close,
+        volume: isValidVolumeValue(brick.volume) ? brick.volume : 0,
+        isComplete: i < renkoResult.bricks.length - 1,
+        source: 'DERIVED_RENKO',
+        ingestedAt: '',
+      };
     }
     volumeData = buildVolumeHistogramData(
       renkoResult.bricks.map((b) => ({
@@ -314,11 +409,14 @@ export function buildChartSeriesForType(params: {
 
     const barRes =
       params.chartType === 'range-bars'
-        ? buildRangeBars(validCandles, configuredRange, params.pipSize, isRangeWickless)
+        ? buildRangeBars(validCandles, configuredRange, params.pipSize, isRangeWickless, true)
         : params.chartType === 'volume-bars'
           ? buildVolumeBars(validCandles, configuredVol)
           : buildDeltaBars(validCandles, configuredDelta);
     renkoTimeMap = barRes.timeMap;
+    const baseSym = validCandles[0]?.symbol || 'SYMBOL';
+    const baseTf = validCandles[0]?.timeframe || '1m';
+    derivedIndicatorCandles = new Array<CanonicalCandle>(barRes.bars.length);
 
     for (let i = 0; i < barRes.bars.length; i++) {
       const b = barRes.bars[i];
@@ -362,6 +460,23 @@ export function buildChartSeriesForType(params: {
         changePercent,
         isBullish: isBull,
       });
+      const buyVol = b.delta >= 0 ? Math.max(0, (b.volume + b.delta) * 0.5) : Math.max(0, (b.volume + b.delta) * 0.5);
+      const sellVol = Math.max(0, b.volume - buyVol);
+      derivedIndicatorCandles[i] = {
+        symbol: baseSym,
+        timeframe: baseTf,
+        openTimeMs: b.logicalTimeSec * 1000,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: b.volume,
+        buyVolume: buyVol,
+        sellVolume: sellVol,
+        isComplete: i < barRes.bars.length - 1,
+        source: `DERIVED_${params.chartType.toUpperCase()}`,
+        ingestedAt: '',
+      };
     }
     volumeData = buildVolumeHistogramData(
       barRes.bars.map((b) => ({
@@ -386,6 +501,7 @@ export function buildChartSeriesForType(params: {
     candleData,
     lineData,
     volumeData,
+    derivedIndicatorCandles,
     legendsByTimeSec,
     renkoTimeMap,
     effectiveRenkoBoxSize,

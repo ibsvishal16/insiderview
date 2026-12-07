@@ -7,6 +7,7 @@ import { StatusBar } from '../components/layout/StatusBar';
 import { TitleBar } from '../components/layout/TitleBar';
 import { OhlcHeader } from '../components/chart/OhlcHeader';
 import { UI_STYLE_PRESETS } from '../components/layout/UserProfileMenu';
+import { CommandPaletteModal } from '../components/layout/CommandPaletteModal';
 import { useAppStore, DEFAULT_WORKSPACE_LAYOUT } from '../store/useAppStore';
 
 describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Telemetry', () => {
@@ -92,28 +93,15 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
     expect(screen.getByTestId('profile-sub-snapshot')).toBeVisible();
     fireEvent.click(screen.getByTestId('profile-sub-uistyle'));
     expect(screen.getByTestId('ui-style-menu')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('ui-style-option-cockpit'));
-    expect(useAppStore.getState().uiStyle).toBe('cockpit');
+    expect(UI_STYLE_PRESETS.map((p) => p.id)).toEqual(['aura', 'bento']);
 
-    fireEvent.click(profileBtn);
-    fireEvent.click(screen.getByTestId('profile-sub-uistyle'));
-    fireEvent.click(screen.getByTestId('ui-style-option-zen'));
-    expect(useAppStore.getState().uiStyle).toBe('zen');
-
-    fireEvent.click(profileBtn);
-    fireEvent.click(screen.getByTestId('profile-sub-uistyle'));
-    fireEvent.click(screen.getByTestId('ui-style-option-studio'));
-    expect(useAppStore.getState().uiStyle).toBe('studio');
-
-    fireEvent.click(profileBtn);
-    fireEvent.click(screen.getByTestId('profile-sub-uistyle'));
-    fireEvent.click(screen.getByTestId('ui-style-option-command'));
-    expect(useAppStore.getState().uiStyle).toBe('command');
-
-    fireEvent.click(profileBtn);
-    fireEvent.click(screen.getByTestId('profile-sub-uistyle'));
     fireEvent.click(screen.getByTestId('ui-style-option-bento'));
     expect(useAppStore.getState().uiStyle).toBe('bento');
+
+    fireEvent.click(profileBtn);
+    fireEvent.click(screen.getByTestId('profile-sub-uistyle'));
+    fireEvent.click(screen.getByTestId('ui-style-option-aura'));
+    expect(useAppStore.getState().uiStyle).toBe('aura');
   });
 
   it('renders TitleBar status dot and clean StatusBar with diagnostics popover and UTC/IST toggle', () => {
@@ -149,7 +137,7 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
       <OhlcHeader
         symbol="XAUUSDT"
         displayName="XAU / USDT Perpetual Futures"
-        provider="COINDCX"
+        provider="BINANCE"
         timeframe="15m"
         chartType="candlestick"
         pricePrecision={2}
@@ -162,38 +150,52 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
     expect(screen.queryByTestId('volume-degraded-badge')).not.toBeInTheDocument();
   });
 
-  it('uses blue accents instead of yellow/amber across Quant Cockpit style and swatches', () => {
-    const cockpitPreset = UI_STYLE_PRESETS.find((p) => p.id === 'cockpit');
-    expect(cockpitPreset?.swatches[1]).toBe('#3b82f6');
+  it('uses blue/indigo accents across Aura Bento and Bento Matrix OS styles without legacy yellow/amber', () => {
+    const auraPreset = UI_STYLE_PRESETS.find((p) => p.id === 'aura');
+    const bentoPreset = UI_STYLE_PRESETS.find((p) => p.id === 'bento');
+    expect(auraPreset?.swatches[1]).toBe('#6366f1');
+    expect(bentoPreset?.swatches[1]).toBe('#2962ff');
 
     const auraCss = readFileSync(resolve(process.cwd(), 'src/styles/aura.css'), 'utf-8');
-    const cockpitStart = auraCss.indexOf(".app-shell[data-ui-style='cockpit']");
-    const zenStart = auraCss.indexOf(".app-shell[data-ui-style='zen']");
-    expect(cockpitStart).toBeGreaterThan(-1);
-    expect(zenStart).toBeGreaterThan(cockpitStart);
+    expect(auraCss).not.toContain("data-ui-style='cockpit'");
+    expect(auraCss).not.toContain("data-ui-style='zen'");
+    expect(auraCss).not.toContain("data-ui-style='studio'");
+    expect(auraCss).not.toContain("data-ui-style='command'");
 
-    const cockpitCss = auraCss.slice(cockpitStart, zenStart);
-    expect(cockpitCss).toContain('#3b82f6');
-    expect(cockpitCss).toContain('#2962ff');
-    expect(cockpitCss).not.toMatch(/#(?:eab308|f59e0b|fbbf24|fde047|d97706|b45309|ca8a04|92400e)/i);
-    expect(cockpitCss).not.toMatch(/(?:234,\s*179,\s*8|217,\s*119,\s*6|251,\s*191,\s*36)/);
-
-    const commandStart = auraCss.indexOf(".app-shell[data-ui-style='command']");
     const bentoStart = auraCss.indexOf(".app-shell[data-ui-style='bento']");
-    expect(commandStart).toBeGreaterThan(-1);
-    expect(bentoStart).toBeGreaterThan(commandStart);
-    const commandAndBentoCss = auraCss.slice(commandStart);
-    expect(commandAndBentoCss).toContain('#2962ff');
-    expect(commandAndBentoCss).not.toMatch(/#(?:eab308|f59e0b|fbbf24|fde047|d97706|b45309|ca8a04|92400e)/i);
-    // Light theme in Command style must override dark titlebar and preserve Insiderview logo visibility
-    expect(auraCss).toContain(".app-shell[data-ui-style='command'][data-theme='light'] .titlebar");
-    expect(auraCss).toContain(".app-shell[data-ui-style='command'][data-theme='light'] .titlebar-logo-menu-btn .header-brand-name");
+    expect(bentoStart).toBeGreaterThan(-1);
+    const bentoCss = auraCss.slice(bentoStart);
+    expect(bentoCss).toContain('#2962ff');
+    expect(bentoCss).not.toMatch(/#(?:eab308|f59e0b|fbbf24|fde047|d97706|b45309|ca8a04|92400e)/i);
   });
 
-  it('opens Zen Floating Canvas profile subflyout upward above bottom dock without clipping or bleed-through', () => {
-    const auraCss = readFileSync(resolve(process.cwd(), 'src/styles/aura.css'), 'utf-8');
-    expect(auraCss).toContain(".app-shell[data-ui-style='zen'] .top-toolbar .profile-popover");
-    expect(auraCss).toContain(".app-shell[data-ui-style='zen'] .top-toolbar .profile-subflyout");
-    expect(auraCss).toMatch(/\.app-shell\[data-ui-style='zen'\]\s+\.top-toolbar\s+\.profile-subflyout\s*\{[^}]*top:\s*auto\s*!important;[^}]*bottom:\s*-6px\s*!important;/s);
+  it('opens Quick Command Palette from StatusBar, filters commands & symbols, and toggles Zen Focus Mode', () => {
+    act(() => {
+      useAppStore.setState({ isCommandPaletteOpen: false, isZenMode: false });
+    });
+
+    render(
+      <>
+        <StatusBar />
+        <CommandPaletteModal />
+      </>,
+    );
+
+    expect(screen.queryByTestId('statusbar-db-size')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('command-palette-modal')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('statusbar-command-palette-btn'));
+    expect(screen.getByTestId('command-palette-modal')).toBeInTheDocument();
+
+    const input = screen.getByTestId('command-palette-input');
+    fireEvent.change(input, { target: { value: 'XAUUSD' } });
+    fireEvent.click(screen.getByTestId('command-palette-item-inst-EXNESS:FOREX:XAUUSD'));
+    expect(useAppStore.getState().selectedSymbol).toBe('XAUUSD');
+    expect(screen.queryByTestId('command-palette-modal')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('statusbar-zen-mode-btn'));
+    expect(useAppStore.getState().isZenMode).toBe(true);
+    fireEvent.click(screen.getByTestId('statusbar-zen-mode-btn'));
+    expect(useAppStore.getState().isZenMode).toBe(false);
   });
 });

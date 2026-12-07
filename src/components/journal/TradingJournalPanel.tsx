@@ -1,0 +1,2515 @@
+import React, { useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  BarChart3,
+  CalendarDays,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Import,
+  ListChecks,
+  Maximize2,
+  NotebookPen,
+  Plus,
+  Search,
+  Star,
+  Trash2,
+  TrendingUp,
+  X,
+} from 'lucide-react';
+import { useAppStore } from '../../store/useAppStore';
+import type { JournalTradeEntry } from '../../types/market';
+
+const SETUP_TAGS = [
+  'Breakout',
+  'Pullback',
+  'Reversal',
+  'Scalp',
+  'Swing',
+  'VWAP Bounce',
+  'Orderflow',
+  'Options',
+  'Live Execution',
+  'Other',
+];
+const EMOTION_TAGS = ['Calm', 'Confident', 'Neutral', 'FOMO', 'Fear', 'Revenge'];
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+type PeriodScope = 'all' | 'year' | 'month' | 'week' | 'today';
+type JournalSubTab = 'overview' | 'calendar' | 'trades';
+type BarGranularity = 'weekly' | 'monthly' | 'daily';
+
+interface JournalPalette {
+  bg: string;
+  panel: string;
+  panelAlt: string;
+  card: string;
+  border: string;
+  borderStrong: string;
+  text: string;
+  textSub: string;
+  textMuted: string;
+  gridLine: string;
+  accent: string;
+  green: string;
+  red: string;
+  amber: string;
+}
+
+function getJournalPalette(appTheme: string): JournalPalette {
+  const isLight = appTheme === 'light';
+  const isMidnight = appTheme === 'midnight';
+  return {
+    bg: isLight ? '#F8FAFC' : isMidnight ? '#060A12' : '#090D16',
+    panel: isLight ? '#FFFFFF' : isMidnight ? '#0B111E' : '#0D1322',
+    panelAlt: isLight ? '#F1F5F9' : '#0B101D',
+    card: isLight ? '#FFFFFF' : isMidnight ? '#0D1424' : '#0F1627',
+    border: isLight ? '#CBD5E1' : '#1E293B',
+    borderStrong: isLight ? '#94A3B8' : '#334155',
+    text: isLight ? '#0F172A' : '#E2E8F0',
+    textSub: isLight ? '#475569' : '#94A3B8',
+    textMuted: isLight ? '#64748B' : '#64748B',
+    gridLine: isLight ? '#E2E8F0' : '#172033',
+    accent: '#0284C7',
+    green: '#10B981',
+    red: '#F43F5E',
+    amber: '#FBBF24',
+  };
+}
+
+function formatDateTime(sec: number): string {
+  return new Date(sec * 1000).toLocaleString('en-US', {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+function toDatetimeLocalValue(sec: number): string {
+  const d = new Date(sec * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatPriceCompact(p: number): string {
+  if (!Number.isFinite(p)) return '0';
+  if (p >= 1000) return p.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  if (p >= 1) return p.toFixed(2);
+  return p.toFixed(4);
+}
+
+function formatPnlShort(val: number): string {
+  const abs = Math.abs(val);
+  const sign = val >= 0 ? '+' : '-';
+  if (abs >= 1000) return `${sign}$${(abs / 1000).toFixed(1)}K`;
+  return `${sign}$${abs.toFixed(0)}`;
+}
+
+function getMondayKey(date: Date): { key: string; label: string } {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const day = d.getDay();
+  const diff = day === 0 ? -6 : 1 - day;
+  d.setDate(d.getDate() + diff);
+  const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const label = d.toLocaleDateString('en-US', { month: 'short', day: '2-digit' });
+  return { key, label };
+}
+
+const EquityCurveGraph: React.FC<{ entries: JournalTradeEntry[]; palette: JournalPalette }> = ({
+  entries,
+  palette,
+}) => {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const series = useMemo(() => {
+    const chrono = [...entries].sort((a, b) => a.exitTime - b.exitTime);
+    let cum = 0;
+    let peak = 0;
+    return chrono.map((t, idx) => {
+      cum += t.netPnl;
+      if (cum > peak) peak = cum;
+      const dd = cum - peak;
+      return { idx: idx + 1, trade: t, cum, dd };
+    });
+  }, [entries]);
+
+  if (series.length === 0) {
+    return (
+      <div
+        style={{
+          height: 215,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontSize: 12,
+          color: palette.textMuted,
+          backgroundColor: palette.bg,
+          borderRadius: 8,
+          border: `1px solid ${palette.border}`,
+        }}
+      >
+        Trades add karein (Manual, Paper, ya Live Import) — cumulative P&amp;L curve yahan plot hoga.
+      </div>
+    );
+  }
+
+  const W = 620;
+  const H = 215;
+  const padL = 58;
+  const padR = 16;
+  const padT = 18;
+  const padB = 24;
+  const innerW = W - padL - padR;
+  const innerH = H - padT - padB;
+
+  const vals = [0, ...series.map((s) => s.cum)];
+  let minY = Math.min(...vals);
+  let maxY = Math.max(...vals);
+  const span = Math.max(10, maxY - minY);
+  minY -= span * 0.08;
+  maxY += span * 0.08;
+  const totalSpan = maxY - minY;
+
+  const xFor = (i: number) =>
+    series.length === 1 ? padL + innerW / 2 : padL + (i / (series.length - 1)) * innerW;
+  const yFor = (v: number) => padT + ((maxY - v) / totalSpan) * innerH;
+  const zeroY = yFor(0);
+
+  const pts = series.map((s, i) => `${xFor(i).toFixed(1)},${yFor(s.cum).toFixed(1)}`).join(' ');
+  const lastCum = series[series.length - 1].cum;
+  const lineColor = lastCum >= 0 ? palette.green : palette.red;
+  const fillColor = lastCum >= 0 ? 'rgba(16, 185, 129, 0.14)' : 'rgba(244, 63, 94, 0.14)';
+  const areaPath =
+    series.length > 1
+      ? `M ${xFor(0).toFixed(1)},${zeroY.toFixed(1)} L ${pts} L ${xFor(series.length - 1).toFixed(1)},${zeroY.toFixed(1)} Z`
+      : '';
+
+  const hovered = hoverIdx !== null ? series[hoverIdx] : null;
+
+  return (
+    <div style={{ position: 'relative' }}>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        style={{
+          width: '100%',
+          height: 215,
+          backgroundColor: palette.bg,
+          borderRadius: 8,
+          border: `1px solid ${palette.border}`,
+          display: 'block',
+        }}
+        onMouseLeave={() => setHoverIdx(null)}
+        onMouseMove={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const relX = ((e.clientX - rect.left) / rect.width) * W - padL;
+          const idx =
+            series.length === 1
+              ? 0
+              : Math.min(series.length - 1, Math.max(0, Math.round((relX / innerW) * (series.length - 1))));
+          setHoverIdx(idx);
+        }}
+      >
+        {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
+          const val = maxY - frac * totalSpan;
+          const y = padT + frac * innerH;
+          return (
+            <g key={frac}>
+              <line x1={padL} y1={y} x2={W - padR} y2={y} stroke={palette.gridLine} strokeWidth={1} />
+              <text x={8} y={y + 3} fill={palette.textMuted} fontSize={9.5} fontFamily="monospace">
+                {val >= 0 ? `$${val.toFixed(0)}` : `-$${Math.abs(val).toFixed(0)}`}
+              </text>
+            </g>
+          );
+        })}
+
+        <line x1={padL} y1={zeroY} x2={W - padR} y2={zeroY} stroke="#475569" strokeDasharray="4 4" />
+        {areaPath && <path d={areaPath} fill={fillColor} />}
+        {series.length > 1 && <polyline fill="none" stroke={lineColor} strokeWidth={2.2} points={pts} />}
+
+        {series.map((s, i) => (
+          <circle
+            key={s.trade.id}
+            cx={xFor(i)}
+            cy={yFor(s.cum)}
+            r={hoverIdx === i ? 4.5 : series.length <= 35 ? 2.6 : 0}
+            fill={s.trade.netPnl >= 0 ? '#34D399' : '#FB7185'}
+            stroke={palette.bg}
+            strokeWidth={1}
+          />
+        ))}
+
+        {hovered && (
+          <line
+            x1={xFor(hovered.idx - 1)}
+            y1={padT}
+            x2={xFor(hovered.idx - 1)}
+            y2={H - padB}
+            stroke="#38BDF8"
+            strokeDasharray="3 3"
+            strokeWidth={1}
+          />
+        )}
+      </svg>
+
+      {hovered && (
+        <div
+          style={{
+            pointerEvents: 'none',
+            position: 'absolute',
+            top: 8,
+            right: 12,
+            padding: '4px 10px',
+            borderRadius: 6,
+            backgroundColor: palette.panel,
+            border: `1px solid ${palette.borderStrong}`,
+            fontSize: 11,
+            fontFamily: 'monospace',
+            fontVariantNumeric: 'tabular-nums',
+            color: palette.text,
+            boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+          }}
+        >
+          <span style={{ color: palette.textSub }}>
+            #{hovered.idx} {hovered.trade.symbol}
+          </span>
+          <span style={{ color: hovered.trade.netPnl >= 0 ? palette.green : palette.red }}>
+            Trade: {hovered.trade.netPnl >= 0 ? '+' : ''}${hovered.trade.netPnl.toFixed(2)}
+          </span>
+          <span style={{ fontWeight: 700 }}>
+            Equity: {hovered.cum >= 0 ? '+' : ''}${hovered.cum.toFixed(2)}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const PeriodBarGraph: React.FC<{
+  entries: JournalTradeEntry[];
+  granularity: BarGranularity;
+  palette: JournalPalette;
+}> = ({ entries, granularity, palette }) => {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const buckets = useMemo(() => {
+    const map = new Map<string, { label: string; sortKey: string; pnl: number; count: number; wins: number }>();
+    for (const t of entries) {
+      const d = new Date(t.exitTime * 1000);
+      let sortKey = '';
+      let label = '';
+      if (granularity === 'monthly') {
+        sortKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        label = d.toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
+      } else if (granularity === 'weekly') {
+        const wk = getMondayKey(d);
+        sortKey = wk.key;
+        label = `Wk ${wk.label}`;
+      } else {
+        sortKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        label = d.toLocaleDateString('en-US', { month: 'short', day: '2-digit' });
+      }
+      const prev = map.get(sortKey) ?? { label, sortKey, pnl: 0, count: 0, wins: 0 };
+      prev.pnl += t.netPnl;
+      prev.count += 1;
+      if (t.netPnl > 0) prev.wins += 1;
+      map.set(sortKey, prev);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+      .slice(-18);
+  }, [entries, granularity]);
+
+  if (buckets.length === 0) {
+    return (
+      <div
+        style={{
+          height: 215,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontSize: 12,
+          color: palette.textMuted,
+          backgroundColor: palette.bg,
+          borderRadius: 8,
+          border: `1px solid ${palette.border}`,
+        }}
+      >
+        No period buckets yet.
+      </div>
+    );
+  }
+
+  const W = 540;
+  const H = 215;
+  const padL = 52;
+  const padR = 14;
+  const padT = 18;
+  const padB = 34;
+  const innerW = W - padL - padR;
+  const innerH = H - padT - padB;
+
+  const maxAbs = Math.max(10, ...buckets.map((b) => Math.abs(b.pnl))) * 1.15;
+  const hasNeg = buckets.some((b) => b.pnl < 0);
+  const hasPos = buckets.some((b) => b.pnl > 0);
+  const minY = hasNeg ? -maxAbs : 0;
+  const maxY = hasPos ? maxAbs : 0;
+  const spanY = Math.max(10, maxY - minY);
+  const yFor = (v: number) => padT + ((maxY - v) / spanY) * innerH;
+  const zeroY = yFor(0);
+  const barW = Math.max(10, Math.min(34, (innerW / buckets.length) * 0.62));
+  const hov = hoverIdx !== null ? buckets[hoverIdx] : null;
+
+  return (
+    <div style={{ position: 'relative' }}>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        style={{
+          width: '100%',
+          height: 215,
+          backgroundColor: palette.bg,
+          borderRadius: 8,
+          border: `1px solid ${palette.border}`,
+          display: 'block',
+        }}
+        onMouseLeave={() => setHoverIdx(null)}
+      >
+        <line x1={padL} y1={zeroY} x2={W - padR} y2={zeroY} stroke="#475569" strokeWidth={1} />
+        {[minY, (minY + maxY) / 2, maxY].map((tick, idx) => (
+          <text key={idx} x={6} y={yFor(tick) + 3} fill={palette.textMuted} fontSize={9} fontFamily="monospace">
+            {tick >= 0 ? `$${tick.toFixed(0)}` : `-$${Math.abs(tick).toFixed(0)}`}
+          </text>
+        ))}
+
+        {buckets.map((b, i) => {
+          const cx = padL + ((i + 0.5) / buckets.length) * innerW;
+          const topY = b.pnl >= 0 ? yFor(b.pnl) : zeroY;
+          const barH = Math.max(2, Math.abs(yFor(b.pnl) - zeroY));
+          const color = b.pnl >= 0 ? palette.green : palette.red;
+          const showLbl = buckets.length <= 10 || i % Math.ceil(buckets.length / 8) === 0;
+          return (
+            <g key={b.sortKey} onMouseEnter={() => setHoverIdx(i)} style={{ cursor: 'pointer' }}>
+              <rect
+                x={cx - barW / 2}
+                y={topY}
+                width={barW}
+                height={barH}
+                fill={color}
+                opacity={hoverIdx === null || hoverIdx === i ? 0.92 : 0.45}
+                rx={2.5}
+              />
+              {showLbl && (
+                <text x={cx} y={H - 10} textAnchor="middle" fill={palette.textSub} fontSize={9} fontFamily="monospace">
+                  {b.label}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+
+      {hov && (
+        <div
+          style={{
+            pointerEvents: 'none',
+            position: 'absolute',
+            top: 8,
+            right: 12,
+            padding: '4px 10px',
+            borderRadius: 6,
+            backgroundColor: palette.panel,
+            border: `1px solid ${palette.borderStrong}`,
+            fontSize: 11,
+            fontFamily: 'monospace',
+            fontVariantNumeric: 'tabular-nums',
+            color: palette.text,
+            boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+            display: 'flex',
+            gap: 10,
+          }}
+        >
+          <span style={{ color: palette.textSub }}>{hov.label}</span>
+          <span style={{ color: hov.pnl >= 0 ? palette.green : palette.red, fontWeight: 700 }}>
+            {hov.pnl >= 0 ? '+' : ''}${hov.pnl.toFixed(2)}
+          </span>
+          <span style={{ color: palette.textSub }}>
+            {hov.count}T · {((hov.wins / hov.count) * 100).toFixed(0)}% Win
+          </span>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const MonthlyCalendarView: React.FC<{
+  entries: JournalTradeEntry[];
+  onSelectDayTrades: (dayKey: string) => void;
+  palette: JournalPalette;
+}> = ({ entries, onSelectDayTrades, palette }) => {
+  const [cursor, setCursor] = useState(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
+
+  const year = cursor.getFullYear();
+  const month = cursor.getMonth();
+  const monthLabel = cursor.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+
+  const dailyMap = useMemo(() => {
+    const map = new Map<string, { pnl: number; count: number; wins: number }>();
+    for (const t of entries) {
+      const d = new Date(t.exitTime * 1000);
+      const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const cur = map.get(k) ?? { pnl: 0, count: 0, wins: 0 };
+      cur.pnl += t.netPnl;
+      cur.count += 1;
+      if (t.netPnl > 0) cur.wins += 1;
+      map.set(k, cur);
+    }
+    return map;
+  }, [entries]);
+
+  const calendarWeeks = useMemo(() => {
+    const firstDay = new Date(year, month, 1);
+    const startOffset = (firstDay.getDay() + 6) % 7;
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+    const cells: Array<{ day: number | null; key: string; stats: { pnl: number; count: number; wins: number } | null }> = [];
+    for (let i = 0; i < startOffset; i++) {
+      cells.push({ day: null, key: `empty_start_${i}`, stats: null });
+    }
+    for (let d = 1; d <= daysInMonth; d++) {
+      const key = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      cells.push({ day: d, key, stats: dailyMap.get(key) ?? null });
+    }
+    while (cells.length % 7 !== 0) {
+      cells.push({ day: null, key: `empty_end_${cells.length}`, stats: null });
+    }
+
+    const weeks: Array<{
+      weekNum: number;
+      days: typeof cells;
+      weekPnl: number;
+      weekTrades: number;
+    }> = [];
+    for (let i = 0; i < cells.length; i += 7) {
+      const slice = cells.slice(i, i + 7);
+      let weekPnl = 0;
+      let weekTrades = 0;
+      for (const c of slice) {
+        if (c.stats) {
+          weekPnl += c.stats.pnl;
+          weekTrades += c.stats.count;
+        }
+      }
+      weeks.push({ weekNum: i / 7 + 1, days: slice, weekPnl, weekTrades });
+    }
+    return weeks;
+  }, [year, month, dailyMap]);
+
+  const monthSummary = useMemo(() => {
+    let pnl = 0;
+    let trades = 0;
+    let greenDays = 0;
+    let redDays = 0;
+    for (const w of calendarWeeks) {
+      pnl += w.weekPnl;
+      trades += w.weekTrades;
+      for (const d of w.days) {
+        if (d.stats && d.stats.count > 0) {
+          if (d.stats.pnl >= 0) greenDays++;
+          else redDays++;
+        }
+      }
+    }
+    return { pnl, trades, greenDays, redDays };
+  }, [calendarWeeks]);
+
+  return (
+    <div style={{ padding: 16, overflowY: 'auto', flex: 1, backgroundColor: palette.bg }}>
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          marginBottom: 14,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            type="button"
+            onClick={() => setCursor(new Date(year, month - 1, 1))}
+            style={{
+              padding: 6,
+              borderRadius: 6,
+              backgroundColor: palette.card,
+              border: `1px solid ${palette.border}`,
+              color: palette.textSub,
+              cursor: 'pointer',
+              display: 'inline-flex',
+            }}
+          >
+            <ChevronLeft size={15} />
+          </button>
+          <span style={{ fontSize: 14, fontWeight: 700, minWidth: 150, textAlign: 'center', color: palette.text }}>
+            {monthLabel}
+          </span>
+          <button
+            type="button"
+            onClick={() => setCursor(new Date(year, month + 1, 1))}
+            style={{
+              padding: 6,
+              borderRadius: 6,
+              backgroundColor: palette.card,
+              border: `1px solid ${palette.border}`,
+              color: palette.textSub,
+              cursor: 'pointer',
+              display: 'inline-flex',
+            }}
+          >
+            <ChevronRight size={15} />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const n = new Date();
+              setCursor(new Date(n.getFullYear(), n.getMonth(), 1));
+            }}
+            style={{
+              padding: '5px 10px',
+              borderRadius: 6,
+              backgroundColor: palette.card,
+              border: `1px solid ${palette.border}`,
+              color: '#38BDF8',
+              fontSize: 11,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            Current Month
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16, fontSize: 12, fontFamily: 'monospace' }}>
+          <span>
+            <span style={{ color: palette.textMuted, fontFamily: 'inherit', marginRight: 6 }}>Month P&amp;L:</span>
+            <strong style={{ color: monthSummary.pnl >= 0 ? palette.green : palette.red }}>
+              {monthSummary.pnl >= 0 ? '+' : ''}${monthSummary.pnl.toFixed(2)}
+            </strong>
+          </span>
+          <span style={{ color: palette.textSub }}>
+            {monthSummary.trades} Trades ·{' '}
+            <span style={{ color: palette.green }}>{monthSummary.greenDays} Green</span> /{' '}
+            <span style={{ color: palette.red }}>{monthSummary.redDays} Red</span> Days
+          </span>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(8, minmax(0, 1fr))', gap: 6 }}>
+        {WEEKDAYS.map((wd) => (
+          <div
+            key={wd}
+            style={{
+              textAlign: 'center',
+              padding: '4px 0',
+              fontSize: 10.5,
+              fontWeight: 600,
+              textTransform: 'uppercase',
+              color: palette.textMuted,
+            }}
+          >
+            {wd}
+          </div>
+        ))}
+        <div
+          style={{
+            textAlign: 'center',
+            padding: '4px 0',
+            fontSize: 10.5,
+            fontWeight: 600,
+            textTransform: 'uppercase',
+            color: '#38BDF8',
+          }}
+        >
+          Week Total
+        </div>
+
+        {calendarWeeks.map((wk) => (
+          <React.Fragment key={wk.weekNum}>
+            {wk.days.map((c) => {
+              if (c.day === null) {
+                return (
+                  <div
+                    key={c.key}
+                    style={{
+                      height: 78,
+                      borderRadius: 8,
+                      backgroundColor: palette.panelAlt,
+                      border: `1px solid ${palette.border}`,
+                      opacity: 0.45,
+                    }}
+                  />
+                );
+              }
+              const has = Boolean(c.stats && c.stats.count > 0);
+              const win = (c.stats?.pnl ?? 0) >= 0;
+              return (
+                <button
+                  key={c.key}
+                  type="button"
+                  onClick={() => has && onSelectDayTrades(c.key)}
+                  style={{
+                    height: 78,
+                    padding: 8,
+                    borderRadius: 8,
+                    border: `1px solid ${
+                      has
+                        ? win
+                          ? 'rgba(16, 185, 129, 0.5)'
+                          : 'rgba(244, 63, 94, 0.5)'
+                        : palette.border
+                    }`,
+                    backgroundColor: has
+                      ? win
+                        ? 'rgba(16, 185, 129, 0.13)'
+                        : 'rgba(244, 63, 94, 0.13)'
+                      : palette.card,
+                    textAlign: 'left',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                    cursor: has ? 'pointer' : 'default',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                    <span style={{ fontSize: 11, fontFamily: 'monospace', fontWeight: 600, color: palette.textSub }}>
+                      {c.day}
+                    </span>
+                    {has && (
+                      <span style={{ fontSize: 10, fontFamily: 'monospace', color: palette.textSub }}>
+                        {c.stats!.count}T
+                      </span>
+                    )}
+                  </div>
+                  {has ? (
+                    <div>
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          fontFamily: 'monospace',
+                          fontWeight: 700,
+                          color: win ? '#34D399' : '#FB7185',
+                        }}
+                      >
+                        {formatPnlShort(c.stats!.pnl)}
+                      </div>
+                      <div style={{ fontSize: 9.5, fontFamily: 'monospace', color: palette.textSub }}>
+                        {((c.stats!.wins / c.stats!.count) * 100).toFixed(0)}% Win
+                      </div>
+                    </div>
+                  ) : (
+                    <span style={{ fontSize: 10, color: palette.textMuted }}>—</span>
+                  )}
+                </button>
+              );
+            })}
+
+            <div
+              style={{
+                height: 78,
+                padding: 8,
+                borderRadius: 8,
+                border: `1px solid ${
+                  wk.weekTrades > 0
+                    ? wk.weekPnl >= 0
+                      ? 'rgba(16, 185, 129, 0.5)'
+                      : 'rgba(244, 63, 94, 0.5)'
+                    : palette.border
+                }`,
+                backgroundColor:
+                  wk.weekTrades > 0
+                    ? wk.weekPnl >= 0
+                      ? 'rgba(16, 185, 129, 0.18)'
+                      : 'rgba(244, 63, 94, 0.18)'
+                    : palette.panelAlt,
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+              }}
+            >
+              <span style={{ fontSize: 10, fontWeight: 700, textTransform: 'uppercase', color: palette.textMuted }}>
+                Week {wk.weekNum}
+              </span>
+              {wk.weekTrades > 0 ? (
+                <div>
+                  <div
+                    style={{
+                      fontSize: 13,
+                      fontFamily: 'monospace',
+                      fontWeight: 700,
+                      color: wk.weekPnl >= 0 ? '#34D399' : '#FB7185',
+                    }}
+                  >
+                    {wk.weekPnl >= 0 ? '+' : ''}${wk.weekPnl.toFixed(0)}
+                  </div>
+                  <div style={{ fontSize: 10, fontFamily: 'monospace', color: palette.textSub }}>
+                    {wk.weekTrades} trades
+                  </div>
+                </div>
+              ) : (
+                <span style={{ fontSize: 10, color: palette.textMuted }}>No trades</span>
+              )}
+            </div>
+          </React.Fragment>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
+  const appTheme = useAppStore((s) => s.appTheme);
+  const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+  const paperTradeHistory = useAppStore((s) => s.paperTradeHistory);
+  const liveOrders = useAppStore((s) => s.liveOrders);
+  const journalEntries = useAppStore((s) => s.journalEntries);
+  const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
+  const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
+  const addJournalEntry = useAppStore((s) => s.addJournalEntry);
+  const updateJournalEntry = useAppStore((s) => s.updateJournalEntry);
+  const deleteJournalEntry = useAppStore((s) => s.deleteJournalEntry);
+  const clearJournalEntries = useAppStore((s) => s.clearJournalEntries);
+  const importPaperTradesToJournal = useAppStore((s) => s.importPaperTradesToJournal);
+  const latestClose = useAppStore((s) => {
+    const c = s.candles;
+    return c.length > 0 ? c[c.length - 1].close : 0;
+  });
+
+  const palette = useMemo(() => getJournalPalette(appTheme), [appTheme]);
+
+  const [subTab, setSubTab] = useState<JournalSubTab>('overview');
+  const [period, setPeriod] = useState<PeriodScope>('all');
+  const [barGranularity, setBarGranularity] = useState<BarGranularity>('weekly');
+
+  const [selectedId, setSelectedId] = useState<string | null>(() => journalEntries[0]?.id ?? null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sideFilter, setSideFilter] = useState<'ALL' | 'LONG' | 'SHORT'>('ALL');
+  const [outcomeFilter, setOutcomeFilter] = useState<'ALL' | 'WIN' | 'LOSS'>('ALL');
+  const [sourceFilter, setSourceFilter] = useState<'ALL' | 'paper' | 'live' | 'manual'>('ALL');
+  const [dayFilter, setDayFilter] = useState<string>('');
+  const [notice, setNotice] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  // Manual trade modal state
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [formSymbol, setFormSymbol] = useState(selectedSymbol || 'BTCUSDT');
+  const [formSide, setFormSide] = useState<'LONG' | 'SHORT'>('LONG');
+  const [formQty, setFormQty] = useState('0.1');
+  const [formEntryPx, setFormEntryPx] = useState(() => (latestClose > 0 ? String(latestClose) : ''));
+  const [formExitPx, setFormExitPx] = useState(() => (latestClose > 0 ? String(latestClose) : ''));
+  const [formFees, setFormFees] = useState('0');
+  const [formEntryTime, setFormEntryTime] = useState(() =>
+    toDatetimeLocalValue(Math.floor(Date.now() / 1000) - 3600),
+  );
+  const [formExitTime, setFormExitTime] = useState(() =>
+    toDatetimeLocalValue(Math.floor(Date.now() / 1000)),
+  );
+  const [formSetup, setFormSetup] = useState('Breakout');
+  const [formEmotion, setFormEmotion] = useState('Calm');
+  const [formRating, setFormRating] = useState<1 | 2 | 3 | 4 | 5>(4);
+  const [formNotes, setFormNotes] = useState('');
+
+  const unimportedCount = useMemo(() => {
+    const existingPaper = new Set(
+      journalEntries
+        .filter((j) => j.source === 'paper')
+        .map((j) => `${j.paperTradeId ?? ''}:${j.entryTime}:${j.exitTime}:${j.symbol}`),
+    );
+    const existingLive = new Set(
+      journalEntries
+        .filter((j) => j.source === 'live')
+        .map((j) => `${j.liveOrderId ?? ''}:${j.exitTime}:${j.symbol}`),
+    );
+    let count = 0;
+    for (const pt of paperTradeHistory) {
+      const entrySec = Math.floor((pt.entryTimeMs || Date.now()) / 1000);
+      const exitSec = Math.floor((pt.exitTimeMs || Date.now()) / 1000);
+      if (!existingPaper.has(`${pt.id}:${entrySec}:${exitSec}:${pt.symbol.toUpperCase()}`)) {
+        count += 1;
+      }
+    }
+    for (const lo of liveOrders) {
+      if (lo.status !== 'CLOSED' || typeof lo.exitPrice !== 'number') continue;
+      const exitSec = Math.floor((lo.closedAtMs || lo.createdAtMs) / 1000);
+      if (!existingLive.has(`${lo.id}:${exitSec}:${lo.symbol.toUpperCase()}`)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [paperTradeHistory, liveOrders, journalEntries]);
+
+  const periodEntries = useMemo(() => {
+    if (period === 'all') return journalEntries;
+    const now = new Date();
+    let cutoffSec = 0;
+    if (period === 'today') {
+      cutoffSec = Math.floor(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000);
+    } else if (period === 'week') {
+      const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const diff = monday.getDay() === 0 ? -6 : 1 - monday.getDay();
+      monday.setDate(monday.getDate() + diff);
+      cutoffSec = Math.floor(monday.getTime() / 1000);
+    } else if (period === 'month') {
+      cutoffSec = Math.floor(new Date(now.getFullYear(), now.getMonth(), 1).getTime() / 1000);
+    } else if (period === 'year') {
+      cutoffSec = Math.floor(new Date(now.getFullYear(), 0, 1).getTime() / 1000);
+    }
+    return journalEntries.filter((e) => e.exitTime >= cutoffSec);
+  }, [journalEntries, period]);
+
+  const filteredEntries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return periodEntries.filter((e) => {
+      if (sideFilter !== 'ALL' && e.side !== sideFilter) return false;
+      if (sourceFilter !== 'ALL' && e.source !== sourceFilter) return false;
+      if (outcomeFilter === 'WIN' && e.netPnl <= 0) return false;
+      if (outcomeFilter === 'LOSS' && e.netPnl > 0) return false;
+      if (dayFilter) {
+        const d = new Date(e.exitTime * 1000);
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        if (key !== dayFilter) return false;
+      }
+      if (
+        q &&
+        !e.symbol.toLowerCase().includes(q) &&
+        !e.setup.toLowerCase().includes(q) &&
+        !e.emotion.toLowerCase().includes(q) &&
+        !e.notes.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [periodEntries, searchQuery, sideFilter, sourceFilter, outcomeFilter, dayFilter]);
+
+  const stats = useMemo(() => {
+    const chrono = [...periodEntries].sort((a, b) => a.exitTime - b.exitTime);
+    let totalPnl = 0;
+    let grossWin = 0;
+    let grossLoss = 0;
+    let wins = 0;
+    let bestTrade = 0;
+    let worstTrade = 0;
+    let cum = 0;
+    let peak = 0;
+    let maxDd = 0;
+    let curWinStreak = 0;
+    let maxWinStreak = 0;
+    let ratingSum = 0;
+
+    for (const e of chrono) {
+      totalPnl += e.netPnl;
+      ratingSum += e.rating;
+      if (e.netPnl > bestTrade) bestTrade = e.netPnl;
+      if (e.netPnl < worstTrade) worstTrade = e.netPnl;
+      if (e.netPnl > 0) {
+        wins++;
+        grossWin += e.netPnl;
+        curWinStreak++;
+        if (curWinStreak > maxWinStreak) maxWinStreak = curWinStreak;
+      } else {
+        grossLoss += Math.abs(e.netPnl);
+        curWinStreak = 0;
+      }
+      cum += e.netPnl;
+      if (cum > peak) peak = cum;
+      const dd = peak - cum;
+      if (dd > maxDd) maxDd = dd;
+    }
+
+    const total = chrono.length;
+    const losses = total - wins;
+    const winRate = total > 0 ? (wins / total) * 100 : 0;
+    const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99.9 : 0;
+    const expectancy = total > 0 ? totalPnl / total : 0;
+    const avgWin = wins > 0 ? grossWin / wins : 0;
+    const avgLoss = losses > 0 ? grossLoss / losses : 0;
+    const avgRating = total > 0 ? ratingSum / total : 0;
+
+    return {
+      totalPnl,
+      grossWin,
+      grossLoss,
+      wins,
+      losses,
+      total,
+      winRate,
+      pf,
+      expectancy,
+      avgWin,
+      avgLoss,
+      bestTrade,
+      worstTrade,
+      maxDd,
+      maxWinStreak,
+      curWinStreak,
+      avgRating,
+    };
+  }, [periodEntries]);
+
+  const setupStats = useMemo(() => {
+    const map = new Map<string, { setup: string; pnl: number; count: number; wins: number }>();
+    for (const e of periodEntries) {
+      const k = e.setup || 'Other';
+      const cur = map.get(k) ?? { setup: k, pnl: 0, count: 0, wins: 0 };
+      cur.pnl += e.netPnl;
+      cur.count += 1;
+      if (e.netPnl > 0) cur.wins += 1;
+      map.set(k, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => b.pnl - a.pnl);
+  }, [periodEntries]);
+
+  const emotionStats = useMemo(() => {
+    const map = new Map<string, { emotion: string; pnl: number; count: number; wins: number }>();
+    for (const e of periodEntries) {
+      const k = e.emotion || 'Neutral';
+      const cur = map.get(k) ?? { emotion: k, pnl: 0, count: 0, wins: 0 };
+      cur.pnl += e.netPnl;
+      cur.count += 1;
+      if (e.netPnl > 0) cur.wins += 1;
+      map.set(k, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => b.pnl - a.pnl);
+  }, [periodEntries]);
+
+  const weekdayStats = useMemo(() => {
+    const arr = WEEKDAYS.map((name) => ({ name, pnl: 0, count: 0 }));
+    for (const e of periodEntries) {
+      const idx = (new Date(e.exitTime * 1000).getDay() + 6) % 7;
+      arr[idx].pnl += e.netPnl;
+      arr[idx].count += 1;
+    }
+    return arr;
+  }, [periodEntries]);
+
+  const selectedEntry: JournalTradeEntry | null = useMemo(() => {
+    if (filteredEntries.length === 0) return null;
+    return filteredEntries.find((e) => e.id === selectedId) ?? filteredEntries[0];
+  }, [filteredEntries, selectedId]);
+
+  const previewNumbers = useMemo(() => {
+    const qty = Number(formQty) || 0;
+    const en = Number(formEntryPx) || 0;
+    const ex = Number(formExitPx) || 0;
+    const fee = Math.max(0, Number(formFees) || 0);
+    const gross = formSide === 'LONG' ? (ex - en) * qty : (en - ex) * qty;
+    const net = gross - fee;
+    const notional = en * qty;
+    const pct = notional > 0 ? (net / notional) * 100 : 0;
+    return { net, pct, valid: qty > 0 && en > 0 && ex > 0 };
+  }, [formSide, formQty, formEntryPx, formExitPx, formFees]);
+
+  const showToast = (msg: string) => {
+    setNotice(msg);
+    window.setTimeout(() => {
+      setNotice((prev) => (prev === msg ? null : prev));
+    }, 3500);
+  };
+
+  const handleImportTrades = () => {
+    const { imported, skipped } = importPaperTradesToJournal();
+    if (imported > 0) {
+      showToast(`Imported ${imported} trade${imported > 1 ? 's' : ''} into Trading Journal!`);
+    } else if (paperTradeHistory.length === 0 && liveOrders.every((o) => o.status !== 'CLOSED')) {
+      showToast('Abhi koi closed Paper ya Live trade nahi hai.');
+    } else {
+      showToast(`Sabhi ${skipped} trades already journal mein imported hain.`);
+    }
+  };
+
+  const handleOpenManualForm = () => {
+    setFormSymbol(selectedSymbol || 'BTCUSDT');
+    if (latestClose > 0) {
+      const pxStr = latestClose >= 100 ? latestClose.toFixed(2) : latestClose.toFixed(4);
+      setFormEntryPx(pxStr);
+      setFormExitPx(pxStr);
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    setFormEntryTime(toDatetimeLocalValue(nowSec - 1800));
+    setFormExitTime(toDatetimeLocalValue(nowSec));
+    setFormNotes('');
+    setShowAddForm(true);
+  };
+
+  const handleSaveManualTrade = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!previewNumbers.valid) {
+      showToast('Valid Qty, Entry Price aur Exit Price enter karein.');
+      return;
+    }
+    const entrySec =
+      Math.floor(new Date(formEntryTime).getTime() / 1000) || Math.floor(Date.now() / 1000);
+    const exitSec =
+      Math.floor(new Date(formExitTime).getTime() / 1000) || Math.floor(Date.now() / 1000);
+    const newId = addJournalEntry({
+      source: 'manual',
+      symbol: (formSymbol.trim() || selectedSymbol || 'BTCUSDT').toUpperCase(),
+      side: formSide,
+      qty: Number(formQty),
+      entryPrice: Number(formEntryPx),
+      exitPrice: Number(formExitPx),
+      entryTime: entrySec,
+      exitTime: Math.max(entrySec, exitSec),
+      fees: Math.max(0, Number(formFees) || 0),
+      netPnl: previewNumbers.net,
+      pnlPct: previewNumbers.pct,
+      setup: formSetup,
+      emotion: formEmotion,
+      rating: formRating,
+      notes: formNotes.trim(),
+    });
+    setSelectedId(newId);
+    setShowAddForm(false);
+    showToast('Manual trade added to Journal!');
+  };
+
+  const handleExportCsv = () => {
+    if (filteredEntries.length === 0) return;
+    const headers = [
+      'ID',
+      'Source',
+      'Symbol',
+      'Side',
+      'Qty',
+      'EntryPrice',
+      'ExitPrice',
+      'EntryTime',
+      'ExitTime',
+      'Fees',
+      'NetPnl',
+      'PnlPct',
+      'Setup',
+      'Emotion',
+      'Rating',
+      'Notes',
+    ];
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = filteredEntries.map((e) =>
+      [
+        e.id,
+        e.source,
+        e.symbol,
+        e.side,
+        e.qty,
+        e.entryPrice,
+        e.exitPrice,
+        new Date(e.entryTime * 1000).toISOString(),
+        new Date(e.exitTime * 1000).toISOString(),
+        e.fees,
+        e.netPnl.toFixed(2),
+        e.pnlPct.toFixed(2),
+        e.setup,
+        e.emotion,
+        e.rating,
+        e.notes,
+      ]
+        .map(esc)
+        .join(','),
+    );
+    const blob = new Blob([[headers.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `insiderview-trading-journal-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const maxWeekdayAbs = Math.max(10, ...weekdayStats.map((w) => Math.abs(w.pnl)));
+
+  return (
+    <div
+      data-testid="trading-journal-panel"
+      style={{
+        flex: 1,
+        display: 'flex',
+        flexDirection: 'column',
+        minHeight: 0,
+        backgroundColor: palette.bg,
+        color: palette.text,
+        userSelect: 'none',
+        overflow: 'hidden',
+        position: 'relative',
+      }}
+    >
+      {/* Row 1: Header */}
+      <div
+        style={{
+          minHeight: 46,
+          padding: '6px 14px',
+          backgroundColor: palette.panel,
+          borderBottom: `1px solid ${palette.border}`,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexWrap: 'wrap',
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          {embedded ? (
+            <button
+              type="button"
+              data-testid="journal-fullscreen-btn"
+              title="Open Trading Journal in Full Workspace"
+              onClick={() => {
+                setPaperBottomPanelOpen(false);
+                setActiveWorkspace('journal');
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '5px 10px',
+                borderRadius: 6,
+                backgroundColor: palette.panelAlt,
+                border: `1px solid ${palette.border}`,
+                color: palette.text,
+                fontSize: 11.5,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <Maximize2 size={13} color="#38BDF8" />
+              <span>Full Screen</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="journal-back-to-chart-btn"
+              onClick={() => setActiveWorkspace('chart')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '5px 10px',
+                borderRadius: 6,
+                backgroundColor: palette.panelAlt,
+                border: `1px solid ${palette.border}`,
+                color: palette.text,
+                fontSize: 11.5,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <ArrowLeft size={14} color="#34D399" />
+              <span>Chart</span>
+            </button>
+          )}
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <NotebookPen size={16} color="#34D399" />
+            <span style={{ fontSize: 13.5, fontWeight: 700 }}>Trading Journal &amp; Analytics</span>
+            <span
+              data-testid="journal-trade-count-badge"
+              style={{
+                padding: '2px 7px',
+                borderRadius: 5,
+                backgroundColor: 'rgba(16, 185, 129, 0.16)',
+                border: '1px solid rgba(16, 185, 129, 0.4)',
+                color: '#34D399',
+                fontSize: 10,
+                fontWeight: 700,
+              }}
+            >
+              {periodEntries.length} TRADES
+            </span>
+          </div>
+
+          <div
+            style={{
+              display: 'inline-flex',
+              gap: 2,
+              backgroundColor: palette.bg,
+              padding: 3,
+              borderRadius: 8,
+              border: `1px solid ${palette.border}`,
+            }}
+          >
+            {(
+              [
+                { id: 'all', label: 'All Time' },
+                { id: 'year', label: 'This Year' },
+                { id: 'month', label: 'This Month' },
+                { id: 'week', label: 'This Week' },
+                { id: 'today', label: 'Today' },
+              ] as const
+            ).map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setPeriod(p.id)}
+                style={{
+                  padding: '4px 10px',
+                  borderRadius: 6,
+                  border: 'none',
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  backgroundColor: period === p.id ? '#089981' : 'transparent',
+                  color: period === p.id ? '#FFFFFF' : palette.textSub,
+                }}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {notice && (
+            <span
+              data-testid="journal-toast-notice"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '4px 10px',
+                borderRadius: 6,
+                backgroundColor: 'rgba(16, 185, 129, 0.18)',
+                border: '1px solid rgba(16, 185, 129, 0.45)',
+                color: '#34D399',
+                fontSize: 11,
+                fontWeight: 500,
+              }}
+            >
+              <CheckCircle2 size={13} />
+              {notice}
+            </span>
+          )}
+
+          <button
+            type="button"
+            data-testid="journal-import-trades-btn"
+            onClick={handleImportTrades}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '6px 11px',
+              borderRadius: 6,
+              backgroundColor: 'rgba(16, 185, 129, 0.16)',
+              border: '1px solid rgba(16, 185, 129, 0.55)',
+              color: '#34D399',
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            <Import size={13} />
+            <span>Import Paper / Live</span>
+            {unimportedCount > 0 && (
+              <span
+                style={{
+                  padding: '1px 6px',
+                  borderRadius: 4,
+                  backgroundColor: '#10B981',
+                  color: '#02140D',
+                  fontSize: 10,
+                  fontWeight: 700,
+                }}
+              >
+                +{unimportedCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="journal-add-manual-btn"
+            onClick={handleOpenManualForm}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '6px 12px',
+              borderRadius: 6,
+              border: 'none',
+              backgroundColor: '#0284C7',
+              color: '#FFFFFF',
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            <Plus size={14} />
+            <span>Log Manual Trade</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={filteredEntries.length === 0}
+            onClick={handleExportCsv}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '6px 10px',
+              borderRadius: 6,
+              backgroundColor: palette.bg,
+              border: `1px solid ${palette.border}`,
+              color: palette.text,
+              opacity: filteredEntries.length === 0 ? 0.45 : 1,
+              fontSize: 11.5,
+              cursor: filteredEntries.length === 0 ? 'not-allowed' : 'pointer',
+            }}
+          >
+            <Download size={13} />
+            <span>CSV</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Sub-Navigation Tabs */}
+      <div
+        style={{
+          padding: '6px 14px',
+          backgroundColor: palette.panelAlt,
+          borderBottom: `1px solid ${palette.border}`,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexShrink: 0,
+        }}
+      >
+        <div
+          style={{
+            display: 'inline-flex',
+            gap: 4,
+            backgroundColor: palette.bg,
+            padding: 3,
+            borderRadius: 8,
+            border: `1px solid ${palette.border}`,
+          }}
+        >
+          <button
+            type="button"
+            data-testid="journal-tab-overview"
+            onClick={() => setSubTab('overview')}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '5px 12px',
+              borderRadius: 6,
+              border: 'none',
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+              backgroundColor: subTab === 'overview' ? '#0284C7' : 'transparent',
+              color: subTab === 'overview' ? '#FFFFFF' : palette.textSub,
+            }}
+          >
+            <TrendingUp size={13} />
+            <span>Overview &amp; Graphs</span>
+          </button>
+          <button
+            type="button"
+            data-testid="journal-tab-calendar"
+            onClick={() => setSubTab('calendar')}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '5px 12px',
+              borderRadius: 6,
+              border: 'none',
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+              backgroundColor: subTab === 'calendar' ? '#0284C7' : 'transparent',
+              color: subTab === 'calendar' ? '#FFFFFF' : palette.textSub,
+            }}
+          >
+            <CalendarDays size={13} />
+            <span>Calendar (Month / Week)</span>
+          </button>
+          <button
+            type="button"
+            data-testid="journal-tab-trades"
+            onClick={() => setSubTab('trades')}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '5px 12px',
+              borderRadius: 6,
+              border: 'none',
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+              backgroundColor: subTab === 'trades' ? '#0284C7' : 'transparent',
+              color: subTab === 'trades' ? '#FFFFFF' : palette.textSub,
+            }}
+          >
+            <ListChecks size={13} />
+            <span>Trade Log &amp; Notes ({filteredEntries.length})</span>
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 11 }}>
+          {dayFilter && (
+            <button
+              type="button"
+              onClick={() => setDayFilter('')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '3px 8px',
+                borderRadius: 5,
+                backgroundColor: 'rgba(2, 132, 199, 0.2)',
+                border: '1px solid rgba(2, 132, 199, 0.5)',
+                color: '#38BDF8',
+                fontSize: 11,
+                cursor: 'pointer',
+              }}
+            >
+              <span>Day: {dayFilter}</span>
+              <X size={12} />
+            </button>
+          )}
+          {journalEntries.length > 0 &&
+            (confirmClear ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span style={{ color: palette.red, fontSize: 11 }}>Clear all?</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearJournalEntries();
+                    setConfirmClear(false);
+                  }}
+                  style={{
+                    padding: '2px 8px',
+                    borderRadius: 4,
+                    border: 'none',
+                    backgroundColor: palette.red,
+                    color: '#FFFFFF',
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Yes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(false)}
+                  style={{
+                    padding: '2px 8px',
+                    borderRadius: 4,
+                    border: `1px solid ${palette.border}`,
+                    backgroundColor: palette.card,
+                    color: palette.textSub,
+                    fontSize: 10.5,
+                    cursor: 'pointer',
+                  }}
+                >
+                  No
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmClear(true)}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: palette.textMuted,
+                  fontSize: 11,
+                  cursor: 'pointer',
+                }}
+              >
+                Clear Journal
+              </button>
+            ))}
+        </div>
+      </div>
+
+      {/* Main Content */}
+      <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+        {subTab === 'overview' && (
+          <div style={{ flex: 1, overflowY: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
+            {/* 6 Institutional KPI Cards */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 10 }}>
+              <div style={{ padding: 12, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
+                  Net P&amp;L
+                </div>
+                <div
+                  data-testid="journal-kpi-net-pnl"
+                  style={{
+                    fontSize: 20,
+                    fontFamily: 'monospace',
+                    fontWeight: 700,
+                    marginTop: 4,
+                    color: stats.totalPnl >= 0 ? palette.green : palette.red,
+                  }}
+                >
+                  {stats.totalPnl >= 0 ? '+' : ''}${stats.totalPnl.toFixed(2)}
+                </div>
+                <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
+                  W: +${stats.grossWin.toFixed(0)} · L: -${stats.grossLoss.toFixed(0)}
+                </div>
+              </div>
+
+              <div style={{ padding: 12, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
+                  Win Rate
+                </div>
+                <div style={{ fontSize: 20, fontFamily: 'monospace', fontWeight: 700, marginTop: 4 }}>
+                  {stats.winRate.toFixed(1)}%
+                </div>
+                <div style={{ width: '100%', height: 6, backgroundColor: palette.border, borderRadius: 99, overflow: 'hidden', marginTop: 6 }}>
+                  <div style={{ height: '100%', backgroundColor: palette.green, width: `${stats.winRate}%` }} />
+                </div>
+                <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
+                  {stats.wins} Wins · {stats.losses} Losses
+                </div>
+              </div>
+
+              <div style={{ padding: 12, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
+                  Profit Factor &amp; Exp
+                </div>
+                <div style={{ fontSize: 20, fontFamily: 'monospace', fontWeight: 700, marginTop: 4, color: '#38BDF8' }}>
+                  {stats.pf.toFixed(2)}
+                </div>
+                <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
+                  Exp: {stats.expectancy >= 0 ? '+' : ''}${stats.expectancy.toFixed(2)}/trade
+                </div>
+              </div>
+
+              <div style={{ padding: 12, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
+                  Max Drawdown
+                </div>
+                <div style={{ fontSize: 20, fontFamily: 'monospace', fontWeight: 700, marginTop: 4, color: '#FB7185' }}>
+                  -${stats.maxDd.toFixed(2)}
+                </div>
+                <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
+                  Avg W: +${stats.avgWin.toFixed(0)} / L: -${stats.avgLoss.toFixed(0)}
+                </div>
+              </div>
+
+              <div style={{ padding: 12, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
+                  Best / Worst Trade
+                </div>
+                <div style={{ fontSize: 14, fontFamily: 'monospace', fontWeight: 700, marginTop: 5, color: palette.green }}>
+                  +${stats.bestTrade.toFixed(2)}
+                </div>
+                <div style={{ fontSize: 14, fontFamily: 'monospace', fontWeight: 700, marginTop: 2, color: palette.red }}>
+                  -${Math.abs(stats.worstTrade).toFixed(2)}
+                </div>
+              </div>
+
+              <div style={{ padding: 12, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
+                  Streaks &amp; Grade
+                </div>
+                <div style={{ fontSize: 20, fontFamily: 'monospace', fontWeight: 700, marginTop: 4, color: palette.amber }}>
+                  {stats.avgRating.toFixed(1)} ★
+                </div>
+                <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
+                  Max Streak: {stats.maxWinStreak} · Cur: {stats.curWinStreak}
+                </div>
+              </div>
+            </div>
+
+            {/* Row 2 Graphs */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: 14 }}>
+              <div style={{ padding: 14, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ marginBottom: 10 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <TrendingUp size={15} color={palette.green} />
+                    <span>Cumulative P&amp;L Equity Curve</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: palette.textMuted, marginTop: 2 }}>
+                    Realized growth across {stats.total} chronological trades
+                  </div>
+                </div>
+                <EquityCurveGraph entries={periodEntries} palette={palette} />
+              </div>
+
+              <div style={{ padding: 14, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <BarChart3 size={15} color="#38BDF8" />
+                      <span>Periodic P&amp;L Breakdown</span>
+                    </div>
+                    <div style={{ fontSize: 11, color: palette.textMuted, marginTop: 2 }}>
+                      Track performance by Week, Month, or Day
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      gap: 2,
+                      backgroundColor: palette.bg,
+                      padding: 2,
+                      borderRadius: 6,
+                      border: `1px solid ${palette.border}`,
+                    }}
+                  >
+                    {(['weekly', 'monthly', 'daily'] as const).map((g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => setBarGranularity(g)}
+                        style={{
+                          padding: '3px 8px',
+                          borderRadius: 4,
+                          border: 'none',
+                          fontSize: 10.5,
+                          fontWeight: 600,
+                          textTransform: 'capitalize',
+                          cursor: 'pointer',
+                          backgroundColor: barGranularity === g ? '#0284C7' : 'transparent',
+                          color: barGranularity === g ? '#FFFFFF' : palette.textSub,
+                        }}
+                      >
+                        {g}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <PeriodBarGraph entries={periodEntries} granularity={barGranularity} palette={palette} />
+              </div>
+            </div>
+
+            {/* Row 3 Breakdowns: Day of Week + Setup + Emotion */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 14 }}>
+              <div style={{ padding: 14, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 10 }}>Performance by Day of Week</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                  {weekdayStats.map((w) => {
+                    const pct = Math.min(100, (Math.abs(w.pnl) / maxWeekdayAbs) * 100);
+                    return (
+                      <div
+                        key={w.name}
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '40px 1fr 105px',
+                          alignItems: 'center',
+                          gap: 8,
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <span style={{ color: palette.textSub, fontWeight: 500 }}>{w.name}</span>
+                        <div style={{ height: 11, backgroundColor: palette.bg, borderRadius: 4, overflow: 'hidden' }}>
+                          <div
+                            style={{
+                              height: '100%',
+                              borderRadius: 4,
+                              backgroundColor: w.pnl >= 0 ? palette.green : palette.red,
+                              width: `${w.count > 0 ? Math.max(4, pct) : 0}%`,
+                            }}
+                          />
+                        </div>
+                        <span
+                          style={{
+                            textAlign: 'right',
+                            fontFamily: 'monospace',
+                            fontSize: 11,
+                            color: w.count === 0 ? palette.textMuted : w.pnl >= 0 ? '#34D399' : '#FB7185',
+                          }}
+                        >
+                          {w.count > 0 ? `${w.pnl >= 0 ? '+' : ''}$${w.pnl.toFixed(0)} (${w.count}T)` : '—'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div style={{ padding: 14, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 10 }}>Setup Performance Breakdown</div>
+                {setupStats.length === 0 ? (
+                  <div style={{ fontSize: 12, color: palette.textMuted, padding: '24px 0', textAlign: 'center' }}>
+                    No setups recorded in this period.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 195, overflowY: 'auto' }}>
+                    {setupStats.map((s) => (
+                      <div
+                        key={s.setup}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          padding: '6px 10px',
+                          borderRadius: 7,
+                          backgroundColor: palette.bg,
+                          border: `1px solid ${palette.border}`,
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span style={{ fontWeight: 600 }}>{s.setup}</span>
+                          <span style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textMuted }}>
+                            {s.count}T · {((s.wins / s.count) * 100).toFixed(0)}% Win
+                          </span>
+                        </div>
+                        <span style={{ fontFamily: 'monospace', fontWeight: 700, color: s.pnl >= 0 ? palette.green : palette.red }}>
+                          {s.pnl >= 0 ? '+' : ''}${s.pnl.toFixed(2)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div style={{ padding: 14, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 10 }}>Psychology / Emotion Breakdown</div>
+                {emotionStats.length === 0 ? (
+                  <div style={{ fontSize: 12, color: palette.textMuted, padding: '24px 0', textAlign: 'center' }}>
+                    No emotions logged in this period.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 195, overflowY: 'auto' }}>
+                    {emotionStats.map((em) => (
+                      <div
+                        key={em.emotion}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          padding: '6px 10px',
+                          borderRadius: 7,
+                          backgroundColor: palette.bg,
+                          border: `1px solid ${palette.border}`,
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span style={{ fontWeight: 600 }}>{em.emotion}</span>
+                          <span style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textMuted }}>
+                            {em.count}T · {((em.wins / em.count) * 100).toFixed(0)}% Win
+                          </span>
+                        </div>
+                        <span style={{ fontFamily: 'monospace', fontWeight: 700, color: em.pnl >= 0 ? palette.green : palette.red }}>
+                          {em.pnl >= 0 ? '+' : ''}${em.pnl.toFixed(2)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {subTab === 'calendar' && (
+          <MonthlyCalendarView
+            entries={journalEntries}
+            palette={palette}
+            onSelectDayTrades={(dayKey) => {
+              setDayFilter(dayKey);
+              setSubTab('trades');
+            }}
+          />
+        )}
+
+        {subTab === 'trades' && (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}>
+            {/* Search & Filters Strip */}
+            <div
+              style={{
+                padding: '6px 14px',
+                backgroundColor: palette.panelAlt,
+                borderBottom: `1px solid ${palette.border}`,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                flexWrap: 'wrap',
+                flexShrink: 0,
+              }}
+            >
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <Search size={13} color={palette.textMuted} style={{ position: 'absolute', left: 8, pointerEvents: 'none' }} />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search symbol, setup, notes..."
+                  style={{
+                    width: 210,
+                    backgroundColor: palette.bg,
+                    border: `1px solid ${palette.border}`,
+                    borderRadius: 6,
+                    padding: '4px 8px 4px 26px',
+                    fontSize: 11.5,
+                    color: palette.text,
+                    outline: 'none',
+                  }}
+                />
+              </div>
+
+              <div style={{ display: 'inline-flex', backgroundColor: palette.bg, borderRadius: 6, border: `1px solid ${palette.border}`, padding: 2, gap: 2 }}>
+                {(['ALL', 'LONG', 'SHORT'] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setSideFilter(s)}
+                    style={{
+                      padding: '3px 8px',
+                      borderRadius: 4,
+                      border: 'none',
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      backgroundColor: sideFilter === s ? '#0284C7' : 'transparent',
+                      color: sideFilter === s ? '#FFFFFF' : palette.textSub,
+                    }}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'inline-flex', backgroundColor: palette.bg, borderRadius: 6, border: `1px solid ${palette.border}`, padding: 2, gap: 2 }}>
+                {(['ALL', 'WIN', 'LOSS'] as const).map((o) => (
+                  <button
+                    key={o}
+                    type="button"
+                    onClick={() => setOutcomeFilter(o)}
+                    style={{
+                      padding: '3px 8px',
+                      borderRadius: 4,
+                      border: 'none',
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      backgroundColor: outcomeFilter === o ? '#0284C7' : 'transparent',
+                      color: outcomeFilter === o ? '#FFFFFF' : palette.textSub,
+                    }}
+                  >
+                    {o === 'ALL' ? 'All P&L' : o === 'WIN' ? 'Wins' : 'Losses'}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'inline-flex', backgroundColor: palette.bg, borderRadius: 6, border: `1px solid ${palette.border}`, padding: 2, gap: 2 }}>
+                {(['ALL', 'paper', 'live', 'manual'] as const).map((src) => (
+                  <button
+                    key={src}
+                    type="button"
+                    onClick={() => setSourceFilter(src)}
+                    style={{
+                      padding: '3px 8px',
+                      borderRadius: 4,
+                      border: 'none',
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      textTransform: 'uppercase',
+                      cursor: 'pointer',
+                      backgroundColor: sourceFilter === src ? '#0284C7' : 'transparent',
+                      color: sourceFilter === src ? '#FFFFFF' : palette.textSub,
+                    }}
+                  >
+                    {src}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Table + Post-Trade Review Inspector */}
+            <div style={{ flex: 1, display: 'flex', minHeight: 0, overflow: 'hidden' }}>
+              <div style={{ flex: 1, overflow: 'auto', minWidth: 0 }}>
+                {filteredEntries.length === 0 ? (
+                  <div
+                    style={{
+                      height: '100%',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      textAlign: 'center',
+                      padding: 24,
+                      gap: 8,
+                    }}
+                  >
+                    <NotebookPen size={28} color={palette.textMuted} />
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>
+                      {journalEntries.length === 0
+                        ? 'Aapka Trading Journal abhi khali hai'
+                        : 'Is filter/period mein koi trade nahi mila'}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: palette.textSub, maxWidth: 420 }}>
+                      Upar <strong>+ Log Manual Trade</strong> se entry karein ya{' '}
+                      <strong style={{ color: '#34D399' }}>Import Paper / Live</strong> se closed trades 1 click mein laayein.
+                    </div>
+                  </div>
+                ) : (
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'monospace' }}>
+                    <thead
+                      style={{
+                        position: 'sticky',
+                        top: 0,
+                        backgroundColor: palette.panel,
+                        borderBottom: `1px solid ${palette.border}`,
+                        fontSize: 10,
+                        fontFamily: 'inherit',
+                        color: palette.textMuted,
+                        textTransform: 'uppercase',
+                      }}
+                    >
+                      <tr>
+                        <th style={{ padding: '8px 12px', textAlign: 'left' }}>Exit Time</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'left' }}>Source</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'left' }}>Symbol</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'center' }}>Side</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'right' }}>Qty</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'right' }}>Entry → Exit</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'right' }}>Net P&amp;L</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'left' }}>Setup</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'left' }}>Emotion</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'left' }}>Rating</th>
+                        <th style={{ padding: '8px 8px', textAlign: 'center' }}>Del</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredEntries.map((entry) => {
+                        const active = selectedEntry?.id === entry.id;
+                        const win = entry.netPnl >= 0;
+                        return (
+                          <tr
+                            key={entry.id}
+                            onClick={() => setSelectedId(entry.id)}
+                            style={{
+                              borderBottom: `1px solid ${palette.border}`,
+                              cursor: 'pointer',
+                              backgroundColor: active ? 'rgba(2, 132, 199, 0.14)' : 'transparent',
+                            }}
+                          >
+                            <td style={{ padding: '8px 12px', color: palette.textSub, fontSize: 11 }}>
+                              {formatDateTime(entry.exitTime)}
+                            </td>
+                            <td style={{ padding: '8px 8px' }}>
+                              <span
+                                style={{
+                                  padding: '2px 6px',
+                                  borderRadius: 4,
+                                  fontSize: 9.5,
+                                  fontWeight: 700,
+                                  textTransform: 'uppercase',
+                                  backgroundColor:
+                                    entry.source === 'paper'
+                                      ? 'rgba(16, 185, 129, 0.18)'
+                                      : entry.source === 'live'
+                                        ? 'rgba(245, 158, 11, 0.2)'
+                                        : 'rgba(2, 132, 199, 0.2)',
+                                  color:
+                                    entry.source === 'paper'
+                                      ? '#34D399'
+                                      : entry.source === 'live'
+                                        ? '#FBBF24'
+                                        : '#38BDF8',
+                                }}
+                              >
+                                {entry.source}
+                              </span>
+                            </td>
+                            <td style={{ padding: '8px 8px', fontWeight: 700 }}>{entry.symbol}</td>
+                            <td style={{ padding: '8px 8px', textAlign: 'center' }}>
+                              <span
+                                style={{
+                                  padding: '2px 6px',
+                                  borderRadius: 4,
+                                  fontSize: 9.5,
+                                  fontWeight: 700,
+                                  backgroundColor:
+                                    entry.side === 'LONG' ? 'rgba(16, 185, 129, 0.18)' : 'rgba(244, 63, 94, 0.18)',
+                                  color: entry.side === 'LONG' ? '#34D399' : '#FB7185',
+                                }}
+                              >
+                                {entry.side}
+                              </span>
+                            </td>
+                            <td style={{ padding: '8px 8px', textAlign: 'right' }}>{entry.qty}</td>
+                            <td style={{ padding: '8px 8px', textAlign: 'right', color: palette.textSub }}>
+                              {formatPriceCompact(entry.entryPrice)} → {formatPriceCompact(entry.exitPrice)}
+                            </td>
+                            <td
+                              style={{
+                                padding: '8px 8px',
+                                textAlign: 'right',
+                                fontWeight: 700,
+                                color: win ? palette.green : palette.red,
+                              }}
+                            >
+                              {win ? '+' : ''}${entry.netPnl.toFixed(2)}{' '}
+                              <span style={{ fontSize: 10, opacity: 0.8 }}>
+                                ({win ? '+' : ''}{entry.pnlPct.toFixed(1)}%)
+                              </span>
+                            </td>
+                            <td style={{ padding: '8px 8px', fontFamily: 'inherit' }}>{entry.setup}</td>
+                            <td style={{ padding: '8px 8px', fontFamily: 'inherit', color: palette.textSub }}>
+                              {entry.emotion}
+                            </td>
+                            <td style={{ padding: '8px 8px', color: palette.amber }}>{'★'.repeat(entry.rating)}</td>
+                            <td style={{ padding: '8px 8px', textAlign: 'center' }}>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  deleteJournalEntry(entry.id);
+                                }}
+                                style={{
+                                  background: 'transparent',
+                                  border: 'none',
+                                  color: palette.textMuted,
+                                  cursor: 'pointer',
+                                  padding: 4,
+                                }}
+                                title="Delete Trade"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              {/* Right Post-Trade Review & Notes Inspector */}
+              <aside
+                style={{
+                  width: 310,
+                  backgroundColor: palette.panel,
+                  borderLeft: `1px solid ${palette.border}`,
+                  padding: 14,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 12,
+                  overflowY: 'auto',
+                  flexShrink: 0,
+                }}
+              >
+                {selectedEntry ? (
+                  <>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        justifyContent: 'space-between',
+                        borderBottom: `1px solid ${palette.border}`,
+                        paddingBottom: 10,
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 13.5, fontWeight: 700, fontFamily: 'monospace' }}>
+                          {selectedEntry.symbol} · {selectedEntry.side}
+                        </div>
+                        <div style={{ fontSize: 11, color: palette.textMuted, marginTop: 2 }}>
+                          {selectedEntry.source.toUpperCase()} · Fees: ${selectedEntry.fees.toFixed(2)}
+                        </div>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 14,
+                          fontFamily: 'monospace',
+                          fontWeight: 700,
+                          color: selectedEntry.netPnl >= 0 ? palette.green : palette.red,
+                        }}
+                      >
+                        {selectedEntry.netPnl >= 0 ? '+' : ''}${selectedEntry.netPnl.toFixed(2)}
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                        <span style={{ color: palette.textMuted, fontWeight: 600 }}>Setup Tag</span>
+                        <select
+                          value={selectedEntry.setup}
+                          onChange={(e) => updateJournalEntry(selectedEntry.id, { setup: e.target.value })}
+                          style={{
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            backgroundColor: palette.bg,
+                            border: `1px solid ${palette.border}`,
+                            color: palette.text,
+                            fontSize: 12,
+                          }}
+                        >
+                          {SETUP_TAGS.map((tag) => (
+                            <option key={tag} value={tag}>
+                              {tag}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                        <span style={{ color: palette.textMuted, fontWeight: 600 }}>Emotion / State</span>
+                        <select
+                          value={selectedEntry.emotion}
+                          onChange={(e) => updateJournalEntry(selectedEntry.id, { emotion: e.target.value })}
+                          style={{
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            backgroundColor: palette.bg,
+                            border: `1px solid ${palette.border}`,
+                            color: palette.text,
+                            fontSize: 12,
+                          }}
+                        >
+                          {EMOTION_TAGS.map((em) => (
+                            <option key={em} value={em}>
+                              {em}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                        <span style={{ color: palette.textMuted, fontWeight: 600 }}>Execution Rating</span>
+                        <div style={{ display: 'flex', gap: 4 }}>
+                          {([1, 2, 3, 4, 5] as const).map((star) => (
+                            <button
+                              key={star}
+                              type="button"
+                              onClick={() => updateJournalEntry(selectedEntry.id, { rating: star })}
+                              style={{
+                                background: 'transparent',
+                                border: 'none',
+                                cursor: 'pointer',
+                                padding: 2,
+                                color: star <= selectedEntry.rating ? palette.amber : palette.textMuted,
+                              }}
+                            >
+                              <Star size={16} fill={star <= selectedEntry.rating ? palette.amber : 'none'} />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                        <span style={{ color: palette.textMuted, fontWeight: 600 }}>Post-Trade Review &amp; Lessons</span>
+                        <textarea
+                          rows={7}
+                          value={selectedEntry.notes}
+                          onChange={(e) => updateJournalEntry(selectedEntry.id, { notes: e.target.value })}
+                          placeholder="Entry reason, confluence, mistakes, aur next improvement..."
+                          style={{
+                            padding: 8,
+                            borderRadius: 6,
+                            backgroundColor: palette.bg,
+                            border: `1px solid ${palette.border}`,
+                            color: palette.text,
+                            fontSize: 12,
+                            resize: 'vertical',
+                            lineHeight: 1.5,
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </>
+                ) : (
+                  <div style={{ fontSize: 12, color: palette.textMuted, textAlign: 'center', marginTop: 32 }}>
+                    Kisi bhi trade par click karein review &amp; notes edit karne ke liye.
+                  </div>
+                )}
+              </aside>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Log Manual Trade Modal */}
+      {showAddForm && (
+        <div
+          data-testid="journal-manual-modal"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 1350,
+            backgroundColor: 'rgba(2, 6, 15, 0.72)',
+            backdropFilter: 'blur(3px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowAddForm(false);
+          }}
+        >
+          <form
+            onSubmit={handleSaveManualTrade}
+            style={{
+              width: 'min(520px, 95vw)',
+              backgroundColor: palette.panel,
+              border: `1px solid ${palette.borderStrong}`,
+              borderRadius: 12,
+              padding: 18,
+              color: palette.text,
+              boxShadow: '0 24px 64px rgba(0, 0, 0, 0.55)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div style={{ fontSize: 14, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <NotebookPen size={16} color="#38BDF8" />
+                <span>Log Manual Trade</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddForm(false)}
+                style={{ background: 'transparent', border: 'none', color: palette.textSub, cursor: 'pointer' }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Symbol</span>
+                <input
+                  type="text"
+                  data-testid="journal-form-symbol"
+                  value={formSymbol}
+                  onChange={(e) => setFormSymbol(e.target.value)}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Side</span>
+                <select
+                  data-testid="journal-form-side"
+                  value={formSide}
+                  onChange={(e) => setFormSide(e.target.value as 'LONG' | 'SHORT')}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                >
+                  <option value="LONG">LONG</option>
+                  <option value="SHORT">SHORT</option>
+                </select>
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Qty / Lots</span>
+                <input
+                  type="number"
+                  step="any"
+                  data-testid="journal-form-qty"
+                  value={formQty}
+                  onChange={(e) => setFormQty(e.target.value)}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                />
+              </label>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Entry Price</span>
+                <input
+                  type="number"
+                  step="any"
+                  data-testid="journal-form-entry"
+                  value={formEntryPx}
+                  onChange={(e) => setFormEntryPx(e.target.value)}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Exit Price</span>
+                <input
+                  type="number"
+                  step="any"
+                  data-testid="journal-form-exit"
+                  value={formExitPx}
+                  onChange={(e) => setFormExitPx(e.target.value)}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Fees ($)</span>
+                <input
+                  type="number"
+                  step="any"
+                  value={formFees}
+                  onChange={(e) => setFormFees(e.target.value)}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                />
+              </label>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Entry Time</span>
+                <input
+                  type="datetime-local"
+                  value={formEntryTime}
+                  onChange={(e) => setFormEntryTime(e.target.value)}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Exit Time</span>
+                <input
+                  type="datetime-local"
+                  value={formExitTime}
+                  onChange={(e) => setFormExitTime(e.target.value)}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                />
+              </label>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Setup</span>
+                <select
+                  value={formSetup}
+                  onChange={(e) => setFormSetup(e.target.value)}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                >
+                  {SETUP_TAGS.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Emotion</span>
+                <select
+                  value={formEmotion}
+                  onChange={(e) => setFormEmotion(e.target.value)}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                >
+                  {EMOTION_TAGS.map((em) => (
+                    <option key={em} value={em}>
+                      {em}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Rating</span>
+                <select
+                  value={formRating}
+                  onChange={(e) => setFormRating(Number(e.target.value) as 1 | 2 | 3 | 4 | 5)}
+                  style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                >
+                  {[5, 4, 3, 2, 1].map((r) => (
+                    <option key={r} value={r}>
+                      {'★'.repeat(r)} ({r})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+              <span style={{ color: palette.textMuted }}>Notes / Setup Reason</span>
+              <textarea
+                rows={3}
+                value={formNotes}
+                onChange={(e) => setFormNotes(e.target.value)}
+                placeholder="Trade thesis, SL/TP rationale, ya execution feedback..."
+                style={{
+                  padding: 8,
+                  borderRadius: 6,
+                  backgroundColor: palette.bg,
+                  border: `1px solid ${palette.border}`,
+                  color: palette.text,
+                  fontSize: 12,
+                  resize: 'none',
+                }}
+              />
+            </label>
+
+            {/* Live P&L Preview */}
+            <div
+              style={{
+                padding: '8px 12px',
+                borderRadius: 8,
+                backgroundColor: palette.bg,
+                border: `1px solid ${palette.border}`,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                fontSize: 12,
+                fontFamily: 'monospace',
+              }}
+            >
+              <span style={{ color: palette.textMuted, fontFamily: 'inherit' }}>Estimated Net P&amp;L</span>
+              <strong style={{ color: previewNumbers.net >= 0 ? palette.green : palette.red }}>
+                {previewNumbers.net >= 0 ? '+' : ''}${previewNumbers.net.toFixed(2)} (
+                {previewNumbers.pct >= 0 ? '+' : ''}{previewNumbers.pct.toFixed(2)}%)
+              </strong>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => setShowAddForm(false)}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: 6,
+                  border: `1px solid ${palette.border}`,
+                  backgroundColor: 'transparent',
+                  color: palette.textSub,
+                  fontSize: 12,
+                  cursor: 'pointer',
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                data-testid="journal-form-submit"
+                style={{
+                  padding: '7px 16px',
+                  borderRadius: 6,
+                  border: 'none',
+                  backgroundColor: '#0284C7',
+                  color: '#FFFFFF',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Save to Journal
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -14,13 +14,13 @@ import {
 import type { CanonicalCandle, Instrument } from '../types/market';
 
 const ETH_INSTRUMENT: Instrument = {
-  id: 'COINDCX:SPOT:ETHUSDT',
+  id: 'BINANCE:SPOT:ETHUSDT',
   symbol: 'ETHUSDT',
   displayName: 'Ethereum / Tether (Spot)',
   assetCategory: 'CRYPTO',
   baseCurrency: 'ETH',
   quoteCurrency: 'USDT',
-  dataProvider: 'COINDCX',
+  dataProvider: 'BINANCE',
   productType: 'SPOT',
   providerSymbol: 'ETHUSDT',
   providerPair: 'B-ETH_USDT',
@@ -49,7 +49,7 @@ function makeDailyCandles(startMs: number, count: number): CanonicalCandle[] {
       close,
       volume: 1000 + i * 10,
       isComplete: true,
-      source: 'COINDCX_SPOT_REST',
+      source: 'BINANCE_SPOT_REST',
       ingestedAt: new Date(startMs).toISOString(),
     });
     price = close;
@@ -349,7 +349,7 @@ describe('Drawing Rectangle Timeframe Anchor Stability', () => {
             coverage: {
               instrumentId: ETH_INSTRUMENT.id,
               symbol: ETH_INSTRUMENT.symbol,
-              provider: 'COINDCX',
+              provider: 'BINANCE',
               productType: 'SPOT',
               timeframe: tf,
               isAggregated: tf !== '1D',

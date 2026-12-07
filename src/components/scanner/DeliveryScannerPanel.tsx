@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, Crosshair, PackageCheck, RefreshCw, Search } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
@@ -10,6 +10,7 @@ import type {
   DeliveryUniverse,
 } from '../../types/market';
 import type { StrikePickerBias } from './smart-strike-engine';
+import { openNseSpotChart } from './nse-chart-helper';
 
 export interface DeliveryScannerPanelProps {
   onPickStrikesForSymbol?: (symbol: string, bias: StrikePickerBias) => void;
@@ -20,9 +21,10 @@ const UNIVERSE_OPTIONS: ReadonlyArray<{ id: DeliveryUniverse; label: string }> =
   { id: 'ALL', label: 'All NSE EQ (₹5Cr+)' },
 ];
 
-const DELIV_THRESHOLD_OPTIONS: readonly number[] = [45, 55, 65, 75];
+const DELIV_THRESHOLD_OPTIONS: readonly number[] = [45, 50, 55, 65, 75];
 const VOL_RATIO_OPTIONS: ReadonlyArray<{ val: number; label: string }> = [
   { val: 0.5, label: 'Any Vol' },
+  { val: 1.0, label: '1.0x+' },
   { val: 1.2, label: '1.2x+' },
   { val: 1.5, label: '1.5x+' },
   { val: 2.0, label: '2.0x+' },
@@ -48,13 +50,10 @@ function getSignalMeta(sig: DeliverySignalType): { label: string; color: string 
   }
 }
 
-export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
+export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = React.memo(({
   onPickStrikesForSymbol,
 }) => {
   const appTheme = useAppStore((s) => s.appTheme);
-  const instruments = useAppStore((s) => s.instruments);
-  const addChartTab = useAppStore((s) => s.addChartTab);
-  const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const { universe, minDelivPct, minVolRatio, signalFilter } = useAppStore(
     (s) => s.scannerPreferences.delivery,
   );
@@ -63,7 +62,17 @@ export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
 
   const [data, setData] = useState<DeliveryScanResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const reqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const colors = useMemo(
     () => ({
@@ -86,7 +95,9 @@ export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
       sig: DeliverySignalFilter,
       forceRefresh = false,
     ) => {
+      const reqId = ++reqIdRef.current;
       setIsLoading(true);
+      setFetchError(null);
       try {
         const res = await backendClient.fetchDeliveryScan({
           universe: univ,
@@ -95,9 +106,15 @@ export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
           signalFilter: sig,
           refresh: forceRefresh,
         });
+        if (!isMountedRef.current || reqId !== reqIdRef.current) return;
         setData(res);
+      } catch (err) {
+        if (!isMountedRef.current || reqId !== reqIdRef.current) return;
+        setFetchError(err instanceof Error ? err.message : 'Unable to load NSE Delivery scan.');
       } finally {
-        setIsLoading(false);
+        if (isMountedRef.current && reqId === reqIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [],
@@ -111,27 +128,12 @@ export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
     const items = data?.items ?? [];
     const q = searchQuery.trim().toUpperCase();
     if (!q) return items;
-    return items.filter((it) => it.symbol.includes(q));
+    return items.filter((it) => (it.symbol || '').toUpperCase().includes(q));
   }, [data?.items, searchQuery]);
 
-  const openStockChart = (item: DeliveryScanItem) => {
-    const clean = item.symbol.trim().toUpperCase();
-    const matched = instruments.find(
-      (i) =>
-        (i.dataProvider || '').toUpperCase() === 'FYERS' &&
-        (i.symbol.toUpperCase() === clean || i.baseCurrency?.toUpperCase() === clean),
-    );
-    const instId = matched?.id || `FYERS:EQUITY:${clean}`;
-    addChartTab({
-      symbol: matched?.symbol || clean,
-      instrumentId: instId,
-      title: `${clean} · 1D`,
-      timeframe: '1D',
-      chartType: 'candlestick',
-      exchange: 'FYERS',
-    });
-    setActiveWorkspace('chart');
-  };
+  const openStockChart = useCallback((item: DeliveryScanItem) => {
+    openNseSpotChart(item.symbol, { timeframe: '1D' });
+  }, []);
 
   const summary = data?.summary;
 
@@ -371,7 +373,7 @@ export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
             gap: 12,
           }}
         >
-        {data?.statusReason && (
+        {(fetchError || data?.statusReason) && (
           <div
             style={{
               padding: '8px 12px',
@@ -382,7 +384,7 @@ export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
               fontSize: 11.5,
             }}
           >
-            {data.statusReason}
+            {fetchError || data?.statusReason}
           </div>
         )}
 
@@ -452,7 +454,9 @@ export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
               MATCHED AVG DELIVERY
             </div>
             <div style={{ fontSize: 18, fontWeight: 700, color: colors.text }}>
-              {summary ? `${summary.avgDelivPct.toFixed(1)}%` : '--'}
+              {summary && (summary.matchedCount ?? 0) > 0 && Number.isFinite(summary.avgDelivPct)
+                ? `${summary.avgDelivPct.toFixed(1)}%`
+                : '--'}
             </div>
           </div>
         </div>
@@ -502,6 +506,12 @@ export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
                 ) : (
                   filteredItems.map((row) => {
                     const sigMeta = getSignalMeta(row.signal);
+                    const closeVal = Number.isFinite(row.closePrice) ? row.closePrice : null;
+                    const pChg = Number.isFinite(row.priceChgPct) ? row.priceChgPct : null;
+                    const delivPct = Number.isFinite(row.delivPct) ? row.delivPct : null;
+                    const delivDelta = Number.isFinite(row.delivDeltaPct) ? row.delivDeltaPct : null;
+                    const volRatio = Number.isFinite(row.volRatio) ? row.volRatio : null;
+                    const delivVal = Number.isFinite(row.delivValueCr) ? row.delivValueCr : null;
                     return (
                       <tr
                         key={row.symbol}
@@ -537,41 +547,45 @@ export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
                           )}
                         </td>
                         <td style={{ padding: '8px 8px', color: colors.text }}>
-                          ₹{row.closePrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                          {closeVal !== null ? `₹${closeVal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '--'}
                         </td>
                         <td
                           style={{
                             padding: '8px 8px',
                             fontWeight: 700,
-                            color: row.priceChgPct >= 0 ? '#089981' : '#F23645',
+                            color: (pChg ?? 0) >= 0 ? '#089981' : '#F23645',
                           }}
                         >
-                          {row.priceChgPct > 0 ? '+' : ''}
-                          {row.priceChgPct.toFixed(2)}%
-                        </td>
-                        <td style={{ padding: '8px 8px', fontWeight: 700, color: '#089981' }}>
-                          {row.delivPct.toFixed(1)}%
-                        </td>
-                        <td
-                          style={{
-                            padding: '8px 8px',
-                            color: row.delivDeltaPct >= 0 ? '#089981' : '#F23645',
-                          }}
-                        >
-                          {row.delivDeltaPct > 0 ? '+' : ''}
-                          {row.delivDeltaPct.toFixed(1)}%
+                          {pChg !== null ? `${pChg > 0 ? '+' : ''}${pChg.toFixed(2)}%` : '--'}
                         </td>
                         <td
                           style={{
                             padding: '8px 8px',
                             fontWeight: 700,
-                            color: row.volRatio >= 1.5 ? '#2962FF' : colors.text,
+                            color: row.signal === 'DISTRIBUTION' ? '#F23645' : '#089981',
                           }}
                         >
-                          {row.volRatio.toFixed(2)}x
+                          {delivPct !== null ? `${delivPct.toFixed(1)}%` : '--'}
+                        </td>
+                        <td
+                          style={{
+                            padding: '8px 8px',
+                            color: (delivDelta ?? 0) >= 0 ? '#089981' : '#F23645',
+                          }}
+                        >
+                          {delivDelta !== null ? `${delivDelta > 0 ? '+' : ''}${delivDelta.toFixed(1)}%` : '--'}
+                        </td>
+                        <td
+                          style={{
+                            padding: '8px 8px',
+                            fontWeight: 700,
+                            color: (volRatio ?? 0) >= 1.5 ? '#2962FF' : colors.text,
+                          }}
+                        >
+                          {volRatio !== null ? `${volRatio.toFixed(2)}x` : '--'}
                         </td>
                         <td style={{ padding: '8px 8px', color: colors.subText }}>
-                          ₹{row.delivValueCr.toLocaleString('en-IN', { maximumFractionDigits: 1 })}Cr
+                          {delivVal !== null ? `₹${delivVal.toLocaleString('en-IN', { maximumFractionDigits: 1 })}Cr` : '--'}
                         </td>
                         <td style={{ padding: '8px 8px', textAlign: 'left' }}>
                           <span
@@ -656,4 +670,4 @@ export const DeliveryScannerPanel: React.FC<DeliveryScannerPanelProps> = ({
       </div>
     </div>
   );
-};
+});

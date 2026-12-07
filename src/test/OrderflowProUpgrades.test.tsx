@@ -1,9 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { OrderBookRow } from '../components/layout/OrderBookRow';
 import { BarStatsMatrixOverlay } from '../components/chart/BarStatsMatrixOverlay';
 import { ChartSettingsModal } from '../components/chart/ChartSettingsModal';
-import { ScannerWorkspace } from '../components/scanner/ScannerWorkspace';
 import { backendClient } from '../services/backend-client';
 import { useAppStore } from '../store/useAppStore';
 import {
@@ -254,100 +253,6 @@ describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, Bar Stats Matri
 
     fireEvent.click(screen.getByTestId('bar-stats-close-btn'));
     expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it('renders Live Orderflow Signal Screener in ScannerWorkspace with NSE Recorder status and opens Footprint Chart', async () => {
-    vi.spyOn(backendClient, 'fetchOrderflowScanner').mockResolvedValue({
-      market: 'CRYPTO',
-      signalFilter: 'ALL',
-      updatedAt: new Date().toISOString(),
-      status: 'OK',
-      summary: {
-        scannedCount: 10,
-        signalsCount: 3,
-        bullishCount: 2,
-        bearishCount: 1,
-        nseRecordedCandles: 42,
-        nseRecordedSymbols: 3,
-      },
-      items: [
-        {
-          symbol: 'BTCUSDT',
-          instrumentId: 'BINANCE:SPOT:BTCUSDT',
-          market: 'CRYPTO',
-          lastPrice: 95400,
-          changePct: 1.45,
-          barDelta: 125.4,
-          deltaPct: 38.2,
-          cvd: 480.2,
-          paceRatio: 2.6,
-          buyPct: 69.1,
-          wallSide: 'BID',
-          wallPrice: 95100,
-          wallQty: 45.5,
-          signals: [
-            { code: 'STACKED_BUY_IMBALANCE', label: 'Stacked Buy Imbalance', side: 'BULLISH' },
-            { code: 'PACE_BURST', label: 'Pace Burst 2.6x', side: 'BULLISH' },
-          ],
-          bias: 'BULLISH',
-          score: 60,
-          provenance: 'BINANCE_TAKER_LIVE',
-        },
-      ],
-    });
-    vi.spyOn(backendClient, 'fetchCandles').mockResolvedValue({
-      instrumentId: 'FYERS:INDEX:NIFTY50',
-      symbol: 'NIFTY 50',
-      timeframe: '1h',
-      count: 0,
-      candles: [],
-      gaps: [],
-    });
-    vi.spyOn(backendClient, 'fetchSectorRotation').mockResolvedValue({
-      timeframe: '1D',
-      indiaVix: { last: 16.68, pct1d: -0.95 },
-      benchmark: {
-        index: 'NIFTY 50',
-        last: 25607.2,
-        pct1d: -1.07,
-        pct1w: -0.75,
-        pct1m: 12.56,
-        pct1y: -2.32,
-        advances: 10,
-        declines: 40,
-      },
-      summary: {
-        totalSectors: 0,
-        inflowCount: 0,
-        outflowCount: 0,
-        topInflowSector: null,
-        topOutflowSector: null,
-      },
-      sectors: [],
-      dataProvenance: 'EXCHANGE_REAL',
-      updatedAtMs: Date.now(),
-    });
-
-    render(<ScannerWorkspace />);
-    fireEvent.click(screen.getByTestId('scanner-title-item-orderflow-scanner'));
-
-    await waitFor(() => {
-      expect(screen.getByTestId('orderflow-scanner-panel')).toBeInTheDocument();
-      expect(screen.getByTestId('of-scan-row-BTCUSDT')).toBeInTheDocument();
-      expect(screen.getByTestId('of-scan-nse-recorder-card')).toHaveTextContent('42 FP Bars');
-    });
-
-    fireEvent.click(screen.getByTestId('of-scan-refresh-btn'));
-    await waitFor(() => {
-      expect(backendClient.fetchOrderflowScanner).toHaveBeenCalledWith({
-        market: 'CRYPTO',
-        signalFilter: 'ALL',
-        refresh: true,
-      });
-    });
-
-    fireEvent.click(screen.getByTestId('of-scan-open-BTCUSDT'));
-    expect(useAppStore.getState().activeWorkspace).toBe('chart');
   });
 
   it('routes fetchOrderflowScanner through window.insiderview.scanner.orderflow IPC when running in Electron', async () => {

@@ -118,7 +118,7 @@ describe('Drawing Undo / Redo System', () => {
     const d1: ChartDrawingObject = {
       id: 'draw-edit-1',
       tool: 'trendline',
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       points: [
         { timeSec: 1700000000, price: 60000 },
         { timeSec: 1700003600, price: 61000 },

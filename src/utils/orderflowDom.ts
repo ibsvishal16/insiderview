@@ -194,17 +194,20 @@ export function aggregateTapeSweeps(
 
   if (!enabled) {
     return trades.map((t, idx) => {
-      const notional = t.quantity * t.price;
+      const price = Number.isFinite(Number(t.price)) ? Number(t.price) : 0;
+      const rawQty = (t as unknown as { quantity?: number; qty?: number }).quantity ?? (t as unknown as { qty?: number }).qty;
+      const quantity = Number.isFinite(Number(rawQty)) ? Number(rawQty) : 0;
+      const notional = quantity * price;
       return {
         rowKey: `trade-${t.tradeId || t.timestampMs}-${idx}`,
-        price: t.price,
-        quantity: t.quantity,
+        price,
+        quantity,
         notional,
-        timestampMs: t.timestampMs,
+        timestampMs: Number.isFinite(Number(t.timestampMs)) ? Number(t.timestampMs) : 0,
         aggressorSide: t.aggressorSide,
         fillCount: 1,
         isSweep: false,
-        isBlockOrder: t.quantity >= 1.0 || notional >= 25000,
+        isBlockOrder: quantity >= 1.0 || notional >= 25000,
       };
     });
   }
@@ -214,21 +217,27 @@ export function aggregateTapeSweeps(
   while (i < trades.length) {
     const head = trades[i];
     const side = head.aggressorSide;
-    let totalQty = head.quantity;
-    let totalNotional = head.quantity * head.price;
+    const headPrice = Number.isFinite(Number(head.price)) ? Number(head.price) : 0;
+    const headRawQty = (head as unknown as { quantity?: number; qty?: number }).quantity ?? (head as unknown as { qty?: number }).qty;
+    let totalQty = Number.isFinite(Number(headRawQty)) ? Number(headRawQty) : 0;
+    let totalNotional = totalQty * headPrice;
     let fillCount = 1;
-    let minTs = head.timestampMs;
+    let minTs = Number.isFinite(Number(head.timestampMs)) ? Number(head.timestampMs) : 0;
 
     if (side === 'BUY' || side === 'SELL') {
       let j = i + 1;
       while (j < trades.length) {
         const next = trades[j];
         if (next.aggressorSide !== side) break;
-        if (Math.abs(minTs - next.timestampMs) > windowMs) break;
-        totalQty += next.quantity;
-        totalNotional += next.quantity * next.price;
+        const nextTs = Number.isFinite(Number(next.timestampMs)) ? Number(next.timestampMs) : 0;
+        if (Math.abs(minTs - nextTs) > windowMs) break;
+        const nextPrice = Number.isFinite(Number(next.price)) ? Number(next.price) : 0;
+        const nextRawQty = (next as unknown as { quantity?: number; qty?: number }).quantity ?? (next as unknown as { qty?: number }).qty;
+        const nextQty = Number.isFinite(Number(nextRawQty)) ? Number(nextRawQty) : 0;
+        totalQty += nextQty;
+        totalNotional += nextQty * nextPrice;
         fillCount += 1;
-        minTs = Math.min(minTs, next.timestampMs);
+        minTs = Math.min(minTs, nextTs);
         j += 1;
       }
       i = j;
@@ -236,7 +245,7 @@ export function aggregateTapeSweeps(
       i += 1;
     }
 
-    const vwapPrice = totalQty > 0 ? totalNotional / totalQty : head.price;
+    const vwapPrice = totalQty > 0 ? totalNotional / totalQty : headPrice;
     rows.push({
       rowKey: `sweep-${head.tradeId || head.timestampMs}-${i}`,
       price: vwapPrice,
@@ -276,7 +285,9 @@ export function computeTapeVelocity(
   for (const t of trades) {
     if (t.timestampMs >= cutoffMs) {
       count += 1;
-      vol += t.quantity;
+      const rawQty = (t as unknown as { quantity?: number; qty?: number }).quantity ?? (t as unknown as { qty?: number }).qty;
+      const q = Number(rawQty);
+      if (Number.isFinite(q) && q > 0) vol += q;
     } else if (t.timestampMs < cutoffMs - windowMs) {
       break;
     }

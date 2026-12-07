@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   Bell,
   BookOpen,
   Check,
-  ChevronDown,
+  ChevronLeft,
   FolderPlus,
   Layers,
   List,
@@ -14,7 +16,6 @@ import {
   Pencil,
   Plus,
   Settings,
-  SlidersHorizontal,
   Trash2,
   User as UserIcon,
   X,
@@ -24,6 +25,7 @@ import { OrderBookPanel } from './OrderBookPanel';
 import { TimeSalesPanel } from './TimeSalesPanel';
 import { TradingSessionsSettingsModal } from '../settings/TradingSessionsSettingsModal';
 import { backendClient } from '../../services/backend-client';
+import { v2Bridge } from '../../services/v2-bridge';
 import {
   WATCHLIST_COLLAPSED_WIDTH,
   WATCHLIST_MAX_WIDTH,
@@ -39,6 +41,7 @@ import type {
 import {
   formatInstrumentFeedMeta,
 } from '../../utils/instrument-discovery';
+import { buildQuoteTickerSnapshot } from '../../utils/live-price';
 
 const DOCK_TABS: Array<{
   id: Exclude<RightDockTab, 'profile' | 'indicators' | 'orderbook' | 'timesales' | 'papertrading' | 'custom_orderbook'>;
@@ -90,54 +93,12 @@ function getInstrumentAvatarMeta(inst: Instrument): { bg: string; glyph: string 
   };
 }
 
-const EXNESS_FOREX_PRESET = [
-  'EXNESS:FOREX:AUDUSD', 'EXNESS:FOREX:EURUSD', 'EXNESS:FOREX:GBPUSD', 'EXNESS:FOREX:NZDUSD',
-  'EXNESS:FOREX:GBPAUD', 'EXNESS:FOREX:EURAUD', 'EXNESS:FOREX:EURGBP',
-  'EXNESS:FOREX:AUDNZD', 'EXNESS:FOREX:EURNZD', 'EXNESS:FOREX:GBPNZD',
-  'EXNESS:FOREX:AUDCAD', 'EXNESS:FOREX:EURCAD', 'EXNESS:FOREX:USDCAD', 'EXNESS:FOREX:GBPCAD', 'EXNESS:FOREX:NZDCAD',
-  'EXNESS:FOREX:AUDJPY', 'EXNESS:FOREX:EURJPY', 'EXNESS:FOREX:CADJPY', 'EXNESS:FOREX:CHFJPY', 'EXNESS:FOREX:GBPJPY', 'EXNESS:FOREX:USDJPY', 'EXNESS:FOREX:NZDJPY',
-  'EXNESS:FOREX:AUDCHF', 'EXNESS:FOREX:CADCHF', 'EXNESS:FOREX:EURCHF', 'EXNESS:FOREX:GBPCHF', 'EXNESS:FOREX:NZDCHF', 'EXNESS:FOREX:USDCHF',
-  'EXNESS:FOREX:XAGUSD', 'EXNESS:FOREX:XAUUSD', 'EXNESS:FOREX:BTCUSD', 'EXNESS:FOREX:USOIL',
-];
-
-const WATCHLIST_ROW_HEIGHT = 46;
+const WATCHLIST_ROW_HEIGHT = 38;
 const WATCHLIST_OVERSCAN = 6;
 const WATCHLIST_DRAG_THRESHOLD_PX = 5;
 
-function buildSparklinePoints(symbol: string, changePercent?: number, liveHistory?: number[]): string {
-  if (liveHistory && liveHistory.length >= 4) {
-    const min = Math.min(...liveHistory);
-    const max = Math.max(...liveHistory);
-    const span = max - min || 1;
-    return liveHistory
-      .map((val, idx) => {
-        const x = (idx / (liveHistory.length - 1)) * 42;
-        const y = 17 - ((val - min) / span) * 14;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(' ');
-  }
-  const slope = Number.isFinite(changePercent) ? Math.max(-1.2, Math.min(1.2, (changePercent as number) / 1.5)) : 0.15;
-  let hash = 7;
-  for (let i = 0; i < symbol.length; i++) {
-    hash = (hash * 31 + symbol.charCodeAt(i)) | 0;
-  }
-  const pts: number[] = [];
-  for (let i = 0; i < 8; i++) {
-    const wave = Math.sin((hash % 13) + i * 1.15) * 0.32;
-    pts.push(i * slope * 0.4 + wave);
-  }
-  const min = Math.min(...pts);
-  const max = Math.max(...pts);
-  const span = max - min || 1;
-  return pts
-    .map((val, idx) => {
-      const x = (idx / (pts.length - 1)) * 42;
-      const y = 17 - ((val - min) / span) * 14;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
-}
+type WatchlistSortCol = 'symbol' | 'last' | 'change' | 'changePct' | 'volume';
+type WatchlistSortDir = 'asc' | 'desc';
 
 interface WatchlistDragState {
   watchlistId: string;
@@ -184,18 +145,11 @@ const WatchlistRowItem: React.FC<WatchlistRowItemProps> = React.memo(
   }) => {
     const snap = useAppStore((s) => s.tickerSnapshots[inst.id] ?? s.tickerSnapshots[inst.symbol]);
     const prevPriceRef = useRef<number | undefined>(snap?.lastPrice);
-    const sparkHistoryRef = useRef<number[]>([]);
     const [tickDir, setTickDir] = useState<'up' | 'down' | null>(null);
 
     useEffect(() => {
       const curr = snap?.lastPrice;
       const prev = prevPriceRef.current;
-      if (curr !== undefined && Number.isFinite(curr)) {
-        const hist = sparkHistoryRef.current;
-        if (hist.length === 0 || hist[hist.length - 1] !== curr) {
-          sparkHistoryRef.current = [...hist.slice(-11), curr];
-        }
-      }
       if (curr !== undefined && prev !== undefined && curr !== prev) {
         setTickDir(curr > prev ? 'up' : 'down');
         prevPriceRef.current = curr;
@@ -212,19 +166,6 @@ const WatchlistRowItem: React.FC<WatchlistRowItemProps> = React.memo(
 
     const hasChange = snap?.changePercent !== undefined && Number.isFinite(snap.changePercent);
     const changeClass = snap?.changePercent !== undefined && snap.changePercent >= 0 ? 'up' : 'down';
-    const sparkPoints = buildSparklinePoints(
-      inst.symbol,
-      snap?.changePercent,
-      sparkHistoryRef.current,
-    );
-    const sparkColor =
-      hasChange && (snap!.changePercent ?? 0) < 0 ? 'var(--color-bearish)' : 'var(--color-bullish)';
-    const shortProductTag =
-      inst.productType === 'FUTURES'
-        ? 'PERP'
-        : inst.productType === 'FOREX'
-          ? 'FX'
-          : 'SPOT';
 
     return (
       <div
@@ -268,12 +209,6 @@ const WatchlistRowItem: React.FC<WatchlistRowItemProps> = React.memo(
             <div className="wl-symbol-stack">
               <div className="wl-sym-line">
                 <span className="wl-symbol">{inst.symbol}</span>
-                <span
-                  className={`wl-tag ${feedMeta.chipClass === 'forex' ? 'offline' : feedMeta.chipClass}`}
-                  title={feedMeta.badgeText}
-                >
-                  {shortProductTag}
-                </span>
               </div>
               {viewPrefs.symbolDisplay === 'description' && (
                 <span className="wl-name">{inst.displayName}</span>
@@ -289,26 +224,8 @@ const WatchlistRowItem: React.FC<WatchlistRowItemProps> = React.memo(
             style={{ display: 'contents' }}
           >
             {viewPrefs.showLast && (
-              <div className={`wl-cell-num wl-last ${hasChange ? changeClass : ''}`} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6 }}>
-                <svg
-                  className="wl-sparkline-svg"
-                  width="34"
-                  height="16"
-                  viewBox="0 0 42 20"
-                  aria-hidden="true"
-                >
-                  <polyline
-                    fill="none"
-                    stroke={sparkColor}
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    points={sparkPoints}
-                  />
-                </svg>
-                <span className={`wl-last-pill ${tickDir ? `tick-${tickDir}` : ''}`}>
-                  {formatPrice(snap?.lastPrice, inst.pricePrecision)}
-                </span>
+              <div className={`wl-cell-num wl-last ${tickDir ? `tick-${tickDir}` : ''}`}>
+                {formatPrice(snap?.lastPrice, inst.pricePrecision)}
               </div>
             )}
             {viewPrefs.showChange && (
@@ -352,6 +269,7 @@ const WatchlistRowItem: React.FC<WatchlistRowItemProps> = React.memo(
 );
 
 type LayerSectionId = 'volumeProfile' | 'options' | 'periods' | 'orderflow' | 'sessions';
+type LayerFlyoutId = LayerSectionId;
 
 const LAYERS_TOP_SAFE_MARGIN = 76; // Below TitleBar (32px) + TopToolbar (38px) + gap
 const LAYERS_BOTTOM_SAFE_MARGIN = 30; // Above StatusBar (24px) + margin
@@ -384,32 +302,48 @@ export function computeLayersPopoverTop({
   return Math.max(topSafeMargin, Math.min(maxAllowedTop, Math.round(idealTop)));
 }
 
-interface LayersSectionAccordionProps {
+interface LayersFlyoutTriggerProps {
   id: LayerSectionId;
   title: string;
   isOpen: boolean;
   activeCount?: number;
-  onToggle: (id: LayerSectionId) => void;
-  children: React.ReactNode;
+  onHoverEnter: (id: LayerSectionId) => void;
+  onHoverLeave: () => void;
+  onClickToggle: (id: LayerSectionId) => void;
+  setTriggerRef: (id: LayerSectionId, el: HTMLElement | null) => void;
 }
 
-const LayersSectionAccordion: React.FC<LayersSectionAccordionProps> = ({
+const LayersFlyoutTrigger: React.FC<LayersFlyoutTriggerProps> = ({
   id,
   title,
   isOpen,
   activeCount = 0,
-  onToggle,
-  children,
+  onHoverEnter,
+  onHoverLeave,
+  onClickToggle,
+  setTriggerRef,
 }) => (
-  <div className="layers-accordion-group" data-testid={`layers-section-group-${id}`}>
+  <div
+    className="layers-accordion-group"
+    data-testid={`layers-section-group-${id}`}
+    ref={(el) => setTriggerRef(id, el)}
+    onMouseEnter={() => onHoverEnter(id)}
+    onMouseLeave={onHoverLeave}
+  >
     <button
       type="button"
-      className={`layers-accordion-trigger ${isOpen ? 'open' : ''}`}
+      className={`layers-accordion-trigger layers-flyout-trigger ${isOpen ? 'open' : ''}`}
       data-testid={`layers-section-${id}`}
       aria-expanded={isOpen}
-      onClick={() => onToggle(id)}
+      aria-haspopup="menu"
+      onClick={() => onClickToggle(id)}
     >
-      <span className="layers-accordion-title-wrap">
+      <ChevronLeft
+        size={14}
+        className={`layers-accordion-arrow ${isOpen ? 'expanded' : ''}`}
+        aria-hidden="true"
+      />
+      <span className="layers-accordion-title-wrap" style={{ flex: 1, justifyContent: 'space-between' }}>
         <span>{title}</span>
         {activeCount > 0 && (
           <span className="layers-accordion-active-pill" title={`${activeCount} active`}>
@@ -417,20 +351,62 @@ const LayersSectionAccordion: React.FC<LayersSectionAccordionProps> = ({
           </span>
         )}
       </span>
-      <ChevronDown
-        size={14}
-        className={`layers-accordion-arrow ${isOpen ? 'expanded' : ''}`}
-        aria-hidden="true"
-      />
     </button>
-    {isOpen && <div className="layers-accordion-content">{children}</div>}
   </div>
 );
+
+const V2ForexLiquidityPanel: React.FC<{
+  displayName: string;
+  pipSize: number;
+  selectedInstrumentId: string;
+  selectedSymbol: string;
+}> = React.memo(({ displayName, pipSize, selectedInstrumentId, selectedSymbol }) => {
+  const snap = useAppStore(
+    (s) => s.tickerSnapshots[selectedInstrumentId] ?? s.tickerSnapshots[selectedSymbol] ?? null,
+  );
+  return (
+    <div className="dock-subpanel" data-testid="v2-forex-liquidity-panel" style={{ padding: 12 }}>
+      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+        {displayName} — Broker Liquidity
+      </div>
+      <div style={{ display: 'grid', gap: 6, fontSize: 11 }}>
+        <div>Asset Class: <strong>FOREX (No Synthetic L2 Book)</strong></div>
+        <div>Pip Size: <strong>{pipSize}</strong></div>
+        <div>Bid / Ask: <strong>{snap?.bidPrice ?? '--'} / {snap?.askPrice ?? '--'}</strong></div>
+      </div>
+    </div>
+  );
+});
+
+const V2ForexVelocityPanel: React.FC<{
+  displayName: string;
+  quoteCurrency: string;
+  contractSize: number;
+  selectedInstrumentId: string;
+  selectedSymbol: string;
+}> = React.memo(({ displayName, quoteCurrency, contractSize, selectedInstrumentId, selectedSymbol }) => {
+  const snap = useAppStore(
+    (s) => s.tickerSnapshots[selectedInstrumentId] ?? s.tickerSnapshots[selectedSymbol] ?? null,
+  );
+  return (
+    <div className="dock-subpanel" data-testid="v2-forex-velocity-panel" style={{ padding: 12 }}>
+      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+        {displayName} — Tick Velocity
+      </div>
+      <div style={{ display: 'grid', gap: 6, fontSize: 11 }}>
+        <div>Quote Currency: <strong>{quoteCurrency}</strong></div>
+        <div>Last Mid Price: <strong>{snap?.lastPrice ?? '--'}</strong></div>
+        <div>Contract Size: <strong>{contractSize}</strong></div>
+      </div>
+    </div>
+  );
+});
 
 export const RightMarketDock: React.FC = () => {
   const instruments = useAppStore((s) => s.instruments);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+  const v2RightPanel = useAppStore((s) => s.v2RightPanel);
   const watchlists = useAppStore((s) => s.watchlists);
   const activeWatchlistId = useAppStore((s) => s.activeWatchlistId);
   const rightDockTab = useAppStore((s) => s.rightDockTab);
@@ -460,7 +436,6 @@ export const RightMarketDock: React.FC = () => {
   const clearAuthSessionAndResetWorkspace = useAppStore(
     (s) => s.clearAuthSessionAndResetWorkspace,
   );
-  const setIndicatorsModalOpen = useAppStore((s) => s.setIndicatorsModalOpen);
   const isOrderBookEnabled = useAppStore((s) => s.isOrderBookEnabled);
   const isTimeSalesEnabled = useAppStore((s) => s.isTimeSalesEnabled);
   const toggleOrderBookEnabled = useAppStore((s) => s.toggleOrderBookEnabled);
@@ -481,25 +456,67 @@ export const RightMarketDock: React.FC = () => {
   const openFRVPSettingsModal = useAppStore((s) => s.openFRVPSettingsModal);
   const chartSettings = useAppStore((s) => s.chartSettings);
   const updateChartSettings = useAppStore((s) => s.updateChartSettings);
-  const isHeatmapActive = useAppStore((s) => s.isHeatmapActive);
-  const heatmapSettings = useAppStore((s) => s.heatmapSettings);
-  const toggleHeatmapOverlay = useAppStore((s) => s.toggleHeatmapOverlay);
-  const updateHeatmapSettings = useAppStore((s) => s.updateHeatmapSettings);
 
   const [layersOpen, setLayersOpen] = useState(false);
   const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false);
   const [bubbleSettingsOpen, setBubbleSettingsOpen] = useState(false);
-  const [heatmapSettingsOpen, setHeatmapSettingsOpen] = useState(false);
-  const [openLayerSections, setOpenLayerSections] = useState<Record<LayerSectionId, boolean>>({
-    volumeProfile: false,
-    options: false,
-    periods: false,
-    orderflow: false,
-    sessions: false,
+  const [activeLayerFlyout, setActiveLayerFlyout] = useState<LayerFlyoutId | null>(null);
+  const flyoutCloseTimerRef = useRef<number | null>(null);
+  const layerTriggerRefs = useRef<Partial<Record<LayerFlyoutId, HTMLElement | null>>>({});
+  const layersFlyoutRef = useRef<HTMLDivElement | null>(null);
+  const [flyoutPos, setFlyoutPos] = useState<{
+    top: number;
+    left?: number;
+    right?: number;
+    maxHeight: number;
+  }>({
+    top: LAYERS_TOP_SAFE_MARGIN,
+    right: WATCHLIST_COLLAPSED_WIDTH + 272,
+    maxHeight: 500,
   });
-  const toggleLayerSection = useCallback((id: LayerSectionId) => {
-    setOpenLayerSections((prev) => ({ ...prev, [id]: !prev[id] }));
+
+  const clearFlyoutCloseTimer = useCallback(() => {
+    if (flyoutCloseTimerRef.current !== null) {
+      window.clearTimeout(flyoutCloseTimerRef.current);
+      flyoutCloseTimerRef.current = null;
+    }
   }, []);
+
+  const scheduleFlyoutClose = useCallback(() => {
+    clearFlyoutCloseTimer();
+    flyoutCloseTimerRef.current = window.setTimeout(() => {
+      flyoutCloseTimerRef.current = null;
+      const activeEl = document.activeElement;
+      if (activeEl && layersFlyoutRef.current?.contains(activeEl)) {
+        const tag = activeEl.tagName;
+        if (tag === 'SELECT' || tag === 'INPUT') {
+          return;
+        }
+      }
+      setActiveLayerFlyout(null);
+    }, 180);
+  }, [clearFlyoutCloseTimer]);
+
+  const handleFlyoutHoverEnter = useCallback(
+    (id: LayerFlyoutId) => {
+      clearFlyoutCloseTimer();
+      setActiveLayerFlyout(id);
+    },
+    [clearFlyoutCloseTimer],
+  );
+
+  const handleFlyoutClickToggle = useCallback(
+    (id: LayerFlyoutId) => {
+      clearFlyoutCloseTimer();
+      setActiveLayerFlyout((prev) => (prev === id ? null : id));
+    },
+    [clearFlyoutCloseTimer],
+  );
+
+  const setLayerTriggerRef = useCallback((id: LayerFlyoutId, el: HTMLElement | null) => {
+    layerTriggerRefs.current[id] = el;
+  }, []);
+
   const [layersPos, setLayersPos] = useState<{ top: number; left?: number; right?: number }>({
     top: LAYERS_TOP_SAFE_MARGIN,
     right: WATCHLIST_COLLAPSED_WIDTH + 6,
@@ -524,12 +541,10 @@ export const RightMarketDock: React.FC = () => {
       const viewportH = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
       const maxHorizontalOffset = Math.max(8, viewportW - 268);
 
-      const isDockOnLeft =
-        uiStyle === 'cockpit' ||
-        uiStyle === 'command' ||
-        Boolean(dockRect && dockRect.width > 0 && dockRect.left + dockRect.width / 2 < viewportW / 2);
-      const isHorizontalTopRail =
-        (uiStyle === 'studio' || uiStyle === 'command' || uiStyle === 'bento') && !isDockCollapsed;
+      const isDockOnLeft = Boolean(
+        dockRect && dockRect.width > 0 && dockRect.left + dockRect.width / 2 < viewportW / 2,
+      );
+      const isHorizontalTopRail = uiStyle === 'bento' && !isDockCollapsed;
 
       let top: number;
       if (isHorizontalTopRail) {
@@ -603,12 +618,50 @@ export const RightMarketDock: React.FC = () => {
     );
   }, [computeLayersPlacement]);
 
+  const updateFlyoutPosition = useCallback(() => {
+    if (!activeLayerFlyout) return;
+    const viewportW = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280;
+    const viewportH = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
+    const popoverRect = layersPopoverRef.current?.getBoundingClientRect();
+    const triggerRect = layerTriggerRefs.current[activeLayerFlyout]?.getBoundingClientRect();
+    const flyoutCard = layersFlyoutRef.current?.querySelector('.layers-flyout-card') as HTMLElement | null;
+    const measuredFlyoutH = flyoutCard?.offsetHeight || layersFlyoutRef.current?.offsetHeight || 220;
+
+    const maxAvailableH = Math.max(160, viewportH - LAYERS_TOP_SAFE_MARGIN - LAYERS_BOTTOM_SAFE_MARGIN);
+    const effectiveH = Math.min(measuredFlyoutH, maxAvailableH);
+    const rawTop = triggerRect && triggerRect.top > 0 ? Math.round(triggerRect.top - 6) : layersPos.top;
+    const maxTop = Math.max(LAYERS_TOP_SAFE_MARGIN, viewportH - effectiveH - LAYERS_BOTTOM_SAFE_MARGIN);
+    const top = Math.max(LAYERS_TOP_SAFE_MARGIN, Math.min(maxTop, rawTop));
+    const maxHeight = Math.max(140, viewportH - top - LAYERS_BOTTOM_SAFE_MARGIN);
+
+    const hasMeasuredPopover = Boolean(popoverRect && popoverRect.width > 0);
+    if (layersPos.left !== undefined) {
+      // Dock is on left: open flyout adjacent to main popover without going off screen
+      const leftAnchor = hasMeasuredPopover ? Math.round(popoverRect!.right) : layersPos.left + 260;
+      const left = Math.max(8, Math.min(Math.max(8, viewportW - 300), leftAnchor));
+      setFlyoutPos({ top, left, maxHeight });
+      return;
+    }
+
+    // Standard right dock: open flyout strictly on the LEFT of CHART LAYERS popover
+    const rawRight = hasMeasuredPopover
+      ? Math.round(viewportW - popoverRect!.left)
+      : (layersPos.right ?? WATCHLIST_COLLAPSED_WIDTH + 6) + 260;
+    const maxRight = Math.max(8, viewportW - 310);
+    const right = Math.max(8, Math.min(maxRight, rawRight));
+    setFlyoutPos({ top, right, maxHeight });
+  }, [activeLayerFlyout, layersPos.left, layersPos.right, layersPos.top]);
+
   useLayoutEffect(() => {
-    if (!layersOpen) return;
+    if (!layersOpen) {
+      clearFlyoutCloseTimer();
+      setActiveLayerFlyout(null);
+      return;
+    }
     updateLayersPosition();
   }, [
     layersOpen,
-    openLayerSections,
+    activeLayerFlyout,
     bubbleSettingsOpen,
     sessionSettingsOpen,
     rightDockTab,
@@ -616,6 +669,18 @@ export const RightMarketDock: React.FC = () => {
     workspaceLayout.watchlistCollapsed,
     workspaceLayout.watchlistWidth,
     updateLayersPosition,
+    clearFlyoutCloseTimer,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!layersOpen || !activeLayerFlyout) return;
+    updateFlyoutPosition();
+  }, [
+    layersOpen,
+    activeLayerFlyout,
+    bubbleSettingsOpen,
+    chartSettings.showTradingSessions,
+    updateFlyoutPosition,
   ]);
 
   useEffect(() => {
@@ -624,27 +689,31 @@ export const RightMarketDock: React.FC = () => {
       const target = e.target as Node | null;
       const inTrigger = Boolean(target && layersWrapRef.current?.contains(target));
       const inPopover = Boolean(target && layersPopoverRef.current?.contains(target));
-      if (!inTrigger && !inPopover) {
+      const inFlyout = Boolean(target && layersFlyoutRef.current?.contains(target));
+      if (!inTrigger && !inPopover && !inFlyout) {
         setLayersOpen(false);
+        setActiveLayerFlyout(null);
       }
+    };
+    const handleReposition = () => {
+      updateLayersPosition();
+      updateFlyoutPosition();
     };
     let resizeObserver: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && layersPopoverRef.current) {
-      resizeObserver = new ResizeObserver(() => {
-        updateLayersPosition();
-      });
+      resizeObserver = new ResizeObserver(handleReposition);
       resizeObserver.observe(layersPopoverRef.current);
     }
     document.addEventListener('mousedown', handleOutside);
     document.addEventListener('touchstart', handleOutside);
-    window.addEventListener('resize', updateLayersPosition);
+    window.addEventListener('resize', handleReposition);
     return () => {
       resizeObserver?.disconnect();
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('touchstart', handleOutside);
-      window.removeEventListener('resize', updateLayersPosition);
+      window.removeEventListener('resize', handleReposition);
     };
-  }, [layersOpen, updateLayersPosition]);
+  }, [layersOpen, updateLayersPosition, updateFlyoutPosition]);
 
   const [newWatchlistName, setNewWatchlistName] = useState('');
   const [showCreateWatchlist, setShowCreateWatchlist] = useState(false);
@@ -655,6 +724,23 @@ export const RightMarketDock: React.FC = () => {
   const updateWatchlistViewPrefs = useAppStore((s) => s.updateWatchlistViewPrefs);
   const setTickerSnapshot = useAppStore((s) => s.setTickerSnapshot);
   const [renameValue, setRenameValue] = useState('');
+  const [wlSortCol, setWlSortCol] = useState<WatchlistSortCol | null>(null);
+  const [wlSortDir, setWlSortDir] = useState<WatchlistSortDir>('desc');
+  const tickerSnapshots = useAppStore((s) => (wlSortCol && wlSortCol !== 'symbol' ? s.tickerSnapshots : null));
+
+  const handleWlSortClick = useCallback((col: WatchlistSortCol) => {
+    setWlSortCol((prevCol) => {
+      if (prevCol !== col) {
+        setWlSortDir('desc');
+        return col;
+      }
+      if (wlSortDir === 'desc') {
+        setWlSortDir('asc');
+        return col;
+      }
+      return null;
+    });
+  }, [wlSortDir]);
 
   if (typeof window !== 'undefined' && (window as any).__componentRenderCounts) {
     (window as any).__componentRenderCounts.rightMarketDock =
@@ -698,7 +784,7 @@ export const RightMarketDock: React.FC = () => {
     [instruments, selectedInstrumentId, selectedSymbol],
   );
 
-  const watchlistInstruments = useMemo(() => {
+  const rawWatchlistInstruments = useMemo(() => {
     if (!activeUserWatchlist) {
       return [];
     }
@@ -707,6 +793,27 @@ export const RightMarketDock: React.FC = () => {
       .map((id) => byId.get(id))
       .filter((item): item is Instrument => Boolean(item));
   }, [instruments, activeUserWatchlist]);
+
+  const watchlistInstruments = useMemo(() => {
+    if (!wlSortCol) return rawWatchlistInstruments;
+    return [...rawWatchlistInstruments].sort((a, b) => {
+      const qa = tickerSnapshots?.[a.id] ?? tickerSnapshots?.[a.symbol];
+      const qb = tickerSnapshots?.[b.id] ?? tickerSnapshots?.[b.symbol];
+      let diff = 0;
+      if (wlSortCol === 'symbol') {
+        diff = a.symbol.localeCompare(b.symbol);
+      } else if (wlSortCol === 'last') {
+        diff = (qa?.lastPrice ?? 0) - (qb?.lastPrice ?? 0);
+      } else if (wlSortCol === 'change') {
+        diff = (qa?.changeAbs ?? 0) - (qb?.changeAbs ?? 0);
+      } else if (wlSortCol === 'changePct') {
+        diff = (qa?.changePercent ?? 0) - (qb?.changePercent ?? 0);
+      } else if (wlSortCol === 'volume') {
+        diff = (qa?.volume ?? 0) - (qb?.volume ?? 0);
+      }
+      return wlSortDir === 'asc' ? diff : -diff;
+    });
+  }, [rawWatchlistInstruments, tickerSnapshots, wlSortCol, wlSortDir]);
 
   const handleCreateWatchlist = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1020,6 +1127,15 @@ export const RightMarketDock: React.FC = () => {
         const lastCandle = resp.candles[resp.candles.length - 1];
         if (!Number.isFinite(lastCandle.close) || lastCandle.close <= 0) return;
 
+        const existingSnap = useAppStore.getState().tickerSnapshots[inst.id];
+        if (
+          existingSnap &&
+          existingSnap.updatedAtMs > lastCandle.openTimeMs &&
+          Date.now() - existingSnap.updatedAtMs < 60_000
+        ) {
+          return;
+        }
+
         const changeAbs = Number.isFinite(lastCandle.open) ? lastCandle.close - lastCandle.open : 0;
         const changePercent =
           Number.isFinite(lastCandle.open) && lastCandle.open > 0
@@ -1033,7 +1149,7 @@ export const RightMarketDock: React.FC = () => {
           changePercent,
           volume: lastCandle.volume,
           isPartial: false,
-          updatedAtMs: lastCandle.openTimeMs,
+          updatedAtMs: Date.now(),
         });
       } catch {
         // Silently skip if network or backend unavailable
@@ -1048,32 +1164,23 @@ export const RightMarketDock: React.FC = () => {
       if (isCancelled || event.type !== 'live_quote_update') return;
       const p = event.payload || {};
       const instId = String(p.instrumentId || '').trim();
-      const midPrice = Number(p.mid ?? ((Number(p.bid) + Number(p.ask)) / 2));
-      if (!instId || !Number.isFinite(midPrice) || midPrice <= 0) return;
+      if (!instId) return;
       const prevSnap = useAppStore.getState().tickerSnapshots[instId];
-      const refOpen =
-        prevSnap &&
-        Number.isFinite(prevSnap.lastPrice) &&
-        typeof prevSnap.changeAbs === 'number' &&
-        Number.isFinite(prevSnap.changeAbs)
-          ? prevSnap.lastPrice - prevSnap.changeAbs
-          : midPrice;
-      const changeAbs = midPrice - refOpen;
-      const changePercent = refOpen > 0 ? (changeAbs / refOpen) * 100 : 0;
-      setTickerSnapshot(instId, {
-        instrumentId: instId,
-        lastPrice: midPrice,
-        changeAbs,
-        changePercent,
-        volume: prevSnap?.volume ?? null,
-        isPartial: false,
-        updatedAtMs: Number(p.timestampMs || Date.now()),
-      });
+      const quoteSnap = buildQuoteTickerSnapshot(p, prevSnap);
+      if (quoteSnap) {
+        setTickerSnapshot(quoteSnap.instrumentId, quoteSnap);
+      }
     });
 
     const snapshots = useAppStore.getState().tickerSnapshots;
+    const activeIdNow = useAppStore.getState().selectedInstrumentId;
+    const activeSymNow = useAppStore.getState().selectedSymbol;
     const missing = watchlistInstruments.filter(
-      (inst) => !snapshots[inst.id] && !snapshots[inst.symbol],
+      (inst) =>
+        inst.id !== activeIdNow &&
+        inst.symbol !== activeSymNow &&
+        !snapshots[inst.id] &&
+        !snapshots[inst.symbol],
     );
     if (missing.length > 0) {
       // Fast initial hydration in small batches of 4 so chart switching is never blocked
@@ -1111,7 +1218,10 @@ export const RightMarketDock: React.FC = () => {
             const lastMs = exnessLastForceMs.get(inst.id) ?? 0;
             if (nowMs - lastMs < 120_000) continue;
             exnessLastForceMs.set(inst.id, nowMs);
-          } else if (inst.dataProvider === 'BINANCE') {
+          } else if (
+            inst.dataProvider?.startsWith('BINANCE') ||
+            inst.dataProvider?.startsWith('COINDCX')
+          ) {
             const lastMs = exnessLastForceMs.get(inst.id) ?? 0;
             if (nowMs - lastMs < 30_000) continue;
             exnessLastForceMs.set(inst.id, nowMs);
@@ -1127,13 +1237,25 @@ export const RightMarketDock: React.FC = () => {
       }
     };
 
+    const handleWatchlistOnline = () => {
+      exnessLastForceMs.clear();
+      void pollVisibleLive();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleWatchlistOnline);
+    }
+
     const pollTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void pollVisibleLive();
     }, 3500);
 
     return () => {
       isCancelled = true;
       window.clearInterval(pollTimer);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleWatchlistOnline);
+      }
       streamUnsub?.();
     };
   }, [collapsed, rightDockTab, watchlistInstruments, setTickerSnapshot]);
@@ -1305,6 +1427,49 @@ export const RightMarketDock: React.FC = () => {
             ))}
           </select>
 
+          <span className="wl-manage-actions">
+            <button
+              type="button"
+              className="icon-tiny-btn"
+              data-testid="new-watchlist-btn"
+              title="Create new watchlist"
+              onClick={() => {
+                setShowCreateWatchlist((v) => !v);
+                setShowRenameWatchlist(false);
+              }}
+            >
+              <FolderPlus size={13} />
+            </button>
+
+            {activeUserWatchlist && (
+              <>
+                <button
+                  type="button"
+                  className="icon-tiny-btn"
+                  data-testid="rename-watchlist-btn"
+                  title="Rename active watchlist"
+                  onClick={() => {
+                    setRenameValue(activeUserWatchlist.name);
+                    setShowRenameWatchlist((v) => !v);
+                    setShowCreateWatchlist(false);
+                  }}
+                >
+                  <Pencil size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-tiny-btn danger"
+                  data-testid="delete-watchlist-btn"
+                  title="Delete active watchlist"
+                  disabled={watchlists.length <= 1}
+                  onClick={() => deleteUserWatchlist(activeUserWatchlist.id)}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </>
+            )}
+          </span>
+
           <button
             type="button"
             className="icon-tiny-btn"
@@ -1316,47 +1481,6 @@ export const RightMarketDock: React.FC = () => {
           >
             <Plus size={14} />
           </button>
-
-          <button
-            type="button"
-            className="icon-tiny-btn"
-            data-testid="new-watchlist-btn"
-            title="Create new watchlist"
-            onClick={() => {
-              setShowCreateWatchlist((v) => !v);
-              setShowRenameWatchlist(false);
-            }}
-          >
-            <FolderPlus size={13} />
-          </button>
-
-          {activeUserWatchlist && (
-            <>
-              <button
-                type="button"
-                className="icon-tiny-btn"
-                data-testid="rename-watchlist-btn"
-                title="Rename active watchlist"
-                onClick={() => {
-                  setRenameValue(activeUserWatchlist.name);
-                  setShowRenameWatchlist((v) => !v);
-                  setShowCreateWatchlist(false);
-                }}
-              >
-                <Pencil size={12} />
-              </button>
-              <button
-                type="button"
-                className="icon-tiny-btn danger"
-                data-testid="delete-watchlist-btn"
-                title="Delete active watchlist"
-                disabled={watchlists.length <= 1}
-                onClick={() => deleteUserWatchlist(activeUserWatchlist.id)}
-              >
-                <Trash2 size={12} />
-              </button>
-            </>
-          )}
 
           <div ref={customizeWrapRef} className="wl-customize-wrap">
             <button
@@ -1462,32 +1586,6 @@ export const RightMarketDock: React.FC = () => {
                 Create
               </button>
             </form>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '11px', color: '#787b86' }}>
-              <span style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                Quick Exness Presets:
-              </span>
-              <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  data-testid="preset-wl-forex"
-                  style={{
-                    background: '#2a2e39',
-                    color: '#d1d4dc',
-                    border: '1px solid #363a45',
-                    borderRadius: '4px',
-                    padding: '2px 6px',
-                    fontSize: '11px',
-                    cursor: 'pointer',
-                  }}
-                  onClick={() => {
-                    createUserWatchlist('Forex (Vishal)', EXNESS_FOREX_PRESET);
-                    setShowCreateWatchlist(false);
-                  }}
-                >
-                  + Forex (32)
-                </button>
-              </div>
-            </div>
           </div>
         )}
 
@@ -1518,53 +1616,114 @@ export const RightMarketDock: React.FC = () => {
           className={`watchlist-col-headers ${wlViewPrefs.tableView ? 'table-view' : ''}`}
           style={{ gridTemplateColumns: wlGridTemplate }}
         >
-          <span className="wl-col-header-cell wl-col-symbol">ASSET</span>
+          <span
+            className="wl-col-header-cell wl-col-symbol sortable"
+            data-testid="wl-sort-symbol"
+            title="Sort by Symbol"
+            onClick={() => handleWlSortClick('symbol')}
+          >
+            <span>Symbol</span>
+            {wlSortCol === 'symbol' &&
+              (wlSortDir === 'asc' ? (
+                <ArrowUp size={10} color="#2962ff" />
+              ) : (
+                <ArrowDown size={10} color="#2962ff" />
+              ))}
+          </span>
           {wlViewPrefs.showLast && (
-            <span className="wl-col-header-cell wl-col-last">
+            <span
+              className="wl-col-header-cell wl-col-last sortable"
+              data-testid="wl-sort-last"
+              title="Sort by Last Price"
+              onClick={() => handleWlSortClick('last')}
+            >
               <span
                 className="wl-col-resizer"
                 data-testid="wl-col-resizer-last"
                 title="Resize column"
+                onClick={(e) => e.stopPropagation()}
                 onMouseDown={(e) => startColResize(e, 'last')}
                 onPointerDown={(e) => startColResize(e, 'last')}
               />
-              PRICE
+              {wlSortCol === 'last' &&
+                (wlSortDir === 'asc' ? (
+                  <ArrowUp size={10} color="#2962ff" />
+                ) : (
+                  <ArrowDown size={10} color="#2962ff" />
+                ))}
+              <span>Last</span>
             </span>
           )}
           {wlViewPrefs.showChange && (
-            <span className="wl-col-header-cell wl-col-chg-abs">
+            <span
+              className="wl-col-header-cell wl-col-chg-abs sortable"
+              data-testid="wl-sort-change"
+              title="Sort by Change"
+              onClick={() => handleWlSortClick('change')}
+            >
               <span
                 className="wl-col-resizer"
                 data-testid="wl-col-resizer-change"
                 title="Resize column"
+                onClick={(e) => e.stopPropagation()}
                 onMouseDown={(e) => startColResize(e, 'change')}
                 onPointerDown={(e) => startColResize(e, 'change')}
               />
-              CHG
+              {wlSortCol === 'change' &&
+                (wlSortDir === 'asc' ? (
+                  <ArrowUp size={10} color="#2962ff" />
+                ) : (
+                  <ArrowDown size={10} color="#2962ff" />
+                ))}
+              <span>Chg</span>
             </span>
           )}
           {wlViewPrefs.showChangePct && (
-            <span className="wl-col-header-cell wl-col-chg">
+            <span
+              className="wl-col-header-cell wl-col-chg sortable"
+              data-testid="wl-sort-changePct"
+              title="Sort by Change %"
+              onClick={() => handleWlSortClick('changePct')}
+            >
               <span
                 className="wl-col-resizer"
                 data-testid="wl-col-resizer-changePct"
                 title="Resize column"
+                onClick={(e) => e.stopPropagation()}
                 onMouseDown={(e) => startColResize(e, 'changePct')}
                 onPointerDown={(e) => startColResize(e, 'changePct')}
               />
-              24H
+              {wlSortCol === 'changePct' &&
+                (wlSortDir === 'asc' ? (
+                  <ArrowUp size={10} color="#2962ff" />
+                ) : (
+                  <ArrowDown size={10} color="#2962ff" />
+                ))}
+              <span>Chg%</span>
             </span>
           )}
           {wlViewPrefs.showVolume && (
-            <span className="wl-col-header-cell wl-col-vol">
+            <span
+              className="wl-col-header-cell wl-col-vol sortable"
+              data-testid="wl-sort-volume"
+              title="Sort by Volume"
+              onClick={() => handleWlSortClick('volume')}
+            >
               <span
                 className="wl-col-resizer"
                 data-testid="wl-col-resizer-volume"
                 title="Resize column"
+                onClick={(e) => e.stopPropagation()}
                 onMouseDown={(e) => startColResize(e, 'volume')}
                 onPointerDown={(e) => startColResize(e, 'volume')}
               />
-              Vol
+              {wlSortCol === 'volume' &&
+                (wlSortDir === 'asc' ? (
+                  <ArrowUp size={10} color="#2962ff" />
+                ) : (
+                  <ArrowDown size={10} color="#2962ff" />
+                ))}
+              <span>Vol</span>
             </span>
           )}
         </div>
@@ -1767,11 +1926,24 @@ export const RightMarketDock: React.FC = () => {
   );
 
   const activeTabMeta = DOCK_TABS.find((t) => t.id === rightDockTab);
+  const activeV2Panel =
+    v2RightPanel ??
+    v2Bridge.adaptRightPanel(
+      selectedInstrumentId || selectedSymbol,
+      instruments.find((i) => i.id === selectedInstrumentId || i.symbol === selectedSymbol)?.dataProvider,
+    );
+  const isV2ForexLiquidityMode =
+    v2Bridge.isActive() && activeV2Panel.mode === 'FOREX_LIQUIDITY';
+
   const panelTitle =
     rightDockTab === 'orderbook'
-      ? 'Order Book (Level-2 Depth)'
+      ? isV2ForexLiquidityMode
+        ? 'Broker Spread Heatmap'
+        : 'Order Book (Level-2 Depth)'
       : rightDockTab === 'timesales'
-        ? 'Time and Sales'
+        ? isV2ForexLiquidityMode
+          ? 'Tick Velocity & Liquidity'
+          : 'Time and Sales'
         : rightDockTab === 'papertrading'
             ? 'Paper Trading & Execution'
             : activeTabMeta
@@ -1886,8 +2058,29 @@ export const RightMarketDock: React.FC = () => {
             {rightDockTab === 'watchlist' && renderWatchlistContent()}
             {rightDockTab === 'alerts' && <AlertsPanel />}
             {rightDockTab === 'profile' && renderProfileContent()}
-            {rightDockTab === 'orderbook' && <OrderBookPanel isCollapsed={collapsed} />}
-            {rightDockTab === 'timesales' && <TimeSalesPanel isCollapsed={collapsed} />}
+            {rightDockTab === 'orderbook' &&
+              (isV2ForexLiquidityMode ? (
+                <V2ForexLiquidityPanel
+                  displayName={activeV2Panel.displayName}
+                  pipSize={activeV2Panel.metadata.pip_size}
+                  selectedInstrumentId={selectedInstrumentId}
+                  selectedSymbol={selectedSymbol}
+                />
+              ) : (
+                <OrderBookPanel isCollapsed={collapsed} />
+              ))}
+            {rightDockTab === 'timesales' &&
+              (isV2ForexLiquidityMode ? (
+                <V2ForexVelocityPanel
+                  displayName={activeV2Panel.displayName}
+                  quoteCurrency={activeV2Panel.metadata.quote_currency}
+                  contractSize={activeV2Panel.metadata.contract_size}
+                  selectedInstrumentId={selectedInstrumentId}
+                  selectedSymbol={selectedSymbol}
+                />
+              ) : (
+                <TimeSalesPanel isCollapsed={collapsed} />
+              ))}
           </div>
         )}
 
@@ -1934,25 +2127,10 @@ export const RightMarketDock: React.FC = () => {
                   <span className="right-rail-label">{label}</span>
                 </button>
 
-                {/* Indicators and Layers Buttons right below Alerts */}
+                {/* Order Book, Time & Sales, and Layers Buttons right below Alerts */}
                 {id === 'alerts' && (
                   <>
-                    <button
-                      type="button"
-                      data-testid="header-indicators-btn"
-                      className="right-rail-btn"
-                      title="Indicators, metrics, and strategies"
-                      aria-label="Indicators, metrics, and strategies"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setIndicatorsModalOpen(true);
-                      }}
-                    >
-                      <SlidersHorizontal size={20} strokeWidth={1.85} />
-                      <span className="right-rail-label">Indicators</span>
-                    </button>
-
-                    {/* Order Book Tab Button (right below Indicators) */}
+                    {/* Order Book Tab Button (right below Alerts) */}
                     <button
                       type="button"
                       data-testid="right-dock-tab-orderbook"
@@ -2040,10 +2218,10 @@ export const RightMarketDock: React.FC = () => {
                             Chart Layers
                           </div>
 
-                          <LayersSectionAccordion
+                          <LayersFlyoutTrigger
                             id="volumeProfile"
                             title="Volume Profile"
-                            isOpen={openLayerSections.volumeProfile}
+                            isOpen={activeLayerFlyout === 'volumeProfile'}
                             activeCount={[
                               volumeProfileSettings.enabled,
                               frvpSettings.enabled || activeDrawingTool === 'frvp',
@@ -2051,8 +2229,116 @@ export const RightMarketDock: React.FC = () => {
                               pvpSettings.enabled,
                               isMarketProfileActive,
                             ].filter(Boolean).length}
-                            onToggle={toggleLayerSection}
+                            onHoverEnter={handleFlyoutHoverEnter}
+                            onHoverLeave={scheduleFlyoutClose}
+                            onClickToggle={handleFlyoutClickToggle}
+                            setTriggerRef={setLayerTriggerRef}
+                          />
+
+                          <div className="layers-popover-divider" />
+
+                          <LayersFlyoutTrigger
+                            id="options"
+                            title="OI & Gamma Levels"
+                            isOpen={activeLayerFlyout === 'options'}
+                            activeCount={[
+                              chartSettings.showOiLevels,
+                              chartSettings.showGexLevels,
+                            ].filter(Boolean).length}
+                            onHoverEnter={handleFlyoutHoverEnter}
+                            onHoverLeave={scheduleFlyoutClose}
+                            onClickToggle={handleFlyoutClickToggle}
+                            setTriggerRef={setLayerTriggerRef}
+                          />
+
+                          <div className="layers-popover-divider" />
+
+                          <LayersFlyoutTrigger
+                            id="periods"
+                            title="Period Separators"
+                            isOpen={activeLayerFlyout === 'periods'}
+                            activeCount={[
+                              chartSettings.showPeriodSeparators,
+                              chartSettings.showDayBreak,
+                              chartSettings.showWeekBreak,
+                              chartSettings.showMonthBreak,
+                            ].filter(Boolean).length}
+                            onHoverEnter={handleFlyoutHoverEnter}
+                            onHoverLeave={scheduleFlyoutClose}
+                            onClickToggle={handleFlyoutClickToggle}
+                            setTriggerRef={setLayerTriggerRef}
+                          />
+
+                          <div className="layers-popover-divider" />
+
+                          <LayersFlyoutTrigger
+                            id="orderflow"
+                            title="Orderflow Bubbles"
+                            isOpen={activeLayerFlyout === 'orderflow'}
+                            activeCount={chartSettings.showLargeOrderBubbles ? 1 : 0}
+                            onHoverEnter={handleFlyoutHoverEnter}
+                            onHoverLeave={scheduleFlyoutClose}
+                            onClickToggle={handleFlyoutClickToggle}
+                            setTriggerRef={setLayerTriggerRef}
+                          />
+
+                          <div className="layers-popover-divider" />
+
+                          <LayersFlyoutTrigger
+                            id="sessions"
+                            title="Trading Sessions (UTC)"
+                            isOpen={activeLayerFlyout === 'sessions'}
+                            activeCount={chartSettings.showTradingSessions ? 1 : 0}
+                            onHoverEnter={handleFlyoutHoverEnter}
+                            onHoverLeave={scheduleFlyoutClose}
+                            onClickToggle={handleFlyoutClickToggle}
+                            setTriggerRef={setLayerTriggerRef}
+                          />
+
+                          <div className="layers-popover-divider" />
+
+                          {/* Institutional Liquidity & Absorption Pro Row */}
+                        </div>
+                        );
+
+                        const flyoutTitles: Record<LayerFlyoutId, string> = {
+                          volumeProfile: 'Volume Profile',
+                          options: 'OI & Gamma Levels',
+                          periods: 'Period Separators',
+                          orderflow: 'Orderflow Bubbles',
+                          sessions: 'Trading Sessions (UTC)',
+                        };
+
+                        const flyoutNode = activeLayerFlyout ? (
+                          <div
+                            ref={layersFlyoutRef}
+                            onMouseEnter={clearFlyoutCloseTimer}
+                            onMouseLeave={scheduleFlyoutClose}
+                            onClick={(e) => e.stopPropagation()}
+                            style={{
+                              position: 'fixed',
+                              zIndex: 1005,
+                              top: `${flyoutPos.top}px`,
+                              ...(flyoutPos.left !== undefined
+                                ? { left: `${flyoutPos.left}px`, right: 'auto', paddingLeft: '8px' }
+                                : { right: `${flyoutPos.right ?? (layersPos.right ?? currentWidth + 6) + 258}px`, paddingRight: '8px' }),
+                              pointerEvents: 'auto',
+                            }}
                           >
+                            <div
+                              className="layers-popover layers-flyout-card"
+                              data-testid="chart-layers-flyout"
+                              data-flyout-section={activeLayerFlyout}
+                              style={{
+                                maxHeight: `${flyoutPos.maxHeight}px`,
+                                overflowY: 'auto',
+                                overflowX: 'hidden',
+                              }}
+                            >
+                              <div className="popover-section-title">{flyoutTitles[activeLayerFlyout]}</div>
+
+                              {activeLayerFlyout === 'volumeProfile' && (
+                                <div className="layers-accordion-content">
                           {/* Visible Range Volume Profile Toggle */}
                           <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
                             <button
@@ -2283,23 +2569,14 @@ export const RightMarketDock: React.FC = () => {
                                 alignItems: 'center',
                               }}
                             >
-                              <Settings size={14} />
-                            </button>
+                                <Settings size={14} />
+                              </button>
+                            </div>
                           </div>
-                          </LayersSectionAccordion>
+                              )}
 
-                          <div className="layers-popover-divider" />
-
-                          <LayersSectionAccordion
-                            id="options"
-                            title="OI & Gamma Levels"
-                            isOpen={openLayerSections.options}
-                            activeCount={[
-                              chartSettings.showOiLevels,
-                              chartSettings.showGexLevels,
-                            ].filter(Boolean).length}
-                            onToggle={toggleLayerSection}
-                          >
+                              {activeLayerFlyout === 'options' && (
+                                <div className="layers-accordion-content">
                           {/* OI Support & Resistance Levels (Call/Put Walls) Toggle */}
                           <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
                             <button
@@ -2357,22 +2634,11 @@ export const RightMarketDock: React.FC = () => {
                               </span>
                             </button>
                           </div>
-                          </LayersSectionAccordion>
+                                </div>
+                              )}
 
-                          <div className="layers-popover-divider" />
-
-                          <LayersSectionAccordion
-                            id="periods"
-                            title="Period Separators"
-                            isOpen={openLayerSections.periods}
-                            activeCount={[
-                              chartSettings.showPeriodSeparators,
-                              chartSettings.showDayBreak,
-                              chartSettings.showWeekBreak,
-                              chartSettings.showMonthBreak,
-                            ].filter(Boolean).length}
-                            onToggle={toggleLayerSection}
-                          >
+                              {activeLayerFlyout === 'periods' && (
+                                <div className="layers-accordion-content">
                           <button
                             type="button"
                             className={`menu-option-row layer-master-toggle ${chartSettings.showPeriodSeparators ? 'active' : ''}`}
@@ -2620,17 +2886,11 @@ export const RightMarketDock: React.FC = () => {
                               {chartSettings.showMonthBreak ? 'ON' : 'OFF'}
                             </button>
                           </div>
-                          </LayersSectionAccordion>
+                                </div>
+                              )}
 
-                          <div className="layers-popover-divider" />
-
-                          <LayersSectionAccordion
-                            id="orderflow"
-                            title="Orderflow Bubbles"
-                            isOpen={openLayerSections.orderflow}
-                            activeCount={chartSettings.showLargeOrderBubbles ? 1 : 0}
-                            onToggle={toggleLayerSection}
-                          >
+                              {activeLayerFlyout === 'orderflow' && (
+                                <div className="layers-accordion-content">
 
                           <div
                             className="menu-option-row layer-sub-row"
@@ -2700,6 +2960,59 @@ export const RightMarketDock: React.FC = () => {
                                 fontSize: '10.5px',
                               }}
                             >
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <span style={{ color: 'var(--text-secondary)' }}>History Lookback</span>
+                                <select
+                                  data-testid="layer-bubbles-select-lookback"
+                                  value={chartSettings.bigTradesLookbackDays ?? 30}
+                                  onChange={(e) => {
+                                    updateChartSettings({
+                                      bigTradesLookbackDays: Math.max(30, Number(e.target.value) || 30),
+                                    });
+                                    void backendClient.saveChartSettings();
+                                  }}
+                                  style={{
+                                    padding: '2px 4px',
+                                    borderRadius: '4px',
+                                    border: '1px solid var(--border-subtle)',
+                                    background: 'var(--bg-canvas)',
+                                    color: 'var(--text-bright)',
+                                    fontSize: '10px',
+                                  }}
+                                >
+                                  <option value={30}>Last 30 Days (Default)</option>
+                                  <option value={60}>Last 60 Days</option>
+                                  <option value={90}>Last 90 Days</option>
+                                </select>
+                              </div>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                <span style={{ color: 'var(--text-secondary)' }}>Min Large Trade ($)</span>
+                                <select
+                                  data-testid="layer-bubbles-select-min-notional"
+                                  value={chartSettings.bigTradesMinNotional ?? 0}
+                                  onChange={(e) => {
+                                    updateChartSettings({
+                                      bigTradesMinNotional: Math.max(0, Number(e.target.value) || 0),
+                                    });
+                                    void backendClient.saveChartSettings();
+                                  }}
+                                  style={{
+                                    padding: '2px 4px',
+                                    borderRadius: '4px',
+                                    border: '1px solid var(--border-subtle)',
+                                    background: 'var(--bg-canvas)',
+                                    color: 'var(--text-bright)',
+                                    fontSize: '10px',
+                                  }}
+                                >
+                                  <option value={0}>Auto (Large Only)</option>
+                                  <option value={25000}>$25K+ Whale</option>
+                                  <option value={50000}>$50K+ Whale</option>
+                                  <option value={100000}>$100K+ Block</option>
+                                  <option value={250000}>$250K+ Mega</option>
+                                  <option value={1000000}>$1M+ Institutional</option>
+                                </select>
+                              </div>
                               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                                 <span style={{ color: 'var(--text-secondary)' }}>Min Qty (0 = Auto)</span>
                                 <input
@@ -2775,19 +3088,42 @@ export const RightMarketDock: React.FC = () => {
                                   <option value={5000}>5 sec</option>
                                 </select>
                               </div>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                                <span style={{ color: 'var(--text-secondary)' }}>Opacity</span>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                  <input
+                                    type="range"
+                                    data-testid="layer-bubbles-slider-opacity"
+                                    min={0.1}
+                                    max={1.0}
+                                    step={0.05}
+                                    value={chartSettings.bigTradesOpacity ?? 1}
+                                    onChange={(e) => {
+                                      updateChartSettings({ bigTradesOpacity: Number(e.target.value) });
+                                      void backendClient.saveChartSettings();
+                                    }}
+                                    style={{ width: '88px', accentColor: 'var(--accent-primary)' }}
+                                  />
+                                  <span
+                                    data-testid="layer-bubbles-opacity-value"
+                                    style={{
+                                      color: 'var(--text-bright)',
+                                      minWidth: '30px',
+                                      textAlign: 'right',
+                                      fontVariantNumeric: 'tabular-nums',
+                                    }}
+                                  >
+                                    {Math.round((chartSettings.bigTradesOpacity ?? 1) * 100)}%
+                                  </span>
+                                </div>
+                              </div>
                             </div>
                           )}
-                          </LayersSectionAccordion>
+                                </div>
+                              )}
 
-                          <div className="layers-popover-divider" />
-
-                          <LayersSectionAccordion
-                            id="sessions"
-                            title="Trading Sessions (UTC)"
-                            isOpen={openLayerSections.sessions}
-                            activeCount={chartSettings.showTradingSessions ? 1 : 0}
-                            onToggle={toggleLayerSection}
-                          >
+                              {activeLayerFlyout === 'sessions' && (
+                                <div className="layers-accordion-content">
 
                           <div
                             className="menu-option-row layer-sub-row"
@@ -2897,271 +3233,21 @@ export const RightMarketDock: React.FC = () => {
                               </div>
                               </>
                             )}
-                          </LayersSectionAccordion>
+                                </div>
+                              )}
 
-                          <div className="layers-popover-divider" />
-
-                          {/* Order Book L2 Heatmap Master Row + Inline Settings */}
-                          <div
-                            className="menu-option-row layer-sub-row"
-                            data-testid="layer-row-heatmap"
-                          >
-                            <button
-                              type="button"
-                              className={`menu-option-row layer-master-toggle ${isHeatmapActive ? 'active' : ''}`}
-                              data-testid="layer-toggle-heatmap"
-                              style={{ flex: 1, padding: 0, border: 'none', background: 'transparent' }}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleHeatmapOverlay();
-                                void backendClient.saveChartSettings();
-                              }}
-                            >
-                              <div className="layer-row-label">
-                                <span
-                                  className="layer-color-dot"
-                                  style={{
-                                    background: isHeatmapActive ? '#22d3ee' : '#505664',
-                                    boxShadow: isHeatmapActive ? '0 0 6px rgba(34, 211, 238, 0.7)' : 'none',
-                                  }}
-                                />
-                                <span>Order Book Heatmap</span>
-                              </div>
-                            </button>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                              <button
-                                type="button"
-                                data-testid="layer-heatmap-settings-btn"
-                                title="Order Book Heatmap Settings"
-                                aria-label="Order Book Heatmap Settings"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setHeatmapSettingsOpen((v) => !v);
-                                }}
-                                style={{
-                                  background: 'transparent',
-                                  border: 'none',
-                                  color: heatmapSettingsOpen ? 'var(--accent-primary)' : 'var(--text-muted)',
-                                  cursor: 'pointer',
-                                  padding: '2px',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                }}
-                              >
-                                <Settings size={13} />
-                              </button>
-                              <button
-                                type="button"
-                                className={`layer-status-badge ${isHeatmapActive ? 'on' : 'off'}`}
-                                title="Toggle Order Book Heatmap"
-                                aria-label="Toggle Order Book Heatmap"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleHeatmapOverlay();
-                                  void backendClient.saveChartSettings();
-                                }}
-                              >
-                                {isHeatmapActive ? 'ON' : 'OFF'}
-                              </button>
                             </div>
                           </div>
+                        ) : null;
 
-                          {heatmapSettingsOpen && (
-                            <div
-                              data-testid="heatmap-layer-settings-panel"
-                              onClick={(e) => e.stopPropagation()}
-                              style={{
-                                margin: '4px 6px 6px',
-                                padding: '8px',
-                                borderRadius: '6px',
-                                background: 'var(--bg-canvas)',
-                                border: '1px solid var(--border-subtle)',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: '6px',
-                                fontSize: '10.5px',
-                              }}
-                            >
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Opacity</span>
-                                <input
-                                  type="range"
-                                  data-testid="layer-heatmap-slider-opacity"
-                                  min={0.1}
-                                  max={1.0}
-                                  step={0.05}
-                                  value={heatmapSettings.opacity ?? 0.6}
-                                  onChange={(e) => {
-                                    updateHeatmapSettings({ opacity: Number(e.target.value) });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                  style={{ width: '96px', accentColor: 'var(--accent-primary)' }}
-                                />
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Color Scheme</span>
-                                <select
-                                  data-testid="layer-heatmap-select-color-scheme"
-                                  value={heatmapSettings.colorScheme ?? 'bid-ask'}
-                                  onChange={(e) => {
-                                    updateHeatmapSettings({ colorScheme: e.target.value as any });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                  style={{
-                                    padding: '2px 5px',
-                                    borderRadius: '4px',
-                                    border: '1px solid var(--border-subtle)',
-                                    background: 'var(--bg-canvas)',
-                                    color: 'var(--text-bright)',
-                                    fontSize: '10px',
-                                  }}
-                                >
-                                  <option value="bid-ask">Bid / Ask (Support &amp; Resistance)</option>
-                                  <option value="turbo">Turbo</option>
-                                  <option value="viridis">Viridis</option>
-                                  <option value="inferno">Inferno</option>
-                                  <option value="classic">Classic</option>
-                                </select>
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Price Step</span>
-                                <select
-                                  data-testid="layer-heatmap-select-price-step"
-                                  value={String(heatmapSettings.priceStep ?? 0)}
-                                  onChange={(e) => {
-                                    updateHeatmapSettings({ priceStep: Number(e.target.value) });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                  style={{
-                                    padding: '2px 5px',
-                                    borderRadius: '4px',
-                                    border: '1px solid var(--border-subtle)',
-                                    background: 'var(--bg-canvas)',
-                                    color: 'var(--text-bright)',
-                                    fontSize: '10px',
-                                  }}
-                                >
-                                  <option value="0">Auto</option>
-                                  <option value="-1">Native (Tick)</option>
-                                  <option value="1">1</option>
-                                  <option value="5">5</option>
-                                  <option value="10">10</option>
-                                  <option value="25">25</option>
-                                  <option value="50">50</option>
-                                </select>
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Anti-Spoof Filter</span>
-                                <select
-                                  data-testid="layer-heatmap-select-min-wall-age"
-                                  value={String(heatmapSettings.minWallAgeSec ?? 0)}
-                                  onChange={(e) => {
-                                    updateHeatmapSettings({ minWallAgeSec: Number(e.target.value) });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                  style={{
-                                    padding: '2px 5px',
-                                    borderRadius: '4px',
-                                    border: '1px solid var(--border-subtle)',
-                                    background: 'var(--bg-canvas)',
-                                    color: 'var(--text-bright)',
-                                    fontSize: '10px',
-                                  }}
-                                >
-                                  <option value="0">All (Mark &lt;30s)</option>
-                                  <option value="30">Hide &lt;30s Spoofs</option>
-                                  <option value="120">2m+ Persistent Only</option>
-                                </select>
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Min Qty Filter</span>
-                                <input
-                                  type="number"
-                                  data-testid="layer-heatmap-input-min-qty"
-                                  min={0}
-                                  step="any"
-                                  value={heatmapSettings.minQuantityThreshold ?? 0}
-                                  onChange={(e) => {
-                                    updateHeatmapSettings({ minQuantityThreshold: Math.max(0, Number(e.target.value) || 0) });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                  style={{
-                                    width: '64px',
-                                    padding: '2px 5px',
-                                    borderRadius: '4px',
-                                    border: '1px solid var(--border-subtle)',
-                                    background: 'var(--bg-canvas)',
-                                    color: 'var(--text-bright)',
-                                    fontSize: '10px',
-                                  }}
-                                />
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Wall Highlight</span>
-                                <input
-                                  type="checkbox"
-                                  data-testid="layer-heatmap-toggle-walls"
-                                  checked={heatmapSettings.highlightLiquidityWalls ?? true}
-                                  onChange={(e) => {
-                                    updateHeatmapSettings({ highlightLiquidityWalls: e.target.checked });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                />
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Right-to-Left Anchor</span>
-                                <input
-                                  type="checkbox"
-                                  data-testid="layer-heatmap-toggle-right-anchored"
-                                  checked={heatmapSettings.rightAnchored ?? true}
-                                  onChange={(e) => {
-                                    updateHeatmapSettings({ rightAnchored: e.target.checked });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                />
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Unfilled Liquidity Only</span>
-                                <input
-                                  type="checkbox"
-                                  data-testid="layer-heatmap-toggle-unfilled-only"
-                                  checked={heatmapSettings.unfilledOnly !== false}
-                                  onChange={(e) => {
-                                    updateHeatmapSettings({ unfilledOnly: e.target.checked });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                />
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Heavy &amp; Extreme Walls Only</span>
-                                <input
-                                  type="checkbox"
-                                  data-testid="layer-heatmap-toggle-heavy-walls-only"
-                                  checked={heatmapSettings.heavyWallsOnly !== false}
-                                  onChange={(e) => {
-                                    updateHeatmapSettings({ heavyWallsOnly: e.target.checked });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                />
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Current Candle Only</span>
-                                <input
-                                  type="checkbox"
-                                  data-testid="layer-heatmap-toggle-current-candle-only"
-                                  checked={heatmapSettings.currentCandleOnly !== false}
-                                  onChange={(e) => {
-                                    updateHeatmapSettings({ currentCandleOnly: e.target.checked });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                />
-                              </div>
-                            </div>
-                          )}
-                        </div>
+                        const combinedLayersUi = (
+                          <>
+                            {popoverNode}
+                            {flyoutNode}
+                          </>
                         );
                         const portalRoot = layersWrapRef.current?.closest('.app-shell') as HTMLElement | null;
-                        return portalRoot ? createPortal(popoverNode, portalRoot) : popoverNode;
+                        return portalRoot ? createPortal(combinedLayersUi, portalRoot) : combinedLayersUi;
                       })()}
                     </div>
                   </>

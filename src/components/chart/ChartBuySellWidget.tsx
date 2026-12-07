@@ -1,7 +1,14 @@
 import React, { useState } from 'react';
-import { ChevronDown, Eye, EyeOff, Sliders } from 'lucide-react';
+import { ChevronDown, Eye, EyeOff, Lock, ShieldCheck, Sliders } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
-import { getExchangeSpecification, calculateExecutionPrice } from '../../services/trading/ExchangeSpecEngine';
+import { toV2CanonicalInstrumentId, v2Bridge } from '../../services/v2-bridge';
+import { getExchangeSpecification } from '../../services/trading/ExchangeSpecEngine';
+import {
+  findBestTickerSnapshot,
+  isCandleMatchingChart,
+  resolveActiveInstrument,
+  resolveRealtimeExecutionPrices,
+} from '../../utils/live-price';
 
 const ChartBuySellWidgetComponent: React.FC = () => {
   if (typeof window !== 'undefined' && (window as any).__componentRenderCounts) {
@@ -15,57 +22,130 @@ const ChartBuySellWidgetComponent: React.FC = () => {
   const toggleVisualOrder = useAppStore((s) => s.toggleVisualOrder);
   const paperDefaultQty = useAppStore((s) => s.paperDefaultQty);
   const setPaperDefaultQty = useAppStore((s) => s.setPaperDefaultQty);
-  const placePaperOrder = useAppStore((s) => s.placePaperOrder);
+  const connectedTradingAccount = useAppStore((s) => s.connectedTradingAccount);
+  const isLiveChartOrderArmed = useAppStore((s) => s.isLiveChartOrderArmed);
+  const setLiveChartOrderArmed = useAppStore((s) => s.setLiveChartOrderArmed);
+  const openBrokerConnectPanel = useAppStore((s) => s.openBrokerConnectPanel);
+  const placeChartRoutedOrder = useAppStore((s) => s.placeChartRoutedOrder);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
+  const selectedExchange = useAppStore((s) => s.selectedExchange);
   const instruments = useAppStore((s) => s.instruments);
-  const currentSnap = useAppStore(
-    (s) =>
-      s.tickerSnapshots[s.selectedInstrumentId || s.selectedSymbol] ||
-      s.tickerSnapshots[s.selectedSymbol] ||
-      s.tickerSnapshots[`OPTION:${s.selectedSymbol}`]
+  const inst = resolveActiveInstrument(
+    instruments,
+    selectedInstrumentId,
+    selectedSymbol,
+    selectedExchange,
+  );
+  const resolvedInstrumentId = inst?.id;
+  const currentSnap = useAppStore((s) =>
+    findBestTickerSnapshot(
+      s.tickerSnapshots,
+      s.selectedInstrumentId,
+      s.selectedSymbol,
+      resolvedInstrumentId,
+    ),
+  );
+  const latestLiveCandle = useAppStore((s) =>
+    isCandleMatchingChart(
+      s.latestLiveCandle,
+      s.selectedInstrumentId,
+      s.selectedSymbol,
+      resolvedInstrumentId,
+    )
+      ? s.latestLiveCandle
+      : null,
   );
   const candles = useAppStore((s) => s.candles);
   const chartSettings = useAppStore((s) => s.chartSettings);
 
-  const inst = instruments.find((i) => i.id === selectedInstrumentId || i.symbol === selectedSymbol);
   const spec = getExchangeSpecification(inst, selectedSymbol);
 
   const [qtyInput, setQtyInput] = useState<string>(String(paperDefaultQty || spec.defaultQty));
   const [isQtyPopoverOpen, setIsQtyPopoverOpen] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
+  const [routeNotice, setRouteNotice] = useState<string | null>(null);
+
+  const isLiveAccount =
+    connectedTradingAccount === 'FYERS' ||
+    connectedTradingAccount === 'EXNESS' ||
+    connectedTradingAccount === 'COINDCX';
+
+  const flashNotice = (msg: string) => {
+    setRouteNotice(msg);
+    window.setTimeout(() => {
+      setRouteNotice((prev) => (prev === msg ? null : prev));
+    }, 3000);
+  };
 
   const isReplayActive = useAppStore((s) => s.isReplayActive);
 
-  const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
-  const basePrice = isReplayActive
-    ? (lastCandle?.close ?? 50000)
-    : (currentSnap?.lastPrice ?? lastCandle?.close ?? 50000);
+  // Real-time bid/ask execution prices from live L1 quotes, live candle ticks, or latest snapshot
+  const { bidPrice, askPrice, spreadDiff } = resolveRealtimeExecutionPrices({
+    isReplayActive,
+    spec,
+    currentSnap,
+    candles,
+    latestLiveCandle,
+    selectedInstrumentId,
+    selectedSymbol,
+    resolvedInstrumentId,
+  });
 
-  // Exchange-aware bid and ask execution prices
-  const bidPrice = calculateExecutionPrice(basePrice, 'SELL', spec);
-  const askPrice = calculateExecutionPrice(basePrice, 'BUY', spec);
-  const spreadDiff = Math.abs(askPrice - bidPrice);
-
-  const formatPrice = (p: number) => {
+  const formatPrice = (p: number | undefined | null) => {
+    if (typeof p !== 'number' || !Number.isFinite(p)) return '--';
     return p >= 1000 ? p.toFixed(2) : p >= 1 ? p.toFixed(spec.pipSize < 0.01 ? 4 : 2) : p.toFixed(spec.pipSize < 0.001 ? 5 : 4);
   };
 
   const currentQty = Math.max(spec.minStep, parseFloat(qtyInput) || paperDefaultQty || spec.defaultQty);
 
-  const handleBuy = () => {
-    placePaperOrder({
-      side: 'BUY',
+  const submitV2OrLegacy = (side: 'BUY' | 'SELL', entryRef: number) => {
+    if (v2Bridge.isActive() && v2Bridge.client) {
+      const store = useAppStore.getState();
+      v2Bridge.client.tradingStore.setRequireConfirmation(store.oneClickRequireConfirmation);
+      void v2Bridge.client.tradingStore
+        .submitFromUi({
+          instrumentId: toV2CanonicalInstrumentId(
+            resolvedInstrumentId || selectedInstrumentId || selectedSymbol,
+            inst?.dataProvider,
+          ),
+          side,
+          orderType: 'MARKET',
+          lotSize: currentQty,
+          contractSize: spec.contractMultiplier || undefined,
+          entryReferencePrice: entryRef,
+          pipSize: spec.pipSize,
+          pricePrecision: spec.pipSize < 0.01 ? 4 : 2,
+        })
+        .catch(() => {
+          // Rejection / confirmation state tracked in tradingStore
+        });
+      return;
+    }
+    const res = placeChartRoutedOrder({
+      side,
       type: 'MARKET',
       qty: currentQty,
+      entryReferencePrice: entryRef,
+      symbol: selectedSymbol,
+      instrumentId: resolvedInstrumentId || selectedInstrumentId || selectedSymbol,
     });
+    if (!res.ok && res.reason) {
+      flashNotice(res.reason);
+    } else if (
+      res.ok &&
+      (res.routedTo === 'FYERS' || res.routedTo === 'EXNESS' || res.routedTo === 'COINDCX')
+    ) {
+      flashNotice(`${res.routedTo} Live ${side} ${currentQty} sent`);
+    }
+  };
+
+  const handleBuy = () => {
+    submitV2OrLegacy('BUY', askPrice);
   };
 
   const handleSell = () => {
-    placePaperOrder({
-      side: 'SELL',
-      type: 'MARKET',
-      qty: currentQty,
-    });
+    submitV2OrLegacy('SELL', bidPrice);
   };
 
   const handleSetQty = (amount: number) => {
@@ -91,22 +171,23 @@ const ChartBuySellWidgetComponent: React.FC = () => {
           top: '10px',
           left: '12px',
           zIndex: 30,
-          background: 'var(--bg-glass-strong)',
-          border: '1px solid var(--border-strong)',
-          borderRadius: '9px',
+          background: 'var(--bg-glass)',
+          border: '1px solid var(--border-subtle)',
+          borderRadius: '7px',
           color: 'var(--text-primary)',
-          padding: '5px 9px',
-          fontSize: '11.5px',
-          fontWeight: 600,
+          padding: '4px 9px',
+          fontSize: '11px',
+          fontWeight: 500,
           cursor: 'pointer',
           display: 'flex',
           alignItems: 'center',
           gap: 5,
-          backdropFilter: 'blur(10px)',
+          backdropFilter: 'blur(12px)',
+          WebkitBackdropFilter: 'blur(12px)',
           boxShadow: 'var(--shadow-hud)',
         }}
       >
-        <Eye size={13} color="var(--accent-primary)" />
+        <Eye size={12} color="var(--text-secondary)" />
         <span>Trade</span>
       </button>
     );
@@ -116,21 +197,26 @@ const ChartBuySellWidgetComponent: React.FC = () => {
     <div
       className="chart-buy-sell-widget"
       data-testid="chart-buy-sell-widget"
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
       style={{
         position: 'absolute',
         top: '10px',
         left: '12px',
         zIndex: 30,
         display: 'flex',
-        alignItems: 'center',
-        background: 'var(--bg-glass-strong)',
-        border: '1px solid var(--border-strong)',
-        borderRadius: '10px',
+        alignItems: 'stretch',
+        background: 'var(--bg-glass)',
+        border: '1px solid var(--border-subtle)',
+        borderRadius: '8px',
         boxShadow: 'var(--shadow-hud)',
-        backdropFilter: 'blur(12px)',
+        backdropFilter: 'blur(14px)',
+        WebkitBackdropFilter: 'blur(14px)',
         overflow: 'visible',
         fontSize: '11px',
         userSelect: 'none',
+        opacity: connectedTradingAccount === 'NONE' && !isHovered && !isQtyPopoverOpen ? 0.72 : 1,
+        transition: 'opacity 0.16s ease',
       }}
     >
       {/* SELL BUTTON */}
@@ -143,22 +229,23 @@ const ChartBuySellWidgetComponent: React.FC = () => {
           display: 'flex',
           flexDirection: 'column',
           alignItems: 'center',
-          padding: '5px 11px',
-          background: 'var(--color-bearish)',
+          justifyContent: 'center',
+          padding: '4px 10px',
+          background: '#f23645',
           color: '#ffffff',
           border: 'none',
           cursor: 'pointer',
-          borderTopLeftRadius: '9px',
-          borderBottomLeftRadius: '9px',
-          transition: 'opacity 0.15s ease',
+          borderTopLeftRadius: '7px',
+          borderBottomLeftRadius: '7px',
+          transition: 'opacity 0.14s ease',
         }}
       >
-        <span style={{ fontWeight: 600, fontSize: '10.5px', letterSpacing: '0.5px' }}>SELL</span>
-        <span style={{ fontSize: '10.5px', opacity: 0.96, fontWeight: 600, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>{formatPrice(bidPrice)}</span>
+        <span style={{ fontWeight: 600, fontSize: '9.5px', letterSpacing: '0.45px', opacity: 0.92 }}>SELL</span>
+        <span style={{ fontSize: '10.5px', opacity: 0.98, fontWeight: 600, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>{formatPrice(bidPrice)}</span>
       </button>
 
       {/* QUANTITY INPUT / SELECTOR */}
-      <div style={{ position: 'relative' }}>
+      <div style={{ position: 'relative', display: 'flex' }}>
         <button
           type="button"
           data-testid="chart-widget-qty-btn"
@@ -168,16 +255,17 @@ const ChartBuySellWidgetComponent: React.FC = () => {
             display: 'flex',
             alignItems: 'center',
             gap: 4,
-            padding: '8px 9px',
-            background: 'var(--bg-panel-elevated)',
+            padding: '0 8px',
+            background: 'transparent',
             color: 'var(--text-bright)',
             border: 'none',
             borderLeft: '1px solid var(--border-subtle)',
             borderRight: '1px solid var(--border-subtle)',
             cursor: 'pointer',
-            fontWeight: 600,
+            fontWeight: 500,
             fontSize: '11px',
             fontFamily: 'var(--font-ui)',
+            fontVariantNumeric: 'tabular-nums',
           }}
         >
           <span>{currentQty} {spec.unitLabel.slice(0, 3)}</span>
@@ -239,16 +327,17 @@ const ChartBuySellWidgetComponent: React.FC = () => {
           display: 'flex',
           flexDirection: 'column',
           alignItems: 'center',
-          padding: '5px 11px',
-          background: 'var(--accent-primary)',
+          justifyContent: 'center',
+          padding: '4px 10px',
+          background: '#2962ff',
           color: '#ffffff',
           border: 'none',
           cursor: 'pointer',
-          transition: 'opacity 0.15s ease',
+          transition: 'opacity 0.14s ease',
         }}
       >
-        <span style={{ fontWeight: 600, fontSize: '10.5px', letterSpacing: '0.5px' }}>BUY</span>
-        <span style={{ fontSize: '10.5px', opacity: 0.96, fontWeight: 600, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>{formatPrice(askPrice)}</span>
+        <span style={{ fontWeight: 600, fontSize: '9.5px', letterSpacing: '0.45px', opacity: 0.92 }}>BUY</span>
+        <span style={{ fontSize: '10.5px', opacity: 0.98, fontWeight: 600, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>{formatPrice(askPrice)}</span>
       </button>
 
       {/* VISUAL ORDER TOOL BUTTON (Draggable Lines) */}
@@ -258,9 +347,9 @@ const ChartBuySellWidgetComponent: React.FC = () => {
         title={isVisualOrderActive ? 'Dismiss Visual Order Tool' : 'Open Visual Order Tool (Draggable Entry, SL, TP lines on chart)'}
         onClick={() => toggleVisualOrder()}
         style={{
-          padding: '8px 9px',
-          background: isVisualOrderActive ? 'var(--accent-primary-muted)' : 'var(--bg-panel-elevated)',
-          color: isVisualOrderActive ? 'var(--accent-primary)' : 'var(--text-secondary)',
+          padding: '0 8px',
+          background: isVisualOrderActive ? 'var(--accent-primary-muted)' : 'transparent',
+          color: isVisualOrderActive ? '#a5b4fc' : 'var(--text-secondary)',
           border: 'none',
           borderLeft: '1px solid var(--border-subtle)',
           cursor: 'pointer',
@@ -268,12 +357,101 @@ const ChartBuySellWidgetComponent: React.FC = () => {
           alignItems: 'center',
           gap: 4,
           fontSize: '11px',
-          fontWeight: 600,
+          fontWeight: 500,
         }}
       >
-        <Sliders size={12} color={isVisualOrderActive ? 'var(--accent-primary)' : 'var(--text-muted)'} />
+        <Sliders size={11} color={isVisualOrderActive ? '#a5b4fc' : 'var(--text-muted)'} />
         <span>Order Line</span>
       </button>
+
+      {/* CONNECTED ACCOUNT INDICATOR & SWITCHER */}
+      <button
+        type="button"
+        data-testid="chart-widget-account-btn"
+        title="Connected Trading Account — Click to Connect or Switch Broker"
+        onClick={() => openBrokerConnectPanel()}
+        style={{
+          padding: '0 8px',
+          background:
+            connectedTradingAccount === 'PAPER'
+              ? 'rgba(8, 153, 129, 0.12)'
+              : isLiveAccount
+                ? 'rgba(245, 158, 11, 0.12)'
+                : 'transparent',
+          color:
+            connectedTradingAccount === 'PAPER'
+              ? '#34D399'
+              : isLiveAccount
+                ? '#FBBF24'
+                : 'var(--text-secondary)',
+          border: 'none',
+          borderLeft: '1px solid var(--border-subtle)',
+          cursor: 'pointer',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 5,
+          fontSize: '10px',
+          fontWeight: 600,
+          letterSpacing: '0.35px',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        <span
+          style={{
+            width: 5,
+            height: 5,
+            borderRadius: '50%',
+            background:
+              connectedTradingAccount === 'PAPER'
+                ? '#089981'
+                : isLiveAccount
+                  ? '#F59E0B'
+                  : 'var(--text-muted)',
+          }}
+        />
+        <span>
+          {connectedTradingAccount === 'PAPER'
+            ? 'PAPER'
+            : connectedTradingAccount === 'FYERS'
+              ? 'FYERS LIVE'
+              : connectedTradingAccount === 'COINDCX'
+                ? 'COINDCX LIVE'
+                : connectedTradingAccount === 'EXNESS'
+                  ? 'EXNESS LIVE'
+                  : 'CONNECT'}
+        </span>
+      </button>
+
+      {/* LIVE ARM SAFETY LOCK (Shown when FYERS or Exness Live Account is connected) */}
+      {isLiveAccount && (
+        <button
+          type="button"
+          data-testid="chart-widget-live-arm-btn"
+          title={
+            isLiveChartOrderArmed
+              ? 'Live Chart Orders ARMED — Click to Lock'
+              : 'Live Chart Orders LOCKED — Click to Arm for 1-click Live execution'
+          }
+          onClick={() => setLiveChartOrderArmed(!isLiveChartOrderArmed)}
+          style={{
+            padding: '0 7px',
+            background: isLiveChartOrderArmed ? 'rgba(245, 158, 11, 0.18)' : 'transparent',
+            color: isLiveChartOrderArmed ? '#FBBF24' : 'var(--text-muted)',
+            border: 'none',
+            borderLeft: '1px solid var(--border-subtle)',
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 3,
+            fontSize: '10px',
+            fontWeight: 600,
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {isLiveChartOrderArmed ? <ShieldCheck size={11} color="#FBBF24" /> : <Lock size={11} />}
+          <span>{isLiveChartOrderArmed ? 'ARMED' : 'LOCK'}</span>
+        </button>
+      )}
 
       {/* MINIMIZE BUTTON */}
       <button
@@ -282,21 +460,44 @@ const ChartBuySellWidgetComponent: React.FC = () => {
         title={`Hide Buy/Sell widget (Spread: ${formatPrice(spreadDiff)})`}
         onClick={() => togglePaperBuySellWidget()}
         style={{
-          padding: '8px 7px',
-          background: 'var(--bg-panel-elevated)',
+          padding: '0 7px',
+          background: 'transparent',
           color: 'var(--text-muted)',
           border: 'none',
           borderLeft: '1px solid var(--border-subtle)',
-          borderTopRightRadius: '9px',
-          borderBottomRightRadius: '9px',
+          borderTopRightRadius: '7px',
+          borderBottomRightRadius: '7px',
           cursor: 'pointer',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
         }}
       >
-        <EyeOff size={12} />
+        <EyeOff size={11} />
       </button>
+
+      {routeNotice && (
+        <div
+          data-testid="chart-widget-route-notice"
+          style={{
+            position: 'absolute',
+            top: 'calc(100% + 6px)',
+            left: 0,
+            padding: '5px 9px',
+            borderRadius: '6px',
+            background: 'rgba(15, 23, 42, 0.94)',
+            border: '1px solid rgba(245, 158, 11, 0.5)',
+            color: '#FBBF24',
+            fontSize: '10.5px',
+            fontWeight: 600,
+            whiteSpace: 'nowrap',
+            boxShadow: '0 6px 18px rgba(0,0,0,0.4)',
+            zIndex: 50,
+          }}
+        >
+          {routeNotice}
+        </div>
+      )}
     </div>
   );
 };

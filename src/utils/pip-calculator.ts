@@ -23,15 +23,23 @@ export function isExnessOrForex(
 
   if (
     provider === 'EXNESS_API' ||
+    provider === 'EXNESS' ||
     instId.startsWith('EXNESS:') ||
+    instId.startsWith('EXNESS_API:') ||
     category === 'FOREX' ||
     exchange === 'EXNESS_API'
   ) {
     return true;
   }
 
-  // 6-character forex pairs like AUDCAD, EURUSD, GBPJPY, etc. (excluding USDT/BUSD)
-  if (sym && /^(EUR|GBP|USD|AUD|NZD|CAD|CHF|JPY)[A-Z]{3}$/.test(sym) && !sym.endsWith('USDT') && !sym.endsWith('BUSD')) {
+  // Commodities & 6-character forex pairs like XAUUSD, USOIL, AUDCAD, EURUSD, GBPJPY (excluding USDT/BUSD)
+  if (
+    sym === 'XAUUSD' ||
+    sym === 'XAGUSD' ||
+    sym === 'USOIL' ||
+    sym === 'UKOIL' ||
+    (sym && /^(EUR|GBP|USD|AUD|NZD|CAD|CHF|JPY)[A-Z]{3}$/.test(sym) && !sym.endsWith('USDT') && !sym.endsWith('BUSD'))
+  ) {
     return true;
   }
 
@@ -65,6 +73,9 @@ export function getForexPipSize(
     return 0.001;
   }
   if (sym.startsWith('USOIL') || sym.startsWith('UKOIL')) {
+    return 0.01;
+  }
+  if (sym === 'BTCUSD' || sym === 'ETHUSD') {
     return 0.01;
   }
 

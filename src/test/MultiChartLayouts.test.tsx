@@ -9,16 +9,16 @@ describe('Option 5: Multi-Chart Layouts (Split Screen 2x / 4x)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(backendClient, 'fetchCandles').mockResolvedValue({
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '15m',
       count: 0,
       candles: [],
       gaps: [],
       coverage: {
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         symbol: 'BTCUSDT',
-        provider: 'coindcx',
+        provider: 'binance',
         productType: 'SPOT',
         timeframe: '15m',
         isAggregated: false,
@@ -35,14 +35,14 @@ describe('Option 5: Multi-Chart Layouts (Split Screen 2x / 4x)', () => {
           {
             id: 'tab-1',
             title: 'BTCUSDT · 15m',
-            instrumentId: 'COINDCX:SPOT:BTCUSDT',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
             symbol: 'BTCUSDT',
             timeframe: '15m',
             chartType: 'candlestick',
           },
         ],
         activeTabId: 'tab-1',
-        selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
         selectedSymbol: 'BTCUSDT',
         activeTimeframe: '15m',
         activeChartType: 'candlestick',

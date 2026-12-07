@@ -31,11 +31,12 @@
 
 import type {
   CanonicalCandle,
+  RenkoAtrTimeframe,
   RenkoBoxMethod,
   RenkoLockedAnchor,
   RenkoPriceSource,
 } from '../types/market';
-import { transformCanonicalCandles } from './data-transformer';
+import { extractValidSortedCandles } from './data-transformer';
 
 export interface RenkoBrick {
   brickIndex: number;
@@ -91,8 +92,9 @@ export function getDeterministicOhlcTraversalPath(
 export function calculateWilderAtr(
   rawCandles: readonly unknown[],
   period = 14,
+  options?: { alreadyValidated?: boolean },
 ): number | null {
-  const { validCandles } = transformCanonicalCandles(rawCandles);
+  const { validCandles } = extractValidSortedCandles(rawCandles, options?.alreadyValidated);
   const safePeriod = Math.max(1, Math.floor(period));
 
   // Prefer completed candles so intrabar live ticks never distort ATR
@@ -127,11 +129,51 @@ export function calculateWilderAtr(
   return Number.isFinite(atr) && atr > 0 ? atr : null;
 }
 
+const RENKO_ATR_TF_MS: Record<Exclude<RenkoAtrTimeframe, 'chart'>, number> = {
+  '1h': 3_600_000,
+  '4h': 14_400_000,
+  '1D': 86_400_000,
+};
+
+function resampleCandlesForAtr(
+  candles: readonly CanonicalCandle[],
+  atrTimeframe?: RenkoAtrTimeframe,
+): readonly CanonicalCandle[] {
+  if (!atrTimeframe || atrTimeframe === 'chart' || candles.length < 2) {
+    return candles;
+  }
+  const bucketMs = RENKO_ATR_TF_MS[atrTimeframe];
+  if (!bucketMs) return candles;
+  const inferredStepMs = candles[1].openTimeMs - candles[0].openTimeMs;
+  if (inferredStepMs >= bucketMs) {
+    return candles;
+  }
+  const buckets = new Map<number, CanonicalCandle>();
+  for (const c of candles) {
+    const key = Math.floor(c.openTimeMs / bucketMs) * bucketMs;
+    const prev = buckets.get(key);
+    if (!prev) {
+      buckets.set(key, {
+        ...c,
+        openTimeMs: key,
+      });
+    } else {
+      prev.high = Math.max(prev.high, c.high);
+      prev.low = Math.min(prev.low, c.low);
+      prev.close = c.close;
+      prev.volume += c.volume;
+      prev.isComplete = prev.isComplete !== false && c.isComplete !== false;
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+}
+
 export function buildRenkoAtrLockKey(
   candles: readonly CanonicalCandle[],
   atrPeriod: number,
   atrMultiplier = 1.0,
   seriesKey?: string,
+  atrTimeframe?: RenkoAtrTimeframe,
 ): string | null {
   const first = candles[0];
   const baseKey = seriesKey || (first ? `${first.instrumentId ?? first.symbol}|${first.timeframe}` : '');
@@ -141,14 +183,46 @@ export function buildRenkoAtrLockKey(
     typeof atrMultiplier === 'number' && Number.isFinite(atrMultiplier) && atrMultiplier > 0
       ? Number(atrMultiplier.toFixed(4))
       : 1;
-  return `${baseKey}|${safePeriod}|${safeMult}`;
+  const tfSuffix = atrTimeframe && atrTimeframe !== 'chart' ? `|${atrTimeframe}` : '';
+  return `${baseKey}|${safePeriod}|${safeMult}${tfSuffix}`;
+}
+
+function cleanRenkoPrice(value: number): number {
+  return Number.isFinite(value) ? Number(value.toPrecision(12)) : value;
+}
+
+/**
+ * TradingView-compatible optimal ATR box rounding:
+ * - When `pipSize` is provided (e.g. `0.1` for CoinDCX Futures BTCUSDT), aligns to `pipSize`
+ *   (or 0.1 for values >= 100 when pipSize <= 0.1) so box sizes like `921.8` match CoinDCX cleanly.
+ * - Without `pipSize`: >= 100 -> integer 1, >= 10 -> 0.1, >= 1 -> 0.01, < 1 -> 3 significant digits.
+ */
+export function roundRenkoAtrBoxSize(rawAtrBox: number, pipSize?: number): number {
+  if (!Number.isFinite(rawAtrBox) || rawAtrBox <= 0) {
+    return rawAtrBox;
+  }
+  let step: number;
+  if (typeof pipSize === 'number' && Number.isFinite(pipSize) && pipSize > 0) {
+    step = rawAtrBox >= 100 ? Math.max(0.1, pipSize) : pipSize;
+  } else if (rawAtrBox >= 100) {
+    step = 1;
+  } else if (rawAtrBox >= 10) {
+    step = 0.1;
+  } else if (rawAtrBox >= 1) {
+    step = 0.01;
+  } else {
+    const exp = Math.floor(Math.log10(rawAtrBox)) - 2;
+    step = Math.pow(10, exp);
+  }
+  const rounded = Math.round(rawAtrBox / step) * step;
+  return rounded > 0 ? cleanRenkoPrice(rounded) : cleanRenkoPrice(rawAtrBox);
 }
 
 /**
  * Resolves the effective Renko brick size according to the active sizing mode:
  * - `FIXED`: uses `configuredBoxSize` (must be > 0).
  * - `ATR`: uses locked ATR box size when present, otherwise computes `ATR(atrPeriod) * atrMultiplier`
- *   via Wilder's smoothing over completed candles.
+ *   via Wilder's smoothing over completed candles (optionally resampled to `atrTimeframe`) and rounds cleanly.
  */
 export function resolveEffectiveRenkoBoxSize(options: {
   candles: readonly CanonicalCandle[];
@@ -156,9 +230,11 @@ export function resolveEffectiveRenkoBoxSize(options: {
   configuredBoxSize: number;
   atrPeriod: number;
   atrMultiplier?: number;
+  atrTimeframe?: RenkoAtrTimeframe;
   pipSize?: number;
   lockedAtrBoxes?: Readonly<Record<string, number>>;
   seriesKey?: string;
+  alreadyValidated?: boolean;
 }): number | null {
   const multiplier =
     typeof options.atrMultiplier === 'number' &&
@@ -173,17 +249,21 @@ export function resolveEffectiveRenkoBoxSize(options: {
       options.atrPeriod,
       multiplier,
       options.seriesKey,
+      options.atrTimeframe,
     );
     const locked = lockKey ? options.lockedAtrBoxes?.[lockKey] : undefined;
     if (typeof locked === 'number' && Number.isFinite(locked) && locked > 0) {
       return locked;
     }
 
-    const atr = calculateWilderAtr(options.candles, options.atrPeriod);
+    const atrCandles = resampleCandlesForAtr(options.candles, options.atrTimeframe);
+    const atr = calculateWilderAtr(atrCandles, options.atrPeriod, {
+      alreadyValidated: options.alreadyValidated && atrCandles === options.candles,
+    });
     if (atr === null) {
       return null;
     }
-    const atrBoxSize = atr * multiplier;
+    const atrBoxSize = roundRenkoAtrBoxSize(atr * multiplier, options.pipSize);
     return Number.isFinite(atrBoxSize) && atrBoxSize > 0 ? atrBoxSize : null;
   }
 
@@ -204,12 +284,15 @@ function generateRenkoSegment(
   logicalTimeMap: Map<number, number>,
   startIndex: number,
   source: RenkoPriceSource = 'OHLC',
+  wicks = false,
 ): RenkoBrick[] {
   const EPSILON = boxSize * 1e-9;
   const MAX_BRICKS_PER_LEG = 5000;
 
   const bricks: RenkoBrick[] = [];
-  let lastBrickClose = initialAnchorPrice;
+  let lastBrickClose = cleanRenkoPrice(initialAnchorPrice);
+  let pendingHigh = lastBrickClose;
+  let pendingLow = lastBrickClose;
   let lastDirection: 1 | -1 | 0 = 0;
   let nextLogicalSec = initialLogicalSec;
 
@@ -224,6 +307,7 @@ function generateRenkoSegment(
 
     for (const price of traversalPrices) {
       let safetyCounter = 0;
+      let emittedOnStep = false;
 
       while (safetyCounter < MAX_BRICKS_PER_LEG) {
         const diff = price - lastBrickClose;
@@ -231,14 +315,15 @@ function generateRenkoSegment(
         if (lastDirection === 0) {
           if (diff >= boxSize - EPSILON) {
             const brickOpen = lastBrickClose;
-            const brickClose = brickOpen + boxSize;
+            const brickClose = cleanRenkoPrice(brickOpen + boxSize);
+            const brickLow = wicks ? cleanRenkoPrice(Math.min(brickOpen, pendingLow)) : brickOpen;
             bricks.push({
               brickIndex: startIndex + bricks.length,
               logicalTimeSec: nextLogicalSec,
               sourceTimeMs: candle.openTimeMs,
               open: brickOpen,
               high: brickClose,
-              low: brickOpen,
+              low: brickLow,
               close: brickClose,
               volume: null,
               sourceCandleVolume: candle.volume,
@@ -247,17 +332,21 @@ function generateRenkoSegment(
             logicalTimeMap.set(nextLogicalSec, candle.openTimeMs);
             nextLogicalSec += 1;
             lastBrickClose = brickClose;
+            pendingHigh = brickClose;
+            pendingLow = brickClose;
             lastDirection = 1;
+            emittedOnStep = true;
             safetyCounter += 1;
           } else if (diff <= -(boxSize - EPSILON)) {
             const brickOpen = lastBrickClose;
-            const brickClose = brickOpen - boxSize;
+            const brickClose = cleanRenkoPrice(brickOpen - boxSize);
+            const brickHigh = wicks ? cleanRenkoPrice(Math.max(brickOpen, pendingHigh)) : brickOpen;
             bricks.push({
               brickIndex: startIndex + bricks.length,
               logicalTimeSec: nextLogicalSec,
               sourceTimeMs: candle.openTimeMs,
               open: brickOpen,
-              high: brickOpen,
+              high: brickHigh,
               low: brickClose,
               close: brickClose,
               volume: null,
@@ -267,7 +356,10 @@ function generateRenkoSegment(
             logicalTimeMap.set(nextLogicalSec, candle.openTimeMs);
             nextLogicalSec += 1;
             lastBrickClose = brickClose;
+            pendingHigh = brickClose;
+            pendingLow = brickClose;
             lastDirection = -1;
+            emittedOnStep = true;
             safetyCounter += 1;
           } else {
             break;
@@ -275,14 +367,15 @@ function generateRenkoSegment(
         } else if (lastDirection === 1) {
           if (diff >= boxSize - EPSILON) {
             const brickOpen = lastBrickClose;
-            const brickClose = brickOpen + boxSize;
+            const brickClose = cleanRenkoPrice(brickOpen + boxSize);
+            const brickLow = wicks ? cleanRenkoPrice(Math.min(brickOpen, pendingLow)) : brickOpen;
             bricks.push({
               brickIndex: startIndex + bricks.length,
               logicalTimeSec: nextLogicalSec,
               sourceTimeMs: candle.openTimeMs,
               open: brickOpen,
               high: brickClose,
-              low: brickOpen,
+              low: brickLow,
               close: brickClose,
               volume: null,
               sourceCandleVolume: candle.volume,
@@ -291,16 +384,20 @@ function generateRenkoSegment(
             logicalTimeMap.set(nextLogicalSec, candle.openTimeMs);
             nextLogicalSec += 1;
             lastBrickClose = brickClose;
+            pendingHigh = brickClose;
+            pendingLow = brickClose;
+            emittedOnStep = true;
             safetyCounter += 1;
           } else if (diff <= -(2 * boxSize - EPSILON)) {
-            const brickOpen = lastBrickClose - boxSize;
-            const brickClose = brickOpen - boxSize;
+            const brickOpen = cleanRenkoPrice(lastBrickClose - boxSize);
+            const brickClose = cleanRenkoPrice(brickOpen - boxSize);
+            const brickHigh = wicks ? cleanRenkoPrice(Math.max(brickOpen, pendingHigh)) : brickOpen;
             bricks.push({
               brickIndex: startIndex + bricks.length,
               logicalTimeSec: nextLogicalSec,
               sourceTimeMs: candle.openTimeMs,
               open: brickOpen,
-              high: brickOpen,
+              high: brickHigh,
               low: brickClose,
               close: brickClose,
               volume: null,
@@ -310,7 +407,10 @@ function generateRenkoSegment(
             logicalTimeMap.set(nextLogicalSec, candle.openTimeMs);
             nextLogicalSec += 1;
             lastBrickClose = brickClose;
+            pendingHigh = brickClose;
+            pendingLow = brickClose;
             lastDirection = -1;
+            emittedOnStep = true;
             safetyCounter += 1;
           } else {
             break;
@@ -318,13 +418,14 @@ function generateRenkoSegment(
         } else {
           if (diff <= -(boxSize - EPSILON)) {
             const brickOpen = lastBrickClose;
-            const brickClose = brickOpen - boxSize;
+            const brickClose = cleanRenkoPrice(brickOpen - boxSize);
+            const brickHigh = wicks ? cleanRenkoPrice(Math.max(brickOpen, pendingHigh)) : brickOpen;
             bricks.push({
               brickIndex: startIndex + bricks.length,
               logicalTimeSec: nextLogicalSec,
               sourceTimeMs: candle.openTimeMs,
               open: brickOpen,
-              high: brickOpen,
+              high: brickHigh,
               low: brickClose,
               close: brickClose,
               volume: null,
@@ -334,17 +435,21 @@ function generateRenkoSegment(
             logicalTimeMap.set(nextLogicalSec, candle.openTimeMs);
             nextLogicalSec += 1;
             lastBrickClose = brickClose;
+            pendingHigh = brickClose;
+            pendingLow = brickClose;
+            emittedOnStep = true;
             safetyCounter += 1;
           } else if (diff >= 2 * boxSize - EPSILON) {
-            const brickOpen = lastBrickClose + boxSize;
-            const brickClose = brickOpen + boxSize;
+            const brickOpen = cleanRenkoPrice(lastBrickClose + boxSize);
+            const brickClose = cleanRenkoPrice(brickOpen + boxSize);
+            const brickLow = wicks ? cleanRenkoPrice(Math.min(brickOpen, pendingLow)) : brickOpen;
             bricks.push({
               brickIndex: startIndex + bricks.length,
               logicalTimeSec: nextLogicalSec,
               sourceTimeMs: candle.openTimeMs,
               open: brickOpen,
               high: brickClose,
-              low: brickOpen,
+              low: brickLow,
               close: brickClose,
               volume: null,
               sourceCandleVolume: candle.volume,
@@ -353,12 +458,20 @@ function generateRenkoSegment(
             logicalTimeMap.set(nextLogicalSec, candle.openTimeMs);
             nextLogicalSec += 1;
             lastBrickClose = brickClose;
+            pendingHigh = brickClose;
+            pendingLow = brickClose;
             lastDirection = 1;
+            emittedOnStep = true;
             safetyCounter += 1;
           } else {
             break;
           }
         }
+      }
+
+      if (!emittedOnStep) {
+        if (price > pendingHigh) pendingHigh = price;
+        if (price < pendingLow) pendingLow = price;
       }
     }
   }
@@ -371,9 +484,11 @@ export function calculateRenkoBricks(
   boxSize: number | null,
   lockedAnchor?: RenkoLockedAnchor | null,
   source: RenkoPriceSource = 'OHLC',
+  options?: { alreadyValidated?: boolean; wicks?: boolean },
 ): RenkoCalculationResult {
   const logicalTimeMap = new Map<number, number>();
-  const { validCandles } = transformCanonicalCandles(rawCandles);
+  const { validCandles } = extractValidSortedCandles(rawCandles, options?.alreadyValidated);
+  const wicks = Boolean(options?.wicks);
 
   if (boxSize === null || !Number.isFinite(boxSize) || boxSize <= 0) {
     return {
@@ -401,7 +516,7 @@ export function calculateRenkoBricks(
     lockedAnchor &&
     Number.isFinite(lockedAnchor.anchorTimeMs) &&
     Number.isFinite(lockedAnchor.anchorPrice) &&
-    lockedAnchor.anchorPrice > 0
+    lockedAnchor.anchorPrice >= 0
   ) {
     const forwardCandles = validCandles.filter(
       (c) => c.openTimeMs >= lockedAnchor.anchorTimeMs,
@@ -415,14 +530,17 @@ export function calculateRenkoBricks(
           ? generateRenkoSegment(
               olderCandles,
               boxSize,
-              Math.floor(
-                ((source === 'CLOSE' ? olderCandles[0].close : olderCandles[0].open) + EPSILON) /
-                  boxSize,
-              ) * boxSize,
+              cleanRenkoPrice(
+                Math.floor(
+                  ((source === 'CLOSE' ? olderCandles[0].close : olderCandles[0].open) + EPSILON) /
+                    boxSize,
+                ) * boxSize,
+              ),
               Math.floor(olderCandles[0].openTimeMs / 1000),
               logicalTimeMap,
               0,
               source,
+              wicks,
             )
           : [];
       const minForwardLogicalSec =
@@ -441,6 +559,7 @@ export function calculateRenkoBricks(
         logicalTimeMap,
         olderBricks.length,
         source,
+        wicks,
       );
 
       return {
@@ -453,10 +572,10 @@ export function calculateRenkoBricks(
     }
   }
 
-  // Grid-aligned anchor on the global { k * boxSize } lattice
+  // Grid-aligned anchor on the global { k * boxSize } lattice (never collapse to 0 when boxSize > price)
   const anchorSeedPrice = source === 'CLOSE' ? validCandles[0].close : validCandles[0].open;
-  const initialAnchorPrice =
-    Math.floor((anchorSeedPrice + EPSILON) / boxSize) * boxSize;
+  const gridAnchor = cleanRenkoPrice(Math.floor((anchorSeedPrice + EPSILON) / boxSize) * boxSize);
+  const initialAnchorPrice = gridAnchor > 0 ? gridAnchor : cleanRenkoPrice(anchorSeedPrice);
   const resolvedAnchor: RenkoLockedAnchor = {
     anchorTimeMs: validCandles[0].openTimeMs,
     anchorPrice: initialAnchorPrice,
@@ -469,6 +588,7 @@ export function calculateRenkoBricks(
     logicalTimeMap,
     0,
     source,
+    wicks,
   );
 
   return {

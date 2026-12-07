@@ -37,9 +37,9 @@ interface BarStatsMatrixOverlayProps {
   onClose: () => void;
 }
 
-interface BarStatColumn {
+interface PrecomputedBarStat {
   timeMs: number;
-  x: number;
+  timeSec: number;
   delta: number;
   deltaPct: number;
   maxDelta: number;
@@ -49,6 +49,10 @@ interface BarStatColumn {
   trades: number;
   pace: number;
   hasRealFootprint: boolean;
+}
+
+interface BarStatColumn extends PrecomputedBarStat {
+  x: number;
 }
 
 function compactNum(val: number, signed = false): string {
@@ -114,32 +118,69 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
   const cellFontSize = Math.min(13, Math.max(9, Math.round(rowHeight * 0.44)));
   const labelFontSize = Math.min(11.5, Math.max(9.5, Math.round(rowHeight * 0.4)));
 
-  const columns = useMemo<BarStatColumn[]>(() => {
-    void svgTick;
-    const ctrl = controllerRef.current;
-    if (!active || !ctrl || candles.length === 0 || plotWidth <= 0) return [];
+  // Precompute bar statistics once when candles/footprint change (0ms on pan/zoom frames!)
+  const precomputedStats = useMemo<PrecomputedBarStat[]>(() => {
+    if (!active || candles.length === 0) return [];
 
-    // Estimate rolling median volume for Pace multiplier
-    const recentVols = candles
-      .slice(-40)
-      .map((c) => Math.max(0, c.volume || 0))
-      .filter((v) => v > 0)
-      .sort((a, b) => a - b);
-    const medianVol = recentVols.length > 0 ? recentVols[Math.floor(recentVols.length / 2)] : 1;
+    const n = candles.length;
+    const out: PrecomputedBarStat[] = new Array(n);
+    const sortedWindow: number[] = [];
+    const binaryInsert = (val: number) => {
+      let lo = 0;
+      let hi = sortedWindow.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (sortedWindow[mid] < val) lo = mid + 1;
+        else hi = mid;
+      }
+      sortedWindow.splice(lo, 0, val);
+    };
+    const binaryRemove = (val: number) => {
+      let lo = 0;
+      let hi = sortedWindow.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (sortedWindow[mid] < val) lo = mid + 1;
+        else if (sortedWindow[mid] > val) hi = mid - 1;
+        else {
+          sortedWindow.splice(mid, 1);
+          return;
+        }
+      }
+    };
 
-    const raw: BarStatColumn[] = [];
+    const PACE_LOOKBACK = 20;
     let cumDelta = 0;
 
-    for (const c of candles) {
+    for (let i = 0; i < n; i++) {
+      const c = candles[i];
       const timeSec = Math.floor(c.openTimeMs / 1000);
-      const x = ctrl.timeToCoordinate(timeSec as any);
       const fp = footprintCandlesMapRef.current.get(c.openTimeMs);
-      const vol = fp ? fp.totalVolume : Math.max(0, c.volume || 0);
+      const vol = fp ? fp.totalVolume : Math.max(0, Number.isFinite(c.volume) ? c.volume : 0);
+
+      if (vol > 0) binaryInsert(vol);
+      if (i > PACE_LOOKBACK) {
+        const oldFp = footprintCandlesMapRef.current.get(candles[i - PACE_LOOKBACK - 1].openTimeMs);
+        const oldVol = oldFp
+          ? oldFp.totalVolume
+          : Math.max(0, Number.isFinite(candles[i - PACE_LOOKBACK - 1].volume) ? candles[i - PACE_LOOKBACK - 1].volume : 0);
+        if (oldVol > 0) binaryRemove(oldVol);
+      }
+      const wLen = sortedWindow.length;
+      const medianVol =
+        wLen === 0
+          ? 1
+          : wLen % 2 === 1
+            ? sortedWindow[wLen >>> 1]
+            : (sortedWindow[(wLen >>> 1) - 1] + sortedWindow[wLen >>> 1]) * 0.5;
 
       let delta = 0;
       let maxDelta = 0;
       let minDelta = 0;
       let trades = (c as CanonicalCandle & { tradeCount?: number }).tradeCount ?? 0;
+      const cBuy = typeof c.buyVolume === 'number' && Number.isFinite(c.buyVolume) ? c.buyVolume : 0;
+      const cSell = typeof c.sellVolume === 'number' && Number.isFinite(c.sellVolume) ? c.sellVolume : 0;
+      const hasCandleSplit = cBuy + cSell > 0;
 
       if (fp) {
         delta = fp.candleDelta;
@@ -152,6 +193,13 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
         maxDelta = Math.max(maxDelta, delta, 0);
         minDelta = Math.min(minDelta, delta, 0);
         trades = fp.tradeCount || trades;
+      } else if (hasCandleSplit) {
+        delta = cBuy - cSell;
+        const range = c.high - c.low;
+        const upWickFrac = range > 1e-12 ? Math.max(0, c.high - Math.max(c.open, c.close)) / range : 0;
+        const dnWickFrac = range > 1e-12 ? Math.max(0, Math.min(c.open, c.close) - c.low) / range : 0;
+        maxDelta = Math.max(0, delta, delta + vol * upWickFrac * 0.35);
+        minDelta = Math.min(0, delta, delta - vol * dnWickFrac * 0.35);
       } else {
         const range = c.high - c.low;
         const factor =
@@ -166,15 +214,12 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
       }
 
       cumDelta += delta;
-      if (x === null || !Number.isFinite(x) || x < plotLeft - 24 || x > plotLeft + plotWidth + 24) {
-        continue;
-      }
-
       const deltaPct = vol > 0 ? (delta / vol) * 100 : 0;
       const pace = medianVol > 0 ? vol / medianVol : 0;
-      raw.push({
+
+      out[i] = {
         timeMs: c.openTimeMs,
-        x,
+        timeSec,
         delta,
         deltaPct,
         maxDelta,
@@ -183,8 +228,35 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
         volume: vol,
         trades,
         pace,
-        hasRealFootprint: Boolean(fp),
-      });
+        hasRealFootprint: Boolean(fp) || hasCandleSplit,
+      };
+    }
+    return out;
+  }, [active, candles, footprintCandlesMapRef]);
+
+  const columns = useMemo<BarStatColumn[]>(() => {
+    void svgTick;
+    const ctrl = controllerRef.current;
+    if (!active || !ctrl || precomputedStats.length === 0 || plotWidth <= 0) return [];
+
+    // Viewport culling: only call timeToCoordinate on visible logical bars (~30-120 bars instead of 43,200)
+    const visRange =
+      typeof ctrl.getVisibleLogicalRange === 'function' ? ctrl.getVisibleLogicalRange() : null;
+    let startIdx = 0;
+    let endIdx = precomputedStats.length - 1;
+    if (visRange && Number.isFinite(visRange.from) && Number.isFinite(visRange.to)) {
+      startIdx = Math.max(0, Math.floor(visRange.from) - 4);
+      endIdx = Math.min(precomputedStats.length - 1, Math.ceil(visRange.to) + 4);
+    }
+
+    const raw: BarStatColumn[] = [];
+    for (let i = startIdx; i <= endIdx; i++) {
+      const st = precomputedStats[i];
+      const x = ctrl.timeToCoordinate(st.timeSec as any);
+      if (x === null || !Number.isFinite(x) || x < plotLeft - 24 || x > plotLeft + plotWidth + 24) {
+        continue;
+      }
+      raw.push({ ...st, x });
     }
 
     // Thin dense columns so wide labels (+577/-74, 1.2K · 1.5x) never overlap (~64px spacing)
@@ -202,16 +274,17 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
       }
     }
     return spaced;
-  }, [active, candles, controllerRef, footprintCandlesMapRef, labelWidth, plotLeft, plotWidth, rowHeight, svgTick]);
+  }, [active, precomputedStats, controllerRef, labelWidth, plotLeft, plotWidth, rowHeight, svgTick]);
 
   if (!active) return null;
 
-  const bg = isDark ? '#0B0E14' : '#F8FAFC';
-  const border = isDark ? 'rgba(255,255,255,0.1)' : '#E2E8F0';
-  const text = isDark ? '#E1E3E6' : '#0F172A';
-  const subText = isDark ? '#848E9C' : '#64748B';
+  const bg = isDark ? '#131722' : '#F8FAFC';
+  const border = isDark ? 'rgba(255,255,255,0.08)' : '#E2E8F0';
+  const text = isDark ? '#D1D4DC' : '#0F172A';
+  const subText = isDark ? '#8C92A4' : '#64748B';
 
   const maxAbsDelta = columns.reduce((m, c) => Math.max(m, Math.abs(c.delta)), 1);
+  const maxVol = columns.reduce((m, c) => Math.max(m, c.volume), 1);
 
   const rows: Array<{
     key: string;
@@ -222,21 +295,44 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
       key: 'delta',
       label: 'Delta',
       render: (c) => {
-        const intensity = Math.min(0.32, (Math.abs(c.delta) / maxAbsDelta) * 0.3);
+        const dNorm = Math.min(1, Math.abs(c.delta) / maxAbsDelta);
+        let deltaBg = isDark ? '#242936' : '#e2e8f0';
+        let deltaFg = isDark ? '#b8c0cc' : '#334155';
+        if (dNorm >= 0.16) {
+          if (c.delta >= 0) {
+            if (dNorm >= 0.52) {
+              deltaBg = isDark ? '#2aa3ff' : '#0ea5e9';
+              deltaFg = isDark ? '#090d16' : '#ffffff';
+            } else {
+              deltaBg = isDark ? '#1b4970' : '#bae6fd';
+              deltaFg = isDark ? '#cfe8ff' : '#0c4a6e';
+            }
+          } else if (dNorm >= 0.52) {
+            deltaBg = '#e11d48';
+            deltaFg = isDark ? '#0b0e14' : '#ffffff';
+          } else {
+            deltaBg = isDark ? '#7f1d32' : '#fecdd3';
+            deltaFg = isDark ? '#fecdd3' : '#881337';
+          }
+        }
         return {
           text: compactNum(c.delta, true),
-          color: c.delta >= 0 ? '#089981' : '#F23645',
-          bg: c.delta >= 0 ? `rgba(8, 153, 129, ${intensity.toFixed(2)})` : `rgba(242, 54, 69, ${intensity.toFixed(2)})`,
+          color: deltaFg,
+          bg: deltaBg,
         };
       },
     },
     {
       key: 'deltaPct',
       label: 'Delta %',
-      render: (c) => ({
-        text: `${c.deltaPct >= 0 ? '+' : ''}${c.deltaPct.toFixed(0)}%`,
-        color: c.deltaPct >= 0 ? '#10B981' : '#FB7185',
-      }),
+      render: (c) => {
+        const pct = Number.isFinite(c.deltaPct) ? c.deltaPct : 0;
+        return {
+          text: `${pct >= 0 ? '+' : ''}${pct.toFixed(0)}%`,
+          color: pct >= 0 ? '#089981' : '#F23645',
+          bg: pct >= 0 ? 'rgba(8, 153, 129, 0.14)' : 'rgba(242, 54, 69, 0.14)',
+        };
+      },
     },
     {
       key: 'maxMin',
@@ -244,6 +340,7 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
       render: (c) => ({
         text: `${compactNum(c.maxDelta, true)}/${compactNum(c.minDelta, true)}`,
         color: text,
+        bg: isDark ? '#1c212e' : '#f1f5f9',
       }),
     },
     {
@@ -257,10 +354,20 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
     {
       key: 'volume',
       label: 'Vol · Pace',
-      render: (c) => ({
-        text: `${compactNum(c.volume)} · ${c.pace.toFixed(1)}x`,
-        color: c.pace >= 2 ? '#FACC15' : subText,
-      }),
+      render: (c) => {
+        const pace = Number.isFinite(c.pace) ? c.pace : 0;
+        const vNorm = Math.min(1, c.volume / maxVol);
+        const lum = isDark ? Math.round(32 + vNorm * 210) : Math.round(248 - vNorm * 190);
+        const volBg = isDark
+          ? `rgb(${lum}, ${lum}, ${Math.min(255, lum + 2)})`
+          : `rgb(${lum}, ${Math.round(lum + 3)}, ${Math.round(lum + 10)})`;
+        const volFg = isDark ? (lum > 138 ? '#090d16' : '#aeb6c4') : lum < 140 ? '#ffffff' : '#1e293b';
+        return {
+          text: `${compactNum(c.volume)} · ${pace.toFixed(1)}x`,
+          color: volFg,
+          bg: volBg,
+        };
+      },
     },
   ];
 

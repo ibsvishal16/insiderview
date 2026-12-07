@@ -10,7 +10,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
     act(() => {
       useAppStore.setState({
         selectedSymbol: 'BTCUSDT',
-        selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
         activeTimeframe: '1m',
         activeChartType: 'candlestick',
         candles: [],
@@ -22,7 +22,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
 
   it('OhlcHeader renders normal candle volume without degraded warning', () => {
     const normalCandle: CanonicalCandle = {
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1m',
       openTimeMs: 1700000000000,
@@ -32,7 +32,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
       close: 50050,
       volume: 12.5,
       isComplete: true,
-      source: 'COINDCX_SPOT_LIVE_WS',
+      source: 'BINANCE_SPOT_LIVE_WS',
       ingestedAt: new Date().toISOString(),
       hasIncompleteVolume: false,
       dataQuality: 'OK',
@@ -43,7 +43,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
       <OhlcHeader
         symbol="BTCUSDT"
         displayName="Bitcoin / Tether US"
-        provider="COINDCX"
+        provider="BINANCE"
         timeframe="1m"
         chartType="candlestick"
         pricePrecision={2}
@@ -62,7 +62,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
 
   it('OhlcHeader omits DEGRADED badge while retaining tooltip for DEGRADED_LOCAL_OVERFLOW', () => {
     const degradedCandle: CanonicalCandle = {
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1m',
       openTimeMs: 1700000000000,
@@ -72,7 +72,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
       close: 50050,
       volume: 8.2,
       isComplete: true, // Closed candle retains temporal finality
-      source: 'COINDCX_SPOT_LIVE_WS_DEGRADED_LOCAL_OVERFLOW',
+      source: 'BINANCE_SPOT_LIVE_WS_DEGRADED_LOCAL_OVERFLOW',
       ingestedAt: new Date().toISOString(),
       hasIncompleteVolume: true,
       dataQuality: 'DEGRADED_LOCAL_OVERFLOW',
@@ -83,7 +83,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
       <OhlcHeader
         symbol="BTCUSDT"
         displayName="Bitcoin / Tether US"
-        provider="COINDCX"
+        provider="BINANCE"
         timeframe="1m"
         chartType="candlestick"
         pricePrecision={2}
@@ -104,7 +104,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
 
   it('OhlcHeader omits DEGRADED badge while retaining tooltip for DEGRADED_UNKNOWN_ATTRIBUTION', () => {
     const unattributedCandle: CanonicalCandle = {
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1m',
       openTimeMs: 1700000000000,
@@ -114,7 +114,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
       close: 50050,
       volume: 4.1,
       isComplete: false,
-      source: 'COINDCX_SPOT_LIVE_WS_DEGRADED_LOCAL_OVERFLOW',
+      source: 'BINANCE_SPOT_LIVE_WS_DEGRADED_LOCAL_OVERFLOW',
       ingestedAt: new Date().toISOString(),
       hasIncompleteVolume: true,
       dataQuality: 'DEGRADED_UNKNOWN_ATTRIBUTION',
@@ -125,7 +125,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
       <OhlcHeader
         symbol="BTCUSDT"
         displayName="Bitcoin / Tether US"
-        provider="COINDCX"
+        provider="BINANCE"
         timeframe="1m"
         chartType="candlestick"
         pricePrecision={2}
@@ -146,9 +146,9 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
 
   it('computeCandleOrderFlowMetrics marks hasGapOrIncomplete for canonical degraded statuses', () => {
     const overflowFpCandle: FootprintCandle = {
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'SPOT',
       timeframe: '1m',
       candleOpenMs: 1700000000000,
@@ -162,7 +162,7 @@ describe('ISTS-2.3.3A — Data Quality UI Verification', () => {
       totalVolume: 10.0,
       tradeCount: 10,
       unclassifiedTradeCount: 0,
-      provenance: 'COINDCX_SPOT_LIVE_WS',
+      provenance: 'BINANCE_SPOT_LIVE_WS',
       aggressorClassification: 'EXCHANGE_MAKER_FLAG',
       completenessStatus: 'DEGRADED_LOCAL_OVERFLOW',
       isComplete: true,

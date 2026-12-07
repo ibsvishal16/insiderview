@@ -75,8 +75,8 @@ export class ShutdownOrchestrator {
     this.getMainWindow = getMainWindow;
     this.getSupervisor = getSupervisor;
     this.config = {
-      rendererFlushTimeoutMs: 1200,
-      backendStopTimeoutMs: 5000,
+      rendererFlushTimeoutMs: 500,
+      backendStopTimeoutMs: 3000,
       ...config,
     };
   }
@@ -166,6 +166,16 @@ export class ShutdownOrchestrator {
     this.transitionTo('RENDERER_NOTIFIED');
     if (!options.skipRendererNotify) {
       await this.notifyAndFlushRenderer();
+    }
+
+    // Hide the main window immediately after flush so close feels instant while backend drains
+    const mainWin = this.getMainWindow();
+    if (mainWin && !mainWin.isDestroyed() && typeof mainWin.hide === 'function') {
+      try {
+        mainWin.hide();
+      } catch {
+        // Window hide is best-effort only
+      }
     }
 
     // 2. Stop Python FastAPI Sidecar (graceful REST call -> wait -> forced fallback)

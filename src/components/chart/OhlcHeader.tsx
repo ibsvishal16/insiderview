@@ -117,7 +117,12 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
   const isCandleVisible = propIsCandleVisible !== undefined ? propIsCandleVisible : storeIsCandleVisible;
   const toggleCandleVisibility = propOnToggleCandleVisibility ?? storeToggleCandleVisibility;
 
-  const isDerivedMode = chartType === 'heikin-ashi' || chartType === 'renko';
+  const isDerivedMode =
+    chartType === 'heikin-ashi' ||
+    chartType === 'renko' ||
+    chartType === 'range-bars' ||
+    chartType === 'volume-bars' ||
+    chartType === 'delta-bars';
 
   const derivedSummary = useMemo(() => {
     if (!isDerivedMode) {
@@ -199,7 +204,9 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
 
   const unitSuffix = showVolumeUnit && compactUnit ? ` ${compactUnit}` : '';
 
-  const fmt = (val: number) => val.toFixed(pricePrecision);
+  const safePrecision = Number.isFinite(pricePrecision) ? Math.max(0, Math.min(20, Math.round(pricePrecision))) : 2;
+  const fmt = (val: number | undefined | null) =>
+    typeof val === 'number' && Number.isFinite(val) ? val.toFixed(safePrecision) : '--';
 
   const isChangePositive = activeReadout ? activeReadout.change > 0 : false;
   const isChangeNegative = activeReadout ? activeReadout.change < 0 : false;
@@ -226,8 +233,8 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
 
   const renkoBadge =
     chartType === 'renko' && derivedSummary
-      ? derivedSummary.effectiveRenkoBoxSize !== null
-        ? `Box ${derivedSummary.effectiveRenkoBoxSize.toFixed(pricePrecision)} (${settings?.renkoMethod ?? 'FIXED'})`
+      ? typeof derivedSummary.effectiveRenkoBoxSize === 'number' && Number.isFinite(derivedSummary.effectiveRenkoBoxSize)
+        ? `Box ${derivedSummary.effectiveRenkoBoxSize.toFixed(safePrecision)} (${settings?.renkoMethod ?? 'FIXED'})`
         : 'ATR Insufficient History'
       : '';
 
@@ -244,12 +251,15 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     showDescription ? displayName : '',
     showTimeframe ? timeframe : '',
     showExchange || showMarketType ? brokerName : '',
-    renkoBadge,
   ].filter(Boolean);
 
   const isForexOtcUnavailable = Boolean(
     volumeUnit && (volumeUnit.includes('Unavailable') || volumeUnit.includes('Forex OTC')),
   );
+  const isPerBrickVolumeDisabled =
+    chartType === 'renko' &&
+    candles.length > 0 &&
+    (!activeReadout || activeReadout.volume === null);
 
   const isVolumeDegraded = Boolean(
     activeSourceCandle &&
@@ -346,6 +356,35 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
           {subtitleParts.length > 0 && (
             <span className="chart-symbol-subtitle" data-testid="chart-header-subtitle">
               {subtitleParts.join(' · ')}
+              {renkoBadge ? (
+                <>
+                  {' · '}
+                  <span
+                    role="button"
+                    tabIndex={0}
+                    data-testid="ohlc-renko-box-badge"
+                    title="Click to configure Renko Box Size, ATR & Wicks"
+                    style={{
+                      cursor: 'pointer',
+                      textDecoration: 'underline dotted rgba(134, 137, 147, 0.55)',
+                      textUnderlineOffset: 2,
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      useAppStore.getState().setSettingsModalOpen(true, 'renko');
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        useAppStore.getState().setSettingsModalOpen(true, 'renko');
+                      }
+                    }}
+                  >
+                    {renkoBadge}
+                  </span>
+                </>
+              ) : null}
             </span>
           )}
           <div
@@ -418,7 +457,8 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
                 <span className="ohlc-metric-chip" style={{ color: changeColor }} data-testid="ohlc-change">
                   {showPriceChange && `${changePrefix}${fmt(activeReadout.change)}`}
                   {showPriceChange && showPercentChange && ' '}
-                  {showPercentChange && `(${pctPrefix}${activeReadout.changePercent.toFixed(2)}%)`}
+                  {showPercentChange &&
+                    `(${pctPrefix}${typeof activeReadout.changePercent === 'number' && Number.isFinite(activeReadout.changePercent) ? activeReadout.changePercent.toFixed(2) : '0.00'}%)`}
                 </span>
               )}
             </div>
@@ -439,7 +479,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
         )}
       </div>
 
-      {(showLiveStatus || (showVolume && !isForexOtcUnavailable)) && (
+      {(showLiveStatus || (showVolume && !isForexOtcUnavailable && !isPerBrickVolumeDisabled)) && (
         <div className="chart-status-volume-group" data-testid="chart-status-volume-group">
           {showLiveStatus && streamState !== 'DISCONNECTED' && (
             <span
@@ -448,10 +488,10 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
               data-state={streamState}
               title={streamChannel ? `Channel: ${streamChannel}` : undefined}
             >
-              {streamState === 'CONNECTED' ? 'LIVE WS' : streamState}
+              {streamState === 'CONNECTED' ? 'LIVE REST' : streamState}
             </span>
           )}
-          {showVolume && !isForexOtcUnavailable && (
+          {showVolume && !isForexOtcUnavailable && !isPerBrickVolumeDisabled && (
             <span
               className="chart-volume-chip"
               data-testid="chart-volume-chip"

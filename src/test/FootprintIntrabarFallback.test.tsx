@@ -177,4 +177,192 @@ describe('Footprint Intrabar Fallback & Executed Trade Marker Dismissal', () => 
     // Marker should now be dismissed
     expect(screen.queryByTestId('chart-exec-marker-hist-close-1')).toBeNull();
   });
+
+  it('filters mismatched sub-timeframe footprint buckets on higher-timeframe charts so columns never collide', () => {
+    vi.spyOn(rendererFrameCapController, 'scheduleChartOverlay').mockImplementation((_id, _sub, cb) => {
+      cb(Date.now());
+      return 1;
+    });
+
+    const drawnTexts: string[] = [];
+    const mockCtx = {
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      rect: vi.fn(),
+      clip: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      closePath: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      fillText: vi.fn((txt: string) => drawnTexts.push(txt)),
+      setLineDash: vi.fn(),
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      font: '',
+      textAlign: 'center',
+      textBaseline: 'middle',
+    };
+    HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue(mockCtx);
+
+    const hour1 = Date.UTC(2026, 10, 10, 10, 0, 0);
+    const hour2 = Date.UTC(2026, 10, 10, 11, 0, 0);
+    const mockParentCandles: CanonicalCandle[] = [
+      {
+        openTimeMs: hour1,
+        open: 59600,
+        high: 59750,
+        low: 59550,
+        close: 59700,
+        volume: 500,
+        symbol: 'BTCUSDT',
+        timeframe: '1h',
+        isComplete: true,
+        source: 'LIVE',
+        ingestedAt: '2026-12-02T10:00:00.000Z',
+      },
+      {
+        openTimeMs: hour2,
+        open: 59700,
+        high: 59900,
+        low: 59650,
+        close: 59850,
+        volume: 600,
+        symbol: 'BTCUSDT',
+        timeframe: '1h',
+        isComplete: false,
+        source: 'LIVE',
+        ingestedAt: '2026-12-02T11:00:00.000Z',
+      },
+    ];
+
+    const mockController = {
+      getIsDisposed: () => false,
+      getBarSpacing: () => 120,
+      getValidCandles: () => mockParentCandles,
+      timeToCoordinate: (timeSec: number) => 200 + ((timeSec * 1000 - hour1) / 3_600_000) * 120,
+      priceToCoordinate: (price: number) => 500 - (price - 59500) * 1.0,
+      getPriceCoordinateMapper: () => null,
+    };
+
+    const overlayRef = React.createRef<FootprintCanvasHandle>();
+    const { unmount } = render(
+      <FootprintCanvasOverlay
+        ref={overlayRef}
+        controllerRef={{ current: mockController as any }}
+        plotBounds={{ left: 0, top: 0, width: 900, height: 600 }}
+        active={true}
+        innerCandle={true}
+        instrument={null}
+        selectedSymbol="BTCUSDT"
+        timeframe="1h"
+        settings={{ ...DEFAULT_FOOTPRINT_SETTINGS, showDelta: true }}
+        appTheme="dark"
+        availabilityState={{
+          kind: 'READY',
+          hasData: true,
+          historicalAvailable: true,
+          message: 'Ready',
+        }}
+        summaryCandle={null}
+        loading={false}
+        error={null}
+        onUpdateSettings={vi.fn()}
+        onResetSettings={vi.fn()}
+        onToggleFootprintOff={vi.fn()}
+      />,
+    );
+
+    // Inject 1 valid 1h candle + 3 stale 1m candles that would collide if unguarded
+    overlayRef.current?.setCandles([
+      {
+        instrumentId: 'BINANCE:FUTURES:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'FUTURES',
+        timeframe: '1h',
+        candleOpenMs: hour1,
+        tickSize: 25,
+        captureStartMs: hour1,
+        lastTradeMs: hour1 + 3_500_000,
+        totalBidVolume: 200,
+        totalAskVolume: 300,
+        totalUnclassifiedVolume: 0,
+        candleDelta: 100,
+        totalVolume: 500,
+        tradeCount: 100,
+        unclassifiedTradeCount: 0,
+        provenance: 'OHLCV_1M_ESTIMATED',
+        aggressorClassification: 'ESTIMATED_OHLCV_1M',
+        completenessStatus: 'COMPLETE',
+        isComplete: true,
+        hasMissingData: false,
+        isEstimated: true,
+        updatedAtMs: hour1 + 3_500_000,
+        levels: [
+          {
+            priceLevel: 59650,
+            bidVolume: 200,
+            askVolume: 300,
+            unclassifiedVolume: 0,
+            delta: 100,
+            totalVolume: 500,
+            tradeCount: 100,
+            unclassifiedTradeCount: 0,
+          },
+        ],
+      },
+      ...[1, 2, 3].map((minOffset) => ({
+        instrumentId: 'BINANCE:FUTURES:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'FUTURES' as const,
+        timeframe: '1m' as const,
+        candleOpenMs: hour1 + minOffset * 60_000,
+        tickSize: 25,
+        captureStartMs: hour1 + minOffset * 60_000,
+        lastTradeMs: hour1 + minOffset * 60_000 + 50_000,
+        totalBidVolume: 10,
+        totalAskVolume: 20,
+        totalUnclassifiedVolume: 0,
+        candleDelta: 10,
+        totalVolume: 30,
+        tradeCount: 10,
+        unclassifiedTradeCount: 0,
+        provenance: 'LOCAL_DUCKDB_TRADES',
+        aggressorClassification: 'EXCHANGE_MAKER_FLAG',
+        completenessStatus: 'COMPLETE',
+        isComplete: true,
+        hasMissingData: false,
+        isEstimated: false,
+        updatedAtMs: hour1 + minOffset * 60_000 + 50_000,
+        levels: [
+          {
+            priceLevel: 59650,
+            bidVolume: 10,
+            askVolume: 20,
+            unclassifiedVolume: 0,
+            delta: 10,
+            totalVolume: 30,
+            tradeCount: 10,
+            unclassifiedTradeCount: 0,
+          },
+        ],
+      })),
+    ]);
+
+    drawnTexts.length = 0;
+    overlayRef.current?.requestDraw();
+
+    // Only ONE Delta summary card should be rendered (for the aligned 1h bar), NOT 4 overlapping cards
+    expect(drawnTexts.filter((t) => t === 'Delta')).toHaveLength(1);
+
+    unmount();
+  });
 });

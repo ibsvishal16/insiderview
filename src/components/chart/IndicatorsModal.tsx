@@ -9,13 +9,41 @@ interface ScriptItem {
   id: string;
   name: string;
   category: 'indicators' | 'profiles';
+  alsoInIndicators?: boolean;
   indicatorTypeId?: IndicatorTypeId;
-  isAction?: 'frvp' | 'vrvp' | 'svp' | 'pvp' | 'avp' | 'adp' | 'frdp' | 'tpo' | 'volume_bubbles' | 'avwap';
+  isAction?: 'frvp' | 'vrvp' | 'svp' | 'pvp' | 'avp' | 'adp' | 'frdp' | 'vdp' | 'tpo' | 'volume_bubbles' | 'avwap';
   description?: string;
 }
 
 const ALL_SCRIPTS: ScriptItem[] = [
   // PROFILES (Genuinely Developed Volume, Delta & Market Profiles)
+  {
+    id: 'delta_profile',
+    name: 'Delta Profile (Z-Score, Imbalance & Absorption)',
+    category: 'profiles',
+    alsoInIndicators: true,
+    isAction: 'vdp',
+    description:
+      'Quantitative Delta Profile with Z-Score/MAD climax detection, 300% diagonal & stacked imbalances, passive absorption, Δ-VA 70%, entropy & centroids',
+  },
+  {
+    id: 'fixed_range_dp',
+    name: 'Fixed Range Delta Profile (Institutional)',
+    category: 'profiles',
+    alsoInIndicators: true,
+    isAction: 'frdp',
+    description:
+      'Two-point Fixed Range Delta Profile with Δ-POC, Δ-VAH/VAL (70%), Z-Score climax anomalies, 300% stacked imbalances, passive absorption, VW-Δ centroids & auction regime',
+  },
+  {
+    id: 'anchored_delta_profile',
+    name: 'Anchored Delta Profile (Institutional)',
+    category: 'profiles',
+    alsoInIndicators: true,
+    isAction: 'adp',
+    description:
+      'Single-point Anchored Delta Profile forward in time with Δ-POC, Δ-VAH/VAL (70%), Z-Score climax anomalies, 300% stacked imbalances, passive absorption, VW-Δ centroids & auction regime',
+  },
   {
     id: 'market_profile_tpo',
     name: 'Market Profile (TPO Profile)',
@@ -232,8 +260,10 @@ export const IndicatorsModal: React.FC = () => {
   const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
   const pvpSettings = useAppStore((s) => s.pvpSettings);
+  const vdpSettings = useAppStore((s) => s.vdpSettings);
   const toggleSVP = useAppStore((s) => s.toggleSVP);
   const togglePVP = useAppStore((s) => s.togglePVP);
+  const toggleVDP = useAppStore((s) => s.toggleVDP);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
   const setActiveDrawingTool = useAppStore((s) => s.setActiveDrawingTool);
@@ -247,6 +277,9 @@ export const IndicatorsModal: React.FC = () => {
   const toggleFavoriteIndicator = useAppStore((s) => s.toggleFavoriteIndicator);
   const chartSettings = useAppStore((s) => s.chartSettings);
   const updateChartSettings = useAppStore((s) => s.updateChartSettings);
+  const drawings = useAppStore((s) => s.drawings);
+  const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
+  const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<IndicatorCategoryPill>('profiles');
@@ -336,6 +369,9 @@ export const IndicatorsModal: React.FC = () => {
     if (activeCategory === 'favorites') {
       return ALL_SCRIPTS.filter((item) => favoriteIndicators.includes(item.id));
     }
+    if (activeCategory === 'indicators') {
+      return ALL_SCRIPTS.filter((item) => item.category === 'indicators' || item.alsoInIndicators);
+    }
     return ALL_SCRIPTS.filter((item) => item.category === activeCategory);
   }, [searchQuery, activeCategory, favoriteIndicators]);
 
@@ -343,7 +379,7 @@ export const IndicatorsModal: React.FC = () => {
   const counts = useMemo(() => {
     return {
       favorites: ALL_SCRIPTS.filter((i) => favoriteIndicators.includes(i.id)).length,
-      indicators: ALL_SCRIPTS.filter((i) => i.category === 'indicators').length,
+      indicators: ALL_SCRIPTS.filter((i) => i.category === 'indicators' || i.alsoInIndicators).length,
       profiles: ALL_SCRIPTS.filter((i) => i.category === 'profiles').length,
     };
   }, [favoriteIndicators]);
@@ -388,6 +424,10 @@ export const IndicatorsModal: React.FC = () => {
       togglePVP();
       return;
     }
+    if (item.isAction === 'vdp') {
+      toggleVDP();
+      return;
+    }
     if (item.isAction === 'tpo') {
       toggleMarketProfile();
       return;
@@ -419,11 +459,39 @@ export const IndicatorsModal: React.FC = () => {
       return;
     }
     if (item.isAction === 'frvp' || item.isAction === 'avp') {
-      openFRVPSettingsModal('frvp');
+      const existing = drawings.find((d) => d.tool === item.isAction);
+      if (existing) {
+        useAppStore.getState().setSelectedDrawingId(existing.id);
+      }
+      openFRVPSettingsModal(item.isAction);
+      return;
+    }
+    if (item.isAction === 'vdp') {
+      if (!vdpSettings.enabled) toggleVDP();
+      openDeltaProfileSettingsModal('vdp');
       return;
     }
     if (item.isAction === 'adp' || item.isAction === 'frdp') {
-      openDeltaProfileSettingsModal(item.isAction);
+      const existing = drawings.find((d) => d.tool === item.isAction);
+      openDeltaProfileSettingsModal(item.isAction, existing?.id ?? null);
+      return;
+    }
+    if (item.isAction === 'avwap') {
+      const existingAvwap = drawings.find((d) => d.tool === 'avwap');
+      if (existingAvwap) {
+        setSelectedDrawingId(existingAvwap.id);
+      } else {
+        setActiveDrawingTool('avwap');
+      }
+      setIndicatorsModalOpen(false);
+      return;
+    }
+    if (item.isAction === 'volume_bubbles') {
+      if (!chartSettings.showLargeOrderBubbles) {
+        updateChartSettings({ showLargeOrderBubbles: true });
+      }
+      setIndicatorsModalOpen(false);
+      setSettingsModalOpen(true, 'orderflow');
       return;
     }
     if (item.indicatorTypeId) {
@@ -453,11 +521,29 @@ export const IndicatorsModal: React.FC = () => {
     if (item.isAction === 'pvp') {
       return Boolean(pvpSettings.enabled);
     }
+    if (item.isAction === 'vdp') {
+      return Boolean(vdpSettings.enabled);
+    }
     if (item.isAction === 'tpo') {
       return Boolean(isMarketProfileActive);
     }
     if (item.isAction === 'volume_bubbles') {
       return Boolean(chartSettings.showLargeOrderBubbles);
+    }
+    if (item.isAction === 'frvp') {
+      return drawings.some((d) => d.tool === 'frvp');
+    }
+    if (item.isAction === 'frdp') {
+      return drawings.some((d) => d.tool === 'frdp');
+    }
+    if (item.isAction === 'adp') {
+      return drawings.some((d) => d.tool === 'adp');
+    }
+    if (item.isAction === 'avp') {
+      return drawings.some((d) => d.tool === 'avp');
+    }
+    if (item.isAction === 'avwap') {
+      return drawings.some((d) => d.tool === 'avwap');
     }
     if (item.indicatorTypeId) {
       return indicators.some((ind) => ind.typeId === item.indicatorTypeId && ind.enabled);

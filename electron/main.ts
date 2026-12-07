@@ -1,11 +1,16 @@
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, powerMonitor, screen } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { BackendSupervisor } from './backend-supervisor';
 import { ShutdownOrchestrator } from './shutdown-orchestrator';
 import { registerIpcHandlers } from './ipc-handlers';
+import { getTradingBrokerManager } from './brokers/broker-execution-manager';
 import { applySecurityPolicy } from './security';
 import { logDesktopEvent } from './logger';
+import {
+  attachWindowStatePersistence,
+  loadPersistedWindowState,
+} from './window-state';
 
 let mainWindow: BrowserWindow | null = null;
 let supervisor: BackendSupervisor | null = null;
@@ -41,7 +46,40 @@ if (!gotTheLock) {
   logDesktopEvent('single_instance_blocked', 'Secondary instance detected; quitting immediately', 'WARN');
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  const dispatchBrokerDeepLink = (rawUrl?: string) => {
+    if (!rawUrl || !rawUrl.toLowerCase().startsWith('insiderview://')) return;
+    void getTradingBrokerManager()
+      .handleDeepLink(rawUrl)
+      .then((result) => {
+        if (result && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('trading-broker:auth-updated', result);
+        }
+      })
+      .catch((err) => {
+        logDesktopEvent('broker_deeplink_error', `Deep-link callback error: ${String(err)}`, 'WARN');
+      });
+  };
+
+  try {
+    if (process.defaultApp && process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient('insiderview', process.execPath, [path.resolve(process.argv[1])]);
+    } else {
+      app.setAsDefaultProtocolClient('insiderview');
+    }
+  } catch {
+    // Non-fatal in headless or sandboxed test runs
+  }
+
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    dispatchBrokerDeepLink(url);
+  });
+
+  app.on('second-instance', (_event, commandLine) => {
+    const deepLinkArg = commandLine.find((arg) => arg.toLowerCase().startsWith('insiderview://'));
+    if (deepLinkArg) {
+      dispatchBrokerDeepLink(deepLinkArg);
+    }
     if (mainWindow) {
       if (mainWindow.isMinimized()) {
         mainWindow.restore();
@@ -108,9 +146,29 @@ if (!gotTheLock) {
       },
     );
 
+    const isAuditOrSmokeRun =
+      isSmokeTestMode ||
+      isLayoutAuditMode ||
+      isAuthAuditMode ||
+      isRedesignAuditMode ||
+      isPerfAuditMode ||
+      isSettingsAuditMode ||
+      isInnerFpUiCheck ||
+      isPeriodSeparatorsAudit ||
+      isPepeFpCheck ||
+      Boolean(screenshotOutputPath);
+
+    const userDataPath = app.getPath('userData');
+    const savedWindowState = isAuditOrSmokeRun
+      ? { width: 1440, height: 900, isMaximized: false, isFullScreen: false }
+      : loadPersistedWindowState(userDataPath, screen.getAllDisplays());
+
     mainWindow = new BrowserWindow({
-      width: 1440,
-      height: 900,
+      ...(typeof savedWindowState.x === 'number' && typeof savedWindowState.y === 'number'
+        ? { x: savedWindowState.x, y: savedWindowState.y }
+        : {}),
+      width: savedWindowState.width,
+      height: savedWindowState.height,
       minWidth: 1024,
       minHeight: 680,
       frame: false,
@@ -129,12 +187,31 @@ if (!gotTheLock) {
       },
     });
 
+    if (!isAuditOrSmokeRun) {
+      if (savedWindowState.isFullScreen) {
+        mainWindow.setFullScreen(true);
+      } else if (savedWindowState.isMaximized) {
+        mainWindow.maximize();
+      }
+      attachWindowStatePersistence(mainWindow, userDataPath);
+    }
+
     applySecurityPolicy(mainWindow, isDev);
     orchestrator = new ShutdownOrchestrator(
       () => mainWindow,
       () => supervisor,
     );
     registerIpcHandlers(mainWindow, supervisor, orchestrator);
+
+    if (typeof powerMonitor?.on === 'function') {
+      powerMonitor.on('resume', () => {
+        logDesktopEvent('power_resume', 'System resumed from sleep — triggering feed gap-heal', 'INFO');
+        void supervisor?.handleConnectionResume('power_resume').catch(() => {});
+      });
+      powerMonitor.on('unlock-screen', () => {
+        void supervisor?.handleConnectionResume('unlock_screen').catch(() => {});
+      });
+    }
 
     // Native keyboard shortcuts & crash recovery (Alt+F4 to force close, F5/Ctrl+R to reload, F12 for DevTools)
     mainWindow.webContents.on('before-input-event', (event, input) => {
@@ -175,6 +252,7 @@ if (!gotTheLock) {
         reason: details.reason,
         exitCode: details.exitCode,
       });
+      void supervisor?.releaseAllRendererLeases().catch(() => {});
       if (orchestrator?.isShuttingDown()) {
         return;
       }
@@ -919,32 +997,32 @@ if (!gotTheLock) {
               })()
             `);
 
-            // Steps 1-2: Open Header Search, search BTCUSDT, filter CoinDCX + Futures
+            // Steps 1-2: Open Header Search, search BTCUSDT, filter Binance + Futures
             await mainWindow.webContents.executeJavaScript(
               `document.querySelector('[data-testid="active-symbol-pill"]')?.click()`,
             );
             await waitForSelector('[data-testid="header-symbol-search-input"]', 4000);
             await setInput('[data-testid="header-symbol-search-input"]', 'BTCUSDT');
             await mainWindow.webContents.executeJavaScript(`
-              document.querySelector('[data-testid="exchange-pill-coindcx"]')?.click();
-              document.querySelector('[data-testid="category-tab-futures"]')?.click();
+              document.querySelector('[data-testid="exchange-pill-binance"]')?.click();
+              document.querySelector('[data-testid="category-tab-spot"]')?.click();
             `);
             await new Promise((r) => setTimeout(r, 250));
-            const futuresSearchCheck = await mainWindow.webContents.executeJavaScript(`
+            const spotSearchCheck = await mainWindow.webContents.executeJavaScript(`
               (() => ({
                 countText: document.querySelector('[data-testid="header-discovery-count"]')?.textContent ?? '',
-                futuresRowText: document.querySelector('[data-testid="header-search-result-COINDCX:FUTURES:BTCUSDT"]')?.textContent ?? '',
-                spotRowPresent: Boolean(document.querySelector('[data-testid="header-search-result-COINDCX:SPOT:BTCUSDT"]')),
+                futuresRowText: '',
+                spotRowPresent: Boolean(document.querySelector('[data-testid="header-search-result-BINANCE:SPOT:BTCUSDT"]')),
               }))()
             `);
             fs.writeFileSync(
-              path.join(shotDir, 'header_discovery_btcusdt_futures.png'),
+              path.join(shotDir, 'header_discovery_btcusdt_spot.png'),
               (await mainWindow.webContents.capturePage()).toPNG(),
             );
 
-            // Step 4: Add BTCUSDT Futures to Default Watchlist via destination picker
+            // Step 4: Add BTCUSDT Spot to Default Watchlist via destination picker
             await mainWindow.webContents.executeJavaScript(
-              `document.querySelector('[data-testid="header-add-watchlist-COINDCX:FUTURES:BTCUSDT"]')?.click()`,
+              `document.querySelector('[data-testid="header-add-watchlist-BINANCE:SPOT:BTCUSDT"]')?.click()`,
             );
             await new Promise((r) => setTimeout(r, 150));
             fs.writeFileSync(
@@ -956,14 +1034,14 @@ if (!gotTheLock) {
             );
             await new Promise((r) => setTimeout(r, 120));
 
-            // Step 3: Open BTCUSDT Futures in main chart & wait for LIVE WS + OHLC
+            // Step 3: Open BTCUSDT Spot in main chart & wait for LIVE WS + OHLC
             await mainWindow.webContents.executeJavaScript(
-              `document.querySelector('[data-testid="header-search-result-COINDCX:FUTURES:BTCUSDT"]')?.click()`,
+              `document.querySelector('[data-testid="header-search-result-BINANCE:SPOT:BTCUSDT"]')?.click()`,
             );
             for (let k = 0; k < 28; k++) {
               const ready = await mainWindow.webContents.executeJavaScript(`
                 Boolean(document.querySelector('[data-testid="ohlc-close"]')) &&
-                (document.querySelector('[data-testid="chart-header-subtitle"]')?.textContent ?? '').includes('FUTURES')
+                (document.querySelector('[data-testid="chart-header-subtitle"]')?.textContent ?? '').includes('SPOT')
               `);
               if (ready) break;
               await new Promise((r) => setTimeout(r, 250));
@@ -994,7 +1072,7 @@ if (!gotTheLock) {
             );
             await new Promise((r) => setTimeout(r, 250));
             await mainWindow.webContents.executeJavaScript(
-              `document.querySelector('[data-testid="header-add-watchlist-COINDCX:SPOT:ETHUSDT"]')?.click()`,
+              `document.querySelector('[data-testid="header-add-watchlist-BINANCE:SPOT:ETHUSDT"]')?.click()`,
             );
             await new Promise((r) => setTimeout(r, 150));
             await mainWindow.webContents.executeJavaScript(
@@ -1036,7 +1114,7 @@ if (!gotTheLock) {
             );
             await new Promise((r) => setTimeout(r, 200));
             await mainWindow.webContents.executeJavaScript(
-              `document.querySelector('[data-testid="header-add-watchlist-COINDCX:SPOT:BTCUSDT"]')?.click()`,
+              `document.querySelector('[data-testid="header-add-watchlist-BINANCE:SPOT:BTCUSDT"]')?.click()`,
             );
             await new Promise((r) => setTimeout(r, 120));
             await mainWindow.webContents.executeJavaScript(
@@ -1046,7 +1124,7 @@ if (!gotTheLock) {
             await setInput('[data-testid="header-symbol-search-input"]', 'ETHUSDT');
             await new Promise((r) => setTimeout(r, 200));
             await mainWindow.webContents.executeJavaScript(
-              `document.querySelector('[data-testid="header-add-watchlist-COINDCX:SPOT:ETHUSDT"]')?.click()`,
+              `document.querySelector('[data-testid="header-add-watchlist-BINANCE:SPOT:ETHUSDT"]')?.click()`,
             );
             await new Promise((r) => setTimeout(r, 120));
             await mainWindow.webContents.executeJavaScript(
@@ -1274,7 +1352,7 @@ if (!gotTheLock) {
             process.stdout.write(
               `DISCOVERY_AUDIT_RESULT:${JSON.stringify({
                 initialWatchlistCheck,
-                futuresSearchCheck,
+                spotSearchCheck,
                 quickAddOnClickEmptyVisible,
                 quickAddPopoverVisible,
                 hoverVerticalStability,
@@ -1329,7 +1407,7 @@ if (!gotTheLock) {
               await new Promise((r) => setTimeout(r, 1200));
             }
 
-            // Search and select 1000PEPEUSDT CoinDCX Futures
+            // Search and select 1000PEPEUSDT Binance Futures
             await mainWindow.webContents.executeJavaScript(
               `document.querySelector('[data-testid="active-symbol-pill"]')?.click()`,
             );
@@ -1433,7 +1511,7 @@ if (!gotTheLock) {
             await setInput('[data-testid="header-symbol-search-input"]', 'BTCUSDT');
             await new Promise((r) => setTimeout(r, 300));
             await mainWindow.webContents.executeJavaScript(
-              `document.querySelector('[data-testid="header-search-result-COINDCX:FUTURES:BTCUSDT"]')?.click()`,
+              `document.querySelector('[data-testid="header-search-result-BINANCE:SPOT:BTCUSDT"]')?.click()`,
             );
             await new Promise((r) => setTimeout(r, 1500));
 
@@ -1499,26 +1577,26 @@ if (!gotTheLock) {
             await mainWindow.webContents.executeJavaScript(`
               globalThis.__INSIDERVIEW_RESET_DEBUG__ = true;
             `);
-            // Switch to BTCUSDT CoinDCX Futures 1h via header symbol search dropdown
+            // Switch to BTCUSDT Binance Spot 1h via header symbol search dropdown
             await mainWindow.webContents.executeJavaScript(`
               document.querySelector('[data-testid="active-symbol-pill"]')?.click()
             `);
             await waitForSelector('[data-testid="header-symbol-search-input"]', 4000);
             await setInput('[data-testid="header-symbol-search-input"]', 'BTCUSDT');
             await new Promise((r) => setTimeout(r, 250));
-            const clickedFutures = await mainWindow.webContents.executeJavaScript(`
+            const clickedSpot = await mainWindow.webContents.executeJavaScript(`
               (() => {
-                const el = document.querySelector('[data-testid="header-search-result-COINDCX:FUTURES:BTCUSDT"]');
+                const el = document.querySelector('[data-testid="header-search-result-BINANCE:SPOT:BTCUSDT"]');
                 if (!el) return false;
                 el.click();
                 return true;
               })()
             `);
-            if (!clickedFutures) {
+            if (!clickedSpot) {
               const avail = await mainWindow.webContents.executeJavaScript(`
                 Array.from(document.querySelectorAll('[data-testid^="header-search-result-"]')).map(e => e.getAttribute('data-testid'))
               `);
-              throw new Error(`Could not find COINDCX:FUTURES:BTCUSDT in search results: ${JSON.stringify(avail)}`);
+              throw new Error(`Could not find BINANCE:SPOT:BTCUSDT in search results: ${JSON.stringify(avail)}`);
             }
             await new Promise((r) => setTimeout(r, 350));
             // Close any lingering header dropdown cleanly before mouse tests
@@ -1618,7 +1696,7 @@ if (!gotTheLock) {
               `document.querySelector('[data-testid="chart-status-volume-group"]')?.textContent ?? ''`,
             );
 
-            // Zoom in cleanly first, then clear logs and run exact Step 3 protocol on BTCUSDT CoinDCX Futures 1h
+            // Zoom in cleanly first, then clear logs and run exact Step 3 protocol on BTCUSDT Binance Futures 1h
             const reproDir = path.join(projectRoot, 'artifacts', 'phase5_redesign');
             fs.mkdirSync(reproDir, { recursive: true });
             await mainWindow.webContents.executeJavaScript(`window.__INSIDERVIEW_CHART_CTRL__?.zoomIn(400)`);
@@ -3448,13 +3526,13 @@ if (!gotTheLock) {
             `);
             await new Promise((r) => setTimeout(r, 250));
             await mainWindow.webContents.executeJavaScript(`
-              document.querySelector('[data-instrument-id="COINDCX:FUTURES:BTCUSDT"]')?.click();
+              document.querySelector('[data-instrument-id="BINANCE:SPOT:BTCUSDT"]')?.click();
             `);
             for (let k = 0; k < 30; k++) {
               const futReady = await mainWindow.webContents.executeJavaScript(`
-                (document.querySelector('[data-testid="chart-header-subtitle"]')?.textContent ?? '').includes('FUTURES') &&
+                (document.querySelector('[data-testid="chart-header-subtitle"]')?.textContent ?? '').includes('SPOT') &&
                 (document.querySelector('[data-testid="chart-stream-badge"]')?.textContent ?? '').includes('LIVE WS') &&
-                (document.querySelector('[data-testid="live-stream-status"]')?.textContent ?? '').includes('trades-futures')
+                (document.querySelector('[data-testid="live-stream-status"]')?.textContent ?? '').toLowerCase().includes('spot')
               `);
               if (futReady) {
                 await new Promise((r) => setTimeout(r, 800));

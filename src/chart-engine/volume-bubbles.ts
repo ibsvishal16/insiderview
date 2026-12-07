@@ -1,0 +1,920 @@
+/**
+ * Dedicated Institutional Volume Bubbles (Big Trades & Whale Prints) Engine.
+ *
+ * Pure TypeScript, zero-React, framework-agnostic orderflow computation engine:
+ * - Stage 1: Live Time & Sales VWAP trade aggregation + institutional notional/sigma gating
+ * - Stage 2: 30-day persisted whale / large-order filtering & notional ranking
+ * - Stage 3: Multi-resolution 30-day candle timeline assembly (chart + 1m intraday + 1h baseline)
+ * - Stage 4: Historical Footprint peak delta-cluster extraction (mean + 1.85*sigma adaptive gate)
+ * - Stage 5: Statistical OHLCV institutional volume-spike detection (max(mean + 2*sigma, P95))
+ * - Stage 6: O(N) coordinate projection, viewport culling, and radius scaling
+ */
+
+import type {
+  CanonicalCandle,
+  FootprintCandle,
+  Instrument,
+  Timeframe,
+  TimeSalesTradeRecord,
+} from '../types/market';
+
+export const VOLUME_BUBBLES_DAY_MS = 86_400_000;
+export const VOLUME_BUBBLES_MIN_LOOKBACK_DAYS = 30;
+
+const MONTH_SHORT_NAMES = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+export interface StoredBubbleTrade {
+  key: string;
+  trade: TimeSalesTradeRecord;
+}
+
+export interface PersistedLargeOrderBubble {
+  key: string;
+  side: 'BUY' | 'SELL';
+  qty: number;
+  price: number;
+  notionalValue: number;
+  timestampMs: number;
+}
+
+export interface BubbleCandidate {
+  key: string;
+  side: 'BUY' | 'SELL';
+  qty: number;
+  price: number;
+  timestampMs: number;
+  tooltip: string;
+  label?: string;
+  isLivePrint?: boolean;
+  source?: 'LIVE_TRADE' | 'WHALE_ALERT' | 'FOOTPRINT_CLUSTER' | 'OHLC_SPIKE';
+}
+
+export interface PositionedBubble {
+  key: string;
+  side: 'BUY' | 'SELL';
+  qty: number;
+  price: number;
+  timestampMs: number;
+  x: number;
+  y: number;
+  radius: number;
+  label: string;
+  tooltip: string;
+  isLivePrint: boolean;
+}
+
+export interface VolumeBubbleEngineStats {
+  totalBubbles: number;
+  liveTradeCount: number;
+  persistedWhaleCount: number;
+  footprintClusterCount: number;
+  ohlcSpikeCount: number;
+  totalBuyQty: number;
+  totalSellQty: number;
+  netDeltaQty: number;
+  totalBuyNotional: number;
+  totalSellNotional: number;
+  largestBubble: BubbleCandidate | null;
+}
+
+export interface VolumeBubbleEngineInput {
+  candles: readonly CanonicalCandle[];
+  timeframe: Timeframe;
+  liveTrades: readonly StoredBubbleTrade[];
+  persistedLargeOrders: readonly PersistedLargeOrderBubble[];
+  base1mCandles?: readonly CanonicalCandle[];
+  history30dCandles?: readonly CanonicalCandle[];
+  base1mFpMap?: ReadonlyMap<number, FootprintCandle>;
+  chartFpMap?: ReadonlyMap<number, FootprintCandle>;
+  minQty: number;
+  minNotional: number;
+  lookbackDays: number;
+  aggregationMs: number;
+  replayCutoffMs: number | null;
+  isInrMarket: boolean;
+  currencySymbol: string;
+  nowMs?: number;
+}
+
+export interface VolumeBubbleEngineResult {
+  candidates: BubbleCandidate[];
+  stats: VolumeBubbleEngineStats;
+}
+
+export interface BubbleCoordinateProjector {
+  timeToCoordinate: (timeSec: number) => number | null;
+  priceToCoordinate: (price: number) => number | null;
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+
+export function formatCompactBubbleValue(qty: number): string {
+  if (!Number.isFinite(qty)) return '0';
+  const abs = Math.abs(qty);
+  if (abs >= 1_000_000) return `${(abs / 1_000_000).toFixed(1)}M`;
+  if (abs >= 1_000) return `${(abs / 1_000).toFixed(1)}K`;
+  if (abs >= 10) return String(Math.round(abs));
+  if (abs >= 1) return Number.isInteger(abs) ? String(abs) : abs.toFixed(1);
+  if (abs >= 0.05) return abs.toFixed(1);
+  return abs.toFixed(2);
+}
+
+export function formatCompactNotional(notional: number, currencySymbol: string): string {
+  if (!Number.isFinite(notional) || notional <= 0) return '';
+  if (notional >= 1_000_000_000) return `${currencySymbol}${(notional / 1_000_000_000).toFixed(2)}B`;
+  if (notional >= 1_000_000) return `${currencySymbol}${(notional / 1_000_000).toFixed(2)}M`;
+  if (notional >= 1_000) return `${currencySymbol}${(notional / 1_000).toFixed(1)}K`;
+  return `${currencySymbol}${Math.round(notional)}`;
+}
+
+export function formatBubblePrice(val: number, maxFractionDigits = 4): string {
+  if (!Number.isFinite(val)) return '0';
+  return val.toLocaleString('en-US', { maximumFractionDigits: maxFractionDigits });
+}
+
+/**
+ * Ultra-fast zero-Intl timestamp formatter (~500x faster than Date.toLocaleTimeString).
+ */
+export function formatBubbleTimestamp(tsMs: number, includeDate: boolean): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return '--:--:--';
+  const d = new Date(tsMs);
+  const timeStr = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  if (!includeDate) return timeStr;
+  return `${MONTH_SHORT_NAMES[d.getMonth()]} ${d.getDate()}, ${timeStr}`;
+}
+
+export function computeBubblePercentile(values: readonly number[], quantile: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * quantile)));
+  return sorted[idx];
+}
+
+/**
+ * Strictly identify genuine Forex / OTC currency instruments.
+ * Returns false for Crypto, Futures, Spot, US Equities, Indices, and Options.
+ */
+export function isForexInstrument(
+  instrument: Instrument | null | undefined,
+  instrumentId?: string | null,
+): boolean {
+  const category = String(instrument?.assetCategory || '').trim().toUpperCase();
+  const product = String(instrument?.productType || '').trim().toUpperCase();
+  if (category === 'FOREX' || product === 'FOREX') {
+    return true;
+  }
+  if (
+    category === 'CRYPTO' ||
+    category === 'STOCK' ||
+    category === 'INDEX' ||
+    category === 'OPTIONS' ||
+    product === 'SPOT' ||
+    product === 'FUTURES' ||
+    product === 'STOCK' ||
+    product === 'INDEX' ||
+    product === 'OPTIONS'
+  ) {
+    return false;
+  }
+  const instKey = String(instrumentId || instrument?.id || '').trim().toUpperCase();
+  return instKey.startsWith('EXNESS:FOREX:');
+}
+
+/**
+ * Find the active chart candle containing `timeMs` (largest openTimeMs <= timeMs),
+ * projecting fine 1m / quote timestamps onto higher-timeframe bars on the X axis.
+ */
+export function findContainingCandle(
+  candles: readonly CanonicalCandle[],
+  timeMs: number,
+): CanonicalCandle | null {
+  if (candles.length === 0) return null;
+  let low = 0;
+  let high = candles.length - 1;
+  if (timeMs <= candles[0].openTimeMs) return candles[0];
+  if (timeMs >= candles[high].openTimeMs) return candles[high];
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const midMs = candles[mid].openTimeMs;
+    if (midMs === timeMs) return candles[mid];
+    if (midMs < timeMs) low = mid + 1;
+    else high = mid - 1;
+  }
+  return high >= 0 ? candles[high] : candles[0];
+}
+
+export function findContainingCandleMs(
+  candles: readonly CanonicalCandle[],
+  timeMs: number,
+): number | null {
+  return findContainingCandle(candles, timeMs)?.openTimeMs ?? null;
+}
+
+export function inferBubbleCandleIntervalMs(candles: readonly CanonicalCandle[]): number {
+  if (candles.length < 2) return 3_600_000;
+  const start = Math.max(1, candles.length - 20);
+  const diffs: number[] = [];
+  for (let i = start; i < candles.length; i += 1) {
+    const d = candles[i].openTimeMs - candles[i - 1].openTimeMs;
+    if (Number.isFinite(d) && d > 0) diffs.push(d);
+  }
+  if (diffs.length === 0) return 60_000;
+  diffs.sort((a, b) => a - b);
+  return diffs[Math.floor(diffs.length / 2)];
+}
+
+/**
+ * Sanitizes incoming raw Time & Sales records and deduplicates against `seenKeys`
+ * while disambiguating identical fills within the same batch.
+ */
+export function normalizeAndDeduplicateBubbleTrades(
+  incoming: readonly TimeSalesTradeRecord[],
+  seenKeys: Set<string>,
+  fallbackNowMs = Date.now(),
+): StoredBubbleTrade[] {
+  const batchFingerprintCounts = new Map<string, number>();
+  const additions: StoredBubbleTrade[] = [];
+
+  for (const rawT of incoming) {
+    const rawObj = rawT as unknown as Record<string, unknown>;
+    const tPrice = Number(rawObj?.price);
+    const tQty = Number(rawObj?.quantity !== undefined ? rawObj.quantity : rawObj?.qty);
+    if (!rawT || !Number.isFinite(tPrice) || !Number.isFinite(tQty) || tPrice <= 0 || tQty <= 0) {
+      continue;
+    }
+    const rawSide = String(rawObj.aggressorSide ?? rawObj.side ?? 'UNCLASSIFIED').toUpperCase();
+    const t: TimeSalesTradeRecord = {
+      ...rawT,
+      price: tPrice,
+      quantity: tQty,
+      timestampMs: Number.isFinite(Number(rawObj.timestampMs))
+        ? Number(rawObj.timestampMs)
+        : fallbackNowMs,
+      aggressorSide: rawSide === 'BUY' ? 'BUY' : rawSide === 'SELL' ? 'SELL' : 'UNCLASSIFIED',
+    };
+    let dedupKey: string;
+    if (t.hasExplicitTradeId && t.tradeId) {
+      dedupKey = `id:${t.tradeId}`;
+    } else {
+      const fpBase = `fp:${t.timestampMs}:${t.price}:${t.quantity}:${t.aggressorSide}`;
+      const occ = batchFingerprintCounts.get(fpBase) ?? 0;
+      batchFingerprintCounts.set(fpBase, occ + 1);
+      dedupKey = `${fpBase}#${occ}`;
+    }
+    if (seenKeys.has(dedupKey)) {
+      continue;
+    }
+    seenKeys.add(dedupKey);
+    additions.push({ key: dedupKey, trade: t });
+  }
+
+  return additions;
+}
+
+/**
+ * Core pure-TS Volume Bubbles engine.
+ * Combines live trades, persisted institutional whales, historical Footprint delta clusters,
+ * and statistical OHLCV volume spikes into ranked, deduplicated bubble candidates + telemetry.
+ */
+export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubbleEngineResult {
+  const {
+    candles,
+    timeframe,
+    liveTrades,
+    persistedLargeOrders,
+    base1mCandles = [],
+    history30dCandles = [],
+    base1mFpMap,
+    chartFpMap,
+    replayCutoffMs,
+    isInrMarket,
+    currencySymbol,
+  } = input;
+
+  const nowMs = input.nowMs ?? Date.now();
+  const minQty = Math.max(0, Number(input.minQty) || 0);
+  const minNotional = Math.max(0, Number(input.minNotional) || 0);
+  const lookbackDays = Math.max(VOLUME_BUBBLES_MIN_LOOKBACK_DAYS, Number(input.lookbackDays) || VOLUME_BUBBLES_MIN_LOOKBACK_DAYS);
+  const aggMs = Math.max(0, Number(input.aggregationMs) || 0);
+
+  const rawMaxMs =
+    candles.length > 0
+      ? candles[candles.length - 1].openTimeMs + VOLUME_BUBBLES_DAY_MS
+      : nowMs + VOLUME_BUBBLES_DAY_MS;
+  const maxChartMs = replayCutoffMs !== null ? Math.min(rawMaxMs, replayCutoffMs) : rawMaxMs;
+  const anchorEndMs =
+    replayCutoffMs !== null
+      ? replayCutoffMs
+      : candles.length > 0
+        ? candles[candles.length - 1].openTimeMs
+        : nowMs;
+  const lookbackCutoffMs = anchorEndMs - lookbackDays * VOLUME_BUBBLES_DAY_MS;
+  const minChartMs =
+    candles.length > 0 ? Math.max(candles[0].openTimeMs, lookbackCutoffMs) : lookbackCutoffMs;
+  const spanDays = Math.max(1, (anchorEndMs - minChartMs) / VOLUME_BUBBLES_DAY_MS);
+  const showDateInTooltip = spanDays >= 1.5;
+
+  // Auto institutional notional floors when user leaves Min Qty & Min Notional at Auto (0)
+  const autoLiveNotionalFloor = isInrMarket ? 100_000 : 5_000;
+  const autoBarNotionalFloor = isInrMarket ? 500_000 : 25_000;
+
+  const visibleLiveTrades =
+    replayCutoffMs !== null
+      ? liveTrades.filter((item) => item.trade.timestampMs <= replayCutoffMs)
+      : liveTrades;
+
+  // 1. Live Time & Sales VWAP aggregation & large-trade gating
+  let aggregatedLive: Array<{
+    key: string;
+    side: 'BUY' | 'SELL';
+    qty: number;
+    price: number;
+    timestampMs: number;
+    source: 'LIVE_TRADE';
+  }> = [];
+
+  const effectiveAggMs =
+    aggMs > 0 ? aggMs : candles.length >= 2 && minQty === 0 && minNotional === 0 ? 15_000 : 0;
+
+  if (effectiveAggMs > 0) {
+    const buckets = new Map<
+      string,
+      { key: string; side: 'BUY' | 'SELL'; qty: number; priceSum: number; ts: number }
+    >();
+    for (const item of visibleLiveTrades) {
+      const t = item.trade;
+      if (!Number.isFinite(t.price) || !Number.isFinite(t.quantity) || t.price <= 0 || t.quantity <= 0) {
+        continue;
+      }
+      const side: 'BUY' | 'SELL' = t.aggressorSide === 'SELL' ? 'SELL' : 'BUY';
+      const bucketTs = Math.floor(t.timestampMs / effectiveAggMs) * effectiveAggMs;
+      const priceSlot =
+        t.price >= 1000
+          ? Math.round(t.price / 2) * 2
+          : t.price >= 100
+            ? Math.round(t.price * 2) / 2
+            : t.price >= 10
+              ? Math.round(t.price * 10) / 10
+              : t.price >= 1
+                ? Math.round(t.price * 100) / 100
+                : t.price >= 0.01
+                  ? Math.round(t.price * 10000) / 10000
+                  : Number(t.price.toPrecision(4));
+      const bKey = `${bucketTs}:${side}:${priceSlot}`;
+      const cur = buckets.get(bKey);
+      if (!cur) {
+        buckets.set(bKey, {
+          key: `agg:${bKey}`,
+          side,
+          qty: t.quantity,
+          priceSum: t.price * t.quantity,
+          ts: bucketTs,
+        });
+      } else {
+        cur.qty += t.quantity;
+        cur.priceSum += t.price * t.quantity;
+      }
+    }
+    for (const b of buckets.values()) {
+      aggregatedLive.push({
+        key: b.key,
+        side: b.side,
+        qty: b.qty,
+        price: b.priceSum / Math.max(1e-9, b.qty),
+        timestampMs: b.ts,
+        source: 'LIVE_TRADE',
+      });
+    }
+  } else {
+    for (const item of visibleLiveTrades) {
+      const t = item.trade;
+      aggregatedLive.push({
+        key: item.key,
+        side: t.aggressorSide === 'SELL' ? 'SELL' : 'BUY',
+        qty: t.quantity,
+        price: t.price,
+        timestampMs: t.timestampMs,
+        source: 'LIVE_TRADE',
+      });
+    }
+  }
+
+  if (minQty > 0) {
+    aggregatedLive = aggregatedLive.filter((b) => b.qty >= minQty);
+  }
+  if (minNotional > 0) {
+    aggregatedLive = aggregatedLive.filter((b) => b.qty * b.price >= minNotional);
+  }
+  if (minQty === 0 && minNotional === 0 && candles.length >= 2) {
+    if (aggregatedLive.length > 3) {
+      const qtys = aggregatedLive.map((b) => b.qty);
+      const mean = qtys.reduce((a, b) => a + b, 0) / qtys.length;
+      const variance = qtys.reduce((a, b) => a + (b - mean) ** 2, 0) / qtys.length;
+      const std = Math.sqrt(variance);
+      const autoLiveThr = Math.max(mean + 1.8 * std, 0.1);
+      aggregatedLive = aggregatedLive
+        .filter((b) => b.qty >= autoLiveThr && b.qty * b.price >= autoLiveNotionalFloor)
+        .sort((a, b) => b.qty * b.price - a.qty * a.price)
+        .slice(0, 4);
+    } else {
+      aggregatedLive = aggregatedLive.filter(
+        (b) => b.qty >= 0.05 && b.qty * b.price >= autoLiveNotionalFloor,
+      );
+    }
+  }
+
+  // 2. 30-Day Persisted Institutional Whales + Real-Time Whale Alerts
+  const persistedWhaleRaw: Array<{
+    key: string;
+    side: 'BUY' | 'SELL';
+    qty: number;
+    price: number;
+    notional: number;
+    timestampMs: number;
+    source: 'WHALE_ALERT';
+  }> = [];
+  const whaleMinuteBuckets = new Set<number>();
+
+  for (const w of persistedLargeOrders) {
+    if (w.timestampMs < minChartMs || w.timestampMs > maxChartMs) continue;
+    if (minQty > 0 && w.qty < minQty) continue;
+    const notional = w.notionalValue > 0 ? w.notionalValue : w.qty * w.price;
+    if (minNotional > 0 && notional < minNotional) continue;
+    if (minQty === 0 && minNotional === 0 && notional < autoLiveNotionalFloor) continue;
+    persistedWhaleRaw.push({
+      key: w.key,
+      side: w.side,
+      qty: w.qty,
+      price: w.price,
+      notional,
+      timestampMs: w.timestampMs,
+      source: 'WHALE_ALERT',
+    });
+  }
+
+  const maxWhaleCap = minQty > 0 || minNotional > 0 ? 180 : 90;
+  const persistedWhaleBubbles =
+    persistedWhaleRaw.length > maxWhaleCap
+      ? persistedWhaleRaw.sort((a, b) => b.notional - a.notional).slice(0, maxWhaleCap)
+      : persistedWhaleRaw;
+
+  // Deduplicate real-time whales that already appear in aggregatedLive (within 2.5s, same side, ~0.05% price)
+  if (persistedWhaleBubbles.length > 0 && aggregatedLive.length > 0) {
+    aggregatedLive = aggregatedLive.filter((live) => {
+      for (let i = 0; i < persistedWhaleBubbles.length; i++) {
+        const w = persistedWhaleBubbles[i];
+        if (
+          w.side === live.side &&
+          Math.abs(w.timestampMs - live.timestampMs) <= 2_500 &&
+          Math.abs(w.price - live.price) <= Math.max(w.price * 0.0005, 1e-6)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  for (const w of persistedWhaleBubbles) {
+    whaleMinuteBuckets.add(Math.floor(w.timestampMs / 60_000) * 60_000);
+  }
+
+  const liveMinuteBuckets = new Set<number>(whaleMinuteBuckets);
+  for (const b of aggregatedLive) {
+    liveMinuteBuckets.add(Math.floor(b.timestampMs / 60_000) * 60_000);
+  }
+
+  // 3. Full 30-Day Multi-Resolution Historical Timeline Assembly
+  const useBase1mCandles = timeframe !== '1m' && base1mCandles.length >= 20;
+  const useBase1mFp = timeframe !== '1m' && Boolean(base1mFpMap && base1mFpMap.size > 0);
+
+  const byOpenMs = new Map<number, CanonicalCandle>();
+  if (useBase1mCandles) {
+    const base1mStartMs = base1mCandles[0].openTimeMs;
+    for (const c of candles) {
+      if (c.openTimeMs >= minChartMs && c.openTimeMs < base1mStartMs && c.openTimeMs <= maxChartMs) {
+        byOpenMs.set(c.openTimeMs, c);
+      }
+    }
+    for (const c of base1mCandles) {
+      if (c.openTimeMs >= minChartMs && c.openTimeMs <= maxChartMs) {
+        byOpenMs.set(c.openTimeMs, c);
+      }
+    }
+  } else {
+    for (const c of candles) {
+      if (c.openTimeMs >= minChartMs && c.openTimeMs <= maxChartMs) {
+        byOpenMs.set(c.openTimeMs, c);
+      }
+    }
+  }
+
+  if (history30dCandles.length > 0 && candles.length >= 2) {
+    let earliestCovered = Number.POSITIVE_INFINITY;
+    for (const ts of byOpenMs.keys()) {
+      if (ts < earliestCovered) earliestCovered = ts;
+    }
+    for (const hc of history30dCandles) {
+      if (hc.openTimeMs >= minChartMs && hc.openTimeMs < earliestCovered && hc.openTimeMs <= maxChartMs) {
+        byOpenMs.set(hc.openTimeMs, hc);
+      }
+    }
+  }
+
+  const sourceCandles = Array.from(byOpenMs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+  const fpMap = useBase1mFp ? base1mFpMap : chartFpMap;
+
+  const historicalRaw: Array<{
+    key: string;
+    side: 'BUY' | 'SELL';
+    qty: number;
+    price: number;
+    timestampMs: number;
+    source: 'FOOTPRINT_CLUSTER' | 'OHLC_SPIKE';
+  }> = [];
+
+  const fpCoveredMs = new Set<number>();
+  const maxAutoFpBubbles = Math.min(90, Math.max(14, Math.round(spanDays * 2.5)));
+  const maxAutoOhlcBubbles = Math.min(90, Math.max(12, Math.round(spanDays * 2.5)));
+
+  // 4. Historical Footprint Peak Delta-Cluster Extraction
+  let footprintClusterCount = 0;
+  if (sourceCandles.length > 0 && fpMap && fpMap.size > 0) {
+    const fpSamples: Array<{ candleMs: number; price: number; side: 'BUY' | 'SELL'; mag: number }> = [];
+    for (const c of sourceCandles) {
+      const fp = fpMap.get(c.openTimeMs);
+      if (!fp || !Array.isArray(fp.levels) || fp.levels.length === 0) continue;
+      fpCoveredMs.add(c.openTimeMs);
+      const minBucket = Math.floor(c.openTimeMs / 60_000) * 60_000;
+      if (liveMinuteBuckets.has(minBucket)) continue;
+
+      let bestLvl = fp.levels[0];
+      let bestScore = bestLvl ? Math.abs(bestLvl.delta || bestLvl.totalVolume) : -1;
+      for (let i = 1; i < fp.levels.length; i += 1) {
+        const lvl = fp.levels[i];
+        if (!lvl) continue;
+        const score = Math.abs(lvl.delta || lvl.totalVolume);
+        if (score > bestScore) {
+          bestScore = score;
+          bestLvl = lvl;
+        }
+      }
+      if (!bestLvl) continue;
+      const rawPrice = Number(bestLvl.priceLevel);
+      const rawDelta = Number.isFinite(Number(bestLvl.delta)) ? Number(bestLvl.delta) : 0;
+      const rawTotal = Number(bestLvl.totalVolume);
+      const mag = rawDelta !== 0 ? Math.abs(rawDelta) : rawTotal;
+      if (!Number.isFinite(rawPrice) || rawPrice <= 0 || !Number.isFinite(mag) || mag <= 0) continue;
+      fpSamples.push({
+        candleMs: c.openTimeMs,
+        price: rawPrice,
+        side: rawDelta >= 0 ? 'BUY' : 'SELL',
+        mag,
+      });
+    }
+
+    if (fpSamples.length > 0) {
+      const mags = fpSamples.map((s) => s.mag);
+      const mean = mags.reduce((a, b) => a + b, 0) / mags.length;
+      const variance = mags.reduce((a, b) => a + (b - mean) ** 2, 0) / mags.length;
+      const autoThr = Math.max(0.05, mean + 1.85 * Math.sqrt(variance));
+      const effQtyThr = minQty > 0 ? minQty : autoThr;
+
+      const sortedFiltered = fpSamples
+        .filter((s) => {
+          if (s.mag < effQtyThr) return false;
+          const notional = s.mag * s.price;
+          if (minNotional > 0 && notional < minNotional) return false;
+          if (minQty === 0 && minNotional === 0 && notional < autoBarNotionalFloor) return false;
+          return true;
+        })
+        .sort((a, b) => b.mag - a.mag);
+      const filtered =
+        minQty > 0 || minNotional > 0 ? sortedFiltered : sortedFiltered.slice(0, maxAutoFpBubbles);
+
+      footprintClusterCount = filtered.length;
+      for (const s of filtered) {
+        historicalRaw.push({
+          key: `fp:${s.candleMs}:${s.price}:${s.side}`,
+          side: s.side,
+          qty: s.mag,
+          price: s.price,
+          timestampMs: s.candleMs,
+          source: 'FOOTPRINT_CLUSTER',
+        });
+      }
+    }
+  }
+
+  // 5. Institutional OHLCV Volume-Spike Detection (uncovered bars)
+  let ohlcSpikeCount = 0;
+  const uncoveredCandles = sourceCandles.filter(
+    (c) => !liveMinuteBuckets.has(Math.floor(c.openTimeMs / 60_000) * 60_000) && !fpCoveredMs.has(c.openTimeMs),
+  );
+  if (sourceCandles.length >= 20 && uncoveredCandles.length >= 10) {
+    const baselineVols = (
+      history30dCandles.length >= 24 && timeframe === '1h' ? history30dCandles : uncoveredCandles
+    )
+      .map((c) => Number(c.volume || 0))
+      .filter((v) => v > 0);
+
+    if (baselineVols.length >= 10) {
+      const meanVol = baselineVols.reduce((a, b) => a + b, 0) / baselineVols.length;
+      const varVol = baselineVols.reduce((a, b) => a + (b - meanVol) ** 2, 0) / baselineVols.length;
+      const p95Vol = computeBubblePercentile(baselineVols, 0.95);
+      const autoVolThr = Math.max(0.05, meanVol + 2.0 * Math.sqrt(varVol), p95Vol);
+      const effVolThr = minQty > 0 ? minQty : autoVolThr;
+
+      const sortedSpikes = uncoveredCandles
+        .filter((c) => {
+          const vol = Number(c.volume || 0);
+          if (vol < effVolThr) return false;
+          const notional = vol * c.close;
+          if (minNotional > 0 && notional < minNotional) return false;
+          if (minQty === 0 && minNotional === 0 && notional < autoBarNotionalFloor) return false;
+          return true;
+        })
+        .sort((a, b) => Number(b.volume || 0) - Number(a.volume || 0));
+
+      const spikes =
+        minQty > 0 || minNotional > 0 ? sortedSpikes : sortedSpikes.slice(0, maxAutoOhlcBubbles);
+
+      ohlcSpikeCount = spikes.length;
+      for (const c of spikes) {
+        const hasTakerSplit =
+          typeof c.buyVolume === 'number' &&
+          typeof c.sellVolume === 'number' &&
+          Number.isFinite(c.buyVolume) &&
+          Number.isFinite(c.sellVolume) &&
+          c.buyVolume + c.sellVolume > 0;
+        const isBuy = hasTakerSplit ? c.buyVolume! >= c.sellVolume! : c.close >= c.open;
+        const range = Math.max(1e-9, c.high - c.low);
+        const anchorPrice = isBuy ? c.low + range * 0.42 : c.high - range * 0.42;
+        historicalRaw.push({
+          key: `ohlc:${c.openTimeMs}:${isBuy ? 'BUY' : 'SELL'}`,
+          side: isBuy ? 'BUY' : 'SELL',
+          qty: Number(c.volume || 0),
+          price: anchorPrice,
+          timestampMs: c.openTimeMs,
+          source: 'OHLC_SPIKE',
+        });
+      }
+    }
+  }
+
+  // 6. Combine, format tooltips, and compute quantitative telemetry
+  const combinedLive = [...aggregatedLive, ...persistedWhaleBubbles];
+  const allRaw = [...combinedLive, ...historicalRaw];
+
+  const candidates: BubbleCandidate[] = [];
+  let totalBuyQty = 0;
+  let totalSellQty = 0;
+  let totalBuyNotional = 0;
+  let totalSellNotional = 0;
+  let largestBubble: BubbleCandidate | null = null;
+  let largestNotional = -1;
+
+  for (let idx = 0; idx < allRaw.length; idx += 1) {
+    const item = allRaw[idx];
+    if (
+      !item ||
+      !Number.isFinite(item.qty) ||
+      item.qty <= 0 ||
+      !Number.isFinite(item.price) ||
+      item.price <= 0
+    ) {
+      continue;
+    }
+    const notional = item.qty * item.price;
+    const timeStr = formatBubbleTimestamp(item.timestampMs, showDateInTooltip);
+    const sideLabel = item.side === 'BUY' ? '🟢 LARGE BUY' : '🔴 LARGE SELL';
+    const notionalStr = formatCompactNotional(notional, currencySymbol);
+    const qtyStr =
+      item.qty >= 1000
+        ? formatCompactBubbleValue(item.qty)
+        : item.qty >= 1
+          ? item.qty.toFixed(2)
+          : item.qty >= 0.01
+            ? item.qty.toFixed(3)
+            : item.qty.toFixed(4);
+    const tooltip = `${sideLabel} • Qty: ${qtyStr}${notionalStr ? ` (${notionalStr})` : ''} • Price: ${formatBubblePrice(item.price)} • ${timeStr}`;
+
+    const candidate: BubbleCandidate = {
+      key: item.key,
+      side: item.side,
+      qty: item.qty,
+      price: item.price,
+      timestampMs: item.timestampMs,
+      tooltip,
+      isLivePrint: idx < combinedLive.length,
+      source: item.source,
+    };
+    candidates.push(candidate);
+
+    if (item.side === 'BUY') {
+      totalBuyQty += item.qty;
+      totalBuyNotional += notional;
+    } else {
+      totalSellQty += item.qty;
+      totalSellNotional += notional;
+    }
+    if (notional > largestNotional) {
+      largestNotional = notional;
+      largestBubble = candidate;
+    }
+  }
+
+  return {
+    candidates,
+    stats: {
+      totalBubbles: candidates.length,
+      liveTradeCount: aggregatedLive.length,
+      persistedWhaleCount: persistedWhaleBubbles.length,
+      footprintClusterCount,
+      ohlcSpikeCount,
+      totalBuyQty,
+      totalSellQty,
+      netDeltaQty: totalBuyQty - totalSellQty,
+      totalBuyNotional,
+      totalSellNotional,
+      largestBubble,
+    },
+  };
+}
+
+export function resolveBubbleScreenXY(
+  controller: BubbleCoordinateProjector | null,
+  candles: readonly CanonicalCandle[],
+  plotBounds: { width: number; height: number },
+  tsMs: number,
+  price: number,
+  precomputedIntervalMs?: number,
+  cullOffscreen = false,
+): { x: number; y: number } | null {
+  const width = plotBounds.width > 0 ? plotBounds.width : 800;
+  const height = plotBounds.height > 0 ? plotBounds.height : 400;
+  let x: number | null = null;
+  let y: number | null = null;
+
+  if (controller) {
+    const intervalMs = precomputedIntervalMs ?? inferBubbleCandleIntervalMs(candles);
+    const firstOpenMs = candles.length > 0 ? candles[0].openTimeMs : Number.POSITIVE_INFINITY;
+    const lastOpenMs = candles.length > 0 ? candles[candles.length - 1].openTimeMs : Number.NEGATIVE_INFINITY;
+    const containingCandle =
+      candles.length > 0 && tsMs >= firstOpenMs && tsMs <= lastOpenMs + intervalMs * 2
+        ? findContainingCandle(candles, tsMs)
+        : null;
+
+    if (containingCandle) {
+      x = controller.timeToCoordinate(Math.floor(containingCandle.openTimeMs / 1000));
+    }
+    if (x === null || !Number.isFinite(x)) {
+      const directSec = Math.floor(tsMs / 1000);
+      x = controller.timeToCoordinate(directSec);
+    }
+
+    if ((x === null || !Number.isFinite(x)) && candles.length >= 2) {
+      return null;
+    }
+
+    if (cullOffscreen && x !== null && Number.isFinite(x) && (x < -40 || x > width + 40)) {
+      return null;
+    }
+
+    const boundedPrice =
+      containingCandle &&
+      Number.isFinite(containingCandle.low) &&
+      Number.isFinite(containingCandle.high) &&
+      containingCandle.high >= containingCandle.low
+        ? Math.max(containingCandle.low, Math.min(containingCandle.high, price))
+        : price;
+    y = controller.priceToCoordinate(boundedPrice);
+
+    if ((y === null || !Number.isFinite(y)) && candles.length >= 2) {
+      return null;
+    }
+
+    if (cullOffscreen && y !== null && Number.isFinite(y) && (y < -40 || y > height + 40)) {
+      return null;
+    }
+  }
+
+  if (x === null || !Number.isFinite(x)) {
+    x = Math.min(width - 24, Math.max(24, width * 0.65));
+  }
+  if (y === null || !Number.isFinite(y)) {
+    y = Math.min(height - 24, Math.max(24, height * 0.5));
+  }
+  return { x, y };
+}
+
+/**
+ * Position all qualifying visible bubble candidates with O(N) single-pass scaling and viewport culling.
+ */
+export function declutterAndPositionBubbles(
+  candidates: readonly BubbleCandidate[],
+  options: {
+    candles: readonly CanonicalCandle[];
+    controller: BubbleCoordinateProjector | null;
+    plotBounds: { width: number; height: number };
+    minQty: number;
+  },
+): PositionedBubble[] {
+  if (candidates.length === 0) return [];
+
+  const { candles, controller, plotBounds } = options;
+  let maxQty = 1e-9;
+  let minObservedQty = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const q = candidates[i].qty;
+    if (q > maxQty) maxQty = q;
+    if (q < minObservedQty) minObservedQty = q;
+  }
+  if (!Number.isFinite(minObservedQty)) minObservedQty = 0;
+  const qtySpan = Math.max(1e-9, maxQty - minObservedQty);
+
+  const isMultiCandleView = candles.length >= 2;
+  const cullOffscreen = isMultiCandleView && candidates.length > 40;
+  const precomputedIntervalMs = isMultiCandleView ? inferBubbleCandleIntervalMs(candles) : 60_000;
+  const ordered = isMultiCandleView
+    ? [...candidates].sort((a, b) => b.qty - a.qty)
+    : candidates;
+  const logSpan = Math.log1p(qtySpan);
+
+  const occupiedCenters: Array<{ x: number; y: number; r: number }> = [];
+  const accepted: PositionedBubble[] = [];
+
+  for (let i = 0; i < ordered.length; i += 1) {
+    const item = ordered[i];
+    const basePos = resolveBubbleScreenXY(
+      controller,
+      candles,
+      plotBounds,
+      item.timestampMs,
+      item.price,
+      precomputedIntervalMs,
+      cullOffscreen,
+    );
+    if (!basePos) {
+      continue;
+    }
+    const norm =
+      candidates.length === 1
+        ? 0.5
+        : logSpan > 1e-9
+          ? Math.log1p(Math.max(0, item.qty - minObservedQty)) / logSpan
+          : 0.5;
+    const radius = Math.round(10 + norm * 5);
+
+    let drawX = basePos.x;
+    let drawY = basePos.y;
+
+    let nudgeIdx = 0;
+    const maxNudgeX = isMultiCandleView ? 7 : 12;
+    const maxNudgeY = isMultiCandleView ? 6 : 10;
+    const overlapThresholdFactor = isMultiCandleView ? 0.55 : 0.95;
+    for (let j = Math.max(0, occupiedCenters.length - 24); j < occupiedCenters.length; j += 1) {
+      const prev = occupiedCenters[j];
+      const dist = Math.hypot(drawX - prev.x, drawY - prev.y);
+      const minDist = (radius + prev.r) * overlapThresholdFactor;
+      if (dist < minDist) {
+        nudgeIdx += 1;
+        const angle = nudgeIdx * 2.1;
+        drawX = basePos.x + Math.cos(angle) * Math.min(maxNudgeX, minDist * 0.55);
+        drawY = basePos.y + Math.sin(angle) * Math.min(maxNudgeY, minDist * 0.45);
+      }
+    }
+    occupiedCenters.push({ x: drawX, y: drawY, r: radius });
+
+    accepted.push({
+      key: item.key,
+      side: item.side,
+      qty: item.qty,
+      price: item.price,
+      timestampMs: item.timestampMs,
+      x: drawX,
+      y: drawY,
+      radius,
+      label: item.label ?? formatCompactBubbleValue(item.qty),
+      tooltip: item.tooltip,
+      isLivePrint: Boolean(item.isLivePrint),
+    });
+  }
+
+  return accepted;
+}

@@ -182,6 +182,7 @@ export interface DrawingStyleSettings {
   targetFillOpacity?: number;
   stopFillColor?: string;
   stopFillOpacity?: number;
+  infoOpacity?: number;
   fibLevels?: FibLevelConfig[];
   fibShowLevels?: boolean;
   fibShowPrice?: boolean;
@@ -303,6 +304,7 @@ export function getDefaultDrawingStyleForTool(tool: DrawingToolType): Required<
     | 'targetFillOpacity'
     | 'stopFillColor'
     | 'stopFillOpacity'
+    | 'infoOpacity'
     | 'fibLevels'
     | 'fibShowLevels'
     | 'fibShowPrice'
@@ -363,7 +365,11 @@ export function getDefaultDrawingStyleForTool(tool: DrawingToolType): Required<
     arrowStart: false,
     arrowEnd: tool === 'path',
     showPriceLabel: tool === 'hline' || tool === 'hray' || tool === 'vline',
-    showStats: tool === 'measure' || tool === 'dateRange',
+    showStats:
+      tool === 'measure' ||
+      tool === 'dateRange' ||
+      tool === 'longPosition' ||
+      tool === 'shortPosition',
     accountSize: 1000,
     riskValue: 0.25,
     feesPct: 0,
@@ -372,6 +378,7 @@ export function getDefaultDrawingStyleForTool(tool: DrawingToolType): Required<
     targetFillOpacity: 0.28,
     stopFillColor: '#F23645',
     stopFillOpacity: 0.28,
+    infoOpacity: 0.92,
     fibLevels: cloneDefaultFibLevels(),
     fibShowLevels: true,
     fibShowPrice: true,
@@ -468,6 +475,7 @@ export const DRAWING_TOOLS_META: ReadonlyArray<{
   { id: 'fibRetracement', label: 'Fibonacci Retracement', group: 'annotate', pointsRequired: 2, description: 'Measure key Fibonacci retracement and extension levels with customizable ratios' },
   { id: 'frvp', label: 'Fixed Range Volume Profile', group: 'annotate', pointsRequired: 2, description: 'Analyze traded order flow volume profile over fixed bar range' },
   { id: 'avp', label: 'Anchored Volume Profile', group: 'annotate', pointsRequired: 1, description: 'Analyze traded volume profile anchored from a specific bar to the latest bar' },
+  { id: 'avwap', label: 'Anchored VWAP', group: 'annotate', pointsRequired: 1, description: 'Volume-weighted average price anchored to a bar with optional ±σ bands' },
   { id: 'adp', label: 'Anchored Delta Profile', group: 'annotate', pointsRequired: 1, description: 'Analyze net delta order flow profile anchored from a specific bar to the latest bar' },
   { id: 'frdp', label: 'Fixed Range Delta Profile', group: 'annotate', pointsRequired: 2, description: 'Analyze net delta order flow profile over a fixed bar range' },
 ] as const;
@@ -481,13 +489,23 @@ export function snapPriceToNearestOhlc(
   if (!Number.isFinite(rawPrice) || candles.length === 0) {
     return rawPrice;
   }
-  let nearestBar: CanonicalCandle | null = null;
-  let bestDt = Infinity;
-  for (const c of candles) {
-    const dt = Math.abs(Math.floor(c.openTimeMs / 1000) - timeSec);
-    if (dt < bestDt) {
-      bestDt = dt;
-      nearestBar = c;
+  const targetMs = timeSec * 1000;
+  // O(log N) binary search on ascending openTimeMs candles
+  let lo = 0;
+  let hi = candles.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (candles[mid].openTimeMs < targetMs) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  let nearestBar = candles[lo];
+  if (lo > 0) {
+    const prevBar = candles[lo - 1];
+    if (Math.abs(prevBar.openTimeMs - targetMs) < Math.abs(nearestBar.openTimeMs - targetMs)) {
+      nearestBar = prevBar;
     }
   }
   if (!nearestBar) return rawPrice;

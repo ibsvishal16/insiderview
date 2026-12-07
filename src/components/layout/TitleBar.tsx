@@ -609,38 +609,40 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
         <div style={{ flex: 1 }} />
       )}
 
-      <div className="titlebar-controls" data-testid="titlebar-controls">
-        <button
-          type="button"
-          className="win-btn win-btn-minimize"
-          data-testid="win-minimize-btn"
-          onClick={handleMinimize}
-          aria-label="Minimize window"
-          title="Minimize"
-        >
-          <Minus size={13} />
-        </button>
-        <button
-          type="button"
-          className="win-btn win-btn-maximize"
-          data-testid="win-maximize-btn"
-          onClick={handleToggleMaximize}
-          aria-label="Maximize / Fullscreen"
-          title="Maximize / Fullscreen"
-        >
-          <Square size={11} />
-        </button>
-        <button
-          type="button"
-          className="win-btn win-btn-close close"
-          data-testid="win-close-btn"
-          onClick={handleClose}
-          aria-label="Close window"
-          title="Close"
-        >
-          <X size={13} />
-        </button>
-      </div>
+      {typeof window !== 'undefined' && Boolean(window.insiderview) && (
+        <div className="titlebar-controls" data-testid="titlebar-controls">
+          <button
+            type="button"
+            className="win-btn win-btn-minimize"
+            data-testid="win-minimize-btn"
+            onClick={handleMinimize}
+            aria-label="Minimize window"
+            title="Minimize"
+          >
+            <Minus size={13} />
+          </button>
+          <button
+            type="button"
+            className="win-btn win-btn-maximize"
+            data-testid="win-maximize-btn"
+            onClick={handleToggleMaximize}
+            aria-label="Maximize / Fullscreen"
+            title="Maximize / Fullscreen"
+          >
+            <Square size={11} />
+          </button>
+          <button
+            type="button"
+            className="win-btn win-btn-close close"
+            data-testid="win-close-btn"
+            onClick={handleClose}
+            aria-label="Close window"
+            title="Close"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
     </header>
   );
 };

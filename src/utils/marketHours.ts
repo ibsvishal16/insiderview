@@ -26,25 +26,34 @@ export function isMarketSessionOpen({
   const idUpper = instrumentId.trim().toUpperCase();
   const catUpper = assetCategory.trim().toUpperCase();
 
+  const bareSym = (idUpper.split(':').pop() || symUpper).trim();
+  const isCrypto247Symbol =
+    bareSym === 'BTCUSD' ||
+    bareSym === 'ETHUSD' ||
+    bareSym === 'SOLUSD' ||
+    bareSym === 'XRPUSD' ||
+    bareSym === 'BNBUSD' ||
+    bareSym === 'LTCUSD' ||
+    bareSym === 'DOGEUSD' ||
+    bareSym === 'ADAUSD';
+
   const isExplicitForexOrCfd =
-    provUpper.includes('EXNESS') ||
-    idUpper.startsWith('EXNESS:') ||
-    idUpper.startsWith('EXNESS_API:') ||
-    catUpper === 'FOREX' ||
-    catUpper === 'CFD';
+    !isCrypto247Symbol &&
+    (provUpper.includes('EXNESS') ||
+      idUpper.startsWith('EXNESS:') ||
+      idUpper.startsWith('EXNESS_API:') ||
+      catUpper === 'FOREX' ||
+      catUpper === 'CFD');
 
   const isCrypto =
-    !isExplicitForexOrCfd &&
-    (catUpper === 'CRYPTO' ||
-      catUpper === 'CRYPTO_OPTIONS' ||
-      provUpper.includes('COINDCX') ||
-      provUpper.includes('BINANCE') ||
-      provUpper.includes('DERIBIT') ||
-      provUpper.includes('DELTA') ||
-      idUpper.startsWith('COINDCX:') ||
-      idUpper.startsWith('BINANCE:') ||
-      idUpper.startsWith('DERIBIT:') ||
-      idUpper.startsWith('DELTA:'));
+    isCrypto247Symbol ||
+    (!isExplicitForexOrCfd &&
+      (catUpper === 'CRYPTO' ||
+        catUpper === 'CRYPTO_OPTIONS' ||
+        provUpper.includes('BINANCE') ||
+        provUpper.includes('DERIBIT') ||
+        idUpper.startsWith('BINANCE:') ||
+        idUpper.startsWith('DERIBIT:')));
 
   if (isCrypto) {
     return true;

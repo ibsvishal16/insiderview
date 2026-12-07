@@ -38,7 +38,7 @@ const SAMPLE_INSTRUMENTS: Instrument[] = [
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     pipSize: 0.01,
     pricePrecision: 2,
     isActive: true,
@@ -51,7 +51,7 @@ const SAMPLE_INSTRUMENTS: Instrument[] = [
     assetCategory: 'CRYPTO',
     baseCurrency: 'ETH',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     pipSize: 0.01,
     pricePrecision: 2,
     isActive: true,
@@ -124,9 +124,9 @@ describe('Insiderview Desktop Phase 1 UI Shell', () => {
     expect(screen.getByTestId('header-search-result-crypto-btcusdt')).toBeInTheDocument();
     expect(screen.queryByTestId('header-search-result-fx-eurusd')).not.toBeInTheDocument();
 
-    // Filter by CoinDCX provider + search by text
+    // Filter by Binance provider + search by text
     fireEvent.click(screen.getByTestId('category-tab-all'));
-    fireEvent.click(screen.getByTestId('exchange-pill-coindcx'));
+    fireEvent.click(screen.getByTestId('exchange-pill-binance'));
     const searchInput = screen.getByTestId('header-symbol-search-input');
     fireEvent.change(searchInput, { target: { value: 'Ethereum' } });
     expect(screen.getByTestId('header-discovery-count')).toHaveTextContent('1 / 4');

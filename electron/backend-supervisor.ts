@@ -1,12 +1,111 @@
-import { spawn, ChildProcess, execFileSync } from 'node:child_process';
+import { spawn, ChildProcess, execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
 import fs from 'node:fs';
 import { app, safeStorage } from 'electron';
 import { logDesktopEvent } from './logger';
+import {
+  LargeOrderEvent,
+  LargeOrderQueryFilter,
+  StorageEngine,
+  StoredCandle,
+  TimeSalesTick,
+} from './storage';
+import {
+  BinanceRestAdapter,
+  CoinDcxRestAdapter,
+  ExnessRestAdapter,
+  FyersRestAdapter,
+  LiveEventBatcher,
+  LiveQuotesService,
+  MarketFeedManager,
+  NseScannerService,
+  OptionChainService,
+  computeNextFyersTokenExpiryIso,
+  normalizeFyersAppId,
+} from './feeds';
+import { OrderflowEngine } from './orderflow';
 
 export type BackendConnectionState = 'STARTING' | 'CONNECTED' | 'DISCONNECTED' | 'ERROR';
+
+export interface V2EndpointsInfo {
+  enabled: boolean;
+  apiBaseUrl: string | null;
+}
+
+function parseBoolEnvFlag(raw: string | undefined): boolean | null {
+  if (raw === undefined) return null;
+  const clean = raw.trim().replace(/^["']|["']$/g, '').toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(clean)) return true;
+  if (['0', 'false', 'no', 'off'].includes(clean)) return false;
+  return null;
+}
+
+export function readRootDotEnvMap(projectRoot: string): Record<string, string> {
+  const envPath = path.join(projectRoot, '.env');
+  const parsed: Record<string, string> = {};
+  try {
+    if (fs.existsSync(envPath)) {
+      const content = fs.readFileSync(envPath, 'utf8');
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eqIdx = trimmed.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const key = trimmed.slice(0, eqIdx).trim();
+        const val = trimmed.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
+        parsed[key] = val;
+      }
+    }
+  } catch {
+    // Ignore unreadable .env file safely
+  }
+  return parsed;
+}
+
+/**
+ * Resolve writable SQLite path for platform_v2:
+ * - In packaged builds (installed under read-only Program Files), always use Electron userData/AppData.
+ * - In local workspace mode, allow explicit override or default to workspace platform_v2/data/platform_v2.db.
+ */
+export function resolveV2DatabasePath(
+  projectRoot: string,
+  isPackaged = app.isPackaged,
+  userDataDir?: string,
+): string {
+  const explicit = process.env.PLATFORM_V2_DB_PATH?.trim();
+  if (explicit) return explicit;
+  if (isPackaged) {
+    const baseDir = userDataDir || app.getPath('userData');
+    return path.join(baseDir, 'platform_v2', 'platform_v2.db');
+  }
+  return path.join(projectRoot, 'platform_v2', 'data', 'platform_v2.db');
+}
+
+/**
+ * Resolve USE_PLATFORM_V2 explicitly from process.env or root `.env` file,
+ * defaulting to `true` when unset so Electron Main & Vite stay synchronized.
+ */
+export function resolveUsePlatformV2FromEnv(projectRoot: string): boolean {
+  const fromProc =
+    parseBoolEnvFlag(process.env.USE_PLATFORM_V2) ??
+    parseBoolEnvFlag(process.env.VITE_USE_PLATFORM_V2);
+  if (fromProc !== null) {
+    return fromProc;
+  }
+
+  const parsed = readRootDotEnvMap(projectRoot);
+  const fromFile =
+    parseBoolEnvFlag(parsed.USE_PLATFORM_V2) ??
+    parseBoolEnvFlag(parsed.VITE_USE_PLATFORM_V2);
+  if (fromFile !== null) {
+    return fromFile;
+  }
+
+  return true;
+}
 
 export interface BackendHealthStatus {
   state: BackendConnectionState;
@@ -19,6 +118,11 @@ export interface BackendHealthStatus {
     foreignKeys: boolean;
     schemaVersion: string;
     instrumentCount: number;
+    totalSizeBytes?: number;
+    sqliteSizeBytes?: number;
+    duckdbSizeBytes?: number;
+    parquetSizeBytes?: number;
+    parquetFilesCount?: number;
   } | null;
   lastCheckedAt: string;
   errorMessage: string | null;
@@ -41,15 +145,28 @@ export class BackendSupervisor {
   private activeUserSessionToken: string | null = null;
   private lastHealth: BackendHealthStatus['database'] = null;
   private lastUptime: number | null = null;
+  private cachedExnessCreds: { apiKey: string; apiSecret: string; accountId?: string | null } | null | undefined = undefined;
+  private cachedFyersCreds: { secretKey: string; pin: string; totpKey: string; accessToken: string } | null | undefined = undefined;
   private lastError: string | null = null;
   private isShuttingDown = false;
   private startPromise: Promise<BackendHealthStatus> | null = null;
   private stopPromise: Promise<void> | null = null;
   private lastStderrTail = '';
   private consecutiveHealthFailures = 0;
-  private localWs: WebSocket | null = null;
-  private localWsReconnectTimer: NodeJS.Timeout | null = null;
+  private healthMonitorTimer: NodeJS.Timeout | null = null;
+  private unexpectedRestartTimer: NodeJS.Timeout | null = null;
+  private unexpectedRestartAttempts = 0;
+  private readonly rendererLeaseOwners: Set<string> = new Set();
   private readonly projectRoot: string;
+  private readonly usePlatformV2: boolean;
+  private storage: StorageEngine | null = null;
+  private liveBatcher: LiveEventBatcher | null = null;
+  private feedManager: MarketFeedManager | null = null;
+  private orderflowEngine: OrderflowEngine | null = null;
+  private optionChainService: OptionChainService | null = null;
+  private liveQuotesService: LiveQuotesService | null = null;
+  private nseScannerService: NseScannerService | null = null;
+  private startedAtMs: number | null = null;
   private exnessSyncState: 'IDLE' | 'PENDING' | 'SUCCESS' | 'FAILED' = 'IDLE';
   private exnessSyncPromise: Promise<void> | null = null;
   private exnessSyncRetryCount = 0;
@@ -79,17 +196,46 @@ export class BackendSupervisor {
     }) => void,
   ) {
     this.projectRoot = projectRoot;
+    this.usePlatformV2 = resolveUsePlatformV2FromEnv(projectRoot);
     this.sessionToken = crypto.randomBytes(32).toString('hex');
     this.onStateChange = onStateChange;
     this.onStreamEvent = onStreamEvent;
   }
 
+  public isPlatformV2Enabled(): boolean {
+    return this.usePlatformV2;
+  }
+
+  public getV2Endpoints(): V2EndpointsInfo {
+    const canServe = this.usePlatformV2 && this.port !== null && !this.isShuttingDown;
+    return {
+      enabled: this.usePlatformV2,
+      apiBaseUrl: canServe ? `http://127.0.0.1:${this.port}` : null,
+    };
+  }
+
   public getStatus(): BackendHealthStatus {
+    if (!this.port && this.startedAtMs !== null && this.state === 'CONNECTED') {
+      this.lastUptime = Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000));
+    }
+    let dbStatus = this.lastHealth;
+    if (dbStatus && this.storage?.isStarted()) {
+      const sizes = this.storage.getDatabaseSizeSummary(5_000);
+      dbStatus = {
+        ...dbStatus,
+        totalSizeBytes: sizes.totalBytes,
+        sqliteSizeBytes: sizes.sqliteBytes,
+        duckdbSizeBytes: sizes.duckdbBytes,
+        parquetSizeBytes: sizes.parquetBytes,
+        parquetFilesCount: sizes.parquetFilesCount,
+      };
+      this.lastHealth = dbStatus;
+    }
     return {
       state: this.state,
       port: this.port,
       uptimeSeconds: this.lastUptime,
-      database: this.lastHealth,
+      database: dbStatus,
       lastCheckedAt: new Date().toISOString(),
       errorMessage: this.lastError,
     };
@@ -131,6 +277,13 @@ export class BackendSupervisor {
     // In development / workspace mode, always prefer the active virtualenv python
     // so code changes and hot updates are loaded immediately without needing a rebuild.
     if (!app.isPackaged && fs.existsSync(venvPython)) {
+      if (!this.port || this.usePlatformV2) {
+        return {
+          executable: venvPython,
+          cwd: this.projectRoot,
+          argsPrefix: ['-m', 'platform_v2.server'],
+        };
+      }
       return {
         executable: venvPython,
         cwd: backendDir,
@@ -138,10 +291,16 @@ export class BackendSupervisor {
       };
     }
 
-    const packagedCandidates = [
-      process.resourcesPath ? path.join(process.resourcesPath, 'backend', exeName) : '',
-      path.join(this.projectRoot, 'backend', 'dist', 'insiderview-backend', exeName),
-    ].filter(Boolean);
+    const v2ExeName = process.platform === 'win32' ? 'insiderview-v2-backend.exe' : 'insiderview-v2-backend';
+    const packagedCandidates = this.usePlatformV2
+      ? [
+          process.resourcesPath ? path.join(process.resourcesPath, 'platform_v2', v2ExeName) : '',
+          path.join(this.projectRoot, 'platform_v2', 'dist', 'insiderview-v2-backend', v2ExeName),
+        ].filter(Boolean)
+      : [
+          process.resourcesPath ? path.join(process.resourcesPath, 'backend', exeName) : '',
+          path.join(this.projectRoot, 'backend', 'dist', 'insiderview-backend', exeName),
+        ].filter(Boolean);
 
     for (const candidate of packagedCandidates) {
       if (fs.existsSync(candidate)) {
@@ -154,6 +313,15 @@ export class BackendSupervisor {
     }
 
     if (fs.existsSync(venvPython)) {
+      if (!this.port || this.usePlatformV2) {
+        return {
+          executable: venvPython,
+          cwd: fs.existsSync(path.join(this.projectRoot, 'platform_v2'))
+            ? this.projectRoot
+            : process.resourcesPath || this.projectRoot,
+          argsPrefix: ['-m', 'platform_v2.server'],
+        };
+      }
       return {
         executable: venvPython,
         cwd: backendDir,
@@ -213,130 +381,217 @@ export class BackendSupervisor {
     return this.startPromise;
   }
 
+  private resolveStorageDir(): string {
+    try {
+      if (app && typeof app.isPackaged === 'boolean' && app.isPackaged) {
+        return path.join(app.getPath('userData'), 'storage');
+      }
+    } catch {
+      // Fallback in Vitest / Node environments without Electron app
+    }
+    return path.join(this.projectRoot, 'data', 'storage');
+  }
+
+  public getStorageEngine(): StorageEngine | null {
+    return this.storage;
+  }
+
+  public getFeedManager(): MarketFeedManager | null {
+    return this.feedManager;
+  }
+
+  public getOrderflowEngine(): OrderflowEngine | null {
+    return this.orderflowEngine;
+  }
+
   private async performStart(): Promise<BackendHealthStatus> {
     this.isShuttingDown = false;
     this.lastStderrTail = '';
     this.consecutiveHealthFailures = 0;
-    this.setState('STARTING');
+    this.port = null;
+    this.startedAtMs = Date.now();
 
-    try {
-      this.port = await this.allocateFreePort();
-      if (this.isShuttingDown) {
-        this.setState('DISCONNECTED', null);
-        return this.getStatus();
-      }
-      const { executable, cwd, argsPrefix } = this.resolvePythonExecutable();
-      if (this.isShuttingDown) {
-        this.setState('DISCONNECTED', null);
-        return this.getStatus();
-      }
-
-      const args = [
-        ...argsPrefix,
-        '--host',
-        '127.0.0.1',
-        '--port',
-        String(this.port),
-        '--parent-pid',
-        String(process.pid),
-      ];
-
-      logDesktopEvent('backend_spawn_initiated', 'Spawning Python 3.12 FastAPI sidecar', 'INFO', {
-        executable,
-        port: this.port,
-        parentPid: process.pid,
-      });
-
-      const childEnv: Record<string, string | undefined> = {};
-      const inheritedRuntimeKeys = [
-        'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA',
-        'PROGRAMDATA', 'USERPROFILE', 'HOME', 'OS', 'PROCESSOR_ARCHITECTURE',
-        'NUMBER_OF_PROCESSORS',
-      ];
-      for (const key of inheritedRuntimeKeys) {
-        if (process.env[key] !== undefined) childEnv[key] = process.env[key];
-      }
-      Object.assign(childEnv, {
-        INSIDERVIEW_SESSION_TOKEN: this.sessionToken,
-        INSIDERVIEW_AUTO_DISCOVER: process.env.INSIDERVIEW_AUTO_DISCOVER === '0' ? '0' : '1',
-        INSIDERVIEW_CANDLE_RETENTION_DAYS: process.env.INSIDERVIEW_CANDLE_RETENTION_DAYS,
-        PYTHONUNBUFFERED: '1',
-      });
-
-      // SEC-01 Remediation: Credentials and provider endpoints MUST originate strictly from
-      // trusted environment configuration or the user's encrypted local database.
-      // Under NO circumstances should hardcoded vendor credentials or private API keys be used as fallbacks.
-      if (process.env.INSIDERVIEW_EXNESS_ENABLED !== undefined) {
-        childEnv.INSIDERVIEW_EXNESS_ENABLED = process.env.INSIDERVIEW_EXNESS_ENABLED;
-      }
-      if (process.env.INSIDERVIEW_EXNESS_ACCOUNT_ID) {
-        childEnv.INSIDERVIEW_EXNESS_ACCOUNT_ID = process.env.INSIDERVIEW_EXNESS_ACCOUNT_ID;
-      }
-      if (process.env.INSIDERVIEW_EXNESS_API_KEY) {
-        childEnv.INSIDERVIEW_EXNESS_API_KEY = process.env.INSIDERVIEW_EXNESS_API_KEY;
-      }
-      if (process.env.INSIDERVIEW_EXNESS_API_SECRET) {
-        childEnv.INSIDERVIEW_EXNESS_API_SECRET = process.env.INSIDERVIEW_EXNESS_API_SECRET;
-      }
-      if (process.env.INSIDERVIEW_EXNESS_REST_BASE_URL) {
-        childEnv.INSIDERVIEW_EXNESS_REST_BASE_URL = process.env.INSIDERVIEW_EXNESS_REST_BASE_URL;
-      }
-      if (process.env.INSIDERVIEW_EXNESS_WS_URL) {
-        childEnv.INSIDERVIEW_EXNESS_WS_URL = process.env.INSIDERVIEW_EXNESS_WS_URL;
-      }
-
-      this.child = spawn(executable, args, {
-        cwd,
-        env: childEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-      this.attachChildPipeDrains(this.child);
-
-      this.child.on('exit', (code, signal) => {
-        logDesktopEvent('backend_process_exited', 'Python backend process exited', this.isShuttingDown ? 'INFO' : 'ERROR', {
-          code,
-          signal,
-          expectedShutdown: this.isShuttingDown,
-        });
-        this.child = null;
-        if (!this.isShuttingDown) {
-          this.setState('DISCONNECTED', `Backend process exited unexpectedly (code=${code})`);
-        }
-      });
-
-      this.child.on('error', (err) => {
-        logDesktopEvent('backend_process_error', `Backend child process error: ${err.message}`, 'ERROR');
-        this.setState('ERROR', err.message);
-      });
-
-      await this.waitForHealthy(75000);
-      if (this.isShuttingDown) {
-        this.setState('DISCONNECTED', null);
-        return this.getStatus();
-      }
-      this.connectLocalWebSocket();
-      return this.getStatus();
-    } catch (err) {
-      if (this.child && this.child.exitCode === null) {
-        try {
-          await this.performStop();
-        } catch {
-          // Ignore secondary cleanup error during startup failure
-        }
-      }
-      this.child = null;
-      this.port = null;
-      if (this.isShuttingDown) {
-        this.setState('DISCONNECTED', null);
-        return this.getStatus();
-      }
-      const baseMsg = err instanceof Error ? err.message : String(err);
-      const message = this.lastStderrTail ? `${baseMsg} (${this.lastStderrTail})` : baseMsg;
-      logDesktopEvent('backend_startup_failed', `Failed to start backend: ${message}`, 'ERROR');
-      this.setState('ERROR', message);
-      throw err;
+    if (!this.storage) {
+      this.storage = new StorageEngine({ baseDir: this.resolveStorageDir() });
     }
+    await this.storage.start();
+    if (this.liveBatcher) {
+      this.liveBatcher.stop();
+    }
+    this.liveBatcher = new LiveEventBatcher({
+      sink: (evt) => {
+        this.onStreamEvent?.(evt);
+      },
+      flushIntervalMs: 33,
+      maxTradesPerFlush: 40,
+    });
+    this.feedManager = new MarketFeedManager({
+      storage: this.storage,
+      liveBatcher: this.liveBatcher,
+      adapters: [
+        new BinanceRestAdapter(),
+        new CoinDcxRestAdapter(),
+        new ExnessRestAdapter({
+          getCredentials: () => {
+            const creds = this.readExnessSecureCredentials();
+            const saved = this.storage?.isStarted()
+              ? (this.storage.appStore.getSetting('provider_exness_config').value as Record<string, unknown> | null)
+              : null;
+            const restBaseUrl =
+              typeof saved?.restBaseUrl === 'string' && saved.restBaseUrl.trim()
+                ? saved.restBaseUrl.trim()
+                : undefined;
+            if (!restBaseUrl || !creds?.apiKey || !creds?.apiSecret) {
+              return null;
+            }
+            return {
+              restBaseUrl,
+              apiKey: creds.apiKey,
+              apiSecret: creds.apiSecret,
+              accountId: creds.accountId ?? undefined,
+              symbolSuffix: typeof saved?.symbolSuffix === 'string' ? saved.symbolSuffix : '',
+            };
+          },
+        }),
+        new FyersRestAdapter({
+          getCredentials: () => {
+            const creds = this.readFyersSecureCredentials();
+            const saved = this.storage?.isStarted()
+              ? (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null)
+              : null;
+            const appId = normalizeFyersAppId(typeof saved?.appId === 'string' ? saved.appId : '');
+            if (!appId) return null;
+            const accessToken = creds?.accessToken?.trim() ?? '';
+            const hasTotp = Boolean(saved?.fyersId && creds?.secretKey && creds?.pin && creds?.totpKey);
+            if (!accessToken && !hasTotp) return null;
+            return {
+              appId,
+              accessToken: accessToken || undefined,
+              fyersId: typeof saved?.fyersId === 'string' ? saved.fyersId.trim() : undefined,
+              secretKey: creds?.secretKey || undefined,
+              pin: creds?.pin || undefined,
+              totpKey: creds?.totpKey || undefined,
+              redirectUri: typeof saved?.redirectUri === 'string' ? saved.redirectUri.trim() : undefined,
+            };
+          },
+          onTokenRefreshed: (newToken, expiresAtIso) => {
+            const existing = this.readFyersSecureCredentials();
+            if (safeStorage.isEncryptionAvailable()) {
+              this.saveFyersSecureCredentials({
+                secretKey: existing?.secretKey ?? '',
+                pin: existing?.pin ?? '',
+                totpKey: existing?.totpKey ?? '',
+                accessToken: newToken,
+              });
+            }
+            if (this.storage?.isStarted()) {
+              const prev =
+                (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null) ?? {};
+              this.storage.appStore.saveSetting(
+                'provider_fyers_config',
+                { ...prev, tokenExpiresAt: expiresAtIso, lastError: null },
+                'providers',
+              );
+            }
+          },
+        }),
+      ],
+    });
+    this.feedManager.start();
+    // Non-blocking startup FYERS token refresh if TOTP credentials exist and token is missing or expired
+    void (async () => {
+      try {
+        await this.ensureTeamSeedApplied();
+        const creds = this.readFyersSecureCredentials();
+        const saved = this.storage?.isStarted()
+          ? (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null)
+          : null;
+        const appId = normalizeFyersAppId(typeof saved?.appId === 'string' ? saved.appId : '');
+        const fyersId = typeof saved?.fyersId === 'string' ? saved.fyersId.trim() : '';
+        const expMs = typeof saved?.tokenExpiresAt === 'string' ? Date.parse(saved.tokenExpiresAt) : Number.NaN;
+        const tokenExpired = !creds?.accessToken || (Number.isFinite(expMs) && Date.now() >= expMs - 60_000);
+        if (appId && fyersId && creds?.secretKey && creds?.pin && creds?.totpKey && tokenExpired) {
+          const fyersAdapter = this.feedManager?.getFyersAdapter();
+          if (fyersAdapter) {
+            const res = await fyersAdapter.generateAccessTokenWithTotp({
+              appId,
+              secretKey: creds.secretKey,
+              fyersId,
+              pin: creds.pin,
+              totpKey: creds.totpKey,
+              redirectUri: typeof saved?.redirectUri === 'string' ? saved.redirectUri : undefined,
+            });
+            if (res.success && res.accessToken && safeStorage.isEncryptionAvailable()) {
+              this.saveFyersSecureCredentials({ ...creds, accessToken: res.accessToken });
+              if (this.storage?.isStarted()) {
+                this.storage.appStore.saveSetting(
+                  'provider_fyers_config',
+                  { ...(saved || {}), appId, tokenExpiresAt: computeNextFyersTokenExpiryIso(), lastError: null },
+                  'providers',
+                );
+              }
+              logDesktopEvent('fyers_startup_totp_refreshed', 'Auto-refreshed FYERS v3 daily token on startup', 'INFO');
+            }
+          }
+        }
+      } catch {
+        // Non-fatal background startup refresh
+      }
+    })();
+    this.orderflowEngine = new OrderflowEngine(this.storage, {
+      fetchSubCandles: async (req) => {
+        if (!this.feedManager) return [];
+        const res = await this.feedManager.getCandles({
+          instrumentId: req.instrumentId,
+          symbol: req.symbol,
+          timeframe: req.timeframe,
+          limit: req.limit,
+          startTimeMs: req.startTimeMs,
+          endTimeMs: req.endTimeMs,
+          autoBackfill: true,
+        });
+        return res.candles;
+      },
+    });
+
+    const sqStats = this.storage.appStore.stats();
+    const sizeSummary = this.storage.getDatabaseSizeSummary(0);
+    this.lastHealth = {
+      connected: sqStats.connected,
+      path: sqStats.path,
+      journalMode: sqStats.journalMode,
+      foreignKeys: sqStats.foreignKeys,
+      schemaVersion: '1',
+      instrumentCount: sqStats.instrumentCount,
+      totalSizeBytes: sizeSummary.totalBytes,
+      sqliteSizeBytes: sizeSummary.sqliteBytes,
+      duckdbSizeBytes: sizeSummary.duckdbBytes,
+      parquetSizeBytes: sizeSummary.parquetBytes,
+      parquetFilesCount: sizeSummary.parquetFilesCount,
+    };
+    this.lastUptime = 0;
+
+    this.setState('CONNECTED', null);
+    logDesktopEvent(
+      'storage_engine_started',
+      'Started Insiderview Desktop with 3-tier local storage + HTTP REST MarketFeedManager',
+      'INFO',
+      { storageDir: this.storage.baseDir, instrumentCount: sqStats.instrumentCount },
+    );
+
+    // Non-blocking background catalog refresh from Binance Spot + Futures REST exchangeInfo
+    void this.feedManager
+      .refreshInstruments()
+      .then((res) => {
+        if (this.lastHealth && res.count > 0) {
+          this.lastHealth = { ...this.lastHealth, instrumentCount: res.count };
+        }
+      })
+      .catch(() => {
+        // Offline startup remains fully operational with seeded SQLite catalog
+      });
+
+    return this.getStatus();
   }
 
   private async waitForHealthy(timeoutMs: number): Promise<void> {
@@ -362,6 +617,29 @@ export class BackendSupervisor {
     if (this.isShuttingDown) {
       return this.getStatus();
     }
+    if (!this.port && this.storage?.isStarted()) {
+      const sqStats = this.storage.appStore.stats();
+      const sizeSummary = this.storage.getDatabaseSizeSummary(2_000);
+      this.consecutiveHealthFailures = 0;
+      this.lastUptime = this.startedAtMs
+        ? Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000))
+        : 0;
+      this.lastHealth = {
+        connected: sqStats.connected,
+        path: sqStats.path,
+        journalMode: sqStats.journalMode,
+        foreignKeys: sqStats.foreignKeys,
+        schemaVersion: '1',
+        instrumentCount: sqStats.instrumentCount,
+        totalSizeBytes: sizeSummary.totalBytes,
+        sqliteSizeBytes: sizeSummary.sqliteBytes,
+        duckdbSizeBytes: sizeSummary.duckdbBytes,
+        parquetSizeBytes: sizeSummary.parquetBytes,
+        parquetFilesCount: sizeSummary.parquetFilesCount,
+      };
+      this.setState('CONNECTED', null);
+      return this.getStatus();
+    }
     if (!this.port || !this.child || this.child.exitCode !== null) {
       if (!suppressAutoRecover && this.state !== 'STARTING') {
         try {
@@ -375,6 +653,37 @@ export class BackendSupervisor {
     }
 
     try {
+      if (!this.port || this.usePlatformV2) {
+        const resp = await this.fetchWithTimeout(`http://127.0.0.1:${this.port}/api/v2/health`, {
+          method: 'GET',
+        });
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status} on /api/v2/health`);
+        }
+        const v2Health = (await resp.json()) as {
+          status: string;
+          database_path?: string;
+          active_subscriptions?: number;
+        };
+        if (v2Health.status !== 'ok') {
+          throw new Error(`platform_v2 health status is ${v2Health.status}`);
+        }
+        this.consecutiveHealthFailures = 0;
+        this.lastUptime = this.startedAtMs
+          ? Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000))
+          : 0;
+        this.lastHealth = {
+          connected: true,
+          path: v2Health.database_path ?? 'platform_v2/data/platform_v2.db',
+          journalMode: 'wal',
+          foreignKeys: true,
+          schemaVersion: 'v2',
+          instrumentCount: Number(v2Health.active_subscriptions ?? 0),
+        };
+        this.setState('CONNECTED', null);
+        return this.getStatus();
+      }
+
       const data = await this.authenticatedGet<{
         status: string;
         uptimeSeconds: number;
@@ -388,9 +697,6 @@ export class BackendSupervisor {
         this.exnessSyncState === 'IDLE' ||
         (this.exnessSyncState === 'FAILED' && this.exnessSyncRetryCount < this.maxExnessSyncRetries);
       this.setState('CONNECTED', null);
-      if (!this.localWs || this.localWs.readyState !== WebSocket.OPEN) {
-        this.connectLocalWebSocket();
-      }
       if (shouldSyncExness) {
         this.syncExnessSecureCredentials().catch(() => {});
       }
@@ -450,6 +756,84 @@ export class BackendSupervisor {
       lastDiscoveredAt: string | null;
     }>;
   }> {
+    if (!this.port) {
+      if (this.feedManager) {
+        const res = this.feedManager.listInstruments(params);
+        return {
+          count: res.count,
+          instruments: res.instruments as Array<{
+            id: string;
+            symbol: string;
+            displayName: string;
+            assetCategory: 'FOREX' | 'CRYPTO';
+            baseCurrency: string;
+            quoteCurrency: string;
+            dataProvider: string;
+            productType: 'SPOT' | 'FUTURES' | 'FOREX';
+            providerSymbol: string;
+            providerPair: string;
+            marginCurrency: string | null;
+            pipSize: number;
+            pricePrecision: number;
+            quantityPrecision: number;
+            isActive: boolean;
+            feedStatus: string;
+            lastDiscoveredAt: string | null;
+          }>,
+        };
+      }
+      return { count: 0, instruments: [] };
+    }
+    if (this.usePlatformV2 && this.port) {
+      const resp = await this.fetchWithTimeout(`http://127.0.0.1:${this.port}/api/v2/instruments`, {
+        method: 'GET',
+      });
+      if (!resp.ok) {
+        return { count: 0, instruments: [] };
+      }
+      const data = (await resp.json()) as {
+        count: number;
+        instruments: Array<{
+          canonical_instrument_id: string;
+          exchange: string;
+          broker: string;
+          symbol: string;
+          name: string;
+          is_active: boolean;
+          metadata?: {
+            asset_class?: string;
+            base_currency?: string;
+            quote_currency?: string;
+            pip_size?: number;
+            price_precision?: number;
+          };
+        }>;
+      };
+      const mapped = (data.instruments ?? []).map((item) => {
+        const ac = item.metadata?.asset_class === 'CRYPTO' ? 'CRYPTO' : 'FOREX';
+        return {
+          id: item.canonical_instrument_id,
+          symbol: item.symbol,
+          displayName: item.name || item.canonical_instrument_id,
+          assetCategory: ac as 'FOREX' | 'CRYPTO',
+          baseCurrency: item.metadata?.base_currency ?? item.symbol,
+          quoteCurrency: item.metadata?.quote_currency ?? 'USD',
+          dataProvider: item.broker,
+          productType: (ac === 'FOREX' ? 'FOREX' : 'SPOT') as 'SPOT' | 'FUTURES' | 'FOREX',
+          providerSymbol: item.symbol,
+          providerPair: item.canonical_instrument_id,
+          marginCurrency: null,
+          pipSize: item.metadata?.pip_size ?? 0.0001,
+          pricePrecision: item.metadata?.price_precision ?? 5,
+          quantityPrecision: 2,
+          isActive: item.is_active,
+          feedStatus: 'LIVE',
+          lastDiscoveredAt: null,
+        };
+      });
+      return { count: mapped.length, instruments: mapped };
+    }
+
     const query = new URLSearchParams();
     if (params?.category && params.category !== 'ALL') {
       if (params.category === 'SPOT' || params.category === 'FUTURES') {
@@ -474,7 +858,14 @@ export class BackendSupervisor {
 
   public async refreshInstruments(): Promise<Record<string, unknown>> {
     if (!this.port) {
-      throw new Error('Backend port is not initialized');
+      if (this.feedManager) {
+        const res = await this.feedManager.refreshInstruments();
+        if (this.lastHealth) {
+          this.lastHealth = { ...this.lastHealth, instrumentCount: res.count };
+        }
+        return res;
+      }
+      return { refreshed: false, count: 0, providers: [] };
     }
     const endpointPath = '/api/v1/instruments/refresh';
     const url = `http://127.0.0.1:${this.port}${endpointPath}`;
@@ -494,6 +885,27 @@ export class BackendSupervisor {
   }
 
   public async getProvidersStatus(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const exnessConfigured = Boolean(this.readExnessSecureCredentials()?.apiKey);
+      const fyersCreds = this.readFyersSecureCredentials();
+      const fyersConfigured = Boolean(fyersCreds?.secretKey || fyersCreds?.accessToken);
+      if (this.feedManager) {
+        return this.feedManager.getProvidersStatus({
+          vaults: {
+            exness: { configured: exnessConfigured },
+            fyers: { configured: fyersConfigured },
+          },
+        });
+      }
+      return {
+        mode: 'local_standalone',
+        providers: [],
+        vaults: {
+          exness: { configured: exnessConfigured },
+          fyers: { configured: fyersConfigured },
+        },
+      };
+    }
     return this.authenticatedGet('/api/v1/providers/status');
   }
 
@@ -596,6 +1008,11 @@ export class BackendSupervisor {
 
       // Atomic rename to final path
       fs.renameSync(tmpPath, filePath);
+      this.cachedExnessCreds = {
+        apiKey: creds.apiKey.trim(),
+        apiSecret: creds.apiSecret.trim(),
+        accountId: creds.accountId?.trim() || null,
+      };
       return { success: true };
     } catch {
       try {
@@ -622,6 +1039,9 @@ export class BackendSupervisor {
     apiSecret: string;
     accountId?: string | null;
   } | null {
+    if (this.cachedExnessCreds !== undefined) {
+      return this.cachedExnessCreds;
+    }
     let filePath: string;
     try {
       filePath = this.getExnessCredentialFilePath();
@@ -631,6 +1051,7 @@ export class BackendSupervisor {
 
     try {
       if (!fs.existsSync(filePath)) {
+        this.cachedExnessCreds = null;
         return null;
       }
       if (!safeStorage.isEncryptionAvailable()) {
@@ -644,8 +1065,7 @@ export class BackendSupervisor {
       const buf = fs.readFileSync(filePath);
       const decrypted = safeStorage.decryptString(buf).trim();
       if (!decrypted) {
-        logDesktopEvent('exness_decrypt_empty', 'Decrypted credential buffer is empty; purging file', 'WARN');
-        this.clearExnessSecureCredentials();
+        logDesktopEvent('exness_decrypt_empty', 'Decrypted credential buffer is empty', 'WARN');
         return null;
       }
 
@@ -653,14 +1073,12 @@ export class BackendSupervisor {
       try {
         parsed = JSON.parse(decrypted);
       } catch {
-        logDesktopEvent('exness_decrypt_invalid_json', 'Decrypted payload is not valid JSON; purging corrupted file', 'WARN');
-        this.clearExnessSecureCredentials();
+        logDesktopEvent('exness_decrypt_invalid_json', 'Decrypted payload is not valid JSON', 'WARN');
         return null;
       }
 
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        logDesktopEvent('exness_decrypt_invalid_structure', 'Decrypted JSON is not an object; purging corrupted file', 'WARN');
-        this.clearExnessSecureCredentials();
+        logDesktopEvent('exness_decrypt_invalid_structure', 'Decrypted JSON is not an object', 'WARN');
         return null;
       }
 
@@ -671,28 +1089,29 @@ export class BackendSupervisor {
         typeof rec.apiSecret !== 'string' ||
         !rec.apiSecret.trim()
       ) {
-        logDesktopEvent('exness_decrypt_missing_keys', 'Decrypted credentials lack valid apiKey or apiSecret; purging', 'WARN');
-        this.clearExnessSecureCredentials();
+        logDesktopEvent('exness_decrypt_missing_keys', 'Decrypted credentials lack valid apiKey or apiSecret', 'WARN');
         return null;
       }
 
-      return {
+      this.cachedExnessCreds = {
         apiKey: rec.apiKey.trim(),
         apiSecret: rec.apiSecret.trim(),
         accountId: typeof rec.accountId === 'string' && rec.accountId.trim() ? rec.accountId.trim() : null,
       };
-    } catch (err) {
+      return this.cachedExnessCreds;
+    } catch {
+      // Do NOT delete the DPAPI file on transient Windows file locks / AV scans
       logDesktopEvent(
         'exness_decrypt_corrupted',
-        'Failed to decrypt stored Exness credentials; purging corrupted file',
+        'Failed to read/decrypt stored Exness credentials (preserving file on disk)',
         'WARN',
       );
-      this.clearExnessSecureCredentials();
       return null;
     }
   }
 
   public clearExnessSecureCredentials(): { success: boolean; error?: string } {
+    this.cachedExnessCreds = null;
     let filePath: string;
     try {
       filePath = this.getExnessCredentialFilePath();
@@ -715,7 +1134,48 @@ export class BackendSupervisor {
     return this.exnessSyncState;
   }
 
+  private buildLocalExnessConfigView(): Record<string, unknown> {
+    const creds = this.readExnessSecureCredentials();
+    const saved = this.storage?.isStarted()
+      ? (this.storage.appStore.getSetting('provider_exness_config').value as Record<string, unknown> | null)
+      : null;
+    const maskSecret = (val?: string | null) => {
+      const s = (val ?? '').trim();
+      if (!s) return '';
+      return s.length > 6 ? `****${s.slice(-4)}` : '****';
+    };
+    const hasApiKey = Boolean(creds?.apiKey);
+    const hasApiSecret = Boolean(creds?.apiSecret);
+    const isAuthenticated = hasApiKey && hasApiSecret;
+    const isEnabled = Boolean(saved?.enabled ?? isAuthenticated);
+    const hasCustomGateway = typeof saved?.restBaseUrl === 'string' && saved.restBaseUrl.trim().length > 0;
+    return {
+      enabled: isEnabled,
+      configured: isAuthenticated,
+      environment: saved?.environment === 'demo' ? 'demo' : 'real',
+      accountId: typeof saved?.accountId === 'string' && saved.accountId.trim() ? saved.accountId.trim() : (creds?.accountId ?? ''),
+      hasApiKey,
+      maskedApiKey: maskSecret(creds?.apiKey),
+      hasApiSecret,
+      maskedApiSecret: maskSecret(creds?.apiSecret),
+      restBaseUrl: typeof saved?.restBaseUrl === 'string' ? saved.restBaseUrl : '',
+      wsUrl: typeof saved?.wsUrl === 'string' ? saved.wsUrl : '',
+      symbolSuffix: typeof saved?.symbolSuffix === 'string' ? saved.symbolSuffix : '',
+      isReady: isEnabled && (isAuthenticated || hasCustomGateway),
+      status: {
+        auth: {
+          state: isAuthenticated ? 'AUTHENTICATED' : isEnabled ? 'PUBLIC_REST' : 'DISCONNECTED',
+        },
+        transport: 'HTTP_REST',
+        instruments: 31,
+      },
+    };
+  }
+
   public async getExnessConfig(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return this.buildLocalExnessConfigView();
+    }
     return this.authenticatedGet('/api/v1/providers/exness/config');
   }
 
@@ -739,41 +1199,52 @@ export class BackendSupervisor {
           ? payload.account_id.trim()
           : undefined;
 
-    const hasNewKey = rawApiKey && !rawApiKey.startsWith('****');
-    const hasNewSecret = rawApiSecret && !rawApiSecret.startsWith('****');
+    const hasNewKey = Boolean(rawApiKey && !rawApiKey.startsWith('*'));
+    const hasNewSecret = Boolean(rawApiSecret && !rawApiSecret.startsWith('*'));
+    const existing = this.readExnessSecureCredentials();
+    const accountIdChanged = rawAccountId !== undefined && rawAccountId !== (existing?.accountId ?? '');
 
-    if (hasNewKey || hasNewSecret) {
+    if (hasNewKey || hasNewSecret || (accountIdChanged && existing?.apiKey && existing?.apiSecret)) {
       if (!safeStorage.isEncryptionAvailable()) {
         logDesktopEvent(
           'exness_save_failed_closed',
           'Attempted to save Exness credentials while safeStorage encryption is unavailable',
           'WARN',
         );
-        return {
-          success: false,
-          error: 'DPAPI encryption is unavailable on this system. Persistent Exness credentials cannot be saved.',
-        };
+        throw new Error('DPAPI encryption is unavailable on this system. Persistent Exness credentials cannot be saved.');
       }
 
-      const existing = this.readExnessSecureCredentials();
       const credsToPersist = {
-        accountId: rawAccountId || existing?.accountId,
-        apiKey: hasNewKey ? rawApiKey : existing?.apiKey,
-        apiSecret: hasNewSecret ? rawApiSecret : existing?.apiSecret,
+        accountId: rawAccountId !== undefined ? rawAccountId : existing?.accountId,
+        apiKey: hasNewKey ? rawApiKey! : existing?.apiKey,
+        apiSecret: hasNewSecret ? rawApiSecret! : existing?.apiSecret,
       };
 
       if (credsToPersist.apiKey && credsToPersist.apiSecret) {
         const saveRes = this.saveExnessSecureCredentials(credsToPersist);
         if (!saveRes.success) {
-          return {
-            success: false,
-            error: saveRes.error || 'Failed to securely store Exness credentials.',
-          };
+          throw new Error(saveRes.error || 'Failed to securely store Exness credentials.');
         }
       }
     }
 
-    const configResult = await this.authenticatedPost<Record<string, unknown>>('/api/v1/providers/exness/config', payload);
+    const sanitizedPayload = { ...payload };
+    for (const key of ['apiKey', 'api_key', 'apiSecret', 'api_secret']) {
+      delete sanitizedPayload[key];
+    }
+
+    if (!this.port) {
+      if (this.storage?.isStarted()) {
+        const prev =
+          (this.storage.appStore.getSetting('provider_exness_config').value as Record<string, unknown> | null) ?? {};
+        this.storage.appStore.saveSetting('provider_exness_config', { ...prev, ...sanitizedPayload, enabled: true }, 'providers');
+      }
+      this.exnessSyncState = 'SUCCESS';
+      this.exnessSyncRetryCount = 0;
+      return this.buildLocalExnessConfigView();
+    }
+
+    const configResult = await this.authenticatedPost<Record<string, unknown>>('/api/v1/providers/exness/config', sanitizedPayload);
 
     // SEC-02A: Immediately inject active runtime credentials into backend memory
     const existingCreds = this.readExnessSecureCredentials();
@@ -797,6 +1268,46 @@ export class BackendSupervisor {
 
   public async testExnessConnection(payload?: Record<string, unknown>): Promise<Record<string, unknown>> {
     const creds = this.readExnessSecureCredentials();
+    if (!this.port) {
+      const saved = this.storage?.isStarted()
+        ? (this.storage.appStore.getSetting('provider_exness_config').value as Record<string, unknown> | null)
+        : null;
+      const pick = (candidate: unknown, fallback?: string | null) => {
+        const s = typeof candidate === 'string' ? candidate.trim() : '';
+        if (s && !s.startsWith('****')) return s;
+        return (fallback ?? '').trim();
+      };
+      const effectiveCreds = {
+        apiKey: pick(payload?.apiKey ?? payload?.api_key, creds?.apiKey),
+        apiSecret: pick(payload?.apiSecret ?? payload?.api_secret, creds?.apiSecret),
+        accountId: pick(payload?.accountId ?? payload?.account_id, creds?.accountId),
+        restBaseUrl:
+          typeof payload?.restBaseUrl === 'string'
+            ? payload.restBaseUrl.trim()
+            : typeof saved?.restBaseUrl === 'string'
+              ? saved.restBaseUrl.trim()
+              : '',
+        symbolSuffix:
+          typeof payload?.symbolSuffix === 'string'
+            ? payload.symbolSuffix.trim()
+            : typeof saved?.symbolSuffix === 'string'
+              ? saved.symbolSuffix.trim()
+              : '',
+      };
+      const exnessAdapter = this.feedManager?.getExnessAdapter();
+      if (exnessAdapter) {
+        return await exnessAdapter.testGatewayConnection(effectiveCreds);
+      }
+      const ok = Boolean(effectiveCreds.apiKey && effectiveCreds.apiSecret);
+      return {
+        success: ok,
+        state: ok ? 'AUTHENTICATED' : 'UNCONFIGURED',
+        mode: 'local_standalone',
+        message: ok
+          ? 'Exness credentials validated for local vault.'
+          : 'Enter your Exness API Key & Secret, or continue using the built-in live feed for all 31 scripts.',
+      };
+    }
     const effectivePayload: Record<string, unknown> = { ...(payload || {}) };
     if (creds?.apiKey && (!effectivePayload.apiKey || String(effectivePayload.apiKey).startsWith('****'))) {
       effectivePayload.apiKey = creds.apiKey;
@@ -825,6 +1336,18 @@ export class BackendSupervisor {
   }
 
   public async disconnectExness(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const deleteRes = this.clearExnessSecureCredentials();
+      if (!deleteRes.success) {
+        throw new Error(`Credential file cleanup failed: ${deleteRes.error}`);
+      }
+      if (this.storage?.isStarted()) {
+        this.storage.appStore.saveSetting('provider_exness_config', { enabled: false }, 'providers');
+      }
+      this.exnessSyncState = 'IDLE';
+      this.exnessSyncRetryCount = 0;
+      return this.buildLocalExnessConfigView();
+    }
     // 1. Request backend provider shutdown and runtime credential clearing first
     let backendResult: Record<string, unknown>;
     try {
@@ -1023,6 +1546,7 @@ export class BackendSupervisor {
   }
 
   private async executeExnessSync(): Promise<void> {
+    if (!this.port) return;
     // Step A: Check if secure encrypted file already exists
     const existingCreds = this.readExnessSecureCredentials();
     if (existingCreds && existingCreds.apiKey && existingCreds.apiSecret) {
@@ -1159,6 +1683,12 @@ export class BackendSupervisor {
         }
       }
       fs.renameSync(tmpPath, filePath);
+      this.cachedFyersCreds = {
+        secretKey: credentials.secretKey.trim(),
+        pin: credentials.pin.trim(),
+        totpKey: credentials.totpKey.trim(),
+        accessToken: credentials.accessToken.trim(),
+      };
       return { success: true };
     } catch {
       try { if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true }); } catch { /* Best-effort temp cleanup. */ }
@@ -1173,10 +1703,17 @@ export class BackendSupervisor {
     totpKey: string;
     accessToken: string;
   } | null {
+    if (this.cachedFyersCreds !== undefined) {
+      return this.cachedFyersCreds;
+    }
     let filePath: string;
     try { filePath = this.getFyersCredentialFilePath(); } catch { return null; }
     try {
-      if (!fs.existsSync(filePath) || !safeStorage.isEncryptionAvailable()) return null;
+      if (!fs.existsSync(filePath)) {
+        this.cachedFyersCreds = null;
+        return null;
+      }
+      if (!safeStorage.isEncryptionAvailable()) return null;
       const decrypted = safeStorage.decryptString(fs.readFileSync(filePath));
       const parsed: unknown = JSON.parse(decrypted);
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Invalid credential payload');
@@ -1187,16 +1724,18 @@ export class BackendSupervisor {
         totpKey: typeof rec.totpKey === 'string' ? rec.totpKey : '',
         accessToken: typeof rec.accessToken === 'string' ? rec.accessToken : '',
       };
-      if (!result.secretKey && !result.accessToken) throw new Error('No valid FYERS credentials');
+      if (!result.secretKey && !result.accessToken && !result.pin && !result.totpKey) return null;
+      this.cachedFyersCreds = result;
       return result;
     } catch {
-      logDesktopEvent('fyers_secure_storage_corrupt', 'Failed to decrypt stored FYERS credentials', 'WARN');
-      this.clearFyersSecureCredentials();
+      // Do NOT wipe encrypted credentials on transient Windows file lock / AV scan
+      logDesktopEvent('fyers_secure_storage_corrupt', 'Failed to read/decrypt stored FYERS credentials (preserving file)', 'WARN');
       return null;
     }
   }
 
   public clearFyersSecureCredentials(): { success: boolean; error?: string } {
+    this.cachedFyersCreds = null;
     try {
       const filePath = this.getFyersCredentialFilePath();
       if (fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
@@ -1228,6 +1767,7 @@ export class BackendSupervisor {
   }
 
   private async executeFyersSync(): Promise<void> {
+    if (!this.port) return;
     let secureCredentials = this.readFyersSecureCredentials();
     const legacy = (await this.authenticatedGet('/api/v1/providers/fyers/legacy-migration')) as Record<string, unknown>;
     if (!secureCredentials && !legacy?.has_legacy) return;
@@ -1281,7 +1821,40 @@ export class BackendSupervisor {
     await this.authenticatedPost('/api/v1/providers/fyers/runtime-credentials', secureCredentials);
   }
 
+  private buildLocalFyersConfigView(): Record<string, unknown> {
+    const creds = this.readFyersSecureCredentials();
+    const saved = this.storage?.isStarted()
+      ? (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null)
+      : null;
+    const appId = typeof saved?.appId === 'string' ? saved.appId.trim() : '';
+    const fyersId = typeof saved?.fyersId === 'string' ? saved.fyersId.trim() : '';
+    const accessToken = creds?.accessToken?.trim() ?? '';
+    const maskValue = (v: string) =>
+      v.length > 6 ? `${v.slice(0, 3)}****${v.slice(-3)}` : v ? '****' : '';
+
+    const lastErr = typeof saved?.lastError === 'string' && saved.lastError.trim() ? saved.lastError.trim() : null;
+    return {
+      enabled: Boolean(saved?.enabled ?? (appId || accessToken)),
+      configured: Boolean(appId && (creds?.secretKey || accessToken)),
+      appId,
+      appIdMasked: maskValue(appId),
+      fyersId,
+      hasSecretKey: Boolean(creds?.secretKey),
+      hasPin: Boolean(creds?.pin),
+      hasTotpKey: Boolean(creds?.totpKey),
+      hasSession: Boolean(appId && accessToken && !lastErr),
+      tokenMasked: accessToken ? maskValue(accessToken) : null,
+      tokenExpiresAt: typeof saved?.tokenExpiresAt === 'string' ? saved.tokenExpiresAt : null,
+      redirectUri: typeof saved?.redirectUri === 'string' ? saved.redirectUri : 'https://trade.fyers.in/api-login/redirect-uri/index.html',
+      lastError: lastErr,
+      hasAccessToken: Boolean(accessToken),
+    };
+  }
+
   public async getFyersConfig(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return this.buildLocalFyersConfigView();
+    }
     return this.authenticatedGet('/api/v1/providers/fyers/config');
   }
 
@@ -1339,6 +1912,99 @@ export class BackendSupervisor {
     for (const key of ['secretKey', 'secret_key', 'pin', 'totpKey', 'totp_key', 'accessToken', 'access_token']) {
       delete configPayload[key];
     }
+    if (!this.port) {
+      let lastError: string | null = null;
+      const prevSaved = this.storage?.isStarted()
+        ? ((this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null) ?? {})
+        : {};
+      const rawAppId =
+        typeof configPayload.appId === 'string' && configPayload.appId.trim() && !configPayload.appId.includes('*')
+          ? configPayload.appId.trim()
+          : typeof configPayload.app_id === 'string' && configPayload.app_id.trim() && !configPayload.app_id.includes('*')
+            ? configPayload.app_id.trim()
+            : typeof prevSaved.appId === 'string'
+              ? prevSaved.appId.trim()
+              : '';
+      const appIdVal = normalizeFyersAppId(rawAppId);
+      const fyersIdVal =
+        typeof configPayload.fyersId === 'string' && configPayload.fyersId.trim()
+          ? configPayload.fyersId.trim().toUpperCase()
+          : typeof configPayload.fyers_id === 'string' && configPayload.fyers_id.trim()
+            ? configPayload.fyers_id.trim().toUpperCase()
+            : typeof prevSaved.fyersId === 'string'
+              ? prevSaved.fyersId.trim().toUpperCase()
+              : '';
+      const redirectUriVal =
+        typeof configPayload.redirectUri === 'string' && configPayload.redirectUri.trim()
+          ? configPayload.redirectUri.trim()
+          : typeof prevSaved.redirectUri === 'string'
+            ? prevSaved.redirectUri.trim()
+            : undefined;
+      let tokenExpiresAt: string | null =
+        typeof prevSaved.tokenExpiresAt === 'string' ? prevSaved.tokenExpiresAt : null;
+
+      // Verify existing access token or generate a fresh v3 token automatically via TOTP
+      const fyersAdapter = this.feedManager?.getFyersAdapter();
+      const hasFullTotp = Boolean(
+        appIdVal && fyersIdVal && credentials.secretKey && credentials.pin && credentials.totpKey,
+      );
+      const userProvidedManualToken = Boolean(readValue('accessToken', 'access_token'));
+      if (fyersAdapter && appIdVal) {
+        let tokenValid = false;
+        if (credentials.accessToken) {
+          const check = await fyersAdapter.verifyCredentials({
+            appId: appIdVal,
+            accessToken: credentials.accessToken,
+          });
+          tokenValid = check.success;
+          if (tokenValid && userProvidedManualToken) {
+            tokenExpiresAt = computeNextFyersTokenExpiryIso();
+          } else if (!tokenValid && !hasFullTotp) {
+            lastError = check.message;
+          }
+        }
+        if (!tokenValid && hasFullTotp) {
+          const totpRes = await fyersAdapter.generateAccessTokenWithTotp({
+            appId: appIdVal,
+            secretKey: credentials.secretKey,
+            fyersId: fyersIdVal,
+            pin: credentials.pin,
+            totpKey: credentials.totpKey,
+            redirectUri: redirectUriVal,
+          });
+          if (totpRes.success && totpRes.accessToken) {
+            credentials.accessToken = totpRes.accessToken;
+            tokenExpiresAt = computeNextFyersTokenExpiryIso();
+            if (safeStorage.isEncryptionAvailable()) {
+              this.saveFyersSecureCredentials(credentials);
+            }
+            lastError = null;
+          } else {
+            lastError = totpRes.message;
+          }
+        }
+      }
+
+      if (this.storage?.isStarted()) {
+        this.storage.appStore.saveSetting(
+          'provider_fyers_config',
+          {
+            ...prevSaved,
+            ...configPayload,
+            appId: appIdVal,
+            fyersId: fyersIdVal,
+            ...(redirectUriVal ? { redirectUri: redirectUriVal } : {}),
+            tokenExpiresAt,
+            lastError,
+            enabled: true,
+          },
+          'providers',
+        );
+      }
+      this.fyersSyncState = lastError ? 'FAILED' : 'SUCCESS';
+      this.fyersSyncRetryCount = 0;
+      return this.buildLocalFyersConfigView();
+    }
     if (hasCredentialInput) {
       await this.authenticatedPost('/api/v1/providers/fyers/runtime-credentials', credentials);
       this.fyersSyncState = 'SUCCESS';
@@ -1350,6 +2016,138 @@ export class BackendSupervisor {
   }
 
   public async testFyersConnection(payload?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const creds = this.readFyersSecureCredentials();
+      const saved = this.storage?.isStarted()
+        ? (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null)
+        : null;
+      const pickStr = (payloadKeys: string[], fallback?: string | null): string => {
+        for (const k of payloadKeys) {
+          const v = payload?.[k];
+          if (typeof v === 'string' && v.trim() && !v.trim().startsWith('*')) return v.trim();
+        }
+        return (fallback ?? '').trim();
+      };
+      const appId = normalizeFyersAppId(pickStr(['appId', 'app_id'], typeof saved?.appId === 'string' ? saved.appId : ''));
+      const fyersId = pickStr(['fyersId', 'fyers_id'], typeof saved?.fyersId === 'string' ? saved.fyersId : '').toUpperCase();
+      const secretKey = pickStr(['secretKey', 'secret_key'], creds?.secretKey);
+      const pin = pickStr(['pin'], creds?.pin);
+      const totpKey = pickStr(['totpKey', 'totp_key'], creds?.totpKey);
+      const redirectUri = pickStr(['redirectUri', 'redirect_uri'], typeof saved?.redirectUri === 'string' ? saved.redirectUri : '');
+      let accessToken = pickStr(['accessToken', 'access_token'], creds?.accessToken);
+
+      const fyersAdapter = this.feedManager?.getFyersAdapter();
+      if (!fyersAdapter) {
+        return {
+          success: false,
+          authenticated: false,
+          mode: 'fyers_public_fallback',
+          message: 'FYERS market adapter is not initialized yet.',
+        };
+      }
+
+      // If no manual accessToken, generate one live via FYERS API v3 automated TOTP login
+      if (!accessToken && appId && fyersId && secretKey && pin && totpKey) {
+        const totpRes = await fyersAdapter.generateAccessTokenWithTotp({
+          appId,
+          secretKey,
+          fyersId,
+          pin,
+          totpKey,
+          redirectUri: redirectUri || undefined,
+        });
+        if (!totpRes.success || !totpRes.accessToken) {
+          return {
+            success: false,
+            authenticated: false,
+            mode: 'fyers_totp_failed',
+            message: totpRes.message,
+            error: totpRes.error,
+          };
+        }
+        accessToken = totpRes.accessToken;
+        // Persist generated token & credentials immediately so live feeds & future restarts stay connected
+        if (safeStorage.isEncryptionAvailable()) {
+          this.saveFyersSecureCredentials({
+            secretKey,
+            pin,
+            totpKey,
+            accessToken,
+          });
+        }
+        if (this.storage?.isStarted()) {
+          this.storage.appStore.saveSetting(
+            'provider_fyers_config',
+            {
+              ...(saved || {}),
+              appId,
+              fyersId,
+              ...(redirectUri ? { redirectUri } : {}),
+              tokenExpiresAt: computeNextFyersTokenExpiryIso(),
+              lastError: null,
+              enabled: true,
+            },
+            'providers',
+          );
+        }
+      }
+
+      if (appId && accessToken) {
+        const verified = await fyersAdapter.verifyCredentials({ appId, accessToken });
+        if (verified.success || !fyersId || !secretKey || !pin || !totpKey) {
+          return {
+            ...verified,
+            mode: 'fyers_rest_v3',
+          };
+        }
+        // Stored token expired — regenerate fresh token via TOTP and re-verify
+        const refreshed = await fyersAdapter.generateAccessTokenWithTotp({
+          appId,
+          secretKey,
+          fyersId,
+          pin,
+          totpKey,
+          redirectUri: redirectUri || undefined,
+        });
+        if (refreshed.success && refreshed.accessToken) {
+          accessToken = refreshed.accessToken;
+          if (safeStorage.isEncryptionAvailable()) {
+            this.saveFyersSecureCredentials({ secretKey, pin, totpKey, accessToken });
+          }
+          if (this.storage?.isStarted()) {
+            this.storage.appStore.saveSetting(
+              'provider_fyers_config',
+              {
+                ...(saved || {}),
+                appId,
+                fyersId,
+                ...(redirectUri ? { redirectUri } : {}),
+                tokenExpiresAt: computeNextFyersTokenExpiryIso(),
+                lastError: null,
+                enabled: true,
+              },
+              'providers',
+            );
+          }
+          const reVerified = await fyersAdapter.verifyCredentials({ appId, accessToken });
+          return { ...reVerified, mode: 'fyers_rest_v3' };
+        }
+        return {
+          success: false,
+          authenticated: false,
+          mode: 'fyers_totp_failed',
+          message: refreshed.message,
+          error: refreshed.error,
+        };
+      }
+      return {
+        success: false,
+        authenticated: false,
+        mode: 'fyers_public_fallback',
+        message:
+          'Enter App ID + FYERS ID + Secret Key + PIN + TOTP 2FA Key (for Auto-TOTP) OR App ID + Direct Access Token.',
+      };
+    }
     const cleanedPayload = { ...(payload || {}) };
     for (const key of ['secretKey', 'secret_key', 'pin', 'totpKey', 'totp_key', 'accessToken', 'access_token']) {
       const value = cleanedPayload[key];
@@ -1367,6 +2165,13 @@ export class BackendSupervisor {
     underlying?: string;
     limit?: number;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const fyersAdapter = this.feedManager?.getFyersAdapter();
+      if (!fyersAdapter) {
+        return { totalMatches: 0, count: 0, totalCatalog: 0, instruments: [] };
+      }
+      return await fyersAdapter.searchOptions(params);
+    }
     const query = new URLSearchParams();
     if (params?.search) {
       query.set('search', params.search);
@@ -1384,6 +2189,18 @@ export class BackendSupervisor {
   }
 
   public async disconnectFyers(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const deleted = this.clearFyersSecureCredentials();
+      if (!deleted.success) throw new Error(`Encrypted credentials could not be removed: ${deleted.error}`);
+      this.feedManager?.getFyersAdapter()?.clearRuntimeCaches();
+      this.optionChainService?.clearCache();
+      if (this.storage?.isStarted()) {
+        this.storage.appStore.saveSetting('provider_fyers_config', { enabled: false }, 'providers');
+      }
+      this.fyersSyncState = 'IDLE';
+      this.fyersSyncRetryCount = 0;
+      return this.buildLocalFyersConfigView();
+    }
     const result = await this.authenticatedPost<Record<string, unknown>>('/api/v1/providers/fyers/disconnect', {});
     const deleted = this.clearFyersSecureCredentials();
     if (!deleted.success) throw new Error(`FYERS disconnected in backend, but encrypted credentials could not be removed: ${deleted.error}`);
@@ -1435,6 +2252,81 @@ export class BackendSupervisor {
     }>;
     coverage?: Record<string, unknown>;
   }> {
+    if (!this.port || this.usePlatformV2) {
+      if (this.feedManager && this.storage?.isStarted()) {
+        const res = await this.feedManager.getCandles(params);
+        return {
+          instrumentId: res.instrumentId,
+          symbol: res.symbol,
+          timeframe: res.timeframe,
+          count: res.count,
+          candles: res.candles.map((c) => ({
+            instrumentId: c.instrumentId,
+            symbol: c.symbol,
+            provider: c.provider,
+            productType: c.productType,
+            timeframe: c.timeframe,
+            openTimeMs: c.openTimeMs,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            volume: c.volume,
+            ...(typeof c.buyVolume === 'number' ? { buyVolume: c.buyVolume } : {}),
+            ...(typeof c.sellVolume === 'number' ? { sellVolume: c.sellVolume } : {}),
+            ...(typeof c.tradeCount === 'number' ? { tradeCount: c.tradeCount } : {}),
+            isComplete: c.isComplete,
+            source: res.source,
+            ingestedAt: new Date(c.updatedAtMs).toISOString(),
+          })),
+          gaps: [],
+        };
+      }
+      if (this.storage?.isStarted()) {
+        const res = await this.storage.getCandles({
+          instrumentId: params.instrumentId || params.symbol,
+          symbol: params.symbol,
+          timeframe: params.timeframe,
+          limit: params.limit,
+          startTimeMs: params.startTimeMs,
+          endTimeMs: params.endTimeMs,
+        });
+        return {
+          instrumentId: params.instrumentId || params.symbol,
+          symbol: params.symbol,
+          timeframe: params.timeframe,
+          count: res.candles.length,
+          candles: res.candles.map((c) => ({
+            instrumentId: c.instrumentId,
+            symbol: c.symbol,
+            provider: c.provider,
+            productType: c.productType,
+            timeframe: c.timeframe,
+            openTimeMs: c.openTimeMs,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            volume: c.volume,
+            ...(typeof c.buyVolume === 'number' ? { buyVolume: c.buyVolume } : {}),
+            ...(typeof c.sellVolume === 'number' ? { sellVolume: c.sellVolume } : {}),
+            ...(typeof c.tradeCount === 'number' ? { tradeCount: c.tradeCount } : {}),
+            isComplete: c.isComplete,
+            source: res.source,
+            ingestedAt: new Date(c.updatedAtMs).toISOString(),
+          })),
+          gaps: [],
+        };
+      }
+      return {
+        instrumentId: params.instrumentId || params.symbol,
+        symbol: params.symbol,
+        timeframe: params.timeframe,
+        count: 0,
+        candles: [],
+        gaps: [],
+      };
+    }
     const query = new URLSearchParams({
       symbol: params.symbol,
       timeframe: params.timeframe,
@@ -1505,6 +2397,21 @@ export class BackendSupervisor {
     startTimeMs?: number;
     endTimeMs?: number;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.orderflowEngine && this.storage?.isStarted()) {
+        return this.orderflowEngine.computeFootprint(params);
+      }
+      return {
+        instrumentId: params.instrumentId || params.symbol,
+        symbol: params.symbol,
+        timeframe: params.timeframe,
+        count: 0,
+        candles: [],
+        clusters: [],
+        hasData: false,
+        availability: { hasCapturedFootprint: false, capturedCandleCount: 0, capturedClusterCount: 0, recordedGaps: [] },
+      };
+    }
     const query = new URLSearchParams({
       symbol: params.symbol,
       timeframe: params.timeframe,
@@ -1531,6 +2438,19 @@ export class BackendSupervisor {
     ticksPerRow?: number;
     limit?: number;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.orderflowEngine && this.storage?.isStarted()) {
+        return this.orderflowEngine.computeDeltaProfile(params);
+      }
+      return {
+        instrumentId: params.instrumentId || params.symbol,
+        symbol: params.symbol,
+        timeframe: params.timeframe,
+        count: 0,
+        rows: [],
+        hasData: false,
+      };
+    }
     const query = new URLSearchParams({
       symbol: params.symbol,
       timeframe: params.timeframe,
@@ -1559,6 +2479,21 @@ export class BackendSupervisor {
     startTimeMs?: number;
     endTimeMs?: number;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.orderflowEngine && this.storage?.isStarted()) {
+        return this.orderflowEngine.computeInnerFootprint(params);
+      }
+      return {
+        instrumentId: params.instrumentId || params.symbol,
+        symbol: params.symbol,
+        timeframe: params.timeframe,
+        count: 0,
+        bars: [],
+        candles: [],
+        hasData: false,
+        availability: { hasCapturedFootprint: false, capturedCandleCount: 0, capturedClusterCount: 0, recordedGaps: [] },
+      };
+    }
     const query = new URLSearchParams({
       symbol: params.symbol,
       timeframe: params.timeframe,
@@ -1581,6 +2516,12 @@ export class BackendSupervisor {
     symbol: string;
     timeframe: string;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.orderflowEngine && this.storage?.isStarted()) {
+        return this.orderflowEngine.getLatestFootprint(params);
+      }
+      return { instrumentId: params.instrumentId || params.symbol, symbol: params.symbol, timeframe: params.timeframe, available: false, candle: null };
+    }
     const query = new URLSearchParams({
       symbol: params.symbol,
       timeframe: params.timeframe,
@@ -1598,6 +2539,20 @@ export class BackendSupervisor {
     startTimeMs?: number;
     endTimeMs?: number;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.orderflowEngine && this.storage?.isStarted()) {
+        return this.orderflowEngine.getFootprintAvailability(params);
+      }
+      return {
+        instrumentId: params.instrumentId || params.symbol,
+        symbol: params.symbol,
+        timeframe: params.timeframe,
+        hasCapturedFootprint: false,
+        capturedCandleCount: 0,
+        capturedClusterCount: 0,
+        recordedGaps: [],
+      };
+    }
     const query = new URLSearchParams({
       symbol: params.symbol,
       timeframe: params.timeframe,
@@ -1624,6 +2579,12 @@ export class BackendSupervisor {
     startTimeMs?: number;
     endTimeMs?: number;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.orderflowEngine && this.storage?.isStarted()) {
+        return this.orderflowEngine.computeVolumeProfile(params);
+      }
+      return { instrumentId: params.instrumentId || params.symbol, symbol: params.symbol, timeframe: params.timeframe, rows: [], pocPrice: 0, vahPrice: 0, valPrice: 0, hasData: false };
+    }
     const query = new URLSearchParams({
       symbol: params.symbol,
       timeframe: params.timeframe,
@@ -1644,11 +2605,54 @@ export class BackendSupervisor {
   }
 
   public async getDiagnostics(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.storage?.isStarted()) {
+        const telemetry = await this.storage.getTelemetry();
+        return {
+          mode: 'local_3tier_storage',
+          ...telemetry,
+          liveBatcher: this.liveBatcher?.stats() ?? null,
+          feeds: this.feedManager?.getProvidersStatus() ?? null,
+        };
+      }
+      return { mode: 'standalone_frontend', count: 0, instruments: [] };
+    }
+    if (this.usePlatformV2 && this.port) {
+      const [hResp, mResp] = await Promise.all([
+        this.fetchWithTimeout(`http://127.0.0.1:${this.port}/api/v2/health`, { method: 'GET' }),
+        this.fetchWithTimeout(`http://127.0.0.1:${this.port}/api/v2/metrics`, { method: 'GET' }),
+      ]);
+      const health = hResp.ok ? await hResp.json() : {};
+      const metrics = mResp.ok ? await mResp.json() : {};
+      return { mode: 'platform_v2', health, metrics };
+    }
     return this.authenticatedGet('/api/v1/diagnostics');
   }
 
   public async getStreamStatus(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.feedManager) {
+        return this.feedManager.getStreamStatus();
+      }
+      return {
+        state: 'LOCAL_STORAGE',
+        connected: true,
+        subscriptions: this.rendererLeaseOwners.size,
+        activeViewTimeframes: {},
+        tradeStats: {},
+      };
+    }
     return this.authenticatedGet('/api/v1/stream/status');
+  }
+
+  public async getStreamLeases(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.feedManager) {
+        return this.feedManager.getStreamLeases();
+      }
+      return { leases: Array.from(this.rendererLeaseOwners).map((ownerId) => ({ ownerId })) };
+    }
+    return this.authenticatedGet('/api/v1/stream/leases');
   }
 
   public async subscribeStream(params: {
@@ -1657,7 +2661,19 @@ export class BackendSupervisor {
     timeframe: string;
     exclusiveView?: boolean;
     autoBackfill?: boolean;
+    ownerId?: string;
+    streamType?: string;
+    reason?: string;
   }): Promise<Record<string, unknown>> {
+    if (params.ownerId) {
+      this.rendererLeaseOwners.add(params.ownerId);
+    }
+    if (!this.port) {
+      if (this.feedManager) {
+        return this.feedManager.subscribe(params);
+      }
+      return { status: 'OK', mode: 'local_storage', instrumentId: params.instrumentId || params.symbol, timeframe: params.timeframe };
+    }
     const res = await this.authenticatedPost<Record<string, unknown>>('/api/v1/stream/subscribe', params);
     if (params.instrumentId?.startsWith('FYERS:') || res?.provider === 'FYERS') {
       void this.syncActiveFyersSessionToVault();
@@ -1668,8 +2684,56 @@ export class BackendSupervisor {
   public async unsubscribeStream(params: {
     instrumentId: string;
     timeframe?: string;
+    ownerId?: string;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.feedManager) {
+        return this.feedManager.unsubscribe(params);
+      }
+      return { status: 'OK', instrumentId: params.instrumentId };
+    }
     return this.authenticatedPost('/api/v1/stream/unsubscribe', params);
+  }
+
+  public async releaseOwnerLeases(params: {
+    ownerId: string;
+    instrumentId?: string;
+    timeframe?: string;
+  }): Promise<Record<string, unknown>> {
+    if (!params.instrumentId && !params.timeframe) {
+      this.rendererLeaseOwners.delete(params.ownerId);
+    }
+    if (!this.port) {
+      if (this.feedManager) {
+        return this.feedManager.releaseOwnerLeases(params);
+      }
+      return { status: 'OK', ownerId: params.ownerId };
+    }
+    return this.authenticatedPost('/api/v1/stream/release-owner', params);
+  }
+
+  public async releaseAllRendererLeases(): Promise<void> {
+    const owners = Array.from(this.rendererLeaseOwners);
+    this.rendererLeaseOwners.clear();
+    if (!this.port) {
+      this.feedManager?.releaseAllLeases();
+      return;
+    }
+    await Promise.allSettled(
+      owners.map((ownerId) =>
+        this.authenticatedPost('/api/v1/stream/release-owner', { ownerId }),
+      ),
+    );
+  }
+
+  public async handleConnectionResume(
+    reason = 'power_resume',
+  ): Promise<{ ok: boolean; polledLeases: number }> {
+    if (this.feedManager && this.storage?.isStarted()) {
+      const polledLeases = await this.feedManager.handleNetworkResume(reason);
+      return { ok: true, polledLeases };
+    }
+    return { ok: false, polledLeases: 0 };
   }
 
   public async getOrderBook(params: {
@@ -1679,6 +2743,27 @@ export class BackendSupervisor {
     aggregationStep?: number;
     forceRefresh?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.feedManager) {
+        return (await this.feedManager.getOrderBook(params)) as unknown as Record<string, unknown>;
+      }
+      return {
+        instrumentId: params.instrumentId || params.symbol,
+        symbol: params.symbol,
+        status: 'UNAVAILABLE',
+        bids: [],
+        asks: [],
+        bestBid: null,
+        bestAsk: null,
+        spread: null,
+        spreadPct: null,
+        midpoint: null,
+        totalBidQty: 0,
+        totalAskQty: 0,
+        timestampMs: Date.now(),
+        metrics: { snapshotCount: 0, updateCount: 0, gapResyncCount: 0, staleEventsCount: 0 },
+      };
+    }
     const query = new URLSearchParams({
       symbol: params.symbol,
       depth: String(params.depth ?? 50),
@@ -1697,34 +2782,27 @@ export class BackendSupervisor {
     depth?: number;
     aggregationStep?: number;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.feedManager) {
+        return (await this.feedManager.resyncOrderBook(params)) as unknown as Record<string, unknown>;
+      }
+      return {
+        status: 'UNAVAILABLE',
+        instrumentId: params.instrumentId || params.symbol,
+        symbol: params.symbol,
+        bids: [],
+        asks: [],
+        bestBid: null,
+        bestAsk: null,
+        spread: null,
+        spreadPct: null,
+        midpoint: null,
+        totalBidQty: 0,
+        totalAskQty: 0,
+        metrics: { snapshotCount: 0, updateCount: 0, gapResyncCount: 0, staleEventsCount: 0 },
+      };
+    }
     return this.authenticatedPost<Record<string, unknown>>('/api/v1/orderbook/resync', params);
-  }
-
-  public async getHeatmap(params: {
-    instrumentId?: string;
-    symbol: string;
-    startTimeMs?: number;
-    endTimeMs?: number;
-    priceStep?: number;
-    limit?: number;
-  }): Promise<Record<string, unknown>> {
-    const query = new URLSearchParams({
-      symbol: params.symbol,
-      limit: String(params.limit ?? 600),
-    });
-    if (params.instrumentId) {
-      query.set('instrumentId', params.instrumentId);
-    }
-    if (typeof params.startTimeMs === 'number' && Number.isFinite(params.startTimeMs)) {
-      query.set('startTimeMs', String(params.startTimeMs));
-    }
-    if (typeof params.endTimeMs === 'number' && Number.isFinite(params.endTimeMs)) {
-      query.set('endTimeMs', String(params.endTimeMs));
-    }
-    if (typeof params.priceStep === 'number' && Number.isFinite(params.priceStep) && params.priceStep > 0) {
-      query.set('priceStep', String(params.priceStep));
-    }
-    return this.authenticatedGet<Record<string, unknown>>(`/api/v1/heatmap?${query.toString()}`);
   }
 
   public async getTimeSales(params: {
@@ -1733,6 +2811,69 @@ export class BackendSupervisor {
     limit?: number;
     seedRecent?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.feedManager && this.storage?.isStarted()) {
+        return this.feedManager.getTimeSales(params);
+      }
+      if (this.storage?.isStarted()) {
+        const targetInstId = params.instrumentId || params.symbol;
+        const res = await this.storage.getTimeSales({
+          instrumentId: targetInstId,
+          limit: params.limit ?? 100,
+        });
+        const receiveNowMs = Date.now();
+        const inferredProvider =
+          res.ticks[0]?.provider ??
+          (targetInstId.includes(':') ? targetInstId.split(':')[0] : 'LOCAL');
+        const upperId = targetInstId.toUpperCase();
+        const inferredProductType = upperId.includes(':FUTURES:') || inferredProvider.toUpperCase().includes('FUTURES')
+          ? 'FUTURES'
+          : upperId.includes(':OPTIONS:')
+            ? 'OPTIONS'
+            : upperId.includes(':STOCK:')
+              ? 'STOCK'
+              : 'SPOT';
+        const trades = res.ticks
+          .filter((t) => t && Number.isFinite(Number(t.price)) && Number.isFinite(Number(t.qty)))
+          .map((t) => ({
+            tradeId: t.tradeId,
+            hasExplicitTradeId: true,
+            instrumentId: t.instrumentId || targetInstId,
+            symbol: t.symbol || params.symbol,
+            provider: t.provider || inferredProvider,
+            productType: inferredProductType,
+            price: Number(t.price),
+            quantity: Number(t.qty),
+            timestampMs: Number(t.timestampMs) || receiveNowMs,
+            receiveTimestampMs: receiveNowMs,
+            aggressorSide: t.side === 'BUY' || t.side === 'SELL' ? t.side : 'UNCLASSIFIED',
+            isOutOfOrder: false,
+            isDelayed: false,
+            source: res.source,
+          }));
+        return {
+          instrumentId: targetInstId,
+          symbol: params.symbol,
+          provider: inferredProvider,
+          productType: inferredProductType,
+          available: true,
+          reason: null,
+          count: trades.length,
+          source: res.source,
+          trades,
+        };
+      }
+      return {
+        instrumentId: params.instrumentId || params.symbol,
+        symbol: params.symbol,
+        provider: 'LOCAL',
+        productType: 'SPOT',
+        available: false,
+        reason: 'Storage not started',
+        count: 0,
+        trades: [],
+      };
+    }
     const query = new URLSearchParams({
       symbol: params.symbol,
       limit: String(params.limit ?? 100),
@@ -1744,12 +2885,70 @@ export class BackendSupervisor {
     return this.authenticatedGet<Record<string, unknown>>(`/api/v1/timesales?${query.toString()}`);
   }
 
+  private getOrCreateOptionChainService(): OptionChainService {
+    if (!this.optionChainService) {
+      this.optionChainService = new OptionChainService({
+        getFyersCredentials: () => {
+          const creds = this.readFyersSecureCredentials();
+          const saved = this.storage?.isStarted()
+            ? (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null)
+            : null;
+          const appId = normalizeFyersAppId(typeof saved?.appId === 'string' ? saved.appId : '');
+          const accessToken = creds?.accessToken?.trim() ?? '';
+          if (!appId || !accessToken) return null;
+          return {
+            appId,
+            accessToken,
+            fyersId: typeof saved?.fyersId === 'string' ? saved.fyersId.trim() : undefined,
+            secretKey: creds?.secretKey ?? undefined,
+          };
+        },
+      });
+    }
+    return this.optionChainService;
+  }
+
+  private getOrCreateLiveQuotesService(): LiveQuotesService {
+    if (!this.liveQuotesService) {
+      this.liveQuotesService = new LiveQuotesService({
+        getFyersCredentials: () => {
+          const creds = this.readFyersSecureCredentials();
+          const saved = this.storage?.isStarted()
+            ? (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null)
+            : null;
+          const appId = normalizeFyersAppId(typeof saved?.appId === 'string' ? saved.appId : '');
+          const accessToken = creds?.accessToken?.trim() ?? '';
+          if (!appId || !accessToken) return null;
+          return {
+            appId,
+            accessToken,
+            fyersId: typeof saved?.fyersId === 'string' ? saved.fyersId.trim() : undefined,
+            secretKey: creds?.secretKey ?? undefined,
+          };
+        },
+      });
+    }
+    return this.liveQuotesService;
+  }
+
+  public async getLiveQuotes(params?: { symbols?: string[] }): Promise<Record<string, unknown>> {
+    const quotes = await this.getOrCreateLiveQuotesService().getBatchQuotes(params?.symbols);
+    return {
+      quotes,
+      updatedAtMs: Date.now(),
+    };
+  }
+
   public async getOptionChain(params: {
     underlying?: string;
     provider?: string;
     expiry?: string;
     spot_price?: number;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const snapshot = await this.getOrCreateOptionChainService().getOptionChain(params);
+      return snapshot as unknown as Record<string, unknown>;
+    }
     const query = new URLSearchParams({
       underlying: params.underlying || 'BTC',
       provider: params.provider || 'BINANCE',
@@ -1763,10 +2962,20 @@ export class BackendSupervisor {
     return this.authenticatedGet<Record<string, unknown>>(`/api/v1/options/chain?${query.toString()}`);
   }
 
+  private getOrCreateNseScannerService(): NseScannerService {
+    if (!this.nseScannerService) {
+      this.nseScannerService = new NseScannerService();
+    }
+    return this.nseScannerService;
+  }
+
   public async getNseMovers(params: {
     universe?: string;
     limit?: number;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return await this.getOrCreateNseScannerService().getNseMovers(params);
+    }
     const query = new URLSearchParams({
       universe: params.universe || 'NIFTY',
       limit: String(params.limit ?? 10),
@@ -1779,6 +2988,24 @@ export class BackendSupervisor {
     thresholdPct?: number;
     wallFilter?: string;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return {
+        market: params.market || 'ALL',
+        thresholdPct: params.thresholdPct ?? 1.0,
+        wallFilter: params.wallFilter || 'ALL',
+        status: 'EMPTY',
+        updatedAt: new Date().toISOString(),
+        summary: {
+          totalScanned: 0,
+          callWallNearCount: 0,
+          putWallNearCount: 0,
+          gexFlipNearCount: 0,
+          gammaSqueezeCount: 0,
+        },
+        items: [],
+        walls: [],
+      };
+    }
     const query = new URLSearchParams({
       market: params.market || 'ALL',
       thresholdPct: String(params.thresholdPct ?? 1.0),
@@ -1791,6 +3018,9 @@ export class BackendSupervisor {
     days?: number;
     refresh?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return await this.getOrCreateNseScannerService().getFiiDiiFlow(params);
+    }
     const query = new URLSearchParams({
       days: String(params.days ?? 15),
       refresh: params.refresh ? 'true' : 'false',
@@ -1802,6 +3032,9 @@ export class BackendSupervisor {
     timeframe?: string;
     refresh?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return await this.getOrCreateNseScannerService().getSectorRotation(params);
+    }
     const query = new URLSearchParams({
       timeframe: (params.timeframe || '1D').toUpperCase(),
       refresh: params.refresh ? 'true' : 'false',
@@ -1815,6 +3048,26 @@ export class BackendSupervisor {
     scope?: string;
     refresh?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return {
+        horizon: (params.horizon || '1D').toUpperCase(),
+        bucketFilter: (params.bucketFilter || 'ALL').toUpperCase(),
+        scope: (params.scope || 'ALL').toUpperCase(),
+        tradeDate: null,
+        baseDate: null,
+        summary: {
+          totalCount: 0,
+          longBuildupCount: 0,
+          shortCoveringCount: 0,
+          shortBuildupCount: 0,
+          longUnwindingCount: 0,
+        },
+        items: [],
+        dataProvenance: 'UNAVAILABLE',
+        updatedAtMs: Date.now(),
+        statusReason: 'NSE EOD F&O Bhavcopy archive is required for multi-day F&O buildup analysis.',
+      };
+    }
     const query = new URLSearchParams({
       horizon: (params.horizon || '1D').toUpperCase(),
       bucketFilter: (params.bucketFilter || 'ALL').toUpperCase(),
@@ -1831,6 +3084,28 @@ export class BackendSupervisor {
     signalFilter?: string;
     refresh?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return {
+        universe: (params.universe || 'FO').toUpperCase(),
+        minDelivPct: params.minDelivPct ?? 50,
+        minVolRatio: params.minVolRatio ?? 1.0,
+        signalFilter: (params.signalFilter || 'ALL').toUpperCase(),
+        tradeDate: null,
+        baselineDays: 0,
+        summary: {
+          scannedCount: 0,
+          matchedCount: 0,
+          strongAccumulationCount: 0,
+          highDeliveryCount: 0,
+          distributionCount: 0,
+          avgDelivPct: 0,
+        },
+        items: [],
+        dataProvenance: 'UNAVAILABLE',
+        updatedAtMs: Date.now(),
+        statusReason: 'NSE EOD Deliverable Quantity CSV archive is required for delivery accumulation analysis.',
+      };
+    }
     const query = new URLSearchParams({
       universe: (params.universe || 'FO').toUpperCase(),
       minDelivPct: String(params.minDelivPct ?? 50),
@@ -1846,6 +3121,9 @@ export class BackendSupervisor {
     sortBy?: string;
     refresh?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return await this.getOrCreateNseScannerService().getFoBanMwplScan(params);
+    }
     const query = new URLSearchParams({
       viewFilter: (params.viewFilter || 'ALL_WATCHLIST').toUpperCase(),
       sortBy: (params.sortBy || 'MWPL_PCT').toUpperCase(),
@@ -1860,6 +3138,9 @@ export class BackendSupervisor {
     categoryFilter?: string;
     refresh?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return await this.getOrCreateNseScannerService().getEventCalendar(params);
+    }
     const query = new URLSearchParams({
       windowDays: String(params.windowDays ?? 30),
       universe: (params.universe || 'ALL').toUpperCase(),
@@ -1874,6 +3155,9 @@ export class BackendSupervisor {
     signalFilter?: string;
     refresh?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      return await this.getOrCreateNseScannerService().getOrderflowScan(params);
+    }
     const query = new URLSearchParams({
       market: String(params.market || 'CRYPTO').toUpperCase() === 'NSE' ? 'NSE' : 'CRYPTO',
       signalFilter: (params.signalFilter || 'ALL').toUpperCase(),
@@ -1883,101 +3167,363 @@ export class BackendSupervisor {
   }
 
   public async listPythonScripts(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const saved = this.storage?.isStarted()
+        ? (this.storage.appStore.getSetting('saved_python_scripts').value as { items?: unknown[] } | null)
+        : null;
+      const scripts = Array.isArray(saved?.items) ? saved.items : [];
+      return { ok: true, templates: [], scripts, count: scripts.length };
+    }
     return this.authenticatedGet<Record<string, unknown>>('/api/v1/scripts');
   }
 
   public async savePythonScript(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      if (this.storage?.isStarted()) {
+        const saved = this.storage.appStore.getSetting('saved_python_scripts').value as { items?: Array<Record<string, unknown>> } | null;
+        const current = Array.isArray(saved?.items) ? saved.items.slice() : [];
+        const id = typeof payload.id === 'string' && payload.id ? payload.id : `script-${Date.now()}`;
+        const entry = { ...payload, id, updatedAt: new Date().toISOString() };
+        const idx = current.findIndex((s) => s.id === id);
+        if (idx >= 0) current[idx] = entry;
+        else current.push(entry);
+        this.storage.appStore.saveSetting('saved_python_scripts', { items: current }, 'scripts');
+        return { ok: true, status: 'OK', script: entry, scripts: current };
+      }
+      return { ok: true, status: 'OK', script: payload, scripts: [] };
+    }
     return this.authenticatedPost<Record<string, unknown>>('/api/v1/scripts', payload);
   }
 
   public async deletePythonScript(scriptId: string): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      let current: Array<Record<string, unknown>> = [];
+      if (this.storage?.isStarted()) {
+        const saved = this.storage.appStore.getSetting('saved_python_scripts').value as { items?: Array<Record<string, unknown>> } | null;
+        current = (Array.isArray(saved?.items) ? saved.items : []).filter(
+          (s) => s.id !== scriptId,
+        );
+        this.storage.appStore.saveSetting('saved_python_scripts', { items: current }, 'scripts');
+      }
+      return { ok: true, status: 'OK', deletedId: scriptId, deleted: scriptId, scripts: current };
+    }
     return this.authenticatedDelete<Record<string, unknown>>(`/api/v1/scripts/${encodeURIComponent(scriptId)}`);
   }
 
   public async runPythonScript(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const candles = Array.isArray(payload.candles) ? payload.candles : [];
+      return {
+        ok: false,
+        status: 'UNAVAILABLE',
+        output: '',
+        error: 'Python runtime sidecar is disabled in zero-server local mode.',
+        symbol: typeof payload.symbol === 'string' ? payload.symbol : 'BTCUSDT',
+        timeframe: typeof payload.timeframe === 'string' ? payload.timeframe : '1h',
+        candleCount: candles.length,
+        plots: [],
+        markers: [],
+        logs: [],
+        backtest: null,
+      };
+    }
     return this.authenticatedPost<Record<string, unknown>>('/api/v1/scripts/run', payload);
   }
 
+  private maskSecretKey(raw: string): string {
+    const clean = raw.trim();
+    if (!clean) return '';
+    if (clean.length <= 8) return '****';
+    return `${clean.slice(0, 4)}...${clean.slice(-4)}`;
+  }
+
   public async getAiConfig(): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const supportedModels = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
+      const cfg = this.storage?.isStarted()
+        ? (this.storage.appStore.getSetting('ai_config').value as Record<string, unknown> | null)
+        : null;
+      const rawKey = typeof cfg?.apiKey === 'string' ? cfg.apiKey.trim() : '';
+      const hasApiKey = Boolean(rawKey);
+      const model =
+        typeof cfg?.model === 'string' && cfg.model.trim() ? cfg.model.trim() : 'gemini-2.5-flash';
+      const defaultMode =
+        cfg?.defaultMode === 'api' && hasApiKey ? 'api' : 'normal';
+      return {
+        ok: true,
+        provider: hasApiKey ? 'GEMINI_API' : 'LOCAL',
+        configured: hasApiKey,
+        hasApiKey,
+        maskedKey: hasApiKey ? this.maskSecretKey(rawKey) : '',
+        model,
+        defaultMode,
+        supportedModels,
+      };
+    }
     return this.authenticatedGet<Record<string, unknown>>('/api/v1/ai/config');
   }
 
   public async saveAiConfig(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const supportedModels = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
+      const prev = this.storage?.isStarted()
+        ? ((this.storage.appStore.getSetting('ai_config').value as Record<string, unknown> | null) ?? {})
+        : {};
+      const clearApiKey = Boolean(payload.clearApiKey);
+      const incomingKey = typeof payload.apiKey === 'string' ? payload.apiKey.trim() : '';
+      const nextKey = clearApiKey
+        ? ''
+        : incomingKey || (typeof prev.apiKey === 'string' ? prev.apiKey.trim() : '');
+      const nextModel =
+        typeof payload.model === 'string' && payload.model.trim()
+          ? payload.model.trim()
+          : typeof prev.model === 'string' && prev.model.trim()
+            ? prev.model.trim()
+            : 'gemini-2.5-flash';
+      const hasApiKey = Boolean(nextKey);
+      const nextDefaultMode =
+        !clearApiKey && payload.defaultMode === 'api' && hasApiKey ? 'api' : 'normal';
+
+      const stored = {
+        apiKey: nextKey,
+        model: nextModel,
+        defaultMode: nextDefaultMode,
+      };
+      if (this.storage?.isStarted()) {
+        this.storage.appStore.saveSetting('ai_config', stored, 'ai');
+      }
+      return {
+        ok: true,
+        status: 'OK',
+        hasApiKey,
+        maskedKey: hasApiKey ? this.maskSecretKey(nextKey) : '',
+        model: nextModel,
+        defaultMode: nextDefaultMode,
+        supportedModels,
+      };
+    }
     return this.authenticatedPost<Record<string, unknown>>('/api/v1/ai/config', payload);
   }
 
   public async sendAiChat(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.port) {
+      const message = typeof payload.message === 'string' ? payload.message.trim() : '';
+      const requestedMode = typeof payload.mode === 'string' ? payload.mode : 'normal';
+      const savedCfg = this.storage?.isStarted()
+        ? (this.storage.appStore.getSetting('ai_config').value as Record<string, unknown> | null)
+        : null;
+      const savedKey = typeof savedCfg?.apiKey === 'string' ? savedCfg.apiKey.trim() : '';
+      const overrideKey = typeof payload.apiKey === 'string' ? payload.apiKey.trim() : '';
+      const apiKey = overrideKey || savedKey;
+      const model =
+        typeof payload.model === 'string' && payload.model.trim()
+          ? payload.model.trim()
+          : typeof savedCfg?.model === 'string' && savedCfg.model.trim()
+            ? savedCfg.model.trim()
+            : 'gemini-2.5-flash';
+      const chartCtx =
+        payload.chartContext && typeof payload.chartContext === 'object'
+          ? (payload.chartContext as Record<string, unknown>)
+          : {};
+
+      // Direct pure-TS Gemini REST API call when user selects API mode with a valid API key
+      if ((requestedMode === 'api' || requestedMode === 'auto') && apiKey) {
+        try {
+          const systemPrompt = [
+            'You are Insiderview Gemini AI Assistant inside Insiderview Desktop (trading, orderflow, options & journal terminal).',
+            `Active Chart: Symbol=${String(chartCtx.symbol ?? 'BTCUSDT')}, Timeframe=${String(chartCtx.timeframe ?? '15m')}, ChartType=${String(chartCtx.chartType ?? 'candlestick')}, Candles=${String(chartCtx.candleCount ?? 0)}.`,
+            'Answer concisely in the user language (Hinglish/English). If asked for indicator/strategy code, wrap clean Python in ```python ... ```.',
+          ].join(' ');
+          const historyRaw = Array.isArray(payload.history) ? payload.history : [];
+          const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [];
+          for (const h of historyRaw.slice(-6)) {
+            if (h && typeof h === 'object') {
+              const role = (h as { role?: string }).role === 'assistant' ? 'model' : 'user';
+              const txt = String((h as { text?: string }).text ?? '').trim();
+              if (txt) contents.push({ role, parts: [{ text: txt }] });
+            }
+          }
+          contents.push({ role: 'user', parts: [{ text: `${systemPrompt}\n\n${message}` }] });
+
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+          const resp = await this.fetchWithTimeout(
+            url,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ contents }),
+            },
+            25_000,
+          );
+          if (resp.ok) {
+            const json = (await resp.json()) as {
+              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            };
+            const text =
+              json.candidates?.[0]?.content?.parts
+                ?.map((p) => p.text ?? '')
+                .join('\n')
+                .trim() || 'No response generated by Gemini API.';
+            const codeMatch = /```(?:python)?\s*([\s\S]*?)```/i.exec(text);
+            const suggestedCode = codeMatch ? codeMatch[1].trim() : null;
+            const suggestedMode =
+              suggestedCode && suggestedCode.includes('backtest(') ? 'backtest' : 'indicator';
+            return {
+              ok: true,
+              reply: text,
+              modeUsed: 'api',
+              suggestedCode,
+              suggestedMode,
+            };
+          }
+          const errBody = await resp.text().catch(() => '');
+          return {
+            ok: false,
+            reply: `Gemini API HTTP ${resp.status}. Please check your API key or model in API Settings.`,
+            modeUsed: 'api',
+            suggestedCode: null,
+            suggestedMode: 'indicator',
+            error: errBody.slice(0, 240) || `HTTP ${resp.status}`,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            reply: 'Unable to reach Gemini API right now. You can switch to Normal (No Key) mode or retry.',
+            modeUsed: 'api',
+            suggestedCode: null,
+            suggestedMode: 'indicator',
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+
+      // Built-in Offline Normal Mode Assistant (zero API key, zero Python sidecar required)
+      const lower = message.toLowerCase();
+      if (lower.includes('delta') && lower.includes('code')) {
+        return {
+          ok: true,
+          modeUsed: 'normal',
+          suggestedMode: 'indicator',
+          suggestedCode:
+            'bar_delta = delta\ndelta_ema = ta.ema(bar_delta, 14)\nplot(bar_delta, name="Delta Bars", plot_type="bar", up_color="#089981", down_color="#F23645", overlay=False)\nplot(delta_ema, name="Delta EMA 14", color="#FACC15", width=2, overlay=False)\n',
+          reply:
+            'Yeh raha **Delta Bars + 14 EMA** indicator template. Aap isse seedha Python Studio mein load ya copy kar sakte hain.',
+        };
+      }
+      if (lower.includes('ema') && (lower.includes('cross') || lower.includes('strategy'))) {
+        return {
+          ok: true,
+          modeUsed: 'normal',
+          suggestedMode: 'backtest',
+          suggestedCode:
+            'fast = ta.ema(close, 9)\nslow = ta.ema(close, 21)\nplot(fast, name="EMA 9", color="#22D3EE", width=2, overlay=True)\nplot(slow, name="EMA 21", color="#F59E0B", width=2, overlay=True)\nbacktest(long_entry=ta.crossover(fast, slow), long_exit=ta.crossunder(fast, slow), stop_loss_pct=1.5, take_profit_pct=3.5)\n',
+          reply:
+            'Yeh raha **EMA 9/21 Crossover Strategy** template (1.5% SL, 3.5% TP ke saath).',
+        };
+      }
+      if (lower.includes('footprint') || lower.includes('imbalance')) {
+        return {
+          ok: true,
+          modeUsed: 'normal',
+          suggestedMode: 'indicator',
+          suggestedCode: null,
+          reply:
+            '**Footprint & Imbalance Guide:**\n• Top toolbar se chart type **Footprint** select karein aur zoom in karein taaki Bid × Ask clusters clear dikhein.\n• **Stacked Buy Imbalances (3+ levels)** support/demand zone aur **Stacked Sell Imbalances** supply/resistance zone dikhate hain.\n• **Delta Divergence** (naya high par negative delta) absorption / reversal signal deta hai.',
+        };
+      }
+      if (lower.includes('heatmap') || lower.includes('spoof')) {
+        return {
+          ok: true,
+          modeUsed: 'normal',
+          suggestedMode: 'indicator',
+          suggestedCode: null,
+          reply:
+            '**Orderbook Heatmap & Spoof Wall Guide:**\n• Bright horizontal bands resting limit liquidity (walls) dikhate hain.\n• Agar price wall ke paas aate hi wall gayab ho jaaye bina trade fill hue, toh woh **spoof wall** hoti hai.\n• Agar wall hold kare aur high trade volume absorb ho, toh genuine institutional absorption hota hai.',
+        };
+      }
+      return {
+        ok: true,
+        modeUsed: 'normal',
+        suggestedMode: 'indicator',
+        suggestedCode: null,
+        reply: `**Normal Offline Mode (${String(chartCtx.symbol ?? 'BTCUSDT')} · ${String(chartCtx.timeframe ?? '15m')}):**\nAap mujhse Footprint, Orderbook Heatmap, EMA/Delta templates puch sakte hain — ya **API Settings** mein apna Google Gemini API Key save karke **Gemini API Mode** mein live AI analysis use kar sakte hain.`,
+      };
+    }
     return this.authenticatedPost<Record<string, unknown>>('/api/v1/ai/chat', payload);
   }
 
-  private connectLocalWebSocket(): void {
-    if (this.isShuttingDown || !this.port || typeof WebSocket === 'undefined') {
-      return;
-    }
-    this.closeLocalWebSocket();
-    try {
-      const wsUrl = `ws://127.0.0.1:${this.port}/ws`;
-      const ws = new WebSocket(wsUrl, [`insiderview-auth.${this.sessionToken}`]);
-      this.localWs = ws;
+  public confirmAlertDelivery(_alertId: string, _seq = 0): boolean {
+    return false;
+  }
 
-      ws.onmessage = (ev) => {
-        try {
-          const parsed = JSON.parse(String(ev.data)) as {
-            type?: string;
-            seq?: number;
-            timestampMs?: number;
-            payload?: Record<string, unknown>;
-          };
-          if (parsed && typeof parsed.type === 'string' && this.onStreamEvent) {
-            this.onStreamEvent({
-              type: parsed.type,
-              seq: typeof parsed.seq === 'number' ? parsed.seq : 0,
-              timestampMs: typeof parsed.timestampMs === 'number' ? parsed.timestampMs : Date.now(),
-              payload: parsed.payload ?? {},
-            });
-          }
-        } catch {
-          // Ignore malformed WS message
-        }
-      };
-
-      ws.onclose = () => {
-        if (this.localWs === ws) {
-          this.localWs = null;
-        }
-        if (!this.isShuttingDown && this.state === 'CONNECTED') {
-          this.localWsReconnectTimer = setTimeout(() => {
-            this.connectLocalWebSocket();
-          }, 1500);
-        }
-      };
-
-      ws.onerror = () => {
-        // Error handled by onclose reconnect
-      };
-    } catch (err) {
-      logDesktopEvent(
-        'local_ws_connect_error',
-        `Failed to connect local WebSocket bridge: ${String(err)}`,
-        'WARN',
-      );
+  private startMainHealthMonitor(): void {
+    this.stopMainHealthMonitor();
+    this.healthMonitorTimer = setInterval(() => {
+      if (this.isShuttingDown || this.state === 'STARTING') return;
+      void this.checkHealth().catch(() => {});
+    }, 15_000);
+    if (typeof (this.healthMonitorTimer as { unref?: () => void }).unref === 'function') {
+      (this.healthMonitorTimer as { unref: () => void }).unref();
     }
   }
 
-  private closeLocalWebSocket(): void {
-    if (this.localWsReconnectTimer) {
-      clearTimeout(this.localWsReconnectTimer);
-      this.localWsReconnectTimer = null;
+  private stopMainHealthMonitor(): void {
+    if (this.healthMonitorTimer) {
+      clearInterval(this.healthMonitorTimer);
+      this.healthMonitorTimer = null;
     }
-    if (this.localWs) {
-      try {
-        this.localWs.onclose = null;
-        this.localWs.close();
-      } catch {
-        // Ignore close errors
-      }
-      this.localWs = null;
+    if (this.unexpectedRestartTimer) {
+      clearTimeout(this.unexpectedRestartTimer);
+      this.unexpectedRestartTimer = null;
     }
+  }
+
+  private scheduleUnexpectedCrashRecovery(): void {
+    if (this.isShuttingDown || this.unexpectedRestartTimer) return;
+    if (this.unexpectedRestartAttempts >= 3) {
+      logDesktopEvent('backend_crash_recovery_exhausted', 'Exhausted unexpected backend crash recovery attempts', 'ERROR');
+      return;
+    }
+    this.unexpectedRestartAttempts += 1;
+    const backoffMs = Math.min(8000, 750 * 2 ** (this.unexpectedRestartAttempts - 1));
+    this.unexpectedRestartTimer = setTimeout(() => {
+      this.unexpectedRestartTimer = null;
+      if (this.isShuttingDown || this.child) return;
+      void this.restart().catch(() => {});
+    }, backoffMs);
+    if (typeof (this.unexpectedRestartTimer as { unref?: () => void }).unref === 'function') {
+      (this.unexpectedRestartTimer as { unref: () => void }).unref();
+    }
+  }
+
+  public async getLargeOrders(filter?: LargeOrderQueryFilter): Promise<Record<string, unknown>> {
+    if (this.storage?.isStarted()) {
+      const normalizedFilter: LargeOrderQueryFilter | undefined =
+        filter && filter.instrumentId && this.feedManager
+          ? {
+              ...filter,
+              instrumentId: this.feedManager.resolveCanonicalInstrumentId(filter.instrumentId, filter.instrumentId),
+            }
+          : filter;
+      const res = await this.storage.getLargeOrders(normalizedFilter);
+      return { count: res.events.length, source: res.source, events: res.events };
+    }
+    return { count: 0, events: [] };
+  }
+
+  public ingestMarketCandles(candles: readonly StoredCandle[]): void {
+    this.storage?.ingestCandles(candles);
+  }
+
+  public ingestMarketTimeSales(
+    ticks: readonly TimeSalesTick[],
+    autoDetectLargeOrderThreshold?: number,
+  ): void {
+    this.storage?.ingestTimeSales(ticks, { autoDetectLargeOrderThreshold });
+  }
+
+  public ingestMarketLargeOrders(events: readonly LargeOrderEvent[]): void {
+    this.storage?.ingestLargeOrders(events);
   }
 
   public async getSetting(key: string): Promise<{
@@ -1986,6 +3532,18 @@ export class BackendSupervisor {
     value: Record<string, unknown> | null;
     updatedAt: string | null;
   }> {
+    if (!this.port) {
+      if (this.storage?.isStarted()) {
+        const res = this.storage.appStore.getSetting(key);
+        return {
+          key: res.key,
+          exists: res.exists,
+          value: res.value,
+          updatedAt: res.updatedAt,
+        };
+      }
+      return { key, exists: false, value: null, updatedAt: null };
+    }
     return this.authenticatedGet(`/api/v1/settings/${encodeURIComponent(key)}`);
   }
 
@@ -2000,7 +3558,11 @@ export class BackendSupervisor {
     updatedAt: string;
   }> {
     if (!this.port) {
-      throw new Error('Backend port is not initialized');
+      if (this.storage?.isStarted()) {
+        const res = this.storage.appStore.saveSetting(key, value, category);
+        return { key: res.key, value, category: res.category, updatedAt: res.updatedAt };
+      }
+      throw new Error('Storage engine is not initialized');
     }
     const endpointPath = `/api/v1/settings/${encodeURIComponent(key)}`;
     const url = `http://127.0.0.1:${this.port}${endpointPath}`;
@@ -2194,7 +3756,23 @@ export class BackendSupervisor {
 
   public async getCurrentUserSession(): Promise<Record<string, unknown>> {
     if (!this.port) {
-      return { authenticated: false, cloudSyncActive: false, authProvider: 'LOCAL_SQLITE' };
+      const workspace = this.storage?.isStarted()
+        ? this.storage.appStore.getAllWorkspaceKeys()
+        : {};
+      return {
+        ok: true,
+        authenticated: true,
+        cloudSyncActive: false,
+        authProvider: 'LOCAL_STANDALONE',
+        user: {
+          id: 'local',
+          fullName: 'Local Workspace',
+          email: 'local@insiderview.desktop',
+          displayName: 'Local Workspace',
+          role: 'USER',
+        },
+        workspace,
+      };
     }
     const token = this.activeUserSessionToken ?? this.readRememberedToken();
     if (!token) {
@@ -2249,14 +3827,23 @@ export class BackendSupervisor {
   }
 
   public async importLegacyWorkspaceForUser(importValues: boolean): Promise<Record<string, unknown>> {
-    if (!this.port || !this.activeUserSessionToken) {
+    if (!this.port) {
+      return { ok: true, imported: false, importedKeys: [] };
+    }
+    if (!this.activeUserSessionToken) {
       throw new Error('Active user session required');
     }
     return this.authenticatedPost('/api/v1/auth/import-legacy-workspace', { importValues });
   }
 
   public async getUserWorkspace(): Promise<Record<string, unknown>> {
-    if (!this.port || !this.activeUserSessionToken) {
+    if (!this.port) {
+      if (this.storage?.isStarted()) {
+        return { workspace: this.storage.appStore.getAllWorkspaceKeys(), settings: {} };
+      }
+      return { workspace: {}, settings: {} };
+    }
+    if (!this.activeUserSessionToken) {
       throw new Error('Active user session required');
     }
     return this.authenticatedGet('/api/v1/user/workspace');
@@ -2268,7 +3855,13 @@ export class BackendSupervisor {
     category?: string;
     expectedVersion?: number;
   }): Promise<Record<string, unknown>> {
-    if (!this.port || !this.activeUserSessionToken) {
+    if (!this.port) {
+      if (this.storage?.isStarted()) {
+        return this.storage.appStore.saveWorkspaceKey(params.key, params.value, params.category);
+      }
+      return { ok: true, key: params.key };
+    }
+    if (!this.activeUserSessionToken) {
       throw new Error('Active user session required');
     }
     const endpointPath = `/api/v1/user/workspace/${encodeURIComponent(params.key)}`;
@@ -2412,18 +4005,24 @@ export class BackendSupervisor {
 
   private async performStop(): Promise<void> {
     this.isShuttingDown = true;
+    this.stopMainHealthMonitor();
     this.exnessSyncState = 'IDLE';
     this.exnessSyncPromise = null;
     this.exnessSyncRetryCount = 0;
     this.fyersSyncState = 'IDLE';
     this.fyersSyncPromise = null;
     this.fyersSyncRetryCount = 0;
-    this.closeLocalWebSocket();
     const proc = this.child;
 
     if (!proc || proc.exitCode !== null || !proc.pid) {
       this.child = null;
       this.port = null;
+      this.feedManager?.stop();
+      this.liveBatcher?.stop();
+      this.liveBatcher = null;
+      if (this.storage?.isStarted()) {
+        await this.storage.stop();
+      }
       this.setState('DISCONNECTED', null);
       return;
     }
@@ -2452,14 +4051,18 @@ export class BackendSupervisor {
     let gracefulSent = false;
     if (this.port) {
       try {
-        const url = `http://127.0.0.1:${this.port}/api/v1/system/shutdown`;
+        const url = this.usePlatformV2
+          ? `http://127.0.0.1:${this.port}/api/v2/shutdown`
+          : `http://127.0.0.1:${this.port}/api/v1/system/shutdown`;
         const resp = await fetch(url, {
           method: 'POST',
-          headers: {
-            Authorization: `Bearer ${this.sessionToken}`,
-            'Content-Type': 'application/json',
-          },
-          signal: AbortSignal.timeout(1500),
+          headers: this.usePlatformV2
+            ? { 'Content-Type': 'application/json' }
+            : {
+                Authorization: `Bearer ${this.sessionToken}`,
+                'Content-Type': 'application/json',
+              },
+          signal: AbortSignal.timeout(800),
         });
         if (resp.ok) {
           gracefulSent = true;
@@ -2484,8 +4087,8 @@ export class BackendSupervisor {
       }
     }
 
-    // 2. Allow bounded graceful exit period (up to 3000ms)
-    let exited = await waitForExit(3000);
+    // 2. Allow bounded graceful exit period (up to 1800ms)
+    let exited = await waitForExit(1800);
     let shutdownMode: 'GRACEFUL' | 'FORCED' = exited ? 'GRACEFUL' : 'FORCED';
 
     // 3. Controlled escalation: If not exited within graceful budget, terminate process tree
@@ -2498,9 +4101,9 @@ export class BackendSupervisor {
       );
       try {
         if (process.platform === 'win32') {
-          execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
-            stdio: 'ignore',
-            timeout: 3000,
+          await promisify(execFile)('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+            timeout: 1500,
+            windowsHide: true,
           });
         } else {
           proc.kill('SIGKILL');
@@ -2508,7 +4111,7 @@ export class BackendSupervisor {
       } catch {
         // Verify process exit below; never assume termination succeeded
       }
-      exited = await waitForExit(3000);
+      exited = await waitForExit(1500);
     }
 
     if (!exited) {

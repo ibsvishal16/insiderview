@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpCircle, Clock, Database, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowUpCircle, Clock, Database, Maximize2, Search, ShieldCheck } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { isPlatformV2Enabled, v2Bridge } from '../../services/v2-bridge';
 import type { BackendConnectionState } from '../../types/market';
 
 const STATUS_LABELS: Record<BackendConnectionState, string> = {
@@ -10,28 +11,54 @@ const STATUS_LABELS: Record<BackendConnectionState, string> = {
   ERROR: 'Error',
 };
 
-function formatClockTimestamp(date: Date, mode: 'UTC' | 'IST'): string {
-  if (mode === 'IST') {
-    const ist = new Date(date.getTime() + 330 * 60_000);
-    const iso = ist.toISOString();
-    return `${iso.slice(0, 10)} ${iso.slice(11, 19)} IST`;
+export function formatStorageBytes(bytes?: number | null): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+    return '—';
   }
-  const iso = date.toISOString();
-  return `${iso.slice(0, 10)} ${iso.slice(11, 19)} UTC`;
+  if (bytes < 1024) {
+    return `${Math.round(bytes)} B`;
+  }
+  const kb = bytes / 1024;
+  if (kb < 1024) {
+    return `${kb >= 100 ? kb.toFixed(0) : kb.toFixed(1)} KB`;
+  }
+  const mb = kb / 1024;
+  if (mb < 1024) {
+    return `${mb >= 100 ? mb.toFixed(1) : mb.toFixed(2)} MB`;
+  }
+  const gb = mb / 1024;
+  return `${gb.toFixed(2)} GB`;
 }
 
 const StatusBarClock: React.FC = React.memo(() => {
-  const [nowDate, setNowDate] = useState<Date>(() => new Date());
-  const [clockTz, setClockTz] = useState<'UTC' | 'IST'>('UTC');
+  const v2TimezoneSelection = useAppStore((s) => s.v2TimezoneSelection);
+  const setV2TimezoneSelection = useAppStore((s) => s.setV2TimezoneSelection);
+  const [, setTick] = useState(0);
 
   useEffect(() => {
     const timer = setInterval(() => {
-      setNowDate(new Date());
+      setTick((n) => (n + 1) % 1_000_000);
     }, 1000);
     return () => clearInterval(timer);
   }, []);
 
-  const timeString = formatClockTimestamp(nowDate, clockTz);
+  const clock = v2Bridge.getUtcClock();
+  const formatted = clock.formatFooterClock(v2TimezoneSelection);
+  const timeString =
+    v2TimezoneSelection.mode === 'OFFSET' && v2TimezoneSelection.offsetMinutes === 330
+      ? `${formatted.slice(0, 19)} IST`
+      : formatted;
+
+  const handleToggleTz = () => {
+    const nextIsIst = !(
+      v2TimezoneSelection.mode === 'OFFSET' && v2TimezoneSelection.offsetMinutes === 330
+    );
+    const nextSel = nextIsIst
+      ? ({ mode: 'OFFSET', offsetMinutes: 330, label: 'IST' } as const)
+      : ({ mode: 'UTC', label: 'UTC' } as const);
+    setV2TimezoneSelection(nextSel);
+    v2Bridge.client?.workspaceStore.setActiveTimezone(nextIsIst ? 'UTC+05:30' : 'UTC');
+  };
 
   return (
     <button
@@ -39,7 +66,7 @@ const StatusBarClock: React.FC = React.memo(() => {
       className="status-chip-btn status-clock-btn"
       data-testid="statusbar-utc-clock"
       title="Click to toggle UTC / IST timezone"
-      onClick={() => setClockTz((prev) => (prev === 'UTC' ? 'IST' : 'UTC'))}
+      onClick={handleToggleTz}
     >
       <Clock size={11} color="var(--accent-primary)" />
       <span>{timeString}</span>
@@ -50,13 +77,27 @@ const StatusBarClock: React.FC = React.memo(() => {
 export const StatusBar: React.FC = () => {
   const connectionState = useAppStore((s) => s.connectionState);
   const backendStatus = useAppStore((s) => s.backendStatus);
-  const instruments = useAppStore((s) => s.instruments);
-  const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
-  const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+  const activeDataProvider = useAppStore((s) => {
+    const id = s.selectedInstrumentId;
+    const sym = s.selectedSymbol;
+    for (let idx = 0; idx < s.instruments.length; idx++) {
+      const inst = s.instruments[idx];
+      if (inst.id === id || inst.symbol === sym) {
+        return inst.dataProvider;
+      }
+    }
+    return '';
+  });
+  const catalogCount = useAppStore(
+    (s) => s.instruments.length || s.backendStatus?.database?.instrumentCount || 0,
+  );
   const streamState = useAppStore((s) => s.streamState);
   const streamChannel = useAppStore((s) => s.streamChannel);
+  const v2FeedStatus = useAppStore((s) => s.v2FeedStatus);
   const updaterState = useAppStore((s) => s.updaterState);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
+  const toggleZenMode = useAppStore((s) => s.toggleZenMode);
+  const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
 
   const hasAvailableUpdate =
     (updaterState?.status === 'update-available' || updaterState?.status === 'downloading') &&
@@ -67,6 +108,16 @@ export const StatusBar: React.FC = () => {
 
   useEffect(() => {
     if (!diagnosticsOpen) return;
+    if (typeof window !== 'undefined' && window.insiderview?.system?.getStatus) {
+      void window.insiderview.system
+        .getStatus()
+        .then((fresh) => {
+          if (fresh) {
+            useAppStore.getState().setBackendStatus(fresh);
+          }
+        })
+        .catch(() => {});
+    }
     const onDocDown = (e: MouseEvent) => {
       if (diagWrapRef.current && !diagWrapRef.current.contains(e.target as Node)) {
         setDiagnosticsOpen(false);
@@ -83,30 +134,55 @@ export const StatusBar: React.FC = () => {
     };
   }, [diagnosticsOpen]);
 
-  const activeInstrument = useMemo(
-    () =>
-      instruments.find(
-        (i) => i.id === selectedInstrumentId || i.symbol === selectedSymbol,
-      ),
-    [instruments, selectedInstrumentId, selectedSymbol],
-  );
-
   const activeProvider =
-    activeInstrument?.dataProvider === 'EXNESS_API'
+    activeDataProvider === 'EXNESS_API'
       ? 'Exness'
-      : activeInstrument?.dataProvider === 'COINDCX'
+      : activeDataProvider.startsWith('COINDCX')
         ? 'CoinDCX'
-        : 'Market';
+        : activeDataProvider.startsWith('BINANCE')
+          ? 'Binance'
+          : activeDataProvider === 'FYERS'
+            ? 'FYERS'
+            : 'Market';
 
   const label = STATUS_LABELS[connectionState];
   const dotClass = connectionState.toLowerCase();
 
-  const streamColor =
-    streamState === 'CONNECTED'
+  const v2ActiveBadge = isPlatformV2Enabled() ? v2FeedStatus : null;
+  const streamColor = v2ActiveBadge
+    ? v2ActiveBadge.tone === 'green'
+      ? 'var(--color-bullish)'
+      : v2ActiveBadge.tone === 'amber'
+        ? 'var(--color-warning)'
+        : v2ActiveBadge.tone === 'red'
+          ? 'var(--color-bearish)'
+          : 'var(--text-secondary)'
+    : streamState === 'CONNECTED'
       ? 'var(--color-bullish)'
       : streamState === 'RECONNECTING' || streamState === 'CONNECTING'
         ? 'var(--color-warning)'
         : 'var(--text-secondary)';
+
+  const streamLabel = v2ActiveBadge
+    ? `${v2ActiveBadge.status}${streamChannel ? ` · ${streamChannel}` : ''}`
+    : `${activeProvider} · ${streamState === 'CONNECTED' ? 'LIVE' : streamState}`;
+
+  const engineHealthyLabel =
+    connectionState === 'ERROR'
+      ? 'Engine Error'
+      : connectionState === 'DISCONNECTED'
+        ? 'Engine Offline'
+        : connectionState === 'STARTING'
+          ? 'Engine Starting'
+          : 'Engine Healthy';
+
+  const dbInfo = backendStatus?.database ?? null;
+  const totalDbBytes = dbInfo?.totalSizeBytes;
+  const formattedTotalDbSize = formatStorageBytes(totalDbBytes);
+  const dbBreakdownTitle =
+    typeof totalDbBytes === 'number'
+      ? `Local Database Size: ${formattedTotalDbSize} (SQLite: ${formatStorageBytes(dbInfo?.sqliteSizeBytes)} · DuckDB: ${formatStorageBytes(dbInfo?.duckdbSizeBytes)} · Parquet: ${formatStorageBytes(dbInfo?.parquetSizeBytes)})`
+      : 'Local 3-Tier Database Size (SQLite + DuckDB + Parquet)';
 
   return (
     <footer className="statusbar" data-testid="app-statusbar">
@@ -116,8 +192,8 @@ export const StatusBar: React.FC = () => {
           data-testid="backend-connection-status"
           title={
             backendStatus?.port
-              ? `Python Backend Core listening on 127.0.0.1:${backendStatus.port} (Uptime: ${backendStatus.uptimeSeconds ?? 0}s)`
-              : 'Python Backend Engine Status'
+              ? `Backend Core listening on 127.0.0.1:${backendStatus.port} (Uptime: ${backendStatus.uptimeSeconds ?? 0}s)`
+              : `Local 3-Tier Storage + HTTP REST Engine (Uptime: ${backendStatus?.uptimeSeconds ?? 0}s)`
           }
         >
           <span className={`status-dot ${dotClass}`} />
@@ -149,13 +225,13 @@ export const StatusBar: React.FC = () => {
             className="status-dot"
             style={{
               backgroundColor: streamColor,
-              boxShadow: streamState === 'CONNECTED' ? '0 0 6px rgba(16, 185, 129, 0.45)' : 'none',
+              boxShadow:
+                streamState === 'CONNECTED' || v2ActiveBadge?.status === 'LIVE REST'
+                  ? '0 0 6px rgba(16, 185, 129, 0.45)'
+                  : 'none',
             }}
           />
-          <span>
-            WS Stream: {streamState}
-            {streamChannel ? ` (${streamChannel})` : ''}
-          </span>
+          <span>{streamLabel}</span>
         </div>
       </div>
 
@@ -183,6 +259,28 @@ export const StatusBar: React.FC = () => {
           </button>
         )}
 
+        <button
+          type="button"
+          className="status-chip-btn"
+          data-testid="statusbar-command-palette-btn"
+          title="Quick Command & Symbol Palette (Ctrl+K)"
+          onClick={() => setCommandPaletteOpen(true)}
+        >
+          <Search size={10} color="var(--text-secondary)" />
+          <span>Ctrl+K</span>
+        </button>
+
+        <button
+          type="button"
+          className="status-chip-btn"
+          data-testid="statusbar-zen-mode-btn"
+          title="Focus / Zen Mode — Hide Sidebars (Shift+F)"
+          onClick={() => toggleZenMode()}
+        >
+          <Maximize2 size={10} color="var(--text-secondary)" />
+          <span>Focus</span>
+        </button>
+
         {/* Clean Engine Diagnostics Popover (keeps technical details accessible without noise) */}
         <div className="status-diagnostics-wrap" ref={diagWrapRef}>
           <button
@@ -190,11 +288,11 @@ export const StatusBar: React.FC = () => {
             className={`status-chip-btn ${diagnosticsOpen ? 'open' : ''}`}
             data-testid="statusbar-diagnostics-btn"
             aria-expanded={diagnosticsOpen}
-            title="Inspect local backend port, SQLite storage, and security status"
+            title={`${engineHealthyLabel} · ${dbBreakdownTitle}`}
             onClick={() => setDiagnosticsOpen((prev) => !prev)}
           >
-            <Database size={11} color="var(--accent-primary)" />
-            <span>Engine Healthy</span>
+            <Database size={10} color="var(--accent-primary)" />
+            <span>System</span>
           </button>
 
           <div
@@ -203,24 +301,51 @@ export const StatusBar: React.FC = () => {
             role="region"
             aria-label="Engine Diagnostics"
           >
-            <div className="diag-title">System Diagnostics</div>
+            <div className="diag-title">System & Storage Diagnostics</div>
             {backendStatus?.port && (
               <div className="diag-row">
                 <span>Local IPC Endpoint</span>
                 <span className="diag-val">127.0.0.1:{backendStatus.port}</span>
               </div>
             )}
+            <div className="diag-row" data-testid="diag-total-db-size">
+              <span>Total DB Size</span>
+              <span className="diag-val">{formattedTotalDbSize}</span>
+            </div>
+            {typeof dbInfo?.sqliteSizeBytes === 'number' && (
+              <div className="diag-row" data-testid="diag-sqlite-db-size">
+                <span>SQLite (App + WAL)</span>
+                <span className="diag-val">{formatStorageBytes(dbInfo.sqliteSizeBytes)}</span>
+              </div>
+            )}
+            {typeof dbInfo?.duckdbSizeBytes === 'number' && (
+              <div className="diag-row" data-testid="diag-duckdb-size">
+                <span>DuckDB (Market)</span>
+                <span className="diag-val">{formatStorageBytes(dbInfo.duckdbSizeBytes)}</span>
+              </div>
+            )}
+            {typeof dbInfo?.parquetSizeBytes === 'number' && (
+              <div className="diag-row" data-testid="diag-parquet-size">
+                <span>Parquet Archive</span>
+                <span className="diag-val">
+                  {formatStorageBytes(dbInfo.parquetSizeBytes)}
+                  {typeof dbInfo.parquetFilesCount === 'number' && dbInfo.parquetFilesCount > 0
+                    ? ` (${dbInfo.parquetFilesCount})`
+                    : ''}
+                </span>
+              </div>
+            )}
             <div className="diag-row">
               <span>SQLite Journal</span>
               <span className="diag-val">
-                {backendStatus?.database
-                  ? `${backendStatus.database.journalMode.toUpperCase()} · v${backendStatus.database.schemaVersion}`
+                {dbInfo
+                  ? `${dbInfo.journalMode.toUpperCase()} · v${dbInfo.schemaVersion}`
                   : 'WAL · v6'}
               </span>
             </div>
             <div className="diag-row">
               <span>Instruments Catalog</span>
-              <span className="diag-val">{instruments.length} Instruments</span>
+              <span className="diag-val">{catalogCount} Instruments</span>
             </div>
             <div className="diag-row">
               <span>Electron Security</span>

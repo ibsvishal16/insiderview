@@ -1,17 +1,24 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import {
+  computeDevelopingPocPath,
+  computeNakedPocLevels,
   computeVolumeProfile,
+  DEFAULT_VP_HVN_Z,
+  DEFAULT_VP_LVN_Z,
   formatVolumeProfileVolume,
+  type DevelopingPocPoint,
   type VolumeProfileResult,
 } from '../../chart-engine/volume-profile';
 import type {
   AppThemeId,
   CanonicalCandle,
+  FootprintCandle,
   Instrument,
   VolumeProfileSettings,
 } from '../../types/market';
-import { Settings, X } from 'lucide-react';
+import { Eye, EyeOff, Settings, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 
@@ -23,12 +30,14 @@ export interface VolumeProfileCanvasOverlayProps {
   controllerRef: React.MutableRefObject<CandlestickChartController | null>;
   plotBounds: { left: number; top: number; width: number; height: number };
   candles: CanonicalCandle[];
+  footprintCandlesMapRef?: React.MutableRefObject<Map<number, FootprintCandle>>;
   instrument: Instrument | null;
   settings: VolumeProfileSettings;
   appTheme: AppThemeId;
   svgTick?: number;
   onUpdateSettings?: (partial: Partial<VolumeProfileSettings>) => void;
   onToggleOff?: () => void;
+  hudPortalContainer?: HTMLDivElement | null;
 }
 
 export const VolumeProfileCanvasOverlay = forwardRef<
@@ -39,12 +48,14 @@ export const VolumeProfileCanvasOverlay = forwardRef<
     controllerRef,
     plotBounds,
     candles,
+    footprintCandlesMapRef,
     instrument,
     settings,
     appTheme,
     svgTick,
-    onUpdateSettings: _onUpdateSettings,
+    onUpdateSettings,
     onToggleOff,
+    hudPortalContainer,
   },
   ref,
 ) {
@@ -60,6 +71,11 @@ export const VolumeProfileCanvasOverlay = forwardRef<
 
   const lastProfileKeyRef = useRef<string>('');
   const cachedProfileRef = useRef<VolumeProfileResult | null>(null);
+  const lastSampleCandlesRef = useRef<CanonicalCandle[]>([]);
+  const lastDevPocKeyRef = useRef<string>('');
+  const cachedDevPocRef = useRef<DevelopingPocPoint[]>([]);
+  const lastNakedPocKeyRef = useRef<string>('');
+  const cachedNakedPocsRef = useRef<ReturnType<typeof computeNakedPocLevels>>([]);
 
   const drawProfile = useCallback(() => {
     const canvas = canvasRef.current;
@@ -99,7 +115,13 @@ export const VolumeProfileCanvasOverlay = forwardRef<
     const candleCount = candles.length;
     const lastCandleTime = candleCount > 0 ? candles[candleCount - 1].openTimeMs : 0;
     const lastCandleClose = candleCount > 0 ? candles[candleCount - 1].close : 0;
-    const profileKey = `${visFrom}:${visTo}:${candleCount}:${lastCandleTime}:${lastCandleClose}:${settings.rowSize}:${settings.valueAreaPercent}:${instrument?.symbol ?? ''}:${instrument?.pipSize ?? ''}`;
+    const smoothingStrength = settings.smoothingStrength ?? 3;
+    const institutionalMode = settings.institutionalMode !== false;
+    const showHvnLvn = settings.showHvnLvn !== false;
+    const hvnZThreshold = settings.hvnZThreshold ?? DEFAULT_VP_HVN_Z;
+    const lvnZThreshold = settings.lvnZThreshold ?? DEFAULT_VP_LVN_Z;
+    const fpSize = footprintCandlesMapRef?.current?.size ?? 0;
+    const profileKey = `${visFrom}:${visTo}:${candleCount}:${lastCandleTime}:${lastCandleClose}:${fpSize}:${settings.rowsLayout ?? 'number_of_rows'}:${settings.rowSize}:${settings.volumeMode ?? 'up_down'}:${settings.valueAreaPercent}:${smoothingStrength}:${hvnZThreshold}:${lvnZThreshold}:${instrument?.symbol ?? ''}:${instrument?.pipSize ?? ''}`;
 
     let res: VolumeProfileResult | null = cachedProfileRef.current;
 
@@ -112,20 +134,29 @@ export const VolumeProfileCanvasOverlay = forwardRef<
           sampleCandles = candles.slice(fromIdx, toIdx + 1);
         }
       }
+      lastSampleCandlesRef.current = sampleCandles;
 
       res = computeVolumeProfile(sampleCandles, {
         provider: instrument?.dataProvider,
         productType: instrument?.productType,
         pipSize: instrument?.pipSize,
         pricePrecision: instrument?.pricePrecision,
+        rowsLayout: settings.rowsLayout,
+        rowSize: settings.rowSize,
         rowsCount: settings.rowSize,
+        volumeMode: settings.volumeMode,
         valueAreaPercent: settings.valueAreaPercent,
+        smoothingStrength,
+        hvnZThreshold,
+        lvnZThreshold,
+        footprintCandlesMap: footprintCandlesMapRef?.current,
       });
 
       cachedProfileRef.current = res;
       lastProfileKeyRef.current = profileKey;
       setProfileResult(res);
     }
+    const sampleCandles = lastSampleCandlesRef.current.length > 0 ? lastSampleCandlesRef.current : candles;
 
     if (!res || res.rows.length === 0 || res.maxRowVolume <= 0) {
       return;
@@ -134,9 +165,21 @@ export const VolumeProfileCanvasOverlay = forwardRef<
     const maxBarW = Math.max(40, w * (settings.widthPercent / 100));
     const isRight = settings.placement === 'right';
     const halfStep = res.priceStep * 0.5;
+    const volMode = settings.volumeMode ?? 'up_down';
+    let maxAbsRowDelta = 1e-9;
+    if (volMode === 'delta') {
+      for (const r of res.rows) {
+        const ad = Math.abs(r.buyVolume - r.sellVolume);
+        if (ad > maxAbsRowDelta) maxAbsRowDelta = ad;
+      }
+    }
 
-    // 1. Draw Histogram Rows
-    for (const row of res.rows) {
+    const useSmoothedBars = institutionalMode && smoothingStrength > 0 && res.maxSmoothedVolume > 0;
+    const barDenom = useSmoothedBars ? res.maxSmoothedVolume : res.maxRowVolume;
+
+    // 1. Draw Histogram Rows (respecting showVolumeProfile toggle)
+    if (settings.showVolumeProfile !== false) {
+      for (const row of res.rows) {
       const yCenter = controller.priceToCoordinate(row.price);
       if (yCenter === null || !Number.isFinite(yCenter) || yCenter < -20 || yCenter > h + 20) {
         continue;
@@ -147,106 +190,332 @@ export const VolumeProfileCanvasOverlay = forwardRef<
       const barTop = Math.min(yTop, yBot);
       const barH = Math.max(1, Math.abs(yBot - yTop) - 0.5);
 
-      const barW = Math.max(1, (row.totalVolume / res.maxRowVolume) * maxBarW);
-      const buyFraction = row.totalVolume > 0 ? row.buyVolume / row.totalVolume : 0.5;
-      const buyW = barW * buyFraction;
-      const sellW = barW - buyW;
+      let alpha = row.inValueArea ? settings.valueAreaOpacity : settings.outsideValueAreaOpacity;
+      if (institutionalMode) {
+        if (row.nodeType === 'hvn' || row.isPoc) {
+          alpha = Math.min(0.95, alpha * 1.25);
+        } else if (row.nodeType === 'lvn') {
+          alpha = Math.min(alpha, 0.16);
+        } else if (!row.inValueArea && row.zScore < 0.35) {
+          // Filter out low-significance retail noise outside Value Area
+          alpha = Math.min(alpha, 0.12);
+        }
+      }
 
-      const alpha = row.inValueArea ? settings.valueAreaOpacity : settings.outsideValueAreaOpacity;
+      const upColor = row.inValueArea ? settings.vaUpColor || settings.upVolumeColor : settings.upVolumeColor;
+      const downColor = row.inValueArea ? settings.vaDownColor || settings.downVolumeColor : settings.downVolumeColor;
+      const effectiveVol = useSmoothedBars ? row.smoothedVolume : row.totalVolume;
 
-      if (isRight) {
-        // Right placement: bars anchor to right edge
-        const startX = w - barW;
-        // Buy volume
-        ctx.fillStyle = settings.upVolumeColor;
+      if (volMode === 'delta') {
+        const rowDelta = row.buyVolume - row.sellVolume;
+        const deltaW = Math.max(1, (Math.abs(rowDelta) / maxAbsRowDelta) * maxBarW);
+        const startX = isRight ? w - deltaW : 0;
+        ctx.fillStyle = rowDelta >= 0 ? upColor : downColor;
         ctx.globalAlpha = alpha;
-        ctx.fillRect(startX, barTop, buyW, barH);
-
-        // Sell volume
-        ctx.fillStyle = settings.downVolumeColor;
-        ctx.globalAlpha = alpha * 0.95;
-        ctx.fillRect(startX + buyW, barTop, sellW, barH);
+        ctx.fillRect(startX, barTop, deltaW, barH);
+      } else if (volMode === 'total') {
+        const barW = Math.max(1, (effectiveVol / barDenom) * maxBarW);
+        const startX = isRight ? w - barW : 0;
+        ctx.fillStyle = upColor;
+        ctx.globalAlpha = alpha;
+        ctx.fillRect(startX, barTop, barW, barH);
       } else {
-        // Left placement: bars anchor to left edge
-        // Buy volume
-        ctx.fillStyle = settings.upVolumeColor;
-        ctx.globalAlpha = alpha;
-        ctx.fillRect(0, barTop, buyW, barH);
+        const barW = Math.max(1, (effectiveVol / barDenom) * maxBarW);
+        const buyFraction = row.totalVolume > 0 ? row.buyVolume / row.totalVolume : 0.5;
+        const buyW = barW * buyFraction;
+        const sellW = barW - buyW;
+        if (isRight) {
+          const startX = w - barW;
+          ctx.fillStyle = upColor;
+          ctx.globalAlpha = alpha;
+          ctx.fillRect(startX, barTop, buyW, barH);
 
-        // Sell volume
-        ctx.fillStyle = settings.downVolumeColor;
-        ctx.globalAlpha = alpha * 0.95;
-        ctx.fillRect(buyW, barTop, sellW, barH);
+          ctx.fillStyle = downColor;
+          ctx.globalAlpha = alpha * 0.95;
+          ctx.fillRect(startX + buyW, barTop, sellW, barH);
+        } else {
+          ctx.fillStyle = upColor;
+          ctx.globalAlpha = alpha;
+          ctx.fillRect(0, barTop, buyW, barH);
+
+          ctx.fillStyle = downColor;
+          ctx.globalAlpha = alpha * 0.95;
+          ctx.fillRect(buyW, barTop, sellW, barH);
+        }
+      }
       }
     }
     ctx.globalAlpha = 1.0;
 
-    // 2. Draw Value Area Boundaries (VAH & VAL Lines)
-    if (settings.showVahValLines) {
-      const yVah = controller.priceToCoordinate(res.vahPrice);
-      const yVal = controller.priceToCoordinate(res.valPrice);
+    // Vertical label collision helper (12px min spacing per edge)
+    const placedLeftYs: number[] = [];
+    const placedRightYs: number[] = [];
+    const canPlaceLabel = (y: number, side: 'left' | 'right'): boolean => {
+      const list = side === 'right' ? placedRightYs : placedLeftYs;
+      for (let i = 0; i < list.length; i++) {
+        if (Math.abs(list[i] - y) < 12) return false;
+      }
+      list.push(y);
+      return true;
+    };
+    const labelSide: 'left' | 'right' = isRight ? 'right' : 'left';
 
+    // 1b. Draw Institutional HVN (Acceptance) & LVN (Rejection) Zones
+    if (showHvnLvn) {
+      const prec = instrument?.pricePrecision ?? 2;
       ctx.save();
-      ctx.strokeStyle = settings.vahValColor || '#2962FF';
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([4, 4]);
-
-      // VAH Line
-      if (yVah !== null && yVah >= 0 && yVah <= h) {
+      // HVN peaks (skip if overlapping POC within 1.25 rows)
+      for (const node of res.hvnNodes) {
+        if (Math.abs(node.price - res.pocPrice) <= res.priceStep * 1.25) continue;
+        const yNode = controller.priceToCoordinate(node.price);
+        if (yNode === null || !Number.isFinite(yNode) || yNode < 6 || yNode > h - 6) continue;
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.72)';
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([3, 3]);
         ctx.beginPath();
         if (isRight) {
-          ctx.moveTo(w - maxBarW, yVah);
-          ctx.lineTo(w, yVah);
+          ctx.moveTo(w - maxBarW - 10, yNode);
+          ctx.lineTo(w, yNode);
         } else {
-          ctx.moveTo(0, yVah);
-          ctx.lineTo(maxBarW, yVah);
+          ctx.moveTo(0, yNode);
+          ctx.lineTo(maxBarW + 10, yNode);
         }
         ctx.stroke();
 
-        // Label
         if (settings.showLabels) {
-          ctx.fillStyle = settings.vahValColor || '#2962FF';
-          ctx.font = '10px "Inter", -apple-system, system-ui, sans-serif';
+          ctx.fillStyle = '#10B981';
+          ctx.font = '600 9.5px "Inter", -apple-system, system-ui, sans-serif';
           ctx.textAlign = isRight ? 'right' : 'left';
-          const labelX = isRight ? w - 6 : 6;
-          ctx.fillText(`VAH ${res.vahPrice.toFixed(instrument?.pricePrecision ?? 2)}`, labelX, yVah - 3);
+          ctx.fillText(`HVN ${node.price.toFixed(prec)}`, isRight ? w - 6 : 6, yNode - 3);
+        }
+      }
+
+      // LVN valleys (low-liquidity rejection / breakout air pockets)
+      for (const node of res.lvnNodes) {
+        const yNode = controller.priceToCoordinate(node.price);
+        if (yNode === null || !Number.isFinite(yNode) || yNode < 6 || yNode > h - 6) continue;
+        ctx.strokeStyle = 'rgba(244, 114, 182, 0.65)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 4]);
+        ctx.beginPath();
+        if (isRight) {
+          ctx.moveTo(w - maxBarW, yNode);
+          ctx.lineTo(w, yNode);
+        } else {
+          ctx.moveTo(0, yNode);
+          ctx.lineTo(maxBarW, yNode);
+        }
+        ctx.stroke();
+
+        if (settings.showLabels) {
+          ctx.fillStyle = '#F472B6';
+          ctx.font = '600 9.5px "Inter", -apple-system, system-ui, sans-serif';
+          ctx.textAlign = isRight ? 'right' : 'left';
+          ctx.fillText(`LVN ${node.price.toFixed(prec)}`, isRight ? w - 6 : 6, yNode - 3);
+        }
+      }
+      ctx.restore();
+    }
+
+    // 1c. Draw Developing POC (dPOC) Migration Step-Line (cached per profileKey)
+    if (settings.showDevelopingPoc && sampleCandles.length >= 2) {
+      let dPocPath = cachedDevPocRef.current;
+      if (lastDevPocKeyRef.current !== profileKey) {
+        dPocPath = computeDevelopingPocPath(sampleCandles, {
+          rowsLayout: settings.rowsLayout,
+          rowSize: settings.rowSize,
+          pipSize: instrument?.pipSize,
+          provider: instrument?.dataProvider,
+          productType: instrument?.productType,
+        });
+        cachedDevPocRef.current = dPocPath;
+        lastDevPocKeyRef.current = profileKey;
+      }
+      if (dPocPath.length >= 2) {
+        ctx.save();
+        ctx.strokeStyle = settings.developingPocColor || '#FACC15';
+        ctx.lineWidth = 1.5;
+        ctx.globalAlpha = 0.85;
+        if (settings.developingPocLineStyle === 'dashed') ctx.setLineDash([4, 4]);
+        else if (settings.developingPocLineStyle === 'dotted') ctx.setLineDash([2, 2]);
+        else ctx.setLineDash([]);
+
+        ctx.beginPath();
+        let started = false;
+        let prevY = 0;
+        for (const pt of dPocPath) {
+          const x = controller.timeToCoordinate(pt.timeSec);
+          const y = controller.priceToCoordinate(pt.pocPrice);
+          if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            // Step-line transition
+            ctx.lineTo(x, prevY);
+            ctx.lineTo(x, y);
+          }
+          prevY = y;
+        }
+        if (started) ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 1d. Draw Naked POC (nPOC) Untested Rays from prior completed daily sessions
+    if (settings.showNakedPoc !== false && candles.length >= 4) {
+      const npocKey = `${candleCount}:${lastCandleTime}:${lastCandleClose}:${settings.rowSize}:${instrument?.symbol ?? ''}`;
+      let nakedPocs = cachedNakedPocsRef.current;
+      if (npocKey !== lastNakedPocKeyRef.current) {
+        const dayMap = new Map<number, CanonicalCandle[]>();
+        for (let i = 0; i < candles.length; i++) {
+          const c = candles[i];
+          const dayIdx = Math.floor(c.openTimeMs / 86_400_000);
+          let arr = dayMap.get(dayIdx);
+          if (!arr) {
+            arr = [];
+            dayMap.set(dayIdx, arr);
+          }
+          arr.push(c);
+        }
+        const dayKeys = Array.from(dayMap.keys()).sort((a, b) => a - b);
+        const priorSessions: Array<{ id: string; pocPrice: number; pocVolume: number; endTimeMs: number }> = [];
+        // Evaluate up to last 14 completed prior sessions (exclude current active session)
+        const startDayPos = Math.max(0, dayKeys.length - 15);
+        for (let d = startDayPos; d < dayKeys.length - 1; d++) {
+          const sessCandles = dayMap.get(dayKeys[d]);
+          if (!sessCandles || sessCandles.length < 2) continue;
+          const sessRes = computeVolumeProfile(sessCandles, {
+            provider: instrument?.dataProvider,
+            productType: instrument?.productType,
+            pipSize: instrument?.pipSize,
+            pricePrecision: instrument?.pricePrecision,
+            rowsCount: Math.min(48, Math.max(20, settings.rowSize ?? 40)),
+            smoothingStrength,
+          });
+          if (sessRes && Number.isFinite(sessRes.pocPrice)) {
+            priorSessions.push({
+              id: `D:${dayKeys[d]}`,
+              pocPrice: sessRes.pocPrice,
+              pocVolume: sessRes.pocVolume,
+              endTimeMs: sessCandles[sessCandles.length - 1].openTimeMs,
+            });
+          }
+        }
+        nakedPocs = computeNakedPocLevels(priorSessions, candles);
+        cachedNakedPocsRef.current = nakedPocs;
+        lastNakedPocKeyRef.current = npocKey;
+      }
+
+      if (nakedPocs.length > 0) {
+        const prec = instrument?.pricePrecision ?? 2;
+        ctx.save();
+        for (const npoc of nakedPocs) {
+          if (npoc.mitigated) continue;
+          const yNpoc = controller.priceToCoordinate(npoc.price);
+          if (yNpoc === null || !Number.isFinite(yNpoc) || yNpoc < 6 || yNpoc > h - 6) continue;
+          const xStartRaw = controller.timeToCoordinate(Math.floor(npoc.startTimeMs / 1000));
+          const xStart = xStartRaw !== null && Number.isFinite(xStartRaw) ? Math.max(0, xStartRaw) : 0;
+          if (xStart >= w) continue;
+
+          ctx.strokeStyle = settings.pocColor || '#FACC15';
+          ctx.globalAlpha = 0.78;
+          ctx.lineWidth = 1.25;
+          if (typeof ctx.setLineDash === 'function') ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(xStart, yNpoc);
+          ctx.lineTo(w, yNpoc);
+          ctx.stroke();
+
+          if (settings.showLabels && typeof ctx.fillText === 'function') {
+            ctx.globalAlpha = 0.95;
+            ctx.fillStyle = settings.pocColor || '#FACC15';
+            ctx.font = '600 9.5px "Inter", -apple-system, system-ui, sans-serif';
+            ctx.textAlign = 'right';
+            ctx.fillText(`nPOC ${npoc.price.toFixed(prec)}`, w - 6, yNpoc - 3);
+          }
+        }
+        ctx.restore();
+      }
+    }
+
+    const applyDash = (style?: 'solid' | 'dashed' | 'dotted') => {
+      if (typeof ctx.setLineDash !== 'function') return;
+      if (style === 'dashed') ctx.setLineDash([4, 4]);
+      else if (style === 'dotted') ctx.setLineDash([2, 2]);
+      else ctx.setLineDash([]);
+    };
+    const lineStartX = isRight ? (settings.extendRight ? 0 : w - maxBarW) : 0;
+    const lineEndX = isRight ? w : (settings.extendRight ? w : maxBarW);
+    const prec = instrument?.pricePrecision ?? 2;
+
+    // 2. Draw Value Area Boundaries (independent VAH & VAL toggles, colors, and line styles)
+    const showVah = settings.showVah ?? Boolean(settings.showVahValLines);
+    const showVal = settings.showVal ?? Boolean(settings.showVahValLines);
+    if (showVah || showVal) {
+      ctx.save();
+      ctx.lineWidth = 1.25;
+
+      // VAH Line
+      if (showVah) {
+        const yVah = controller.priceToCoordinate(res.vahPrice);
+        if (yVah !== null && yVah >= 0 && yVah <= h) {
+          const vahCol = settings.vahColor || settings.vahValColor || '#38BDF8';
+          ctx.strokeStyle = vahCol;
+          applyDash(settings.vahLineStyle ?? 'dashed');
+          ctx.beginPath();
+          ctx.moveTo(lineStartX, yVah);
+          ctx.lineTo(lineEndX, yVah);
+          ctx.stroke();
+
+          if (settings.showLabels && canPlaceLabel(yVah, labelSide)) {
+            ctx.fillStyle = vahCol;
+            ctx.font = '10px "Inter", -apple-system, system-ui, sans-serif';
+            ctx.textAlign = isRight ? 'right' : 'left';
+            const labelX = isRight ? w - 6 : 6;
+            ctx.fillText(`VAH ${res.vahPrice.toFixed(prec)}`, labelX, yVah - 3);
+          }
         }
       }
 
       // VAL Line
-      if (yVal !== null && yVal >= 0 && yVal <= h) {
-        ctx.beginPath();
-        if (isRight) {
-          ctx.moveTo(w - maxBarW, yVal);
-          ctx.lineTo(w, yVal);
-        } else {
-          ctx.moveTo(0, yVal);
-          ctx.lineTo(maxBarW, yVal);
-        }
-        ctx.stroke();
+      if (showVal) {
+        const yVal = controller.priceToCoordinate(res.valPrice);
+        if (yVal !== null && yVal >= 0 && yVal <= h) {
+          const valCol = settings.valColor || settings.vahValColor || '#38BDF8';
+          ctx.strokeStyle = valCol;
+          applyDash(settings.valLineStyle ?? 'dashed');
+          ctx.beginPath();
+          ctx.moveTo(lineStartX, yVal);
+          ctx.lineTo(lineEndX, yVal);
+          ctx.stroke();
 
-        // Label
-        if (settings.showLabels) {
-          ctx.fillStyle = settings.vahValColor || '#2962FF';
-          ctx.font = '10px "Inter", -apple-system, system-ui, sans-serif';
-          ctx.textAlign = isRight ? 'right' : 'left';
-          const labelX = isRight ? w - 6 : 6;
-          ctx.fillText(`VAL ${res.valPrice.toFixed(instrument?.pricePrecision ?? 2)}`, labelX, yVal + 11);
+          if (settings.showLabels && canPlaceLabel(yVal, labelSide)) {
+            ctx.fillStyle = valCol;
+            ctx.font = '10px "Inter", -apple-system, system-ui, sans-serif';
+            ctx.textAlign = isRight ? 'right' : 'left';
+            const labelX = isRight ? w - 6 : 6;
+            ctx.fillText(`VAL ${res.valPrice.toFixed(prec)}`, labelX, yVal + 11);
+          }
         }
       }
       ctx.restore();
     }
 
     // 3. Draw POC (Point of Control) Line
-    if (settings.showPocLine) {
+    const showPoc = settings.showPoc ?? settings.showPocLine ?? true;
+    if (showPoc) {
       const yPoc = controller.priceToCoordinate(res.pocPrice);
       if (yPoc !== null && yPoc >= 0 && yPoc <= h) {
         ctx.save();
         ctx.strokeStyle = settings.pocColor || '#FACC15';
         ctx.lineWidth = 1.75;
-        ctx.setLineDash([]);
+        applyDash(settings.pocLineStyle ?? 'solid');
         ctx.beginPath();
-        if (isRight) {
+        if (settings.extendRight) {
+          ctx.moveTo(0, yPoc);
+          ctx.lineTo(w, yPoc);
+        } else if (isRight) {
           ctx.moveTo(w - maxBarW - 15, yPoc);
           ctx.lineTo(w, yPoc);
         } else {
@@ -256,18 +525,19 @@ export const VolumeProfileCanvasOverlay = forwardRef<
         ctx.stroke();
 
         // Highlight badge
-        if (settings.showLabels) {
+        if (settings.showLabels && canPlaceLabel(yPoc, labelSide)) {
           ctx.fillStyle = settings.pocColor || '#FACC15';
           ctx.font = 'bold 10px "Inter", -apple-system, system-ui, sans-serif';
           ctx.textAlign = isRight ? 'right' : 'left';
           const labelX = isRight ? w - 6 : 6;
-          ctx.fillText(`POC ${res.pocPrice.toFixed(instrument?.pricePrecision ?? 2)}`, labelX, yPoc - 4);
+          ctx.fillText(`POC ${res.pocPrice.toFixed(prec)}`, labelX, yPoc - 4);
         }
         ctx.restore();
       }
     }
   }, [
     controllerRef,
+    footprintCandlesMapRef,
     isEnabled,
     plotBounds.width,
     plotBounds.height,
@@ -279,13 +549,12 @@ export const VolumeProfileCanvasOverlay = forwardRef<
   const rafIdRef = useRef<number>(0);
 
   const scheduleDraw = useCallback(() => {
-    if (!profileResult || profileResult.rows.length === 0) return;
     const chartId = instrument?.id || 'default';
     rafIdRef.current = rendererFrameCapController.scheduleChartOverlay(chartId, 'volume-profile', () => {
       rafIdRef.current = 0;
       drawProfile();
     });
-  }, [drawProfile, instrument?.id, profileResult]);
+  }, [drawProfile, instrument?.id]);
 
   useImperativeHandle(
     ref,
@@ -321,16 +590,209 @@ export const VolumeProfileCanvasOverlay = forwardRef<
   }
 
   const isRight = settings.placement === 'right';
+  const isHidden = Boolean(settings.hidden);
   const isDark = appTheme === 'dark' || appTheme === 'midnight';
-  const badgeBg = isDark ? 'rgba(19, 23, 34, 0.88)' : 'rgba(255, 255, 255, 0.92)';
+  const badgeBg = isDark ? 'rgba(19, 23, 34, 0.92)' : 'rgba(255, 255, 255, 0.92)';
   const badgeBorder = isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.12)';
   const badgeText = isDark ? '#D1D4DC' : '#131722';
+
+  const handleToggleHidden = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const nextHidden = !isHidden;
+    if (onUpdateSettings) {
+      onUpdateSettings({ hidden: nextHidden });
+    } else {
+      useAppStore.getState().updateVolumeProfileSettings({ hidden: nextHidden });
+    }
+  };
+
+  const hudPill = profileResult ? (
+    <div
+      className={`volume-profile-hud-pill${isHidden ? ' hidden' : ''}`}
+      data-testid="volume-profile-hud"
+      onClick={(e) => {
+        e.stopPropagation();
+        setSelectedVolumeProfileId('vrvp');
+        setSelectedIndicatorId(null);
+        setSelectedDrawingId(null);
+      }}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        openFRVPSettingsModal('vrvp');
+      }}
+      style={{
+        position: hudPortalContainer ? 'static' : 'absolute',
+        ...(hudPortalContainer ? {} : { top: 48, left: 12 }),
+        background: badgeBg,
+        border: `1px solid ${badgeBorder}`,
+        borderRadius: 4,
+        padding: '3px 8px',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 8,
+        fontSize: 11,
+        fontWeight: 600,
+        color: badgeText,
+        boxShadow: '0 2px 6px rgba(0, 0, 0, 0.15)',
+        pointerEvents: 'auto',
+        backdropFilter: 'blur(4px)',
+        userSelect: 'none',
+        cursor: 'pointer',
+        opacity: isHidden ? 0.55 : 1,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+        <span
+          style={{
+            display: 'inline-block',
+            width: 7,
+            height: 7,
+            borderRadius: '50%',
+            background: profileResult.volumeType === 'REAL_VOLUME' ? '#089981' : '#2962FF',
+            opacity: isHidden ? 0.45 : 1,
+          }}
+        />
+        <span style={{ fontWeight: 600, textDecoration: isHidden ? 'line-through' : 'none' }}>
+          {profileResult.usedFootprintData
+            ? 'Footprint Real Vol'
+            : profileResult.volumeType === 'INTRA_CANDLE_VOLUME'
+              ? 'Forex Intra-Vol'
+              : profileResult.sourceLabel.startsWith('CoinDCX')
+                ? 'CoinDCX Real Vol'
+                : profileResult.sourceLabel.startsWith('FYERS')
+                  ? 'FYERS Real Vol'
+                  : 'Binance Real Vol'}
+        </span>
+      </div>
+
+      {!isHidden && (
+        <>
+          <span style={{ opacity: 0.35 }}>|</span>
+
+          <span>
+            POC: <b style={{ color: settings.pocColor }}>{Number.isFinite(profileResult.pocPrice) ? profileResult.pocPrice.toFixed(instrument?.pricePrecision ?? 2) : '--'}</b>
+          </span>
+
+          <span style={{ opacity: 0.35 }}>|</span>
+
+          <span>
+            Total: <b>{formatVolumeProfileVolume(profileResult.totalVolume)}</b>
+          </span>
+
+          <span style={{ opacity: 0.35 }}>|</span>
+
+          <span
+            data-testid="vp-shape-badge"
+            title={profileResult.profileShapeLabel}
+            style={{
+              padding: '1px 5px',
+              borderRadius: 3,
+              fontSize: 10,
+              fontWeight: 700,
+              background:
+                profileResult.profileShape === 'P'
+                  ? 'rgba(16, 185, 129, 0.18)'
+                  : profileResult.profileShape === 'b'
+                    ? 'rgba(239, 68, 68, 0.18)'
+                    : profileResult.profileShape === 'B'
+                      ? 'rgba(168, 85, 247, 0.18)'
+                      : 'rgba(56, 189, 248, 0.16)',
+              color:
+                profileResult.profileShape === 'P'
+                  ? '#10B981'
+                  : profileResult.profileShape === 'b'
+                    ? '#EF4444'
+                    : profileResult.profileShape === 'B'
+                      ? '#C084FC'
+                      : '#38BDF8',
+            }}
+          >
+            {profileResult.profileShape}-Shape
+          </span>
+        </>
+      )}
+
+      <span style={{ opacity: 0.35 }}>|</span>
+
+      {/* Hide / Show button */}
+      <button
+        type="button"
+        title={isHidden ? 'Show Volume Profile' : 'Hide Volume Profile'}
+        aria-label={isHidden ? 'Show Volume Profile' : 'Hide Volume Profile'}
+        data-testid="vp-hide-btn"
+        style={{
+          background: 'none',
+          border: 'none',
+          cursor: 'pointer',
+          color: 'inherit',
+          padding: 2,
+          display: 'flex',
+          alignItems: 'center',
+          opacity: 0.8,
+        }}
+        onClick={handleToggleHidden}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        {isHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+      </button>
+
+      {/* Settings button */}
+      <button
+        type="button"
+        title="Open Volume Profile Settings (Double-click)"
+        data-testid="vp-open-settings-btn"
+        style={{
+          background: 'none',
+          border: 'none',
+          cursor: 'pointer',
+          color: 'inherit',
+          padding: 2,
+          display: 'flex',
+          alignItems: 'center',
+          opacity: 0.75,
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          openFRVPSettingsModal('vrvp');
+        }}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        <Settings size={12} />
+      </button>
+
+      {/* Quick close button */}
+      <button
+        type="button"
+        title="Turn off Volume Profile"
+        data-testid="vp-close-btn"
+        style={{
+          background: 'none',
+          border: 'none',
+          cursor: 'pointer',
+          color: 'inherit',
+          padding: 2,
+          display: 'flex',
+          alignItems: 'center',
+          opacity: 0.75,
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          setSelectedVolumeProfileId(null);
+          onToggleOff?.();
+        }}
+        onDoubleClick={(e) => e.stopPropagation()}
+      >
+        <X size={12} />
+      </button>
+    </div>
+  ) : null;
 
   return (
     <div
       className="volume-profile-overlay-container"
       data-testid="volume-profile-overlay"
       onDoubleClick={(e) => {
+        if (isHidden) return;
         e.stopPropagation();
         openFRVPSettingsModal('vrvp');
       }}
@@ -350,12 +812,12 @@ export const VolumeProfileCanvasOverlay = forwardRef<
         style={{
           width: '100%',
           height: '100%',
-          display: 'block',
+          display: isHidden ? 'none' : 'block',
         }}
       />
 
       {/* Interactive hit zone over the volume profile bars for click selection and double-click settings */}
-      {profileResult && (
+      {!isHidden && profileResult && (
         <div
           data-testid="volume-profile-hit-zone"
           title="Click to select, Double-click to open Volume Profile Settings"
@@ -382,111 +844,8 @@ export const VolumeProfileCanvasOverlay = forwardRef<
         />
       )}
 
-      {/* Institutional Profile Info Header Pill */}
-      {profileResult && (
-        <div
-          className="volume-profile-hud-pill"
-          data-testid="volume-profile-hud"
-          onClick={(e) => {
-            e.stopPropagation();
-            setSelectedVolumeProfileId('vrvp');
-            setSelectedIndicatorId(null);
-            setSelectedDrawingId(null);
-          }}
-          onDoubleClick={(e) => {
-            e.stopPropagation();
-            openFRVPSettingsModal('vrvp');
-          }}
-          style={{
-            position: 'absolute',
-            top: 10,
-            [isRight ? 'right' : 'left']: 12,
-            background: badgeBg,
-            border: `1px solid ${badgeBorder}`,
-            borderRadius: 4,
-            padding: '4px 8px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-            fontSize: 11,
-            fontWeight: 600,
-            color: badgeText,
-            boxShadow: '0 2px 6px rgba(0, 0, 0, 0.15)',
-            pointerEvents: 'auto',
-            backdropFilter: 'blur(4px)',
-            userSelect: 'none',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-            <span
-              style={{
-                display: 'inline-block',
-                width: 7,
-                height: 7,
-                borderRadius: '50%',
-                background: profileResult.volumeType === 'REAL_VOLUME' ? '#089981' : '#2962FF',
-              }}
-            />
-            <span style={{ fontWeight: 600 }}>
-              {profileResult.volumeType === 'REAL_VOLUME' ? 'Binance Real Vol' : 'Forex Intra-Vol'}
-            </span>
-          </div>
-
-          <span style={{ opacity: 0.35 }}>|</span>
-
-          <span>
-            POC: <b style={{ color: settings.pocColor }}>{profileResult.pocPrice.toFixed(instrument?.pricePrecision ?? 2)}</b>
-          </span>
-
-          <span style={{ opacity: 0.35 }}>|</span>
-
-          <span>
-            Total: <b>{formatVolumeProfileVolume(profileResult.totalVolume)}</b>
-          </span>
-
-          <span style={{ opacity: 0.35 }}>|</span>
-
-          {/* Settings button */}
-          <button
-            type="button"
-            title="Open Volume Profile Settings (Double-click)"
-            data-testid="vp-open-settings-btn"
-            style={{
-              background: 'none',
-              border: 'none',
-              cursor: 'pointer',
-              color: 'inherit',
-              padding: 2,
-              display: 'flex',
-              alignItems: 'center',
-              opacity: 0.75,
-            }}
-            onClick={() => openFRVPSettingsModal('vrvp')}
-          >
-            <Settings size={12} />
-          </button>
-
-          {/* Quick close button */}
-          <button
-            type="button"
-            title="Turn off Volume Profile"
-            data-testid="vp-close-btn"
-            style={{
-              background: 'none',
-              border: 'none',
-              cursor: 'pointer',
-              color: 'inherit',
-              padding: 2,
-              display: 'flex',
-              alignItems: 'center',
-              opacity: 0.75,
-            }}
-            onClick={() => onToggleOff?.()}
-          >
-            <X size={12} />
-          </button>
-        </div>
-      )}
+      {/* Institutional Profile Info Header Pill (portaled into unified left indicator stack when available) */}
+      {hudPill && (hudPortalContainer ? createPortal(hudPill, hudPortalContainer) : hudPill)}
     </div>
   );
 });

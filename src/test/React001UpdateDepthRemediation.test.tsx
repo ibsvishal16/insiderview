@@ -107,7 +107,7 @@ describe('REACT-001 — Maximum Update Depth Runtime Defect Diagnosis & Remediat
     const consoleErrorSpy = vi.spyOn(console, 'error');
     render(<TopToolbar />);
 
-    const exchanges = ['BINANCE', 'FYERS', 'COINDCX', 'EXNESS_API', 'ALL'] as const;
+    const exchanges = ['BINANCE', 'FYERS', 'EXNESS_API', 'ALL'] as const;
 
     act(() => {
       for (let i = 0; i < 20; i++) {
@@ -187,5 +187,61 @@ describe('REACT-001 — Maximum Update Depth Runtime Defect Diagnosis & Remediat
       call.some((arg) => typeof arg === 'string' && arg.includes('Maximum update depth exceeded'))
     );
     expect(errors.length).toBe(0);
+  });
+
+  it('Scenario 4: Renko ATR with zero lattice anchor (initial open < boxSize) does not trigger Maximum update depth exceeded', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error');
+    const now = 1_700_000_000_000;
+    const weeklyCandles: CanonicalCandle[] = Array.from({ length: 20 }, (_, i) => {
+      const open = i === 0 ? 3229.22 : 15000 + i * 2500;
+      const close = open + (i % 2 === 0 ? 1800 : -900);
+      return {
+        symbol: 'BTCUSD',
+        instrumentId: 'BINANCE:SPOT:BTCUSD',
+        timeframe: '1W',
+        openTimeMs: now + i * 7 * 86_400_000,
+        open,
+        high: Math.max(open, close) + 1200,
+        low: Math.max(100, Math.min(open, close) - 700),
+        close,
+        volume: 1000 + i * 50,
+        isComplete: true,
+        source: 'TEST_FIXTURE',
+        ingestedAt: new Date(now + i * 7 * 86_400_000).toISOString(),
+      };
+    });
+
+    act(() => {
+      useAppStore.setState({
+        activeChartType: 'renko',
+        activeTimeframe: '1W',
+        selectedSymbol: 'BTCUSD',
+        selectedInstrumentId: 'BINANCE:SPOT:BTCUSD',
+        selectedExchange: 'BINANCE',
+        candles: weeklyCandles,
+        chartSettings: {
+          ...useAppStore.getState().chartSettings,
+          renkoMethod: 'ATR',
+          renkoSource: 'CLOSE',
+          renkoAtrPeriod: 14,
+          renkoAtrMultiplier: 1,
+          renkoLockedAtrBoxes: { 'BINANCE:SPOT:BTCUSD|1W|14|1': 7020.95 },
+          renkoLockedAnchors: {},
+        },
+      });
+    });
+
+    render(<CandlestickChartWorkspace />);
+
+    await waitFor(() => {
+      const anchor = useAppStore.getState().chartSettings.renkoLockedAnchors?.['BINANCE:SPOT:BTCUSD|1W|14|1'];
+      expect(anchor).toBeDefined();
+      expect(anchor?.anchorPrice).toBeCloseTo(5029.22, 2);
+    });
+
+    const updateDepthErrors = consoleErrorSpy.mock.calls.filter((call) =>
+      call.some((arg) => typeof arg === 'string' && (arg.includes('Maximum update depth exceeded') || arg.includes('error #185')))
+    );
+    expect(updateDepthErrors.length).toBe(0);
   });
 });

@@ -20,6 +20,7 @@ import {
   recordOptionStrikeMeta,
 } from './trading/OptionPricingEngine';
 import type { InstrumentTickerSnapshot, OptionPositionMeta } from '../types/market';
+import { mergeCandlePreservingRange } from '../utils/candle-merge';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
   sanitizeChartTemplates,
@@ -46,7 +47,6 @@ import type {
   FootprintAvailability,
   FootprintLatestResponse,
   FootprintQueryResponse,
-  HeatmapViewResponse,
   Instrument,
   OptionChainSnapshot,
   OrderBookSnapshotView,
@@ -77,6 +77,7 @@ export class BackendCommunicationClient {
       gaps: DataGap[];
       hasMoreBefore?: boolean;
       coverage?: CandleCoverageMetadata;
+      requestedLimit?: number;
       cachedAtMs: number;
     }
   >();
@@ -91,6 +92,7 @@ export class BackendCommunicationClient {
     }
   >();
   private pendingDebounceCanceller: (() => void) | null = null;
+  private workspaceSavedPayloadCache = new WeakMap<object, Map<string, string>>();
   private logicalRangeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingLogicalRange: {
     seriesKey: string;
@@ -136,7 +138,7 @@ export class BackendCommunicationClient {
       return true;
     }
     this.pendingLogicalRange = null;
-    return this.saveUserWorkspaceProfile();
+    return this.saveUserWorkspaceProfile({ skipIfUnchanged: true });
   }
 
   public cancelPendingLogicalRange(): void {
@@ -151,12 +153,14 @@ export class BackendCommunicationClient {
     key: string,
     category: string,
     buildPayload: () => Record<string, unknown> | null,
+    options: { skipIfUnchanged?: boolean } = {},
   ): Promise<boolean> {
     const state = useAppStore.getState();
+    const saveFn = window.insiderview?.workspace?.saveKey;
     if (
       !state.currentUser ||
       state.authState !== 'AUTHENTICATED' ||
-      !window.insiderview?.workspace?.saveKey
+      !saveFn
     ) {
       return false;
     }
@@ -164,18 +168,40 @@ export class BackendCommunicationClient {
     if (!payload) {
       return false;
     }
+    let serialized: string | null = null;
+    try {
+      serialized = JSON.stringify(payload);
+    } catch {
+      serialized = null;
+    }
+    const cacheKey = `${state.currentUser.id}::${key}`;
+    if (options.skipIfUnchanged && serialized !== null) {
+      const fnCache = this.workspaceSavedPayloadCache.get(saveFn);
+      if (fnCache?.get(cacheKey) === serialized) {
+        return true;
+      }
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       const latest = useAppStore.getState();
       if (!latest.currentUser || latest.authState !== 'AUTHENTICATED') {
         return false;
       }
       try {
-        const resp = await window.insiderview.workspace.saveKey({
+        const resp = await saveFn({
           key,
           value: payload,
           category,
         });
-        return Boolean(resp?.ok !== false);
+        const ok = Boolean(resp?.ok !== false);
+        if (ok && serialized !== null) {
+          let fnCache = this.workspaceSavedPayloadCache.get(saveFn);
+          if (!fnCache) {
+            fnCache = new Map<string, string>();
+            this.workspaceSavedPayloadCache.set(saveFn, fnCache);
+          }
+          fnCache.set(`${latest.currentUser.id}::${key}`, serialized);
+        }
+        return ok;
       } catch {
         if (attempt === 0) {
           await new Promise((r) => setTimeout(r, 90));
@@ -189,6 +215,7 @@ export class BackendCommunicationClient {
     key: string,
     category: string,
     buildPayload: () => Record<string, unknown> | null,
+    options: { skipIfUnchanged?: boolean } = {},
   ): Promise<boolean> {
     const inFlight = this.inFlightWorkspaceSaves.get(key);
     if (inFlight) {
@@ -211,7 +238,7 @@ export class BackendCommunicationClient {
     const runFlight = async (): Promise<boolean> => {
       let result = false;
       try {
-        result = await this.executeWorkspaceSaveCall(key, category, buildPayload);
+        result = await this.executeWorkspaceSaveCall(key, category, buildPayload, options);
       } finally {
         const pending = this.pendingWorkspaceSaves.get(key);
         if (pending) {
@@ -220,6 +247,7 @@ export class BackendCommunicationClient {
             key,
             pending.category,
             pending.buildPayload,
+            options,
           )
             .then((nextOk) => {
               pending.resolvers.forEach((r) => r(nextOk));
@@ -252,6 +280,7 @@ export class BackendCommunicationClient {
   public invalidateCache(instrumentIdOrSymbol?: string): void {
     if (!instrumentIdOrSymbol) {
       this.seriesCache.clear();
+      this.workspaceSavedPayloadCache = new WeakMap<object, Map<string, string>>();
       return;
     }
     const target = instrumentIdOrSymbol.toUpperCase();
@@ -343,9 +372,21 @@ export class BackendCommunicationClient {
         latestCandleMs > 0 &&
         (latestCandleMs >= nowMs - (2 * tfMs + 60_000) ||
           (isForex && isForexMarketClosedAt(nowMs, latestCandleMs, identityKey)));
-      const isContinuous = isCandleSeriesContinuous(entry.candles, params.timeframe, identityKey);
+      const isContinuous = isCandleSeriesContinuous(
+        entry.candles,
+        params.timeframe,
+        identityKey,
+        entry.gaps,
+      );
 
-      if (isFresh && isContinuous) {
+      const requestedLimit = params.limit ?? 350;
+      const cachedLimitSatisfies =
+        typeof entry.requestedLimit === 'number' && entry.requestedLimit >= requestedLimit;
+      const hasSufficientDepth =
+        entry.candles.length >= requestedLimit ||
+        entry.hasMoreBefore === false ||
+        cachedLimitSatisfies;
+      if (isFresh && isContinuous && hasSufficientDepth) {
         // True LRU: refresh key position to most-recently-used on cache hit
         this.seriesCache.delete(key);
         this.seriesCache.set(key, entry);
@@ -665,6 +706,7 @@ export class BackendCommunicationClient {
         gaps: resp.gaps,
         hasMoreBefore: resp.hasMoreBefore,
         coverage: resp.coverage,
+        requestedLimit: params.limit ?? 350,
         cachedAtMs: Date.now(),
       });
     }
@@ -694,7 +736,10 @@ export class BackendCommunicationClient {
     return fallback;
   }
 
-  public async saveChartSettings(settings?: ChartSettings): Promise<boolean> {
+  public async saveChartSettings(
+    settings?: ChartSettings,
+    options: { skipIfUnchanged?: boolean } = {},
+  ): Promise<boolean> {
     const sanitized = sanitizeChartSettings(
       settings ?? useAppStore.getState().chartSettings,
       DEFAULT_CHART_SETTINGS,
@@ -705,13 +750,18 @@ export class BackendCommunicationClient {
       state.currentUser &&
       window.insiderview?.workspace?.saveKey
     ) {
-      return this.saveWorkspaceKeySerialized('chart_settings', 'chart', () => {
-        const latest = useAppStore.getState();
-        return sanitizeChartSettings(
-          latest.chartSettings,
-          DEFAULT_CHART_SETTINGS,
-        ) as unknown as Record<string, unknown>;
-      });
+      return this.saveWorkspaceKeySerialized(
+        'chart_settings',
+        'chart',
+        () => {
+          const latest = useAppStore.getState();
+          return sanitizeChartSettings(
+            latest.chartSettings,
+            DEFAULT_CHART_SETTINGS,
+          ) as unknown as Record<string, unknown>;
+        },
+        options,
+      );
     }
     if (!window.insiderview?.settings) {
       return false;
@@ -753,7 +803,10 @@ export class BackendCommunicationClient {
     return fallback;
   }
 
-  public async saveWorkspaceLayout(layout?: WorkspaceLayoutSettings): Promise<boolean> {
+  public async saveWorkspaceLayout(
+    layout?: WorkspaceLayoutSettings,
+    options: { skipIfUnchanged?: boolean } = {},
+  ): Promise<boolean> {
     const sanitized = sanitizeWorkspaceLayout(
       layout ?? useAppStore.getState().workspaceLayout,
       DEFAULT_WORKSPACE_LAYOUT,
@@ -764,13 +817,18 @@ export class BackendCommunicationClient {
       state.currentUser &&
       window.insiderview?.workspace?.saveKey
     ) {
-      return this.saveWorkspaceKeySerialized('workspace_layout', 'workspace', () => {
-        const latest = useAppStore.getState();
-        return sanitizeWorkspaceLayout(
-          latest.workspaceLayout,
-          DEFAULT_WORKSPACE_LAYOUT,
-        ) as unknown as Record<string, unknown>;
-      });
+      return this.saveWorkspaceKeySerialized(
+        'workspace_layout',
+        'workspace',
+        () => {
+          const latest = useAppStore.getState();
+          return sanitizeWorkspaceLayout(
+            latest.workspaceLayout,
+            DEFAULT_WORKSPACE_LAYOUT,
+          ) as unknown as Record<string, unknown>;
+        },
+        options,
+      );
     }
     if (!window.insiderview?.settings) {
       return false;
@@ -842,6 +900,7 @@ export class BackendCommunicationClient {
     const s = useAppStore.getState();
     return {
       theme: s.appTheme,
+      uiStyle: s.uiStyle,
       watchlists: s.watchlists,
       activeWatchlistId: s.activeWatchlistId,
       watchlistViewPrefs: s.watchlistViewPrefs,
@@ -860,8 +919,36 @@ export class BackendCommunicationClient {
       magnetEnabled: s.magnetEnabled,
       drawingsLocked: s.drawingsLocked,
       drawingsHidden: s.drawingsHidden,
+      drawModeLocked: s.drawModeLocked,
+      showFavoriteBar: s.showFavoriteBar,
+      isCandleVisible: s.isCandleVisible,
+      isZenMode: s.isZenMode,
       indicators: s.indicators,
       footprintSettings: s.footprintSettings,
+      isMarketProfileActive: s.isMarketProfileActive,
+      marketProfileSettings: s.marketProfileSettings,
+      volumeProfileSettings: s.volumeProfileSettings,
+      frvpSettings: s.frvpSettings,
+      svpSettings: s.svpSettings,
+      pvpSettings: s.pvpSettings,
+      avpSettings: s.avpSettings,
+      adpSettings: s.adpSettings,
+      frdpSettings: s.frdpSettings,
+      vdpSettings: s.vdpSettings,
+      chartTabs: s.chartTabs,
+      activeTabId: s.activeTabId,
+      multiChartLayout: s.multiChartLayout,
+      isPaperBottomPanelOpen: s.isPaperBottomPanelOpen,
+      bottomTradingMode: s.bottomTradingMode,
+      paperBottomPanelHeight: s.paperBottomPanelHeight,
+      paperDefaultQty: s.paperDefaultQty,
+      isOrderBookEnabled: s.isOrderBookEnabled,
+      isTimeSalesEnabled: s.isTimeSalesEnabled,
+      optionChainUnderlying: s.optionChainUnderlying,
+      optionChainExpiry: s.optionChainExpiry,
+      optionChainProvider: s.optionChainProvider,
+      oneClickRequireConfirmation: s.oneClickRequireConfirmation,
+      v2TimezoneSelection: s.v2TimezoneSelection,
       chartVisibleLogicalRange: s.chartVisibleLogicalRange,
       savedLogicalRanges: s.savedLogicalRanges,
       activeWorkspace: s.activeWorkspace,
@@ -869,33 +956,58 @@ export class BackendCommunicationClient {
     };
   }
 
-  public async saveUserWorkspaceProfile(): Promise<boolean> {
-    return this.saveWorkspaceKeySerialized('workspace_profile', 'workspace', () =>
-      this.buildCurrentWorkspaceProfile() as unknown as Record<string, unknown>,
+  public async saveUserWorkspaceProfile(options: { skipIfUnchanged?: boolean } = {}): Promise<boolean> {
+    return this.saveWorkspaceKeySerialized(
+      'workspace_profile',
+      'workspace',
+      () => this.buildCurrentWorkspaceProfile() as unknown as Record<string, unknown>,
+      options,
     );
   }
 
-  public async saveUserDrawings(drawings?: ChartDrawingObject[]): Promise<boolean> {
-    return this.saveWorkspaceKeySerialized('chart_drawings', 'chart', () => {
-      const latest = useAppStore.getState();
-      const list = sanitizeUserDrawings(drawings ?? latest.drawings);
-      const toolDefaults = sanitizeDrawingToolDefaults(latest.drawingToolDefaults);
-      const templates = sanitizeDrawingTemplates(latest.drawingTemplates);
-      return { drawings: list, toolDefaults, templates } as unknown as Record<string, unknown>;
-    });
+  public async saveUserDrawings(
+    drawings?: ChartDrawingObject[],
+    options: { skipIfUnchanged?: boolean } = {},
+  ): Promise<boolean> {
+    return this.saveWorkspaceKeySerialized(
+      'chart_drawings',
+      'chart',
+      () => {
+        const latest = useAppStore.getState();
+        const list = sanitizeUserDrawings(drawings ?? latest.drawings);
+        const toolDefaults = sanitizeDrawingToolDefaults(latest.drawingToolDefaults);
+        const templates = sanitizeDrawingTemplates(latest.drawingTemplates);
+        return { drawings: list, toolDefaults, templates } as unknown as Record<string, unknown>;
+      },
+      options,
+    );
   }
 
-  public async saveChartTemplates(templates?: ChartSettingsTemplate[]): Promise<boolean> {
-    return this.saveWorkspaceKeySerialized('chart_templates', 'chart', () => {
-      const list = sanitizeChartTemplates(templates ?? useAppStore.getState().chartTemplates);
-      return { templates: list } as unknown as Record<string, unknown>;
-    });
+  public async saveChartTemplates(
+    templates?: ChartSettingsTemplate[],
+    options: { skipIfUnchanged?: boolean } = {},
+  ): Promise<boolean> {
+    return this.saveWorkspaceKeySerialized(
+      'chart_templates',
+      'chart',
+      () => {
+        const list = sanitizeChartTemplates(templates ?? useAppStore.getState().chartTemplates);
+        return { templates: list } as unknown as Record<string, unknown>;
+      },
+      options,
+    );
   }
 
   public async flushAllWorkspaceState(): Promise<boolean> {
     this.pendingDebounceCanceller?.();
     await this.flushPendingLogicalRange();
     const state = useAppStore.getState();
+    try {
+      const { persistUiSessionSnapshot } = await import('../store/useAppStore');
+      persistUiSessionSnapshot(state);
+    } catch {
+      // ignore
+    }
     if (
       !state.currentUser ||
       state.authState !== 'AUTHENTICATED' ||
@@ -903,12 +1015,13 @@ export class BackendCommunicationClient {
     ) {
       return false;
     }
+    const skip = { skipIfUnchanged: true };
     const results = await Promise.all([
-      this.saveUserWorkspaceProfile(),
-      this.saveWorkspaceLayout(state.workspaceLayout),
-      this.saveChartSettings(state.chartSettings),
-      this.saveUserDrawings(state.drawings),
-      this.saveChartTemplates(state.chartTemplates),
+      this.saveUserWorkspaceProfile(skip),
+      this.saveWorkspaceLayout(state.workspaceLayout, skip),
+      this.saveChartSettings(state.chartSettings, skip),
+      this.saveUserDrawings(state.drawings, skip),
+      this.saveChartTemplates(state.chartTemplates, skip),
     ]);
     return results.every(Boolean);
   }
@@ -936,7 +1049,7 @@ export class BackendCommunicationClient {
     let matched = false;
     for (let i = updated.length - 1; i >= 0; i--) {
       if (updated[i].openTimeMs === openMs) {
-        updated[i] = candle;
+        updated[i] = mergeCandlePreservingRange(updated[i], candle);
         matched = true;
         break;
       }
@@ -967,6 +1080,9 @@ export class BackendCommunicationClient {
     timeframe: Timeframe;
     exclusiveView?: boolean;
     autoBackfill?: boolean;
+    ownerId?: string;
+    streamType?: 'BARS' | 'KLINE' | 'QUOTES' | 'DEPTH' | 'TRADES';
+    reason?: string;
   }): Promise<Record<string, unknown>> {
     if (!window.insiderview?.stream) {
       return { status: 'UNAVAILABLE', streamState: 'DISCONNECTED' };
@@ -977,11 +1093,39 @@ export class BackendCommunicationClient {
   public async unsubscribeStream(params: {
     instrumentId: string;
     timeframe?: Timeframe;
+    ownerId?: string;
   }): Promise<Record<string, unknown>> {
     if (!window.insiderview?.stream) {
       return { status: 'UNAVAILABLE' };
     }
     return window.insiderview.stream.unsubscribe(params);
+  }
+
+  public async releaseOwnerLeases(params: {
+    ownerId: string;
+    instrumentId?: string;
+    timeframe?: Timeframe;
+  }): Promise<Record<string, unknown>> {
+    if (!window.insiderview?.stream?.releaseOwner) {
+      return { status: 'UNAVAILABLE', releasedKeys: [] };
+    }
+    return window.insiderview.stream.releaseOwner(params);
+  }
+
+  public async getStreamLeases(): Promise<Record<string, unknown>> {
+    if (!window.insiderview?.stream?.getLeases) {
+      return { activeLeasesCount: 0, leases: [] };
+    }
+    return window.insiderview.stream.getLeases();
+  }
+
+  public async notifyNetworkOnline(
+    reason = 'renderer_online',
+  ): Promise<{ ok: boolean; polledLeases: number }> {
+    if (!window.insiderview?.stream?.notifyNetworkOnline) {
+      return { ok: false, polledLeases: 0 };
+    }
+    return window.insiderview.stream.notifyNetworkOnline({ reason });
   }
 
   public async fetchFootprintClusters(params: {
@@ -1019,7 +1163,7 @@ export class BackendCommunicationClient {
           retentionDays: 10,
           retentionCutoffMs: 0,
           historicalFootprintAvailable: false,
-          historicalLimitation: 'Footprint requires live executed CoinDCX trades.',
+          historicalLimitation: 'Footprint requires live executed trades.',
           requestedRangeHasMissingHistory: true,
           recordedGaps: [],
         },
@@ -1241,50 +1385,52 @@ export class BackendCommunicationClient {
     return window.insiderview.timesales.get(params);
   }
 
-  public async fetchHeatmapSnapshots(params: {
+  public async fetchLargeOrders(filter?: {
     instrumentId?: string;
-    symbol: string;
+    limit?: number;
     startTimeMs?: number;
     endTimeMs?: number;
-    priceStep?: number;
-    limit?: number;
-  }): Promise<HeatmapViewResponse> {
-    const fallbackId = (params.instrumentId || params.symbol).trim().toUpperCase();
-    if (!window.insiderview?.heatmap) {
-      // Direct HTTP fallback if IPC bridge not available in browser/test mode
-      try {
-        const port = useAppStore.getState().backendStatus?.port || 64359;
-        const query = new URLSearchParams({
-          symbol: params.symbol,
-          limit: String(params.limit ?? 600),
-        });
-        if (params.instrumentId) query.set('instrumentId', params.instrumentId);
-        if (params.startTimeMs) query.set('startTimeMs', String(params.startTimeMs));
-        if (params.endTimeMs) query.set('endTimeMs', String(params.endTimeMs));
-        if (params.priceStep) query.set('priceStep', String(params.priceStep));
-        const res = await fetch(`http://127.0.0.1:${port}/api/v1/heatmap?${query.toString()}`);
-        if (res.ok) {
-          return await res.json();
-        }
-      } catch {
-        // Fallback
-      }
-      return {
-        instrumentId: fallbackId,
-        symbol: params.symbol.toUpperCase(),
-        provider: 'UNAVAILABLE',
-        productType: 'SPOT',
-        available: false,
-        reason: 'Heatmap IPC bridge is unavailable.',
-        priceStep: params.priceStep ?? 0,
-        maxObservedQty: 0,
-        captureRange: { earliestMs: null, latestMs: null, snapshotCount: 0 },
-        gaps: [],
-        columns: [],
-        methodologyNote: 'Heatmap bridge unavailable in this runtime context.',
-      };
+    side?: 'BUY' | 'SELL';
+    minNotionalValue?: number;
+  }): Promise<{
+    count: number;
+    source?: string;
+    events: Array<{
+      eventId: string;
+      instrumentId: string;
+      symbol: string;
+      provider: string;
+      timestampMs: number;
+      price: number;
+      qty: number;
+      notionalValue: number;
+      side: 'BUY' | 'SELL';
+      eventType?: string;
+      thresholdUsed?: number;
+    }>;
+  }> {
+    if (!window.insiderview?.storage?.getLargeOrders) {
+      return { count: 0, events: [] };
     }
-    return window.insiderview.heatmap.get(params);
+    const res = (await window.insiderview.storage.getLargeOrders(filter)) as {
+      count?: number;
+      source?: string;
+      events?: Array<{
+        eventId: string;
+        instrumentId: string;
+        symbol: string;
+        provider: string;
+        timestampMs: number;
+        price: number;
+        qty: number;
+        notionalValue: number;
+        side: 'BUY' | 'SELL';
+        eventType?: string;
+        thresholdUsed?: number;
+      }>;
+    } | null;
+    const events = Array.isArray(res?.events) ? res.events : [];
+    return { count: events.length, source: res?.source, events };
   }
 
   public async fetchDeribitOptionCandles(symbol: string, timeframe: string, limit = 350): Promise<CanonicalCandle[] | null> {
@@ -1327,13 +1473,8 @@ export class BackendCommunicationClient {
 
         // 2. Resolve underlying spot price accurately across all exchange formats
         const spotCandidates = [
-          storeSnap[`COINDCX:SPOT:${und}USDT`]?.lastPrice,
-          storeSnap[`COINDCX:FUTURES:B-${und}_USDT`]?.lastPrice,
           storeSnap[`BINANCE:SPOT:${und}USDT`]?.lastPrice,
-          storeSnap[`BINANCE:FUTURES:${und}USDT`]?.lastPrice,
           storeSnap[`${und}USDT`]?.lastPrice,
-          storeSnap[`B-${und}_USDT`]?.lastPrice,
-          storeSnap[`${und}_USDT`]?.lastPrice,
           storeSnap[und]?.lastPrice,
         ];
         let liveSpot = spotCandidates.find((p) => typeof p === 'number' && p > 0);
@@ -1462,6 +1603,13 @@ export class BackendCommunicationClient {
     });
   }
 
+  private inFlightOptionChains = new Map<string, Promise<OptionChainSnapshot>>();
+  private inFlightOptionWallScans = new Map<string, Promise<import('../types/market').OptionWallScanResponse>>();
+  private optionWallScanCache = new Map<
+    string,
+    { atMs: number; data: import('../types/market').OptionWallScanResponse }
+  >();
+
   public async fetchOptionChain(params: {
     underlying?: string;
     provider?: string;
@@ -1471,11 +1619,18 @@ export class BackendCommunicationClient {
   }): Promise<OptionChainSnapshot> {
     const underlying = (params.underlying || 'BTC').toUpperCase().replace(/(?:USDT|USD)$/i, '');
     let provider = (params.provider || 'DERIBIT').toUpperCase();
-    if (provider === 'BINANCE') {
+    // Strictly allow only NSE / FYERS, DERIBIT, and COINDCX
+    if (provider !== 'NSE' && provider !== 'FYERS' && provider !== 'DERIBIT' && provider !== 'COINDCX') {
       provider = 'DERIBIT';
     }
     const passedSpot = params.spotPrice ?? params.spot_price;
+    const dedupKey = `${provider}::${underlying}::${params.expiry || ''}`;
+    const existingFlight = this.inFlightOptionChains.get(dedupKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
 
+    const requestPromise = (async (): Promise<OptionChainSnapshot> => {
     let result: OptionChainSnapshot | null = null;
     if (window.insiderview?.options?.chain) {
       try {
@@ -1483,6 +1638,7 @@ export class BackendCommunicationClient {
           ...params,
           underlying,
           provider,
+          ...(typeof passedSpot === 'number' && Number.isFinite(passedSpot) ? { spot_price: passedSpot } : {}),
         });
       } catch (err) {
         console.warn('Option chain IPC failed, falling back to local matrix:', err);
@@ -1534,6 +1690,43 @@ export class BackendCommunicationClient {
       dataProvenance: 'UNAVAILABLE',
       isStale: false,
     };
+    })().finally(() => {
+      this.inFlightOptionChains.delete(dedupKey);
+    });
+
+    this.inFlightOptionChains.set(dedupKey, requestPromise);
+    return requestPromise;
+  }
+
+  public async fetchLiveQuotes(
+    symbols?: string[],
+  ): Promise<
+    Record<
+      string,
+      {
+        key: string;
+        instrumentId: string;
+        symbol: string;
+        lastPrice: number;
+        changeAbs: number;
+        changePercent: number;
+        volume: number;
+        source: string;
+        updatedAtMs: number;
+      }
+    >
+  > {
+    try {
+      if (window.insiderview?.quotes?.batch) {
+        const res = await window.insiderview.quotes.batch({ symbols });
+        if (res && res.quotes && typeof res.quotes === 'object') {
+          return res.quotes;
+        }
+      }
+    } catch (err) {
+      console.warn('[BackendClient] fetchLiveQuotes error:', err);
+    }
+    return {};
   }
 
   public async fetchNseTopMovers(params?: {
@@ -1578,19 +1771,40 @@ export class BackendCommunicationClient {
     const market = (params?.market || 'ALL') as 'ALL' | 'NSE' | 'CRYPTO';
     const thresholdPct = Math.max(0.1, Math.min(15.0, Number(params?.thresholdPct ?? 1.0) || 1.0));
     const wallFilter = (params?.wallFilter || 'ALL').toUpperCase();
+    const cacheKey = `${market}::${thresholdPct.toFixed(2)}::${wallFilter}`;
+    const cached = this.optionWallScanCache.get(cacheKey);
+    if (cached && Date.now() - cached.atMs < 15_000) {
+      return cached.data;
+    }
+    const existingFlight = this.inFlightOptionWallScans.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+    const flightPromise = (async (): Promise<import('../types/market').OptionWallScanResponse> => {
     try {
       if (window.insiderview?.scanner?.optionWalls) {
-        return await window.insiderview.scanner.optionWalls({ market, thresholdPct, wallFilter });
-      }
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      const query = new URLSearchParams({
-        market,
-        thresholdPct: String(thresholdPct),
-        wallFilter,
-      });
-      const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/option-walls?${query.toString()}`);
-      if (res.ok) {
-        return await res.json();
+        const ipcWalls = await window.insiderview.scanner.optionWalls({ market, thresholdPct, wallFilter });
+        if (ipcWalls && Array.isArray(ipcWalls.results) && ipcWalls.results.length > 0) {
+          this.optionWallScanCache.set(cacheKey, { atMs: Date.now(), data: ipcWalls });
+          return ipcWalls;
+        }
+      } else {
+        const port = useAppStore.getState().backendStatus?.port || 64359;
+        const query = new URLSearchParams({
+          market,
+          thresholdPct: String(thresholdPct),
+          wallFilter,
+        });
+        const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/option-walls?${query.toString()}`, {
+          signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(6000) : undefined,
+        });
+        if (res.ok) {
+          const json = (await res.json()) as import('../types/market').OptionWallScanResponse;
+          if (json && Array.isArray(json.results) && json.results.length > 0) {
+            this.optionWallScanCache.set(cacheKey, { atMs: Date.now(), data: json });
+          }
+          return json;
+        }
       }
     } catch {
       // Fall back to existing options:chain IPC when Electron main / backend hasn't been restarted yet
@@ -1668,14 +1882,16 @@ export class BackendCommunicationClient {
           const matchedWalls = allWalls.filter((w) => w.distancePct <= thresholdPct);
           const focusWall =
             wallFilter !== 'ALL'
-              ? allWalls.find((w) => w.type === wallFilter) ?? allWalls[0]
-              : allWalls[0];
+              ? allWalls.find((w) => w.type === wallFilter) ?? null
+              : allWalls[0] ?? null;
           const proximityStatus: 'AT_WALL' | 'NEAR_WALL' | 'WATCH' =
-            focusWall.distancePct <= 0.35
-              ? 'AT_WALL'
-              : focusWall.distancePct <= thresholdPct
-                ? 'NEAR_WALL'
-                : 'WATCH';
+            !focusWall
+              ? 'WATCH'
+              : focusWall.distancePct <= 0.35
+                ? 'AT_WALL'
+                : focusWall.distancePct <= thresholdPct
+                  ? 'NEAR_WALL'
+                  : 'WATCH';
           settled.push({
             underlying: chain.underlying || target.sym,
             market: target.mkt,
@@ -1691,10 +1907,10 @@ export class BackendCommunicationClient {
             gexPutWallStrike: chain.putGexWallStrike ?? null,
             gexCallWallStrike: chain.callGexWallStrike ?? null,
             netGexUsd: Number(chain.netGexUsd || 0),
-            nearestWallType: focusWall.type,
-            nearestWallLabel: focusWall.label,
-            nearestWallStrike: focusWall.strike,
-            nearestDistancePct: focusWall.distancePct,
+            nearestWallType: focusWall ? focusWall.type : null,
+            nearestWallLabel: focusWall ? focusWall.label : null,
+            nearestWallStrike: focusWall ? focusWall.strike : null,
+            nearestDistancePct: focusWall ? focusWall.distancePct : 999,
             proximityStatus,
             matchedWalls:
               wallFilter !== 'ALL'
@@ -1709,11 +1925,11 @@ export class BackendCommunicationClient {
       settled.sort(
         (a, b) =>
           (a.proximityStatus !== 'WATCH' ? 0 : 1) - (b.proximityStatus !== 'WATCH' ? 0 : 1) ||
-          a.nearestDistancePct - b.nearestDistancePct,
+          (a.nearestDistancePct ?? 999) - (b.nearestDistancePct ?? 999),
       );
 
       if (settled.length > 0) {
-        return {
+        const result: import('../types/market').OptionWallScanResponse = {
           market,
           wallFilter,
           thresholdPct,
@@ -1728,6 +1944,12 @@ export class BackendCommunicationClient {
           results: settled,
           updatedAtMs: Date.now(),
         };
+        if (this.optionWallScanCache.size >= 12) {
+          const oldest = this.optionWallScanCache.keys().next().value;
+          if (oldest !== undefined) this.optionWallScanCache.delete(oldest);
+        }
+        this.optionWallScanCache.set(cacheKey, { atMs: Date.now(), data: result });
+        return result;
       }
     } catch (err) {
       console.warn('[BackendClient] fetchOptionWallScan fallback error:', err);
@@ -1749,6 +1971,13 @@ export class BackendCommunicationClient {
       updatedAtMs: Date.now(),
       error: 'Unable to scan NSE & Crypto option chain walls right now.',
     };
+    })().finally(() => {
+      if (this.inFlightOptionWallScans.get(cacheKey) === flightPromise) {
+        this.inFlightOptionWallScans.delete(cacheKey);
+      }
+    });
+    this.inFlightOptionWallScans.set(cacheKey, flightPromise);
+    return flightPromise;
   }
 
   public async fetchFiiDiiFlow(params?: {
@@ -1792,7 +2021,7 @@ export class BackendCommunicationClient {
         dii5dCashNetCr: 0,
       },
       history: [],
-      dataProvenance: 'EXCHANGE_REAL',
+      dataProvenance: 'UNAVAILABLE',
       statusReason: 'Unable to reach NSE FII/DII data service right now.',
       updatedAtMs: Date.now(),
     };
@@ -1843,7 +2072,7 @@ export class BackendCommunicationClient {
         topOutflowSector: null,
       },
       sectors: [],
-      dataProvenance: 'EXCHANGE_REAL',
+      dataProvenance: 'UNAVAILABLE',
       statusReason: 'Unable to reach NSE Sector Rotation service right now.',
       updatedAtMs: Date.now(),
     };
@@ -1898,7 +2127,7 @@ export class BackendCommunicationClient {
         longUnwindingCount: 0,
       },
       items: [],
-      dataProvenance: 'EXCHANGE_REAL',
+      dataProvenance: 'UNAVAILABLE',
       statusReason: 'Unable to reach NSE F&O Buildup service right now.',
       updatedAtMs: Date.now(),
     };
@@ -1959,7 +2188,7 @@ export class BackendCommunicationClient {
         avgDelivPct: 0,
       },
       items: [],
-      dataProvenance: 'EXCHANGE_REAL',
+      dataProvenance: 'UNAVAILABLE',
       statusReason: 'Unable to reach NSE Delivery scanner service right now.',
       updatedAtMs: Date.now(),
     };
@@ -2013,7 +2242,7 @@ export class BackendCommunicationClient {
         topSpurtPct: 0,
       },
       items: [],
-      dataProvenance: 'EXCHANGE_REAL',
+      dataProvenance: 'UNAVAILABLE',
       statusReason: 'Unable to reach NSE F&O Ban & MWPL service right now.',
       updatedAtMs: Date.now(),
     };
@@ -2066,7 +2295,7 @@ export class BackendCommunicationClient {
         corpActionCount: 0,
       },
       items: [],
-      dataProvenance: 'EXCHANGE_REAL',
+      dataProvenance: 'UNAVAILABLE',
       statusReason: 'Unable to reach NSE Event Calendar service right now.',
       updatedAtMs: Date.now(),
     };
@@ -2142,7 +2371,6 @@ export class BackendCommunicationClient {
     }
 
     const deribitUnderlyings = ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX', 'TRX', 'HYPE'];
-    const deltaUnderlyings = ['BTC', 'ETH', 'XAUT', 'SOL'];
     const nseUnderlyings = [
       'NIFTY',
       'BANKNIFTY',
@@ -2165,9 +2393,6 @@ export class BackendCommunicationClient {
     const allSupported: Record<string, string[]> = {
       DERIBIT: deribitUnderlyings,
       BINANCE: deribitUnderlyings,
-      COINDCX: deltaUnderlyings,
-      DELTA: deltaUnderlyings,
-      DELTA_INDIA: deltaUnderlyings,
       NSE: nseUnderlyings,
       FYERS: nseUnderlyings,
       EXNESS: [],
@@ -2181,9 +2406,7 @@ export class BackendCommunicationClient {
         allSupported[prov] ||
         (isNseProv
           ? nseUnderlyings
-          : prov.includes('COINDCX') || prov.includes('DELTA')
-            ? deltaUnderlyings
-            : deribitUnderlyings),
+          : []),
       allSupported,
       timestampMs: Date.now(),
     };
@@ -2643,7 +2866,11 @@ export class BackendCommunicationClient {
   public async fetchPythonScripts(): Promise<import('../types/market').PythonScriptListResponse> {
     try {
       if (window.insiderview?.scripts?.list) {
-        return await window.insiderview.scripts.list();
+        const raw = await window.insiderview.scripts.list();
+        return {
+          templates: Array.isArray(raw?.templates) ? raw.templates : [],
+          scripts: Array.isArray(raw?.scripts) ? raw.scripts : [],
+        };
       }
       const res = await fetch(`${this.getBaseApiUrl()}/scripts`);
       if (res.ok) {
@@ -2669,7 +2896,12 @@ export class BackendCommunicationClient {
   }> {
     try {
       if (window.insiderview?.scripts?.save) {
-        return await window.insiderview.scripts.save(payload);
+        const raw = await window.insiderview.scripts.save(payload);
+        return {
+          ok: Boolean(raw?.ok ?? (raw as unknown as { status?: string })?.status === 'OK'),
+          script: raw?.script,
+          scripts: Array.isArray(raw?.scripts) ? raw.scripts : [],
+        };
       }
       const res = await fetch(`${this.getBaseApiUrl()}/scripts`, {
         method: 'POST',
@@ -2694,7 +2926,12 @@ export class BackendCommunicationClient {
   ): Promise<{ ok: boolean; deletedId: string; scripts: import('../types/market').PythonScriptDefinition[] }> {
     try {
       if (window.insiderview?.scripts?.remove) {
-        return await window.insiderview.scripts.remove(scriptId);
+        const raw = await window.insiderview.scripts.remove(scriptId);
+        return {
+          ok: Boolean(raw?.ok ?? (raw as unknown as { status?: string })?.status === 'OK'),
+          deletedId: raw?.deletedId || scriptId,
+          scripts: Array.isArray(raw?.scripts) ? raw.scripts : [],
+        };
       }
       const res = await fetch(`${this.getBaseApiUrl()}/scripts/${encodeURIComponent(scriptId)}`, {
         method: 'DELETE',
@@ -2735,7 +2972,21 @@ export class BackendCommunicationClient {
   }): Promise<import('../types/market').PythonScriptRunResponse> {
     try {
       if (window.insiderview?.scripts?.run) {
-        return await window.insiderview.scripts.run(payload);
+        const raw = await window.insiderview.scripts.run(payload);
+        return {
+          ok: Boolean(raw?.ok),
+          error: raw?.error,
+          symbol: raw?.symbol || payload.symbol || 'BTCUSDT',
+          timeframe: raw?.timeframe || payload.timeframe || '1h',
+          candleCount: typeof raw?.candleCount === 'number' ? raw.candleCount : payload.candles.length,
+          elapsedMs: raw?.elapsedMs,
+          startTimeSec: raw?.startTimeSec,
+          endTimeSec: raw?.endTimeSec,
+          plots: Array.isArray(raw?.plots) ? raw.plots : [],
+          markers: Array.isArray(raw?.markers) ? raw.markers : [],
+          logs: Array.isArray(raw?.logs) ? raw.logs : [],
+          backtest: raw?.backtest ?? null,
+        };
       }
       const res = await fetch(`${this.getBaseApiUrl()}/scripts/run`, {
         method: 'POST',
@@ -2775,7 +3026,17 @@ export class BackendCommunicationClient {
   public async fetchAiConfig(): Promise<import('../types/market').AiConfigStatus> {
     try {
       if (window.insiderview?.ai?.getConfig) {
-        return await window.insiderview.ai.getConfig();
+        const raw = await window.insiderview.ai.getConfig();
+        return {
+          hasApiKey: Boolean(raw?.hasApiKey),
+          maskedKey: typeof raw?.maskedKey === 'string' ? raw.maskedKey : '',
+          model: typeof raw?.model === 'string' && raw.model ? raw.model : 'gemini-2.5-flash',
+          defaultMode: raw?.defaultMode === 'api' && raw?.hasApiKey ? 'api' : 'normal',
+          supportedModels:
+            Array.isArray(raw?.supportedModels) && raw.supportedModels.length > 0
+              ? raw.supportedModels
+              : ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+        };
       }
       const res = await fetch(`${this.getBaseApiUrl()}/ai/config`);
       if (res.ok) {
@@ -2801,7 +3062,18 @@ export class BackendCommunicationClient {
   }): Promise<import('../types/market').AiConfigStatus & { ok?: boolean }> {
     try {
       if (window.insiderview?.ai?.saveConfig) {
-        return await window.insiderview.ai.saveConfig(payload);
+        const raw = await window.insiderview.ai.saveConfig(payload);
+        return {
+          ok: Boolean(raw?.ok ?? true),
+          hasApiKey: Boolean(raw?.hasApiKey),
+          maskedKey: typeof raw?.maskedKey === 'string' ? raw.maskedKey : '',
+          model: typeof raw?.model === 'string' && raw.model ? raw.model : payload.model || 'gemini-2.5-flash',
+          defaultMode: raw?.defaultMode === 'api' ? 'api' : 'normal',
+          supportedModels:
+            Array.isArray(raw?.supportedModels) && raw.supportedModels.length > 0
+              ? raw.supportedModels
+              : ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+        };
       }
       const res = await fetch(`${this.getBaseApiUrl()}/ai/config`, {
         method: 'POST',
@@ -2839,7 +3111,15 @@ export class BackendCommunicationClient {
   }): Promise<import('../types/market').AiChatResponse> {
     try {
       if (window.insiderview?.ai?.chat) {
-        return await window.insiderview.ai.chat(payload);
+        const raw = await window.insiderview.ai.chat(payload);
+        return {
+          ok: Boolean(raw?.ok ?? !raw?.error),
+          reply: typeof raw?.reply === 'string' ? raw.reply : '',
+          modeUsed: raw?.modeUsed === 'api' ? 'api' : 'normal',
+          suggestedCode: typeof raw?.suggestedCode === 'string' ? raw.suggestedCode : null,
+          suggestedMode: raw?.suggestedMode === 'backtest' ? 'backtest' : 'indicator',
+          error: typeof raw?.error === 'string' ? raw.error : undefined,
+        };
       }
       const res = await fetch(`${this.getBaseApiUrl()}/ai/chat`, {
         method: 'POST',

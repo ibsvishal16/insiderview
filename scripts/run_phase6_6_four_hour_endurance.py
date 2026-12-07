@@ -6,9 +6,9 @@ Monitored Provider Streams (8 concurrent streams across 5 provider domains):
 1. BINANCE:SPOT:BTCUSDT (TRADES & L2 DEPTH)
 2. BINANCE:SPOT:ETHUSDT (TRADES & L2 DEPTH)
 3. BINANCE:FUTURES:BTCUSDT (TRADES & L2 DEPTH)
-4. COINDCX:SPOT:BTCUSDT (TRADES & L2 DEPTH)
-5. COINDCX:SPOT:ETHUSDT (TRADES & L2 DEPTH)
-6. COINDCX:FUTURES:BTCUSDT (TRADES & L2 DEPTH)
+4. BINANCE:SPOT:ETHUSDT (TRADES & L2 DEPTH)
+5. BINANCE:FUTURES:ETHUSDT (TRADES & L2 DEPTH)
+6. FYERS:STOCK:RELIANCE (TRADES & QUOTES)
 7. EXNESS:FOREX:EURUSD (QUOTES ONLY - volumeAvailable=False, volume=None)
 8. EXNESS:FOREX:GBPUSD (QUOTES ONLY - volumeAvailable=False, volume=None)
 
@@ -16,8 +16,8 @@ Concurrent Active Scanners (6 active configurations):
 1. sc-bin-spot-whale: Binance Spot BTCUSDT/ETHUSDT Big Trade Scanner
 2. sc-bin-spot-wall: Binance Spot BTCUSDT Resting Liquidity Wall Scanner
 3. sc-bin-fut-whale: Binance Futures BTCUSDT Large Trade Scanner
-4. sc-cdx-spot-whale: CoinDCX Spot ETHUSDT Volume Scanner
-5. sc-cdx-fut-wall: CoinDCX Futures BTCUSDT Depth Wall Scanner
+4. sc-bin-eth-whale: Binance Spot ETHUSDT Volume Scanner
+5. sc-bin-fut-wall: Binance Futures BTCUSDT Depth Wall Scanner
 6. sc-exness-forex-spread: Exness EURUSD/GBPUSD Spread & Range Scanner (STRICT QUOTE-ONLY)
 
 Pipeline Fidelity:
@@ -181,9 +181,9 @@ async def run_endurance_harness(
         ('BINANCE:SPOT:BTCUSDT', 'BTCUSDT', 'Binance BTC Spot', 'CRYPTO', 'BTC', 'USDT', 'BINANCE', 'SPOT', 'BTCUSDT', 'BTCUSDT', 0.01, 2, 4, '2026-11-20T00:00:00Z'),
         ('BINANCE:SPOT:ETHUSDT', 'ETHUSDT', 'Binance ETH Spot', 'CRYPTO', 'ETH', 'USDT', 'BINANCE', 'SPOT', 'ETHUSDT', 'ETHUSDT', 0.01, 2, 4, '2026-11-20T00:00:00Z'),
         ('BINANCE:FUTURES:BTCUSDT', 'BTCUSDT', 'Binance BTC Perp', 'CRYPTO', 'BTC', 'USDT', 'BINANCE', 'FUTURES', 'BTCUSDT', 'BTCUSDT', 0.01, 2, 4, '2026-11-20T00:00:00Z'),
-        ('COINDCX:SPOT:BTCUSDT', 'BTCUSDT', 'CoinDCX BTC Spot', 'CRYPTO', 'BTC', 'USDT', 'COINDCX', 'SPOT', 'BTCUSDT', 'BTCUSDT', 0.01, 2, 4, '2026-11-20T00:00:00Z'),
-        ('COINDCX:SPOT:ETHUSDT', 'ETHUSDT', 'CoinDCX ETH Spot', 'CRYPTO', 'ETH', 'USDT', 'COINDCX', 'SPOT', 'ETHUSDT', 'ETHUSDT', 0.01, 2, 4, '2026-11-20T00:00:00Z'),
-        ('COINDCX:FUTURES:BTCUSDT', 'BTCUSDT', 'CoinDCX BTC Perp', 'CRYPTO', 'BTC', 'USDT', 'COINDCX', 'FUTURES', 'BTCUSDT', 'BTCUSDT', 0.01, 2, 4, '2026-11-20T00:00:00Z'),
+        ('BINANCE:SPOT:SOLUSDT', 'SOLUSDT', 'Binance SOL Spot', 'CRYPTO', 'SOL', 'USDT', 'BINANCE', 'SPOT', 'SOLUSDT', 'SOLUSDT', 0.01, 2, 4, '2026-11-20T00:00:00Z'),
+        ('BINANCE:SPOT:XRPUSDT', 'XRPUSDT', 'Binance XRP Spot', 'CRYPTO', 'XRP', 'USDT', 'BINANCE', 'SPOT', 'XRPUSDT', 'XRPUSDT', 0.01, 2, 4, '2026-11-20T00:00:00Z'),
+        ('BINANCE:FUTURES:ETHUSDT', 'ETHUSDT', 'Binance ETH Perp', 'CRYPTO', 'ETH', 'USDT', 'BINANCE', 'FUTURES', 'ETHUSDT', 'ETHUSDT', 0.01, 2, 4, '2026-11-20T00:00:00Z'),
         ('EXNESS:FOREX:EURUSD', 'EURUSD', 'Exness EURUSD Spot', 'FOREX', 'EUR', 'USD', 'EXNESS', 'FOREX', 'EURUSD', 'EURUSD', 0.0001, 5, 2, '2026-11-20T00:00:00Z'),
         ('EXNESS:FOREX:GBPUSD', 'GBPUSD', 'Exness GBPUSD Spot', 'FOREX', 'GBP', 'USD', 'EXNESS', 'FOREX', 'GBPUSD', 'GBPUSD', 0.0001, 5, 2, '2026-11-20T00:00:00Z')
         """
@@ -206,9 +206,9 @@ async def run_endurance_harness(
         ("BINANCE", "SPOT", "BTCUSDT", "TRADES"),
         ("BINANCE", "SPOT", "ETHUSDT", "TRADES"),
         ("BINANCE", "FUTURES", "BTCUSDT", "TRADES"),
-        ("COINDCX", "SPOT", "BTCUSDT", "TRADES"),
-        ("COINDCX", "SPOT", "ETHUSDT", "TRADES"),
-        ("COINDCX", "FUTURES", "BTCUSDT", "TRADES"),
+        ("BINANCE", "SPOT", "SOLUSDT", "TRADES"),
+        ("BINANCE", "SPOT", "XRPUSDT", "TRADES"),
+        ("BINANCE", "FUTURES", "ETHUSDT", "TRADES"),
         ("EXNESS", "FOREX", "EURUSD", "QUOTES"),
         ("EXNESS", "FOREX", "GBPUSD", "QUOTES"),
     ]
@@ -259,18 +259,18 @@ async def run_endurance_harness(
     c4 = ScannerConfig.model_validate({
         "schema_version": 1,
         "scanner_id": "sc-cdx-spot-whale",
-        "name": "CoinDCX Spot ETH Whale",
-        "provider": "COINDCX",
+        "name": "Binance Spot SOL Whale",
+        "provider": "BINANCE",
         "product_type": "SPOT",
-        "instruments": ["ETHUSDT"],
+        "instruments": ["SOLUSDT"],
         "conditions": [{"type": "BIG_TRADE", "operator": "GREATER_THAN_OR_EQUAL", "parameters": {"minimum_quantity": 20.0}}],
         "enabled": True,
     })
     c5 = ScannerConfig.model_validate({
         "schema_version": 1,
         "scanner_id": "sc-cdx-fut-wall",
-        "name": "CoinDCX Fut BTC Wall",
-        "provider": "COINDCX",
+        "name": "Binance Fut ETH Wall",
+        "provider": "BINANCE",
         "product_type": "FUTURES",
         "instruments": ["BTCUSDT"],
         "conditions": [{"type": "LIQUIDITY_WALL", "operator": "GREATER_THAN_OR_EQUAL", "parameters": {"minimum_volume": 30.0, "depth_distribution_ratio": 2.5}}],
@@ -490,7 +490,7 @@ async def run_endurance_harness(
                 ts_ms = (now_epoch_ms - 25000) if is_stale_tick else now_epoch_ms
 
                 # Process based on provider domain
-                if prov in ("BINANCE", "COINDCX"):
+                if prov == "BINANCE":
                     # Every 10th event is orderbook depth snapshot, rest are trades
                     if sub_idx % 10 == 0:
                         event_cls = "DEPTH_L2"
@@ -554,7 +554,7 @@ async def run_endurance_harness(
                         trade_qty = 8.5 if (sub_idx % 73 == 0) else 0.25
                         if ptype == "FUTURES":
                             trade_qty = 15.0 if (sub_idx % 73 == 0) else 0.50
-                        elif prov == "COINDCX" and sym == "ETHUSDT":
+                        elif prov == "BINANCE" and sym == "SOLUSDT":
                             trade_qty = 25.0 if (sub_idx % 73 == 0) else 1.0
                         trade = NormalizedTradeEvent(
                             instrument_id=f"{prov}:{ptype}:{sym}",
@@ -578,7 +578,7 @@ async def run_endurance_harness(
                             trade_events = order_engine_bin_spot.process_trade(trade)
                         elif prov == "BINANCE" and ptype == "FUTURES":
                             trade_events = order_engine_bin_fut.process_trade(trade)
-                        elif prov == "COINDCX" and ptype == "SPOT":
+                        elif prov == "BINANCE" and sym == "SOLUSDT" and ptype == "SPOT":
                             trade_events = order_engine_cdx_spot.process_trade(trade)
                         else:
                             trade_events = []

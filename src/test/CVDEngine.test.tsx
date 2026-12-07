@@ -373,4 +373,45 @@ describe('Cumulative Volume Delta (CVD) Engine & Auto-Divergence Detector', () =
     expect(computed?.candles?.[0].downColor).toBe('#EE3344');
     expect(computed?.candles?.[0].data).toHaveLength(2);
   });
+
+  it('preserves fractional crypto volume delta without rounding to 0, uses real candle buyVolume/sellVolume, and skips cross-session false divergences', () => {
+    const baseMs = Date.UTC(2026, 10, 26, 23, 30, 0);
+    // 1. Fractional BTC volume (0.35 BTC) must NOT round to 0
+    const fracBars: CanonicalCandle[] = [
+      makeCandle(baseMs, 95_000, 95_100, 94_900, 95_080, 0.35),
+    ];
+    const fracRes = computeCVD(fracBars, undefined, { resetOnSession: false });
+    expect(fracRes.cvdLine[0].value).toBeCloseTo(0.091, 5);
+
+    // 2. Bullish price candle with genuine negative exchange taker delta (buyVolume < sellVolume => absorption!)
+    const realSplitBars: CanonicalCandle[] = [
+      {
+        ...makeCandle(baseMs, 95_000, 95_100, 94_980, 95_090, 12.5),
+        buyVolume: 3.0,
+        sellVolume: 9.5,
+      },
+    ];
+    const realSplitRes = computeCVD(realSplitBars, undefined, { resetOnSession: false });
+    expect(realSplitRes.cvdLine[0].value).toBeCloseTo(-6.5, 5);
+    expect(realSplitRes.deltaProvenance).toBe('FOOTPRINT');
+
+    // 3. Session reset at 00:00 UTC must NOT trigger false bearish divergence between yesterday's high CVD and today's reset CVD
+    const crossSessionBars: CanonicalCandle[] = [
+      makeCandle(Date.UTC(2026, 10, 26, 23, 0, 0), 100, 102, 99, 101, 5000),
+      makeCandle(Date.UTC(2026, 10, 26, 23, 15, 0), 101, 105, 100, 104, 8000),
+      makeCandle(Date.UTC(2026, 10, 26, 23, 30, 0), 104, 108, 103, 107, 9000), // Session 1 Swing High (huge +CVD)
+      makeCandle(Date.UTC(2026, 10, 26, 23, 45, 0), 107, 107, 102, 103, 1000),
+      makeCandle(Date.UTC(2026, 10, 27, 0, 0, 0), 103, 104, 101, 102, 500),    // 00:00 UTC Session 2 Reset!
+      makeCandle(Date.UTC(2026, 10, 27, 0, 15, 0), 102, 105, 101, 104, 800),
+      makeCandle(Date.UTC(2026, 10, 27, 0, 30, 0), 104, 112, 103, 111, 2000),  // Session 2 Higher High (smaller reset CVD)
+      makeCandle(Date.UTC(2026, 10, 27, 0, 45, 0), 111, 111, 106, 107, 800),
+      makeCandle(Date.UTC(2026, 10, 27, 1, 0, 0), 107, 108, 104, 105, 600),
+    ];
+    const resetDivRes = computeCVD(crossSessionBars, undefined, {
+      resetOnSession: true,
+      detectDivergence: true,
+      lookback: 2,
+    });
+    expect(resetDivRes.divergences).toHaveLength(0);
+  });
 });

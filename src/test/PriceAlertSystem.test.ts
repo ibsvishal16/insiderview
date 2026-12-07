@@ -9,7 +9,7 @@ describe('Price Alert System & Background Evaluation', () => {
       createAlertTarget: null,
       activeTriggeredAlertToast: null,
       selectedSymbol: 'BTCUSDT',
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
     });
   });
 
@@ -17,7 +17,7 @@ describe('Price Alert System & Background Evaluation', () => {
     const store = useAppStore.getState();
     const created = store.addPriceAlert({
       symbol: 'BTCUSDT',
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       displayName: 'BTCUSDT @ 65000',
       targetPrice: 65000,
       condition: 'crossing_up',
@@ -40,7 +40,7 @@ describe('Price Alert System & Background Evaluation', () => {
     store.addPriceAlert({
       id: 'alert-eth-1',
       symbol: 'ETHUSDT',
-      instrumentId: 'COINDCX:SPOT:ETHUSDT',
+      instrumentId: 'BINANCE:SPOT:ETHUSDT',
       displayName: 'ETHUSDT @ 3500',
       targetPrice: 3500,
       condition: 'crossing_up',
@@ -52,7 +52,7 @@ describe('Price Alert System & Background Evaluation', () => {
     });
 
     // Simulate price moving across 3500 from 3490 to 3510 via ticker snapshot or background stream
-    useAppStore.getState().evaluatePriceAlerts('COINDCX:SPOT:ETHUSDT', 3510);
+    useAppStore.getState().evaluatePriceAlerts('BINANCE:SPOT:ETHUSDT', 3510);
 
     const alertsAfter = useAppStore.getState().alerts;
     expect(alertsAfter[0].status).toBe('TRIGGERED');
@@ -69,7 +69,7 @@ describe('Price Alert System & Background Evaluation', () => {
     store.addPriceAlert({
       id: 'alert-test-toggle',
       symbol: 'SOLUSDT',
-      instrumentId: 'COINDCX:SPOT:SOLUSDT',
+      instrumentId: 'BINANCE:SPOT:SOLUSDT',
       displayName: 'SOLUSDT @ 150',
       targetPrice: 150,
       condition: 'greater_than',

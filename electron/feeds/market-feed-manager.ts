@@ -1,0 +1,1578 @@
+/**
+ * Market Data Feed Orchestrator (`MarketFeedManager`) — Zero-Server, Zero-WebSocket.
+ *
+ * Bridges pluggable TypeScript REST adapters (Binance Spot/Futures, and future FYERS / Exness / Samco)
+ * directly into the 3-tier `StorageEngine`:
+ *  - Tier 1 (RAM): `MarketHotCache` Ring-Buffers + Quotes
+ *  - Tier 2 (OLTP): `SqliteAppStore` `instruments_catalog`
+ *  - Tier 3 (OLAP): `DuckDbMarketStore` + ZSTD Parquet (Candles, Time & Sales, Auto-Detected Large Orders)
+ */
+
+import type { StorageEngine } from '../storage/storage-engine';
+import type { LargeOrderEvent, StoredCandle, TimeSalesTick } from '../storage/types';
+import { BinanceRestAdapter, resolveBinanceTarget } from './binance-rest-adapter';
+import { CoinDcxRestAdapter, resolveCoinDcxTarget } from './coindcx-rest-adapter';
+import {
+  EXNESS_ALLOWED_INSTRUMENT_IDS,
+  ExnessRestAdapter,
+  resolveExnessTarget,
+} from './exness-rest-adapter';
+import { FyersRestAdapter, resolveFyersTarget } from './fyers-rest-adapter';
+import type { LiveEventBatcher } from './live-event-batcher';
+import type {
+  CatalogInstrument,
+  FeedProviderStatus,
+  InstrumentCatalogFilter,
+  MarketFeedAdapter,
+  OrderBookSnapshotDTO,
+} from './types';
+
+export interface MarketFeedManagerOptions {
+  storage: StorageEngine;
+  adapters?: MarketFeedAdapter[];
+  liveBatcher?: LiveEventBatcher | null;
+  pollIntervalMs?: number;
+  largeOrderThresholdUsd?: number;
+  orderBookTtlMs?: number;
+  enableAutoPoll?: boolean;
+}
+
+interface ActiveLeaseEntry {
+  key: string;
+  instrumentId: string;
+  symbol: string;
+  timeframe: string;
+  owners: Set<string>;
+  bookOwners: Set<string>;
+  includeOrderBook: boolean;
+  lastPolledAtMs: number;
+  lastCandleOpenMs: number;
+  firstErrorAtMs: number;
+  nextRetryAtMs: number;
+  forceGapHeal: boolean;
+  emittedReconnecting: boolean;
+  lastError: string | null;
+  consecutiveErrors: number;
+}
+
+interface CachedOrderBookEntry {
+  snapshot: OrderBookSnapshotDTO;
+  fetchedAtMs: number;
+}
+
+const TIMEFRAME_DURATION_MS: Record<string, number> = {
+  '1s': 1_000,
+  '5s': 5_000,
+  '15s': 15_000,
+  '30s': 30_000,
+  '1m': 60_000,
+  '3m': 180_000,
+  '5m': 300_000,
+  '15m': 900_000,
+  '30m': 1_800_000,
+  '1h': 3_600_000,
+  '2h': 7_200_000,
+  '4h': 14_400_000,
+  '6h': 21_600_000,
+  '8h': 28_800_000,
+  '12h': 43_200_000,
+  '1d': 86_400_000,
+  '1D': 86_400_000,
+  '3d': 259_200_000,
+  '1w': 604_800_000,
+  '1W': 604_800_000,
+  '1M': 2_592_000_000,
+};
+
+export function getTimeframeMs(timeframe: string): number {
+  return TIMEFRAME_DURATION_MS[timeframe.trim()] ?? 60_000;
+}
+
+export class MarketFeedManager {
+  private readonly storage: StorageEngine;
+  private readonly adapters: MarketFeedAdapter[];
+  private readonly liveBatcher: LiveEventBatcher | null;
+  private readonly pollIntervalMs: number;
+  private readonly largeOrderThresholdUsd: number;
+  private readonly orderBookTtlMs: number;
+  private readonly enableAutoPoll: boolean;
+
+  private readonly inFlightCandleBackfills = new Map<string, Promise<StoredCandle[]>>();
+  private readonly inFlightTradeBackfills = new Map<string, Promise<TimeSalesTick[]>>();
+  private readonly backfilledRangeWatermark = new Map<string, { minRequestedStartMs: number; updatedAtMs: number }>();
+  private readonly orderBookCache = new Map<string, CachedOrderBookEntry>();
+  private readonly activeLeases = new Map<string, ActiveLeaseEntry>();
+  private readonly lastTradeWatermark = new Map<string, { maxMs: number; seenIdsAtMaxMs: Set<string> }>();
+  private readonly lastExness1sBar = new Map<
+    string,
+    { openTimeMs: number; open: number; high: number; low: number; close: number }
+  >();
+  private readonly maxOrderBookCacheEntries = 64;
+  private readonly maxTradeWatermarkEntries = 256;
+
+  private readonly inFlightLeases = new Set<string>();
+  private pollTimer: NodeJS.Timeout | null = null;
+  private totalPollsCompleted = 0;
+  private totalGapHeals = 0;
+  private lastRecoveredAtMs = 0;
+  private catalogSyncedFromRemote = false;
+
+  constructor(options: MarketFeedManagerOptions) {
+    this.storage = options.storage;
+    this.adapters =
+      options.adapters && options.adapters.length > 0
+        ? options.adapters
+        : [
+            new BinanceRestAdapter(),
+            new CoinDcxRestAdapter(),
+            new ExnessRestAdapter(),
+            new FyersRestAdapter(),
+          ];
+    this.liveBatcher = options.liveBatcher ?? null;
+    this.pollIntervalMs = Math.max(500, options.pollIntervalMs ?? 1_000);
+    this.largeOrderThresholdUsd = Math.max(1_000, options.largeOrderThresholdUsd ?? 50_000);
+    this.orderBookTtlMs = Math.max(250, options.orderBookTtlMs ?? 1_000);
+    this.enableAutoPoll = options.enableAutoPoll ?? true;
+  }
+
+  public start(): void {
+    this.ensureDefaultCatalogSeeded();
+  }
+
+  public getFyersAdapter(): FyersRestAdapter | null {
+    for (const adapter of this.adapters) {
+      if (adapter instanceof FyersRestAdapter) return adapter;
+    }
+    return null;
+  }
+
+  public getExnessAdapter(): ExnessRestAdapter | null {
+    for (const adapter of this.adapters) {
+      if (adapter instanceof ExnessRestAdapter) return adapter;
+    }
+    return null;
+  }
+
+  public stop(): void {
+    this.stopPoller();
+    this.activeLeases.clear();
+    this.inFlightLeases.clear();
+    this.inFlightCandleBackfills.clear();
+    this.inFlightTradeBackfills.clear();
+    this.backfilledRangeWatermark.clear();
+    this.orderBookCache.clear();
+    this.lastTradeWatermark.clear();
+    this.lastExness1sBar.clear();
+  }
+
+  private putOrderBookCache(key: string, entry: CachedOrderBookEntry): void {
+    if (this.orderBookCache.has(key)) {
+      this.orderBookCache.delete(key);
+    } else if (this.orderBookCache.size >= this.maxOrderBookCacheEntries) {
+      const oldestKey = this.orderBookCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.orderBookCache.delete(oldestKey);
+      }
+    }
+    this.orderBookCache.set(key, entry);
+  }
+
+  private ensureDefaultCatalogSeeded(): void {
+    if (!this.storage.isStarted()) return;
+    const missingDefaults: CatalogInstrument[] = [];
+    for (const adapter of this.adapters) {
+      if (adapter instanceof ExnessRestAdapter) {
+        this.storage.appStore.pruneProviderInstruments('EXNESS', EXNESS_ALLOWED_INSTRUMENT_IDS);
+        const existingExness = this.storage.appStore.listInstruments({ provider: 'EXNESS_API' });
+        const existingById = new Map(existingExness.map((i) => [i.id.toUpperCase(), i]));
+        const defaults = adapter.getDefaultInstruments();
+        const needsSync =
+          existingById.size !== defaults.length ||
+          defaults.some((d) => {
+            const cur = existingById.get(d.id.toUpperCase());
+            return (
+              !cur ||
+              Math.abs(cur.pipSize - d.pipSize) > 1e-9 ||
+              cur.pricePrecision !== d.pricePrecision ||
+              cur.providerPair !== d.providerPair
+            );
+          });
+        if (needsSync) {
+          missingDefaults.push(...defaults);
+        }
+        continue;
+      }
+      const existingForProvider = this.storage.appStore.listInstruments({ provider: adapter.id });
+      if (existingForProvider.length === 0) {
+        missingDefaults.push(...adapter.getDefaultInstruments());
+      } else if (adapter instanceof CoinDcxRestAdapter) {
+        adapter.hydratePairs(existingForProvider);
+      } else if (adapter instanceof FyersRestAdapter) {
+        adapter.hydrateCatalog(existingForProvider);
+      }
+    }
+    if (missingDefaults.length > 0) {
+      this.storage.appStore.upsertInstrumentsBatch(missingDefaults);
+    }
+  }
+
+  private findAdapter(instrumentIdOrSymbol: string, productType?: string): MarketFeedAdapter | null {
+    for (const adapter of this.adapters) {
+      if (adapter.canHandle(instrumentIdOrSymbol, productType)) {
+        return adapter;
+      }
+    }
+    return null;
+  }
+
+  private upsertHotQuote(params: {
+    instrumentId: string;
+    symbol: string;
+    lastPrice?: number;
+    bid?: number;
+    ask?: number;
+  }): void {
+    const existing = this.storage.hotCache.getQuote(params.instrumentId);
+    const lastPrice = params.lastPrice ?? existing?.lastPrice ?? params.bid ?? params.ask ?? 0;
+    const updatedAtMs = Date.now();
+    this.storage.hotCache.setQuote({
+      instrumentId: params.instrumentId,
+      symbol: params.symbol,
+      lastPrice,
+      bid: params.bid ?? existing?.bid,
+      ask: params.ask ?? existing?.ask,
+      changeAbs: existing?.changeAbs ?? 0,
+      changePercent: existing?.changePercent ?? 0,
+      volume24h: existing?.volume24h ?? 0,
+      updatedAtMs,
+    });
+    if (lastPrice > 0) {
+      this.liveBatcher?.pushQuoteUpdate({
+        instrumentId: params.instrumentId,
+        symbol: params.symbol,
+        ltp: lastPrice,
+        lastPrice,
+        bid: params.bid ?? existing?.bid ?? lastPrice,
+        ask: params.ask ?? existing?.ask ?? lastPrice,
+        timestampMs: updatedAtMs,
+      });
+    }
+  }
+
+  private emitTicksToBatcher(freshTicks: readonly TimeSalesTick[]): void {
+    if (!this.liveBatcher || freshTicks.length === 0) return;
+    for (const tick of freshTicks) {
+      const src = tick.provider.startsWith('COINDCX')
+        ? 'coindcx_rest'
+        : tick.provider === 'FYERS'
+          ? 'fyers_rest'
+          : 'binance_rest';
+      this.liveBatcher.pushTradeUpdate(tick, src);
+      if (tick.quoteValue >= this.largeOrderThresholdUsd) {
+        const whale: LargeOrderEvent = {
+          eventId: `whale:${tick.instrumentId}:${tick.timestampMs}:${tick.tradeId}`,
+          instrumentId: tick.instrumentId,
+          symbol: tick.symbol,
+          provider: tick.provider,
+          timestampMs: tick.timestampMs,
+          price: tick.price,
+          qty: tick.qty,
+          notionalValue: tick.quoteValue,
+          side: tick.side,
+          eventType: 'WHALE_TRADE',
+          thresholdUsed: this.largeOrderThresholdUsd,
+        };
+        this.liveBatcher.pushLargeOrderAlert(whale);
+      }
+    }
+  }
+
+  public resolveCanonicalInstrumentId(instrumentId: string | undefined, symbol = ''): string {
+    return this.normalizeInstrumentId(instrumentId, symbol);
+  }
+
+  private normalizeInstrumentId(instrumentId: string | undefined, symbol: string): string {
+    const raw = (instrumentId || symbol || '').trim().toUpperCase();
+    if (!raw) return 'BINANCE_SPOT:BTCUSDT';
+    if (raw.includes(':')) {
+      if (raw.startsWith('BINANCE:')) {
+        return resolveBinanceTarget(raw).instrumentId;
+      }
+      if (
+        raw.startsWith('COINDCX:') ||
+        raw.startsWith('COINDCX_SPOT:') ||
+        raw.startsWith('COINDCX_FUTURES:')
+      ) {
+        return resolveCoinDcxTarget(raw).instrumentId;
+      }
+      if (raw.startsWith('EXNESS:') || raw.startsWith('EXNESS_API:')) {
+        return resolveExnessTarget(raw).instrumentId;
+      }
+      if (raw.startsWith('FYERS:') || raw.startsWith('NSE:') || raw.startsWith('BSE:')) {
+        return resolveFyersTarget(raw).instrumentId;
+      }
+      return raw;
+    }
+    const matched = this.findAdapter(raw);
+    if (matched?.id === 'BINANCE') {
+      return resolveBinanceTarget(raw).instrumentId;
+    }
+    if (matched?.id === 'EXNESS_API') {
+      return resolveExnessTarget(raw).instrumentId;
+    }
+    if (matched?.id === 'FYERS') {
+      return resolveFyersTarget(raw).instrumentId;
+    }
+    return raw;
+  }
+
+  private extractSymbolFromInstrumentId(instrumentId: string, symbolHint?: string): string {
+    const cleanHint = (symbolHint || '').trim().toUpperCase();
+    if (cleanHint && !cleanHint.includes(':')) return cleanHint;
+    const lastSegment = instrumentId.includes(':')
+      ? instrumentId.split(':').pop() || instrumentId
+      : instrumentId;
+    return lastSegment.trim().toUpperCase();
+  }
+
+  private inferProductType(instrumentId: string, provider: string): string {
+    const upperId = instrumentId.toUpperCase();
+    const upperProv = provider.toUpperCase();
+    if (upperId.includes(':OPTIONS:')) return 'OPTIONS';
+    if (upperId.includes(':INDEX:')) return 'INDEX';
+    if (upperId.includes(':STOCK:')) return 'STOCK';
+    if (upperId.includes(':FOREX:') || upperProv === 'EXNESS' || upperProv === 'EXNESS_API') {
+      return 'FOREX';
+    }
+    if (upperProv.includes('FUTURES') || upperId.includes(':FUTURES:')) {
+      return 'FUTURES';
+    }
+    return 'SPOT';
+  }
+
+  // ---------------------------------------------------------------------------
+  // Instrument Catalog & Provider Health
+  // ---------------------------------------------------------------------------
+
+  public listInstruments(filter?: InstrumentCatalogFilter): {
+    count: number;
+    instruments: CatalogInstrument[];
+  } {
+    this.ensureDefaultCatalogSeeded();
+    const instruments = this.storage.isStarted()
+      ? this.storage.appStore.listInstruments(filter)
+      : this.adapters.flatMap((a) => a.getDefaultInstruments());
+    return {
+      count: instruments.length,
+      instruments,
+    };
+  }
+
+  public async refreshInstruments(): Promise<{
+    refreshed: boolean;
+    count: number;
+    syncedAt: string;
+    providers: FeedProviderStatus[];
+  }> {
+    this.ensureDefaultCatalogSeeded();
+    const fetchedAll: CatalogInstrument[] = [];
+
+    const settled = await Promise.allSettled(this.adapters.map((a) => a.fetchInstruments()));
+    for (const res of settled) {
+      if (res.status === 'fulfilled' && res.value.length > 0) {
+        fetchedAll.push(...res.value);
+      }
+    }
+
+    if (fetchedAll.length > 0 && this.storage.isStarted()) {
+      this.storage.appStore.upsertInstrumentsBatch(fetchedAll);
+      if (this.adapters.some((a) => a instanceof ExnessRestAdapter)) {
+        this.storage.appStore.pruneProviderInstruments('EXNESS', EXNESS_ALLOWED_INSTRUMENT_IDS);
+      }
+      this.catalogSyncedFromRemote = true;
+    }
+
+    const count = this.storage.isStarted() ? this.storage.appStore.countInstruments() : fetchedAll.length;
+    return {
+      refreshed: fetchedAll.length > 0,
+      count,
+      syncedAt: new Date().toISOString(),
+      providers: this.adapters.flatMap((a) => a.getStatus()),
+    };
+  }
+
+  public getProvidersStatus(extra?: Record<string, unknown>): Record<string, unknown> {
+    this.ensureDefaultCatalogSeeded();
+    const providers = this.adapters.flatMap((a) => a.getStatus());
+    const instrumentCount = this.storage.isStarted() ? this.storage.appStore.countInstruments() : 0;
+    return {
+      mode: 'local_http_rest_3tier',
+      transport: 'HTTP_REST',
+      catalogSyncedFromRemote: this.catalogSyncedFromRemote,
+      instrumentCount,
+      activeSubscriptions: this.activeLeases.size,
+      totalPollsCompleted: this.totalPollsCompleted,
+      largeOrderThresholdUsd: this.largeOrderThresholdUsd,
+      providers,
+      ...(extra ?? {}),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Candles (Cache-First Ring-Buffer/DuckDB + Single-Flight REST Auto-Backfill)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Fetch up to `targetBars` (<= 50,000) candles across backward 1,000-bar adapter windows
+   * when a multi-day range (e.g. 30-day Footprint) exceeds Binance's single-call 1,000-bar limit.
+   */
+  private async fetchPagedCandles(params: {
+    adapter: MarketFeedAdapter;
+    instrumentId: string;
+    symbol: string;
+    timeframe: string;
+    tfMs: number;
+    targetBars: number;
+    startTimeMs?: number;
+    endTimeMs?: number;
+  }): Promise<StoredCandle[]> {
+    const { adapter, instrumentId, symbol, timeframe, tfMs, targetBars, startTimeMs, endTimeMs } = params;
+    const singleRequestMax = instrumentId.startsWith('COINDCX_FUTURES:') ? 15_000 : 1000;
+    if (targetBars <= singleRequestMax || tfMs <= 0) {
+      return adapter.fetchCandles({
+        instrumentId,
+        symbol,
+        timeframe,
+        limit: Math.min(targetBars, singleRequestMax),
+        startTimeMs,
+        endTimeMs,
+      });
+    }
+
+    const effectiveEndMs =
+      typeof endTimeMs === 'number' && Number.isFinite(endTimeMs) && endTimeMs > 0
+        ? Math.floor(endTimeMs)
+        : Date.now();
+    const effectiveStartMs =
+      typeof startTimeMs === 'number' && Number.isFinite(startTimeMs) && startTimeMs > 0
+        ? Math.floor(startTimeMs)
+        : effectiveEndMs - targetBars * tfMs;
+
+    const totalChunks = Math.min(50, Math.max(1, Math.ceil(targetBars / 1000)));
+    const chunkDurationMs = 1000 * tfMs;
+    const windows: Array<{ start: number; end: number; limit: number }> = [];
+    let cursorEnd = effectiveEndMs;
+    for (let i = 0; i < totalChunks && cursorEnd > effectiveStartMs; i += 1) {
+      const cursorStart = Math.max(effectiveStartMs, cursorEnd - chunkDurationMs + tfMs);
+      const barsInChunk = Math.max(1, Math.min(1000, Math.ceil((cursorEnd - cursorStart) / tfMs) + 1));
+      windows.push({ start: cursorStart, end: cursorEnd, limit: barsInChunk });
+      cursorEnd = cursorStart - 1;
+    }
+
+    const byOpenMs = new Map<number, StoredCandle>();
+    const BATCH_SIZE = 8;
+    for (let offset = 0; offset < windows.length; offset += BATCH_SIZE) {
+      const batch = windows.slice(offset, offset + BATCH_SIZE);
+      const results = await Promise.all(
+        batch.map((w) =>
+          adapter
+            .fetchCandles({
+              instrumentId,
+              symbol,
+              timeframe,
+              limit: w.limit,
+              startTimeMs: w.start,
+              endTimeMs: w.end,
+            })
+            .catch(() => [] as StoredCandle[]),
+        ),
+      );
+      let anyReturned = false;
+      for (const rows of results) {
+        if (rows.length > 0) {
+          anyReturned = true;
+          for (const c of rows) {
+            byOpenMs.set(c.openTimeMs, c);
+          }
+        }
+      }
+      if (!anyReturned) break;
+    }
+
+    return Array.from(byOpenMs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+  }
+
+  public async getCandles(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: string;
+    limit?: number;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    autoBackfill?: boolean;
+    forceRefresh?: boolean;
+  }): Promise<{
+    instrumentId: string;
+    symbol: string;
+    provider: string;
+    timeframe: string;
+    count: number;
+    source: string;
+    candles: StoredCandle[];
+    hasMoreBefore: boolean;
+  }> {
+    const instrumentId = this.normalizeInstrumentId(params.instrumentId, params.symbol);
+    const symbol = this.extractSymbolFromInstrumentId(instrumentId, params.symbol);
+    const limit = Math.max(1, Math.min(50_000, Math.floor(params.limit ?? 500)));
+    const isUnbounded = (!params.startTimeMs || params.startTimeMs <= 0) && (!params.endTimeMs || params.endTimeMs <= 0);
+    const tfMs = getTimeframeMs(params.timeframe);
+
+    let local = await this.storage.getCandles({
+      instrumentId,
+      symbol,
+      timeframe: params.timeframe,
+      limit,
+      startTimeMs: params.startTimeMs,
+      endTimeMs: params.endTimeMs,
+    });
+
+    const isExnessSeries = instrumentId.startsWith('EXNESS:');
+    const sanitizeExnessAligned = (candles: StoredCandle[]): { candles: StoredCandle[]; hadOffGrid: boolean } => {
+      if (!isExnessSeries || tfMs <= 0 || tfMs > 86_400_000 || candles.length === 0) {
+        return { candles, hadOffGrid: false };
+      }
+      let hadOffGrid = false;
+      const merged = new Map<number, StoredCandle>();
+      for (const c of candles) {
+        const alignedOpen = Math.floor(c.openTimeMs / tfMs) * tfMs;
+        if (alignedOpen !== c.openTimeMs) {
+          hadOffGrid = true;
+        }
+        const existing = merged.get(alignedOpen);
+        if (!existing) {
+          merged.set(alignedOpen, alignedOpen === c.openTimeMs ? c : { ...c, openTimeMs: alignedOpen });
+        } else if (alignedOpen === c.openTimeMs) {
+          // Exact aligned candle is authoritative; discard stale off-grid tick pollution
+          merged.set(alignedOpen, c);
+        } else if (existing.openTimeMs !== alignedOpen) {
+          // Only merge off-grid ticks with each other when no aligned bar exists yet
+          existing.high = Math.max(existing.high, c.high);
+          existing.low = Math.min(existing.low, c.low);
+          if (c.updatedAtMs >= existing.updatedAtMs) {
+            existing.close = c.close;
+            existing.updatedAtMs = c.updatedAtMs;
+          }
+          existing.volume = Math.max(existing.volume, c.volume);
+        }
+      }
+      const sorted = Array.from(merged.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+      // Self-heal already-cached Yahoo 1m Forex flat snapshot bars (O === H === L === C) by chaining open = prev.close
+      if (tfMs === 60_000 && sorted.length >= 2) {
+        let flatCount = 0;
+        for (const bar of sorted) {
+          if (bar.open === bar.high && bar.high === bar.low && bar.low === bar.close) {
+            flatCount += 1;
+          }
+        }
+        if (flatCount / sorted.length >= 0.7) {
+          for (let i = 1; i < sorted.length; i += 1) {
+            const prev = sorted[i - 1];
+            const cur = sorted[i];
+            if (cur.open === cur.high && cur.high === cur.low && cur.low === cur.close) {
+              const chainedOpen = prev.close;
+              sorted[i] = {
+                ...cur,
+                open: chainedOpen,
+                high: Math.max(chainedOpen, cur.close),
+                low: Math.min(chainedOpen, cur.close),
+              };
+            }
+          }
+        }
+      }
+      return {
+        candles: sorted,
+        hadOffGrid,
+      };
+    };
+
+    const initialClean = sanitizeExnessAligned(local.candles);
+    local = { ...local, candles: initialClean.candles };
+
+    const earliestLocalMs = local.candles.length > 0 ? local.candles[0].openTimeMs : 0;
+    const latestLocalMs = local.candles.length > 0 ? local.candles[local.candles.length - 1].openTimeMs : 0;
+    const isStale = isUnbounded && latestLocalMs > 0 && Date.now() - latestLocalMs > Math.max(tfMs * 1.5, 15_000);
+    const expectedSpanEnd = params.endTimeMs && params.endTimeMs > 0 ? params.endTimeMs : Date.now();
+    const expectedTargetBars =
+      typeof params.startTimeMs === 'number' && params.startTimeMs > 0 && tfMs > 0
+        ? Math.min(limit, Math.max(1, Math.ceil((expectedSpanEnd - params.startTimeMs) / tfMs)))
+        : limit;
+    const effectiveTargetStartMs =
+      typeof params.startTimeMs === 'number' && params.startTimeMs > 0
+        ? params.startTimeMs
+        : expectedTargetBars > 500 && tfMs > 0
+          ? expectedSpanEnd - expectedTargetBars * tfMs
+          : 0;
+    const watermarkKey = `${instrumentId}::${params.timeframe}`;
+    const existingWatermark = this.backfilledRangeWatermark.get(watermarkKey);
+    const rangeAlreadyAttemptedRecently =
+      effectiveTargetStartMs > 0 &&
+      existingWatermark !== undefined &&
+      Date.now() - existingWatermark.updatedAtMs < 300_000 &&
+      existingWatermark.minRequestedStartMs <= effectiveTargetStartMs + tfMs * 4;
+    const missingDeepHistory =
+      effectiveTargetStartMs > 0 &&
+      !rangeAlreadyAttemptedRecently &&
+      (local.candles.length === 0 || earliestLocalMs > effectiveTargetStartMs + tfMs * 4) &&
+      local.candles.length < expectedTargetBars * 0.85;
+    const isOlderPagination = typeof params.endTimeMs === 'number' && params.endTimeMs > 0;
+    const minLocalForPage = isOlderPagination
+      ? Math.min(limit, Math.max(20, Math.floor(limit * 0.6)))
+      : Math.min(limit, 20);
+    const isInsufficient = local.candles.length < minLocalForPage || missingDeepHistory;
+    const needsBackfill =
+      params.autoBackfill !== false &&
+      (Boolean(params.forceRefresh) || isInsufficient || isStale || initialClean.hadOffGrid);
+
+    const adapter = this.findAdapter(instrumentId);
+    let source: string = local.source;
+
+    if (needsBackfill && adapter) {
+      const targetBarsNeeded = Math.max(limit, expectedTargetBars);
+      const flightKey = `${instrumentId}::${params.timeframe}::${params.startTimeMs ?? 0}::${params.endTimeMs ?? 0}::${limit}`;
+      const coarseKey = `${instrumentId}::${params.timeframe}::tail`;
+      let inflight = this.inFlightCandleBackfills.get(flightKey);
+      if (!inflight && !params.forceRefresh && (!params.endTimeMs || params.endTimeMs <= 0)) {
+        const coarseInflight = this.inFlightCandleBackfills.get(coarseKey);
+        if (coarseInflight) {
+          inflight = coarseInflight;
+        }
+      }
+      if (!inflight) {
+        inflight = this.fetchPagedCandles({
+          adapter,
+          instrumentId,
+          symbol,
+          timeframe: params.timeframe,
+          tfMs,
+          targetBars: targetBarsNeeded,
+          startTimeMs: params.startTimeMs,
+          endTimeMs: params.endTimeMs,
+        }).finally(() => {
+          this.inFlightCandleBackfills.delete(flightKey);
+          if (this.inFlightCandleBackfills.get(coarseKey) === inflight) {
+            this.inFlightCandleBackfills.delete(coarseKey);
+          }
+        });
+        this.inFlightCandleBackfills.set(flightKey, inflight);
+        if (!params.endTimeMs || params.endTimeMs <= 0) {
+          this.inFlightCandleBackfills.set(coarseKey, inflight);
+        }
+      }
+      if (effectiveTargetStartMs > 0) {
+        if (this.backfilledRangeWatermark.size >= 256) {
+          const oldest = this.backfilledRangeWatermark.keys().next().value;
+          if (oldest !== undefined) this.backfilledRangeWatermark.delete(oldest);
+        }
+        this.backfilledRangeWatermark.set(watermarkKey, {
+          minRequestedStartMs: existingWatermark
+            ? Math.min(existingWatermark.minRequestedStartMs, effectiveTargetStartMs)
+            : effectiveTargetStartMs,
+          updatedAtMs: Date.now(),
+        });
+      }
+
+      try {
+        const fetched = await inflight;
+        if (fetched.length > 0) {
+          const isDailyPlusTf = tfMs >= 86_400_000;
+          const retentionMs = (isDailyPlusTf ? 1825 : 30) * 86_400_000;
+          const hotLatest = this.storage.hotCache.getRecentCandles(instrumentId, params.timeframe, 1)?.[0];
+          const referenceLatestMs = hotLatest?.openTimeMs ?? 0;
+          const persistableCandles =
+            isOlderPagination && referenceLatestMs > 0
+              ? fetched.filter((c) => c.openTimeMs >= referenceLatestMs - retentionMs)
+              : fetched;
+          if (persistableCandles.length > 0) {
+            this.storage.ingestCandles(persistableCandles);
+          }
+          const last = fetched[fetched.length - 1];
+          if (!isOlderPagination) {
+            this.upsertHotQuote({
+              instrumentId,
+              symbol: last.symbol,
+              lastPrice: last.close,
+            });
+          }
+          // Merge local + fetched directly in RAM to avoid an extra blocking DuckDB flush+SELECT roundtrip
+          const mergedMap = new Map<number, StoredCandle>();
+          for (const c of local.candles) {
+            mergedMap.set(c.openTimeMs, c);
+          }
+          for (const c of fetched) {
+            if (typeof params.startTimeMs === 'number' && params.startTimeMs > 0 && c.openTimeMs < params.startTimeMs) {
+              continue;
+            }
+            if (typeof params.endTimeMs === 'number' && params.endTimeMs > 0 && c.openTimeMs > params.endTimeMs) {
+              continue;
+            }
+            const prev = mergedMap.get(c.openTimeMs);
+            if (!prev || c.updatedAtMs >= prev.updatedAtMs || (c.isComplete && !prev.isComplete)) {
+              mergedMap.set(c.openTimeMs, c);
+            }
+          }
+          const mergedClean = sanitizeExnessAligned(
+            Array.from(mergedMap.values()).sort((a, b) => a.openTimeMs - b.openTimeMs),
+          ).candles.slice(-limit);
+          local = {
+            candles: mergedClean,
+            source: 'duckdb',
+          };
+          source =
+            adapter.id === 'FYERS'
+              ? last.source || 'fyers_rest'
+              : adapter.id === 'EXNESS_API'
+                ? 'exness_rest'
+                : adapter.id === 'COINDCX'
+                  ? 'coindcx_rest'
+                  : 'binance_rest';
+        }
+      } catch {
+        // Offline or rate-limited: gracefully fall back to local 3-tier cache
+      }
+    }
+
+    const provider =
+      local.candles[0]?.provider ??
+      (instrumentId.startsWith('EXNESS:')
+        ? 'EXNESS_API'
+        : instrumentId.includes(':')
+          ? instrumentId.split(':')[0]
+          : 'LOCAL');
+
+    return {
+      instrumentId,
+      symbol,
+      provider,
+      timeframe: params.timeframe,
+      count: local.candles.length,
+      source,
+      candles: local.candles,
+      hasMoreBefore: isOlderPagination ? local.candles.length > 0 : true,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Time & Sales + Automatic Whale / Large Order Detection
+  // ---------------------------------------------------------------------------
+
+  public async getTimeSales(params: {
+    instrumentId?: string;
+    symbol: string;
+    limit?: number;
+    seedRecent?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const instrumentId = this.normalizeInstrumentId(params.instrumentId, params.symbol);
+    const symbol = this.extractSymbolFromInstrumentId(instrumentId, params.symbol);
+    const limit = Math.max(1, Math.min(1000, Math.floor(params.limit ?? 100)));
+
+    let local = await this.storage.getTimeSales({ instrumentId, limit });
+    const newestLocalMs = local.ticks.length > 0 ? local.ticks[0].timestampMs : 0;
+    const isStale = newestLocalMs === 0 || Date.now() - newestLocalMs > 5_000;
+    const adapter = this.findAdapter(instrumentId);
+
+    if (params.seedRecent !== false && adapter && (local.ticks.length < Math.min(limit, 10) || isStale)) {
+      const flightKey = `${instrumentId}::${limit}`;
+      let inflight = this.inFlightTradeBackfills.get(flightKey);
+      if (!inflight) {
+        inflight = adapter
+          .fetchRecentTrades({
+            instrumentId,
+            symbol,
+            limit: Math.min(limit, 500),
+          })
+          .finally(() => {
+            this.inFlightTradeBackfills.delete(flightKey);
+          });
+        this.inFlightTradeBackfills.set(flightKey, inflight);
+      }
+
+      try {
+        const fetched = await inflight;
+        const freshTicks = this.filterNewTicks(instrumentId, fetched);
+        if (freshTicks.length > 0) {
+          this.storage.ingestTimeSales(freshTicks, {
+            autoDetectLargeOrderThreshold: this.largeOrderThresholdUsd,
+          });
+          const newest = freshTicks[freshTicks.length - 1];
+          this.upsertHotQuote({
+            instrumentId,
+            symbol: newest.symbol,
+            lastPrice: newest.price,
+          });
+          this.emitTicksToBatcher(freshTicks);
+          local = await this.storage.getTimeSales({ instrumentId, limit });
+        }
+      } catch {
+        // Offline or transient error: return cached ticks
+      }
+    }
+
+    const provider =
+      local.ticks[0]?.provider ??
+      (instrumentId.startsWith('EXNESS:')
+        ? 'EXNESS_API'
+        : instrumentId.includes(':')
+          ? instrumentId.split(':')[0]
+          : 'LOCAL');
+    const productType = this.inferProductType(instrumentId, provider);
+    const isExnessQuoteOnly =
+      adapter?.id === 'EXNESS_API' || provider === 'EXNESS_API' || provider === 'EXNESS';
+    const isFyers = adapter?.id === 'FYERS' || provider === 'FYERS';
+    const fyersAdapter = isFyers ? this.getFyersAdapter() : null;
+    const fyersUnauthed = isFyers && (!fyersAdapter || !fyersAdapter.hasActiveAuth());
+    const fyersIndex = isFyers && productType === 'INDEX';
+    const isUnavailable = isExnessQuoteOnly || fyersUnauthed || fyersIndex;
+    const receiveNowMs = Date.now();
+
+    const trades = local.ticks.map((t) => ({
+      tradeId: t.tradeId,
+      hasExplicitTradeId: true,
+      instrumentId: t.instrumentId,
+      symbol: t.symbol,
+      provider: t.provider,
+      productType,
+      price: t.price,
+      quantity: t.qty,
+      timestampMs: t.timestampMs,
+      receiveTimestampMs: receiveNowMs,
+      aggressorSide: t.side === 'BUY' || t.side === 'SELL' ? t.side : 'UNCLASSIFIED',
+      isOutOfOrder: false,
+      isDelayed: false,
+      source: local.source,
+    }));
+
+    return {
+      instrumentId,
+      symbol,
+      provider,
+      productType,
+      available: !isUnavailable || trades.length > 0,
+      reason:
+        isUnavailable && trades.length === 0
+          ? fyersIndex
+            ? 'NSE/BSE cash indices are quote-only without executed tape. Select a Stock or Futures contract.'
+            : fyersUnauthed
+              ? 'Connect FYERS App ID & Access Token in Account → FYERS Settings for live NSE/BSE Quote-Rule Time & Sales.'
+              : 'Exness OTC Forex/CFD is a quote-only feed without exchange trade tape.'
+          : null,
+      count: trades.length,
+      source: local.source,
+      trades,
+    };
+  }
+
+  private filterNewTicks(instrumentId: string, ticks: TimeSalesTick[]): TimeSalesTick[] {
+    if (ticks.length === 0) return [];
+    const sorted = [...ticks].sort((a, b) => a.timestampMs - b.timestampMs);
+    const wm = this.lastTradeWatermark.get(instrumentId);
+    const lastMs = wm?.maxMs ?? 0;
+    const seenAtMax = wm?.seenIdsAtMaxMs ?? new Set<string>();
+
+    const fresh: TimeSalesTick[] = [];
+    for (const t of sorted) {
+      if (lastMs === 0 || t.timestampMs > lastMs) {
+        fresh.push(t);
+      } else if (t.timestampMs === lastMs && !seenAtMax.has(String(t.tradeId))) {
+        fresh.push(t);
+      }
+    }
+
+    const maxTs = Math.max(lastMs, sorted[sorted.length - 1].timestampMs);
+    const nextSeen = maxTs === lastMs ? new Set<string>(seenAtMax) : new Set<string>();
+    for (const t of sorted) {
+      if (t.timestampMs === maxTs) {
+        nextSeen.add(String(t.tradeId));
+      }
+    }
+
+    if (this.lastTradeWatermark.has(instrumentId)) {
+      this.lastTradeWatermark.delete(instrumentId);
+    } else if (this.lastTradeWatermark.size >= this.maxTradeWatermarkEntries) {
+      const oldest = this.lastTradeWatermark.keys().next().value;
+      if (oldest !== undefined) {
+        this.lastTradeWatermark.delete(oldest);
+      }
+    }
+    this.lastTradeWatermark.set(instrumentId, { maxMs: maxTs, seenIdsAtMaxMs: nextSeen });
+    return fresh;
+  }
+
+  // ---------------------------------------------------------------------------
+  // L2 Order Book (Short-TTL REST Snapshot Cache + Manual Resync)
+  // ---------------------------------------------------------------------------
+
+  public async getOrderBook(params: {
+    instrumentId?: string;
+    symbol: string;
+    depth?: number;
+    aggregationStep?: number;
+    forceRefresh?: boolean;
+  }): Promise<OrderBookSnapshotDTO> {
+    const instrumentId = this.normalizeInstrumentId(params.instrumentId, params.symbol);
+    const symbol = this.extractSymbolFromInstrumentId(instrumentId, params.symbol);
+    const depth = Math.max(5, Math.min(1000, Math.floor(params.depth ?? 50)));
+    const aggregationStep = params.aggregationStep ?? 0;
+    const cacheKey = `${instrumentId}::${depth}::${aggregationStep}`;
+
+    const cached = this.orderBookCache.get(cacheKey);
+    if (!params.forceRefresh && cached && Date.now() - cached.fetchedAtMs < this.orderBookTtlMs) {
+      return cached.snapshot;
+    }
+
+    const adapter = this.findAdapter(instrumentId);
+    if (adapter) {
+      try {
+        const snapshot = await adapter.fetchOrderBook({
+          instrumentId,
+          symbol,
+          depth,
+          aggregationStep,
+        });
+        this.putOrderBookCache(cacheKey, { snapshot, fetchedAtMs: Date.now() });
+        if (snapshot.bestBid !== null || snapshot.bestAsk !== null) {
+          this.upsertHotQuote({
+            instrumentId,
+            symbol,
+            lastPrice: snapshot.midpoint ?? snapshot.bestBid ?? snapshot.bestAsk ?? 0,
+            bid: snapshot.bestBid ?? undefined,
+            ask: snapshot.bestAsk ?? undefined,
+          });
+        }
+        this.liveBatcher?.pushOrderBookUpdate(snapshot);
+        return snapshot;
+      } catch (err) {
+        if (cached) {
+          return {
+            ...cached.snapshot,
+            status: 'STALE',
+            statusReason: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+    }
+
+    const provider = instrumentId.startsWith('EXNESS:')
+      ? 'EXNESS_API'
+      : instrumentId.includes(':')
+        ? instrumentId.split(':')[0]
+        : 'LOCAL';
+    return {
+      instrumentId,
+      symbol,
+      provider,
+      productType: this.inferProductType(instrumentId, provider),
+      tickSize: aggregationStep > 0 ? aggregationStep : 0.01,
+      status: 'UNAVAILABLE',
+      statusReason: adapter ? 'Order book request failed' : 'No REST adapter configured for provider',
+      sequence: null,
+      exchangeTimestampMs: null,
+      updatedAtMs: Date.now(),
+      requestedDepth: depth,
+      supportedMaxDepth: 500,
+      aggregationStep,
+      rawBidCount: 0,
+      rawAskCount: 0,
+      bestBid: null,
+      bestAsk: null,
+      spread: null,
+      spreadPct: null,
+      midpoint: null,
+      totalBidQty: 0,
+      totalAskQty: 0,
+      bids: [],
+      asks: [],
+      metrics: {
+        snapshotCount: 0,
+        updateCount: 0,
+        gapResyncCount: 0,
+        staleEventsCount: 0,
+      },
+    };
+  }
+
+  public async resyncOrderBook(params: {
+    instrumentId?: string;
+    symbol: string;
+    depth?: number;
+    aggregationStep?: number;
+  }): Promise<OrderBookSnapshotDTO> {
+    return this.getOrderBook({ ...params, forceRefresh: true });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lease-Based Active HTTP Poller (Zero WebSockets, Zero Idle Traffic)
+  // ---------------------------------------------------------------------------
+
+  public subscribe(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: string;
+    ownerId?: string;
+    autoBackfill?: boolean;
+    streamType?: string;
+    reason?: string;
+  }): Record<string, unknown> {
+    const instrumentId = this.normalizeInstrumentId(params.instrumentId, params.symbol);
+    const symbol = this.extractSymbolFromInstrumentId(instrumentId, params.symbol);
+    const timeframe = params.timeframe || '1m';
+    const ownerId = params.ownerId || 'default-renderer';
+    const key = `${instrumentId}::${timeframe}`;
+    const adapter = this.findAdapter(instrumentId);
+    const provider = instrumentId.startsWith('EXNESS:')
+      ? 'EXNESS_API'
+      : instrumentId.includes(':')
+        ? instrumentId.split(':')[0]
+        : 'LOCAL';
+    const productType = this.inferProductType(instrumentId, provider);
+    const channelName = `${symbol.toLowerCase()}@kline_${timeframe}`;
+    const streamState = adapter ? 'CONNECTED' : 'DISCONNECTED';
+    const wantsBook =
+      String(params.streamType ?? '').toUpperCase().includes('BOOK') ||
+      String(params.streamType ?? '').toUpperCase().includes('DEPTH') ||
+      String(params.reason ?? '').toLowerCase().includes('orderbook');
+
+    let entry = this.activeLeases.get(key);
+    if (!entry) {
+      entry = {
+        key,
+        instrumentId,
+        symbol,
+        timeframe,
+        owners: new Set<string>(),
+        bookOwners: new Set<string>(),
+        includeOrderBook: wantsBook,
+        lastPolledAtMs: 0,
+        lastCandleOpenMs: 0,
+        firstErrorAtMs: 0,
+        nextRetryAtMs: 0,
+        forceGapHeal: false,
+        emittedReconnecting: false,
+        lastError: null,
+        consecutiveErrors: 0,
+      };
+      this.activeLeases.set(key, entry);
+    }
+    entry.owners.add(ownerId);
+    if (wantsBook) {
+      entry.bookOwners.add(ownerId);
+    }
+    entry.includeOrderBook = entry.bookOwners.size > 0;
+
+    if (this.enableAutoPoll && adapter) {
+      this.ensurePollerRunning();
+      // Trigger an immediate initial poll so live candles & trades start streaming right away
+      void this.pollActiveSubscriptions();
+    }
+
+    this.liveBatcher?.pushStreamStatusChanged({
+      state: streamState,
+      provider,
+      productType,
+      channelName,
+      error: null,
+      adapterStatus: {
+        state: streamState,
+        active_channels: [channelName],
+        last_error: null,
+      },
+    });
+
+    return {
+      status: 'OK',
+      streamState,
+      channelName,
+      mode: 'http_rest_poller',
+      instrumentId,
+      symbol,
+      timeframe,
+      provider,
+      productType,
+      activeLeases: this.activeLeases.size,
+    };
+  }
+
+  public unsubscribe(params: {
+    instrumentId: string;
+    timeframe?: string;
+    ownerId?: string;
+  }): Record<string, unknown> {
+    const normId = this.normalizeInstrumentId(params.instrumentId, params.instrumentId);
+    for (const [key, entry] of this.activeLeases.entries()) {
+      if (entry.instrumentId !== normId) continue;
+      if (params.timeframe && entry.timeframe !== params.timeframe) continue;
+      if (params.ownerId) {
+        entry.owners.delete(params.ownerId);
+        entry.bookOwners.delete(params.ownerId);
+        entry.includeOrderBook = entry.bookOwners.size > 0;
+      } else {
+        entry.owners.clear();
+        entry.bookOwners.clear();
+        entry.includeOrderBook = false;
+      }
+      if (entry.owners.size === 0) {
+        this.activeLeases.delete(key);
+      }
+    }
+    if (this.activeLeases.size === 0) {
+      this.stopPoller();
+    }
+    return { status: 'OK', instrumentId: normId, activeLeases: this.activeLeases.size };
+  }
+
+  public releaseOwnerLeases(params: {
+    ownerId: string;
+    instrumentId?: string;
+    timeframe?: string;
+  }): Record<string, unknown> {
+    const normId = params.instrumentId ? this.normalizeInstrumentId(params.instrumentId, params.instrumentId) : null;
+    for (const [key, entry] of this.activeLeases.entries()) {
+      if (normId && entry.instrumentId !== normId) continue;
+      if (params.timeframe && entry.timeframe !== params.timeframe) continue;
+      entry.owners.delete(params.ownerId);
+      entry.bookOwners.delete(params.ownerId);
+      entry.includeOrderBook = entry.bookOwners.size > 0;
+      if (entry.owners.size === 0) {
+        this.activeLeases.delete(key);
+      }
+    }
+    if (this.activeLeases.size === 0) {
+      this.stopPoller();
+    }
+    return { status: 'OK', ownerId: params.ownerId, activeLeases: this.activeLeases.size };
+  }
+
+  public releaseAllLeases(): void {
+    this.activeLeases.clear();
+    this.stopPoller();
+  }
+
+  public getStreamStatus(): Record<string, unknown> {
+    const spotSubs: string[] = [];
+    const futSubs: string[] = [];
+    const activeViewTimeframes: Record<string, string[]> = {};
+    const leases = Array.from(this.activeLeases.values());
+    const allReconnecting = leases.length > 0 && leases.every((e) => e.emittedReconnecting);
+
+    for (const entry of leases) {
+      if (entry.instrumentId.includes('_FUTURES:') || entry.instrumentId.includes(':FUTURES:')) {
+        futSubs.push(entry.instrumentId);
+      } else {
+        spotSubs.push(entry.instrumentId);
+      }
+      const list = activeViewTimeframes[entry.instrumentId] ?? [];
+      if (!list.includes(entry.timeframe)) list.push(entry.timeframe);
+      activeViewTimeframes[entry.instrumentId] = list;
+    }
+
+    return {
+      state: allReconnecting ? 'RECONNECTING' : 'CONNECTED',
+      transport: 'HTTP_REST_POLLER',
+      connected: !allReconnecting,
+      subscriptions: this.activeLeases.size,
+      totalPollsCompleted: this.totalPollsCompleted,
+      totalGapHeals: this.totalGapHeals,
+      lastRecoveredAtMs: this.lastRecoveredAtMs,
+      activeViewTimeframes,
+      spot: {
+        product_type: 'SPOT',
+        state: allReconnecting ? 'RECONNECTING' : 'CONNECTED',
+        endpoint: 'https://api.binance.com',
+        active_subscriptions: spotSubs,
+      },
+      futures: {
+        product_type: 'FUTURES',
+        state: allReconnecting ? 'RECONNECTING' : 'CONNECTED',
+        endpoint: 'https://fapi.binance.com',
+        active_subscriptions: futSubs,
+      },
+    };
+  }
+
+  public getStreamLeases(): Record<string, unknown> {
+    const leases = Array.from(this.activeLeases.values()).map((entry) => ({
+      key: entry.key,
+      instrumentId: entry.instrumentId,
+      symbol: entry.symbol,
+      timeframe: entry.timeframe,
+      owners: Array.from(entry.owners),
+      lastPolledAtMs: entry.lastPolledAtMs,
+      lastError: entry.lastError,
+    }));
+    return { count: leases.length, leases };
+  }
+
+  private ensurePollerRunning(): void {
+    if (this.pollTimer || this.activeLeases.size === 0) return;
+    this.pollTimer = setInterval(() => {
+      void this.pollActiveSubscriptions();
+    }, this.pollIntervalMs);
+    if (typeof (this.pollTimer as { unref?: () => void }).unref === 'function') {
+      (this.pollTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private stopPoller(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  /**
+   * Called immediately when OS wakes from sleep/unlock or browser regains network connectivity.
+   * Clears dead-host circuit breakers, drops backoff cooldowns, and triggers immediate gap-heal polls.
+   */
+  public async handleNetworkResume(_reason = 'network_online'): Promise<number> {
+    for (const adapter of this.adapters) {
+      adapter.resetCircuitBreakers?.();
+    }
+    this.backfilledRangeWatermark.clear();
+    for (const entry of this.activeLeases.values()) {
+      entry.nextRetryAtMs = 0;
+      entry.forceGapHeal = true;
+    }
+    if (!this.storage.isStarted() || this.activeLeases.size === 0) {
+      return 0;
+    }
+    return this.pollActiveSubscriptions({ force: true });
+  }
+
+  /** Execute one deterministic HTTP REST poll sweep for all active eligible leases (per-lease non-blocking). */
+  public async pollActiveSubscriptions(options?: { force?: boolean }): Promise<number> {
+    if (this.activeLeases.size === 0 || !this.storage.isStarted()) {
+      return 0;
+    }
+    const nowBeforeSweepMs = Date.now();
+    const force = Boolean(options?.force);
+    const eligibleEntries = Array.from(this.activeLeases.values()).filter(
+      (entry) =>
+        !this.inFlightLeases.has(entry.key) &&
+        (force || entry.nextRetryAtMs <= nowBeforeSweepMs),
+    );
+    if (eligibleEntries.length === 0) {
+      return 0;
+    }
+
+    let polledCount = 0;
+    const polledInstrumentsForTrades = new Set<string>();
+    const polledInstrumentsForBook = new Set<string>();
+
+    await Promise.allSettled(
+      eligibleEntries.map(async (entry) => {
+        const adapter = this.findAdapter(entry.instrumentId);
+        if (!adapter) return;
+        this.inFlightLeases.add(entry.key);
+        try {
+          const provider = entry.instrumentId.startsWith('EXNESS:')
+            ? 'EXNESS_API'
+            : entry.instrumentId.includes(':')
+              ? entry.instrumentId.split(':')[0]
+              : 'LOCAL';
+          const productType = this.inferProductType(entry.instrumentId, provider);
+          const channelName = `${entry.symbol.toLowerCase()}@kline_${entry.timeframe}`;
+          const tfMs = getTimeframeMs(entry.timeframe);
+          const nowBeforePollMs = Date.now();
+
+          // Seed lastCandleOpenMs from storage if not yet recorded on this lease
+          if (entry.lastCandleOpenMs === 0) {
+            const cachedRes = await this.storage.getCandles({
+              instrumentId: entry.instrumentId,
+              symbol: entry.symbol,
+              timeframe: entry.timeframe,
+              limit: 1,
+            });
+            if (cachedRes.candles.length > 0) {
+              entry.lastCandleOpenMs = cachedRes.candles[cachedRes.candles.length - 1].openTimeMs;
+            }
+          }
+
+          // Determine whether a wake/outage/error requires wider gap-heal fetch (up to 5,000 bars)
+          const wallClockGapMs =
+            entry.lastPolledAtMs > 0 ? nowBeforePollMs - entry.lastPolledAtMs : 0;
+          const hadOutage =
+            entry.forceGapHeal ||
+            entry.consecutiveErrors > 0 ||
+            wallClockGapMs >= Math.min(Math.max(tfMs, 10_000), 15_000);
+          const initialLimit = hadOutage
+            ? Math.min(5_000, Math.max(12, Math.ceil(wallClockGapMs / Math.max(1_000, tfMs)) + entry.consecutiveErrors * 2 + 5))
+            : 3;
+
+          const shouldPollTrades = !polledInstrumentsForTrades.has(entry.instrumentId);
+          if (shouldPollTrades) polledInstrumentsForTrades.add(entry.instrumentId);
+
+          const shouldPollBook = entry.includeOrderBook && !polledInstrumentsForBook.has(entry.instrumentId);
+          if (shouldPollBook) polledInstrumentsForBook.add(entry.instrumentId);
+
+          const candleTask = async (): Promise<void> => {
+            try {
+              const prevKnownOpenMs = entry.lastCandleOpenMs;
+              const boundedHealStartMs = prevKnownOpenMs > 0 ? prevKnownOpenMs : undefined;
+              let candles =
+                initialLimit > 1000
+                  ? await this.fetchPagedCandles({
+                      adapter,
+                      instrumentId: entry.instrumentId,
+                      symbol: entry.symbol,
+                      timeframe: entry.timeframe,
+                      tfMs,
+                      targetBars: initialLimit,
+                      startTimeMs: boundedHealStartMs,
+                    })
+                  : await adapter.fetchCandles({
+                      instrumentId: entry.instrumentId,
+                      symbol: entry.symbol,
+                      timeframe: entry.timeframe,
+                      limit: initialLimit,
+                    });
+
+              // Auto-Gap Self-Heal: if `limit: 3` jumped forward over missed bars, immediately fetch the bridge bars (up to 5,000)!
+              if (
+                candles.length > 0 &&
+                initialLimit <= 3 &&
+                prevKnownOpenMs > 0 &&
+                candles[0].openTimeMs > prevKnownOpenMs + tfMs
+              ) {
+                const latestOpenMs = candles[candles.length - 1].openTimeMs;
+                const bridgeBars = Math.min(5_000, Math.max(10, Math.ceil((latestOpenMs - prevKnownOpenMs) / Math.max(1_000, tfMs)) + 3));
+                try {
+                  const healed =
+                    bridgeBars > 1000
+                      ? await this.fetchPagedCandles({
+                          adapter,
+                          instrumentId: entry.instrumentId,
+                          symbol: entry.symbol,
+                          timeframe: entry.timeframe,
+                          tfMs,
+                          targetBars: bridgeBars,
+                          startTimeMs: boundedHealStartMs,
+                        })
+                      : await adapter.fetchCandles({
+                          instrumentId: entry.instrumentId,
+                          symbol: entry.symbol,
+                          timeframe: entry.timeframe,
+                          limit: bridgeBars,
+                        });
+                  if (healed.length > candles.length) {
+                    candles = healed;
+                  }
+                } catch {
+                  // Keep initial 3 candles if wider bridge fetch fails
+                }
+              }
+
+              const maxCandleUpdatedMs = candles.reduce((m, c) => Math.max(m, c.updatedAtMs || 0), 0);
+              const isStaleCacheHit =
+                entry.lastPolledAtMs > 0 &&
+                maxCandleUpdatedMs > 0 &&
+                maxCandleUpdatedMs <= entry.lastPolledAtMs;
+
+              if (isStaleCacheHit) {
+                // Adapter served cached grace data during a transient drop: keep lastPolledAtMs & forceGapHeal untouched
+                // so the true outage window is gap-healed as soon as live exchange candles resume.
+                entry.lastError = null;
+                entry.consecutiveErrors = 0;
+                entry.firstErrorAtMs = 0;
+                entry.nextRetryAtMs = 0;
+                polledCount += 1;
+                return;
+              }
+
+              if (candles.length > 0) {
+                this.storage.ingestCandles(candles);
+                const last = candles[candles.length - 1];
+                const prevCompleted = candles.length >= 2 && candles[candles.length - 2].isComplete ? candles[candles.length - 2] : null;
+                const healedGap =
+                  hadOutage ||
+                  (prevKnownOpenMs > 0 && last.openTimeMs - prevKnownOpenMs >= tfMs * 2 && candles.length >= 3);
+
+                entry.lastCandleOpenMs = Math.max(entry.lastCandleOpenMs, last.openTimeMs);
+                this.upsertHotQuote({
+                  instrumentId: entry.instrumentId,
+                  symbol: last.symbol,
+                  lastPrice: last.close,
+                });
+                // Persist real 1-second intrabar candle for Exness/Forex live ticks so Footprint Tier 1 (1s LIVE) accumulates automatically
+                if (provider === 'EXNESS_API' && Number.isFinite(last.close) && last.close > 0) {
+                  const tickNowMs = Date.now();
+                  const secOpenMs = Math.floor(tickNowMs / 1_000) * 1_000;
+                  const prev1s = this.lastExness1sBar.get(entry.instrumentId);
+                  let next1s: { openTimeMs: number; open: number; high: number; low: number; close: number };
+                  if (prev1s && prev1s.openTimeMs === secOpenMs) {
+                    next1s = {
+                      openTimeMs: secOpenMs,
+                      open: prev1s.open,
+                      high: Math.max(prev1s.high, last.close),
+                      low: Math.min(prev1s.low, last.close),
+                      close: last.close,
+                    };
+                  } else {
+                    const openPx = prev1s ? prev1s.close : last.close;
+                    next1s = {
+                      openTimeMs: secOpenMs,
+                      open: openPx,
+                      high: Math.max(openPx, last.close),
+                      low: Math.min(openPx, last.close),
+                      close: last.close,
+                    };
+                  }
+                  this.lastExness1sBar.set(entry.instrumentId, next1s);
+                  this.storage.ingestCandles([
+                    {
+                      instrumentId: entry.instrumentId,
+                      symbol: last.symbol,
+                      provider,
+                      productType,
+                      timeframe: '1s',
+                      openTimeMs: next1s.openTimeMs,
+                      open: next1s.open,
+                      high: next1s.high,
+                      low: next1s.low,
+                      close: next1s.close,
+                      volume: 1,
+                      tradeCount: 1,
+                      isComplete: Boolean(prev1s && prev1s.openTimeMs < secOpenMs),
+                      source: 'exness_live_1s',
+                      updatedAtMs: tickNowMs,
+                    },
+                  ]);
+                }
+                if (healedGap && candles.length >= 2) {
+                  this.totalGapHeals += 1;
+                  this.lastRecoveredAtMs = Date.now();
+                  this.liveBatcher?.pushCandlesReconciled({
+                    instrumentId: entry.instrumentId,
+                    symbol: last.symbol,
+                    timeframe: entry.timeframe,
+                    candles,
+                  });
+                }
+                this.liveBatcher?.pushCandleUpdate(last, {
+                  completedCandle: prevCompleted,
+                  wasRollover: Boolean(prevCompleted),
+                });
+              }
+
+              entry.lastPolledAtMs = Date.now();
+              entry.lastError = null;
+              entry.consecutiveErrors = 0;
+              entry.firstErrorAtMs = 0;
+              entry.nextRetryAtMs = 0;
+              entry.forceGapHeal = false;
+              if (entry.emittedReconnecting) {
+                entry.emittedReconnecting = false;
+                this.liveBatcher?.pushStreamStatusChanged({
+                  state: 'CONNECTED',
+                  provider,
+                  productType,
+                  channelName,
+                  instrumentId: entry.instrumentId,
+                  symbol: entry.symbol,
+                  error: null,
+                  adapterStatus: { state: 'CONNECTED', active_channels: [channelName], last_error: null },
+                });
+              }
+              polledCount += 1;
+            } catch (err) {
+              const nowErrMs = Date.now();
+              if (entry.consecutiveErrors === 0 || entry.firstErrorAtMs === 0) {
+                entry.firstErrorAtMs = nowErrMs;
+              }
+              entry.consecutiveErrors += 1;
+              entry.lastError = err instanceof Error ? err.message : String(err);
+
+              // Capped exponential backoff with jitter: 1s -> 2s -> 4s -> 8s (+ 0..400ms jitter)
+              const baseDelay = Math.min(8_000, 1_000 * 2 ** Math.min(entry.consecutiveErrors - 1, 3));
+              const jitter = Math.floor(Math.random() * 400);
+              entry.nextRetryAtMs = nowErrMs + baseDelay + jitter;
+
+              // Anti-flap guard: only emit RECONNECTING after sustained outage (>= 5 errors & >= 12s)
+              if (
+                !entry.emittedReconnecting &&
+                entry.consecutiveErrors >= 5 &&
+                nowErrMs - entry.firstErrorAtMs >= 12_000
+              ) {
+                entry.emittedReconnecting = true;
+                this.liveBatcher?.pushStreamStatusChanged({
+                  state: 'RECONNECTING',
+                  provider,
+                  productType,
+                  channelName,
+                  instrumentId: entry.instrumentId,
+                  symbol: entry.symbol,
+                  error: entry.lastError,
+                  adapterStatus: {
+                    state: 'RECONNECTING',
+                    active_channels: [channelName],
+                    last_error: entry.lastError,
+                  },
+                });
+              }
+            }
+          };
+
+          // 2. Recent Trades Poll (Fault-Isolated + Concurrent: wider catch-up after reconnect/wake)
+          const tradesTask = async (): Promise<void> => {
+            if (!shouldPollTrades) return;
+            try {
+              const tradeLimit = hadOutage ? 200 : 50;
+              const ticks = await adapter.fetchRecentTrades({
+                instrumentId: entry.instrumentId,
+                symbol: entry.symbol,
+                limit: tradeLimit,
+              });
+              const freshTicks = this.filterNewTicks(entry.instrumentId, ticks);
+              if (freshTicks.length > 0) {
+                this.storage.ingestTimeSales(freshTicks, {
+                  autoDetectLargeOrderThreshold: this.largeOrderThresholdUsd,
+                });
+                this.emitTicksToBatcher(freshTicks);
+              }
+            } catch {
+              // Isolated: keep chart CONNECTED even if trade history endpoint blips
+            }
+          };
+
+          // 3. Order Book Poll (Fault-Isolated + Concurrent: depth hiccup NEVER stalls candles)
+          const bookTask = async (): Promise<void> => {
+            if (!shouldPollBook) return;
+            try {
+              const pollDepth = 50;
+              const book = await adapter.fetchOrderBook({
+                instrumentId: entry.instrumentId,
+                symbol: entry.symbol,
+                depth: pollDepth,
+              });
+              this.putOrderBookCache(`${entry.instrumentId}::${pollDepth}::0`, {
+                snapshot: book,
+                fetchedAtMs: Date.now(),
+              });
+              this.liveBatcher?.pushOrderBookUpdate(book);
+            } catch {
+              // Isolated: keep chart CONNECTED even if L2 depth endpoint blips
+            }
+          };
+
+          await Promise.allSettled([candleTask(), tradesTask(), bookTask()]);
+        } finally {
+          this.inFlightLeases.delete(entry.key);
+        }
+      }),
+    );
+
+    if (polledCount > 0) {
+      this.totalPollsCompleted += 1;
+    }
+    return polledCount;
+  }
+}

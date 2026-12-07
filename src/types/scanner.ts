@@ -3,7 +3,7 @@
  * Strictly mirrors backend Pydantic models in `backend/app/scanner/models.py`.
  */
 
-export type ScannerProvider = 'BINANCE' | 'COINDCX' | 'EXNESS';
+export type ScannerProvider = 'BINANCE' | 'EXNESS';
 export type ScannerProductType = 'SPOT' | 'FUTURES' | 'FOREX';
 
 export type ConditionType =

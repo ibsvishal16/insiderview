@@ -1,5 +1,6 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
-import { Columns, Layers, Settings as LucideSettings, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Columns, Eye, EyeOff, Layers, Settings as LucideSettings, X } from 'lucide-react';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import {
   computeMarketProfile,
@@ -31,6 +32,7 @@ export interface MarketProfileCanvasOverlayProps {
   onUpdateSettings?: (partial: Partial<MarketProfileSettings>) => void;
   onToggleOff?: () => void;
   onOpenSettings?: () => void;
+  hudPortalContainer?: HTMLDivElement | null;
 }
 
 export const MarketProfileCanvasOverlay = forwardRef<
@@ -49,6 +51,7 @@ export const MarketProfileCanvasOverlay = forwardRef<
     onUpdateSettings,
     onToggleOff,
     onOpenSettings,
+    hudPortalContainer,
   },
   ref,
 ) {
@@ -418,10 +421,164 @@ export const MarketProfileCanvasOverlay = forwardRef<
 
   if (!active) return null;
 
+  const isHidden = Boolean(settings.hidden);
+
+  const handleToggleHidden = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const nextHidden = !isHidden;
+    if (onUpdateSettings) {
+      onUpdateSettings({ hidden: nextHidden });
+    } else {
+      useAppStore.getState().updateMarketProfileSettings({ hidden: nextHidden });
+    }
+  };
+
+  const hudPill = (
+    <div
+      data-testid="market-profile-hud"
+      data-hud-pill="market-profile"
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        if (onOpenSettings) onOpenSettings();
+        else openSettingsModal();
+      }}
+      style={{
+        position: hudPortalContainer ? 'static' : 'absolute',
+        ...(hudPortalContainer ? {} : { top: 8, left: 8 }),
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '3px 8px',
+        background: 'rgba(19, 23, 34, 0.88)',
+        border: '1px solid rgba(255, 255, 255, 0.12)',
+        borderRadius: '6px',
+        backdropFilter: 'blur(8px)',
+        zIndex: 20,
+        pointerEvents: 'auto',
+        userSelect: 'none',
+        cursor: 'pointer',
+        opacity: isHidden ? 0.55 : 1,
+      }}
+    >
+      <span
+        style={{
+          fontSize: '11px',
+          fontWeight: 600,
+          color: '#FF9800',
+          letterSpacing: '0.04em',
+          marginRight: '2px',
+          textDecoration: isHidden ? 'line-through' : 'none',
+        }}
+      >
+        TPO Profile
+      </span>
+
+      {/* Mode Toggle: Merged vs Split */}
+      {!isHidden && (
+        <button
+          type="button"
+          data-testid="tpo-mode-toggle"
+          title={`Switch to ${settings.mode === 'merged' ? 'Split' : 'Merged'} mode`}
+          onClick={(e) => {
+            e.stopPropagation();
+            const nextMode = settings.mode === 'merged' ? 'split' : 'merged';
+            onUpdateSettings?.({ mode: nextMode });
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '3px',
+            padding: '2px 6px',
+            fontSize: '10px',
+            fontWeight: 600,
+            background: 'rgba(255, 255, 255, 0.08)',
+            border: '1px solid rgba(255, 255, 255, 0.15)',
+            borderRadius: '4px',
+            color: '#E2E8F0',
+            cursor: 'pointer',
+          }}
+        >
+          {settings.mode === 'merged' ? <Layers size={11} /> : <Columns size={11} />}
+          <span>{settings.mode === 'merged' ? 'Merged' : 'Split'}</span>
+        </button>
+      )}
+
+      {/* Hide / Show button */}
+      <button
+        type="button"
+        data-testid="market-profile-hide-btn"
+        title={isHidden ? 'Show Market Profile' : 'Hide Market Profile'}
+        aria-label={isHidden ? 'Show Market Profile' : 'Hide Market Profile'}
+        onClick={handleToggleHidden}
+        onDoubleClick={(e) => e.stopPropagation()}
+        style={{
+          background: 'none',
+          border: 'none',
+          color: '#94A3B8',
+          cursor: 'pointer',
+          padding: '2px',
+          display: 'grid',
+          placeItems: 'center',
+        }}
+      >
+        {isHidden ? <EyeOff size={13} /> : <Eye size={13} />}
+      </button>
+
+      {/* Settings button */}
+      <button
+        type="button"
+        data-testid="market-profile-settings-btn"
+        title="Market Profile Settings"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (onOpenSettings) onOpenSettings();
+          else openSettingsModal();
+        }}
+        onDoubleClick={(e) => e.stopPropagation()}
+        style={{
+          background: 'none',
+          border: 'none',
+          color: '#94A3B8',
+          cursor: 'pointer',
+          padding: '2px',
+          display: 'grid',
+          placeItems: 'center',
+        }}
+      >
+        <LucideSettings size={13} />
+      </button>
+
+      {/* Close / Toggle Off */}
+      <button
+        type="button"
+        data-testid="market-profile-close-btn"
+        title="Turn off Market Profile"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (onToggleOff) onToggleOff();
+        }}
+        onDoubleClick={(e) => e.stopPropagation()}
+        style={{
+          background: 'none',
+          border: 'none',
+          color: '#94A3B8',
+          cursor: 'pointer',
+          padding: '2px',
+          display: 'grid',
+          placeItems: 'center',
+        }}
+      >
+        <X size={13} />
+      </button>
+    </div>
+  );
+
   return (
     <div
       data-testid="market-profile-overlay"
       onDoubleClick={(e) => {
+        if (isHidden) return;
         e.stopPropagation();
         if (onOpenSettings) onOpenSettings();
         else openSettingsModal();
@@ -443,12 +600,12 @@ export const MarketProfileCanvasOverlay = forwardRef<
         style={{
           width: '100%',
           height: '100%',
-          display: 'block',
+          display: isHidden ? 'none' : 'block',
         }}
       />
 
       {/* Interactive hit zones over active market profile sessions for double-click to open settings */}
-      {profileResult &&
+      {!isHidden && profileResult &&
         profileResult.sessions.map((s, idx) => {
           const controller = controllerRef.current;
           let x1 = 0;
@@ -500,114 +657,8 @@ export const MarketProfileCanvasOverlay = forwardRef<
           );
         })}
 
-      {/* Floating HUD Pill: ATAS Quick Controls */}
-      <div
-        data-testid="market-profile-hud"
-        data-hud-pill="market-profile"
-        onDoubleClick={(e) => {
-          e.stopPropagation();
-          if (onOpenSettings) onOpenSettings();
-          else openSettingsModal();
-        }}
-        style={{
-          position: 'absolute',
-          top: 8,
-          left: 8,
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '6px',
-          padding: '3px 8px',
-          background: 'rgba(19, 23, 34, 0.85)',
-          border: '1px solid rgba(255, 255, 255, 0.12)',
-          borderRadius: '6px',
-          backdropFilter: 'blur(8px)',
-          zIndex: 20,
-          pointerEvents: 'auto',
-          userSelect: 'none',
-        }}
-      >
-        <span
-          style={{
-            fontSize: '11px',
-            fontWeight: 600,
-            color: '#FF9800',
-            letterSpacing: '0.04em',
-            marginRight: '2px',
-          }}
-        >
-          TPO Profile
-        </span>
-
-        {/* Mode Toggle: Merged vs Split */}
-        <button
-          type="button"
-          data-testid="tpo-mode-toggle"
-          title={`Switch to ${settings.mode === 'merged' ? 'Split' : 'Merged'} mode`}
-          onClick={() => {
-            const nextMode = settings.mode === 'merged' ? 'split' : 'merged';
-            onUpdateSettings?.({ mode: nextMode });
-          }}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '3px',
-            padding: '2px 6px',
-            fontSize: '10px',
-            fontWeight: 600,
-            background: 'rgba(255, 255, 255, 0.08)',
-            border: '1px solid rgba(255, 255, 255, 0.15)',
-            borderRadius: '4px',
-            color: '#E2E8F0',
-            cursor: 'pointer',
-          }}
-        >
-          {settings.mode === 'merged' ? <Layers size={11} /> : <Columns size={11} />}
-          <span>{settings.mode === 'merged' ? 'Merged' : 'Split'}</span>
-        </button>
-
-        {/* Settings button */}
-        <button
-          type="button"
-          data-testid="market-profile-settings-btn"
-          title="Market Profile Settings"
-          onClick={() => {
-            if (onOpenSettings) onOpenSettings();
-            else openSettingsModal();
-          }}
-          style={{
-            background: 'none',
-            border: 'none',
-            color: '#94A3B8',
-            cursor: 'pointer',
-            padding: '2px',
-            display: 'grid',
-            placeItems: 'center',
-          }}
-        >
-          <LucideSettings size={13} />
-        </button>
-
-        {/* Close / Toggle Off */}
-        <button
-          type="button"
-          data-testid="market-profile-close-btn"
-          title="Turn off Market Profile"
-          onClick={() => {
-            if (onToggleOff) onToggleOff();
-          }}
-          style={{
-            background: 'none',
-            border: 'none',
-            color: '#94A3B8',
-            cursor: 'pointer',
-            padding: '2px',
-            display: 'grid',
-            placeItems: 'center',
-          }}
-        >
-          <X size={13} />
-        </button>
-      </div>
+      {/* Floating HUD Pill: ATAS Quick Controls (portaled into unified left indicator stack when available) */}
+      {hudPortalContainer ? createPortal(hudPill, hudPortalContainer) : hudPill}
     </div>
   );
 });

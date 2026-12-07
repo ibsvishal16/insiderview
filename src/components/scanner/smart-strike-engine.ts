@@ -1,4 +1,5 @@
 import type { OptionChainSnapshot, OptionContractQuote } from '../../types/market';
+import { resolveOptionLotMeta } from '../../services/trading/ExchangeSpecEngine';
 
 export type StrikePickerBias = 'BULLISH_BUY' | 'BEARISH_BUY' | 'NEUTRAL_SELL';
 export type StrikePickerStyle = 'SCALP' | 'SWING' | 'SAFE_ITM' | 'LOTTO';
@@ -36,11 +37,8 @@ export interface RankedSmartStrike {
 
 export function defaultLotSizeForUnderlying(underlying: string): number {
   const clean = underlying.trim().toUpperCase();
-  if (clean === 'BANKNIFTY' || clean === 'NIFTYBANK') return 30;
-  if (clean === 'NIFTY' || clean === 'NIFTY50') return 75;
-  if (clean === 'FINNIFTY') return 65;
-  if (clean === 'MIDCPNIFTY') return 120;
-  return 1;
+  if (!clean) return 1;
+  return resolveOptionLotMeta({ underlying: clean, provider: 'NSE' }).lotSize;
 }
 
 function getTargetDeltaBand(bias: StrikePickerBias, style: StrikePickerStyle): {
@@ -97,10 +95,17 @@ export function rankSmartStrikes(
     return [];
   }
 
+  const isNseChain = chain.provider === 'NSE' || chain.provider === 'FYERS';
+  const resolvedLot = resolveOptionLotMeta({
+    underlying: chain.underlying,
+    provider: chain.provider,
+    backendMultiplier:
+      isNseChain && chain.contractMultiplier === 1 ? undefined : chain.contractMultiplier,
+  }).lotSize;
   const lotSize =
-    chain.contractMultiplier && chain.contractMultiplier > 0
+    chain.contractMultiplier && chain.contractMultiplier > (isNseChain ? 1 : 0)
       ? chain.contractMultiplier
-      : defaultLotSizeForUnderlying(chain.underlying);
+      : resolvedLot;
   const deltaBand = getTargetDeltaBand(criteria.bias, criteria.style);
 
   const candidates: Array<{
@@ -166,8 +171,10 @@ export function rankSmartStrikes(
     );
 
     // 2. Liquidity & tight spread score (0..30)
-    const volRatio = Math.sqrt((c.volume || 0) / maxVol);
-    const oiRatio = Math.sqrt((c.oi || 0) / maxOi);
+    const safeVol = Math.max(0, Number.isFinite(c.volume) ? c.volume : 0);
+    const safeOi = Math.max(0, Number.isFinite(c.oi) ? c.oi : 0);
+    const volRatio = Math.sqrt(safeVol / maxVol);
+    const oiRatio = Math.sqrt(safeOi / maxOi);
     let spreadBonus = 10;
     let liquidityLabel: 'TIGHT' | 'FAIR' | 'WIDE' = 'FAIR';
     if (item.spreadPct !== null) {
@@ -220,7 +227,7 @@ export function rankSmartStrikes(
     const reasonParts = [
       `${moneyness} (${signedDelta.toFixed(2)} Δ)`,
       item.spreadPct !== null ? `${item.spreadPct.toFixed(2)}% spread` : `${liquidityLabel.toLowerCase()} liquidity`,
-      c.oi > 0 ? `OI ${(c.oi / 1000).toFixed(1)}K` : 'Active strike',
+      c.oi >= 1000 ? `OI ${(c.oi / 1000).toFixed(1)}K` : c.oi > 0 ? `OI ${Math.round(c.oi)}` : 'Active strike',
     ];
 
     return {
@@ -244,18 +251,18 @@ export function rankSmartStrikes(
     strike: item.contract.strike,
     side: item.contract.side,
     moneyness: item.moneyness,
-    ltp: item.contract.ltp,
-    bid: item.contract.bid,
-    ask: item.contract.ask,
-    spreadPct: item.spreadPct,
+    ltp: Number.isFinite(item.contract.ltp) ? item.contract.ltp : 0,
+    bid: Number.isFinite(item.contract.bid) ? item.contract.bid : 0,
+    ask: Number.isFinite(item.contract.ask) ? item.contract.ask : 0,
+    spreadPct: item.spreadPct !== null && Number.isFinite(item.spreadPct) ? item.spreadPct : null,
     liquidityLabel: item.liquidityLabel,
-    delta: item.signedDelta,
-    theta: item.contract.theta ?? 0,
-    gamma: item.contract.gamma ?? 0,
-    iv: item.contract.iv,
-    oi: item.contract.oi,
-    oiChange: item.contract.oiChange,
-    volume: item.contract.volume,
+    delta: Number.isFinite(item.signedDelta) ? item.signedDelta : 0,
+    theta: typeof item.contract.theta === 'number' && Number.isFinite(item.contract.theta) ? item.contract.theta : 0,
+    gamma: typeof item.contract.gamma === 'number' && Number.isFinite(item.contract.gamma) ? item.contract.gamma : 0,
+    iv: Number.isFinite(item.contract.iv) ? item.contract.iv : 0,
+    oi: Number.isFinite(item.contract.oi) ? item.contract.oi : 0,
+    oiChange: Number.isFinite(item.contract.oiChange) ? item.contract.oiChange : 0,
+    volume: Number.isFinite(item.contract.volume) ? item.contract.volume : 0,
     lotSize,
     capitalPerLot: item.capitalPerLot,
     score: item.score,

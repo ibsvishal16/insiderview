@@ -581,7 +581,7 @@ describe('Phase 2.2 — Advanced Chart Types, Volume & Chart Settings Suite', ()
                 symbol: 'BTCUSDT',
                 displayName: 'Bitcoin / Tether US',
                 assetCategory: 'CRYPTO',
-                dataProvider: 'COINDCX',
+                dataProvider: 'BINANCE',
                 baseCurrency: 'BTC',
                 quoteCurrency: 'USDT',
                 pricePrecision: 2,
@@ -613,8 +613,12 @@ describe('Phase 2.2 — Advanced Chart Types, Volume & Chart Settings Suite', ()
       render(<App />);
 
       await waitFor(() => {
-        expect(getCandlesSpy).toHaveBeenCalledTimes(1);
+        expect(getCandlesSpy).toHaveBeenCalled();
       });
+      const chartCallsBeforeSwitch = getCandlesSpy.mock.calls.filter(
+        (args) => args[0]?.timeframe !== '1D',
+      ).length;
+      expect(chartCallsBeforeSwitch).toBeGreaterThanOrEqual(1);
 
       // Switch through all 4 chart types in TopToolbar — should NOT call getCandlesSpy again
       fireEvent.click(screen.getByTestId('chart-type-btn-line'));
@@ -629,7 +633,10 @@ describe('Phase 2.2 — Advanced Chart Types, Volume & Chart Settings Suite', ()
       fireEvent.click(screen.getByTestId('chart-type-btn-candlestick'));
       expect(useAppStore.getState().activeChartType).toBe('candlestick');
 
-      expect(getCandlesSpy).toHaveBeenCalledTimes(1);
+      const chartCallsAfterSwitch = getCandlesSpy.mock.calls.filter(
+        (args) => args[0]?.timeframe !== '1D',
+      ).length;
+      expect(chartCallsAfterSwitch).toBe(chartCallsBeforeSwitch);
 
       // Open Settings Modal and switch to Scales and lines section
       fireEvent.click(screen.getByTestId('titlebar-user-badge'));
@@ -638,7 +645,7 @@ describe('Phase 2.2 — Advanced Chart Types, Volume & Chart Settings Suite', ()
       fireEvent.click(screen.getByTestId('settings-nav-scales'));
 
       // Toggle Grid Visibility
-      const gridCheckbox = screen.getByTestId('setting-show-grid') as HTMLInputElement;
+      const gridCheckbox = (await screen.findByTestId('setting-show-grid')) as HTMLInputElement;
       expect(gridCheckbox.checked).toBe(true);
       fireEvent.click(gridCheckbox);
       expect(useAppStore.getState().chartSettings.showGrid).toBe(false);

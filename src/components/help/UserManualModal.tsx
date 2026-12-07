@@ -78,7 +78,7 @@ const MANUAL_SECTIONS: ReadonlyArray<ManualSection> = [
     image: imgWorkspaceOverview,
     imageCaption: '6 Core Regions: (1) Top Command Bar, (2) Left Drawing Tools, (3) Chart Canvas, (4) Right Market Dock, (5) Bottom Paper Trading & Status Bar.',
     overview:
-      'Insiderview Desktop is an institutional-grade multi-market charting, orderflow, options analytics, and paper-trading terminal built for Crypto (Binance & CoinDCX), NSE India Equity/F&O (FYERS), and Forex/CFD (Exness). Every workspace stays synchronized in real time via a local Python analytics engine and WebSocket streams.',
+      'Insiderview Desktop is an institutional-grade multi-market charting, orderflow, options analytics, and paper-trading terminal built for Crypto (Binance Spot & Deribit Options), NSE India Equity/F&O (FYERS), and Forex/CFD (Exness). Every workspace stays synchronized in real time via a local Python analytics engine and WebSocket streams.',
     howToUse: [
       {
         title: '1. Switch Workspaces & Multi-Chart Tabs',
@@ -94,7 +94,7 @@ const MANUAL_SECTIONS: ReadonlyArray<ManualSection> = [
       },
     ],
     keyFeatures: [
-      { name: 'Real-Time Multi-Feed Engine', summary: 'Live Binance & CoinDCX crypto streams, FYERS NSE tick recording, and Exness FX quotes.' },
+      { name: 'Real-Time Multi-Feed Engine', summary: 'Live Binance crypto streams, FYERS NSE tick recording, and Exness FX quotes.' },
       { name: 'Institutional Orderflow Suite', summary: 'Bid × Ask Footprint, Footprint (Intrabar), L2 Heatmap, FRVP/SVP/AVP/PVP, and CVD.' },
       { name: 'Dedicated Options & Payoff', summary: 'Live Deribit & NSE Option Chains with IV, Greeks, OI walls, and multi-leg Payoff graphs.' },
       { name: '11-Tool Market Scanner', summary: 'Orderflow Screener, Smart Strike Picker, OI/GEX Walls, FII/DII Flow, Sector Rotation & more.' },
@@ -370,7 +370,7 @@ const MANUAL_SECTIONS: ReadonlyArray<ManualSection> = [
     image: imgExecutionTools,
     imageCaption: 'Configure FYERS (NSE India) and Exness (Forex) under Broker Connections, manage offline updates, and master keyboard shortcuts.',
     overview:
-      'Crypto market feeds from Binance and CoinDCX work immediately without API keys. Connect FYERS for Indian NSE stocks/indices/options, or Exness for Forex pairs, and keep the app updated offline or from a shared folder.',
+      'Crypto market feeds from Binance work immediately without API keys. Connect FYERS for Indian NSE stocks/indices/options, or Exness for Forex pairs, and keep the app updated offline or from a shared folder.',
     howToUse: [
       {
         title: '1. Connect FYERS (Indian NSE) or Exness (Forex)',
@@ -386,7 +386,7 @@ const MANUAL_SECTIONS: ReadonlyArray<ManualSection> = [
       },
     ],
     keyFeatures: [
-      { name: 'Zero-Key Crypto Feeds', summary: 'Binance Spot/Futures and CoinDCX public REST & WebSocket streams active immediately.' },
+      { name: 'Zero-Key Crypto Feeds', summary: 'Binance Spot and Deribit Futures & Options public REST & WebSocket streams active immediately.' },
       { name: 'FYERS NSE Integration', summary: 'Live Indian NSE equities, index charts, option chains, and local footprint tick recording.' },
       { name: 'Exness Forex/CFD Bridge', summary: 'Dedicated MT5/API settings panel for Forex & commodity quote feeds.' },
       { name: 'Offline Folder & .EXE Updater', summary: 'Works cleanly without cloud dependency—verify version, SHA/size, and run installer safely.' },

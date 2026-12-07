@@ -30,12 +30,7 @@ const CONDITION_TYPES_BY_PROVIDER: Record<
 > = {
   BINANCE: {
     SPOT: ['BIG_TRADE', 'LIQUIDITY_WALL', 'PRICE_ABOVE', 'PRICE_BELOW', 'PRICE_RANGE', 'SPREAD_THRESHOLD', 'QUOTE_CHANGE'],
-    FUTURES: ['BIG_TRADE', 'LIQUIDITY_WALL', 'PRICE_ABOVE', 'PRICE_BELOW', 'PRICE_RANGE', 'SPREAD_THRESHOLD', 'QUOTE_CHANGE'],
-    FOREX: [],
-  },
-  COINDCX: {
-    SPOT: ['BIG_TRADE', 'LIQUIDITY_WALL', 'PRICE_ABOVE', 'PRICE_BELOW', 'PRICE_RANGE', 'SPREAD_THRESHOLD', 'QUOTE_CHANGE'],
-    FUTURES: ['BIG_TRADE', 'LIQUIDITY_WALL', 'PRICE_ABOVE', 'PRICE_BELOW', 'PRICE_RANGE', 'SPREAD_THRESHOLD', 'QUOTE_CHANGE'],
+    FUTURES: [],
     FOREX: [],
   },
   EXNESS: {
@@ -91,7 +86,11 @@ export const ScannerConfigModal: React.FC<ScannerConfigModalProps> = ({
       setProvider(configToEdit.provider);
       setProductType(configToEdit.product_type);
       setInstrumentsInput(configToEdit.instruments.join(', '));
-      setConditions(configToEdit.conditions.length > 0 ? configToEdit.conditions : []);
+      setConditions(
+        configToEdit.conditions.length > 0
+          ? configToEdit.conditions.map((c) => ({ ...c, parameters: { ...(c.parameters || {}) } }))
+          : [],
+      );
       if (configToEdit.evaluation_config) {
         setCooldownMs(configToEdit.evaluation_config.cooldown_ms);
         setNotifyOnTrigger(configToEdit.evaluation_config.notify_on_trigger);
@@ -396,10 +395,6 @@ export const ScannerConfigModal: React.FC<ScannerConfigModalProps> = ({
                 <strong>Exness Forex Strict Quote-Only Contract:</strong> Trade volume and orderbook depth wall scanners are disabled by platform policy. Only quote spread and price alerts are supported.
               </div>
             </div>
-          ) : provider === 'COINDCX' ? (
-            <div style={{ fontSize: '11px', color: '#848E9C', background: '#0D1117', padding: '6px 10px', borderRadius: '4px' }}>
-              ℹ️ CoinDCX Depth Capability: Spot up to 200 levels, Futures up to 50 levels.
-            </div>
           ) : (
             <div style={{ fontSize: '11px', color: '#848E9C', background: '#0D1117', padding: '6px 10px', borderRadius: '4px' }}>
               ℹ️ Binance Depth Capability: Up to 500 levels supported.
@@ -511,7 +506,6 @@ export const ScannerConfigModal: React.FC<ScannerConfigModalProps> = ({
                 }}
               >
                 <option value="BINANCE">Binance</option>
-                <option value="COINDCX">CoinDCX</option>
                 <option value="EXNESS">Exness</option>
               </select>
             </div>
@@ -539,10 +533,7 @@ export const ScannerConfigModal: React.FC<ScannerConfigModalProps> = ({
                 {provider === 'EXNESS' ? (
                   <option value="FOREX">FOREX (Quote-Only)</option>
                 ) : (
-                  <>
-                    <option value="SPOT">SPOT</option>
-                    <option value="FUTURES">FUTURES</option>
-                  </>
+                  <option value="SPOT">SPOT</option>
                 )}
               </select>
             </div>
@@ -705,16 +696,29 @@ export const ScannerConfigModal: React.FC<ScannerConfigModalProps> = ({
                       <input
                         type="number"
                         step="any"
-                        value={Number(rule.parameters.minimum_quantity ?? rule.parameters.minimum_notional ?? 5.0)}
+                        value={
+                          rule.parameters.threshold_mode === 'MINIMUM_QUOTE_NOTIONAL'
+                            ? Number(rule.parameters.minimum_notional ?? 50000)
+                            : Number(rule.parameters.minimum_quantity ?? 5.0)
+                        }
                         onChange={(e) => {
-                          const next = [...conditions];
-                          const v = parseFloat(e.target.value) || 0;
-                          if (rule.parameters.threshold_mode === 'MINIMUM_QUOTE_NOTIONAL') {
-                            next[idx].parameters.minimum_notional = v;
-                          } else {
-                            next[idx].parameters.minimum_quantity = v;
-                          }
-                          setConditions(next);
+                          const v = parseFloat(e.target.value);
+                          const safeVal = Number.isFinite(v) ? v : 0;
+                          setConditions((prev) =>
+                            prev.map((c, cIdx) =>
+                              cIdx === idx
+                                ? {
+                                    ...c,
+                                    parameters: {
+                                      ...c.parameters,
+                                      ...(rule.parameters.threshold_mode === 'MINIMUM_QUOTE_NOTIONAL'
+                                        ? { minimum_notional: safeVal }
+                                        : { minimum_quantity: safeVal }),
+                                    },
+                                  }
+                                : c,
+                            ),
+                          );
                         }}
                         style={{ width: '100%', padding: '4px', background: '#161B22', border: '1px solid #283040', color: '#FFF', borderRadius: '3px' }}
                       />

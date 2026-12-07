@@ -314,7 +314,7 @@ async function main() {
     log('Adjusting range prices to simulate dragging boundaries...');
     await cdp.eval(`(() => {
       const store = window.__APP_STORE__?.getState();
-      const currentSym = store?.selectedInstrumentId || 'COINDCX:SPOT:1INCHUSDT';
+      const currentSym = store?.selectedInstrumentId || 'BINANCE:SPOT:1INCHUSDT';
       const range = store?.customOrderBookRanges?.[currentSym];
       if (range) {
         store.setCustomOrderBookRange(currentSym, {
@@ -339,7 +339,7 @@ async function main() {
     await cdp.eval(`document.querySelector('[data-testid="active-symbol-pill"]')?.click()`);
     await new Promise((r) => setTimeout(r, 1000));
 
-    // Click Futures tab under CoinDCX or switch to a different symbol
+    // Click Futures tab under Binance or switch to a different symbol
     const hasFuturesTab = await cdp.eval(`Boolean(document.querySelector('[data-testid="category-tab-futures"]'))`);
     if (hasFuturesTab) {
       log('Selecting Futures tab in search...');

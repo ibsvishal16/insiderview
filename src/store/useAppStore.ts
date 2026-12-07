@@ -1,12 +1,19 @@
 import { create } from 'zustand';
+import { backendClient } from '../services/backend-client';
 import { getCategoryTabsForExchange } from '../utils/instrument-discovery';
 import { alertAudioManager } from '../utils/alert-audio';
 import {
+  findBestTickerSnapshot,
+  isCandleMatchingChart,
+  resolveActiveInstrument,
+} from '../utils/live-price';
+import {
   type ExchangeSpecification,
   getExchangeSpecification,
+  getBrokerSpecification,
   getForexQuoteToUsdRate,
+  convertAmountToAccountCurrency,
   calculateOrderFees,
-  calculatePnL,
 } from '../services/trading/ExchangeSpecEngine';
 import {
   doesPaperTradeMatchChart,
@@ -22,6 +29,11 @@ import {
   parseOptionExpiryTimestampMs,
 } from '../services/trading/OptionPricingEngine';
 import type {
+  FeedStatusBadgeState,
+  RightPanelViewModel,
+  TimezoneDisplaySelection,
+} from '@v2/index';
+import type {
   ScannerConfig,
   ScannerRuntimeStatus,
   UnifiedAlertEvent,
@@ -33,6 +45,7 @@ import type {
   AuthSessionResponse,
   BackendConnectionState,
   BackendStatus,
+  BottomTradingMode,
   CandleCoverageMetadata,
   CanonicalCandle,
   CategoryFilter,
@@ -41,12 +54,16 @@ import type {
   ChartTabItem,
   ChartType,
   ChartVisiblePriceRange,
+  ConnectedTradingAccount,
   CrosshairLegendData,
+  JournalTradeEntry,
+  LiveBrokerId,
+  LiveOrderRecord,
+  PaperBrokerProfile,
   DataGap,
   DraftVisualOrder,
   ExchangeFilter,
   FootprintDisplaySettings,
-  HeatmapDisplaySettings,
   IndicatorConfig,
   IndicatorTypeId,
   Instrument,
@@ -111,6 +128,7 @@ import {
   DEFAULT_AVP_SETTINGS,
   DEFAULT_ADP_SETTINGS,
   DEFAULT_FRDP_SETTINGS,
+  DEFAULT_VDP_SETTINGS,
   DeltaProfileSettings,
   DEFAULT_MARKET_PROFILE_SETTINGS,
   MarketProfileSettings,
@@ -139,6 +157,7 @@ import {
 } from '../chart-engine/indicators';
 import {
   DEFAULT_CHART_SETTINGS,
+  areChartSettingsEqual,
   sanitizeChartSettings,
 } from '../chart-engine/chart-settings';
 import {
@@ -152,23 +171,6 @@ import {
 } from '../utils/timeframe';
 
 export { DEFAULT_CHART_SETTINGS };
-
-export const DEFAULT_HEATMAP_SETTINGS: HeatmapDisplaySettings = {
-  enabled: false,
-  opacity: 0.6,
-  colorScheme: 'bid-ask',
-  minQuantityThreshold: 0,
-  maxDepthLevels: 500,
-  showBids: true,
-  showAsks: true,
-  highlightLiquidityWalls: true,
-  heavyWallsOnly: true,
-  rightAnchored: true,
-  unfilledOnly: true,
-  currentCandleOnly: true,
-  priceStep: 0,
-  minWallAgeSec: 0,
-};
 
 export const WATCHLIST_MIN_WIDTH = 190;
 export const WATCHLIST_MAX_WIDTH = 520;
@@ -192,7 +194,7 @@ function createDefaultChartTab(): ChartTabItem {
   return {
     id: 'tab-1',
     title: 'BTCUSDT · 1h',
-    instrumentId: 'COINDCX:SPOT:BTCUSDT',
+    instrumentId: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     timeframe: '1h',
     chartType: 'candlestick',
@@ -218,7 +220,8 @@ function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId: strin
           searchParams.get('exchange') ||
           deriveExchangeFromInstrumentId(finalInstId, sym);
         const tf = (searchParams.get('timeframe') || '1m') as Timeframe;
-        const ct = (searchParams.get('chartType') || 'candlestick') as ChartType;
+        const rawCt = searchParams.get('chartType') || 'candlestick';
+        const ct = (rawCt === 'footprint-inner' ? 'footprint' : rawCt) as ChartType;
         const popoutTab: ChartTabItem = {
           id: `tab-popout-${Date.now()}`,
           title: isScanner ? 'Scanner' : isOpt ? `Option Chain · ${sym}` : `${sym} · ${tf}`,
@@ -242,9 +245,26 @@ function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId: strin
     if (raw) {
       const parsed = JSON.parse(raw) as { tabs?: ChartTabItem[]; activeTabId?: string };
       if (Array.isArray(parsed.tabs) && parsed.tabs.length > 0) {
-        const tabs = parsed.tabs.filter(
-          (t) => t && typeof t === 'object' && typeof t.id === 'string' && typeof t.symbol === 'string',
-        );
+        const tabs = parsed.tabs
+          .filter(
+            (t) => t && typeof t === 'object' && typeof t.id === 'string' && typeof t.symbol === 'string',
+          )
+          .map((t) => {
+            const migratedChartType =
+              (t.chartType as string) === 'footprint-inner' ? ('footprint' as ChartType) : t.chartType;
+            const rawInst = typeof t.instrumentId === 'string' ? t.instrumentId : '';
+            const rawInstUpper = rawInst.toUpperCase();
+            if (rawInstUpper.startsWith('DELTA:') || rawInstUpper.startsWith('DELTA_INDIA:')) {
+              const cleanSym = (t.symbol || 'BTCUSDT').replace(/^B-/, '').replace(/_/g, '');
+              return {
+                ...t,
+                chartType: migratedChartType,
+                instrumentId: `BINANCE:SPOT:${cleanSym}`,
+                exchange: 'BINANCE' as ExchangeFilter,
+              };
+            }
+            return migratedChartType !== t.chartType ? { ...t, chartType: migratedChartType } : t;
+          });
         if (tabs.length > 0) {
           const activeTabId =
             parsed.activeTabId && tabs.some((t) => t.id === parsed.activeTabId)
@@ -270,6 +290,130 @@ function persistChartTabs(tabs: ChartTabItem[], activeTabId: string) {
         'insiderview_chart_tabs',
         JSON.stringify({ tabs, activeTabId }),
       );
+    }
+  } catch {}
+}
+
+export const UI_SESSION_SNAPSHOT_STORAGE_KEY = 'insiderview_ui_session_snapshot_v1';
+
+interface UiSessionSnapshot {
+  activeWorkspace?: 'chart' | 'options' | 'scanner' | 'journal';
+  appTheme?: AppThemeId;
+  multiChartLayout?: MultiChartLayoutMode;
+  workspaceLayout?: WorkspaceLayoutSettings;
+  rightDockTab?: RightDockTab;
+  showFavoriteBar?: boolean;
+  isCandleVisible?: boolean;
+  drawModeLocked?: boolean;
+  isZenMode?: boolean;
+  magnetEnabled?: boolean;
+  drawingsLocked?: boolean;
+  drawingsHidden?: boolean;
+  isMarketProfileActive?: boolean;
+  marketProfileSettings?: MarketProfileSettings;
+  footprintSettings?: FootprintDisplaySettings;
+  volumeProfileSettings?: VolumeProfileSettings;
+  frvpSettings?: VolumeProfileSettings;
+  svpSettings?: VolumeProfileSettings;
+  pvpSettings?: VolumeProfileSettings;
+  avpSettings?: VolumeProfileSettings;
+  adpSettings?: DeltaProfileSettings;
+  frdpSettings?: DeltaProfileSettings;
+  vdpSettings?: DeltaProfileSettings;
+  isPaperBottomPanelOpen?: boolean;
+  bottomTradingMode?: BottomTradingMode;
+  paperBottomPanelHeight?: number;
+  paperDefaultQty?: number;
+  isOrderBookEnabled?: boolean;
+  isTimeSalesEnabled?: boolean;
+  optionChainUnderlying?: string;
+  optionChainExpiry?: string;
+  optionChainProvider?: string;
+  oneClickRequireConfirmation?: boolean;
+  v2TimezoneSelection?: TimezoneDisplaySelection;
+  savedLogicalRanges?: Record<string, { from: number; to: number }>;
+  chartVisibleLogicalRange?: { from: number; to: number } | null;
+}
+
+function isPopoutWindowContext(): boolean {
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      Boolean(window.location?.search) &&
+      new URLSearchParams(window.location.search).get('popout') === '1'
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function loadInitialUiSessionSnapshot(): UiSessionSnapshot | null {
+  try {
+    if (isPopoutWindowContext()) return null;
+    if (typeof window === 'undefined' || typeof window.localStorage?.getItem !== 'function') {
+      return null;
+    }
+    const raw = window.localStorage.getItem(UI_SESSION_SNAPSHOT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as UiSessionSnapshot | null;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function persistUiSessionSnapshot(state: AppState): void {
+  try {
+    if (isPopoutWindowContext()) return;
+    if (typeof window === 'undefined' || typeof window.localStorage?.setItem !== 'function') {
+      return;
+    }
+    const snapshot: UiSessionSnapshot = {
+      activeWorkspace: state.activeWorkspace,
+      appTheme: state.appTheme,
+      multiChartLayout: state.multiChartLayout,
+      workspaceLayout: state.workspaceLayout,
+      rightDockTab: state.rightDockTab,
+      showFavoriteBar: state.showFavoriteBar,
+      isCandleVisible: state.isCandleVisible,
+      drawModeLocked: state.drawModeLocked,
+      isZenMode: state.isZenMode,
+      magnetEnabled: state.magnetEnabled,
+      drawingsLocked: state.drawingsLocked,
+      drawingsHidden: state.drawingsHidden,
+      isMarketProfileActive: state.isMarketProfileActive,
+      marketProfileSettings: state.marketProfileSettings,
+      footprintSettings: state.footprintSettings,
+      volumeProfileSettings: state.volumeProfileSettings,
+      frvpSettings: state.frvpSettings,
+      svpSettings: state.svpSettings,
+      pvpSettings: state.pvpSettings,
+      avpSettings: state.avpSettings,
+      adpSettings: state.adpSettings,
+      frdpSettings: state.frdpSettings,
+      vdpSettings: state.vdpSettings,
+      isPaperBottomPanelOpen: state.isPaperBottomPanelOpen,
+      bottomTradingMode: state.bottomTradingMode,
+      paperBottomPanelHeight: state.paperBottomPanelHeight,
+      paperDefaultQty: state.paperDefaultQty,
+      isOrderBookEnabled: state.isOrderBookEnabled,
+      isTimeSalesEnabled: state.isTimeSalesEnabled,
+      optionChainUnderlying: state.optionChainUnderlying,
+      optionChainExpiry: state.optionChainExpiry,
+      optionChainProvider: state.optionChainProvider,
+      oneClickRequireConfirmation: state.oneClickRequireConfirmation,
+      v2TimezoneSelection: state.v2TimezoneSelection,
+      savedLogicalRanges: state.savedLogicalRanges,
+      chartVisibleLogicalRange: state.chartVisibleLogicalRange,
+    };
+    window.localStorage.setItem(UI_SESSION_SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
+  } catch {}
+}
+
+export function clearUiSessionSnapshot(): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.removeItem === 'function') {
+      window.localStorage.removeItem(UI_SESSION_SNAPSHOT_STORAGE_KEY);
     }
   } catch {}
 }
@@ -493,10 +637,7 @@ export const DEFAULT_WATCHLIST_VIEW_PREFS: WatchlistViewPrefs = {
   symbolDisplay: 'ticker',
 };
 
-export const DEFAULT_INDICATORS: IndicatorConfig[] = [
-  { id: 'ema20', typeId: 'ema', name: 'EMA (20)', enabled: false, params: { period: 20 }, color: '#2962ff' },
-  { id: 'rsi14', typeId: 'rsi', name: 'RSI (14)', enabled: false, params: { period: 14 }, color: '#ab47bc' },
-];
+export const DEFAULT_INDICATORS: IndicatorConfig[] = [];
 
 const SCANNER_PREFS_STORAGE_KEY = 'insiderview_scanner_prefs';
 
@@ -1005,23 +1146,31 @@ function mergeHydratedScannerAndWorkspace(
     loadInitialScannerPreferences(),
   );
   persistScannerPreferences(scannerPreferences);
-  let hasStoredTabs = false;
-  try {
-    hasStoredTabs = Boolean(
-      typeof window !== 'undefined' && window.localStorage?.getItem('insiderview_chart_tabs'),
-    );
-  } catch {}
-  if (!hasStoredTabs && profile.activeWorkspace === 'scanner' && prev.activeWorkspace !== 'scanner') {
-    const existingScannerTab = prev.chartTabs.find((t) => t.tabType === 'scanner');
-    if (existingScannerTab) {
-      persistChartTabs(prev.chartTabs, existingScannerTab.id);
-      return {
-        scannerPreferences,
-        activeWorkspace: 'scanner',
-        activeTabId: existingScannerTab.id,
-      };
-    }
-    const scannerCount = prev.chartTabs.filter((t) => t.tabType === 'scanner').length + 1;
+
+  const patch: Partial<AppState> = { scannerPreferences };
+
+  if (Array.isArray(profile.chartTabs) && profile.chartTabs.length > 0 && !isPopoutWindowContext()) {
+    const resolvedActiveId =
+      profile.activeTabId && profile.chartTabs.some((t) => t.id === profile.activeTabId)
+        ? profile.activeTabId
+        : profile.chartTabs[0].id;
+    patch.chartTabs = profile.chartTabs;
+    patch.activeTabId = resolvedActiveId;
+    persistChartTabs(profile.chartTabs, resolvedActiveId);
+  }
+
+  if (
+    profile.activeWorkspace === 'chart' ||
+    profile.activeWorkspace === 'options' ||
+    profile.activeWorkspace === 'scanner' ||
+    profile.activeWorkspace === 'journal'
+  ) {
+    patch.activeWorkspace = profile.activeWorkspace;
+  }
+
+  const tabsToInspect = patch.chartTabs ?? prev.chartTabs;
+  if (profile.activeWorkspace === 'scanner' && !tabsToInspect.some((t) => t.tabType === 'scanner')) {
+    const scannerCount = tabsToInspect.filter((t) => t.tabType === 'scanner').length + 1;
     const newId = `tab-scan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newTab: ChartTabItem = {
       id: newId,
@@ -1032,16 +1181,13 @@ function mergeHydratedScannerAndWorkspace(
       chartType: 'candlestick',
       tabType: 'scanner',
     };
-    const nextTabs = [...prev.chartTabs, newTab];
+    const nextTabs = [...tabsToInspect, newTab];
     persistChartTabs(nextTabs, newId);
-    return {
-      scannerPreferences,
-      activeWorkspace: 'scanner',
-      chartTabs: nextTabs,
-      activeTabId: newId,
-    };
+    patch.chartTabs = nextTabs;
+    patch.activeTabId = newId;
   }
-  return { scannerPreferences };
+
+  return patch;
 }
 
 export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
@@ -1051,7 +1197,7 @@ export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   watchlistViewPrefs: { ...DEFAULT_WATCHLIST_VIEW_PREFS },
   selectedExchange: 'ALL',
   categoryFilter: 'ALL',
-  selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+  selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
   selectedSymbol: 'BTCUSDT',
   rightDockTab: 'watchlist',
   activeChartType: 'candlestick',
@@ -1085,6 +1231,7 @@ export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   avpSettings: { ...DEFAULT_AVP_SETTINGS },
   adpSettings: { ...DEFAULT_ADP_SETTINGS },
   frdpSettings: { ...DEFAULT_FRDP_SETTINGS },
+  vdpSettings: { ...DEFAULT_VDP_SETTINGS },
   chartVisibleLogicalRange: null,
   savedLogicalRanges: {},
   scannerPreferences: cloneScannerPreferences(DEFAULT_SCANNER_PREFERENCES),
@@ -1104,7 +1251,6 @@ const ALLOWED_CHART_TYPES_SET = new Set<ChartType>([
   'volume-bars',
   'delta-bars',
   'footprint',
-  'footprint-inner',
 ]);
 
 const VALID_RIGHT_DOCK_TABS = new Set<RightDockTab>([
@@ -1213,6 +1359,7 @@ const ALLOWED_DRAWING_TOOLS = new Set<ChartDrawingObject['tool']>([
   'fibRetracement',
   'frvp',
   'avp',
+  'avwap',
   'adp',
   'frdp',
 ]);
@@ -1286,6 +1433,28 @@ export function sanitizeDrawingStyleSettings(
     stopFillOpacity: Number(
       clampNum(item.stopFillOpacity, 0.05, 1.0, defaults.stopFillOpacity).toFixed(2),
     ),
+    infoOpacity: Number(
+      clampNum(item.infoOpacity, 0.05, 1.0, defaults.infoOpacity).toFixed(2),
+    ),
+    avwapSource:
+      item.avwapSource === 'hlc3' ||
+      item.avwapSource === 'close' ||
+      item.avwapSource === 'hl2' ||
+      item.avwapSource === 'ohlc4'
+        ? item.avwapSource
+        : defaults.avwapSource,
+    avwapBand1Enabled:
+      typeof item.avwapBand1Enabled === 'boolean'
+        ? item.avwapBand1Enabled
+        : defaults.avwapBand1Enabled,
+    avwapBand2Enabled:
+      typeof item.avwapBand2Enabled === 'boolean'
+        ? item.avwapBand2Enabled
+        : defaults.avwapBand2Enabled,
+    avwapBand3Enabled:
+      typeof item.avwapBand3Enabled === 'boolean'
+        ? item.avwapBand3Enabled
+        : defaults.avwapBand3Enabled,
     ...(Array.isArray(item.fibLevels)
       ? {
           fibLevels: item.fibLevels
@@ -1513,7 +1682,9 @@ export function sanitizeUserWorkspacePreferences(
   const selectedExchange: ExchangeFilter =
     raw.selectedExchange === 'BINANCE' ||
     raw.selectedExchange === 'COINDCX' ||
-    raw.selectedExchange === 'EXNESS_API'
+    raw.selectedExchange === 'EXNESS_API' ||
+    raw.selectedExchange === 'FYERS' ||
+    raw.selectedExchange === 'DERIBIT'
       ? raw.selectedExchange
       : 'ALL';
   const categoryFilter: CategoryFilter =
@@ -1528,8 +1699,9 @@ export function sanitizeUserWorkspacePreferences(
   const rightDockTab: RightDockTab = VALID_RIGHT_DOCK_TABS.has(raw.rightDockTab as RightDockTab)
     ? (raw.rightDockTab as RightDockTab)
     : 'watchlist';
-  const activeChartType: ChartType = ALLOWED_CHART_TYPES_SET.has(raw.activeChartType as ChartType)
-    ? (raw.activeChartType as ChartType)
+  const rawChartType = raw.activeChartType === 'footprint-inner' ? 'footprint' : raw.activeChartType;
+  const activeChartType: ChartType = ALLOWED_CHART_TYPES_SET.has(rawChartType as ChartType)
+    ? (rawChartType as ChartType)
     : d.activeChartType;
   const activeTimeframe: Timeframe = isValidCanonicalTimeframe(raw.activeTimeframe)
     ? (raw.activeTimeframe.trim() as Timeframe)
@@ -1545,7 +1717,10 @@ export function sanitizeUserWorkspacePreferences(
       symbols: Array.isArray(w.symbols)
         ? Array.from(
             new Set(
-              w.symbols.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim().toUpperCase()),
+              w.symbols
+                .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+                .map((s) => s.trim().toUpperCase())
+                .filter((s) => !s.startsWith('DELTA:') && !s.startsWith('DELTA_INDIA:')),
             ),
           ).slice(0, 200)
         : [],
@@ -1580,8 +1755,15 @@ export function sanitizeUserWorkspacePreferences(
     : [...d.favoriteDrawingTools];
   const indicators: IndicatorConfig[] = Array.isArray(raw.indicators)
     ? raw.indicators
-        .filter((ind): ind is Record<string, unknown> => Boolean(ind && typeof ind === 'object'))
-        .slice(0, 12)
+        .filter((ind): ind is Record<string, unknown> => {
+          if (!ind || typeof ind !== 'object') return false;
+          // Auto-clean legacy default EMA (20) / RSI (14) disabled stubs from older saved workspaces
+          if ((ind.id === 'ema20' || ind.id === 'rsi14') && !ind.enabled) {
+            return false;
+          }
+          return true;
+        })
+        .slice(0, 20)
         .map((ind) => {
           const typeId = inferIndicatorTypeId(ind.id, ind.typeId);
           const meta = getIndicatorMeta(typeId);
@@ -1591,6 +1773,29 @@ export function sanitizeUserWorkspacePreferences(
             name: typeof ind.name === 'string' && ind.name.trim() ? ind.name : meta.name,
             enabled: Boolean(ind.enabled),
             color: typeof ind.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(ind.color) ? ind.color : meta.defaultColor,
+            ...(typeof ind.lineWidth === 'number' && Number.isFinite(ind.lineWidth)
+              ? { lineWidth: Math.max(1, Math.min(4, Math.round(ind.lineWidth))) as 1 | 2 | 3 | 4 }
+              : {}),
+            ...(ind.lineStyle === 'solid' || ind.lineStyle === 'dashed' || ind.lineStyle === 'dotted'
+              ? { lineStyle: ind.lineStyle }
+              : {}),
+            ...(typeof ind.source === 'string' && ind.source.trim()
+              ? { source: ind.source as IndicatorConfig['source'] }
+              : {}),
+            ...(typeof ind.period === 'string' && ind.period.trim()
+              ? { period: ind.period as IndicatorConfig['period'] }
+              : {}),
+            ...(typeof ind.resetTimezone === 'string' && ind.resetTimezone.trim()
+              ? { resetTimezone: ind.resetTimezone }
+              : {}),
+            ...(typeof ind.showLastValue === 'boolean' ? { showLastValue: ind.showLastValue } : {}),
+            ...(typeof ind.showName === 'boolean' ? { showName: ind.showName } : {}),
+            ...(ind.bands && typeof ind.bands === 'object' && !Array.isArray(ind.bands)
+              ? { bands: ind.bands as IndicatorConfig['bands'] }
+              : {}),
+            ...(ind.visibility && typeof ind.visibility === 'object' && !Array.isArray(ind.visibility)
+              ? { visibility: ind.visibility as IndicatorConfig['visibility'] }
+              : {}),
             ...(ind.plotType === 'candles' || ind.plotType === 'line'
               ? { plotType: ind.plotType }
               : {}),
@@ -1631,7 +1836,10 @@ export function sanitizeUserWorkspacePreferences(
     selectedExchange,
     categoryFilter,
     selectedInstrumentId:
-      typeof raw.selectedInstrumentId === 'string' && raw.selectedInstrumentId.trim()
+      typeof raw.selectedInstrumentId === 'string' &&
+      raw.selectedInstrumentId.trim() &&
+      !raw.selectedInstrumentId.trim().toUpperCase().startsWith('DELTA:') &&
+      !raw.selectedInstrumentId.trim().toUpperCase().startsWith('DELTA_INDIA:')
         ? raw.selectedInstrumentId.trim().toUpperCase()
         : d.selectedInstrumentId,
     selectedSymbol:
@@ -1665,6 +1873,18 @@ export function sanitizeUserWorkspacePreferences(
       raw.frvpSettings as VolumeProfileSettings | undefined,
       DEFAULT_FRVP_SETTINGS,
     ),
+    svpSettings: normalizeVolumeProfilePocColor(
+      raw.svpSettings as VolumeProfileSettings | undefined,
+      DEFAULT_SVP_SETTINGS,
+    ),
+    pvpSettings: normalizeVolumeProfilePocColor(
+      raw.pvpSettings as VolumeProfileSettings | undefined,
+      DEFAULT_PVP_SETTINGS,
+    ),
+    avpSettings: normalizeVolumeProfilePocColor(
+      raw.avpSettings as VolumeProfileSettings | undefined,
+      DEFAULT_AVP_SETTINGS,
+    ),
     adpSettings:
       raw.adpSettings && typeof raw.adpSettings === 'object'
         ? { ...DEFAULT_ADP_SETTINGS, ...raw.adpSettings }
@@ -1673,6 +1893,10 @@ export function sanitizeUserWorkspacePreferences(
       raw.frdpSettings && typeof raw.frdpSettings === 'object'
         ? { ...DEFAULT_FRDP_SETTINGS, ...raw.frdpSettings }
         : { ...DEFAULT_FRDP_SETTINGS },
+    vdpSettings:
+      raw.vdpSettings && typeof raw.vdpSettings === 'object'
+        ? { ...DEFAULT_VDP_SETTINGS, ...raw.vdpSettings }
+        : { ...DEFAULT_VDP_SETTINGS },
     chartVisibleLogicalRange:
       raw.chartVisibleLogicalRange &&
       typeof raw.chartVisibleLogicalRange === 'object' &&
@@ -1703,12 +1927,92 @@ export function sanitizeUserWorkspacePreferences(
     activeWorkspace:
       raw.activeWorkspace === 'scanner' ||
       raw.activeWorkspace === 'options' ||
+      raw.activeWorkspace === 'journal' ||
       raw.activeWorkspace === 'chart'
         ? raw.activeWorkspace
         : undefined,
     scannerPreferences: raw.scannerPreferences
       ? sanitizeScannerPreferences(raw.scannerPreferences, DEFAULT_SCANNER_PREFERENCES)
       : loadInitialScannerPreferences(),
+    uiStyle: raw.uiStyle === 'aura' || raw.uiStyle === 'bento' ? raw.uiStyle : undefined,
+    drawModeLocked: typeof raw.drawModeLocked === 'boolean' ? raw.drawModeLocked : false,
+    showFavoriteBar: typeof raw.showFavoriteBar === 'boolean' ? raw.showFavoriteBar : true,
+    isCandleVisible: typeof raw.isCandleVisible === 'boolean' ? raw.isCandleVisible : true,
+    isZenMode: typeof raw.isZenMode === 'boolean' ? raw.isZenMode : false,
+    isMarketProfileActive:
+      typeof raw.isMarketProfileActive === 'boolean' ? raw.isMarketProfileActive : false,
+    marketProfileSettings:
+      raw.marketProfileSettings && typeof raw.marketProfileSettings === 'object'
+        ? {
+            ...DEFAULT_MARKET_PROFILE_SETTINGS,
+            ...(raw.marketProfileSettings as Partial<MarketProfileSettings>),
+          }
+        : { ...DEFAULT_MARKET_PROFILE_SETTINGS },
+    chartTabs: Array.isArray(raw.chartTabs)
+      ? (raw.chartTabs as unknown[])
+          .filter(
+            (t): t is ChartTabItem =>
+              Boolean(
+                t &&
+                  typeof t === 'object' &&
+                  typeof (t as ChartTabItem).id === 'string' &&
+                  typeof (t as ChartTabItem).symbol === 'string',
+              ),
+          )
+          .slice(0, 24)
+      : undefined,
+    activeTabId:
+      typeof raw.activeTabId === 'string' && raw.activeTabId.trim()
+        ? raw.activeTabId.trim()
+        : undefined,
+    multiChartLayout:
+      raw.multiChartLayout === '1x' ||
+      raw.multiChartLayout === '2h' ||
+      raw.multiChartLayout === '2v' ||
+      raw.multiChartLayout === '4x'
+        ? raw.multiChartLayout
+        : undefined,
+    isPaperBottomPanelOpen:
+      typeof raw.isPaperBottomPanelOpen === 'boolean' ? raw.isPaperBottomPanelOpen : false,
+    bottomTradingMode:
+      raw.bottomTradingMode === 'paper' ||
+      raw.bottomTradingMode === 'live' ||
+      raw.bottomTradingMode === 'connect' ||
+      raw.bottomTradingMode === 'journal' ||
+      raw.bottomTradingMode === 'ai' ||
+      raw.bottomTradingMode === 'python'
+        ? raw.bottomTradingMode
+        : 'paper',
+    paperBottomPanelHeight:
+      typeof raw.paperBottomPanelHeight === 'number' && Number.isFinite(raw.paperBottomPanelHeight)
+        ? Math.max(140, Math.min(600, Math.round(raw.paperBottomPanelHeight)))
+        : 250,
+    paperDefaultQty:
+      typeof raw.paperDefaultQty === 'number' &&
+      Number.isFinite(raw.paperDefaultQty) &&
+      raw.paperDefaultQty > 0
+        ? raw.paperDefaultQty
+        : 0.1,
+    isOrderBookEnabled: typeof raw.isOrderBookEnabled === 'boolean' ? raw.isOrderBookEnabled : true,
+    isTimeSalesEnabled: typeof raw.isTimeSalesEnabled === 'boolean' ? raw.isTimeSalesEnabled : true,
+    optionChainUnderlying:
+      typeof raw.optionChainUnderlying === 'string' && raw.optionChainUnderlying.trim()
+        ? raw.optionChainUnderlying.trim().toUpperCase()
+        : 'BTC',
+    optionChainExpiry:
+      typeof raw.optionChainExpiry === 'string' ? raw.optionChainExpiry.trim() : '',
+    optionChainProvider:
+      typeof raw.optionChainProvider === 'string' && raw.optionChainProvider.trim()
+        ? raw.optionChainProvider.trim().toUpperCase()
+        : 'DERIBIT',
+    oneClickRequireConfirmation:
+      typeof raw.oneClickRequireConfirmation === 'boolean' ? raw.oneClickRequireConfirmation : false,
+    v2TimezoneSelection:
+      raw.v2TimezoneSelection &&
+      typeof raw.v2TimezoneSelection === 'object' &&
+      typeof (raw.v2TimezoneSelection as { mode?: unknown }).mode === 'string'
+        ? (raw.v2TimezoneSelection as { mode: string; label?: string; offsetMinutes?: number })
+        : undefined,
   };
 }
 
@@ -1914,8 +2218,6 @@ interface AppState {
   savedLogicalRanges: Record<string, { from: number; to: number }>;
   chartPriceCoordinateSnapshot: PriceCoordinateSnapshot | null;
   chartSettings: ChartSettings;
-  isHeatmapActive: boolean;
-  heatmapSettings: HeatmapDisplaySettings;
   isMarketProfileActive: boolean;
   marketProfileSettings: MarketProfileSettings;
   isMarketProfileSettingsOpen: boolean;
@@ -1932,13 +2234,20 @@ interface AppState {
   avpSettings: VolumeProfileSettings;
   adpSettings: DeltaProfileSettings;
   frdpSettings: DeltaProfileSettings;
+  vdpSettings: DeltaProfileSettings;
   isDeltaProfileSettingsModalOpen: boolean;
-  deltaProfileSettingsModalTarget: 'adp' | 'frdp';
+  deltaProfileSettingsModalTarget: 'vdp' | 'adp' | 'frdp';
   selectedDeltaProfileDrawingId: string | null;
   isFRVPSettingsModalOpen: boolean;
   frvpSettingsModalTarget: 'vrvp' | 'frvp' | 'svp' | 'pvp' | 'avp';
   chartTemplates: ChartSettingsTemplate[];
   isSettingsModalOpen: boolean;
+  isZenMode: boolean;
+  setZenMode: (open: boolean) => void;
+  toggleZenMode: () => void;
+  isCommandPaletteOpen: boolean;
+  setCommandPaletteOpen: (open: boolean) => void;
+  toggleCommandPalette: () => void;
   isIndicatorsModalOpen: boolean;
   setIndicatorsModalOpen: (open: boolean) => void;
   isOptionChainOpen: boolean;
@@ -2015,9 +2324,19 @@ interface AppState {
   isHistoricalTradeLevelsVisible: boolean;
   paperDefaultQty: number;
   isPaperBottomPanelOpen: boolean;
+  bottomTradingMode: BottomTradingMode;
   paperBottomPanelHeight: number;
   isOrderBookEnabled: boolean;
   isTimeSalesEnabled: boolean;
+
+  // Live Broker Desk, TradingView-Style Connected Account & Trading Journal State
+  connectedTradingAccount: ConnectedTradingAccount;
+  paperBrokerProfile: PaperBrokerProfile;
+  isLiveChartOrderArmed: boolean;
+  tradingBrokerLoginModalBroker: LiveBrokerId | null;
+  tradingBrokerVaultVersion: number;
+  liveOrders: LiveOrderRecord[];
+  journalEntries: JournalTradeEntry[];
 
   setIsOrderBookEnabled: (enabled: boolean) => void;
   setIsTimeSalesEnabled: (enabled: boolean) => void;
@@ -2025,7 +2344,41 @@ interface AppState {
   toggleTimeSalesEnabled: () => void;
   togglePaperBottomPanel: () => void;
   setPaperBottomPanelOpen: (open: boolean) => void;
+  setBottomTradingMode: (mode: BottomTradingMode) => void;
+  openBottomTradingMode: (mode: BottomTradingMode) => void;
+  setPaperBrokerProfile: (profile: PaperBrokerProfile) => void;
+  connectTradingAccount: (account: ConnectedTradingAccount) => void;
+  disconnectTradingAccount: () => void;
+  openBrokerConnectPanel: () => void;
+  toggleTradingPanelFromDock: () => void;
+  setLiveChartOrderArmed: (armed: boolean) => void;
+  openTradingBrokerLoginModal: (broker: LiveBrokerId) => void;
+  closeTradingBrokerLoginModal: () => void;
+  bumpTradingBrokerVaultVersion: () => void;
+  placeChartRoutedOrder: (order: {
+    side: PaperOrderSide;
+    type: PaperOrderType;
+    qty: number;
+    price?: number;
+    stopLoss?: number;
+    takeProfit?: number;
+    entryReferencePrice?: number;
+    symbol?: string;
+    instrumentId?: string;
+    currency?: string;
+  }) => { ok: boolean; routedTo: ConnectedTradingAccount | 'BLOCKED'; reason?: string };
   setPaperBottomPanelHeight: (height: number) => void;
+  recordLiveOrder: (order: Omit<LiveOrderRecord, 'id' | 'createdAtMs'>) => string;
+  cancelLiveOrder: (id: string) => void;
+  closeLiveOrder: (id: string, exitPriceOverride?: number) => void;
+  addJournalEntry: (entry: Omit<JournalTradeEntry, 'id' | 'createdAt'>) => string;
+  updateJournalEntry: (
+    id: string,
+    patch: Partial<Pick<JournalTradeEntry, 'setup' | 'emotion' | 'rating' | 'notes' | 'fees'>>,
+  ) => void;
+  deleteJournalEntry: (id: string) => void;
+  clearJournalEntries: () => void;
+  importPaperTradesToJournal: () => { imported: number; skipped: number };
   toggleHistoricalTradeLevels: () => void;
   setHistoricalTradeLevelsVisible: (visible: boolean) => void;
 
@@ -2100,6 +2453,10 @@ interface AppState {
   liveUpdatesCount: number;
   latestLiveCandle: CanonicalCandle | null;
   tickerSnapshots: Record<string, InstrumentTickerSnapshot>;
+  v2FeedStatus: FeedStatusBadgeState | null;
+  v2RightPanel: RightPanelViewModel | null;
+  v2TimezoneSelection: TimezoneDisplaySelection;
+  oneClickRequireConfirmation: boolean;
 
   // Resizable/collapsible workspace panels
   workspaceLayout: WorkspaceLayoutSettings;
@@ -2107,6 +2464,12 @@ interface AppState {
   setMultiChartLayout: (layout: MultiChartLayoutMode) => void;
 
   // Actions
+  setV2FeedStatus: (status: FeedStatusBadgeState | null) => void;
+  setV2RightPanel: (viewModel: RightPanelViewModel | null) => void;
+  setV2TimezoneSelection: (selection: TimezoneDisplaySelection) => void;
+  setOneClickRequireConfirmation: (requireConfirmation: boolean) => void;
+  applyV2PaperOrder: (order: PaperOrder) => void;
+  applyV2PaperPosition: (position: PaperPosition) => void;
   setBackendStatus: (status: BackendStatus) => void;
   setConnectionState: (state: BackendConnectionState, errorMessage?: string | null) => void;
   setInstruments: (instruments: Instrument[]) => void;
@@ -2136,10 +2499,6 @@ interface AppState {
   setChartPriceCoordinateSnapshot: (snapshot: PriceCoordinateSnapshot | null) => void;
   updateChartSettings: (partial: Partial<ChartSettings>) => void;
   resetChartSettings: () => void;
-  setIsHeatmapActive: (active: boolean) => void;
-  updateHeatmapSettings: (partial: Partial<HeatmapDisplaySettings>) => void;
-  resetHeatmapSettings: () => void;
-  toggleHeatmapOverlay: () => void;
   updateFootprintSettings: (partial: Partial<FootprintDisplaySettings>) => void;
   resetFootprintSettings: () => void;
   toggleFootprintMode: () => void;
@@ -2155,7 +2514,9 @@ interface AppState {
   toggleAVP: () => void;
   updateADPSettings: (partial: Partial<DeltaProfileSettings>) => void;
   updateFRDPSettings: (partial: Partial<DeltaProfileSettings>) => void;
-  openDeltaProfileSettingsModal: (target?: 'adp' | 'frdp', drawingId?: string | null) => void;
+  updateVDPSettings: (partial: Partial<DeltaProfileSettings>) => void;
+  toggleVDP: () => void;
+  openDeltaProfileSettingsModal: (target?: 'vdp' | 'adp' | 'frdp', drawingId?: string | null) => void;
   closeDeltaProfileSettingsModal: () => void;
   openFRVPSettingsModal: (target?: 'vrvp' | 'frvp' | 'svp' | 'pvp' | 'avp') => void;
   closeFRVPSettingsModal: () => void;
@@ -2252,8 +2613,8 @@ interface AppState {
   navigateToAlertChart: (alert: UnifiedAlertEvent) => void;
 
   // Top-Level Workspace Navigation
-  activeWorkspace: 'chart' | 'options' | 'scanner';
-  setActiveWorkspace: (ws: 'chart' | 'options' | 'scanner') => void;
+  activeWorkspace: 'chart' | 'options' | 'scanner' | 'journal';
+  setActiveWorkspace: (ws: 'chart' | 'options' | 'scanner' | 'journal') => void;
   scannerPreferences: ScannerWorkspacePrefs;
   updateScannerPreferences: (partial: {
     activeTool?: ScannerToolId;
@@ -2342,8 +2703,9 @@ export function deriveExchangeFromInstrumentId(instrumentId?: string, symbol?: s
   if (!instrumentId && !symbol) return 'ALL';
   const idUpper = (instrumentId || '').toUpperCase();
   const symUpper = (symbol || '').toUpperCase();
-  if (idUpper.startsWith('COINDCX:') || symUpper.startsWith('B-')) return 'COINDCX';
-  if (idUpper.startsWith('BINANCE:') || symUpper.includes('BINANCE')) return 'BINANCE';
+  if (idUpper.startsWith('DELTA:') || idUpper.startsWith('DELTA_INDIA:')) return 'ALL';
+  if (idUpper.startsWith('COINDCX:') || idUpper.startsWith('COINDCX_')) return 'COINDCX';
+  if (idUpper.startsWith('BINANCE:') || idUpper.startsWith('BINANCE_') || symUpper.includes('BINANCE')) return 'BINANCE';
   if (idUpper.startsWith('EXNESS:') || idUpper.startsWith('EXNESS_API:')) return 'EXNESS_API';
   if (idUpper.startsWith('FYERS:')) return 'FYERS';
   if (idUpper.startsWith('DERIBIT:') || idUpper.startsWith('OPTION:') || symUpper.startsWith('C-') || symUpper.startsWith('P-') || symUpper.includes('-C') || symUpper.includes('-P') || symUpper.includes('-CE') || symUpper.includes('-PE')) return 'DERIBIT';
@@ -2481,6 +2843,57 @@ function computePositionPnLMetrics(
   return { grossPnl, netPnl, pnlPercent };
 }
 
+function resolveEffectivePaperSpec(params: {
+  instrument?: Partial<Instrument> | null;
+  symbol: string;
+  multiplierOverride?: number;
+  exchangeHint?: string;
+  brokerProfile?: PaperBrokerProfile;
+  isOption?: boolean;
+}): { spec: ExchangeSpecification; multiplier: number } {
+  const { instrument, symbol, multiplierOverride, exchangeHint, brokerProfile, isOption } = params;
+  let baseSpec: ExchangeSpecification;
+  if (isOption) {
+    baseSpec = getExchangeSpecification(
+      {
+        ...(instrument || {}),
+        productType: 'OPTIONS',
+        ...(exchangeHint === 'INDIAN_MARKET' ? { dataProvider: 'FYERS' } : {}),
+      },
+      symbol,
+    );
+  } else if (brokerProfile && brokerProfile !== 'AUTO') {
+    baseSpec = getBrokerSpecification(brokerProfile, instrument, symbol);
+  } else if (exchangeHint === 'INDIAN_MARKET' || exchangeHint === 'FYERS') {
+    baseSpec = getBrokerSpecification('FYERS', instrument, symbol);
+  } else if (exchangeHint === 'COINDCX_SPOT' || exchangeHint === 'COINDCX_FUTURES' || exchangeHint === 'COINDCX') {
+    baseSpec = getBrokerSpecification('COINDCX', instrument, symbol);
+  } else if (exchangeHint === 'EXNESS' || exchangeHint === 'EXNESS_API') {
+    baseSpec = getBrokerSpecification('EXNESS', instrument, symbol);
+  } else {
+    baseSpec = getExchangeSpecification(instrument, symbol);
+  }
+
+  const mult =
+    typeof multiplierOverride === 'number' && Number.isFinite(multiplierOverride) && multiplierOverride > 0
+      ? multiplierOverride
+      : baseSpec.contractMultiplier || getInstrumentMultiplier(instrument as Instrument | undefined, symbol);
+  const spec = mult !== baseSpec.contractMultiplier ? { ...baseSpec, contractMultiplier: mult } : baseSpec;
+  return { spec, multiplier: mult };
+}
+
+function sumPositionsUnrealizedInAccountCurrency(
+  positions: PaperPosition[],
+  accountCurrency: string,
+  snapshots?: Record<string, InstrumentTickerSnapshot>,
+): number {
+  let total = 0;
+  for (const p of positions) {
+    total += convertAmountToAccountCurrency(p.unrealizedPnl, p.currency, accountCurrency, snapshots);
+  }
+  return total;
+}
+
 function buildCalibratedOptionDetails(
   details: OptionPositionMeta,
   spotPrice: number,
@@ -2555,14 +2968,7 @@ function readSavedUiStyle(): UIStyleId {
       typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function'
         ? window.localStorage.getItem(UI_STYLE_STORAGE_KEY)
         : null;
-    if (
-      saved === 'aura' ||
-      saved === 'cockpit' ||
-      saved === 'zen' ||
-      saved === 'studio' ||
-      saved === 'command' ||
-      saved === 'bento'
-    ) {
+    if (saved === 'aura' || saved === 'bento') {
       return saved;
     }
   } catch {}
@@ -2574,8 +2980,10 @@ export const useAppStore = create<AppState>((set) => {
   const initialActiveTab = initialTabsState.chartTabs.find(
     (t) => t.id === initialTabsState.activeTabId,
   ) ?? initialTabsState.chartTabs[0];
+  const initialUiSnapshot = loadInitialUiSessionSnapshot();
   const initialPaperBuySellWidgetOpen =
     readUserScopedBoolPref(PAPER_BUYSELL_WIDGET_STORAGE_KEY)?.value ??
+    initialUiSnapshot?.workspaceLayout?.paperBuySellWidgetOpen ??
     DEFAULT_WORKSPACE_LAYOUT.paperBuySellWidgetOpen ??
     true;
   const initialHistoricalTradeLevelsVisible =
@@ -2583,6 +2991,12 @@ export const useAppStore = create<AppState>((set) => {
   const initialTradingShowBuySellButtons =
     readUserScopedBoolPref(TRADING_SHOW_BUYSELL_STORAGE_KEY)?.value ??
     DEFAULT_CHART_SETTINGS.tradingShowBuySellButtons;
+  const initialWorkspaceLayout = sanitizeWorkspaceLayout(
+    initialUiSnapshot?.workspaceLayout ?? null,
+    DEFAULT_WORKSPACE_LAYOUT,
+  );
+  const initialMultiChartLayout: MultiChartLayoutMode =
+    initialUiSnapshot?.multiChartLayout ?? initialWorkspaceLayout.multiChartLayout ?? '1x';
 
   return {
   authState: 'CHECKING',
@@ -2602,25 +3016,25 @@ export const useAppStore = create<AppState>((set) => {
     lastCheckedAt: new Date().toISOString(),
     errorMessage: null,
   },
-  appTheme: DEFAULT_USER_WORKSPACE_PREFERENCES.theme,
+  appTheme: initialUiSnapshot?.appTheme ?? DEFAULT_USER_WORKSPACE_PREFERENCES.theme,
   uiStyle: readSavedUiStyle(),
   watchlists: DEFAULT_WATCHLISTS.map((w) => ({ ...w, symbols: [...w.symbols] })),
   activeWatchlistId: DEFAULT_USER_WORKSPACE_PREFERENCES.activeWatchlistId,
   watchlistViewPrefs: { ...DEFAULT_WATCHLIST_VIEW_PREFS },
   selectedExchange: DEFAULT_USER_WORKSPACE_PREFERENCES.selectedExchange,
-  rightDockTab: DEFAULT_USER_WORKSPACE_PREFERENCES.rightDockTab,
+  rightDockTab: initialUiSnapshot?.rightDockTab ?? DEFAULT_USER_WORKSPACE_PREFERENCES.rightDockTab,
   favoriteTimeframes: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteTimeframes],
   customTimeframes: [],
   favoriteChartTypes: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteChartTypes],
   favoriteDrawingTools: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteDrawingTools],
-  showFavoriteBar: true,
+  showFavoriteBar: initialUiSnapshot?.showFavoriteBar ?? true,
   activeDrawingTool: DEFAULT_USER_WORKSPACE_PREFERENCES.activeDrawingTool,
-  drawModeLocked: false,
+  drawModeLocked: initialUiSnapshot?.drawModeLocked ?? false,
   activeSticker: null,
   chartZoomTrigger: null,
-  magnetEnabled: false,
-  drawingsLocked: false,
-  drawingsHidden: false,
+  magnetEnabled: initialUiSnapshot?.magnetEnabled ?? false,
+  drawingsLocked: initialUiSnapshot?.drawingsLocked ?? false,
+  drawingsHidden: initialUiSnapshot?.drawingsHidden ?? false,
   drawings: [],
   drawingsHistory: [],
   drawingsFuture: [],
@@ -2647,14 +3061,14 @@ export const useAppStore = create<AppState>((set) => {
   activeUnifiedAlertToast: null,
 
   instruments: [],
-  selectedInstrumentId: initialActiveTab?.instrumentId || 'COINDCX:SPOT:BTCUSDT',
+  selectedInstrumentId: initialActiveTab?.instrumentId || 'BINANCE:SPOT:BTCUSDT',
   selectedSymbol: initialActiveTab?.symbol || 'BTCUSDT',
   categoryFilter: 'ALL',
   searchQuery: '',
   isRefreshingCatalog: false,
   activeTimeframe: (initialActiveTab?.timeframe as Timeframe) || '1h',
   activeChartType: initialActiveTab?.chartType || 'candlestick',
-  isCandleVisible: true,
+  isCandleVisible: initialUiSnapshot?.isCandleVisible ?? true,
   candles: [],
   dataGaps: [],
   candleCoverage: null,
@@ -2662,26 +3076,46 @@ export const useAppStore = create<AppState>((set) => {
   isLoadingCandles: false,
   crosshairData: null,
   chartVisiblePriceRange: null,
-  chartVisibleLogicalRange: null,
-  savedLogicalRanges: {},
+  chartVisibleLogicalRange: initialUiSnapshot?.chartVisibleLogicalRange ?? null,
+  savedLogicalRanges: initialUiSnapshot?.savedLogicalRanges ?? {},
   chartPriceCoordinateSnapshot: null,
   chartSettings: {
     ...DEFAULT_CHART_SETTINGS,
     tradingShowBuySellButtons: initialTradingShowBuySellButtons,
   },
-  isHeatmapActive: false,
-  heatmapSettings: { ...DEFAULT_HEATMAP_SETTINGS },
-  isMarketProfileActive: false,
-  marketProfileSettings: { ...DEFAULT_MARKET_PROFILE_SETTINGS },
+  isMarketProfileActive: initialUiSnapshot?.isMarketProfileActive ?? false,
+  marketProfileSettings: {
+    ...DEFAULT_MARKET_PROFILE_SETTINGS,
+    ...(initialUiSnapshot?.marketProfileSettings ?? {}),
+  },
   isMarketProfileSettingsOpen: false,
-  footprintSettings: { ...DEFAULT_FOOTPRINT_SETTINGS },
-  volumeProfileSettings: { ...DEFAULT_VOLUME_PROFILE_SETTINGS },
-  frvpSettings: { ...DEFAULT_FRVP_SETTINGS },
-  svpSettings: { ...DEFAULT_SVP_SETTINGS },
-  pvpSettings: { ...DEFAULT_PVP_SETTINGS },
-  avpSettings: { ...DEFAULT_AVP_SETTINGS },
-  adpSettings: { ...DEFAULT_ADP_SETTINGS },
-  frdpSettings: { ...DEFAULT_FRDP_SETTINGS },
+  footprintSettings: sanitizeFootprintSettings(
+    (initialUiSnapshot?.footprintSettings ?? null) as Partial<Record<keyof FootprintDisplaySettings, unknown>>,
+    DEFAULT_FOOTPRINT_SETTINGS,
+  ),
+  volumeProfileSettings: normalizeVolumeProfilePocColor(
+    initialUiSnapshot?.volumeProfileSettings,
+    DEFAULT_VOLUME_PROFILE_SETTINGS,
+  ),
+  frvpSettings: normalizeVolumeProfilePocColor(
+    initialUiSnapshot?.frvpSettings,
+    DEFAULT_FRVP_SETTINGS,
+  ),
+  svpSettings: normalizeVolumeProfilePocColor(
+    initialUiSnapshot?.svpSettings,
+    DEFAULT_SVP_SETTINGS,
+  ),
+  pvpSettings: normalizeVolumeProfilePocColor(
+    initialUiSnapshot?.pvpSettings,
+    DEFAULT_PVP_SETTINGS,
+  ),
+  avpSettings: normalizeVolumeProfilePocColor(
+    initialUiSnapshot?.avpSettings,
+    DEFAULT_AVP_SETTINGS,
+  ),
+  adpSettings: { ...DEFAULT_ADP_SETTINGS, ...(initialUiSnapshot?.adpSettings ?? {}) },
+  frdpSettings: { ...DEFAULT_FRDP_SETTINGS, ...(initialUiSnapshot?.frdpSettings ?? {}) },
+  vdpSettings: { ...DEFAULT_VDP_SETTINGS, ...(initialUiSnapshot?.vdpSettings ?? {}) },
   isFRVPSettingsModalOpen: false,
   frvpSettingsModalTarget: 'frvp',
   isDeltaProfileSettingsModalOpen: false,
@@ -2689,11 +3123,13 @@ export const useAppStore = create<AppState>((set) => {
   selectedDeltaProfileDrawingId: null,
   chartTemplates: [],
   isSettingsModalOpen: false,
+  isZenMode: initialUiSnapshot?.isZenMode ?? false,
+  isCommandPaletteOpen: false,
   isIndicatorsModalOpen: false,
   isOptionChainOpen: false,
-  optionChainUnderlying: 'BTC',
-  optionChainExpiry: '',
-  optionChainProvider: 'DERIBIT',
+  optionChainUnderlying: initialUiSnapshot?.optionChainUnderlying || 'BTC',
+  optionChainExpiry: initialUiSnapshot?.optionChainExpiry || '',
+  optionChainProvider: initialUiSnapshot?.optionChainProvider || 'DERIBIT',
   isExnessSettingsModalOpen: false,
   isFyersSettingsModalOpen: false,
   isUpdateModalOpen: false,
@@ -2717,11 +3153,16 @@ export const useAppStore = create<AppState>((set) => {
   liveUpdatesCount: 0,
   latestLiveCandle: null,
   tickerSnapshots: {},
+  v2FeedStatus: null,
+  v2RightPanel: null,
+  v2TimezoneSelection: initialUiSnapshot?.v2TimezoneSelection ?? { mode: 'UTC', label: 'UTC' },
+  oneClickRequireConfirmation: initialUiSnapshot?.oneClickRequireConfirmation ?? false,
   workspaceLayout: {
-    ...DEFAULT_WORKSPACE_LAYOUT,
+    ...initialWorkspaceLayout,
+    multiChartLayout: initialMultiChartLayout,
     paperBuySellWidgetOpen: initialPaperBuySellWidgetOpen,
   },
-  multiChartLayout: '1x',
+  multiChartLayout: initialMultiChartLayout,
 
   // Bar Replay Initial State
   isReplayActive: false,
@@ -2738,14 +3179,90 @@ export const useAppStore = create<AppState>((set) => {
   paperTradeHistory: (() => loadInitialPaperTrading().history)(),
   isPaperBuySellWidgetOpen: initialPaperBuySellWidgetOpen,
   isHistoricalTradeLevelsVisible: initialHistoricalTradeLevelsVisible,
-  paperDefaultQty: 0.1,
-  isPaperBottomPanelOpen: false,
-  paperBottomPanelHeight: 230,
-  isOrderBookEnabled: true,
-  isTimeSalesEnabled: true,
+  paperDefaultQty: initialUiSnapshot?.paperDefaultQty ?? 0.1,
+  isPaperBottomPanelOpen: initialUiSnapshot?.isPaperBottomPanelOpen ?? false,
+  bottomTradingMode: initialUiSnapshot?.bottomTradingMode ?? 'paper',
+  paperBottomPanelHeight: initialUiSnapshot?.paperBottomPanelHeight ?? 250,
+  isOrderBookEnabled: initialUiSnapshot?.isOrderBookEnabled ?? true,
+  isTimeSalesEnabled: initialUiSnapshot?.isTimeSalesEnabled ?? true,
+  connectedTradingAccount: (() => {
+    try {
+      const raw =
+        typeof window !== 'undefined'
+          ? window.localStorage.getItem('insiderview_connected_trading_account_v1')
+          : null;
+      if (raw === 'NONE' || raw === 'PAPER' || raw === 'FYERS' || raw === 'EXNESS' || raw === 'COINDCX') {
+        return raw;
+      }
+      return 'PAPER' as ConnectedTradingAccount;
+    } catch {
+      return 'PAPER' as ConnectedTradingAccount;
+    }
+  })(),
+  isLiveChartOrderArmed: false,
+  paperBrokerProfile: (() => {
+    try {
+      const raw =
+        typeof window !== 'undefined'
+          ? window.localStorage.getItem('insiderview_paper_broker_profile_v1')
+          : null;
+      if (raw === 'AUTO' || raw === 'FYERS' || raw === 'COINDCX' || raw === 'EXNESS') {
+        return raw;
+      }
+      return 'AUTO' as PaperBrokerProfile;
+    } catch {
+      return 'AUTO' as PaperBrokerProfile;
+    }
+  })(),
+  tradingBrokerLoginModalBroker: null,
+  tradingBrokerVaultVersion: 0,
+  liveOrders: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_live_orders_v1') : null;
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as LiveOrderRecord[]).slice(0, 300) : [];
+    } catch {
+      return [];
+    }
+  })(),
+  journalEntries: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_trading_journal_v1') : null;
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as JournalTradeEntry[]).slice(0, 2000) : [];
+    } catch {
+      return [];
+    }
+  })(),
   isVisualOrderActive: false,
   draftVisualOrder: null,
 
+  setV2FeedStatus: (v2FeedStatus) => set({ v2FeedStatus }),
+  setV2RightPanel: (v2RightPanel) => set({ v2RightPanel }),
+  setV2TimezoneSelection: (v2TimezoneSelection) => set({ v2TimezoneSelection }),
+  setOneClickRequireConfirmation: (oneClickRequireConfirmation) => set({ oneClickRequireConfirmation }),
+  applyV2PaperOrder: (order) =>
+    set((prev) => {
+      const idx = prev.paperOrders.findIndex((o) => o.id === order.id);
+      const nextOrders =
+        idx >= 0
+          ? prev.paperOrders.map((o, i) => (i === idx ? order : o))
+          : [order, ...prev.paperOrders];
+      persistPaperTrading(prev.paperAccount, prev.paperPositions, nextOrders, prev.paperTradeHistory);
+      return { paperOrders: nextOrders };
+    }),
+  applyV2PaperPosition: (position) =>
+    set((prev) => {
+      const idx = prev.paperPositions.findIndex((p) => p.id === position.id);
+      const nextPositions =
+        idx >= 0
+          ? prev.paperPositions.map((p, i) => (i === idx ? position : p))
+          : [position, ...prev.paperPositions];
+      persistPaperTrading(prev.paperAccount, nextPositions, prev.paperOrders, prev.paperTradeHistory);
+      return { paperPositions: nextPositions };
+    }),
   setBackendStatus: (status) =>
     set({
       backendStatus: status,
@@ -2853,15 +3370,17 @@ export const useAppStore = create<AppState>((set) => {
       const symb = instrument.symbol;
       const rawProvider = (instrument.dataProvider || '').toUpperCase();
       const mappedExchange: ExchangeFilter =
-        rawProvider === 'BINANCE'
+        rawProvider === 'BINANCE' || rawProvider.startsWith('BINANCE_')
           ? 'BINANCE'
-          : rawProvider === 'COINDCX'
+          : rawProvider === 'COINDCX' || rawProvider.startsWith('COINDCX_')
             ? 'COINDCX'
-            : rawProvider === 'EXNESS' || rawProvider === 'EXNESS_API'
-              ? 'EXNESS_API'
-              : rawProvider === 'FYERS'
-                ? 'FYERS'
-                : prev.selectedExchange;
+            : rawProvider === 'DERIBIT'
+              ? 'DERIBIT'
+              : rawProvider === 'EXNESS' || rawProvider === 'EXNESS_API'
+                ? 'EXNESS_API'
+                : rawProvider === 'FYERS'
+                  ? 'FYERS'
+                  : prev.selectedExchange;
 
       const updatedTabs = prev.chartTabs.map((t) =>
         t.id === prev.activeTabId && t.tabType !== 'option-chain' && t.tabType !== 'scanner'
@@ -2993,20 +3512,32 @@ export const useAppStore = create<AppState>((set) => {
   setCandlesAndGaps: (candles, dataGaps, coverage = null, error = null) =>
     set((prev) => {
       const last = candles.length > 0 ? candles[candles.length - 1] : null;
-      const key = last?.instrumentId ?? prev.selectedInstrumentId ?? prev.selectedSymbol;
+      const rawKey =
+        last && typeof last.instrumentId === 'string' ? last.instrumentId.trim() : '';
+      const key = rawKey || prev.selectedInstrumentId || prev.selectedSymbol;
       const snap = last && key ? buildTickerSnapshot(key, last) : null;
+      let nextSnapshots = snap ? { ...prev.tickerSnapshots, [key]: snap } : prev.tickerSnapshots;
+      if (
+        last &&
+        prev.selectedInstrumentId &&
+        prev.selectedInstrumentId !== key &&
+        isCandleMatchingChart(last, prev.selectedInstrumentId, prev.selectedSymbol, prev.selectedInstrumentId)
+      ) {
+        const activeSnap = buildTickerSnapshot(prev.selectedInstrumentId, last);
+        if (activeSnap) {
+          nextSnapshots = {
+            ...nextSnapshots,
+            [prev.selectedInstrumentId]: activeSnap,
+          };
+        }
+      }
       return {
         candles,
         dataGaps,
         candleCoverage: coverage,
         candleLoadError: error,
         latestLiveCandle: null,
-        tickerSnapshots: snap
-          ? {
-              ...prev.tickerSnapshots,
-              [key]: snap,
-            }
-          : prev.tickerSnapshots,
+        tickerSnapshots: nextSnapshots,
       };
     }),
   setCandleLoadError: (candleLoadError) => set({ candleLoadError }),
@@ -3165,8 +3696,559 @@ export const useAppStore = create<AppState>((set) => {
   setPaperBottomPanelOpen: (isPaperBottomPanelOpen) =>
     set({ isPaperBottomPanelOpen }),
 
+  setBottomTradingMode: (bottomTradingMode) =>
+    set((prev) => ({
+      bottomTradingMode,
+      isAiAssistantOpen: false,
+      isPythonStudioOpen: false,
+      ...(prev.activeWorkspace === 'journal' ? { activeWorkspace: 'chart' as const } : {}),
+    })),
+
+  openBottomTradingMode: (mode) =>
+    set((prev) => {
+      if (prev.isPaperBottomPanelOpen && prev.bottomTradingMode === mode) {
+        return {
+          isPaperBottomPanelOpen: false,
+          isAiAssistantOpen: false,
+          isPythonStudioOpen: false,
+        };
+      }
+      const nextHeight =
+        mode === 'journal' || mode === 'ai' || mode === 'python' || mode === 'connect'
+          ? Math.max(prev.paperBottomPanelHeight, 360)
+          : prev.paperBottomPanelHeight;
+      return {
+        isPaperBottomPanelOpen: true,
+        bottomTradingMode: mode,
+        paperBottomPanelHeight: nextHeight,
+        isAiAssistantOpen: false,
+        isPythonStudioOpen: false,
+        ...(prev.activeWorkspace === 'journal' ? { activeWorkspace: 'chart' as const } : {}),
+      };
+    }),
+
+  connectTradingAccount: (account) => {
+    try {
+      window.localStorage.setItem('insiderview_connected_trading_account_v1', account);
+    } catch {
+      // Ignore storage failures
+    }
+    set((prev) => {
+      const nextMode: BottomTradingMode =
+        account === 'PAPER'
+          ? 'paper'
+          : account === 'FYERS' || account === 'EXNESS' || account === 'COINDCX'
+            ? 'live'
+            : 'connect';
+      return {
+        connectedTradingAccount: account,
+        bottomTradingMode: nextMode,
+        isPaperBottomPanelOpen: true,
+        isLiveChartOrderArmed: account === 'PAPER' || account === 'NONE' ? false : prev.isLiveChartOrderArmed,
+        isAiAssistantOpen: false,
+        isPythonStudioOpen: false,
+        paperBottomPanelHeight:
+          nextMode === 'connect' ? Math.max(prev.paperBottomPanelHeight, 340) : prev.paperBottomPanelHeight,
+        ...(prev.activeWorkspace === 'journal' ? { activeWorkspace: 'chart' as const } : {}),
+      };
+    });
+  },
+
+  disconnectTradingAccount: () => {
+    useAppStore.getState().connectTradingAccount('NONE');
+  },
+
+  openBrokerConnectPanel: () =>
+    set((prev) => ({
+      isPaperBottomPanelOpen: true,
+      bottomTradingMode: 'connect',
+      paperBottomPanelHeight: Math.max(prev.paperBottomPanelHeight, 340),
+      isAiAssistantOpen: false,
+      isPythonStudioOpen: false,
+      ...(prev.activeWorkspace === 'journal' ? { activeWorkspace: 'chart' as const } : {}),
+    })),
+
+  toggleTradingPanelFromDock: () =>
+    set((prev) => {
+      const isShowingTradingTab =
+        prev.isPaperBottomPanelOpen &&
+        (prev.bottomTradingMode === 'paper' ||
+          prev.bottomTradingMode === 'live' ||
+          prev.bottomTradingMode === 'connect');
+      if (isShowingTradingTab) {
+        return {
+          isPaperBottomPanelOpen: false,
+          isAiAssistantOpen: false,
+          isPythonStudioOpen: false,
+        };
+      }
+      const targetMode: BottomTradingMode =
+        prev.connectedTradingAccount === 'PAPER'
+          ? 'paper'
+          : prev.connectedTradingAccount === 'FYERS' ||
+              prev.connectedTradingAccount === 'EXNESS' ||
+              prev.connectedTradingAccount === 'COINDCX'
+            ? 'live'
+            : 'connect';
+      return {
+        isPaperBottomPanelOpen: true,
+        bottomTradingMode: targetMode,
+        paperBottomPanelHeight:
+          targetMode === 'connect' ? Math.max(prev.paperBottomPanelHeight, 340) : prev.paperBottomPanelHeight,
+        isAiAssistantOpen: false,
+        isPythonStudioOpen: false,
+        ...(prev.activeWorkspace === 'journal' ? { activeWorkspace: 'chart' as const } : {}),
+      };
+    }),
+
+  setLiveChartOrderArmed: (isLiveChartOrderArmed) => set({ isLiveChartOrderArmed }),
+  setPaperBrokerProfile: (paperBrokerProfile) => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('insiderview_paper_broker_profile_v1', paperBrokerProfile);
+      }
+    } catch {
+      // Ignore storage failures
+    }
+    set({ paperBrokerProfile });
+  },
+  openTradingBrokerLoginModal: (broker) => set({ tradingBrokerLoginModalBroker: broker }),
+  closeTradingBrokerLoginModal: () => set({ tradingBrokerLoginModalBroker: null }),
+  bumpTradingBrokerVaultVersion: () =>
+    set((prev) => ({ tradingBrokerVaultVersion: prev.tradingBrokerVaultVersion + 1 })),
+
+  placeChartRoutedOrder: (order): { ok: boolean; routedTo: ConnectedTradingAccount | 'BLOCKED'; reason?: string } => {
+    const state: AppState = useAppStore.getState();
+    const acct: ConnectedTradingAccount = state.connectedTradingAccount;
+
+    if (acct === 'NONE') {
+      state.openBrokerConnectPanel();
+      return {
+        ok: false,
+        routedTo: 'BLOCKED',
+        reason: 'Connect Paper Trading, FYERS, or Exness account first.',
+      };
+    }
+
+    if (acct === 'PAPER') {
+      state.placePaperOrder({
+        side: order.side,
+        type: order.type,
+        qty: order.qty,
+        price: order.price,
+        stopLoss: order.stopLoss,
+        takeProfit: order.takeProfit,
+      });
+      return { ok: true, routedTo: 'PAPER' };
+    }
+
+    // Live Broker Account (FYERS / EXNESS)
+    if (!state.isLiveChartOrderArmed) {
+      set({
+        isPaperBottomPanelOpen: true,
+        bottomTradingMode: 'live',
+        isAiAssistantOpen: false,
+        isPythonStudioOpen: false,
+      });
+      return {
+        ok: false,
+        routedTo: 'BLOCKED',
+        reason: `Arm Live Orders before placing ${acct} orders from chart.`,
+      };
+    }
+
+    const latestClose =
+      state.candles.length > 0 ? state.candles[state.candles.length - 1].close : 0;
+    const execPrice =
+      order.type === 'MARKET'
+        ? order.entryReferencePrice && order.entryReferencePrice > 0
+          ? order.entryReferencePrice
+          : latestClose
+        : order.price && order.price > 0
+          ? order.price
+          : order.entryReferencePrice || latestClose;
+
+    const resolvedSymbol = order.symbol || state.selectedSymbol;
+    const resolvedInstrumentId = order.instrumentId || state.selectedInstrumentId || state.selectedSymbol;
+    const resolvedCurrency =
+      order.currency ||
+      (acct === 'FYERS'
+        ? 'INR'
+        : acct === 'COINDCX' && resolvedSymbol.toUpperCase().endsWith('INR')
+          ? 'INR'
+          : state.paperAccount.currency || 'USD');
+
+    state.recordLiveOrder({
+      broker: acct,
+      symbol: resolvedSymbol,
+      instrumentId: resolvedInstrumentId,
+      side: order.side,
+      orderType: order.type,
+      qty: order.qty,
+      price: execPrice,
+      stopLoss: order.stopLoss ?? null,
+      takeProfit: order.takeProfit ?? null,
+      status: order.type === 'MARKET' ? 'FILLED' : 'OPEN',
+      currency: resolvedCurrency,
+    });
+
+    // Dispatch asynchronously to isolated Electron Trading Broker REST Adapter (separate from Chart Data APIs)
+    if (typeof window !== 'undefined' && window.insiderview?.tradingBroker?.placeOrder) {
+      void window.insiderview.tradingBroker
+        .placeOrder({
+          broker: acct,
+          symbol: resolvedSymbol,
+          instrumentId: resolvedInstrumentId,
+          side: order.side,
+          orderType: order.type,
+          qty: order.qty,
+          price: execPrice,
+          stopLoss: order.stopLoss ?? null,
+          takeProfit: order.takeProfit ?? null,
+        })
+        .catch(() => {
+          // Broker dispatch failures never crash the UI; local Live Desk keeps order record
+        });
+    }
+
+    return { ok: true, routedTo: acct };
+  },
+
   setPaperBottomPanelHeight: (paperBottomPanelHeight) =>
-    set({ paperBottomPanelHeight: Math.max(120, Math.min(600, paperBottomPanelHeight)) }),
+    set({ paperBottomPanelHeight: Math.max(120, Math.min(760, paperBottomPanelHeight)) }),
+
+  recordLiveOrder: (order) => {
+    const state = useAppStore.getState();
+    const inst =
+      resolveActiveInstrument(state.instruments, order.instrumentId, order.symbol, state.selectedExchange) ??
+      state.instruments.find((i) => i.id === order.instrumentId || i.symbol === order.symbol);
+    const brokerSpec = getBrokerSpecification(order.broker, inst, order.symbol);
+    const mult =
+      typeof order.multiplier === 'number' && Number.isFinite(order.multiplier) && order.multiplier > 0
+        ? order.multiplier
+        : brokerSpec.contractMultiplier || 1;
+    const effectiveSpec = mult !== brokerSpec.contractMultiplier ? { ...brokerSpec, contractMultiplier: mult } : brokerSpec;
+    const entryFee =
+      order.status === 'FILLED'
+        ? calculateOrderFees(effectiveSpec, order.side, order.price, order.qty, order.symbol)
+        : 0;
+    const initialMetrics =
+      order.status === 'FILLED'
+        ? computePositionPnLMetrics(
+            effectiveSpec,
+            order.symbol,
+            order.side,
+            order.qty,
+            mult,
+            order.price,
+            order.price,
+            entryFee,
+            state.tickerSnapshots,
+          )
+        : { netPnl: 0, pnlPercent: 0 };
+
+    const id = `live-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const nowMs = Date.now();
+    const nextOrder: LiveOrderRecord = {
+      ...order,
+      id,
+      multiplier: mult,
+      currency: order.currency || effectiveSpec.currency,
+      currentPrice: order.price,
+      feesPaid: entryFee,
+      unrealizedPnl: order.status === 'FILLED' ? Number(initialMetrics.netPnl.toFixed(2)) : 0,
+      unrealizedPnlPercent: order.status === 'FILLED' ? Number(initialMetrics.pnlPercent.toFixed(2)) : 0,
+      filledAtMs: order.status === 'FILLED' ? nowMs : null,
+      createdAtMs: nowMs,
+    };
+    set((prev) => {
+      const next = [nextOrder, ...prev.liveOrders].slice(0, 300);
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_live_orders_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { liveOrders: next };
+    });
+    return id;
+  },
+
+  cancelLiveOrder: (id) =>
+    set((prev) => {
+      const target = prev.liveOrders.find((o) => o.id === id && o.status === 'OPEN');
+      if (target && typeof window !== 'undefined' && window.insiderview?.tradingBroker?.cancelOrder) {
+        void window.insiderview.tradingBroker.cancelOrder(target.broker, target.id).catch(() => {});
+      }
+      const next = prev.liveOrders.map((o) =>
+        o.id === id && o.status === 'OPEN' ? { ...o, status: 'CANCELLED' as const } : o,
+      );
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_live_orders_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { liveOrders: next };
+    }),
+
+  closeLiveOrder: (id, exitPriceOverride) =>
+    set((prev) => {
+      const nowMs = Date.now();
+      const next = prev.liveOrders.map((o) => {
+        if (o.id !== id || o.status !== 'FILLED') return o;
+        const inst = prev.instruments.find((i) => i.id === o.instrumentId || i.symbol === o.symbol);
+        const brokerSpec = getBrokerSpecification(o.broker, inst, o.symbol);
+        const mult = o.multiplier ?? brokerSpec.contractMultiplier ?? 1;
+        const effectiveSpec = mult !== brokerSpec.contractMultiplier ? { ...brokerSpec, contractMultiplier: mult } : brokerSpec;
+        const exitSide: PaperOrderSide = o.side === 'BUY' ? 'SELL' : 'BUY';
+
+        // Resolve accurate per-symbol exit price (never contaminate with another chart's candle!)
+        const snap = findBestTickerSnapshot(prev.tickerSnapshots, o.instrumentId, o.symbol, inst?.id);
+        const lastCandle = prev.candles.length > 0 ? prev.candles[prev.candles.length - 1] : null;
+        const matchingCandleClose =
+          lastCandle && isCandleMatchingChart(lastCandle, o.instrumentId, o.symbol, inst?.id)
+            ? lastCandle.close
+            : undefined;
+        let resolvedExit =
+          exitPriceOverride && Number.isFinite(exitPriceOverride) && exitPriceOverride > 0
+            ? exitPriceOverride
+            : exitSide === 'BUY' && snap && typeof (snap as any).askPrice === 'number'
+              ? (snap as any).askPrice
+              : exitSide === 'SELL' && snap && typeof (snap as any).bidPrice === 'number'
+                ? (snap as any).bidPrice
+                : snap?.lastPrice ?? matchingCandleClose ?? o.currentPrice ?? o.price;
+        if (!Number.isFinite(resolvedExit) || resolvedExit <= 0) {
+          resolvedExit = o.price;
+        }
+
+        const entryFee =
+          typeof o.feesPaid === 'number'
+            ? o.feesPaid
+            : calculateOrderFees(effectiveSpec, o.side, o.price, o.qty, o.symbol);
+        const exitFee = calculateOrderFees(effectiveSpec, exitSide, resolvedExit, o.qty, o.symbol);
+        const totalFees = entryFee + exitFee;
+        const metrics = computePositionPnLMetrics(
+          effectiveSpec,
+          o.symbol,
+          o.side,
+          o.qty,
+          mult,
+          o.price,
+          resolvedExit,
+          totalFees,
+          prev.tickerSnapshots,
+        );
+
+        // Dispatch reverse market order to live broker vault if active
+        if (typeof window !== 'undefined' && window.insiderview?.tradingBroker?.placeOrder) {
+          void window.insiderview.tradingBroker
+            .placeOrder({
+              broker: o.broker,
+              symbol: o.symbol,
+              instrumentId: o.instrumentId,
+              side: exitSide,
+              orderType: 'MARKET',
+              qty: o.qty,
+              price: resolvedExit,
+            })
+            .catch(() => {});
+        }
+
+        return {
+          ...o,
+          status: 'CLOSED' as const,
+          multiplier: mult,
+          currency: o.currency || effectiveSpec.currency,
+          currentPrice: resolvedExit,
+          exitPrice: resolvedExit,
+          feesPaid: Number(totalFees.toFixed(2)),
+          realizedPnl: Number(metrics.netPnl.toFixed(2)),
+          realizedPnlPercent: Number(metrics.pnlPercent.toFixed(2)),
+          unrealizedPnl: 0,
+          unrealizedPnlPercent: 0,
+          closedAtMs: nowMs,
+        };
+      });
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_live_orders_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { liveOrders: next };
+    }),
+
+  addJournalEntry: (entry) => {
+    const id = `jnl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const fullEntry: JournalTradeEntry = {
+      ...entry,
+      id,
+      createdAt: Math.floor(Date.now() / 1000),
+    };
+    set((prev) => {
+      const next = [fullEntry, ...prev.journalEntries].slice(0, 2000);
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_trading_journal_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { journalEntries: next };
+    });
+    return id;
+  },
+
+  updateJournalEntry: (id, patch) =>
+    set((prev) => {
+      const next = prev.journalEntries.map((e) => (e.id === id ? { ...e, ...patch } : e));
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_trading_journal_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { journalEntries: next };
+    }),
+
+  deleteJournalEntry: (id) =>
+    set((prev) => {
+      const next = prev.journalEntries.filter((e) => e.id !== id);
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_trading_journal_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { journalEntries: next };
+    }),
+
+  clearJournalEntries: () =>
+    set(() => {
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_trading_journal_v1', '[]');
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { journalEntries: [] };
+    }),
+
+  importPaperTradesToJournal: () => {
+    const state = useAppStore.getState();
+    const existingPaperKeys = new Set(
+      state.journalEntries
+        .filter((j) => j.source === 'paper')
+        .map((j) => `${j.paperTradeId ?? ''}:${j.entryTime}:${j.exitTime}:${j.symbol}`),
+    );
+    const existingLiveKeys = new Set(
+      state.journalEntries
+        .filter((j) => j.source === 'live')
+        .map((j) => `${j.liveOrderId ?? ''}:${j.exitTime}:${j.symbol}`),
+    );
+
+    const added: JournalTradeEntry[] = [];
+    let skipped = 0;
+
+    for (const pt of state.paperTradeHistory) {
+      const entrySec = Math.floor((pt.entryTimeMs || Date.now()) / 1000);
+      const exitSec = Math.floor((pt.exitTimeMs || Date.now()) / 1000);
+      const dedupeKey = `${pt.id}:${entrySec}:${exitSec}:${pt.symbol.toUpperCase()}`;
+      if (existingPaperKeys.has(dedupeKey)) {
+        skipped += 1;
+        continue;
+      }
+      existingPaperKeys.add(dedupeKey);
+      const setupTag = pt.optionDetails
+        ? 'Options'
+        : pt.reason === 'TAKE_PROFIT'
+          ? 'Breakout'
+          : pt.reason === 'STOP_LOSS'
+            ? 'Pullback'
+            : 'Scalp';
+      added.push({
+        id: `jnl-p-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        source: 'paper',
+        paperTradeId: pt.id,
+        symbol: pt.symbol.toUpperCase(),
+        side: pt.side === 'BUY' ? 'LONG' : 'SHORT',
+        qty: pt.qty,
+        entryPrice: pt.entryPrice,
+        exitPrice: pt.exitPrice,
+        entryTime: entrySec,
+        exitTime: Math.max(entrySec, exitSec),
+        fees: Number(pt.feesPaid ?? 0),
+        netPnl: Number(pt.realizedPnl ?? 0),
+        pnlPct: Number(pt.realizedPnlPercent ?? 0),
+        currency: pt.currency || state.paperAccount.currency || 'USD',
+        setup: setupTag,
+        emotion: pt.realizedPnl >= 0 ? 'Calm' : 'Neutral',
+        rating: pt.realizedPnl >= 0 ? 4 : 3,
+        notes: `Imported from Paper Trading (${pt.reason || 'CLOSED'}).`,
+        createdAt: Math.floor(Date.now() / 1000),
+      });
+    }
+
+    for (const lo of state.liveOrders) {
+      if (lo.status !== 'CLOSED' || typeof lo.exitPrice !== 'number') continue;
+      const entrySec = Math.floor(lo.createdAtMs / 1000);
+      const exitSec = Math.floor((lo.closedAtMs || lo.createdAtMs) / 1000);
+      const dedupeKey = `${lo.id}:${exitSec}:${lo.symbol.toUpperCase()}`;
+      if (existingLiveKeys.has(dedupeKey)) {
+        skipped += 1;
+        continue;
+      }
+      existingLiveKeys.add(dedupeKey);
+      const net = Number(lo.realizedPnl ?? 0);
+      const mult = lo.multiplier && lo.multiplier > 0 ? lo.multiplier : 1;
+      const notional = Math.max(1e-9, lo.price * lo.qty * mult);
+      const pct =
+        typeof lo.realizedPnlPercent === 'number' && Number.isFinite(lo.realizedPnlPercent)
+          ? lo.realizedPnlPercent
+          : Number(((net / notional) * 100).toFixed(2));
+      added.push({
+        id: `jnl-l-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        source: 'live',
+        liveOrderId: lo.id,
+        symbol: lo.symbol.toUpperCase(),
+        side: lo.side === 'BUY' ? 'LONG' : 'SHORT',
+        qty: lo.qty,
+        entryPrice: lo.price,
+        exitPrice: lo.exitPrice,
+        entryTime: entrySec,
+        exitTime: Math.max(entrySec, exitSec),
+        fees: Number(lo.feesPaid ?? 0),
+        netPnl: net,
+        pnlPct: pct,
+        currency: lo.currency || 'USD',
+        setup: 'Live Execution',
+        emotion: net >= 0 ? 'Confident' : 'Neutral',
+        rating: net >= 0 ? 4 : 3,
+        notes: `Imported from ${lo.broker} Live Desk.`,
+        createdAt: Math.floor(Date.now() / 1000),
+      });
+    }
+
+    if (added.length > 0) {
+      const next = [...added, ...state.journalEntries].slice(0, 2000);
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_trading_journal_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      set({ journalEntries: next });
+    }
+    return { imported: added.length, skipped };
+  },
 
   toggleHistoricalTradeLevels: () =>
     set((prev) => {
@@ -3268,6 +4350,7 @@ export const useAppStore = create<AppState>((set) => {
           ? `${normalizeOptionUnderlyingKey(resolvedOptionDetails.underlyingSymbol || prev.selectedSymbol) || prev.selectedSymbol} ${resolvedOptionDetails.strike} ${resolvedOptionDetails.optionType === 'CALL' ? 'CE' : 'PE'}`
           : prev.selectedSymbol);
       const inst =
+        resolveActiveInstrument(prev.instruments, instrumentId, symbol, prev.selectedExchange) ??
         prev.instruments.find((i) => i.id === instrumentId || i.symbol === symbol) ??
         prev.instruments.find((i) => i.id === prev.selectedInstrumentId || i.symbol === prev.selectedSymbol) ??
         underlyingInst;
@@ -3284,24 +4367,38 @@ export const useAppStore = create<AppState>((set) => {
       const specSymbolHint = resolvedOptionDetails
         ? (order.instrumentId || resolvedOptionDetails.contractSymbol || symbol || prev.selectedInstrumentId)
         : symbol;
-      const spec = getExchangeSpecification(specInstrumentHint, specSymbolHint);
-      const multiplier =
-        (typeof order.multiplier === 'number' && Number.isFinite(order.multiplier) && order.multiplier > 0
-          ? order.multiplier
-          : undefined) ||
-        spec.contractMultiplier ||
-        getInstrumentMultiplier(inst, symbol);
-      const effectiveSpec =
-        multiplier !== spec.contractMultiplier ? { ...spec, contractMultiplier: multiplier } : spec;
-      const lastCandle = prev.candles.length > 0 ? prev.candles[prev.candles.length - 1] : null;
+      const { spec: effectiveSpec, multiplier } = resolveEffectivePaperSpec({
+        instrument: specInstrumentHint,
+        symbol: specSymbolHint,
+        multiplierOverride: order.multiplier,
+        exchangeHint: order.exchange,
+        brokerProfile: resolvedOptionDetails ? 'AUTO' : prev.paperBrokerProfile,
+        isOption: Boolean(resolvedOptionDetails),
+      });
+      const spec = effectiveSpec;
+      const histLastCandle = prev.candles.length > 0 ? prev.candles[prev.candles.length - 1] : null;
+      const matchingLiveCandle =
+        !prev.isReplayActive &&
+        isCandleMatchingChart(prev.latestLiveCandle, instrumentId, symbol, inst?.id)
+          ? prev.latestLiveCandle
+          : null;
+      const lastCandle =
+        matchingLiveCandle && (!histLastCandle || matchingLiveCandle.openTimeMs >= histLastCandle.openTimeMs)
+          ? matchingLiveCandle
+          : histLastCandle;
       const nonOptionCandleClose =
         lastCandle && !isOptionSymbolLike(prev.selectedSymbol, prev.selectedInstrumentId)
           ? lastCandle.close
           : undefined;
       const snap = !isOptionSymbolLike(instrumentId)
-        ? prev.tickerSnapshots[instrumentId]
+        ? findBestTickerSnapshot(prev.tickerSnapshots, instrumentId, symbol, inst?.id)
         : !isOptionSymbolLike(prev.selectedInstrumentId)
-          ? prev.tickerSnapshots[prev.selectedInstrumentId]
+          ? findBestTickerSnapshot(
+              prev.tickerSnapshots,
+              prev.selectedInstrumentId,
+              prev.selectedSymbol,
+              inst?.id,
+            )
           : undefined;
       const resolvedSpot =
         resolveUnderlyingSpotFromSnapshots(
@@ -3442,9 +4539,17 @@ export const useAppStore = create<AppState>((set) => {
 
         const nextPositions = [newPos, ...prev.paperPositions];
         const nextOrders = [filledOrder, ...prev.paperOrders];
+        const acctCurr = prev.paperAccount.currency || 'USD';
+        const feeInAcctCurr = convertAmountToAccountCurrency(entryFee, resolvedCurrency, acctCurr, prev.tickerSnapshots);
+        const totalUnrealizedAcct = sumPositionsUnrealizedInAccountCurrency(
+          nextPositions,
+          acctCurr,
+          prev.tickerSnapshots,
+        );
         const nextAccount = {
           ...prev.paperAccount,
-          totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + entryFee,
+          equity: prev.paperAccount.balance + totalUnrealizedAcct,
+          totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + feeInAcctCurr,
         };
         persistPaperTrading(nextAccount, nextPositions, nextOrders, prev.paperTradeHistory);
 
@@ -3501,12 +4606,22 @@ export const useAppStore = create<AppState>((set) => {
       if (!pos) return {};
 
       const lastCandle = prev.candles.length > 0 ? prev.candles[prev.candles.length - 1] : null;
-      const snap = prev.tickerSnapshots[pos.instrumentId];
-      const now = prev.isReplayActive && lastCandle ? lastCandle.openTimeMs : Date.now();
-
       const inst = prev.instruments.find((i) => i.id === pos.instrumentId || i.symbol === pos.symbol);
-      const spec = getExchangeSpecification(inst, pos.symbol);
-      const mult = pos.multiplier ?? spec.contractMultiplier ?? getInstrumentMultiplier(inst, pos.symbol);
+      const snap = findBestTickerSnapshot(prev.tickerSnapshots, pos.instrumentId, pos.symbol, inst?.id);
+      const matchingCandle =
+        lastCandle && isCandleMatchingChart(lastCandle, pos.instrumentId, pos.symbol, inst?.id)
+          ? lastCandle
+          : null;
+      const now = prev.isReplayActive && matchingCandle ? matchingCandle.openTimeMs : Date.now();
+
+      const { spec: effectiveSpec, multiplier: mult } = resolveEffectivePaperSpec({
+        instrument: inst,
+        symbol: pos.symbol,
+        multiplierOverride: pos.multiplier,
+        exchangeHint: pos.exchange,
+        brokerProfile: pos.optionDetails ? 'AUTO' : prev.paperBrokerProfile,
+        isOption: Boolean(pos.optionDetails),
+      });
       const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
 
       let exitPrice: number;
@@ -3529,8 +4644,8 @@ export const useAppStore = create<AppState>((set) => {
         }
       } else {
         const rawExit = prev.isReplayActive
-          ? (lastCandle?.close ?? pos.currentPrice)
-          : (snap?.lastPrice ?? lastCandle?.close ?? pos.currentPrice);
+          ? (matchingCandle?.close ?? pos.currentPrice)
+          : (snap?.lastPrice ?? matchingCandle?.close ?? pos.currentPrice);
         if (exitSide === 'BUY' && snap && typeof (snap as any).askPrice === 'number') {
           exitPrice = (snap as any).askPrice;
         } else if (exitSide === 'SELL' && snap && typeof (snap as any).bidPrice === 'number') {
@@ -3548,11 +4663,11 @@ export const useAppStore = create<AppState>((set) => {
             pos.optionDetails,
           ) ?? pos.optionDetails.lastExchangeSpot ?? pos.optionDetails.entrySpotPrice
         : undefined;
-      const exitFee = calculateOrderFees(spec, exitSide, exitPrice, pos.qty, pos.symbol, underlyingSpotForFee);
+      const exitFee = calculateOrderFees(effectiveSpec, exitSide, exitPrice, pos.qty, pos.symbol, underlyingSpotForFee);
       const totalFees = (pos.feesPaid ?? 0) + exitFee;
 
       const closeMetrics = computePositionPnLMetrics(
-        spec,
+        effectiveSpec,
         pos.symbol,
         pos.side,
         pos.qty,
@@ -3564,6 +4679,7 @@ export const useAppStore = create<AppState>((set) => {
       );
       const realizedPnl = closeMetrics.netPnl;
       const realizedPnlPercent = closeMetrics.pnlPercent;
+      const posCurrency = pos.currency ?? effectiveSpec.currency;
 
       const tradeRecord: PaperTradeRecord = {
         id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -3580,21 +4696,38 @@ export const useAppStore = create<AppState>((set) => {
         reason,
         multiplier: mult,
         isReplay: pos.isReplay ?? prev.isReplayActive,
-        currency: pos.currency ?? spec.currency,
-        exchange: pos.exchange ?? spec.exchangeType,
+        currency: posCurrency,
+        exchange: pos.exchange ?? effectiveSpec.exchangeType,
         feesPaid: totalFees,
         optionDetails: pos.optionDetails,
       };
 
       const nextPositions = prev.paperPositions.filter((p) => p.id !== positionId);
       const nextHistory = [tradeRecord, ...prev.paperTradeHistory];
-      const nextBalance = prev.paperAccount.balance + realizedPnl;
-      const totalUnrealized = nextPositions.reduce((acc, p) => acc + p.unrealizedPnl, 0);
+      const acctCurr = prev.paperAccount.currency || 'USD';
+      const realizedInAcctCurr = convertAmountToAccountCurrency(
+        realizedPnl,
+        posCurrency,
+        acctCurr,
+        prev.tickerSnapshots,
+      );
+      const exitFeeInAcctCurr = convertAmountToAccountCurrency(
+        exitFee,
+        posCurrency,
+        acctCurr,
+        prev.tickerSnapshots,
+      );
+      const nextBalance = prev.paperAccount.balance + realizedInAcctCurr;
+      const totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
+        nextPositions,
+        acctCurr,
+        prev.tickerSnapshots,
+      );
       const nextAccount: PaperAccount = {
         ...prev.paperAccount,
         balance: nextBalance,
         equity: nextBalance + totalUnrealized,
-        totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + exitFee,
+        totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + exitFeeInAcctCurr,
       };
 
       persistPaperTrading(nextAccount, nextPositions, prev.paperOrders, nextHistory);
@@ -3712,7 +4845,10 @@ export const useAppStore = create<AppState>((set) => {
 
       let positionsChanged = false;
       let ordersChanged = false;
+      let liveOrdersChanged = false;
       let accountBalance = prev.paperAccount.balance;
+      let addedFeesInAcctCurr = 0;
+      const acctCurr = prev.paperAccount.currency || 'USD';
       const newHistory: PaperTradeRecord[] = [];
       const remainingPositions: PaperPosition[] = [];
       const updatedOrders = [...prev.paperOrders];
@@ -3788,10 +4924,17 @@ export const useAppStore = create<AppState>((set) => {
             fillPrice: order.price,
           };
           const inst = prev.instruments.find((ins) => ins.id === order.instrumentId || ins.symbol === order.symbol);
-          const spec = getExchangeSpecification(inst, order.symbol);
-          const mult = order.multiplier ?? spec.contractMultiplier ?? getInstrumentMultiplier(inst, order.symbol);
+          const { spec, multiplier: mult } = resolveEffectivePaperSpec({
+            instrument: inst,
+            symbol: order.symbol,
+            multiplierOverride: order.multiplier,
+            exchangeHint: order.exchange,
+            brokerProfile: order.optionDetails ? 'AUTO' : prev.paperBrokerProfile,
+            isOption: Boolean(order.optionDetails),
+          });
           const entryFee = calculateOrderFees(spec, order.side, order.price, order.qty, order.symbol);
           const fillCurrency = order.currency ?? spec.currency;
+          addedFeesInAcctCurr += convertAmountToAccountCurrency(entryFee, fillCurrency, acctCurr, prev.tickerSnapshots);
           let pnl: number;
           let pnlPct: number;
           if (order.optionDetails) {
@@ -3801,7 +4944,17 @@ export const useAppStore = create<AppState>((set) => {
                 : (order.price - evalClose) * order.qty * mult - entryFee;
             pnlPct = order.price > 0 ? (pnl / (order.price * order.qty * mult)) * 100 : 0;
           } else {
-            const pnlCalc = calculatePnL(order.price, evalClose, order.side, order.qty, spec, order.symbol);
+            const pnlCalc = computePositionPnLMetrics(
+              spec,
+              order.symbol,
+              order.side,
+              order.qty,
+              mult,
+              order.price,
+              evalClose,
+              entryFee,
+              prev.tickerSnapshots,
+            );
             pnl = pnlCalc.netPnl;
             pnlPct = pnlCalc.pnlPercent;
           }
@@ -3869,8 +5022,14 @@ export const useAppStore = create<AppState>((set) => {
         }
 
         const inst = prev.instruments.find((ins) => ins.id === pos.instrumentId || ins.symbol === pos.symbol);
-        const spec = getExchangeSpecification(inst, pos.symbol);
-        const mult = pos.multiplier ?? spec.contractMultiplier ?? getInstrumentMultiplier(inst, pos.symbol);
+        const { spec, multiplier: mult } = resolveEffectivePaperSpec({
+          instrument: inst,
+          symbol: pos.symbol,
+          multiplierOverride: pos.multiplier,
+          exchangeHint: pos.exchange,
+          brokerProfile: pos.optionDetails ? 'AUTO' : prev.paperBrokerProfile,
+          isOption: Boolean(pos.optionDetails),
+        });
 
         // Check Options Theta Decay & Dynamic Pricing
         if (pos.optionDetails) {
@@ -3955,7 +5114,9 @@ export const useAppStore = create<AppState>((set) => {
               pos.entryPrice > 0 ? (settledPnl / (pos.entryPrice * pos.qty * mult)) * 100 : 0;
 
             positionsChanged = true;
-            accountBalance += settledPnl;
+            const posCurr = pos.currency ?? spec.currency;
+            accountBalance += convertAmountToAccountCurrency(settledPnl, posCurr, acctCurr, prev.tickerSnapshots);
+            addedFeesInAcctCurr += convertAmountToAccountCurrency(exitFee, posCurr, acctCurr, prev.tickerSnapshots);
             newHistory.push({
               id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
               instrumentId: pos.instrumentId,
@@ -4045,7 +5206,9 @@ export const useAppStore = create<AppState>((set) => {
             totalFees,
             prev.tickerSnapshots,
           );
-          accountBalance += settledMetrics.netPnl;
+          const posCurr = pos.currency ?? spec.currency;
+          accountBalance += convertAmountToAccountCurrency(settledMetrics.netPnl, posCurr, acctCurr, prev.tickerSnapshots);
+          addedFeesInAcctCurr += convertAmountToAccountCurrency(exitFee, posCurr, acctCurr, prev.tickerSnapshots);
 
           newHistory.push({
             id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -4092,17 +5255,182 @@ export const useAppStore = create<AppState>((set) => {
         }
       }
 
-      if (!positionsChanged && !ordersChanged && newHistory.length === 0) {
+      // 3. Evaluate Live Broker Orders & Positions (broker-specific multipliers, FX cross rates & fees)
+      let nextLiveOrders = prev.liveOrders;
+      if (prev.liveOrders.length > 0 && !isDirectOptionTick) {
+        const clonedLive: LiveOrderRecord[] = [];
+        for (let i = 0; i < prev.liveOrders.length; i++) {
+          const lo = prev.liveOrders[i];
+          if (lo.status !== 'OPEN' && lo.status !== 'FILLED') {
+            clonedLive.push(lo);
+            continue;
+          }
+          if (
+            !doesPaperItemMatchTickTarget(
+              targetKey,
+              lo.instrumentId,
+              lo.symbol,
+              undefined,
+              prev.selectedInstrumentId,
+              prev.selectedSymbol,
+            )
+          ) {
+            clonedLive.push(lo);
+            continue;
+          }
+
+          const inst = prev.instruments.find((ins) => ins.id === lo.instrumentId || ins.symbol === lo.symbol);
+          const brokerSpec = getBrokerSpecification(lo.broker, inst, lo.symbol);
+          const mult = lo.multiplier ?? brokerSpec.contractMultiplier ?? 1;
+          const effSpec = mult !== brokerSpec.contractMultiplier ? { ...brokerSpec, contractMultiplier: mult } : brokerSpec;
+
+          if (lo.status === 'OPEN') {
+            const shouldFillLive =
+              (lo.orderType === 'LIMIT' &&
+                ((lo.side === 'BUY' && lowPrice <= lo.price) || (lo.side === 'SELL' && highPrice >= lo.price))) ||
+              (lo.orderType === 'STOP' &&
+                ((lo.side === 'BUY' && highPrice >= lo.price) || (lo.side === 'SELL' && lowPrice <= lo.price)));
+            if (shouldFillLive) {
+              const entryFee = calculateOrderFees(effSpec, lo.side, lo.price, lo.qty, lo.symbol);
+              const m = computePositionPnLMetrics(
+                effSpec,
+                lo.symbol,
+                lo.side,
+                lo.qty,
+                mult,
+                lo.price,
+                closePrice,
+                entryFee,
+                prev.tickerSnapshots,
+              );
+              liveOrdersChanged = true;
+              clonedLive.push({
+                ...lo,
+                status: 'FILLED',
+                multiplier: mult,
+                currency: lo.currency || effSpec.currency,
+                currentPrice: closePrice,
+                feesPaid: Number(entryFee.toFixed(2)),
+                unrealizedPnl: Number(m.netPnl.toFixed(2)),
+                unrealizedPnlPercent: Number(m.pnlPercent.toFixed(2)),
+                filledAtMs: now,
+              });
+            } else {
+              clonedLive.push(lo);
+            }
+            continue;
+          }
+
+          // FILLED live position: check SL / TP and refresh live Unrealized P&L
+          let liveClosedExit: number | null = null;
+          if (lo.side === 'BUY') {
+            if (lo.stopLoss && lowPrice <= lo.stopLoss) liveClosedExit = lo.stopLoss;
+            else if (lo.takeProfit && highPrice >= lo.takeProfit) liveClosedExit = lo.takeProfit;
+          } else {
+            if (lo.stopLoss && highPrice >= lo.stopLoss) liveClosedExit = lo.stopLoss;
+            else if (lo.takeProfit && lowPrice <= lo.takeProfit) liveClosedExit = lo.takeProfit;
+          }
+
+          if (liveClosedExit !== null) {
+            const exitSide: PaperOrderSide = lo.side === 'BUY' ? 'SELL' : 'BUY';
+            const entryFee =
+              typeof lo.feesPaid === 'number'
+                ? lo.feesPaid
+                : calculateOrderFees(effSpec, lo.side, lo.price, lo.qty, lo.symbol);
+            const exitFee = calculateOrderFees(effSpec, exitSide, liveClosedExit, lo.qty, lo.symbol);
+            const totalFees = entryFee + exitFee;
+            const m = computePositionPnLMetrics(
+              effSpec,
+              lo.symbol,
+              lo.side,
+              lo.qty,
+              mult,
+              lo.price,
+              liveClosedExit,
+              totalFees,
+              prev.tickerSnapshots,
+            );
+            liveOrdersChanged = true;
+            clonedLive.push({
+              ...lo,
+              status: 'CLOSED',
+              multiplier: mult,
+              currency: lo.currency || effSpec.currency,
+              currentPrice: liveClosedExit,
+              exitPrice: liveClosedExit,
+              feesPaid: Number(totalFees.toFixed(2)),
+              realizedPnl: Number(m.netPnl.toFixed(2)),
+              realizedPnlPercent: Number(m.pnlPercent.toFixed(2)),
+              unrealizedPnl: 0,
+              unrealizedPnlPercent: 0,
+              closedAtMs: now,
+            });
+          } else {
+            const entryFee =
+              typeof lo.feesPaid === 'number'
+                ? lo.feesPaid
+                : calculateOrderFees(effSpec, lo.side, lo.price, lo.qty, lo.symbol);
+            const m = computePositionPnLMetrics(
+              effSpec,
+              lo.symbol,
+              lo.side,
+              lo.qty,
+              mult,
+              lo.price,
+              closePrice,
+              entryFee,
+              prev.tickerSnapshots,
+            );
+            const nextUnreal = Number(m.netPnl.toFixed(2));
+            const nextUnrealPct = Number(m.pnlPercent.toFixed(2));
+            if (lo.currentPrice !== closePrice || lo.unrealizedPnl !== nextUnreal || lo.multiplier !== mult) {
+              liveOrdersChanged = true;
+              clonedLive.push({
+                ...lo,
+                multiplier: mult,
+                currency: lo.currency || effSpec.currency,
+                currentPrice: closePrice,
+                feesPaid: Number(entryFee.toFixed(2)),
+                unrealizedPnl: nextUnreal,
+                unrealizedPnlPercent: nextUnrealPct,
+              });
+            } else {
+              clonedLive.push(lo);
+            }
+          }
+        }
+        if (liveOrdersChanged) {
+          nextLiveOrders = clonedLive;
+          try {
+            if (typeof window !== 'undefined') {
+              window.localStorage.setItem('insiderview_live_orders_v1', JSON.stringify(nextLiveOrders));
+            }
+          } catch {
+            // Ignore storage quota errors
+          }
+        }
+      }
+
+      if (!positionsChanged && !ordersChanged && newHistory.length === 0 && !liveOrdersChanged) {
         return {};
       }
 
-      const totalUnrealized = remainingPositions.reduce((acc, p) => acc + p.unrealizedPnl, 0);
+      if (!positionsChanged && !ordersChanged && newHistory.length === 0 && liveOrdersChanged) {
+        return { liveOrders: nextLiveOrders };
+      }
+
+      const totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
+        remainingPositions,
+        acctCurr,
+        prev.tickerSnapshots,
+      );
       const nextHistory =
         newHistory.length > 0 ? [...newHistory, ...prev.paperTradeHistory] : prev.paperTradeHistory;
       const nextAccount: PaperAccount = {
         ...prev.paperAccount,
         balance: accountBalance,
         equity: accountBalance + totalUnrealized,
+        totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + addedFeesInAcctCurr,
       };
 
       if (newHistory.length > 0 || ordersChanged) {
@@ -4116,6 +5444,7 @@ export const useAppStore = create<AppState>((set) => {
         paperOrders: updatedOrders,
         paperTradeHistory: nextHistory,
         paperAccount: nextAccount,
+        ...(liveOrdersChanged ? { liveOrders: nextLiveOrders } : {}),
       };
     }),
 
@@ -4175,6 +5504,8 @@ export const useAppStore = create<AppState>((set) => {
       let positionsChanged = false;
       let ordersChanged = false;
       let accountBalance = prev.paperAccount.balance;
+      let addedFeesInAcctCurr = 0;
+      const acctCurr = prev.paperAccount.currency || 'USD';
       const newHistory: PaperTradeRecord[] = [];
       const remainingPositions: PaperPosition[] = [];
       const updatedOrders = [...prev.paperOrders];
@@ -4220,9 +5551,17 @@ export const useAppStore = create<AppState>((set) => {
             optionDetails: refreshedDetails,
           };
           const inst = prev.instruments.find((ins) => ins.id === order.instrumentId || ins.symbol === order.symbol);
-          const spec = getExchangeSpecification(inst, order.symbol);
-          const mult = order.multiplier ?? spec.contractMultiplier ?? getInstrumentMultiplier(inst, order.symbol);
+          const { spec, multiplier: mult } = resolveEffectivePaperSpec({
+            instrument: inst,
+            symbol: order.symbol,
+            multiplierOverride: order.multiplier,
+            exchangeHint: order.exchange,
+            brokerProfile: 'AUTO',
+            isOption: true,
+          });
           const entryFee = calculateOrderFees(spec, order.side, order.price, order.qty, order.symbol);
+          const fillCurr = order.currency ?? spec.currency;
+          addedFeesInAcctCurr += convertAmountToAccountCurrency(entryFee, fillCurr, acctCurr, prev.tickerSnapshots);
           const optPnl =
             order.side === 'BUY'
               ? (quote.ltp - order.price) * order.qty * mult - entryFee
@@ -4273,8 +5612,14 @@ export const useAppStore = create<AppState>((set) => {
         }
 
         const inst = prev.instruments.find((ins) => ins.id === pos.instrumentId || ins.symbol === pos.symbol);
-        const spec = getExchangeSpecification(inst, pos.symbol);
-        const mult = pos.multiplier ?? spec.contractMultiplier ?? getInstrumentMultiplier(inst, pos.symbol);
+        const { spec, multiplier: mult } = resolveEffectivePaperSpec({
+          instrument: inst,
+          symbol: pos.symbol,
+          multiplierOverride: pos.multiplier,
+          exchangeHint: pos.exchange,
+          brokerProfile: pos.optionDetails ? 'AUTO' : prev.paperBrokerProfile,
+          isOption: Boolean(pos.optionDetails),
+        });
         const currentOptPrice = quote.ltp;
 
         const slTp = evaluateOptionSlTpTrigger(pos.side, pos.stopLoss, pos.takeProfit, currentOptPrice);
@@ -4289,7 +5634,9 @@ export const useAppStore = create<AppState>((set) => {
           const settledPnlPct =
             pos.entryPrice > 0 ? (settledPnl / (pos.entryPrice * pos.qty * mult)) * 100 : 0;
           positionsChanged = true;
-          accountBalance += settledPnl;
+          const posCurr = pos.currency ?? spec.currency;
+          accountBalance += convertAmountToAccountCurrency(settledPnl, posCurr, acctCurr, prev.tickerSnapshots);
+          addedFeesInAcctCurr += convertAmountToAccountCurrency(exitFee, posCurr, acctCurr, prev.tickerSnapshots);
           newHistory.push({
             id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             instrumentId: pos.instrumentId,
@@ -4360,13 +5707,18 @@ export const useAppStore = create<AppState>((set) => {
         return {};
       }
 
-      const totalUnrealized = remainingPositions.reduce((acc, p) => acc + p.unrealizedPnl, 0);
+      const totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
+        remainingPositions,
+        acctCurr,
+        prev.tickerSnapshots,
+      );
       const nextHistory =
         newHistory.length > 0 ? [...newHistory, ...prev.paperTradeHistory] : prev.paperTradeHistory;
       const nextAccount: PaperAccount = {
         ...prev.paperAccount,
         balance: accountBalance,
         equity: accountBalance + totalUnrealized,
+        totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + addedFeesInAcctCurr,
       };
 
       if (newHistory.length > 0 || ordersChanged) {
@@ -4487,6 +5839,9 @@ export const useAppStore = create<AppState>((set) => {
   updateChartSettings: (partial) =>
     set((prev) => {
       const nextSettings = sanitizeChartSettings(partial, prev.chartSettings);
+      if (areChartSettingsEqual(prev.chartSettings, nextSettings)) {
+        return prev;
+      }
       if (
         typeof partial?.tradingShowBuySellButtons === 'boolean' ||
         nextSettings.tradingShowBuySellButtons !== prev.chartSettings.tradingShowBuySellButtons
@@ -4512,19 +5867,6 @@ export const useAppStore = create<AppState>((set) => {
         chartSettings: { ...DEFAULT_CHART_SETTINGS },
       };
     }),
-  setIsHeatmapActive: (active: boolean) => set({ isHeatmapActive: active }),
-  updateHeatmapSettings: (partial) =>
-    set((prev) => ({
-      heatmapSettings: { ...prev.heatmapSettings, ...partial },
-    })),
-  resetHeatmapSettings: () =>
-    set({
-      heatmapSettings: { ...DEFAULT_HEATMAP_SETTINGS },
-    }),
-  toggleHeatmapOverlay: () =>
-    set((prev) => ({
-      isHeatmapActive: !prev.isHeatmapActive,
-    })),
   updateMarketProfileSettings: (partial) =>
     set((prev) => ({
       marketProfileSettings: { ...prev.marketProfileSettings, ...partial },
@@ -4556,7 +5898,7 @@ export const useAppStore = create<AppState>((set) => {
     }),
   toggleFootprintMode: () =>
     set((prev) => {
-      if (prev.activeChartType === 'footprint' || prev.activeChartType === 'footprint-inner') {
+      if (prev.activeChartType === 'footprint') {
         return {
           activeChartType: 'candlestick',
           crosshairData: null,
@@ -4629,6 +5971,17 @@ export const useAppStore = create<AppState>((set) => {
   updateFRDPSettings: (partial) =>
     set((prev) => ({
       frdpSettings: { ...prev.frdpSettings, ...partial },
+    })),
+  updateVDPSettings: (partial) =>
+    set((prev) => ({
+      vdpSettings: { ...prev.vdpSettings, ...partial },
+    })),
+  toggleVDP: () =>
+    set((prev) => ({
+      vdpSettings: {
+        ...prev.vdpSettings,
+        enabled: !prev.vdpSettings.enabled,
+      },
     })),
   openDeltaProfileSettingsModal: (target = 'adp', drawingId = null) =>
     set({
@@ -4715,17 +6068,20 @@ export const useAppStore = create<AppState>((set) => {
       isSettingsModalOpen,
       settingsModalSection: isSettingsModalOpen ? section : null,
     }),
+  setZenMode: (isZenMode) => set({ isZenMode }),
+  toggleZenMode: () => set((prev) => ({ isZenMode: !prev.isZenMode })),
+  setCommandPaletteOpen: (isCommandPaletteOpen) => set({ isCommandPaletteOpen }),
+  toggleCommandPalette: () =>
+    set((prev) => ({ isCommandPaletteOpen: !prev.isCommandPaletteOpen })),
   setIndicatorsModalOpen: (isIndicatorsModalOpen) => set({ isIndicatorsModalOpen }),
   openOptionChain: (underlying = 'BTC', provider?: string) =>
     set((prev) => {
       const provUp = (provider || '').toUpperCase();
       const nextProv = provider
-        ? provUp.includes('COINDCX') || provUp.includes('DELTA')
-          ? 'DELTA'
-          : provUp.includes('NSE') || provUp.includes('FYERS')
-            ? 'NSE'
-            : 'DERIBIT'
-        : prev.optionChainProvider === 'BINANCE'
+        ? provUp.includes('NSE') || provUp.includes('FYERS')
+          ? 'NSE'
+          : 'DERIBIT'
+        : prev.optionChainProvider === 'BINANCE' || prev.optionChainProvider === 'DELTA' || prev.optionChainProvider === 'DELTA_INDIA'
           ? 'DERIBIT'
           : prev.optionChainProvider || 'DERIBIT';
       return {
@@ -4791,19 +6147,47 @@ export const useAppStore = create<AppState>((set) => {
       streamError,
     })),
   recordLiveCandleUpdate: (candle) => {
+    let matchedActiveKey: string | null = null;
     set((prev) => {
-      const key = candle.instrumentId ?? prev.selectedInstrumentId ?? prev.selectedSymbol;
+      const rawKey = typeof candle.instrumentId === 'string' ? candle.instrumentId.trim() : '';
+      const key = rawKey || prev.selectedInstrumentId || prev.selectedSymbol;
       const snap = key ? buildTickerSnapshot(key, candle) : null;
+      const nextSnapshots = snap ? { ...prev.tickerSnapshots, [key]: snap } : { ...prev.tickerSnapshots };
+      const activeInstId = prev.selectedInstrumentId;
+      if (
+        activeInstId &&
+        activeInstId !== key &&
+        isCandleMatchingChart(candle, activeInstId, prev.selectedSymbol, activeInstId)
+      ) {
+        const activeSnap = buildTickerSnapshot(activeInstId, candle);
+        if (activeSnap) {
+          nextSnapshots[activeInstId] = activeSnap;
+          matchedActiveKey = activeInstId;
+        }
+      }
+      const isForActiveChart =
+        Boolean(matchedActiveKey) ||
+        (activeInstId ? key.toUpperCase() === activeInstId.toUpperCase() : false) ||
+        isCandleMatchingChart(candle, activeInstId || prev.selectedSymbol, prev.selectedSymbol, activeInstId);
+      const shouldAutoHealStream =
+        isForActiveChart &&
+        (prev.streamState === 'RECONNECTING' ||
+          prev.streamState === 'DISCONNECTED' ||
+          prev.streamState === 'ERROR');
       return {
         latestLiveCandle: candle,
         liveUpdatesCount: prev.liveUpdatesCount + 1,
-        tickerSnapshots: snap
-          ? { ...prev.tickerSnapshots, [key]: snap }
-          : prev.tickerSnapshots,
+        tickerSnapshots: snap || matchedActiveKey ? nextSnapshots : prev.tickerSnapshots,
+        ...(shouldAutoHealStream
+          ? {
+              streamState: 'CONNECTED' as const,
+              streamError: null,
+            }
+          : {}),
       };
     });
     // Immediately evaluate price alerts for this candle
-    const targetKey = candle.instrumentId || candle.symbol;
+    const targetKey = matchedActiveKey || candle.instrumentId || candle.symbol;
     if (targetKey && candle.close > 0) {
       useAppStore.getState().evaluatePriceAlerts(targetKey, candle.close);
       useAppStore.getState().evaluatePaperOrdersAndPositions(candle, candle.openTimeMs, targetKey);
@@ -4811,21 +6195,56 @@ export const useAppStore = create<AppState>((set) => {
   },
   setTickerSnapshot: (key, snapshot) => {
     if (!key || !snapshot) return;
-    const prevSnap = useAppStore.getState().tickerSnapshots[key];
+    const prevState = useAppStore.getState();
+    const prevSnap = prevState.tickerSnapshots[key];
     const unchanged =
       prevSnap &&
       prevSnap.lastPrice === snapshot.lastPrice &&
+      prevSnap.bidPrice === snapshot.bidPrice &&
+      prevSnap.askPrice === snapshot.askPrice &&
       prevSnap.changeAbs === snapshot.changeAbs &&
       prevSnap.changePercent === snapshot.changePercent &&
       prevSnap.volume === snapshot.volume &&
       prevSnap.isPartial === snapshot.isPartial;
     if (!unchanged) {
-      set((prev) => ({
-        tickerSnapshots: {
+      set((prev) => {
+        const nextSnapshots: Record<string, InstrumentTickerSnapshot> = {
           ...prev.tickerSnapshots,
           [key]: snapshot,
-        },
-      }));
+        };
+        const activeInstId = prev.selectedInstrumentId;
+        if (
+          activeInstId &&
+          activeInstId !== key &&
+          isCandleMatchingChart(
+            {
+              instrumentId: key,
+              symbol: key,
+              timeframe: prev.activeTimeframe,
+              openTimeMs: snapshot.updatedAtMs || Date.now(),
+              open: snapshot.lastPrice,
+              high: snapshot.lastPrice,
+              low: snapshot.lastPrice,
+              close: snapshot.lastPrice,
+              volume: snapshot.volume,
+              isComplete: !snapshot.isPartial,
+              source: 'TICKER_SNAPSHOT',
+              ingestedAt: new Date(snapshot.updatedAtMs || Date.now()).toISOString(),
+            },
+            activeInstId,
+            prev.selectedSymbol,
+            activeInstId,
+          )
+        ) {
+          nextSnapshots[activeInstId] = {
+            ...snapshot,
+            instrumentId: activeInstId,
+          };
+        }
+        return {
+          tickerSnapshots: nextSnapshots,
+        };
+      });
     }
     // Also evaluate price alerts and paper orders/positions for watchlist ticker updates
     if (typeof snapshot.lastPrice === 'number' && snapshot.lastPrice > 0) {
@@ -4896,7 +6315,7 @@ export const useAppStore = create<AppState>((set) => {
         const newTab: ChartTabItem = {
           id: `tab-${Date.now()}-2`,
           title: first ? `${first.symbol} · 1h` : 'ETHUSDT · 1h',
-          instrumentId: first ? first.instrumentId : 'COINDCX:SPOT:ETHUSDT',
+          instrumentId: first ? first.instrumentId : 'BINANCE:SPOT:ETHUSDT',
           symbol: first ? first.symbol : 'ETHUSDT',
           timeframe: first?.timeframe === '1h' ? '15m' : '1h',
           chartType: first ? first.chartType : 'candlestick',
@@ -4904,9 +6323,9 @@ export const useAppStore = create<AppState>((set) => {
         nextTabs.push(newTab);
       } else if (layout === '4x' && nextTabs.length < 4) {
         const defaultConfigs: Array<{ symbol: string; id: string; tf: Timeframe }> = [
-          { symbol: 'BTCUSDT', id: 'COINDCX:SPOT:BTCUSDT', tf: '15m' },
-          { symbol: 'ETHUSDT', id: 'COINDCX:SPOT:ETHUSDT', tf: '1h' },
-          { symbol: 'SOLUSDT', id: 'COINDCX:SPOT:SOLUSDT', tf: '4h' },
+          { symbol: 'BTCUSDT', id: 'BINANCE:SPOT:BTCUSDT', tf: '15m' },
+          { symbol: 'ETHUSDT', id: 'BINANCE:SPOT:ETHUSDT', tf: '1h' },
+          { symbol: 'SOLUSDT', id: 'BINANCE:SPOT:SOLUSDT', tf: '4h' },
           { symbol: 'CADCHF', id: 'EXNESS:FOREX:CADCHF', tf: '30m' },
         ];
         while (nextTabs.length < 4) {
@@ -4995,8 +6414,15 @@ export const useAppStore = create<AppState>((set) => {
       const matchingInst =
         prev.instruments.find((i) => i.id === profile.selectedInstrumentId) ||
         prev.instruments.find((i) => i.symbol === profile.selectedSymbol);
+      const resolvedMultiLayout: MultiChartLayoutMode =
+        profile.multiChartLayout ?? workspaceLayout.multiChartLayout ?? '1x';
+      const syncedWorkspaceLayout: WorkspaceLayoutSettings = {
+        ...workspaceLayout,
+        multiChartLayout: resolvedMultiLayout,
+      };
       return {
         appTheme: profile.theme,
+        ...(profile.uiStyle ? { uiStyle: profile.uiStyle } : {}),
         watchlists: profile.watchlists,
         activeWatchlistId: profile.activeWatchlistId,
         watchlistViewPrefs: sanitizeWatchlistViewPrefs(profile.watchlistViewPrefs, DEFAULT_WATCHLIST_VIEW_PREFS),
@@ -5015,6 +6441,10 @@ export const useAppStore = create<AppState>((set) => {
         magnetEnabled: Boolean(profile.magnetEnabled),
         drawingsLocked: Boolean(profile.drawingsLocked),
         drawingsHidden: Boolean(profile.drawingsHidden),
+        drawModeLocked: Boolean(profile.drawModeLocked),
+        showFavoriteBar: profile.showFavoriteBar !== false,
+        isCandleVisible: profile.isCandleVisible !== false,
+        isZenMode: Boolean(profile.isZenMode),
         drawings: sanitizeUserDrawings(drawingsRaw),
         drawingToolDefaults: sanitizeDrawingToolDefaults(drawingDefaultsRaw),
         drawingTemplates: sanitizeDrawingTemplates(drawingTemplatesRaw),
@@ -5023,11 +6453,16 @@ export const useAppStore = create<AppState>((set) => {
         indicators: profile.indicators,
         chartSettings,
         footprintSettings: profile.footprintSettings ?? { ...DEFAULT_FOOTPRINT_SETTINGS },
+        isMarketProfileActive: Boolean(profile.isMarketProfileActive),
+        marketProfileSettings: profile.marketProfileSettings ?? { ...DEFAULT_MARKET_PROFILE_SETTINGS },
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
         frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
         svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
         pvpSettings: normalizeVolumeProfilePocColor(profile.pvpSettings, DEFAULT_PVP_SETTINGS),
         avpSettings: normalizeVolumeProfilePocColor(profile.avpSettings, DEFAULT_AVP_SETTINGS),
+        adpSettings: profile.adpSettings ? { ...DEFAULT_ADP_SETTINGS, ...profile.adpSettings } : { ...DEFAULT_ADP_SETTINGS },
+        frdpSettings: profile.frdpSettings ? { ...DEFAULT_FRDP_SETTINGS, ...profile.frdpSettings } : { ...DEFAULT_FRDP_SETTINGS },
+        vdpSettings: profile.vdpSettings ? { ...DEFAULT_VDP_SETTINGS, ...profile.vdpSettings } : { ...DEFAULT_VDP_SETTINGS },
         isFRVPSettingsModalOpen: false,
         frvpSettingsModalTarget: 'frvp',
         chartVisibleLogicalRange: profile.chartVisibleLogicalRange ?? null,
@@ -5036,9 +6471,23 @@ export const useAppStore = create<AppState>((set) => {
           ...(((ws?.chart_logical_range?.value as { savedLogicalRanges?: Record<string, { from: number; to: number }> } | undefined)?.savedLogicalRanges) ?? {}),
         },
         chartTemplates: sanitizeChartTemplates(templatesRaw),
-        workspaceLayout,
+        workspaceLayout: syncedWorkspaceLayout,
+        multiChartLayout: resolvedMultiLayout,
         isPaperBuySellWidgetOpen,
         isHistoricalTradeLevelsVisible,
+        isPaperBottomPanelOpen: Boolean(profile.isPaperBottomPanelOpen),
+        bottomTradingMode: profile.bottomTradingMode ?? 'paper',
+        paperBottomPanelHeight: profile.paperBottomPanelHeight ?? 250,
+        paperDefaultQty: profile.paperDefaultQty ?? 0.1,
+        isOrderBookEnabled: profile.isOrderBookEnabled !== false,
+        isTimeSalesEnabled: profile.isTimeSalesEnabled !== false,
+        optionChainUnderlying: profile.optionChainUnderlying || 'BTC',
+        optionChainExpiry: profile.optionChainExpiry || '',
+        optionChainProvider: profile.optionChainProvider || 'DERIBIT',
+        oneClickRequireConfirmation: Boolean(profile.oneClickRequireConfirmation),
+        ...(profile.v2TimezoneSelection
+          ? { v2TimezoneSelection: profile.v2TimezoneSelection as TimezoneDisplaySelection }
+          : {}),
         ...mergeHydratedScannerAndWorkspace(prev, profile),
         candles: [],
         dataGaps: [],
@@ -5053,7 +6502,26 @@ export const useAppStore = create<AppState>((set) => {
   setAuthenticatedSession: (session) =>
     set((prev) => {
       const ws = session.workspace ?? {};
+      const hasSavedProfile = Boolean(
+        ws.workspace_profile?.value &&
+          typeof ws.workspace_profile.value === 'object' &&
+          Object.keys(ws.workspace_profile.value).length > 0,
+      );
       const profile = sanitizeUserWorkspacePreferences(ws.workspace_profile?.value ?? null);
+      const prevActiveTab =
+        prev.chartTabs.find((t) => t.id === prev.activeTabId) ?? prev.chartTabs[0];
+      const effectiveChartType: ChartType = hasSavedProfile
+        ? profile.activeChartType
+        : prevActiveTab?.chartType ?? prev.activeChartType;
+      const effectiveTimeframe: Timeframe = hasSavedProfile
+        ? profile.activeTimeframe
+        : (prevActiveTab?.timeframe as Timeframe) ?? prev.activeTimeframe;
+      const effectiveInstrumentId = hasSavedProfile
+        ? profile.selectedInstrumentId
+        : prevActiveTab?.instrumentId || prev.selectedInstrumentId;
+      const effectiveSymbol = hasSavedProfile
+        ? profile.selectedSymbol
+        : prevActiveTab?.symbol || prev.selectedSymbol;
       const drawingsObj = ws.chart_drawings?.value as
         | { drawings?: unknown; toolDefaults?: unknown; templates?: unknown }
         | undefined;
@@ -5069,8 +6537,15 @@ export const useAppStore = create<AppState>((set) => {
           session.user?.id ?? null,
         );
       const matchingInst =
-        prev.instruments.find((i) => i.id === profile.selectedInstrumentId) ||
-        prev.instruments.find((i) => i.symbol === profile.selectedSymbol);
+        prev.instruments.find((i) => i.id === effectiveInstrumentId) ||
+        prev.instruments.find((i) => i.symbol === effectiveSymbol);
+      const resolvedMultiLayout: MultiChartLayoutMode = hasSavedProfile
+        ? profile.multiChartLayout ?? workspaceLayout.multiChartLayout ?? '1x'
+        : prev.multiChartLayout ?? workspaceLayout.multiChartLayout ?? '1x';
+      const syncedWorkspaceLayout: WorkspaceLayoutSettings = {
+        ...workspaceLayout,
+        multiChartLayout: resolvedMultiLayout,
+      };
 
       return {
         authState: 'AUTHENTICATED',
@@ -5079,18 +6554,19 @@ export const useAppStore = create<AppState>((set) => {
         authSessionExpiresAt: session.expiresAt ?? null,
         legacyImportAvailable: Boolean(session.legacyImportAvailable),
         cloudSyncActive: Boolean(session.cloudSyncActive),
-        appTheme: profile.theme,
+        appTheme: hasSavedProfile ? profile.theme : prev.appTheme,
+        ...(profile.uiStyle ? { uiStyle: profile.uiStyle } : {}),
         watchlists: profile.watchlists,
         activeWatchlistId: profile.activeWatchlistId,
         watchlistViewPrefs: sanitizeWatchlistViewPrefs(profile.watchlistViewPrefs, DEFAULT_WATCHLIST_VIEW_PREFS),
         selectedExchange: profile.selectedExchange,
         categoryFilter: profile.categoryFilter,
-        selectedInstrumentId: matchingInst?.id ?? profile.selectedInstrumentId,
-        selectedSymbol: matchingInst?.symbol ?? profile.selectedSymbol,
-        rightDockTab: profile.rightDockTab,
-        activeChartType: profile.activeChartType,
+        selectedInstrumentId: matchingInst?.id ?? effectiveInstrumentId,
+        selectedSymbol: matchingInst?.symbol ?? effectiveSymbol,
+        rightDockTab: hasSavedProfile ? profile.rightDockTab : prev.rightDockTab,
+        activeChartType: effectiveChartType,
         favoriteChartTypes: profile.favoriteChartTypes,
-        activeTimeframe: profile.activeTimeframe,
+        activeTimeframe: effectiveTimeframe,
         favoriteTimeframes: profile.favoriteTimeframes,
         customTimeframes: profile.customTimeframes,
         favoriteDrawingTools: profile.favoriteDrawingTools,
@@ -5098,6 +6574,10 @@ export const useAppStore = create<AppState>((set) => {
         magnetEnabled: Boolean(profile.magnetEnabled),
         drawingsLocked: Boolean(profile.drawingsLocked),
         drawingsHidden: Boolean(profile.drawingsHidden),
+        drawModeLocked: Boolean(profile.drawModeLocked),
+        showFavoriteBar: profile.showFavoriteBar !== false,
+        isCandleVisible: profile.isCandleVisible !== false,
+        isZenMode: Boolean(profile.isZenMode),
         drawings: sanitizeUserDrawings(drawingsRaw),
         drawingToolDefaults: sanitizeDrawingToolDefaults(drawingDefaultsRaw),
         drawingTemplates: sanitizeDrawingTemplates(drawingTemplatesRaw),
@@ -5106,11 +6586,16 @@ export const useAppStore = create<AppState>((set) => {
         indicators: profile.indicators,
         chartSettings,
         footprintSettings: profile.footprintSettings ?? { ...DEFAULT_FOOTPRINT_SETTINGS },
+        isMarketProfileActive: Boolean(profile.isMarketProfileActive),
+        marketProfileSettings: profile.marketProfileSettings ?? { ...DEFAULT_MARKET_PROFILE_SETTINGS },
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
         frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
         svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
         pvpSettings: normalizeVolumeProfilePocColor(profile.pvpSettings, DEFAULT_PVP_SETTINGS),
         avpSettings: normalizeVolumeProfilePocColor(profile.avpSettings, DEFAULT_AVP_SETTINGS),
+        adpSettings: profile.adpSettings ? { ...DEFAULT_ADP_SETTINGS, ...profile.adpSettings } : { ...DEFAULT_ADP_SETTINGS },
+        frdpSettings: profile.frdpSettings ? { ...DEFAULT_FRDP_SETTINGS, ...profile.frdpSettings } : { ...DEFAULT_FRDP_SETTINGS },
+        vdpSettings: profile.vdpSettings ? { ...DEFAULT_VDP_SETTINGS, ...profile.vdpSettings } : { ...DEFAULT_VDP_SETTINGS },
         isFRVPSettingsModalOpen: false,
         frvpSettingsModalTarget: 'frvp',
         chartVisibleLogicalRange: profile.chartVisibleLogicalRange ?? null,
@@ -5119,9 +6604,23 @@ export const useAppStore = create<AppState>((set) => {
           ...(((ws?.chart_logical_range?.value as { savedLogicalRanges?: Record<string, { from: number; to: number }> } | undefined)?.savedLogicalRanges) ?? {}),
         },
         chartTemplates: sanitizeChartTemplates(templatesRaw),
-        workspaceLayout,
+        workspaceLayout: syncedWorkspaceLayout,
+        multiChartLayout: resolvedMultiLayout,
         isPaperBuySellWidgetOpen,
         isHistoricalTradeLevelsVisible,
+        isPaperBottomPanelOpen: Boolean(profile.isPaperBottomPanelOpen),
+        bottomTradingMode: profile.bottomTradingMode ?? 'paper',
+        paperBottomPanelHeight: profile.paperBottomPanelHeight ?? 250,
+        paperDefaultQty: profile.paperDefaultQty ?? 0.1,
+        isOrderBookEnabled: profile.isOrderBookEnabled !== false,
+        isTimeSalesEnabled: profile.isTimeSalesEnabled !== false,
+        optionChainUnderlying: profile.optionChainUnderlying || 'BTC',
+        optionChainExpiry: profile.optionChainExpiry || '',
+        optionChainProvider: profile.optionChainProvider || 'DERIBIT',
+        oneClickRequireConfirmation: Boolean(profile.oneClickRequireConfirmation),
+        ...(profile.v2TimezoneSelection
+          ? { v2TimezoneSelection: profile.v2TimezoneSelection as TimezoneDisplaySelection }
+          : {}),
         ...mergeHydratedScannerAndWorkspace(prev, profile),
         candles: [],
         dataGaps: [],
@@ -5140,6 +6639,7 @@ export const useAppStore = create<AppState>((set) => {
     clearUserScopedBoolPref(PAPER_BUYSELL_WIDGET_STORAGE_KEY);
     clearUserScopedBoolPref(PAPER_HISTORICAL_LEVELS_STORAGE_KEY);
     clearUserScopedBoolPref(TRADING_SHOW_BUYSELL_STORAGE_KEY);
+    clearUiSessionSnapshot();
     const defaultTab = createDefaultChartTab();
     persistChartTabs([defaultTab], defaultTab.id);
     set({
@@ -5190,6 +6690,7 @@ export const useAppStore = create<AppState>((set) => {
   avpSettings: { ...DEFAULT_AVP_SETTINGS },
   adpSettings: { ...DEFAULT_ADP_SETTINGS },
   frdpSettings: { ...DEFAULT_FRDP_SETTINGS },
+  vdpSettings: { ...DEFAULT_VDP_SETTINGS },
   isFRVPSettingsModalOpen: false,
   frvpSettingsModalTarget: 'frvp',
   isDeltaProfileSettingsModalOpen: false,
@@ -5424,7 +6925,7 @@ export const useAppStore = create<AppState>((set) => {
       const activeTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
       const symbol = partialTab?.symbol ?? activeTab?.symbol ?? prev.selectedSymbol ?? 'BTCUSDT';
       const instrumentId =
-        partialTab?.instrumentId ?? activeTab?.instrumentId ?? prev.selectedInstrumentId ?? `COINDCX:SPOT:${symbol}`;
+        partialTab?.instrumentId ?? activeTab?.instrumentId ?? prev.selectedInstrumentId ?? `BINANCE:SPOT:${symbol}`;
       const timeframe = partialTab?.timeframe ?? activeTab?.timeframe ?? prev.activeTimeframe ?? '1h';
       const chartType = partialTab?.chartType ?? activeTab?.chartType ?? prev.activeChartType ?? 'candlestick';
 
@@ -5549,12 +7050,14 @@ export const useAppStore = create<AppState>((set) => {
   },
 
   closeChartTab: (tabId) => {
+    let didRemoveTab = false;
     set((prev) => {
       if (prev.chartTabs.length <= 1) {
         return prev; // keep at least one tab open
       }
       const closeIndex = prev.chartTabs.findIndex((t) => t.id === tabId);
       if (closeIndex === -1) return prev;
+      didRemoveTab = true;
 
       const updatedTabs = prev.chartTabs.filter((t) => t.id !== tabId);
       let nextActiveId = prev.activeTabId;
@@ -5611,6 +7114,10 @@ export const useAppStore = create<AppState>((set) => {
         chartTabs: updatedTabs,
       };
     });
+    if (didRemoveTab && typeof window !== 'undefined' && window.insiderview?.stream?.releaseOwner) {
+      void backendClient.releaseOwnerLeases({ ownerId: `chart-primary:${tabId}` }).catch(() => {});
+      void backendClient.releaseOwnerLeases({ ownerId: `chart-slot:${tabId}` }).catch(() => {});
+    }
   },
 
   setActiveChartTab: (tabId) => {
@@ -5735,7 +7242,7 @@ export const useAppStore = create<AppState>((set) => {
       const activeTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
       const symbol = target?.symbol ?? activeTab?.symbol ?? prev.selectedSymbol ?? 'BTCUSDT';
       const instrumentId =
-        target?.instrumentId ?? activeTab?.instrumentId ?? prev.selectedInstrumentId ?? `COINDCX:SPOT:${symbol}`;
+        target?.instrumentId ?? activeTab?.instrumentId ?? prev.selectedInstrumentId ?? `BINANCE:SPOT:${symbol}`;
       const price =
         typeof target?.price === 'number' && Number.isFinite(target.price)
           ? target.price
@@ -5952,7 +7459,7 @@ export const useAppStore = create<AppState>((set) => {
       ? 'scanner'
       : initialActiveTab?.tabType === 'option-chain'
         ? 'options'
-        : 'chart',
+        : initialUiSnapshot?.activeWorkspace ?? 'chart',
   setActiveWorkspace: (activeWorkspace) =>
     set((prev) => {
       if (activeWorkspace === 'options') {
@@ -6302,9 +7809,21 @@ export const useAppStore = create<AppState>((set) => {
     }),
   addIndicator: (typeId) =>
     set((prev) => {
+      if (prev.indicators.length >= 20) {
+        return prev;
+      }
       const meta = getIndicatorMeta(typeId);
-      const id = `${typeId}-${Date.now().toString(36)}`;
-      const periodText = meta.defaultParams.period ? ` (${meta.defaultParams.period})` : '';
+      let seq = 0;
+      let id = `${typeId}-${Date.now().toString(36)}`;
+      while (prev.indicators.some((ind) => ind.id === id)) {
+        seq += 1;
+        id = `${typeId}-${Date.now().toString(36)}-${seq}`;
+      }
+      const periodText = meta.defaultParams.period
+        ? ` (${meta.defaultParams.period})`
+        : meta.defaultParams.lookback && typeId === 'pace_of_tape'
+          ? ` (${meta.defaultParams.lookback})`
+          : '';
       return {
         selectedIndicatorId: id,
         indicators: [
@@ -6317,7 +7836,7 @@ export const useAppStore = create<AppState>((set) => {
             params: { ...meta.defaultParams },
             color: meta.defaultColor,
           },
-        ].slice(0, 12),
+        ],
       };
     }),
   removeIndicator: (indicatorId) =>
@@ -6334,7 +7853,11 @@ export const useAppStore = create<AppState>((set) => {
         const nextParams = { ...ind.params, ...params };
         const typeId = ind.typeId ?? inferIndicatorTypeId(ind.id, ind.typeId);
         const meta = getIndicatorMeta(typeId);
-        const periodLabel = nextParams.period ? ` (${nextParams.period})` : '';
+        const periodLabel = nextParams.period
+          ? ` (${nextParams.period})`
+          : nextParams.lookback && typeId === 'pace_of_tape'
+            ? ` (${nextParams.lookback})`
+            : '';
         return {
           ...ind,
           params: nextParams,
@@ -6355,9 +7878,20 @@ export const useAppStore = create<AppState>((set) => {
     }),
   updateIndicator: (indicatorId, updates) =>
     set((prev) => ({
-      indicators: prev.indicators.map((ind) =>
-        ind.id === indicatorId ? { ...ind, ...updates } : ind,
-      ),
+      indicators: prev.indicators.map((ind) => {
+        if (ind.id !== indicatorId) return ind;
+        const merged = { ...ind, ...updates };
+        if (updates.params && (!updates.name || updates.name === ind.name)) {
+          const typeId = merged.typeId ?? inferIndicatorTypeId(merged.id, merged.typeId);
+          const meta = getIndicatorMeta(typeId);
+          if (merged.params?.period && typeId !== 'vwap' && typeId !== 'cvd') {
+            merged.name = `${meta.shortLabel} (${merged.params.period})`;
+          } else if (typeId === 'pace_of_tape' && merged.params?.lookback) {
+            merged.name = `${meta.shortLabel} (${merged.params.lookback})`;
+          }
+        }
+        return merged;
+      }),
     })),
   };
 });

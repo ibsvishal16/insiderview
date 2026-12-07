@@ -3,6 +3,8 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import type { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 import {
+  computeDevelopingPocPath,
+  computeNakedPocLevels,
   computeVolumeProfile,
   formatVolumeProfileVolume,
   type VolumeProfileResult,
@@ -140,6 +142,86 @@ describe('Volume Profile Engine (VRVP & FRVP)', () => {
     expect(formatVolumeProfileVolume(12500)).toBe('12.5K');
     expect(formatVolumeProfileVolume(350.5)).toBe('350.5');
   });
+
+  it('detects HVN/LVN nodes and B-Shape double distribution with Gaussian smoothing', () => {
+    const mk = (openTimeMs: number, open: number, high: number, low: number, close: number, volume: number): CanonicalCandle => ({
+      symbol: 'BTCUSDT',
+      timeframe: '1m',
+      openTimeMs,
+      open,
+      high,
+      low,
+      close,
+      volume,
+      isComplete: true,
+      source: 'BINANCE',
+      ingestedAt: new Date(openTimeMs).toISOString(),
+    });
+    // Build bimodal distribution: heavy acceptance at 100..104 AND 120..124, thin air pocket at 110..114
+    const baseTime = 1700000000000;
+    const candles: CanonicalCandle[] = [];
+    for (let i = 0; i < 12; i++) {
+      candles.push(mk(baseTime + i * 60_000, 101, 103.5, 100.5, 102.5, 500));
+    }
+    // Thin fast breakout bar across 104..120
+    candles.push(mk(baseTime + 12 * 60_000, 103, 120.5, 103, 120, 40));
+    for (let i = 13; i < 25; i++) {
+      candles.push(mk(baseTime + i * 60_000, 121, 123.5, 120.5, 122.5, 480));
+    }
+
+    const res = computeVolumeProfile(candles, {
+      rowsCount: 40,
+      smoothingStrength: 3,
+      hvnZThreshold: 0.9,
+      lvnZThreshold: -0.4,
+      provider: 'BINANCE',
+    });
+
+    expect(res).not.toBeNull();
+    expect(res!.hvnNodes.length).toBeGreaterThanOrEqual(2);
+    expect(res!.lvnNodes.length).toBeGreaterThanOrEqual(1);
+    expect(res!.profileShape).toBe('B');
+    expect(res!.maxSmoothedVolume).toBeGreaterThan(0);
+  });
+
+  it('computes Developing POC path and Naked POC mitigation accurately', () => {
+    const mk = (openTimeMs: number, open: number, high: number, low: number, close: number, volume: number): CanonicalCandle => ({
+      symbol: 'BTCUSDT',
+      timeframe: '1m',
+      openTimeMs,
+      open,
+      high,
+      low,
+      close,
+      volume,
+      isComplete: true,
+      source: 'BINANCE',
+      ingestedAt: new Date(openTimeMs).toISOString(),
+    });
+    const baseTime = 1700000000000;
+    const candles: CanonicalCandle[] = [
+      mk(baseTime, 100, 102, 99, 101, 100),
+      mk(baseTime + 60_000, 101, 103, 100, 102, 100),
+      mk(baseTime + 120_000, 108, 112, 107, 110, 900),
+      mk(baseTime + 180_000, 110, 113, 109, 111, 900),
+    ];
+
+    const dPoc = computeDevelopingPocPath(candles, { rowSize: 30 });
+    expect(dPoc.length).toBeGreaterThanOrEqual(2);
+    expect(dPoc[dPoc.length - 1].pocPrice).toBeGreaterThan(dPoc[0].pocPrice);
+
+    const naked = computeNakedPocLevels(
+      [
+        { id: 'D1', pocPrice: 100.5, pocVolume: 500, endTimeMs: baseTime + 60_000 }, // never revisited -> naked
+        { id: 'D2', pocPrice: 111.0, pocVolume: 900, endTimeMs: baseTime + 120_000 }, // revisited at bar 3 -> mitigated
+      ],
+      candles,
+    );
+    expect(naked).toHaveLength(2);
+    expect(naked[0].mitigated).toBe(false);
+    expect(naked[1].mitigated).toBe(true);
+    expect(naked[1].mitigatedTimeMs).toBe(baseTime + 180_000);
+  });
 });
 
 describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
@@ -253,22 +335,22 @@ describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
   });
 
-  it('portals Chart Layers popover into app-shell for Zen theme and keeps Studio collapsed rail centered cleanly', () => {
+  it('portals Chart Layers popover into app-shell cleanly across Aura Bento and Bento Matrix OS styles', () => {
     const origInnerHeight = window.innerHeight;
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
 
-    // 1. Zen Floating Canvas inside .app-shell -> popover is portaled into .app-shell (escaping .right-watchlist blur/overflow)
+    // 1. Aura Bento inside .app-shell -> popover is portaled into .app-shell
     useAppStore.setState({
-      uiStyle: 'zen',
+      uiStyle: 'aura',
       workspaceLayout: { ...useAppStore.getState().workspaceLayout, watchlistCollapsed: true },
     });
     const { unmount } = render(
-      <div className="app-shell" data-ui-style="zen">
+      <div className="app-shell" data-ui-style="aura">
         <RightMarketDock />
       </div>,
     );
-    const zenLayersBtn = screen.getByTestId('chart-layers-dropdown-btn');
-    vi.spyOn(zenLayersBtn, 'getBoundingClientRect').mockReturnValue({
+    const auraLayersBtn = screen.getByTestId('chart-layers-dropdown-btn');
+    vi.spyOn(auraLayersBtn, 'getBoundingClientRect').mockReturnValue({
       top: 416,
       bottom: 464,
       height: 48,
@@ -279,25 +361,25 @@ describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
       y: 416,
       toJSON: () => ({}),
     } as DOMRect);
-    fireEvent.click(zenLayersBtn);
+    fireEvent.click(auraLayersBtn);
 
-    const zenPopover = screen.getByTestId('chart-layers-popover');
-    expect(zenPopover.parentElement).toHaveClass('app-shell');
-    expect(zenPopover.closest('.right-watchlist')).toBeNull();
+    const auraPopover = screen.getByTestId('chart-layers-popover');
+    expect(auraPopover.parentElement).toHaveClass('app-shell');
+    expect(auraPopover.closest('.right-watchlist')).toBeNull();
     unmount();
 
-    // 2. Studio Sidebar collapsed -> stays centered across from Layers icon (NOT pinned at top 78px)
+    // 2. Bento Matrix OS collapsed rail -> popover portals cleanly into .app-shell
     useAppStore.setState({
-      uiStyle: 'studio',
+      uiStyle: 'bento',
       workspaceLayout: { ...useAppStore.getState().workspaceLayout, watchlistCollapsed: true },
     });
-    const { unmount: unmountStudio } = render(
-      <div className="app-shell" data-ui-style="studio">
+    render(
+      <div className="app-shell" data-ui-style="bento">
         <RightMarketDock />
       </div>,
     );
-    const studioLayersBtn = screen.getByTestId('chart-layers-dropdown-btn');
-    vi.spyOn(studioLayersBtn, 'getBoundingClientRect').mockReturnValue({
+    const bentoLayersBtn = screen.getByTestId('chart-layers-dropdown-btn');
+    vi.spyOn(bentoLayersBtn, 'getBoundingClientRect').mockReturnValue({
       top: 426,
       bottom: 474,
       height: 48,
@@ -308,43 +390,57 @@ describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
       y: 426,
       toJSON: () => ({}),
     } as DOMRect);
-    fireEvent.click(studioLayersBtn);
+    fireEvent.click(bentoLayersBtn);
 
-    const studioPopover = screen.getByTestId('chart-layers-popover');
-    expect(studioPopover.style.top).toBe('330px');
-    expect(studioPopover.style.right).toBe('50px');
-    unmountStudio();
-
-    // 3. Command Deck (dock on LEFT edge) -> opens Layers popover to the RIGHT via left placement (never off-screen left)
-    useAppStore.setState({
-      uiStyle: 'command',
-      workspaceLayout: { ...useAppStore.getState().workspaceLayout, watchlistCollapsed: true },
-    });
-    render(
-      <div className="app-shell" data-ui-style="command" data-theme="light">
-        <RightMarketDock />
-      </div>,
-    );
-    const cmdLayersBtn = screen.getByTestId('chart-layers-dropdown-btn');
-    vi.spyOn(cmdLayersBtn, 'getBoundingClientRect').mockReturnValue({
-      top: 390,
-      bottom: 426,
-      height: 36,
-      left: 10,
-      right: 48,
-      width: 38,
-      x: 10,
-      y: 390,
-      toJSON: () => ({}),
-    } as DOMRect);
-    fireEvent.click(cmdLayersBtn);
-
-    const cmdPopover = screen.getByTestId('chart-layers-popover');
-    expect(cmdPopover.parentElement).toHaveClass('app-shell');
-    expect(cmdPopover.style.left).toBe('50px');
-    expect(cmdPopover.style.right).toBe('auto');
+    const bentoPopover = screen.getByTestId('chart-layers-popover');
+    expect(bentoPopover.parentElement).toHaveClass('app-shell');
+    expect(bentoPopover.style.top).toBe('330px');
+    expect(bentoPopover.style.right).toBe('50px');
 
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
+  });
+
+  it('opens Chart Layers submenus to the LEFT on mouse hover without expanding downward', () => {
+    const origInnerW = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+
+    render(<RightMarketDock />);
+    fireEvent.click(screen.getByTestId('chart-layers-dropdown-btn'));
+
+    const popover = screen.getByTestId('chart-layers-popover');
+    vi.spyOn(popover, 'getBoundingClientRect').mockReturnValue({
+      left: 960,
+      right: 1220,
+      top: 200,
+      bottom: 460,
+      width: 260,
+      height: 260,
+      x: 960,
+      y: 200,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    expect(screen.queryByTestId('chart-layers-flyout')).toBeNull();
+
+    // 1. Hovering Volume Profile opens its submenu on the LEFT of CHART LAYERS
+    fireEvent.mouseEnter(screen.getByTestId('layers-section-group-volumeProfile'));
+    const flyout = screen.getByTestId('chart-layers-flyout');
+    expect(flyout).toBeInTheDocument();
+    expect(flyout.getAttribute('data-flyout-section')).toBe('volumeProfile');
+    expect(screen.getByTestId('layer-toggle-volume-profile')).toBeInTheDocument();
+    // Positioned to the LEFT of CHART LAYERS (popover.left = 960 -> right = 1280 - 960 = 320px)
+    expect(flyout.parentElement?.style.right).toBe('320px');
+
+    // 2. Hovering Period Separators switches the LEFT flyout cleanly without leaving anything expanded inside CHART LAYERS
+    fireEvent.mouseEnter(screen.getByTestId('layers-section-group-periods'));
+    expect(flyout.getAttribute('data-flyout-section')).toBe('periods');
+    expect(screen.queryByTestId('layer-toggle-volume-profile')).toBeNull();
+    expect(screen.getByTestId('layer-toggle-period-separators')).toBeInTheDocument();
+
+    // 3. Order Book Heatmap row is completely removed from Chart Layers
+    expect(screen.queryByTestId('layer-row-heatmap')).toBeNull();
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerW });
   });
 
   it('renders institutional HUD and handles flip placement & close', () => {

@@ -40,9 +40,9 @@ describe('Pip Calculator for Exness and Forex', () => {
     it('returns false for crypto or non-exness instruments', () => {
       expect(
         isExnessOrForex(
-          { dataProvider: 'COINDCX', assetCategory: 'CRYPTO' },
+          { dataProvider: 'BINANCE', assetCategory: 'CRYPTO' },
           'BTCUSDT',
-          'COINDCX',
+          'BINANCE',
         ),
       ).toBe(false);
 

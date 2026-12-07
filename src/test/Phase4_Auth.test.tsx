@@ -15,13 +15,13 @@ import type { Instrument } from '../types/market';
 
 const CATALOG: Instrument[] = [
   {
-    id: 'COINDCX:SPOT:BTCUSDT',
+    id: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerPair: 'B-BTC_USDT',
     pipSize: 0.01,
@@ -30,13 +30,13 @@ const CATALOG: Instrument[] = [
     feedStatus: 'DISCOVERED_ACTIVE',
   },
   {
-    id: 'COINDCX:FUTURES:BTCUSDT',
+    id: 'BINANCE:FUTURES:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'BTC / USDT Perpetual Futures',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'FUTURES',
     providerPair: 'B-BTC_USDT',
     pipSize: 0.1,
@@ -45,13 +45,13 @@ const CATALOG: Instrument[] = [
     feedStatus: 'DISCOVERED_ACTIVE',
   },
   {
-    id: 'COINDCX:SPOT:ETHUSDT',
+    id: 'BINANCE:SPOT:ETHUSDT',
     symbol: 'ETHUSDT',
     displayName: 'Ethereum / Tether (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'ETH',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerPair: 'B-ETH_USDT',
     pipSize: 0.01,
@@ -133,7 +133,7 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
       },
       candles: {
         get: vi.fn().mockResolvedValue({
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '1h',
           count: 0,
@@ -270,7 +270,7 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
             activeTimeframe: '15m',
             favoriteDrawingTools: ['trendline'],
             favoriteTimeframes: ['15m', '1h'],
-            watchlists: [{ id: 'wl-a', name: 'Alice Perps', symbols: ['COINDCX:FUTURES:BTCUSDT'] }],
+            watchlists: [{ id: 'wl-a', name: 'Alice Perps', symbols: ['BINANCE:FUTURES:BTCUSDT'] }],
             activeWatchlistId: 'wl-a',
           },
         },
@@ -345,7 +345,7 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
             theme: 'dark',
             activeChartType: 'line',
             activeTimeframe: '4h',
-            selectedInstrumentId: 'COINDCX:SPOT:ETHUSDT',
+            selectedInstrumentId: 'BINANCE:SPOT:ETHUSDT',
             selectedSymbol: 'ETHUSDT',
           },
         },
@@ -378,9 +378,9 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
   it('supports empty Default Watchlist, header-search Watchlist additions, create/rename/switch/delete, and restore across logout/login', async () => {
     const legacyMigrated = sanitizeUserWorkspacePreferences({
       activeWatchlistId: 'ALL_CATALOG',
-      watchlists: [{ id: 'legacy-1', name: 'Saved Legacy', symbols: ['COINDCX:SPOT:ETHUSDT'] }],
+      watchlists: [{ id: 'legacy-1', name: 'Saved Legacy', symbols: ['BINANCE:SPOT:ETHUSDT'] }],
     });
-    expect(legacyMigrated.watchlists[0].symbols).toEqual(['COINDCX:SPOT:ETHUSDT']);
+    expect(legacyMigrated.watchlists[0].symbols).toEqual(['BINANCE:SPOT:ETHUSDT']);
     expect(legacyMigrated.activeWatchlistId).toBe('legacy-1');
 
     getSessionSpy.mockResolvedValueOnce({
@@ -419,22 +419,24 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
     fireEvent.click(screen.getByTestId('watchlist-add-instrument-btn'));
     expect(await screen.findByTestId('symbol-search-dropdown')).toBeInTheDocument();
 
-    // Filter CoinDCX Futures + search BTCUSDT and open BTCUSDT Futures in chart
-    fireEvent.click(screen.getByTestId('exchange-pill-coindcx'));
-    fireEvent.click(screen.getByTestId('category-tab-futures'));
+    // Filter Binance Spot + search BTCUSDT and open BTCUSDT Spot in chart (Futures excluded)
+    fireEvent.click(screen.getByTestId('exchange-pill-binance'));
+    expect(screen.queryByTestId('category-tab-futures')).toBeNull();
+    fireEvent.click(screen.getByTestId('category-tab-spot'));
     fireEvent.change(screen.getByTestId('header-symbol-search-input'), {
       target: { value: 'BTCUSDT' },
     });
-    expect(screen.getByTestId('header-search-result-COINDCX:FUTURES:BTCUSDT')).toBeInTheDocument();
+    expect(screen.getByTestId('header-search-result-BINANCE:SPOT:BTCUSDT')).toBeInTheDocument();
+    expect(screen.queryByTestId('header-search-result-BINANCE:FUTURES:BTCUSDT')).toBeNull();
 
-    // Add BTCUSDT Futures to Default Watchlist via quick add button
-    fireEvent.click(screen.getByTestId('header-add-watchlist-COINDCX:FUTURES:BTCUSDT'));
+    // Add BTCUSDT Spot to Default Watchlist via quick add button
+    fireEvent.click(screen.getByTestId('header-add-watchlist-BINANCE:SPOT:BTCUSDT'));
     const destBtn = screen.queryByTestId('header-watchlist-dest-default');
     if (destBtn) {
       fireEvent.click(destBtn);
     }
-    fireEvent.click(screen.getByTestId('header-search-result-COINDCX:FUTURES:BTCUSDT'));
-    expect(screen.getByTestId('header-provider-badge')).toHaveTextContent('CoinDCX·Futures');
+    fireEvent.click(screen.getByTestId('header-search-result-BINANCE:SPOT:BTCUSDT'));
+    expect(screen.getByTestId('header-provider-badge')).toHaveTextContent('Binance·Spot');
     expect(screen.getByTestId('watchlist-item-BTCUSDT')).toBeInTheDocument();
 
     // 3. Create a second Watchlist ("Scalp Basket") and add ETHUSDT Spot via header search
@@ -450,7 +452,7 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
     fireEvent.change(screen.getByTestId('header-symbol-search-input'), {
       target: { value: 'ETHUSDT' },
     });
-    fireEvent.click(screen.getByTestId('header-add-watchlist-COINDCX:SPOT:ETHUSDT'));
+    fireEvent.click(screen.getByTestId('header-add-watchlist-BINANCE:SPOT:ETHUSDT'));
     const destCreatedBtn = screen.queryByTestId(`header-watchlist-dest-${createdId}`);
     if (destCreatedBtn) {
       fireEvent.click(destCreatedBtn);
@@ -485,12 +487,12 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
                 expect.objectContaining({
                   id: 'default',
                   name: 'Default Watchlist',
-                  symbols: ['COINDCX:FUTURES:BTCUSDT'],
+                  symbols: ['BINANCE:SPOT:BTCUSDT'],
                 }),
                 expect.objectContaining({
                   id: createdId,
                   name: 'Scalp Basket',
-                  symbols: ['COINDCX:SPOT:ETHUSDT'],
+                  symbols: ['BINANCE:SPOT:ETHUSDT'],
                 }),
               ]),
             }),
@@ -587,7 +589,7 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
       const store = useAppStore.getState();
       store.createUserWatchlist('Alpha Swing');
       const customWl = useAppStore.getState().watchlists.find((w) => w.name === 'Alpha Swing')!;
-      store.addSymbolToWatchlist(customWl.id, 'COINDCX:FUTURES:BTCUSDT');
+      store.addSymbolToWatchlist(customWl.id, 'BINANCE:SPOT:BTCUSDT');
       store.addSymbolToWatchlist(customWl.id, 'EXNESS:FOREX:EURUSD');
       store.updateWatchlistViewPrefs({
         tableView: false,
@@ -601,7 +603,7 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
       store.addIndicator('vwap');
       store.addDrawing({
         id: 'drw-persist-1',
-        instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         tool: 'trendline',
         points: [
           { timeSec: 1700000000, price: 70000 },
@@ -668,7 +670,7 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
     expect(restored.watchlists.some((w) => w.name === 'Alpha Swing')).toBe(true);
     expect(
       restored.watchlists.find((w) => w.name === 'Alpha Swing')?.symbols,
-    ).toEqual(['COINDCX:FUTURES:BTCUSDT', 'EXNESS:FOREX:EURUSD']);
+    ).toEqual(['BINANCE:SPOT:BTCUSDT', 'EXNESS:FOREX:EURUSD']);
     expect(restored.watchlistViewPrefs).toEqual({
       tableView: false,
       showLast: true,

@@ -70,11 +70,11 @@ export type ChartType =
   | 'hollow-candles'
   | 'heikin-ashi'
   | 'renko'
+  | 'line-break'
   | 'range-bars'
   | 'volume-bars'
   | 'delta-bars'
-  | 'footprint'
-  | 'footprint-inner';
+  | 'footprint';
 
 export interface Instrument {
   id: string;
@@ -155,6 +155,9 @@ export interface CanonicalCandle {
   low: number;
   close: number;
   volume: number;
+  buyVolume?: number;
+  sellVolume?: number;
+  tradeCount?: number;
   volumeAvailable?: boolean;
   volumeUnit?: string;
   isComplete: boolean;
@@ -424,6 +427,7 @@ export interface VolumeProfileVisibilitySettings {
 
 export interface VolumeProfileSettings {
   enabled: boolean;
+  hidden?: boolean;
   isFixedRange?: boolean;
   bar1?: number; // #1 (bar) coordinate
   bar2?: number; // #2 (bar) coordinate
@@ -474,6 +478,14 @@ export interface VolumeProfileSettings {
   showPocLine?: boolean;
   showVahValLines?: boolean;
   vahValColor?: string;
+
+  // Institutional Pro Analytics (Noise Removal + Structural Levels)
+  institutionalMode?: boolean; // default true: dims retail noise rows, highlights >= Z-score nodes
+  smoothingStrength?: 0 | 3 | 5; // default 3: Gaussian kernel smoothing
+  showHvnLvn?: boolean; // default true: render HVN acceptance & LVN rejection bands/tags
+  showNakedPoc?: boolean; // default true: extend untested prior session/period POC rays until mitigated
+  hvnZThreshold?: number; // default 1.2
+  lvnZThreshold?: number; // default -0.6
 
   // Periodic Volume Profile options
   period?: '1D' | '1W' | '1M' | '4h' | '1h';
@@ -541,6 +553,12 @@ export const DEFAULT_VOLUME_PROFILE_SETTINGS: VolumeProfileSettings = {
   showPocLine: true,
   showVahValLines: false,
   vahValColor: '#38BDF8',
+  institutionalMode: true,
+  smoothingStrength: 3,
+  showHvnLvn: true,
+  showNakedPoc: true,
+  hvnZThreshold: 0.95,
+  lvnZThreshold: -0.55,
   coordinateBar1: 218,
   coordinateBar2: 252,
   visibility: DEFAULT_VOLUME_PROFILE_VISIBILITY,
@@ -582,6 +600,7 @@ export const DEFAULT_AVP_SETTINGS: VolumeProfileSettings = {
 
 export interface MarketProfileSettings {
   enabled: boolean;
+  hidden?: boolean;
   mode: 'merged' | 'split';
   bracketPeriodMinutes: number;
   valueAreaPercent: number;
@@ -659,14 +678,37 @@ export const DEFAULT_MARKET_PROFILE_SETTINGS: MarketProfileSettings = {
 };
 
 export type DeltaProfileCalculationMode = 'real_volume' | 'intrabar_1m' | 'auto';
+export type DeltaProfileScopeMode = 'visible' | 'session' | 'periodic';
+export type DeltaProfileDisplayMode =
+  | 'net_delta'
+  | 'bid_ask_butterfly'
+  | 'delta_pct'
+  | 'cumulative';
+export type DeltaProfileRowLayout = 'auto_rows' | 'ticks_per_row';
 
 export interface DeltaProfileSettings {
   enabled: boolean;
+  hidden?: boolean;
   positiveColor: string; // default '#22C55E'
   negativeColor: string; // default '#EF4444'
   widthPercent: number; // default 30 (range 10 - 100)
   opacity: number; // default 0.85 (range 0.1 - 1.0)
   ticksPerRow: number; // default 1 (1, 2, 5, 10, etc.)
+  rowLayout?: DeltaProfileRowLayout; // default 'auto_rows' for indicator, 'ticks_per_row' for ADP/FRDP
+  rowsCount?: number; // default 48 (range 16 - 160) when rowLayout === 'auto_rows'
+  scopeMode?: DeltaProfileScopeMode; // default 'visible' ('visible' | 'session' | 'periodic')
+  periodicInterval?: '1h' | '4h' | '1D' | '1W'; // default '4h'
+  sessionTimezone?: string; // 'UTC' | 'Exchange' | 'Asia/Kolkata' | 'America/New_York' | 'Europe/London'
+  displayMode?: DeltaProfileDisplayMode; // default 'net_delta'
+  placement?: 'right' | 'left'; // default 'right'
+  valueAreaPercent?: number; // default 70 (range 50 - 95)
+  showValueArea?: boolean; // default true (Δ-VAH / Δ-VAL)
+  vaColor?: string; // default '#38BDF8'
+  imbalanceRatio?: number; // default 3.0 (300% diagonal bid/ask dominance)
+  zScoreThreshold?: number; // default 2.0 (2σ institutional climax node)
+  showImbalances?: boolean; // default true
+  showAbsorption?: boolean; // default true
+  showCentroids?: boolean; // default true (VW-Δ buying/selling centroids)
   showDeltaValues: boolean; // default true
   showDeltaPoc: boolean; // default true
   pocColor: string; // default '#FACC15'
@@ -692,6 +734,21 @@ export const DEFAULT_ADP_SETTINGS: DeltaProfileSettings = {
   widthPercent: 30,
   opacity: 0.85,
   ticksPerRow: 1,
+  rowLayout: 'auto_rows',
+  rowsCount: 48,
+  scopeMode: 'visible',
+  periodicInterval: '4h',
+  sessionTimezone: 'UTC',
+  displayMode: 'net_delta',
+  placement: 'right',
+  valueAreaPercent: 70,
+  showValueArea: true,
+  vaColor: '#38BDF8',
+  imbalanceRatio: 3.0,
+  zScoreThreshold: 2.0,
+  showImbalances: true,
+  showAbsorption: true,
+  showCentroids: true,
   showDeltaValues: true,
   showDeltaPoc: true,
   pocColor: '#FACC15',
@@ -709,9 +766,34 @@ export const DEFAULT_ADP_SETTINGS: DeltaProfileSettings = {
 export const DEFAULT_FRDP_SETTINGS: DeltaProfileSettings = {
   ...DEFAULT_ADP_SETTINGS,
   enabled: false,
+  rowLayout: 'auto_rows',
+  rowsCount: 48,
   showBox: true,
-  coordinateBar1: 218,
-  coordinateBar2: 252,
+  placement: 'right',
+};
+
+export const DEFAULT_VDP_SETTINGS: DeltaProfileSettings = {
+  ...DEFAULT_ADP_SETTINGS,
+  enabled: false,
+  widthPercent: 26,
+  opacity: 0.82,
+  rowLayout: 'auto_rows',
+  rowsCount: 48,
+  ticksPerRow: 5,
+  scopeMode: 'visible',
+  periodicInterval: '4h',
+  sessionTimezone: 'UTC',
+  displayMode: 'net_delta',
+  placement: 'right',
+  valueAreaPercent: 70,
+  showValueArea: true,
+  vaColor: '#38BDF8',
+  imbalanceRatio: 3.0,
+  zScoreThreshold: 2.0,
+  showImbalances: true,
+  showAbsorption: true,
+  showCentroids: true,
+  showStats: true,
 };
 
 export type OrderBookSyncStatus =
@@ -799,6 +881,7 @@ export interface TimeSalesResponse {
 
 export type RenkoBoxMethod = 'FIXED' | 'ATR';
 export type RenkoPriceSource = 'CLOSE' | 'OHLC';
+export type RenkoAtrTimeframe = 'chart' | '1h' | '4h' | '1D';
 
 export interface RenkoLockedAnchor {
   anchorTimeMs: number;
@@ -851,9 +934,11 @@ export interface ChartSettings {
   // Renko Parameters
   renkoMethod: RenkoBoxMethod;
   renkoSource: RenkoPriceSource;
+  renkoWicks?: boolean;
   renkoBoxSize: number; // Positive price distance (e.g., 100 for BTCUSDT); 0 = auto pipSize * 10
   renkoAtrPeriod: number; // Default 14
   renkoAtrMultiplier: number; // Default 1.0
+  renkoAtrTimeframe?: RenkoAtrTimeframe; // Default 'chart'; '1h' matches CoinDCX/TV multi-month 15m Renko ATR
   renkoBullishColor: string;
   renkoBearishColor: string;
   renkoLockedAtrBoxes?: Record<string, number>;
@@ -863,6 +948,19 @@ export interface ChartSettings {
   rangeBarWickless?: boolean;
   volumeBarSize?: number;
   deltaBarSize?: number;
+
+  // Per-Chart-Style Parameters (Line, Area, Baseline, Bar)
+  lineColor?: string;
+  lineWidth?: number;
+  areaLineColor?: string;
+  areaTopColor?: string;
+  areaBottomColor?: string;
+  baselineBasePrice?: number;
+  baselineTopLineColor?: string;
+  baselineBottomLineColor?: string;
+  barThinBars?: boolean;
+  barOpenVisible?: boolean;
+  lineBreakCount?: number;
 
   // Section 1: Symbol
   colorBarsBasedOnPreviousClose: boolean;
@@ -914,8 +1012,11 @@ export interface ChartSettings {
   showGexLevels?: boolean;
   showLargeOrderBubbles?: boolean;
   bigTradesMinQty?: number;
+  bigTradesMinNotional?: number;
+  bigTradesLookbackDays?: number;
   bigTradesAggregationMs?: number;
   bigTradesAudioAlert?: boolean;
+  bigTradesOpacity?: number;
   showMonthVertical: boolean;
   showMonthHorizontal: boolean;
   showWeekVertical: boolean;
@@ -951,6 +1052,7 @@ export interface ChartSettings {
   showLondonSession?: boolean;
   showNewYorkSession?: boolean;
   showSessionHighLow?: boolean;
+  showHighLowPriceLabels?: boolean;
   showSessionBorders?: boolean;
   tokyoSessionColor?: string;
   londonSessionColor?: string;
@@ -1030,7 +1132,7 @@ export interface ChartSettingsTemplate {
 }
 
 export type AppThemeId = 'dark' | 'light' | 'midnight';
-export type UIStyleId = 'aura' | 'cockpit' | 'zen' | 'studio' | 'command' | 'bento';
+export type UIStyleId = 'aura' | 'bento';
 export type RightDockTab =
   | 'watchlist'
   | 'alerts'
@@ -1126,6 +1228,100 @@ export interface PaperTradeRecord {
   exchange?: string;
   feesPaid?: number;
   optionDetails?: OptionPositionMeta;
+}
+
+export type JournalTradeSource = 'paper' | 'live' | 'manual';
+export type JournalTradeSide = 'LONG' | 'SHORT';
+export type BottomTradingMode = 'paper' | 'live' | 'connect' | 'journal' | 'ai' | 'python';
+export type LiveBrokerId = 'FYERS' | 'EXNESS' | 'COINDCX';
+export type ConnectedTradingAccount = 'NONE' | 'PAPER' | 'FYERS' | 'EXNESS' | 'COINDCX';
+export type PaperBrokerProfile = 'AUTO' | 'FYERS' | 'COINDCX' | 'EXNESS';
+
+export interface TradingBrokerAccountSummary {
+  broker: LiveBrokerId;
+  connected: boolean;
+  accountId: string;
+  displayName: string;
+  authMode: 'oauth' | 'api' | 'partner_oauth';
+  hasSessionToken: boolean;
+  hasAppCredentials: boolean;
+  hasApiCredentials: boolean;
+  appIdMasked: string;
+  apiKeyMasked: string;
+  redirectUri: string;
+  partnerLoginUrl: string;
+  server: string;
+  executionBaseUrl: string;
+  balanceSummary: string;
+  connectedAt: string | null;
+  expiresAt: string | null;
+  lastError: string | null;
+  isolatedFromChartFeed: true;
+}
+
+export interface TradingBrokerVerifyResponse {
+  ok: boolean;
+  broker: LiveBrokerId;
+  message: string;
+  summary: TradingBrokerAccountSummary;
+}
+
+export interface TradingBrokerOrderResponse {
+  ok: boolean;
+  broker: LiveBrokerId;
+  executionMode: 'BROKER_LIVE' | 'LOCAL_DESK';
+  brokerOrderId?: string;
+  message: string;
+}
+
+export interface JournalTradeEntry {
+  id: string;
+  source: JournalTradeSource;
+  paperTradeId?: string;
+  liveOrderId?: string;
+  symbol: string;
+  side: JournalTradeSide;
+  qty: number;
+  entryPrice: number;
+  exitPrice: number;
+  entryTime: number; // Unix seconds
+  exitTime: number; // Unix seconds
+  fees: number;
+  netPnl: number;
+  pnlPct: number;
+  currency?: string;
+  setup: string;
+  emotion: string;
+  rating: 1 | 2 | 3 | 4 | 5;
+  notes: string;
+  createdAt: number;
+}
+
+export interface LiveOrderRecord {
+  id: string;
+  broker: LiveBrokerId;
+  instrumentId: string;
+  symbol: string;
+  side: PaperOrderSide;
+  orderType: PaperOrderType;
+  qty: number;
+  price: number;
+  multiplier?: number;
+  currentPrice?: number;
+  feesPaid?: number;
+  unrealizedPnl?: number;
+  unrealizedPnlPercent?: number;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  status: 'OPEN' | 'FILLED' | 'CLOSED' | 'CANCELLED';
+  exitPrice?: number | null;
+  realizedPnl?: number | null;
+  realizedPnlPercent?: number | null;
+  currency: string;
+  createdAtMs: number;
+  filledAtMs?: number | null;
+  closedAtMs?: number | null;
+  note?: string;
 }
 
 export interface DraftVisualOrder {
@@ -1283,6 +1479,7 @@ export interface WatchlistViewPrefs {
 
 export interface UserWorkspacePreferences {
   theme: AppThemeId;
+  uiStyle?: UIStyleId;
   watchlists: UserWatchlistCollection[];
   activeWatchlistId: string;
   watchlistViewPrefs?: WatchlistViewPrefs;
@@ -1301,8 +1498,14 @@ export interface UserWorkspacePreferences {
   magnetEnabled?: boolean;
   drawingsLocked?: boolean;
   drawingsHidden?: boolean;
+  drawModeLocked?: boolean;
+  showFavoriteBar?: boolean;
+  isCandleVisible?: boolean;
+  isZenMode?: boolean;
   indicators: IndicatorConfig[];
   footprintSettings?: FootprintDisplaySettings;
+  isMarketProfileActive?: boolean;
+  marketProfileSettings?: MarketProfileSettings;
   volumeProfileSettings?: VolumeProfileSettings;
   frvpSettings?: VolumeProfileSettings;
   svpSettings?: VolumeProfileSettings;
@@ -1310,9 +1513,24 @@ export interface UserWorkspacePreferences {
   avpSettings?: VolumeProfileSettings;
   adpSettings?: DeltaProfileSettings;
   frdpSettings?: DeltaProfileSettings;
+  vdpSettings?: DeltaProfileSettings;
+  chartTabs?: ChartTabItem[];
+  activeTabId?: string;
+  multiChartLayout?: MultiChartLayoutMode;
+  isPaperBottomPanelOpen?: boolean;
+  bottomTradingMode?: BottomTradingMode;
+  paperBottomPanelHeight?: number;
+  paperDefaultQty?: number;
+  isOrderBookEnabled?: boolean;
+  isTimeSalesEnabled?: boolean;
+  optionChainUnderlying?: string;
+  optionChainExpiry?: string;
+  optionChainProvider?: string;
+  oneClickRequireConfirmation?: boolean;
+  v2TimezoneSelection?: { mode: string; label?: string; offsetMinutes?: number };
   chartVisibleLogicalRange?: { from: number; to: number } | null;
   savedLogicalRanges?: Record<string, { from: number; to: number }>;
-  activeWorkspace?: 'chart' | 'options' | 'scanner';
+  activeWorkspace?: 'chart' | 'options' | 'scanner' | 'journal';
   scannerPreferences?: ScannerWorkspacePrefs;
 }
 
@@ -1559,6 +1777,8 @@ export interface WorkspaceLayoutSettings {
 export interface InstrumentTickerSnapshot {
   instrumentId: string;
   lastPrice: number;
+  bidPrice?: number;
+  askPrice?: number;
   changeAbs?: number;
   changePercent: number;
   volume: number;
@@ -1585,6 +1805,11 @@ export interface BackendDatabaseInfo {
   foreignKeys: boolean;
   schemaVersion: string;
   instrumentCount: number;
+  totalSizeBytes?: number;
+  sqliteSizeBytes?: number;
+  duckdbSizeBytes?: number;
+  parquetSizeBytes?: number;
+  parquetFilesCount?: number;
 }
 
 export interface BackendStatus {
@@ -1620,6 +1845,7 @@ export interface FyersConfigPayload {
   pin?: string;
   totpKey?: string;
   accessToken?: string;
+  redirectUri?: string;
   enabled?: boolean;
 }
 
@@ -1793,10 +2019,10 @@ export interface OptionWallScanItem {
   gexPutWallStrike?: number | null;
   gexCallWallStrike?: number | null;
   netGexUsd: number;
-  nearestWallType: OptionWallType;
-  nearestWallLabel: string;
-  nearestWallStrike: number;
-  nearestDistancePct: number;
+  nearestWallType: OptionWallType | null;
+  nearestWallLabel: string | null;
+  nearestWallStrike: number | null;
+  nearestDistancePct: number | null;
   proximityStatus: 'AT_WALL' | 'NEAR_WALL' | 'WATCH';
   matchedWalls: OptionWallMatch[];
   allWalls: OptionWallMatch[];
@@ -2129,6 +2355,10 @@ export interface InsiderviewBridge {
   system: {
     getStatus: () => Promise<BackendStatus>;
     getDiagnostics: () => Promise<Record<string, unknown>>;
+    getV2Endpoints?: () => Promise<{
+      enabled: boolean;
+      apiBaseUrl: string | null;
+    }>;
     onStatusChanged: (callback: (status: BackendStatus) => void) => () => void;
   };
   instruments: {
@@ -2165,6 +2395,43 @@ export interface InsiderviewBridge {
       totalCatalog?: number;
       instruments: Instrument[];
     }>;
+  };
+  tradingBroker?: {
+    listAccounts: () => Promise<Record<LiveBrokerId, TradingBrokerAccountSummary>>;
+    saveCredentials: (
+      broker: LiveBrokerId,
+      payload: Record<string, unknown>,
+    ) => Promise<TradingBrokerAccountSummary>;
+    startOAuthLogin: (
+      broker: LiveBrokerId,
+      opts?: {
+        appId?: string;
+        appSecret?: string;
+        redirectUri?: string;
+        partnerLoginUrl?: string;
+      },
+    ) => Promise<TradingBrokerVerifyResponse>;
+    verifyConnection: (broker: LiveBrokerId) => Promise<TradingBrokerVerifyResponse>;
+    disconnectAccount: (
+      broker: LiveBrokerId,
+      wipeSecrets?: boolean,
+    ) => Promise<TradingBrokerAccountSummary>;
+    placeOrder: (params: {
+      broker: LiveBrokerId;
+      symbol: string;
+      instrumentId?: string;
+      side: PaperOrderSide;
+      orderType: PaperOrderType;
+      qty: number;
+      price?: number;
+      stopLoss?: number | null;
+      takeProfit?: number | null;
+    }) => Promise<TradingBrokerOrderResponse>;
+    cancelOrder: (
+      broker: LiveBrokerId,
+      brokerOrderId: string,
+    ) => Promise<{ ok: boolean; message: string }>;
+    onAuthUpdated?: (callback: (result: TradingBrokerVerifyResponse) => void) => () => void;
   };
   candles: {
     get: (params: {
@@ -2263,6 +2530,25 @@ export interface InsiderviewBridge {
       limit?: number;
       seedRecent?: boolean;
     }) => Promise<TimeSalesResponse>;
+  };
+  quotes?: {
+    batch?: (params?: { symbols?: string[] }) => Promise<{
+      quotes: Record<
+        string,
+        {
+          key: string;
+          instrumentId: string;
+          symbol: string;
+          lastPrice: number;
+          changeAbs: number;
+          changePercent: number;
+          volume: number;
+          source: string;
+          updatedAtMs: number;
+        }
+      >;
+      updatedAtMs: number;
+    }>;
   };
   scanner?: {
     nseMovers?: (params?: {
@@ -2368,12 +2654,29 @@ export interface InsiderviewBridge {
       timeframe: string;
       exclusiveView?: boolean;
       autoBackfill?: boolean;
+      ownerId?: string;
+      streamType?: 'BARS' | 'KLINE' | 'QUOTES' | 'DEPTH' | 'TRADES';
+      reason?: string;
     }) => Promise<Record<string, unknown>>;
     unsubscribe: (params: {
       instrumentId: string;
       timeframe?: string;
+      ownerId?: string;
     }) => Promise<Record<string, unknown>>;
+    releaseOwner?: (params: {
+      ownerId: string;
+      instrumentId?: string;
+      timeframe?: string;
+    }) => Promise<Record<string, unknown>>;
+    getLeases?: () => Promise<Record<string, unknown>>;
     getStatus: () => Promise<MarketStreamStatus>;
+    notifyNetworkOnline?: (params?: {
+      reason?: string;
+    }) => Promise<{ ok: boolean; polledLeases: number }>;
+    confirmAlertDelivery?: (params: {
+      alertId: string;
+      seq?: number;
+    }) => Promise<{ acknowledged: boolean }>;
     onEvent: (
       callback: (event: {
         type: string;
@@ -2451,16 +2754,6 @@ export interface InsiderviewBridge {
       spot_price?: number;
     }) => Promise<OptionChainSnapshot>;
   };
-  heatmap?: {
-    get: (params: {
-      instrumentId?: string;
-      symbol: string;
-      startTimeMs?: number;
-      endTimeMs?: number;
-      priceStep?: number;
-      limit?: number;
-    }) => Promise<HeatmapViewResponse>;
-  };
   windowControls: {
     minimize: () => Promise<void>;
     toggleMaximize: () => Promise<boolean>;
@@ -2484,6 +2777,25 @@ export interface InsiderviewBridge {
     selectFolder: () => Promise<AppUpdaterState>;
     selectInstaller: () => Promise<AppUpdaterState>;
     install: () => Promise<{ started: boolean; fileName: string; version: string | null }>;
+  };
+  storage?: {
+    getTelemetry: () => Promise<Record<string, unknown> | null>;
+    getLargeOrders: (filter?: {
+      instrumentId?: string;
+      limit?: number;
+      startTimeMs?: number;
+      endTimeMs?: number;
+      side?: 'BUY' | 'SELL';
+      minNotionalValue?: number;
+    }) => Promise<Record<string, unknown>>;
+    archiveParquet: (options?: {
+      pruneBeforeMs?: number;
+    }) => Promise<{ exportedFiles: string[]; prunedRows: number }>;
+    ingestCandles: (candles: Array<Record<string, unknown>>) => Promise<{ ingested: number }>;
+    ingestTimeSales: (params: {
+      ticks: Array<Record<string, unknown>>;
+      largeOrderThreshold?: number;
+    }) => Promise<{ ingested: number }>;
   };
 }
 
@@ -2529,81 +2841,6 @@ export interface AppUpdaterState {
   autoCheckGithub?: boolean;
   hasGithubToken?: boolean;
 }
-
-export interface HeatmapColumn {
-  instrumentId: string;
-  symbol: string;
-  provider: string;
-  productType: string;
-  timestampMs: number;
-  tickSize: number;
-  bestBid: number | null;
-  bestAsk: number | null;
-  midpoint: number | null;
-  sequenceVs?: number;
-  bids: Array<[number, number]>;
-  asks: Array<[number, number]>;
-  provenance?: string;
-  completenessStatus?: string;
-  hasMissingData?: boolean;
-  gapStartMs?: number;
-  gapEndMs?: number;
-}
-
-export interface HeatmapViewResponse {
-  instrumentId: string;
-  symbol: string;
-  provider: string;
-  productType: string;
-  available: boolean;
-  reason?: string | null;
-  priceStep: number;
-  maxObservedQty: number;
-  captureRange: {
-    earliestMs: number | null;
-    latestMs: number | null;
-    snapshotCount: number;
-    captureIntervalMs?: number;
-    retentionHours?: number;
-  };
-  gaps: Array<{ startMs: number; endMs: number; reason: string }>;
-  columns: HeatmapColumn[];
-  methodologyNote?: string;
-}
-
-export interface HeatmapDisplaySettings {
-  enabled: boolean;
-  opacity: number;
-  colorScheme: 'bid-ask' | 'turbo' | 'viridis' | 'inferno' | 'classic';
-  minQuantityThreshold: number;
-  maxDepthLevels: number;
-  showBids: boolean;
-  showAsks: boolean;
-  highlightLiquidityWalls?: boolean;
-  heavyWallsOnly?: boolean;
-  rightAnchored?: boolean;
-  unfilledOnly?: boolean;
-  currentCandleOnly?: boolean;
-  priceStep?: number;
-  minWallAgeSec?: number;
-}
-
-export const DEFAULT_HEATMAP_SETTINGS: HeatmapDisplaySettings = {
-  enabled: false,
-  opacity: 0.6,
-  colorScheme: 'bid-ask',
-  minQuantityThreshold: 0.0,
-  maxDepthLevels: 500,
-  showBids: true,
-  showAsks: true,
-  highlightLiquidityWalls: true,
-  heavyWallsOnly: true,
-  rightAnchored: true,
-  unfilledOnly: true,
-  currentCandleOnly: true,
-  priceStep: 0,
-  minWallAgeSec: 0,
-};
 
 export interface PythonScriptDefinition {
   id: string;

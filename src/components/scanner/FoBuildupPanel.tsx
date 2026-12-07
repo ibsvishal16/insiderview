@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Crosshair,
@@ -17,6 +17,7 @@ import type {
   FoBuildupScope,
 } from '../../types/market';
 import type { StrikePickerBias } from './smart-strike-engine';
+import { openNseSpotChart } from './nse-chart-helper';
 
 export interface FoBuildupPanelProps {
   onPickStrikesForSymbol?: (symbol: string, bias: StrikePickerBias) => void;
@@ -70,13 +71,10 @@ const BUCKET_FILTERS: ReadonlyArray<{ id: FoBuildupBucketFilter; label: string }
   { id: 'LONG_UNWINDING', label: 'Long Unwinding' },
 ];
 
-export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = ({
+export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = React.memo(({
   onPickStrikesForSymbol,
 }) => {
   const appTheme = useAppStore((s) => s.appTheme);
-  const instruments = useAppStore((s) => s.instruments);
-  const addChartTab = useAppStore((s) => s.addChartTab);
-  const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const { horizon, bucketFilter, scope } = useAppStore(
     (s) => s.scannerPreferences.foBuildup,
   );
@@ -85,7 +83,17 @@ export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = ({
 
   const [data, setData] = useState<FoBuildupScanResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const reqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const colors = useMemo(
     () => ({
@@ -107,7 +115,9 @@ export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = ({
       sc: FoBuildupScope,
       forceRefresh = false,
     ) => {
+      const reqId = ++reqIdRef.current;
       setIsLoading(true);
+      setFetchError(null);
       try {
         const res = await backendClient.fetchFoBuildupScan({
           horizon: hz,
@@ -115,9 +125,15 @@ export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = ({
           scope: sc,
           refresh: forceRefresh,
         });
+        if (!isMountedRef.current || reqId !== reqIdRef.current) return;
         setData(res);
+      } catch (err) {
+        if (!isMountedRef.current || reqId !== reqIdRef.current) return;
+        setFetchError(err instanceof Error ? err.message : 'Unable to load F&O Buildup scan.');
       } finally {
-        setIsLoading(false);
+        if (isMountedRef.current && reqId === reqIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [],
@@ -131,29 +147,15 @@ export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = ({
     const items = data?.items ?? [];
     const q = searchQuery.trim().toUpperCase();
     if (!q) return items;
-    return items.filter((it) => it.symbol.includes(q));
+    return items.filter((it) => (it.symbol || '').toUpperCase().includes(q));
   }, [data?.items, searchQuery]);
 
-  const openChart = (item: FoBuildupScanItem) => {
-    const clean = item.symbol.trim().toUpperCase();
-    const matched = instruments.find(
-      (i) =>
-        (i.dataProvider || '').toUpperCase() === 'FYERS' &&
-        (i.symbol.toUpperCase() === clean || i.baseCurrency?.toUpperCase() === clean),
-    );
-    const instId =
-      matched?.id ||
-      (item.instrumentType === 'INDEX' ? `FYERS:INDEX:${clean}` : `FYERS:EQUITY:${clean}`);
-    addChartTab({
-      symbol: matched?.symbol || clean,
-      instrumentId: instId,
-      title: `${clean} · 1D`,
+  const openChart = useCallback((item: FoBuildupScanItem) => {
+    openNseSpotChart(item.symbol, {
+      isIndex: item.instrumentType === 'INDEX',
       timeframe: '1D',
-      chartType: 'candlestick',
-      exchange: 'FYERS',
     });
-    setActiveWorkspace('chart');
-  };
+  }, []);
 
   const summary = data?.summary;
 
@@ -362,7 +364,7 @@ export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = ({
             gap: 12,
           }}
         >
-        {data?.statusReason && (
+        {(fetchError || data?.statusReason) && (
           <div
             style={{
               padding: '8px 12px',
@@ -373,7 +375,7 @@ export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = ({
               fontSize: 11.5,
             }}
           >
-            {data.statusReason}
+            {fetchError || data?.statusReason}
           </div>
         )}
 
@@ -472,7 +474,13 @@ export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = ({
                   </tr>
                 ) : (
                   filteredItems.map((row) => {
-                    const meta = BUCKET_META[row.buildupType];
+                    const meta = BUCKET_META[row.buildupType] ?? BUCKET_META.LONG_BUILDUP;
+                    const spot = Number.isFinite(row.spotPrice) ? row.spotPrice : null;
+                    const pChg = Number.isFinite(row.priceChgPct) ? row.priceChgPct : null;
+                    const futOi = Number.isFinite(row.totalFutOi) ? row.totalFutOi : null;
+                    const oiChg = Number.isFinite(row.oiChgPct) ? row.oiChgPct : null;
+                    const pcrOi = Number.isFinite(row.pcrOi) && row.pcrOi > 0 ? row.pcrOi : null;
+                    const turnoverCr = Number.isFinite(row.futTurnoverCr) ? row.futTurnoverCr : null;
                     return (
                       <tr
                         key={row.symbol}
@@ -501,36 +509,34 @@ export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = ({
                           )}
                         </td>
                         <td style={{ padding: '8px 8px', color: colors.text }}>
-                          ₹{row.spotPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                          {spot !== null ? `₹${spot.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '--'}
                         </td>
                         <td
                           style={{
                             padding: '8px 8px',
                             fontWeight: 700,
-                            color: row.priceChgPct >= 0 ? '#089981' : '#F23645',
+                            color: (pChg ?? 0) >= 0 ? '#089981' : '#F23645',
                           }}
                         >
-                          {row.priceChgPct > 0 ? '+' : ''}
-                          {row.priceChgPct.toFixed(2)}%
+                          {pChg !== null ? `${pChg > 0 ? '+' : ''}${pChg.toFixed(2)}%` : '--'}
                         </td>
                         <td style={{ padding: '8px 8px', color: colors.text }}>
-                          {(row.totalFutOi / 1e5).toFixed(2)}L
+                          {futOi !== null ? `${(futOi / 1e5).toFixed(2)}L` : '--'}
                         </td>
                         <td
                           style={{
                             padding: '8px 8px',
                             fontWeight: 700,
-                            color: row.oiChgPct >= 0 ? '#089981' : '#F23645',
+                            color: (oiChg ?? 0) >= 0 ? '#089981' : '#F23645',
                           }}
                         >
-                          {row.oiChgPct > 0 ? '+' : ''}
-                          {row.oiChgPct.toFixed(2)}%
+                          {oiChg !== null ? `${oiChg > 0 ? '+' : ''}${oiChg.toFixed(2)}%` : '--'}
                         </td>
                         <td style={{ padding: '8px 8px', color: colors.subText }}>
-                          {row.pcrOi > 0 ? row.pcrOi.toFixed(2) : '--'}
+                          {pcrOi !== null ? pcrOi.toFixed(2) : '--'}
                         </td>
                         <td style={{ padding: '8px 8px', color: colors.subText }}>
-                          ₹{row.futTurnoverCr.toLocaleString('en-IN', { maximumFractionDigits: 0 })}Cr
+                          {turnoverCr !== null ? `₹${turnoverCr.toLocaleString('en-IN', { maximumFractionDigits: 0 })}Cr` : '--'}
                         </td>
                         <td style={{ padding: '8px 8px', textAlign: 'left' }}>
                           <span
@@ -607,4 +613,4 @@ export const FoBuildupPanel: React.FC<FoBuildupPanelProps> = ({
       </div>
     </div>
   );
-};
+});

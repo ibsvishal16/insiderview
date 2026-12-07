@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import { toV2CanonicalInstrumentId, toV2Timeframe, v2Bridge } from '../../services/v2-bridge';
 import { useAppStore } from '../../store/useAppStore';
 
 interface ChatMessage {
@@ -47,10 +48,19 @@ function inferDraftName(promptHint: string, suggestedMode: 'indicator' | 'backte
   return suggestedMode === 'backtest' ? 'AI Custom Strategy' : 'AI Custom Indicator';
 }
 
-export const AiAssistantModal: React.FC = () => {
+export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const isOpen = useAppStore((s) => s.isAiAssistantOpen);
   const setIsOpen = useAppStore((s) => s.setAiAssistantOpen);
+  const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
   const openPythonStudioWithDraft = useAppStore((s) => s.openPythonStudioWithDraft);
+  const isVisible = embedded || isOpen;
+  const handleClose = useCallback(() => {
+    if (embedded) {
+      setPaperBottomPanelOpen(false);
+    } else {
+      setIsOpen(false);
+    }
+  }, [embedded, setIsOpen, setPaperBottomPanelOpen]);
   const appTheme = useAppStore((s) => s.appTheme);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
@@ -112,7 +122,7 @@ export const AiAssistantModal: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isVisible) return;
     let active = true;
     backendClient.fetchAiConfig().then((cfg) => {
       if (!active || !cfg) return;
@@ -131,10 +141,10 @@ export const AiAssistantModal: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [isOpen]);
+  }, [isVisible]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (embedded || !isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setIsOpen(false);
@@ -142,7 +152,7 @@ export const AiAssistantModal: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, setIsOpen]);
+  }, [embedded, isOpen, setIsOpen]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -231,6 +241,50 @@ export const AiAssistantModal: React.FC = () => {
     setSending(true);
 
     try {
+      if (v2Bridge.isActive() && v2Bridge.client) {
+        const streamId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        setMessages((prev) => [
+          ...prev,
+          { id: streamId, role: 'assistant', modeUsed: 'api', text: '' },
+        ]);
+        const st = useAppStore.getState();
+        await v2Bridge.client.copilotClient.streamAnalysis(
+          {
+            instrumentId: toV2CanonicalInstrumentId(st.selectedInstrumentId || selectedSymbol),
+            timeframe: toV2Timeframe(activeTimeframe),
+            prompt: trimmed,
+            candles: candles.slice(-120).map((c) => ({
+              instrumentId: toV2CanonicalInstrumentId(c.instrumentId || selectedSymbol),
+              timeframe: activeTimeframe,
+              bucketStartMs: c.openTimeMs,
+              updatedAtMs: c.openTimeMs,
+              open: c.open,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+              volume: c.volume,
+              tradeCount: 1,
+              isFinal: Boolean(c.isComplete),
+            })),
+          },
+          {
+            onChunk: (_delta, accumulated) => {
+              setMessages((prev) =>
+                prev.map((m) => (m.id === streamId ? { ...m, text: accumulated } : m)),
+              );
+            },
+            onError: (_code, msg) => {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === streamId ? { ...m, error: msg, text: m.text || `Error: ${msg}` } : m,
+                ),
+              );
+            },
+          },
+        );
+        return;
+      }
+
       const resp = await backendClient.sendAiChat({
         message: trimmed,
         mode,
@@ -276,41 +330,37 @@ export const AiAssistantModal: React.FC = () => {
     }
   };
 
-  if (!isOpen) return null;
+  if (!isVisible) return null;
 
-  return (
-    <div
-      data-testid="ai-assistant-modal"
-      role="dialog"
-      aria-label="Gemini AI Assistant"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 1300,
-        backgroundColor: palette.overlay,
-        backdropFilter: 'blur(4px)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 16,
-      }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) setIsOpen(false);
-      }}
-    >
+  const panelBody = (
       <div
-        style={{
-          width: 'min(920px, 96vw)',
-          height: 'min(760px, 90vh)',
-          backgroundColor: palette.bg,
-          border: `1px solid ${palette.border}`,
-          borderRadius: 12,
-          boxShadow: '0 24px 64px rgba(0, 0, 0, 0.55)',
-          display: 'flex',
-          flexDirection: 'column',
-          overflow: 'hidden',
-          color: palette.text,
-        }}
+        data-testid={embedded ? 'ai-assistant-modal' : undefined}
+        style={
+          embedded
+            ? {
+                width: '100%',
+                height: '100%',
+                flex: 1,
+                minHeight: 0,
+                backgroundColor: palette.bg,
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+                color: palette.text,
+              }
+            : {
+                width: 'min(920px, 96vw)',
+                height: 'min(760px, 90vh)',
+                backgroundColor: palette.bg,
+                border: `1px solid ${palette.border}`,
+                borderRadius: 12,
+                boxShadow: '0 24px 64px rgba(0, 0, 0, 0.55)',
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+                color: palette.text,
+              }
+        }
       >
         {/* Top Header */}
         <div
@@ -459,7 +509,7 @@ export const AiAssistantModal: React.FC = () => {
             <button
               type="button"
               data-testid="ai-assistant-close-btn"
-              onClick={() => setIsOpen(false)}
+              onClick={handleClose}
               aria-label="Close AI Assistant"
               style={{
                 padding: 6,
@@ -735,11 +785,23 @@ export const AiAssistantModal: React.FC = () => {
                           type="button"
                           data-testid="ai-load-python-studio-btn"
                           onClick={() => {
-                            openPythonStudioWithDraft({
+                            const draft = {
                               code: msg.suggestedCode || '',
                               mode: msg.suggestedMode || 'indicator',
                               name: msg.suggestedName,
-                            });
+                            } as const;
+                            if (embedded) {
+                              useAppStore.setState({
+                                isAiAssistantOpen: false,
+                                isPythonStudioOpen: false,
+                                isPaperBottomPanelOpen: true,
+                                bottomTradingMode: 'python',
+                                pythonStudioInitialMode: draft.mode,
+                                pythonStudioDraft: { ...draft, nonce: Date.now() },
+                              });
+                            } else {
+                              openPythonStudioWithDraft(draft);
+                            }
                           }}
                           style={{
                             display: 'inline-flex',
@@ -856,6 +918,33 @@ export const AiAssistantModal: React.FC = () => {
           </button>
         </form>
       </div>
+  );
+
+  if (embedded) {
+    return panelBody;
+  }
+
+  return (
+    <div
+      data-testid="ai-assistant-modal"
+      role="dialog"
+      aria-label="Gemini AI Assistant"
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 1300,
+        backgroundColor: palette.overlay,
+        backdropFilter: 'blur(4px)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 16,
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setIsOpen(false);
+      }}
+    >
+      {panelBody}
     </div>
   );
 };

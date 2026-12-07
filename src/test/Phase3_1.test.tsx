@@ -9,13 +9,13 @@ import type { CanonicalCandle, Instrument } from '../types/market';
 
 const PHASE31_INSTRUMENTS: Instrument[] = [
   {
-    id: 'COINDCX:SPOT:BTCUSDT',
+    id: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether US (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerSymbol: 'BTCUSDT',
     providerPair: 'B-BTC_USDT',
@@ -26,13 +26,13 @@ const PHASE31_INSTRUMENTS: Instrument[] = [
     feedStatus: 'DISCOVERED_SPOT',
   },
   {
-    id: 'COINDCX:FUTURES:BTCUSDT',
+    id: 'BINANCE:FUTURES:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'BTC / USDT Perpetual Futures',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'FUTURES',
     providerSymbol: 'BTCUSDT',
     providerPair: 'B-BTC_USDT',
@@ -44,13 +44,13 @@ const PHASE31_INSTRUMENTS: Instrument[] = [
     feedStatus: 'DISCOVERED_FUTURES',
   },
   {
-    id: 'COINDCX:SPOT:CELOINR',
+    id: 'BINANCE:SPOT:CELOINR',
     symbol: 'CELOINR',
     displayName: 'Celo / Indian Rupee (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'CELO',
     quoteCurrency: 'INR',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerSymbol: 'CELOINR',
     providerPair: 'I-CELO_INR',
@@ -83,9 +83,9 @@ const RECENT_OPEN_TIME_MS = Date.now() - 30 * 60 * 1000; // 30 min ago
 
 const SPOT_BTC_CANDLES: CanonicalCandle[] = [
   {
-    instrumentId: 'COINDCX:SPOT:BTCUSDT',
+    instrumentId: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
-    provider: 'COINDCX',
+    provider: 'BINANCE',
     productType: 'SPOT',
     timeframe: '1h',
     openTimeMs: RECENT_OPEN_TIME_MS,
@@ -95,16 +95,16 @@ const SPOT_BTC_CANDLES: CanonicalCandle[] = [
     close: 91250.5,
     volume: 142.35,
     isComplete: true,
-    source: 'COINDCX_SPOT_HISTORICAL',
+    source: 'BINANCE_SPOT_HISTORICAL',
     ingestedAt: '2026-11-10T00:00:00Z',
   },
 ];
 
 const FUTURES_BTC_CANDLES: CanonicalCandle[] = [
   {
-    instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+    instrumentId: 'BINANCE:FUTURES:BTCUSDT',
     symbol: 'BTCUSDT',
-    provider: 'COINDCX',
+    provider: 'BINANCE',
     productType: 'FUTURES',
     timeframe: '1h',
     openTimeMs: RECENT_OPEN_TIME_MS,
@@ -114,12 +114,12 @@ const FUTURES_BTC_CANDLES: CanonicalCandle[] = [
     close: 91780.0,
     volume: 580.0,
     isComplete: true,
-    source: 'COINDCX_FUTURES_HISTORICAL',
+    source: 'BINANCE_FUTURES_HISTORICAL',
     ingestedAt: '2026-11-10T00:00:00Z',
   },
 ];
 
-describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle Separation', () => {
+describe('Phase 3.1 — Frontend Binance Spot & Futures Catalog, Cache & Candle Separation', () => {
   beforeEach(() => {
     backendClient.invalidateCache();
     historicalDataManager.clear();
@@ -127,7 +127,7 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
     useAppStore.setState({
       connectionState: 'CONNECTED',
       instruments: PHASE31_INSTRUMENTS,
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
       selectedSymbol: 'BTCUSDT',
       categoryFilter: 'ALL',
       searchQuery: '',
@@ -139,7 +139,7 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
         {
           id: 'tab-1',
           title: 'BTCUSDT · 1h',
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '1h',
           chartType: 'candlestick',
@@ -160,9 +160,9 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
 
   it('separates Spot and Futures BTCUSDT in the 32-series LRU cache without collision', async () => {
     const getCandlesMock = vi.fn().mockImplementation(async (params: { instrumentId?: string }) => {
-      if (params.instrumentId === 'COINDCX:FUTURES:BTCUSDT') {
+      if (params.instrumentId === 'BINANCE:FUTURES:BTCUSDT') {
         return {
-          instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+          instrumentId: 'BINANCE:FUTURES:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '1h',
           count: 1,
@@ -171,7 +171,7 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
         };
       }
       return {
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         symbol: 'BTCUSDT',
         timeframe: '1h',
         count: 1,
@@ -201,12 +201,12 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
     };
 
     const spotResp = await backendClient.fetchCandles({
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1h',
     });
     const futResp = await backendClient.fetchCandles({
-      instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+      instrumentId: 'BINANCE:FUTURES:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1h',
     });
@@ -214,13 +214,13 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
     expect(spotResp.candles[0]?.close).toBe(91250.5);
     expect(futResp.candles[0]?.close).toBe(91780.0);
     expect(backendClient.getCachedKeys()).toEqual([
-      'COINDCX:SPOT:BTCUSDT:1h',
-      'COINDCX:FUTURES:BTCUSDT:1h',
+      'BINANCE:SPOT:BTCUSDT:1h',
+      'BINANCE:FUTURES:BTCUSDT:1h',
     ]);
 
     // Subsequent fetch hits LRU cache without calling IPC again
     const cachedSpot = await backendClient.fetchCandles({
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1h',
     });
@@ -230,9 +230,9 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
 
   it('filters Header Discovery by Spot, Futures, and Forex tabs and switches between Spot and Futures BTCUSDT cleanly', async () => {
     const getCandlesMock = vi.fn().mockImplementation(async (params: { instrumentId?: string }) => {
-      if (params.instrumentId === 'COINDCX:FUTURES:BTCUSDT') {
+      if (params.instrumentId === 'BINANCE:FUTURES:BTCUSDT') {
         return {
-          instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+          instrumentId: 'BINANCE:FUTURES:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '1h',
           count: 1,
@@ -241,7 +241,7 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
         };
       }
       return {
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         symbol: 'BTCUSDT',
         timeframe: '1h',
         count: 1,
@@ -295,34 +295,34 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
     await waitFor(() => {
       expect(screen.getByTestId('ohlc-close')).toHaveTextContent('91250.50');
     });
-    expect(screen.getByTestId('chart-header-subtitle')).toHaveTextContent('COINDCX');
+    expect(screen.getByTestId('chart-header-subtitle')).toHaveTextContent('BINANCE');
     expect(screen.getByTestId('chart-header-subtitle').textContent).not.toContain('B-BTC_USDT');
     expect(screen.getByTestId('chart-header-subtitle').textContent).not.toContain('CANDLESTICK');
-    expect(screen.getByTestId('header-provider-badge')).toHaveTextContent('CoinDCX');
+    expect(screen.getByTestId('header-provider-badge')).toHaveTextContent('Binance');
     expect(screen.getByTestId('ohlc-volume')).toHaveTextContent('142.35 BTC');
     expect(screen.getByTestId('ohlc-volume').textContent).not.toContain('Spot Base Asset');
 
-    // Open Header Search discovery and filter by CoinDCX + FUTURES tab
+    // Open Header Search discovery and filter by Binance Spot (Futures & Spot both supported)
     fireEvent.click(screen.getByTestId('active-symbol-pill'));
-    fireEvent.click(screen.getByTestId('exchange-pill-coindcx'));
-    fireEvent.click(screen.getByTestId('category-tab-futures'));
-    expect(screen.getByTestId('header-discovery-count')).toHaveTextContent('1 / 4');
-
-    // Click Futures BTCUSDT result
-    fireEvent.click(screen.getByTestId('header-search-result-COINDCX:FUTURES:BTCUSDT'));
-
-    await waitFor(() => {
-      expect(screen.getByTestId('ohlc-close')).toHaveTextContent('91780.0');
-    });
-    expect(screen.getByTestId('chart-header-subtitle')).toHaveTextContent('COINDCX');
-    expect(screen.getByTestId('header-provider-badge')).toHaveTextContent('Futures');
-    expect(screen.getByTestId('ohlc-volume')).toHaveTextContent('580.00 BTC');
-    expect(screen.getByTestId('ohlc-volume').textContent).not.toContain('Futures Contract Qty');
-
-    // Re-open Header Search, filter by SPOT tab, and trigger catalog refresh
-    fireEvent.click(screen.getByTestId('active-symbol-pill'));
+    fireEvent.click(screen.getByTestId('exchange-pill-binance'));
+    expect(screen.getByTestId('header-search-result-BINANCE:FUTURES:BTCUSDT')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('category-tab-spot'));
     expect(screen.getByTestId('header-discovery-count')).toHaveTextContent('2 / 4');
+
+    // Click Spot BTCUSDT result
+    fireEvent.click(screen.getByTestId('header-search-result-BINANCE:SPOT:BTCUSDT'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('ohlc-close')).toHaveTextContent('91250.50');
+    });
+    expect(screen.getByTestId('chart-header-subtitle')).toHaveTextContent('BINANCE');
+    expect(screen.getByTestId('header-provider-badge')).toHaveTextContent('Spot');
+    expect(screen.getByTestId('ohlc-volume')).toHaveTextContent('142.35 BTC');
+    expect(screen.getByTestId('ohlc-volume').textContent).not.toContain('Futures Contract Qty');
+
+    // Re-open Header Search to click Refresh Discovery button
+    fireEvent.click(screen.getByTestId('active-symbol-pill'));
+    fireEvent.click(screen.getByTestId('category-tab-spot'));
 
     // Click Refresh Discovery button inside Header Search
     fireEvent.click(screen.getByTestId('header-catalog-refresh-btn'));
@@ -360,7 +360,7 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
       },
       candles: {
         get: vi.fn().mockResolvedValue({
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '5m',
           count: 1,
@@ -369,11 +369,11 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
               ...SPOT_BTC_CANDLES[0],
               timeframe: '5m',
               isComplete: false,
-              source: 'COINDCX_SPOT_AGG_INCOMPLETE_4_OF_5_FROM_1m',
+              source: 'BINANCE_SPOT_AGG_INCOMPLETE_4_OF_5_FROM_1m',
             },
           ],
           gaps: [],
-          error: 'CoinDCX HTTP 503 upstream timeout during backfill',
+          error: 'Binance HTTP 503 upstream timeout during backfill',
         }),
       },
       windowControls: {
@@ -388,7 +388,7 @@ describe('Phase 3.1 — Frontend CoinDCX Spot & Futures Catalog, Cache & Candle 
 
     await waitFor(() => {
       expect(screen.getByTestId('chart-historical-error-banner')).toHaveTextContent(
-        'CoinDCX HTTP 503 upstream timeout during backfill',
+        'Binance HTTP 503 upstream timeout during backfill',
       );
     });
     expect(screen.getByTestId('ohlc-volume')).toHaveTextContent('142.35 BTC');

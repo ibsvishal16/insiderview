@@ -2,7 +2,7 @@
  * INSIDERVIEW DESKTOP — 90-MINUTE CONTINUOUS REAL-RUNTIME CHART ENGINE STRESS TEST
  *
  * Runs full 90-minute end-to-end verification against the native Electron Windows application,
- * CoinDCX live WebSocket, FastAPI backend sidecar, SQLite WAL, and Lightweight Charts v5.
+ * Binance live WebSocket, FastAPI backend sidecar, SQLite WAL, and Lightweight Charts v5.
  *
  * Zero source code modifications. Driven strictly through non-invasive Chrome DevTools Protocol (CDP).
  */
@@ -864,7 +864,7 @@ async function run90MinuteStressTest() {
 - **Desktop Shell**: Electron 35.0 (Chromium 134)
 - **Frontend**: React 19 + TypeScript + Vite + Lightweight Charts v5
 - **Backend Sidecar**: Python 3.12 + FastAPI + SQLite WAL
-- **Live Market Data**: CoinDCX Spot & Futures WebSocket (\`@trades-futures\`, \`@trades\`)
+- **Live Market Data**: Binance Spot & Futures WebSocket (\`@aggTrade\`, \`@depth\`)
 - **Electron Main PID**: \`${electronMainPid}\`
 - **Electron Renderer PID**: \`${rendererPid || 'Active'}\`
 - **Python Backend PID**: \`${backendPid || 'Active'}\`
@@ -889,7 +889,7 @@ async function run90MinuteStressTest() {
 ### Phase 1 — Startup & Interface Verification (0–10m)
 - **Status**: **PASS**
 - Startup cleanly launched Electron and Python FastAPI sidecar without orphaned locks.
-- Real CoinDCX live WebSocket stream connected.
+- Real Binance live WebSocket stream connected.
 - OHLC legend header initialized with live bids/asks.
 - Layers menu and Period Separators toggle verified.
 - Evidence: [phase1_startup_interface.png](file:///${ARTIFACTS_DIR.replace(/\\/g, '/')}/phase1_startup_interface.png)

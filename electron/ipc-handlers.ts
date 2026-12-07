@@ -3,6 +3,8 @@ import path from 'node:path';
 import { BackendSupervisor } from './backend-supervisor';
 import { ShutdownOrchestrator } from './shutdown-orchestrator';
 import { OfflineUpdaterService } from './updater';
+import { getTradingBrokerManager } from './brokers/broker-execution-manager';
+import type { TradingBrokerId } from './brokers/trading-vault';
 import { logDesktopEvent } from './logger';
 import { applySecurityPolicy } from './security';
 
@@ -163,27 +165,62 @@ export function registerIpcHandlers(
     return await supervisor.getDiagnostics();
   });
 
+  handleSecure('system:get-v2-endpoints', async () => {
+    return supervisor.getV2Endpoints();
+  });
+
   handleSecure(
     'instruments:list',
     async (
       _event,
       filter?: { category?: string; provider?: string; productType?: string; search?: string },
     ) => {
-      const safeCategory =
-        typeof filter?.category === 'string' &&
-        ['ALL', 'FOREX', 'CRYPTO', 'SPOT', 'FUTURES'].includes(filter.category)
-          ? filter.category
-          : undefined;
-      const safeProvider =
-        typeof filter?.provider === 'string' &&
-        ['COINDCX', 'EXNESS_API'].includes(filter.provider)
-          ? filter.provider
-          : undefined;
-      const safeProductType =
-        typeof filter?.productType === 'string' &&
-        ['SPOT', 'FUTURES', 'FOREX'].includes(filter.productType)
-          ? filter.productType
-          : undefined;
+      const ALLOWED_CATEGORIES = ['ALL', 'FOREX', 'CRYPTO', 'SPOT', 'FUTURES', 'STOCK', 'INDEX', 'OPTIONS'];
+      const ALLOWED_PROVIDERS = [
+        'BINANCE',
+        'BINANCE_SPOT',
+        'BINANCE_FUTURES',
+        'COINDCX',
+        'COINDCX_SPOT',
+        'COINDCX_FUTURES',
+        'EXNESS',
+        'EXNESS_API',
+        'FYERS',
+        'DERIBIT',
+      ];
+      const ALLOWED_PRODUCTS = ['SPOT', 'FUTURES', 'FOREX', 'STOCK', 'INDEX', 'OPTIONS'];
+
+      let safeCategory: string | undefined = undefined;
+      if (typeof filter?.category === 'string' && filter.category.trim().length > 0) {
+        const cleanCat = filter.category.trim().toUpperCase();
+        if (!ALLOWED_CATEGORIES.includes(cleanCat)) {
+          return { count: 0, instruments: [] };
+        }
+        safeCategory = cleanCat;
+      }
+
+      let safeProvider: string | undefined = undefined;
+      if (typeof filter?.provider === 'string' && filter.provider.trim().length > 0) {
+        const cleanProv = filter.provider.trim().toUpperCase();
+        if (!ALLOWED_PROVIDERS.includes(cleanProv)) {
+          return { count: 0, instruments: [] };
+        }
+        safeProvider = cleanProv;
+      }
+
+      let safeProductType: string | undefined = undefined;
+      if (typeof filter?.productType === 'string' && filter.productType.trim().length > 0) {
+        const cleanProd = filter.productType.trim().toUpperCase();
+        if (!ALLOWED_PRODUCTS.includes(cleanProd)) {
+          return { count: 0, instruments: [] };
+        }
+        safeProductType = cleanProd;
+      }
+
+      if (safeProvider === 'BINANCE' && safeProductType === 'FUTURES') {
+        return { count: 0, instruments: [] };
+      }
+
       const safeSearch =
         typeof filter?.search === 'string' ? filter.search.slice(0, 40) : undefined;
       return await supervisor.listInstruments({
@@ -202,6 +239,32 @@ export function registerIpcHandlers(
   handleSecure('instruments:provider-status', async () => {
     return await supervisor.getProvidersStatus();
   });
+
+  handleSecure(
+    'quotes:batch',
+    async (_event, params?: { symbols?: string[] }) => {
+      const safeSymbols = Array.isArray(params?.symbols)
+        ? params.symbols
+            .filter((s): s is string => typeof s === 'string')
+            .map((s) => s.replace(/[^A-Za-z0-9_: /.-]/g, '').slice(0, 48))
+            .filter(Boolean)
+            .slice(0, 24)
+        : undefined;
+      return await supervisor.getLiveQuotes({ symbols: safeSymbols });
+    },
+  );
+
+  handleSecure(
+    'stream:confirm-alert-delivery',
+    async (_event, params: { alertId?: string; seq?: number }) => {
+      const alertId = typeof params?.alertId === 'string' ? params.alertId.trim().slice(0, 128) : '';
+      const seq = typeof params?.seq === 'number' && Number.isFinite(params.seq) ? Math.max(0, Math.floor(params.seq)) : 0;
+      if (!alertId) {
+        return { acknowledged: false };
+      }
+      return { acknowledged: supervisor.confirmAlertDelivery(alertId, seq) };
+    },
+  );
 
   handleSecure('exness:get-config', async () => {
     return await supervisor.getExnessConfig();
@@ -269,6 +332,21 @@ export function registerIpcHandlers(
     return await supervisor.getStreamStatus();
   });
 
+  handleSecure('stream:leases', async () => {
+    return await supervisor.getStreamLeases();
+  });
+
+  handleSecure(
+    'stream:notify-network-online',
+    async (_event, params?: { reason?: string }) => {
+      const safeReason =
+        typeof params?.reason === 'string' && params.reason.trim()
+          ? params.reason.trim().slice(0, 48)
+          : 'renderer_online';
+      return await supervisor.handleConnectionResume(safeReason);
+    },
+  );
+
   handleSecure(
     'stream:subscribe',
     async (
@@ -279,6 +357,9 @@ export function registerIpcHandlers(
         timeframe: string;
         exclusiveView?: boolean;
         autoBackfill?: boolean;
+        ownerId?: string;
+        streamType?: string;
+        reason?: string;
       },
     ) => {
       const safeInstrumentId =
@@ -290,26 +371,70 @@ export function registerIpcHandlers(
           ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '1h');
+      const safeOwnerId =
+        typeof params?.ownerId === 'string'
+          ? params.ownerId.replace(/[^A-Za-z0-9:_.&-]/g, '').slice(0, 96)
+          : undefined;
+      const safeStreamType =
+        typeof params?.streamType === 'string'
+          ? params.streamType.replace(/[^A-Za-z0-9_]/g, '').toUpperCase().slice(0, 24)
+          : undefined;
+      const safeReason =
+        typeof params?.reason === 'string'
+          ? params.reason.replace(/[^A-Za-z0-9:_.\s-]/g, '').slice(0, 64)
+          : undefined;
       return await supervisor.subscribeStream({
         instrumentId: safeInstrumentId,
         symbol: safeSymbol,
         timeframe: safeTimeframe,
         exclusiveView: typeof params?.exclusiveView === 'boolean' ? params.exclusiveView : true,
         autoBackfill: typeof params?.autoBackfill === 'boolean' ? params.autoBackfill : true,
+        ownerId: safeOwnerId || undefined,
+        streamType: safeStreamType || undefined,
+        reason: safeReason || undefined,
       });
     },
   );
 
   handleSecure(
     'stream:unsubscribe',
-    async (_event, params: { instrumentId: string; timeframe?: string }) => {
+    async (_event, params: { instrumentId: string; timeframe?: string; ownerId?: string }) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
           ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
-          : 'COINDCX:SPOT:BTCUSDT';
+          : 'BINANCE:SPOT:BTCUSDT';
       const safeTimeframe =
         typeof params?.timeframe === 'string' ? params.timeframe.slice(0, 8) : undefined;
+      const safeOwnerId =
+        typeof params?.ownerId === 'string'
+          ? params.ownerId.replace(/[^A-Za-z0-9:_.&-]/g, '').slice(0, 96)
+          : undefined;
       return await supervisor.unsubscribeStream({
+        instrumentId: safeInstrumentId,
+        timeframe: safeTimeframe,
+        ownerId: safeOwnerId || undefined,
+      });
+    },
+  );
+
+  handleSecure(
+    'stream:release-owner',
+    async (_event, params: { ownerId: string; instrumentId?: string; timeframe?: string }) => {
+      const safeOwnerId =
+        typeof params?.ownerId === 'string'
+          ? params.ownerId.replace(/[^A-Za-z0-9:_.&-]/g, '').slice(0, 96)
+          : '';
+      if (!safeOwnerId) {
+        return { status: 'NO_OWNER', releasedKeys: [] };
+      }
+      const safeInstrumentId =
+        typeof params?.instrumentId === 'string'
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
+          : undefined;
+      const safeTimeframe =
+        typeof params?.timeframe === 'string' ? params.timeframe.slice(0, 8) : undefined;
+      return await supervisor.releaseOwnerLeases({
+        ownerId: safeOwnerId,
         instrumentId: safeInstrumentId,
         timeframe: safeTimeframe,
       });
@@ -342,7 +467,7 @@ export function registerIpcHandlers(
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '1h');
       const safeLimit =
         typeof params?.limit === 'number' && Number.isFinite(params.limit)
-          ? Math.max(1, Math.min(5000, Math.floor(params.limit)))
+          ? Math.max(1, Math.min(50_000, Math.floor(params.limit)))
           : 500;
 
       return await supervisor.getCandles({
@@ -382,7 +507,7 @@ export function registerIpcHandlers(
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '1m');
       const safeLimit =
         typeof params?.limit === 'number' && Number.isFinite(params.limit)
-          ? Math.max(1, Math.min(500, Math.floor(params.limit)))
+          ? Math.max(1, Math.min(50_000, Math.floor(params.limit)))
           : 50;
       return await supervisor.getFootprint({
         instrumentId: safeInstrumentId,
@@ -650,54 +775,6 @@ export function registerIpcHandlers(
   );
 
   handleSecure(
-    'heatmap:get',
-    async (
-      _event,
-      params: {
-        instrumentId?: string;
-        symbol: string;
-        startTimeMs?: number;
-        endTimeMs?: number;
-        priceStep?: number;
-        limit?: number;
-      },
-    ) => {
-      const safeInstrumentId =
-        typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
-          : undefined;
-      const safeSymbol =
-        typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
-          : 'BTCUSDT';
-      const safeStart =
-        typeof params?.startTimeMs === 'number' && Number.isFinite(params.startTimeMs)
-          ? Math.max(0, Math.floor(params.startTimeMs))
-          : undefined;
-      const safeEnd =
-        typeof params?.endTimeMs === 'number' && Number.isFinite(params.endTimeMs)
-          ? Math.max(0, Math.floor(params.endTimeMs))
-          : undefined;
-      const safeStep =
-        typeof params?.priceStep === 'number' && Number.isFinite(params.priceStep) && params.priceStep >= 0
-          ? params.priceStep
-          : 0;
-      const safeLimit =
-        typeof params?.limit === 'number' && Number.isFinite(params.limit)
-          ? Math.max(1, Math.min(2000, Math.floor(params.limit)))
-          : 600;
-      return await supervisor.getHeatmap({
-        instrumentId: safeInstrumentId,
-        symbol: safeSymbol,
-        startTimeMs: safeStart,
-        endTimeMs: safeEnd,
-        priceStep: safeStep,
-        limit: safeLimit,
-      });
-    },
-  );
-
-  handleSecure(
     'timesales:get',
     async (
       _event,
@@ -741,9 +818,9 @@ export function registerIpcHandlers(
         spot_price?: number;
       },
     ) => {
-      const safeUnderlying = (params?.underlying || 'BTC').replace(/[^A-Za-z0-9 &_-]/g, '').slice(0, 24);
+      const safeUnderlying = (params?.underlying || 'BTC').replace(/[^A-Za-z0-9 &:_-]/g, '').slice(0, 36);
       const safeProvider = (params?.provider || 'BINANCE').replace(/[^A-Za-z0-9_]/g, '').slice(0, 24);
-      const safeExpiry = params?.expiry ? params.expiry.replace(/[^A-Za-z0-9-]/g, '').slice(0, 24) : undefined;
+      const safeExpiry = params?.expiry ? params.expiry.replace(/[^A-Za-z0-9 -]/g, '').slice(0, 24) : undefined;
       const spot = params?.spotPrice ?? params?.spot_price;
       return await supervisor.getOptionChain({
         underlying: safeUnderlying,
@@ -1378,4 +1455,185 @@ export function registerIpcHandlers(
       },
     });
   });
+
+  handleSecure('storage:telemetry', async () => {
+    const engine = supervisor.getStorageEngine();
+    if (!engine) return null;
+    return await engine.getTelemetry();
+  });
+
+  handleSecure(
+    'storage:large-orders',
+    async (
+      _event,
+      filter?: {
+        instrumentId?: string;
+        limit?: number;
+        startTimeMs?: number;
+        endTimeMs?: number;
+        side?: 'BUY' | 'SELL';
+        minNotionalValue?: number;
+      },
+    ) => {
+      return await supervisor.getLargeOrders(filter);
+    },
+  );
+
+  handleSecure(
+    'storage:archive-parquet',
+    async (_event, options?: { pruneBeforeMs?: number }) => {
+      const engine = supervisor.getStorageEngine();
+      if (!engine) return { exportedFiles: [], prunedRows: 0 };
+      return await engine.archiveToParquet(options);
+    },
+  );
+
+  handleSecure(
+    'storage:ingest-candles',
+    async (_event, candles: Array<Record<string, unknown>>) => {
+      if (!Array.isArray(candles)) return { ingested: 0 };
+      const clean = candles.slice(0, 5000).map((c) => ({
+        instrumentId: String(c.instrumentId ?? c.symbol ?? '').toUpperCase(),
+        symbol: String(c.symbol ?? c.instrumentId ?? '').toUpperCase(),
+        provider: String(c.provider ?? 'LOCAL'),
+        productType: String(c.productType ?? 'SPOT'),
+        timeframe: String(c.timeframe ?? '1m'),
+        openTimeMs: Number(c.openTimeMs ?? 0),
+        open: Number(c.open ?? 0),
+        high: Number(c.high ?? 0),
+        low: Number(c.low ?? 0),
+        close: Number(c.close ?? 0),
+        volume: Number(c.volume ?? 0),
+        isComplete: Boolean(c.isComplete ?? true),
+        source: String(c.source ?? 'local'),
+        updatedAtMs: Number(c.updatedAtMs ?? Date.now()),
+      }));
+      supervisor.ingestMarketCandles(clean);
+      return { ingested: clean.length };
+    },
+  );
+
+  handleSecure(
+    'storage:ingest-timesales',
+    async (
+      _event,
+      params: { ticks: Array<Record<string, unknown>>; largeOrderThreshold?: number },
+    ) => {
+      const ticks = Array.isArray(params?.ticks) ? params.ticks.slice(0, 5000) : [];
+      const clean = ticks.map((t) => {
+        const price = Number(t.price ?? 0);
+        const qty = Number(t.qty ?? 0);
+        return {
+          tradeId: String(t.tradeId ?? `${Date.now()}-${Math.random()}`),
+          instrumentId: String(t.instrumentId ?? t.symbol ?? '').toUpperCase(),
+          symbol: String(t.symbol ?? t.instrumentId ?? '').toUpperCase(),
+          provider: String(t.provider ?? 'LOCAL'),
+          timestampMs: Number(t.timestampMs ?? Date.now()),
+          price,
+          qty,
+          quoteValue: Number(t.quoteValue ?? price * qty),
+          side: (t.side === 'SELL' ? 'SELL' : 'BUY') as 'BUY' | 'SELL',
+          isBuyerMaker: Boolean(t.isBuyerMaker),
+        };
+      });
+      supervisor.ingestMarketTimeSales(clean, params?.largeOrderThreshold);
+      return { ingested: clean.length };
+    },
+  );
+
+  // =========================================================================
+  // Isolated Trading Execution Broker IPC (100% separate from Chart Data APIs)
+  // =========================================================================
+  const parseTradingBroker = (raw: unknown): TradingBrokerId => {
+    const up = String(raw || '').toUpperCase();
+    if (up === 'FYERS' || up === 'COINDCX' || up === 'EXNESS') return up;
+    throw new Error(`Unsupported trading broker: ${String(raw)}`);
+  };
+
+  handleSecure('trading-broker:list-accounts', async () => {
+    return getTradingBrokerManager().listAccounts();
+  });
+
+  handleSecure(
+    'trading-broker:save-credentials',
+    async (_event, params: { broker: string; payload: Record<string, unknown> }) => {
+      const broker = parseTradingBroker(params?.broker);
+      return getTradingBrokerManager().saveCredentials(broker, params?.payload || {});
+    },
+  );
+
+  handleSecure(
+    'trading-broker:start-oauth-login',
+    async (
+      _event,
+      params: {
+        broker: string;
+        appId?: string;
+        appSecret?: string;
+        redirectUri?: string;
+        partnerLoginUrl?: string;
+      },
+    ) => {
+      const broker = parseTradingBroker(params?.broker);
+      return getTradingBrokerManager().startOAuthLogin(broker, {
+        ...(params?.appId !== undefined ? { appId: params.appId } : {}),
+        ...(params?.appSecret !== undefined ? { appSecret: params.appSecret } : {}),
+        ...(params?.redirectUri !== undefined ? { redirectUri: params.redirectUri } : {}),
+        ...(params?.partnerLoginUrl !== undefined ? { partnerLoginUrl: params.partnerLoginUrl } : {}),
+      });
+    },
+  );
+
+  handleSecure('trading-broker:verify-connection', async (_event, params: { broker: string }) => {
+    const broker = parseTradingBroker(params?.broker);
+    return getTradingBrokerManager().verifyConnection(broker);
+  });
+
+  handleSecure(
+    'trading-broker:disconnect-account',
+    async (_event, params: { broker: string; wipeSecrets?: boolean }) => {
+      const broker = parseTradingBroker(params?.broker);
+      return getTradingBrokerManager().disconnectAccount(broker, Boolean(params?.wipeSecrets));
+    },
+  );
+
+  handleSecure(
+    'trading-broker:place-order',
+    async (
+      _event,
+      params: {
+        broker: string;
+        symbol: string;
+        instrumentId?: string;
+        side: 'BUY' | 'SELL';
+        orderType: 'MARKET' | 'LIMIT' | 'STOP';
+        qty: number;
+        price?: number;
+        stopLoss?: number | null;
+        takeProfit?: number | null;
+      },
+    ) => {
+      const broker = parseTradingBroker(params?.broker);
+      return getTradingBrokerManager().placeOrder({
+        broker,
+        symbol: String(params?.symbol || ''),
+        instrumentId: params?.instrumentId ? String(params.instrumentId) : undefined,
+        side: params?.side === 'SELL' ? 'SELL' : 'BUY',
+        orderType:
+          params?.orderType === 'LIMIT' || params?.orderType === 'STOP' ? params.orderType : 'MARKET',
+        qty: Number(params?.qty || 0),
+        price: typeof params?.price === 'number' ? params.price : undefined,
+        stopLoss: typeof params?.stopLoss === 'number' ? params.stopLoss : null,
+        takeProfit: typeof params?.takeProfit === 'number' ? params.takeProfit : null,
+      });
+    },
+  );
+
+  handleSecure(
+    'trading-broker:cancel-order',
+    async (_event, params: { broker: string; brokerOrderId: string }) => {
+      const broker = parseTradingBroker(params?.broker);
+      return getTradingBrokerManager().cancelOrder(broker, String(params?.brokerOrderId || ''));
+    },
+  );
 }

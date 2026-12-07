@@ -1,0 +1,114 @@
+import type { CanonicalCandle } from '../types/market';
+
+/**
+ * Returns true when a candle source represents a quote-only or locally tick/trade-formed live bar
+ * that lacks authoritative interval Open before stream subscription started.
+ *
+ * Native exchange kline streams (e.g., `BINANCE_SPOT_WS`), REST histories, and local historical
+ * aggregations carry authoritative interval OHLCV and return false.
+ */
+export function isQuoteOrLiveCandleSource(source?: string | null): boolean {
+  const upper = (source || '').trim().toUpperCase();
+  if (!upper) return false;
+  if (upper.includes('LIVE_QUOTES') || upper.includes('LIVE_WS') || upper.includes('PARTIAL_RECONNECT_GAP')) {
+    return true;
+  }
+  if (upper === 'FYERS_WS' || upper.startsWith('FYERS_WS_')) {
+    return true;
+  }
+  if (upper.endsWith('_LIVE') || upper.includes('_LIVE_')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Deterministically merges an incoming candle update with an existing candle for the same bucket.
+ *
+ * Guarantees:
+ * - Completed historical candles are never downgraded or overwritten by incomplete/quote-only updates.
+ * - Established historical `open`, `high`, and `low` are preserved when live quote updates arrive.
+ * - Authoritative historical REST/aggregated bars arriving after a quote-only bar restore true session open & range.
+ */
+export function mergeCandlePreservingRange(
+  prev: CanonicalCandle | undefined | null,
+  incoming: CanonicalCandle,
+): CanonicalCandle {
+  if (!prev) {
+    return incoming;
+  }
+
+  // Never overwrite or downgrade a finalized candle with an incomplete update.
+  if (prev.isComplete && !incoming.isComplete) {
+    return prev;
+  }
+
+  // Legacy protection: do not overwrite complete full-volume candle with degraded partial volume.
+  if (prev.isComplete && !prev.hasIncompleteVolume && incoming.hasIncompleteVolume) {
+    return prev;
+  }
+
+  const prevIsLive = isQuoteOrLiveCandleSource(prev.source);
+  const incIsLive = isQuoteOrLiveCandleSource(incoming.source);
+
+  if (!prevIsLive && (incIsLive || !incoming.isComplete)) {
+    const mergedVol =
+      incoming.volume && incoming.volume > 0 ? incoming.volume : prev.volume;
+    return {
+      ...prev,
+      ...incoming,
+      open: prev.open,
+      high: Math.max(prev.high, incoming.high),
+      low: Math.min(prev.low, incoming.low),
+      close: incoming.close,
+      volume: mergedVol,
+      buyVolume:
+        typeof incoming.buyVolume === 'number' && incoming.buyVolume > 0
+          ? incoming.buyVolume
+          : prev.buyVolume,
+      sellVolume:
+        typeof incoming.sellVolume === 'number' && incoming.sellVolume > 0
+          ? incoming.sellVolume
+          : prev.sellVolume,
+      tradeCount:
+        typeof incoming.tradeCount === 'number' && incoming.tradeCount > 0
+          ? incoming.tradeCount
+          : prev.tradeCount,
+      isComplete: prev.isComplete,
+      source: prev.source,
+    };
+  }
+
+  if (prevIsLive && !incIsLive) {
+    const mergedVol =
+      incoming.volume && incoming.volume > 0 ? incoming.volume : prev.volume;
+    return {
+      ...prev,
+      ...incoming,
+      open: incoming.open,
+      high: Math.max(prev.high, incoming.high),
+      low: Math.min(prev.low, incoming.low),
+      close: incoming.close,
+      volume: mergedVol,
+      isComplete: Boolean(prev.isComplete || incoming.isComplete),
+      source: incoming.source,
+    };
+  }
+
+  // Same-tier update (both live or both historical): keep established open and widen H/L.
+  const keepIncomingOpen = !incIsLive && Boolean(incoming.isComplete);
+  return {
+    ...prev,
+    ...incoming,
+    open: keepIncomingOpen ? incoming.open : prev.open,
+    high: Math.max(prev.high, incoming.high),
+    low: Math.min(prev.low, incoming.low),
+    close: incoming.close,
+    volume: Math.max(prev.volume || 0, incoming.volume || 0),
+    buyVolume: Math.max(prev.buyVolume || 0, incoming.buyVolume || 0) || prev.buyVolume || incoming.buyVolume,
+    sellVolume: Math.max(prev.sellVolume || 0, incoming.sellVolume || 0) || prev.sellVolume || incoming.sellVolume,
+    tradeCount: Math.max(prev.tradeCount || 0, incoming.tradeCount || 0) || prev.tradeCount || incoming.tradeCount,
+    isComplete: Boolean(prev.isComplete || incoming.isComplete),
+    source: incoming.source || prev.source,
+  };
+}

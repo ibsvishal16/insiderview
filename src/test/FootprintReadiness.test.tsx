@@ -17,7 +17,7 @@ describe('Phase 5.1 + 6.1 — Footprint Frontend Contracts & Chart Readiness', (
 
     const client = new BackendCommunicationClient();
     const emptyNoBridge = await client.fetchFootprintClusters({
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1m',
     });
@@ -43,9 +43,9 @@ describe('Phase 5.1 + 6.1 — Footprint Frontend Contracts & Chart Readiness', (
 
   it('calls Electron IPC footprint handlers and projects clusters onto chart Y coordinates cleanly', async () => {
     const sampleCandle: FootprintCandle = {
-      instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+      instrumentId: 'BINANCE:FUTURES:BTCUSDT',
       symbol: 'BTCUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'FUTURES',
       timeframe: '1m',
       candleOpenMs: 1794400200000,
@@ -59,7 +59,7 @@ describe('Phase 5.1 + 6.1 — Footprint Frontend Contracts & Chart Readiness', (
       totalVolume: 4.5,
       tradeCount: 5,
       unclassifiedTradeCount: 0,
-      provenance: 'COINDCX_FUTURES_LIVE_WS',
+      provenance: 'BINANCE_FUTURES_LIVE_WS',
       aggressorClassification: 'EXCHANGE_MAKER_FLAG',
       completenessStatus: 'PARTIAL_LIVE_SESSION',
       isComplete: false,
@@ -92,7 +92,7 @@ describe('Phase 5.1 + 6.1 — Footprint Frontend Contracts & Chart Readiness', (
     const getMock = vi.fn().mockResolvedValue({
       instrumentId: sampleCandle.instrumentId,
       symbol: 'BTCUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'FUTURES',
       timeframe: '1m',
       tickSize: 0.1,
@@ -101,7 +101,7 @@ describe('Phase 5.1 + 6.1 — Footprint Frontend Contracts & Chart Readiness', (
       hasData: true,
       historicalFootprintAvailable: false,
       aggressorMethod: 'EXCHANGE_MAKER_FLAG',
-      provenance: 'COINDCX_FUTURES_LIVE_WS',
+      provenance: 'BINANCE_FUTURES_LIVE_WS',
       limitation: 'No 10-day historical tick replay.',
       availability: {
         instrumentId: sampleCandle.instrumentId,
@@ -122,12 +122,12 @@ describe('Phase 5.1 + 6.1 — Footprint Frontend Contracts & Chart Readiness', (
     const latestMock = vi.fn().mockResolvedValue({
       instrumentId: sampleCandle.instrumentId,
       symbol: 'BTCUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'FUTURES',
       timeframe: '1m',
       available: true,
       candle: sampleCandle,
-      provenance: 'COINDCX_FUTURES_LIVE_WS',
+      provenance: 'BINANCE_FUTURES_LIVE_WS',
       historicalFootprintAvailable: false,
       limitation: 'No 10-day historical tick replay.',
     });
@@ -157,17 +157,17 @@ describe('Phase 5.1 + 6.1 — Footprint Frontend Contracts & Chart Readiness', (
 
     const client = new BackendCommunicationClient();
     const fpResp = await client.fetchFootprintClusters({
-      instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+      instrumentId: 'BINANCE:FUTURES:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1m',
     });
     const latestResp = await client.fetchLatestFootprint({
-      instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+      instrumentId: 'BINANCE:FUTURES:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1m',
     });
     const availResp = await client.fetchFootprintAvailability({
-      instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+      instrumentId: 'BINANCE:FUTURES:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1m',
     });

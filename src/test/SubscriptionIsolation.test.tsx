@@ -27,9 +27,9 @@ describe('OPT-04: Subscription Isolation & Cross-Component Render Propagation', 
   };
 
   const mockOrderBook = {
-    instrumentId: 'COINDCX:SPOT:BTCUSDT',
+    instrumentId: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
-    provider: 'COINDCX',
+    provider: 'BINANCE',
     productType: 'SPOT',
     tickSize: 0.5,
     status: 'SYNCHRONIZED',
@@ -89,23 +89,23 @@ describe('OPT-04: Subscription Isolation & Cross-Component Render Propagation', 
 
     vi.spyOn(backendClient, 'fetchOrderBook').mockResolvedValue(mockOrderBook);
     vi.spyOn(backendClient, 'fetchCandles').mockResolvedValue({
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1h',
       candles: [mockCandle],
     } as any);
 
     useAppStore.setState({
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
       selectedSymbol: 'BTCUSDT',
       activeTimeframe: '15m',
       activeChartType: 'candlestick',
       instruments: [
         {
-          id: 'COINDCX:SPOT:BTCUSDT',
+          id: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           name: 'Bitcoin',
-          dataProvider: 'COINDCX',
+          dataProvider: 'BINANCE',
           productType: 'SPOT',
           baseCurrency: 'BTC',
           quoteCurrency: 'USDT',
@@ -179,7 +179,7 @@ describe('OPT-04: Subscription Isolation & Cross-Component Render Propagation', 
       <OhlcHeader
         symbol="BTCUSDT"
         displayName="Bitcoin"
-        provider="COINDCX"
+        provider="BINANCE"
         timeframe="15m"
         chartType="candlestick"
         pricePrecision={2}
@@ -246,7 +246,7 @@ describe('OPT-04: Subscription Isolation & Cross-Component Render Propagation', 
       <OhlcHeader
         symbol="BTCUSDT"
         displayName="Bitcoin"
-        provider="COINDCX"
+        provider="BINANCE"
         timeframe="15m"
         chartType="candlestick"
         pricePrecision={2}

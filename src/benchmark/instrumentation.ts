@@ -491,7 +491,7 @@ export class DeterministicMarketReplay {
   public generateTradesBatch(
     count: number,
     basePrice = 65000,
-    instrumentId = 'COINDCX:SPOT:BTCUSDT',
+    instrumentId = 'BINANCE:SPOT:BTCUSDT',
     startMs = 1795000000000,
   ): Array<{
     tradeId: string;

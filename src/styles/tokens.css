@@ -1,33 +1,33 @@
 :root {
-  /* Insiderview Aura 2.0 — Spatial Bento Obsidian + Electric Indigo/Mint */
-  --bg-canvas: #04060b;
-  --bg-panel: #0b0f18;
-  --bg-panel-elevated: #121826;
-  --bg-hover: #1a2235;
-  --bg-glass: rgba(13, 18, 30, 0.84);
-  --bg-glass-strong: rgba(11, 15, 25, 0.94);
+  /* Insiderview Matte Institutional Dark (TradingView-inspired Surface Hierarchy) */
+  --bg-canvas: #0d1017;
+  --bg-panel: #131722;
+  --bg-panel-elevated: #1e222d;
+  --bg-hover: #2a2e39;
+  --bg-glass: rgba(19, 23, 34, 0.86);
+  --bg-glass-strong: rgba(19, 23, 34, 0.94);
 
-  --border-subtle: rgba(148, 163, 184, 0.15);
-  --border-strong: rgba(148, 163, 184, 0.28);
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.14);
   --border-focus: #6366f1;
 
-  /* Signature Palette (Replaces generic flat blue with Indigo + Ice Cyan + Mint) */
+  /* Calibrated Matte Palette */
   --accent-primary: #6366f1;
-  --accent-primary-hover: #4f46e5;
-  --accent-primary-muted: rgba(99, 102, 241, 0.18);
-  --accent-aura: #22d3ee;
-  --accent-aura-muted: rgba(34, 211, 238, 0.14);
-  --color-bullish: #10b981;
-  --color-bullish-muted: rgba(16, 185, 129, 0.16);
-  --color-bearish: #f43f5e;
-  --color-bearish-muted: rgba(244, 63, 94, 0.16);
+  --accent-primary-hover: #5254d9;
+  --accent-primary-muted: rgba(99, 102, 241, 0.14);
+  --accent-aura: #38bdf8;
+  --accent-aura-muted: rgba(56, 189, 248, 0.12);
+  --color-bullish: #089981;
+  --color-bullish-muted: rgba(8, 153, 129, 0.15);
+  --color-bearish: #f23645;
+  --color-bearish-muted: rgba(242, 54, 69, 0.15);
   --color-warning: #f59e0b;
 
   /* Typography */
-  --text-primary: #e2e8f0;
-  --text-bright: #f8fafc;
-  --text-secondary: #94a3b8;
-  --text-muted: #7b869c;
+  --text-primary: #d1d4dc;
+  --text-bright: #f0f3fa;
+  --text-secondary: #8c92a4;
+  --text-muted: #687082;
 
   --font-ui: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
   --font-sans: var(--font-ui);
@@ -35,33 +35,33 @@
   --font-numeric: var(--font-ui);
   --font-weight-ui: 400;
 
-  /* Spatial Bento Geometry */
-  --radius-sm: 8px;
-  --radius-md: 11px;
-  --radius-lg: 15px;
+  /* Clean Surface Geometry */
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 9px;
   --radius-pill: 9999px;
-  --bento-gap: 3px;
-  --shadow-aura: 0 14px 36px rgba(2, 6, 23, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --shadow-hud: 0 10px 28px rgba(2, 6, 23, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --bento-gap: 0px;
+  --shadow-aura: 0 12px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --shadow-hud: 0 8px 22px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.04);
 
   /* Layout Dimensions */
   --titlebar-height: 34px;
   --top-toolbar-height: 42px;
   --left-toolbar-width: 50px;
-  --right-rail-width: 66px;
+  --right-rail-width: 46px;
   --right-watchlist-width: 290px;
   --statusbar-height: 24px;
 }
 
 .app-shell[data-theme='midnight'] {
-  --bg-canvas: #020307;
-  --bg-panel: #080c15;
-  --bg-panel-elevated: #0f1627;
-  --bg-hover: #17213b;
-  --bg-glass: rgba(8, 12, 22, 0.88);
-  --bg-glass-strong: rgba(7, 10, 19, 0.96);
-  --border-subtle: rgba(129, 140, 248, 0.16);
-  --border-strong: rgba(129, 140, 248, 0.30);
+  --bg-canvas: #07090e;
+  --bg-panel: #0e1118;
+  --bg-panel-elevated: #171b26;
+  --bg-hover: #212635;
+  --bg-glass: rgba(14, 17, 24, 0.88);
+  --bg-glass-strong: rgba(14, 17, 24, 0.96);
+  --border-subtle: rgba(255, 255, 255, 0.065);
+  --border-strong: rgba(255, 255, 255, 0.13);
 }
 
 .app-shell[data-theme='light'] {

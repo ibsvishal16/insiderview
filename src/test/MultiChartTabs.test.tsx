@@ -11,14 +11,14 @@ describe('TitleBar Multi-Tab Chart Workspace', () => {
           {
             id: 'tab-1',
             title: 'BTCUSDT · 1h',
-            instrumentId: 'COINDCX:SPOT:BTCUSDT',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
             symbol: 'BTCUSDT',
             timeframe: '1h',
             chartType: 'candlestick',
           },
         ],
         activeTabId: 'tab-1',
-        selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
         selectedSymbol: 'BTCUSDT',
         activeTimeframe: '1h',
         activeChartType: 'candlestick',
@@ -115,7 +115,7 @@ describe('TitleBar Multi-Tab Chart Workspace', () => {
     render(<TitleBar />);
 
     act(() => {
-      useAppStore.getState().openOptionChainTab('ETH', 'COINDCX');
+      useAppStore.getState().openOptionChainTab('ETH', 'DERIBIT');
     });
 
     const state = useAppStore.getState();
@@ -332,7 +332,7 @@ describe('TitleBar Multi-Tab Chart Workspace', () => {
       tab: {
         id: 'tab-foreign-1',
         symbol: 'SOLUSDT',
-        instrumentId: 'COINDCX:SPOT:SOLUSDT',
+        instrumentId: 'BINANCE:SPOT:SOLUSDT',
         timeframe: '15m',
         chartType: 'candlestick',
         title: 'SOLUSDT · 15m',

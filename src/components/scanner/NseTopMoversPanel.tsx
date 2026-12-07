@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownRight, ArrowUpRight, Crosshair, RefreshCw, TrendingDown, TrendingUp } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
 import type { NseMoverRow, NseTopMoversResponse } from '../../types/market';
 import type { StrikePickerBias } from './smart-strike-engine';
+import { openNseSpotChart } from './nse-chart-helper';
 
 type NseUniverseId = 'NIFTY' | 'FOSec' | 'BANKNIFTY' | 'NIFTYNEXT50';
 
@@ -20,23 +21,31 @@ export interface NseTopMoversPanelProps {
 
 function formatInr(val: number): string {
   if (!Number.isFinite(val) || val <= 0) return '--';
-  return `₹${val.toLocaleString('en-US', {
+  return `₹${val.toLocaleString('en-IN', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
 }
 
-export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = ({ onPickStrikesForSymbol }) => {
+export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = React.memo(({ onPickStrikesForSymbol }) => {
   const appTheme = useAppStore((s) => s.appTheme);
-  const instruments = useAppStore((s) => s.instruments);
-  const addChartTab = useAppStore((s) => s.addChartTab);
-  const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const universe = useAppStore((s) => s.scannerPreferences.nseMovers.universe);
   const updateScannerPreferences = useAppStore((s) => s.updateScannerPreferences);
   const isDark = appTheme !== 'light';
 
   const [data, setData] = useState<NseTopMoversResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const colors = useMemo(
     () => ({
@@ -51,49 +60,44 @@ export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = ({ onPickStri
     [isDark],
   );
 
-  const loadMovers = useCallback(async (targetUniverse: NseUniverseId) => {
-    setIsLoading(true);
+  const loadMovers = useCallback(async (targetUniverse: NseUniverseId, isBackground = false) => {
+    if (isBackground && inFlightRef.current) return;
+    const reqId = ++reqIdRef.current;
+    inFlightRef.current = true;
+    if (!isBackground) setIsLoading(true);
+    setFetchError(null);
     try {
       const resp = await backendClient.fetchNseTopMovers({
         universe: targetUniverse,
         limit: 10,
       });
+      if (!isMountedRef.current || reqId !== reqIdRef.current) return;
       setData(resp);
+    } catch (err) {
+      if (!isMountedRef.current || reqId !== reqIdRef.current) return;
+      setFetchError(err instanceof Error ? err.message : 'Unable to load NSE movers.');
     } finally {
-      setIsLoading(false);
+      if (reqId === reqIdRef.current) {
+        inFlightRef.current = false;
+        if (isMountedRef.current && !isBackground) {
+          setIsLoading(false);
+        }
+      }
     }
   }, []);
 
   useEffect(() => {
-    void loadMovers(universe);
+    void loadMovers(universe, false);
     const timer = window.setInterval(() => {
-      void loadMovers(universe);
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void loadMovers(universe, true);
     }, 30_000);
     return () => window.clearInterval(timer);
   }, [universe, loadMovers]);
 
-  const handleOpenStockChart = (row: NseMoverRow) => {
-    const clean = row.symbol.trim().toUpperCase();
-    const matched = instruments.find((i) => {
-      const prov = (i.dataProvider || '').toUpperCase();
-      return (
-        (prov === 'FYERS' || prov === 'NSE') &&
-        (i.symbol.toUpperCase() === clean ||
-          i.baseCurrency?.toUpperCase() === clean ||
-          i.id.toUpperCase() === `FYERS:EQUITY:${clean}`)
-      );
-    });
-    const instId = matched?.id || `FYERS:EQUITY:${clean}`;
-    addChartTab({
-      symbol: matched?.symbol || clean,
-      instrumentId: instId,
-      title: `${clean} · 5m`,
-      timeframe: '5m',
-      chartType: 'candlestick',
-      exchange: 'FYERS',
-    });
-    setActiveWorkspace('chart');
-  };
+  const handleOpenStockChart = useCallback((row: NseMoverRow) => {
+    openNseSpotChart(row.symbol, { timeframe: '5m' });
+  }, []);
 
   const renderMoverTable = (
     title: string,
@@ -170,7 +174,14 @@ export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = ({ onPickStri
             {isLoading ? 'Loading NSE movers...' : 'No rows available right now.'}
           </div>
         ) : (
-          rows.map((row, idx) => (
+          rows.map((row, idx) => {
+            const perChg = Number.isFinite(row.perChange) ? row.perChange : null;
+            const chgAbs = Number.isFinite(row.changeAbs) ? row.changeAbs : null;
+            const rowUp = (perChg ?? chgAbs ?? (isGain ? 1 : -1)) >= 0;
+            const rowAccent = rowUp ? '#089981' : '#F23645';
+            const highVal = Number.isFinite(row.highPrice) && row.highPrice > 0 ? row.highPrice.toFixed(1) : '--';
+            const lowVal = Number.isFinite(row.lowPrice) && row.lowPrice > 0 ? row.lowPrice.toFixed(1) : '--';
+            return (
             <div
               key={`${kind}-${row.symbol}`}
               data-testid={`nse-${kind}-row-${row.symbol}`}
@@ -205,9 +216,8 @@ export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = ({ onPickStri
 
               <div style={{ display: 'flex', flexDirection: 'column' }}>
                 <strong style={{ color: colors.text }}>{formatInr(row.ltp)}</strong>
-                <span style={{ fontSize: 10, color: accent }}>
-                  {row.changeAbs >= 0 ? '+' : ''}
-                  {row.changeAbs.toFixed(2)}
+                <span style={{ fontSize: 10, color: rowAccent }}>
+                  {chgAbs !== null ? `${chgAbs >= 0 ? '+' : ''}${chgAbs.toFixed(2)}` : '--'}
                 </span>
               </div>
 
@@ -221,19 +231,18 @@ export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = ({ onPickStri
                     borderRadius: 4,
                     fontSize: 11,
                     fontWeight: 700,
-                    background: isGain ? 'rgba(8, 153, 129, 0.14)' : 'rgba(242, 54, 69, 0.14)',
-                    color: accent,
+                    background: rowUp ? 'rgba(8, 153, 129, 0.14)' : 'rgba(242, 54, 69, 0.14)',
+                    color: rowAccent,
                   }}
                 >
-                  {isGain ? <ArrowUpRight size={11} /> : <ArrowDownRight size={11} />}
-                  {row.perChange >= 0 ? '+' : ''}
-                  {row.perChange.toFixed(2)}%
+                  {rowUp ? <ArrowUpRight size={11} /> : <ArrowDownRight size={11} />}
+                  {perChg !== null ? `${perChg >= 0 ? '+' : ''}${perChg.toFixed(2)}%` : '--'}
                 </span>
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', fontSize: 10.5, color: colors.subText }}>
-                <span>H: {row.highPrice.toFixed(1)}</span>
-                <span>L: {row.lowPrice.toFixed(1)}</span>
+                <span>H: {highVal}</span>
+                <span>L: {lowVal}</span>
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 5 }}>
@@ -241,9 +250,9 @@ export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = ({ onPickStri
                   <button
                     type="button"
                     data-testid={`nse-${kind}-strikes-${row.symbol}`}
-                    title={`Pick ${isGain ? 'Bullish CE' : 'Bearish PE'} strikes for ${row.symbol}`}
+                    title={`Pick ${rowUp ? 'Bullish CE' : 'Bearish PE'} strikes for ${row.symbol}`}
                     onClick={() =>
-                      onPickStrikesForSymbol(row.symbol, isGain ? 'BULLISH_BUY' : 'BEARISH_BUY')
+                      onPickStrikesForSymbol(row.symbol, rowUp ? 'BULLISH_BUY' : 'BEARISH_BUY')
                     }
                     style={{
                       display: 'inline-flex',
@@ -282,7 +291,8 @@ export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = ({ onPickStri
                 </button>
               </div>
             </div>
-          ))
+            );
+          })
         )}
       </section>
     );
@@ -387,7 +397,7 @@ export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = ({ onPickStri
             gap: 12,
           }}
         >
-        {data?.error && (
+        {(fetchError || data?.error) && (
           <div
             data-testid="nse-movers-error"
             style={{
@@ -399,7 +409,7 @@ export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = ({ onPickStri
               fontSize: 12,
             }}
           >
-            {data.error}
+            {fetchError || data?.error}
           </div>
         )}
 
@@ -418,4 +428,4 @@ export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = ({ onPickStri
       </div>
     </div>
   );
-};
+});

@@ -54,7 +54,7 @@ describe('Timeframe and Chart Type Audit & Smooth Switching', () => {
     });
   });
 
-  it('all 11 chart types execute pipeline cleanly without exceptions', () => {
+  it('all 10 chart types execute pipeline cleanly without exceptions', () => {
     const candles = generateMockCandles(50);
     const chartTypes: ChartType[] = [
       'candlestick',
@@ -67,7 +67,6 @@ describe('Timeframe and Chart Type Audit & Smooth Switching', () => {
       'heikin-ashi',
       'renko',
       'footprint',
-      'footprint-inner',
     ];
 
     for (const ct of chartTypes) {

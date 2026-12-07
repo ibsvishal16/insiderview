@@ -35,9 +35,9 @@ function generateMockCandles(count: number, baseMs = 1_700_000_000_000, stepMs =
     const close = open + 5.0;
     price = close;
     candles.push({
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'SPOT',
       timeframe: '1m',
       openTimeMs: t,

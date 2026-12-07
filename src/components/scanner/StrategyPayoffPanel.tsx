@@ -4,6 +4,7 @@ import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
 import type {
   OptionChainSnapshot,
+  OptionStrikeRow,
   SavedPayoffStrategy,
   StrategyPayoffTemplateId,
 } from '../../types/market';
@@ -12,7 +13,7 @@ import {
   buildStrategyTemplateLegs,
   type StrategyLeg,
 } from './payoff-engine';
-import { defaultLotSizeForUnderlying } from './smart-strike-engine';
+import { resolveOptionLotMeta } from '../../services/trading/ExchangeSpecEngine';
 
 type MarketType = 'NSE' | 'CRYPTO';
 
@@ -36,7 +37,7 @@ function normalizeUnderlying(raw: string, market: MarketType): string {
     .trim()
     .toUpperCase()
     .replace(/^NSE:/, '')
-    .replace(/^FYERS:(INDEX|EQUITY):/, '')
+    .replace(/^FYERS:(?:INDEX|STOCK|EQUITY):/, '')
     .replace(/-EQ$|-INDEX$/, '')
     .replace(/[^A-Z0-9&-]/g, '');
   if (!clean) return market === 'NSE' ? 'NIFTY' : 'BTC';
@@ -46,8 +47,8 @@ function normalizeUnderlying(raw: string, market: MarketType): string {
     if (clean === 'SOLUSDT' || clean === 'SOLUSD') return 'SOL';
     return clean;
   }
-  if (clean === 'NIFTY50' || clean === 'NIFTY 50') return 'NIFTY';
-  if (clean === 'NIFTYBANK' || clean === 'NIFTY BANK') return 'BANKNIFTY';
+  if (clean === 'NIFTY50') return 'NIFTY';
+  if (clean === 'NIFTYBANK') return 'BANKNIFTY';
   return clean;
 }
 
@@ -104,14 +105,30 @@ export const StrategyPayoffPanel: React.FC = () => {
 
   const currency = market === 'NSE' ? '₹' : '$';
   const lotSize = useMemo(() => {
-    if (chain?.contractMultiplier && chain.contractMultiplier > 0) {
+    const isNse = market === 'NSE';
+    if (chain?.contractMultiplier && chain.contractMultiplier > (isNse ? 1 : 0)) {
       return chain.contractMultiplier;
     }
-    return market === 'NSE' ? defaultLotSizeForUnderlying(underlying) : 1;
+    return isNse
+      ? resolveOptionLotMeta({ underlying, provider: 'NSE' }).lotSize
+      : chain?.contractMultiplier && chain.contractMultiplier > 0
+        ? chain.contractMultiplier
+        : 1;
   }, [chain?.contractMultiplier, market, underlying]);
+
+  const loadReqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const loadChain = useCallback(
     async (targetMarket: MarketType, targetUnderlying: string, expiryOverride?: string) => {
+      const reqId = ++loadReqIdRef.current;
       const provider = targetMarket === 'NSE' ? 'NSE' : 'DERIBIT';
       setIsLoading(true);
       setErrorMsg(null);
@@ -121,6 +138,7 @@ export const StrategyPayoffPanel: React.FC = () => {
           provider,
           ...(expiryOverride ? { expiry: expiryOverride } : {}),
         });
+        if (!isMountedRef.current || reqId !== loadReqIdRef.current) return;
         setChain(snap);
         const latestPrefs = useAppStore.getState().scannerPreferences.strategyPayoff;
         if (
@@ -147,9 +165,12 @@ export const StrategyPayoffPanel: React.FC = () => {
           setErrorMsg(snap.statusReason);
         }
       } catch (err) {
+        if (!isMountedRef.current || reqId !== loadReqIdRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : 'Unable to load option chain.');
       } finally {
-        setIsLoading(false);
+        if (isMountedRef.current && reqId === loadReqIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [updateScannerPreferences],
@@ -163,19 +184,32 @@ export const StrategyPayoffPanel: React.FC = () => {
     void loadChain(market, underlying, selectedExpiryRef.current || undefined);
   }, [market, underlying, loadChain]);
 
-  const dteDays = useMemo(() => Math.max(1, chain?.dte && chain.dte > 0 ? chain.dte : 7), [chain?.dte]);
+  const dteDays = useMemo(() => {
+    if (typeof chain?.dte === 'number' && Number.isFinite(chain.dte) && chain.dte >= 0) {
+      return chain.dte;
+    }
+    return 7;
+  }, [chain?.dte]);
 
   const availableStrikes = useMemo(() => {
     if (!chain?.strikes) return [];
     return [...chain.strikes].sort((a, b) => a.strike - b.strike);
   }, [chain?.strikes]);
 
+  const strikeMap = useMemo(() => {
+    const map = new Map<number, OptionStrikeRow>();
+    for (const row of availableStrikes) {
+      map.set(row.strike, row);
+    }
+    return map;
+  }, [availableStrikes]);
+
   const lookupContractQuote = useCallback(
     (strike: number, side: 'CALL' | 'PUT') => {
-      const row = availableStrikes.find((r) => r.strike === strike);
+      const row = strikeMap.get(strike);
       return (side === 'CALL' ? row?.call : row?.put) ?? null;
     },
-    [availableStrikes],
+    [strikeMap],
   );
 
   const persistCustomLegs = useCallback(
@@ -198,12 +232,17 @@ export const StrategyPayoffPanel: React.FC = () => {
     if (nextMarket === market) return;
     const defaultUnd = nextMarket === 'NSE' ? 'NIFTY' : 'BTC';
     selectedExpiryRef.current = '';
+    setChain(null);
+    setLegs([]);
+    legsRef.current = [];
+    setHoverIdx(null);
     setSearchInput(defaultUnd);
     updateScannerPreferences({
       strategyPayoff: {
         market: nextMarket,
         underlying: defaultUnd,
         selectedExpiry: '',
+        ...(templateRef.current === 'CUSTOM' ? { template: 'IRON_CONDOR' as StrategyPayoffTemplateId } : {}),
         customLegs: [],
       },
     });
@@ -217,10 +256,15 @@ export const StrategyPayoffPanel: React.FC = () => {
       void loadChain(market, norm, selectedExpiry || undefined);
     } else {
       selectedExpiryRef.current = '';
+      setChain(null);
+      setLegs([]);
+      legsRef.current = [];
+      setHoverIdx(null);
       updateScannerPreferences({
         strategyPayoff: {
           underlying: norm,
           selectedExpiry: '',
+          ...(templateRef.current === 'CUSTOM' ? { template: 'IRON_CONDOR' as StrategyPayoffTemplateId } : {}),
           customLegs: [],
         },
       });
@@ -336,6 +380,7 @@ export const StrategyPayoffPanel: React.FC = () => {
     setHoverIdx(null);
     if (strat.market !== market || strat.underlying !== underlying) {
       selectedExpiryRef.current = '';
+      setChain(null);
       setSearchInput(strat.underlying);
       updateScannerPreferences({
         strategyPayoff: {
@@ -374,6 +419,7 @@ export const StrategyPayoffPanel: React.FC = () => {
         dteDays,
         Math.min(dteDays, daysForward),
         market === 'NSE' ? 16 : 50,
+        market === 'NSE' ? 0.065 : 0.0,
       ),
     [legs, spotPrice, lotSize, dteDays, daysForward, market],
   );
@@ -477,20 +523,33 @@ export const StrategyPayoffPanel: React.FC = () => {
     };
   }, [analysis, spotPrice]);
 
-  const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    const pts = analysis.points;
-    if (pts.length === 0) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (!rect.width) return;
-    const svgX = ((e.clientX - rect.left) / rect.width) * svgGeom.W;
-    const rel = (svgX - svgGeom.padL) / svgGeom.plotW;
-    if (rel < -0.02 || rel > 1.02) {
-      setHoverIdx(null);
-      return;
-    }
-    const clamped = Math.max(0, Math.min(1, rel));
-    setHoverIdx(Math.round(clamped * (pts.length - 1)));
-  };
+  const handleSvgMouseMove = useCallback(
+    (e: React.MouseEvent<SVGSVGElement>) => {
+      const pts = analysis.points;
+      if (pts.length === 0) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((e.clientX - rect.left) / rect.width) * svgGeom.W;
+      const rel = (svgX - svgGeom.padL) / svgGeom.plotW;
+      if (rel < -0.02 || rel > 1.02) {
+        setHoverIdx((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const clamped = Math.max(0, Math.min(1, rel));
+      const targetSpot = analysis.minSpot + clamped * (analysis.maxSpot - analysis.minSpot);
+      let nextIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < pts.length; i++) {
+        const d = Math.abs(pts[i].spot - targetSpot);
+        if (d < bestDist) {
+          bestDist = d;
+          nextIdx = i;
+        }
+      }
+      setHoverIdx((prev) => (prev === nextIdx ? prev : nextIdx));
+    },
+    [analysis.points, analysis.minSpot, analysis.maxSpot, svgGeom.W, svgGeom.padL, svgGeom.plotW],
+  );
 
   const hoveredPoint = hoverIdx !== null ? analysis.points[hoverIdx] ?? null : null;
   const presets = market === 'NSE' ? NSE_PRESETS : CRYPTO_PRESETS;
@@ -991,7 +1050,7 @@ export const StrategyPayoffPanel: React.FC = () => {
                 PROB OF PROFIT (POP)
               </div>
               <div style={{ fontSize: 17, fontWeight: 700, color: '#2962FF' }}>
-                {analysis.popPct.toFixed(1)}%
+                {Number.isFinite(analysis.popPct) ? `${analysis.popPct.toFixed(1)}%` : '--'}
               </div>
               <div style={{ fontSize: 10, color: colors.subText }}>
                 BE:{' '}
@@ -1023,7 +1082,8 @@ export const StrategyPayoffPanel: React.FC = () => {
                 Θ {formatMoney(analysis.netThetaPerDay, currency, true)} / day
               </div>
               <div style={{ fontSize: 10, color: colors.subText }}>
-                Δ {analysis.netDelta.toFixed(1)} · V {analysis.netVega.toFixed(1)}
+                Δ {Number.isFinite(analysis.netDelta) ? analysis.netDelta.toFixed(1) : '--'} · V{' '}
+                {Number.isFinite(analysis.netVega) ? analysis.netVega.toFixed(1) : '--'}
               </div>
             </div>
           </div>
@@ -1073,7 +1133,7 @@ export const StrategyPayoffPanel: React.FC = () => {
                   data-testid="payoff-days-slider"
                   min={0}
                   max={dteDays}
-                  step={1}
+                  step={dteDays <= 2 ? 0.1 : 0.5}
                   value={Math.min(dteDays, daysForward)}
                   onChange={(e) => setDaysForward(Number(e.target.value))}
                   style={{ width: 130, cursor: 'pointer' }}
@@ -1251,7 +1311,9 @@ export const StrategyPayoffPanel: React.FC = () => {
                         fontSize={10}
                         fill={colors.subText}
                       >
-                        {Math.round(s).toLocaleString('en-US')}
+                        {s.toLocaleString('en-US', {
+                          maximumFractionDigits: analysis.maxSpot < 10 ? 4 : 0,
+                        })}
                       </text>
                     );
                   })}
@@ -1629,7 +1691,7 @@ export const StrategyPayoffPanel: React.FC = () => {
                           })()}
                         </td>
                         <td style={{ padding: '7px 8px', color: colors.subText }}>
-                          {leg.iv.toFixed(1)}%
+                          {Number.isFinite(leg.iv) ? `${leg.iv.toFixed(1)}%` : '--'}
                         </td>
                         <td style={{ padding: '7px 10px', textAlign: 'right' }}>
                           <button

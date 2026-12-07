@@ -214,7 +214,6 @@ export const ScannerLiveEventFeed: React.FC<ScannerLiveEventFeedProps> = ({
           >
             <option value="ALL">All Feeds</option>
             <option value="BINANCE">Binance</option>
-            <option value="COINDCX">CoinDCX</option>
             <option value="EXNESS">Exness</option>
           </select>
         </div>
@@ -284,7 +283,9 @@ export const ScannerLiveEventFeed: React.FC<ScannerLiveEventFeedProps> = ({
                   </div>
 
                   <span style={{ fontSize: '10px', color: '#848E9C' }}>
-                    {EVENT_TIME_FORMATTER.format(alert.timestampMs)}
+                    {typeof alert.timestampMs === 'number' && Number.isFinite(alert.timestampMs)
+                      ? EVENT_TIME_FORMATTER.format(alert.timestampMs)
+                      : '--'}
                   </span>
                 </div>
 
@@ -310,7 +311,7 @@ export const ScannerLiveEventFeed: React.FC<ScannerLiveEventFeedProps> = ({
                     borderRadius: '4px',
                   }}
                 >
-                  {alert.triggerPrice != null && (
+                  {typeof alert.triggerPrice === 'number' && Number.isFinite(alert.triggerPrice) && (
                     <span>
                       Price: <strong style={{ color: '#E1E3E6' }}>${alert.triggerPrice.toLocaleString()}</strong>
                     </span>
@@ -325,7 +326,7 @@ export const ScannerLiveEventFeed: React.FC<ScannerLiveEventFeedProps> = ({
                     </span>
                   )}
 
-                  {alert.quoteNotional != null && (
+                  {typeof alert.quoteNotional === 'number' && Number.isFinite(alert.quoteNotional) && (
                     <span>
                       Notional: <strong style={{ color: '#E1E3E6' }}>${Math.round(alert.quoteNotional).toLocaleString()}</strong>
                     </span>

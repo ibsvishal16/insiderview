@@ -167,14 +167,14 @@ describe('Phase P2 — Double-Click Candle Hit-Testing & Canvas Zoom Reset', () 
       close: 0.004218,
       volume: 1000000,
       isComplete: true,
-      source: 'COINDCX',
+      source: 'BINANCE',
       ingestedAt: '2026-11-10T00:00:00Z',
     };
 
     controller.setCandles([pepeCandle], {
       pricePrecision: 6,
       pipSize: 0.000001,
-      chartType: 'footprint-inner',
+      chartType: 'footprint',
     });
 
     expect(controller.getEffectivePrecision()).toBe(6);
@@ -187,7 +187,7 @@ describe('CandlestickChartWorkspace Double-Click Interaction Routing', () => {
     backendClient.invalidateCache();
     useAppStore.setState({
       selectedSymbol: 'BTCUSDT',
-      selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
       activeTimeframe: '1m',
       activeChartType: 'candlestick',
       candles: [

@@ -593,10 +593,10 @@ export async function ensureOrderBookMounted({ cdp, log = console.log, maxWaitMs
       const state = storeObj.getState ? storeObj.getState() : {};
       const store = storeObj;
       const btcInst = {
-        id: 'COINDCX:SPOT:BTCUSDT',
+        id: 'BINANCE:SPOT:BTCUSDT',
         symbol: 'BTCUSDT',
         name: 'Bitcoin / Tether',
-        dataProvider: 'COINDCX',
+        dataProvider: 'BINANCE',
         productType: 'SPOT',
         baseAsset: 'BTC',
         quoteAsset: 'USDT',
@@ -694,7 +694,7 @@ export async function ensureOrderBookMounted({ cdp, log = console.log, maxWaitMs
       };
     })()`);
 
-    if (mountDetails?.mounted && mountDetails?.visible && mountDetails?.selectedInstrumentId === 'COINDCX:SPOT:BTCUSDT') {
+    if (mountDetails?.mounted && mountDetails?.visible && mountDetails?.selectedInstrumentId === 'BINANCE:SPOT:BTCUSDT') {
       break;
     }
     if (mountDetails?.dockCollapsed === 'true') {
@@ -719,8 +719,8 @@ export async function ensureOrderBookMounted({ cdp, log = console.log, maxWaitMs
   if (!mountDetails?.visible) {
     throw new Error(`CRITICAL PRE-STREAM MOUNT GATE FAILURE: OrderBookPanel is in DOM but hidden, collapsed, or zero-geometry (geometry=${mountDetails?.hasGeometry}, ancestors=${mountDetails?.ancestorCheckPassed}).`);
   }
-  if (mountDetails?.selectedInstrumentId !== 'COINDCX:SPOT:BTCUSDT') {
-    throw new Error(`CRITICAL PRE-STREAM MOUNT GATE FAILURE: Selected instrument is '${mountDetails?.selectedInstrumentId}', expected 'COINDCX:SPOT:BTCUSDT'.`);
+  if (mountDetails?.selectedInstrumentId !== 'BINANCE:SPOT:BTCUSDT') {
+    throw new Error(`CRITICAL PRE-STREAM MOUNT GATE FAILURE: Selected instrument is '${mountDetails?.selectedInstrumentId}', expected 'BINANCE:SPOT:BTCUSDT'.`);
   }
   if (mountDetails?.authState !== 'AUTHENTICATED') {
     throw new Error(`CRITICAL PRE-STREAM MOUNT GATE FAILURE: Auth state is '${mountDetails?.authState}', expected 'AUTHENTICATED'.`);
@@ -763,7 +763,7 @@ export async function ensureOrderBookMounted({ cdp, log = console.log, maxWaitMs
         timestampMs: Date.now(),
         payload: {
           isBenchmark: true,
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           sequence: 100,
           status: 'SYNCHRONIZED',
@@ -1720,7 +1720,7 @@ async function main() {
           seq: Date.now(),
           timestampMs: Date.now(),
           payload: {
-            instrumentId: 'COINDCX:SPOT:BTCUSDT',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
             symbol: 'BTCUSDT',
             timeframe: '15m',
             candle: {
@@ -1814,9 +1814,9 @@ async function main() {
             payload: {
               isBenchmark: true,
               isWarmup: true,
-              instrumentId: 'COINDCX:SPOT:BTCUSDT',
+              instrumentId: 'BINANCE:SPOT:BTCUSDT',
               symbol: 'BTCUSDT',
-              provider: 'COINDCX',
+              provider: 'BINANCE',
               productType: 'SPOT',
               tickSize,
               status: 'SYNCHRONIZED',
@@ -1911,9 +1911,9 @@ async function main() {
 
           const payload = {
             isBenchmark: true,
-            instrumentId: 'COINDCX:SPOT:BTCUSDT',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
             symbol: 'BTCUSDT',
-            provider: 'COINDCX',
+            provider: 'BINANCE',
             productType: 'SPOT',
             tickSize,
             status: 'SYNCHRONIZED',
@@ -2230,7 +2230,7 @@ async function main() {
         timestampMs: Date.now(),
         payload: {
           isBenchmark: true,
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           sequence: 999,
           status: 'SYNCHRONIZED',
@@ -2284,7 +2284,7 @@ async function main() {
         timestampMs: Date.now(),
         payload: {
           isBenchmark: true,
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           sequence: 99999,
           status: 'SYNCHRONIZED',
@@ -2358,7 +2358,7 @@ async function main() {
         timestampMs: Date.now(),
         payload: {
           isBenchmark: true,
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           sequence: 100000,
           status: 'SYNCHRONIZED',
@@ -2404,7 +2404,7 @@ async function main() {
         timestampMs: Date.now(),
         payload: {
           isBenchmark: true,
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           sequence: 100001,
           status: 'SYNCHRONIZED',
@@ -2462,7 +2462,7 @@ async function main() {
         timestampMs: Date.now(),
         payload: {
           isBenchmark: true,
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           sequence: 100010,
           status: 'SYNCHRONIZED',
@@ -2527,7 +2527,7 @@ async function main() {
         type: 'stream_status_changed',
         isBenchmark: true,
         timestampMs: Date.now(),
-        payload: { productType: 'SPOT', provider: 'COINDCX', adapterStatus: { state: 'DISCONNECTED', active_channels: [], last_error: 'Synthetic application-level test event' } },
+        payload: { productType: 'SPOT', provider: 'BINANCE', adapterStatus: { state: 'DISCONNECTED', active_channels: [], last_error: 'Synthetic application-level test event' } },
       });
       return true;
     })()`);
@@ -2545,7 +2545,7 @@ async function main() {
         timestampMs: Date.now(),
         payload: {
           isBenchmark: true,
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           sequence: 200000,
           status: 'SYNCHRONIZED',
@@ -2562,7 +2562,7 @@ async function main() {
       const dispatch = window.insiderview?.stream?.dispatchStreamEvent;
       if (typeof dispatch !== 'function') return false;
       dispatch({ type: 'stream_status_changed', isBenchmark: true, timestampMs: Date.now(),
-        payload: { productType: 'SPOT', provider: 'COINDCX', adapterStatus: { state: 'CONNECTED', active_channels: ['B-BTC_USDT@depth'], last_error: null } } });
+        payload: { productType: 'SPOT', provider: 'BINANCE', adapterStatus: { state: 'CONNECTED', active_channels: ['btcusdt@depth'], last_error: null } } });
       return true;
     })()`);
     await new Promise((r) => setTimeout(r, 350));

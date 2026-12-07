@@ -13,7 +13,7 @@
  */
 
 import type { CanonicalCandle } from '../types/market';
-import { transformCanonicalCandles } from './data-transformer';
+import { extractValidSortedCandles } from './data-transformer';
 
 export interface HeikinAshiBar {
   symbol: string;
@@ -32,13 +32,16 @@ export interface HeikinAshiBar {
   canonicalClose: number;
 }
 
-export function calculateHeikinAshi(rawCandles: readonly unknown[]): HeikinAshiBar[] {
-  const { validCandles } = transformCanonicalCandles(rawCandles);
+export function calculateHeikinAshi(
+  rawCandles: readonly unknown[],
+  options?: { alreadyValidated?: boolean },
+): HeikinAshiBar[] {
+  const { validCandles } = extractValidSortedCandles(rawCandles, options?.alreadyValidated);
   if (validCandles.length === 0) {
     return [];
   }
 
-  const result: HeikinAshiBar[] = [];
+  const result = new Array<HeikinAshiBar>(validCandles.length);
 
   for (let i = 0; i < validCandles.length; i++) {
     const c = validCandles[i];
@@ -48,7 +51,7 @@ export function calculateHeikinAshi(rawCandles: readonly unknown[]): HeikinAshiB
     const haHigh = Math.max(c.high, haOpen, haClose);
     const haLow = Math.min(c.low, haOpen, haClose);
 
-    result.push({
+    result[i] = {
       symbol: c.symbol,
       timeframe: c.timeframe,
       openTimeMs: c.openTimeMs,
@@ -63,7 +66,7 @@ export function calculateHeikinAshi(rawCandles: readonly unknown[]): HeikinAshiB
       canonicalHigh: c.high,
       canonicalLow: c.low,
       canonicalClose: c.close,
-    });
+    };
   }
 
   return result;

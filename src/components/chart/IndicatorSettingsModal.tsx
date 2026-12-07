@@ -174,9 +174,30 @@ export function getDefaultIndicatorConfig(typeId: string): Partial<IndicatorConf
       lineWidth: 2,
       lineStyle: 'solid',
       plotType: 'line',
+      source: 'close',
       showLastValue: true,
       showName: true,
       params: { fastPeriod: 12, slowPeriod: 26, signalPeriod: 9 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'bb') {
+    return {
+      color: '#8B5CF6',
+      lineWidth: 1,
+      lineStyle: 'solid',
+      plotType: 'line',
+      source: 'close',
+      showLastValue: true,
+      showName: true,
+      params: { period: 20, stdDev: 2 },
       visibility: {
         seconds: true,
         minutes: { enabled: true, min: 1, max: 59 },
@@ -244,14 +265,46 @@ export function getDefaultIndicatorConfig(typeId: string): Partial<IndicatorConf
       },
     };
   }
+  if (typeId === 'pace_of_tape') {
+    return {
+      color: '#FACC15',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { lookback: 20 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
   return {
     color: '#2962FF',
     lineWidth: 2,
     lineStyle: 'solid',
     plotType: 'line',
+    source:
+      typeId === 'sma' ||
+      typeId === 'ema' ||
+      typeId === 'wma' ||
+      typeId === 'hma' ||
+      typeId === 'rsi'
+        ? 'close'
+        : undefined,
     showLastValue: true,
     showName: true,
-    params: typeId === 'rsi' || typeId === 'atr' || typeId === 'adx' ? { period: 14 } : { period: 20 },
+    params:
+      typeId === 'volume' || typeId === 'bar_statistics' || typeId === 'obv' || typeId === 'pivot'
+        ? {}
+        : typeId === 'rsi' || typeId === 'atr' || typeId === 'adx'
+          ? { period: 14 }
+          : { period: 20 },
     visibility: {
       seconds: true,
       minutes: { enabled: true, min: 1, max: 59 },
@@ -290,6 +343,8 @@ export const IndicatorSettingsModal: React.FC = () => {
 
   useEffect(() => {
     if (isOpen && indicator) {
+      const isVwapIndicator =
+        indicator.typeId === 'vwap' || indicator.id.toLowerCase().includes('vwap');
       setDraft({
         ...indicator,
         lineWidth: indicator.lineWidth ?? 2,
@@ -297,7 +352,7 @@ export const IndicatorSettingsModal: React.FC = () => {
         plotType: indicator.plotType ?? 'line',
         upColor: indicator.upColor ?? '#089981',
         downColor: indicator.downColor ?? '#F23645',
-        source: indicator.source ?? 'hlc3',
+        source: indicator.source ?? (isVwapIndicator ? 'hlc3' : 'close'),
         period: indicator.period ?? 'Session',
         resetTimezone: indicator.resetTimezone ?? 'UTC',
         showLastValue: indicator.showLastValue ?? true,
@@ -324,18 +379,40 @@ export const IndicatorSettingsModal: React.FC = () => {
         },
         visibility: {
           seconds: indicator.visibility?.seconds ?? true,
-          minutes: { enabled: indicator.visibility?.minutes?.enabled ?? true, min: 1, max: 59 },
-          hours: { enabled: indicator.visibility?.hours?.enabled ?? true, min: 1, max: 24 },
-          days: { enabled: indicator.visibility?.days?.enabled ?? true, min: 1, max: 366 },
-          weeks: { enabled: indicator.visibility?.weeks?.enabled ?? true, min: 1, max: 52 },
-          months: { enabled: indicator.visibility?.months?.enabled ?? true, min: 1, max: 12 },
+          minutes: {
+            enabled: indicator.visibility?.minutes?.enabled ?? true,
+            min: indicator.visibility?.minutes?.min ?? 1,
+            max: indicator.visibility?.minutes?.max ?? 59,
+          },
+          hours: {
+            enabled: indicator.visibility?.hours?.enabled ?? true,
+            min: indicator.visibility?.hours?.min ?? 1,
+            max: indicator.visibility?.hours?.max ?? 24,
+          },
+          days: {
+            enabled: indicator.visibility?.days?.enabled ?? true,
+            min: indicator.visibility?.days?.min ?? 1,
+            max: indicator.visibility?.days?.max ?? 366,
+          },
+          weeks: {
+            enabled: indicator.visibility?.weeks?.enabled ?? true,
+            min: indicator.visibility?.weeks?.min ?? 1,
+            max: indicator.visibility?.weeks?.max ?? 52,
+          },
+          months: {
+            enabled: indicator.visibility?.months?.enabled ?? true,
+            min: indicator.visibility?.months?.min ?? 1,
+            max: indicator.visibility?.months?.max ?? 12,
+          },
         },
       });
       setActiveTab('options');
     } else {
       setPos(null);
     }
-  }, [isOpen, indicator]);
+    // Only re-initialize draft when modal opens or switches to a different indicator id
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, editingIndicatorId]);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -1151,25 +1228,21 @@ export const IndicatorSettingsModal: React.FC = () => {
                           }}
                         />
                       </div>
-                    </>
-                  ) : draft.typeId === 'cvd' ? null : draft.typeId === 'obv' || draft.typeId === 'pivot' ? (
-                    <div style={{ padding: '8px 0', color: themeColors.subText, fontSize: 13 }}>
-                      {draft.typeId === 'obv'
-                        ? 'On-Balance Volume is calculated continuously from candle close prices and trade volumes.'
-                        : 'Floor Pivot Points (P, R1, S1, R2, S2) are calculated automatically from daily session ranges.'}
-                    </div>
-                  ) : (
-                    <>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Length / Period</label>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Cloud Displacement</label>
                         <input
                           type="number"
-                          data-testid="indicator-param-period"
-                          value={draft.params?.period ?? 20}
+                          min={1}
+                          max={200}
+                          data-testid="indicator-param-displacement"
+                          value={draft.params?.displacement ?? draft.params?.kijunPeriod ?? 26}
                           onChange={(e) =>
                             setDraft({
                               ...draft,
-                              params: { ...draft.params, period: parseInt(e.target.value, 10) || 20 },
+                              params: {
+                                ...draft.params,
+                                displacement: Math.max(1, parseInt(e.target.value, 10) || 26),
+                              },
                             })
                           }
                           style={{
@@ -1182,6 +1255,142 @@ export const IndicatorSettingsModal: React.FC = () => {
                           }}
                         />
                       </div>
+                    </>
+                  ) : draft.typeId === 'cvd' ? null : draft.typeId === 'pace_of_tape' ? (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <label style={{ color: themeColors.text, fontWeight: 600 }}>Lookback Window</label>
+                      <input
+                        type="number"
+                        min={5}
+                        max={100}
+                        data-testid="indicator-param-lookback"
+                        value={draft.params?.lookback ?? 20}
+                        onChange={(e) => {
+                          const parsed = parseInt(e.target.value, 10);
+                          setDraft({
+                            ...draft,
+                            params: {
+                              ...draft.params,
+                              lookback: Number.isFinite(parsed) && parsed >= 5 ? Math.min(100, parsed) : 20,
+                            },
+                          });
+                        }}
+                        style={{
+                          width: 120,
+                          padding: '6px 10px',
+                          background: themeColors.inputBg,
+                          border: `1px solid ${themeColors.inputBorder}`,
+                          borderRadius: 4,
+                          color: themeColors.inputText,
+                        }}
+                      />
+                    </div>
+                  ) : draft.typeId === 'pivot' ? (
+                    <>
+                      <div style={{ padding: '4px 0', color: themeColors.subText, fontSize: 13 }}>
+                        Floor Pivot Points (P, R1, S1, R2, S2) derived from previous trading session High, Low, and Close.
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Session Reset Timezone</label>
+                        <select
+                          data-testid="indicator-param-pivot-timezone"
+                          value={draft.resetTimezone ?? 'UTC'}
+                          onChange={(e) => setDraft({ ...draft, resetTimezone: e.target.value })}
+                          style={{
+                            width: 220,
+                            padding: '6px 10px',
+                            borderRadius: 4,
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            color: themeColors.inputText,
+                            fontSize: 13,
+                          }}
+                        >
+                          {TIMEZONES.map((tz) => (
+                            <option key={tz.id} value={tz.id}>
+                              {tz.id === 'Asia/Kolkata' ? 'NSE / IST (09:15 IST)' : tz.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </>
+                  ) : draft.typeId === 'obv' ||
+                    draft.typeId === 'volume' ||
+                    draft.typeId === 'bar_statistics' ? (
+                    <div style={{ padding: '8px 0', color: themeColors.subText, fontSize: 13 }}>
+                      {draft.typeId === 'obv'
+                        ? 'On-Balance Volume is calculated continuously from candle close prices and trade volumes.'
+                        : draft.typeId === 'volume'
+                          ? 'Volume Histogram plots traded candle volume along the lower margin of the main chart.'
+                          : 'Bar Statistics Matrix displays per-bar Delta, Delta %, Cumulative Delta, and Volume Pace beneath the chart.'}
+                    </div>
+                  ) : (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Length / Period</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={500}
+                          data-testid="indicator-param-period"
+                          value={
+                            draft.params?.period ??
+                            (draft.typeId === 'rsi' || draft.typeId === 'atr' || draft.typeId === 'adx' ? 14 : 20)
+                          }
+                          onChange={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            const fallbackPeriod =
+                              draft.typeId === 'rsi' || draft.typeId === 'atr' || draft.typeId === 'adx' ? 14 : 20;
+                            setDraft({
+                              ...draft,
+                              params: {
+                                ...draft.params,
+                                period: Number.isFinite(parsed) && parsed >= 1 ? Math.min(500, parsed) : fallbackPeriod,
+                              },
+                            });
+                          }}
+                          style={{
+                            width: 120,
+                            padding: '6px 10px',
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            borderRadius: 4,
+                            color: themeColors.inputText,
+                          }}
+                        />
+                      </div>
+                      {(draft.typeId === 'sma' ||
+                        draft.typeId === 'ema' ||
+                        draft.typeId === 'wma' ||
+                        draft.typeId === 'hma' ||
+                        draft.typeId === 'bb' ||
+                        draft.typeId === 'rsi') && (
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>Source</label>
+                          <select
+                            data-testid="indicator-param-source"
+                            value={draft.source ?? 'close'}
+                            onChange={(e) =>
+                              setDraft({ ...draft, source: e.target.value as IndicatorConfig['source'] })
+                            }
+                            style={{
+                              width: 180,
+                              padding: '6px 10px',
+                              borderRadius: 4,
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              color: themeColors.inputText,
+                              fontSize: 13,
+                            }}
+                          >
+                            {VWAP_SOURCES.map((src) => (
+                              <option key={src.id} value={src.id}>
+                                {src.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
                       {draft.typeId === 'bb' && (
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                           <label style={{ color: themeColors.text, fontWeight: 600 }}>StdDev</label>

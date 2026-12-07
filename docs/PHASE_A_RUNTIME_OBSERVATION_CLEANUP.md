@@ -1,0 +1,15 @@
+# INSIDERVIEW — PHASE A RUNTIME OBSERVATION CLEANUP
+
+**Workspace:** `E:\Insiderview-Desktop`  
+**Overall Project Baseline:** **46% — FROZEN**
+
+---
+
+## 1. Observation Fixes Implemented & Verified in Packaged EXE
+
+| Observation ID | Issue Fixed | Code Change | Rebuilt Packaged EXE Evidence |
+|---|---|---|---|
+| **OBS-A-02 (`LOW`)** | `window.insiderview.instruments.list({ provider: 'COINDCX' })` previously dropped disallowed provider strings to `undefined` and returned `284` active permitted instruments. | Updated [`electron/ipc-handlers.ts#L166-L207`](file:///E:/Insiderview-Desktop/electron/ipc-handlers.ts#L166-L207): any non-empty `provider`, `category`, or `productType` not in the explicit allowlist (or `BINANCE` + `FUTURES`) immediately returns `{ count: 0, instruments: [] }`. | Rebuilt EXE returned `coindcxCount: 0`, `deltaCount: 0`, while valid `list({})` returned `284` exact scope-locked instruments. |
+| **OBS-A-03a (`LOW`)** | Incomplete async `_bg_discovery()` could appear completed on `/health` before finishing `sync_deribit_options_catalog()`. | Updated [`types.py`](file:///E:/Insiderview-Desktop/backend/app/market_data/types.py#L120-L136), [`market_data/__init__.py#L942-L975`](file:///E:/Insiderview-Desktop/backend/app/market_data/__init__.py#L942-L975), [`server.py#L139-L176`](file:///E:/Insiderview-Desktop/backend/app/server.py#L139-L176), and [`api/__init__.py#L62-L105`](file:///E:/Insiderview-Desktop/backend/app/api/__init__.py#L62-L105) to mark `status="IN_PROGRESS"`, `in_progress=True`, `completed=False` until async discovery (and `/instruments/refresh`) completes. | Confirmed `IN_PROGRESS` (`completed: false`) while running and `status: "OK", in_progress: false, completed: true` once finished. |
+| **OBS-A-03b (`LOW`)** | `DiscoveryStatusSummary.forex_count` defaulted to stale `20` even when active Exness catalog had `32` instruments. | Removed hardcoded `20` default (`forex_count: int = 0` in `types.py`) and populated `discovery_summary` from live SQLite catalog counts (`refresh_discovery_summary_from_db()`). | Packaged EXE `providerStatus().discovery.forex_count === 32` and `getDiagnostics().discoveryStatus.forex_count === 32`. |
+| **OBS-A-01 (`MEDIUM`, Capability Clarity)** | `DERIBIT_OPTIONS` in `/providers/status` and `get_orderbook_data` unavailable reason did not accurately document product boundaries. | Updated [`api/__init__.py#L328-L339`](file:///E:/Insiderview-Desktop/backend/app/api/__init__.py#L328-L339) (`underlyings: ["BTC", "ETH"]`, `candlesSupported: True`, `orderbookSupported: False`, `timesalesSupported: False`, `liveStreamSupported: False`, explicit `limitations`) and [`market_data/__init__.py#L5764-L5771`](file:///E:/Insiderview-Desktop/backend/app/market_data/__init__.py#L5764-L5771) (`statusReason` explicitly notes Deribit Futures is supported and Deribit Options L2 is unavailable in Phase A). Zero unsupported functionality enabled; zero data fabricated. | Rebuilt EXE confirmed `deribitOptObStatus: "UNAVAILABLE"`, `deribitOptTsAvail: false`, `deribitOptTsCount: 0`, and exact capability metadata on `/providers/status`. |

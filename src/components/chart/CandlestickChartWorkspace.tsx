@@ -1,6 +1,6 @@
 /* HMR_TICK: 1795450199481 */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, ChevronLeft, ChevronRight, Eye, EyeOff, RotateCcw, Settings, X as LucideX, ZoomIn, ZoomOut } from 'lucide-react';
+import { Activity, ChevronLeft, ChevronRight, Eye, EyeOff, RotateCcw, Settings, X, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   CandlestickChartController,
   buildPeriodSeparators,
@@ -18,7 +18,6 @@ import {
   mergeLiveFootprintUpdate,
   registerSharedPriceCoordinateSource,
   resolveDrawingFontStack,
-  resolveFootprintAvailabilityState,
   snapPriceToNearestOhlc,
   type ChartDrawingObject,
   type ChartPoint,
@@ -26,8 +25,13 @@ import {
   type DrawingToolType,
 } from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
-import { BarStatsMatrixOverlay } from './BarStatsMatrixOverlay';
-import { historicalDataManager } from '../../services/historical-data-manager';
+import { v2Bridge } from '../../services/v2-bridge';
+import {
+  FOOTPRINT_LOOKBACK_MS,
+  computeThirtyDayBarBudget,
+  historicalDataManager,
+} from '../../services/historical-data-manager';
+import { mergeCandlePreservingRange } from '../../utils/candle-merge';
 import {
   getOptionStrikeMeta,
   isIndianOptionUnderlying,
@@ -47,22 +51,21 @@ import type {
 } from '../../types/market';
 import {
   computeReplayCutoffTimestampMs,
-  formatCandleCloseCountdown,
+  getNominalTimeframeDurationSec,
   isSecondsTimeframe,
   isTickTimeframe,
   parseTimeframeInput,
 } from '../../utils/timeframe';
-import { isMarketSessionOpen } from '../../utils/marketHours';
 import { tickAggregator } from '../../chart-engine/tick-aggregator';
+import { usesLogicalOrderflowTimeMap } from '../../chart-engine/chart-type-switcher';
 import { formatPipMovement } from '../../utils/pip-calculator';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
+import { buildQuoteTickerSnapshot } from '../../utils/live-price';
 // Lazy-loaded configuration modals (BOT-07 / ISTS-4.3 Bundle Optimization)
 const ChartSettingsModal = React.lazy(() =>
   import('./ChartSettingsModal').then((m) => ({ default: m.ChartSettingsModal }))
 );
-const DrawingToolSettingsModal = React.lazy(() =>
-  import('./DrawingToolSettingsModal').then((m) => ({ default: m.DrawingToolSettingsModal }))
-);
+import { DrawingToolSettingsModal } from './DrawingToolSettingsModal';
 const FRVPSettingsModal = React.lazy(() =>
   import('./FRVPSettingsModal').then((m) => ({ default: m.FRVPSettingsModal }))
 );
@@ -81,11 +84,22 @@ const MarketProfileSettingsModal = React.lazy(() =>
 import { DrawingQuickToolbar } from './DrawingQuickToolbar';
 import { FavoriteDrawingFloatingBar } from './FavoriteDrawingFloatingBar';
 import { MarketProfileCanvasOverlay, type MarketProfileCanvasHandle } from './MarketProfileCanvasOverlay';
-import { FootprintCanvasOverlay, type FootprintCanvasHandle } from './FootprintCanvasOverlay';
+import { type FootprintCanvasHandle } from './FootprintCanvasOverlay';
+import {
+  BarStatsMatrixHost,
+  CandleCloseCountdownBadge,
+  ChartIndicatorStatusList,
+  FootprintOverlayHost,
+  type ComputedIndicatorOutput,
+} from './ChartLiveOverlays';
 import {
   VolumeProfileCanvasOverlay,
   type VolumeProfileCanvasHandle,
 } from './VolumeProfileCanvasOverlay';
+import {
+  DeltaProfileCanvasOverlay,
+  type DeltaProfileCanvasHandle,
+} from './DeltaProfileCanvasOverlay';
 import { ChartTradingOverlay } from './ChartTradingOverlay';
 import {
   MultiSessionVolumeProfileOverlay,
@@ -115,9 +129,7 @@ import {
   VolumeBubblesOverlay,
   type VolumeBubblesOverlayHandle,
 } from './VolumeBubblesOverlay';
-import { HeatmapCanvasOverlay, type HeatmapCanvasHandle } from './HeatmapCanvasOverlay';
 import { ChartViewportSvgHost, type ChartViewportSvgHostHandle } from './ChartViewportSvgHost';
-import { BottomTradingPanel } from '../layout/BottomTradingPanel';
 
 function countSignificantDecimals(price: number, maxCap = 8): number {
   if (!Number.isFinite(price) || price <= 0) return 0;
@@ -148,12 +160,16 @@ export function resolveChartCandlePrecision(params: {
     typeof activeInstrument?.pricePrecision === 'number' &&
     Number.isFinite(activeInstrument.pricePrecision) &&
     activeInstrument.pricePrecision >= 0;
-  const basePrecision = hasExplicitBrokerPrecision
-    ? Math.min(8, Math.max(0, Math.floor(activeInstrument!.pricePrecision!)))
-    : 2;
+  const prov = (activeInstrument?.dataProvider || '').toUpperCase();
+  const isCoinDcxFuturesBtc =
+    prov === 'COINDCX_FUTURES' && (selectedSymbol || '').trim().toUpperCase() === 'BTCUSDT';
+  const basePrecision = isCoinDcxFuturesBtc
+    ? 1
+    : hasExplicitBrokerPrecision
+      ? Math.min(8, Math.max(0, Math.floor(activeInstrument!.pricePrecision!)))
+      : 2;
   let maxDecimals = basePrecision;
 
-  const prov = (activeInstrument?.dataProvider || '').toUpperCase();
   const isFixedBrokerDigitsFeed =
     hasExplicitBrokerPrecision && (prov === 'EXNESS' || prov === 'EXNESS_API' || prov === 'FYERS');
 
@@ -322,6 +338,7 @@ export function getSmoothPathD(pts: Array<{ x: number; y: number }>): string {
     return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} L ${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)}`;
   }
 
+  // Smooth C1-continuous midpoint quadratic B-spline with clean tail segment (zero tail cusp/hook)
   let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
   for (let i = 1; i < pts.length - 1; i++) {
     const xc = (pts[i].x + pts[i + 1].x) / 2;
@@ -329,9 +346,68 @@ export function getSmoothPathD(pts: Array<{ x: number; y: number }>): string {
     d += ` Q ${pts[i].x.toFixed(1)} ${pts[i].y.toFixed(1)}, ${xc.toFixed(1)} ${yc.toFixed(1)}`;
   }
   const last = pts[pts.length - 1];
-  const prev = pts[pts.length - 2];
-  d += ` Q ${prev.x.toFixed(1)} ${prev.y.toFixed(1)}, ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+  d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
   return d;
+}
+
+function simplifyBrushPoints(
+  points: ChartPoint[],
+  controller: CandlestickChartController | null,
+  epsilonPx = 1.6,
+): ChartPoint[] {
+  if (points.length <= 3 || !controller) return points;
+  const coords = points.map((p) => controller.pointToCoordinate(p.timeSec, p.price));
+  if (coords.some((c) => !c)) return points;
+  const screenPts = coords as Array<{ x: number; y: number }>;
+
+  const keep = new Uint8Array(points.length);
+  keep[0] = 1;
+  keep[points.length - 1] = 1;
+
+  const stack: Array<[number, number]> = [[0, points.length - 1]];
+  const epsSq = epsilonPx * epsilonPx;
+
+  while (stack.length > 0) {
+    const [start, end] = stack.pop()!;
+    if (end - start <= 1) continue;
+    const ax = screenPts[start].x;
+    const ay = screenPts[start].y;
+    const bx = screenPts[end].x;
+    const by = screenPts[end].y;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const segLenSq = dx * dx + dy * dy;
+
+    let maxDistSq = -1;
+    let maxIdx = -1;
+    for (let i = start + 1; i < end; i++) {
+      const px = screenPts[i].x;
+      const py = screenPts[i].y;
+      let distSq: number;
+      if (segLenSq < 1e-6) {
+        distSq = (px - ax) * (px - ax) + (py - ay) * (py - ay);
+      } else {
+        const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / segLenSq));
+        const projX = ax + t * dx;
+        const projY = ay + t * dy;
+        distSq = (px - projX) * (px - projX) + (py - projY) * (py - projY);
+      }
+      if (distSq > maxDistSq) {
+        maxDistSq = distSq;
+        maxIdx = i;
+      }
+    }
+    if (maxIdx !== -1 && maxDistSq > epsSq) {
+      keep[maxIdx] = 1;
+      stack.push([start, maxIdx], [maxIdx, end]);
+    }
+  }
+
+  const out: ChartPoint[] = [];
+  for (let i = 0; i < points.length; i++) {
+    if (keep[i]) out.push(points[i]);
+  }
+  return out.length >= 2 ? out : points.slice(0, 2);
 }
 
 export function getContrastTextColor(hexColor?: string): string {
@@ -362,6 +438,7 @@ const INTERACTIVE_DRAWING_TOOLS = new Set<DrawingToolId>([
   'fibRetracement',
   'frvp',
   'avp',
+  'avwap',
   'adp',
   'frdp',
 ]);
@@ -531,6 +608,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     priceAtCursor?: number | null;
   } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const hoverPointRef = useRef<ChartPoint | null>(null);
+  const brushLastScreenPtRef = useRef<{ x: number; y: number } | null>(null);
+  const brushDraftRef = useRef<ChartPoint[]>([]);
+  const brushRafRef = useRef<number | null>(null);
   const footprintOverlayRef = useRef<FootprintCanvasHandle | null>(null);
   const volumeProfileOverlayRef = useRef<VolumeProfileCanvasHandle | null>(null);
   const multiSessionProfileOverlayRef = useRef<MultiSessionVolumeProfileHandle | null>(null);
@@ -564,19 +645,18 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const intrabar1mAttemptedAtRef = useRef<Map<string, number>>(new Map());
   const periodAnchorAttemptAtRef = useRef<Map<string, number>>(new Map());
   const periodAnchorCacheRef = useRef<Map<string, PeriodAnchorOpens>>(new Map());
-  const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
   const lastCoordSigRef = useRef<string>('');
-  const heatmapOverlayRef = useRef<HeatmapCanvasHandle | null>(null);
   const svgViewportHostRef = useRef<ChartViewportSvgHostHandle | null>(null);
   const volumeBubblesOverlayRef = useRef<VolumeBubblesOverlayHandle | null>(null);
   const tradingSessionsOverlayRef = useRef<TradingSessionsOverlayHandle | null>(null);
+  const deltaProfileOverlayRef = useRef<DeltaProfileCanvasHandle | null>(null);
   const draftDragStartRef = useRef<{ clientX: number; clientY: number; pt: ChartPoint } | null>(null);
   const [isBrushing, setIsBrushing] = useState(false);
   const [isLoadingOlderHistory, setIsLoadingOlderHistory] = useState(false);
   const historyCheckRef = useRef<() => void>(() => {});
-  const innerFootprintRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeSeriesKeyRef = useRef<string>('');
   const handleResetChartViewRef = useRef<(anchor: { timeSec: number; x: number } | null, source: string) => Promise<void>>(() => Promise.resolve());
+  const activeTabId = useAppStore((s) => s.activeTabId);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
@@ -592,10 +672,21 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
   const frvpSettings = useAppStore((s) => s.frvpSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
+  const updateSVPSettings = useAppStore((s) => s.updateSVPSettings);
+  const toggleSVP = useAppStore((s) => s.toggleSVP);
   const pvpSettings = useAppStore((s) => s.pvpSettings);
+  const updatePVPSettings = useAppStore((s) => s.updatePVPSettings);
+  const togglePVP = useAppStore((s) => s.togglePVP);
   const avpSettings = useAppStore((s) => s.avpSettings);
+  const updateAVPSettings = useAppStore((s) => s.updateAVPSettings);
   const adpSettings = useAppStore((s) => s.adpSettings);
+  const updateADPSettings = useAppStore((s) => s.updateADPSettings);
   const frdpSettings = useAppStore((s) => s.frdpSettings);
+  const updateFRDPSettings = useAppStore((s) => s.updateFRDPSettings);
+  const vdpSettings = useAppStore((s) => s.vdpSettings);
+  const updateVDPSettings = useAppStore((s) => s.updateVDPSettings);
+  const toggleVDP = useAppStore((s) => s.toggleVDP);
+  const [leftIndicatorStackEl, setLeftIndicatorStackEl] = useState<HTMLDivElement | null>(null);
   const openDeltaProfileSettingsModal = useAppStore((s) => s.openDeltaProfileSettingsModal);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const marketProfileSettings = useAppStore((s) => s.marketProfileSettings);
@@ -603,10 +694,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const updateMarketProfileSettings = useAppStore((s) => s.updateMarketProfileSettings);
   const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
   const openMarketProfileSettingsModal = useAppStore((s) => s.openMarketProfileSettingsModal);
-  const crosshairData = useAppStore((s) => s.crosshairData);
-  const latestLiveCandle = useAppStore((s) => s.latestLiveCandle);
-  const hasLiveCandle = Boolean(latestLiveCandle);
-  const placePaperOrder = useAppStore((s) => s.placePaperOrder);
+  const placeChartRoutedOrder = useAppStore((s) => s.placeChartRoutedOrder);
   const paperDefaultQty = useAppStore((s) => s.paperDefaultQty);
 
   const setCandlesAndGaps = useAppStore((s) => s.setCandlesAndGaps);
@@ -622,11 +710,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const updateVolumeProfileSettings = useAppStore((s) => s.updateVolumeProfileSettings);
   const toggleVolumeProfile = useAppStore((s) => s.toggleVolumeProfile);
   const openFRVPSettingsModal = useAppStore((s) => s.openFRVPSettingsModal);
-  const isHeatmapActive = useAppStore((s) => s.isHeatmapActive);
-  const heatmapSettings = useAppStore((s) => s.heatmapSettings);
-  const setIsHeatmapActive = useAppStore((s) => s.setIsHeatmapActive);
-  const updateHeatmapSettings = useAppStore((s) => s.updateHeatmapSettings);
-  const resetHeatmapSettings = useAppStore((s) => s.resetHeatmapSettings);
   const activePythonOverlays = useAppStore((s) => s.activePythonOverlays);
   const activePythonMarkers = useAppStore((s) => s.activePythonMarkers);
 
@@ -722,18 +805,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   }, [instruments, selectedInstrumentId, selectedSymbol, selectedExchange]);
 
   const isTradeFootprintActive = activeChartType === 'footprint';
-  const isInnerFootprintActive = activeChartType === 'footprint-inner';
-  const isFootprintActive = isTradeFootprintActive || isInnerFootprintActive;
+  const isFootprintActive = isTradeFootprintActive;
 
   const candlePrecision = useMemo(
     () =>
       resolveChartCandlePrecision({
         candles,
-        latestLiveCandle,
+        latestLiveCandle: useAppStore.getState().latestLiveCandle,
         activeInstrument,
         selectedSymbol,
       }),
-    [candles, latestLiveCandle, activeInstrument, selectedSymbol],
+    [candles, activeInstrument, selectedSymbol],
   );
 
   const effectivePrecision =
@@ -771,49 +853,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     if (baseValid > 0) {
       return baseValid;
     }
-    return hasLiveCandle ? 1 : 0;
-  }, [candles, hasLiveCandle]);
-
-  const isMarketOpen = isMarketSessionOpen({
-    symbol: selectedSymbol,
-    provider: activeInstrument?.dataProvider ?? (isOptionSymbol ? (isIndianOptionSymbol(selectedSymbol, selectedInstrumentId) ? 'FYERS' : 'DERIBIT') : ''),
-    instrumentId: selectedInstrumentId,
-    assetCategory: activeInstrument?.assetCategory,
-    nowMs: countdownNowMs,
-  });
-
-  useEffect(() => {
-    if (validCandleCount === 0) return;
-    const syncNow = () => setCountdownNowMs(Date.now());
-    syncNow();
-    // Run 1s countdown ticks when market is open; re-check every 15s when closed so next open resumes automatically
-    const intervalMs = isMarketOpen ? 1000 : 15000;
-    const id = window.setInterval(syncNow, intervalMs);
-    return () => window.clearInterval(id);
-  }, [validCandleCount, activeTimeframe, isMarketOpen, selectedSymbol, selectedInstrumentId]);
-
-  const activeLatestCandle = useMemo(() => {
-    const lastHist = candles.length > 0 ? candles[candles.length - 1] : null;
-    if (latestLiveCandle && isValidCanonicalCandle(latestLiveCandle)) {
-      if (!lastHist || latestLiveCandle.openTimeMs >= lastHist.openTimeMs) {
-        return latestLiveCandle;
-      }
-    }
-    return lastHist && isValidCanonicalCandle(lastHist) ? lastHist : null;
-  }, [candles, latestLiveCandle]);
-
-  const candleCountdownText = useMemo(() => {
-    if (!isMarketOpen) return null;
-    if (isTickTimeframe(activeTimeframe)) {
-      const progress = tickAggregator.getLiveProgress(selectedSymbol, activeTimeframe);
-      if (progress) {
-        return `${progress.currentTicks}/${progress.targetTicks} T`;
-      }
-      return activeTimeframe;
-    }
-    if (!activeLatestCandle) return null;
-    return formatCandleCloseCountdown(activeTimeframe, activeLatestCandle.openTimeMs, countdownNowMs);
-  }, [isMarketOpen, activeLatestCandle, activeTimeframe, countdownNowMs, selectedSymbol, latestLiveCandle]);
+    return useAppStore.getState().latestLiveCandle ? 1 : 0;
+  }, [candles]);
 
   // Prefetch 1-minute intrabar candles for high-resolution Delta Profile calculation
   useEffect(() => {
@@ -870,23 +911,38 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         setCrosshairData(legend);
       },
       onRenkoAtrBoxLocked: (lockKey, boxSize, anchor) => {
+        if (!lockKey || typeof boxSize !== 'number' || !Number.isFinite(boxSize) || boxSize <= 0) {
+          return;
+        }
+        const validAnchor =
+          anchor &&
+          typeof anchor.anchorTimeMs === 'number' &&
+          Number.isFinite(anchor.anchorTimeMs) &&
+          typeof anchor.anchorPrice === 'number' &&
+          Number.isFinite(anchor.anchorPrice) &&
+          anchor.anchorPrice >= 0
+            ? anchor
+            : null;
         const currentSettings = useAppStore.getState().chartSettings;
         const currentLocks = currentSettings.renkoLockedAtrBoxes ?? {};
         const currentAnchors = currentSettings.renkoLockedAnchors ?? {};
         const needsBox =
           currentSettings.renkoMethod === 'ATR' && currentLocks[lockKey] !== boxSize;
         const needsAnchor =
-          Boolean(anchor) &&
-          (currentAnchors[lockKey]?.anchorTimeMs !== anchor?.anchorTimeMs ||
-            currentAnchors[lockKey]?.anchorPrice !== anchor?.anchorPrice);
+          Boolean(validAnchor) &&
+          (currentAnchors[lockKey]?.anchorTimeMs !== validAnchor?.anchorTimeMs ||
+            currentAnchors[lockKey]?.anchorPrice !== validAnchor?.anchorPrice);
         if (!needsBox && !needsAnchor) return;
         useAppStore.getState().updateChartSettings({
           ...(needsBox ? { renkoLockedAtrBoxes: { ...currentLocks, [lockKey]: boxSize } } : {}),
-          ...(needsAnchor && anchor
-            ? { renkoLockedAnchors: { ...currentAnchors, [lockKey]: anchor } }
+          ...(needsAnchor && validAnchor
+            ? { renkoLockedAnchors: { ...currentAnchors, [lockKey]: validAnchor } }
             : {}),
         });
-        void backendClient.saveChartSettings(useAppStore.getState().chartSettings);
+        const nextSettings = useAppStore.getState().chartSettings;
+        if (nextSettings !== currentSettings) {
+          void backendClient.saveChartSettings(nextSettings);
+        }
       },
     });
     controllerRef.current = controller;
@@ -926,12 +982,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       lastCoordSigRef.current = nextSig;
       footprintOverlayRef.current?.requestDraw();
       volumeProfileOverlayRef.current?.requestDraw();
+      deltaProfileOverlayRef.current?.requestDraw();
       multiSessionProfileOverlayRef.current?.requestDraw();
       periodicProfileOverlayRef.current?.requestDraw();
-      heatmapOverlayRef.current?.requestDraw();
-      svgViewportHostRef.current?.syncNow(useFlushSync);
-      volumeBubblesOverlayRef.current?.syncNow(useFlushSync);
-      tradingSessionsOverlayRef.current?.syncNow(useFlushSync);
+      svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
+      volumeBubblesOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
+      tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
     };
 
     const bumpSvgIfNeeded = (useFlushSync = false) => {
@@ -944,16 +1000,29 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         lastCoordSigRef.current = nextSig;
         footprintOverlayRef.current?.requestDraw();
         volumeProfileOverlayRef.current?.requestDraw();
+        deltaProfileOverlayRef.current?.requestDraw();
         multiSessionProfileOverlayRef.current?.requestDraw();
         periodicProfileOverlayRef.current?.requestDraw();
-        heatmapOverlayRef.current?.requestDraw();
-        svgViewportHostRef.current?.syncNow(useFlushSync);
-        volumeBubblesOverlayRef.current?.syncNow(useFlushSync);
-        tradingSessionsOverlayRef.current?.syncNow(useFlushSync);
+        svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
+        volumeBubblesOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
+        tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       }
     };
 
     const hasAfterPaintHook = controller.hasAfterPaintSupport?.() ?? false;
+    let logicalRangeUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingLogicalSave: { sKey: string; range: { from: number; to: number } } | null = null;
+    const flushThrottledLogicalSave = () => {
+      if (logicalRangeUpdateTimer) {
+        clearTimeout(logicalRangeUpdateTimer);
+        logicalRangeUpdateTimer = null;
+      }
+      if (pendingLogicalSave) {
+        const payload = pendingLogicalSave;
+        pendingLogicalSave = null;
+        backendClient.scheduleSaveChartLogicalRange(payload.sKey, payload.range);
+      }
+    };
 
     const onRangeChanged = (logicalRange?: { from: number; to: number } | null) => {
       if (!hasAfterPaintHook) {
@@ -971,7 +1040,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       ) {
         const sKey = activeSeriesKeyRef.current;
         if (sKey) {
-          backendClient.scheduleSaveChartLogicalRange(sKey, currentRange);
+          pendingLogicalSave = { sKey, range: currentRange };
+          if (!logicalRangeUpdateTimer) {
+            logicalRangeUpdateTimer = setTimeout(flushThrottledLogicalSave, 120);
+          }
         }
       }
     };
@@ -1075,12 +1147,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       if (
         target &&
         target.closest(
-          '.ohlc-header, .chart-floating-toolbar, .chart-context-menu, button, input, select, textarea, a, [data-drawing-id], .drawing-text-input',
+          '.ohlc-header, .chart-floating-toolbar, .chart-favorites-floating-bar, .drawing-quick-toolbar, .chart-context-menu, .footprint-hud-toolbar, .footprint-controls-popover, .chart-buy-sell-widget, .chart-trading-overlay, [data-interactive-overlay="true"], button, input, select, textarea, a, [data-drawing-id], .drawing-text-input',
         )
       ) {
         return;
       }
-      if (isDrawingInteractive || activeDrawingTool !== 'crosshair') {
+      // Read live activeDrawingTool from Zustand store (avoids stale mount-only closure!)
+      if (state.activeDrawingTool !== 'crosshair') {
         return;
       }
       const bounds = controller.getPlotAreaBounds?.();
@@ -1106,10 +1179,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       }
       const plotX = bounds && bounds.width > 0 ? relX - bounds.left : relX;
       const plotY = bounds && bounds.height > 0 ? relY - bounds.top : relY;
+      const latestCandles = state.candles.length > 0 ? state.candles : controller.getValidCandles();
 
-      // Check Volume Profile hit tests on double-click
+      // Check Volume Profile & Delta Profile hit tests on double-click
       if (
         state.svpSettings?.enabled &&
+        !state.svpSettings.hidden &&
         svpBoundsRef.current.some((b) => plotX >= b.startX && plotX <= b.endX && plotY >= b.top && plotY <= b.bottom)
       ) {
         state.openFRVPSettingsModal('svp');
@@ -1117,13 +1192,24 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       }
       if (
         state.pvpSettings?.enabled &&
+        !state.pvpSettings.hidden &&
         pvpBoundsRef.current.some((b) => plotX >= b.startX && plotX <= b.endX && plotY >= b.top && plotY <= b.bottom)
       ) {
         state.openFRVPSettingsModal('pvp');
         return;
       }
-      if (state.volumeProfileSettings?.enabled) {
-        const totalW = bounds && bounds.width > 0 ? bounds.width : plotBounds.width;
+      if (state.vdpSettings?.enabled && !state.vdpSettings.hidden) {
+        const totalW = bounds && bounds.width > 0 ? bounds.width : lastPlotBoundsRef.current.width;
+        const vdpW = Math.max(40, totalW * ((state.vdpSettings.widthPercent ?? 30) / 100));
+        const isVdpRight = (state.vdpSettings.placement ?? 'right') === 'right';
+        const inVdpX = isVdpRight ? plotX >= totalW - vdpW : plotX <= vdpW;
+        if (inVdpX) {
+          state.openDeltaProfileSettingsModal('vdp');
+          return;
+        }
+      }
+      if (state.volumeProfileSettings?.enabled && !state.volumeProfileSettings.hidden) {
+        const totalW = bounds && bounds.width > 0 ? bounds.width : lastPlotBoundsRef.current.width;
         const vrvpW = Math.max(40, totalW * ((state.volumeProfileSettings.widthPercent ?? 30) / 100));
         const isRight = state.volumeProfileSettings.placement === 'right';
         const inVrvpX = isRight ? plotX >= totalW - vrvpW : plotX <= vrvpW;
@@ -1137,8 +1223,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         state.frvpSettings.coordinateBar1 !== undefined &&
         state.frvpSettings.coordinateBar2 !== undefined
       ) {
-        const c1 = candles[state.frvpSettings.coordinateBar1];
-        const c2 = candles[state.frvpSettings.coordinateBar2];
+        const c1 = latestCandles[state.frvpSettings.coordinateBar1];
+        const c2 = latestCandles[state.frvpSettings.coordinateBar2];
         if (c1 && c2) {
           const x0 = controller.timeToCoordinate(Math.floor(c1.openTimeMs / 1000));
           const x1 = controller.timeToCoordinate(Math.floor(c2.openTimeMs / 1000));
@@ -1152,15 +1238,42 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           }
         }
       }
-      if (
-        state.avpSettings?.enabled &&
-        state.avpSettings.coordinateBar1 !== undefined
-      ) {
-        const c1 = candles[state.avpSettings.coordinateBar1];
-        if (c1) {
-          const x0 = controller.timeToCoordinate(Math.floor(c1.openTimeMs / 1000));
-          if (x0 !== null && Math.abs(plotX - x0) <= 15) {
+      // Anchored Volume Profile & Anchored Delta Profile double-click hit-test (works even when drawingsLocked)
+      for (let di = state.drawings.length - 1; di >= 0; di--) {
+        const d = state.drawings[di];
+        if ((d.tool !== 'avp' && d.tool !== 'adp') || d.points.length === 0) continue;
+        if (d.tool === 'avp' && state.avpSettings?.hidden) continue;
+        if (d.tool === 'adp' && state.adpSettings?.hidden) continue;
+        const x0 = controller.timeToCoordinate(d.points[0].timeSec);
+        if (x0 === null) continue;
+        const totalW = bounds && bounds.width > 0 ? bounds.width : lastPlotBoundsRef.current.width;
+        const lastC = latestCandles.length > 0 ? latestCandles[latestCandles.length - 1] : null;
+        const lastX = lastC ? (controller.timeToCoordinate(Math.floor(lastC.openTimeMs / 1000)) ?? totalW) : totalW;
+        const minX = Math.min(x0, lastX);
+        const maxX = Math.max(x0, lastX);
+        const isNearAnchor = Math.abs(plotX - x0) <= 15;
+        if (d.tool === 'avp') {
+          const wPct = Math.max(10, Math.min(100, state.avpSettings?.widthPercent ?? 30));
+          const spanX = Math.max(20, maxX - minX);
+          const rectW = state.avpSettings?.extendRight ? Math.max(spanX, totalW - minX) : spanX;
+          const maxBarW = Math.max(24, rectW * (wPct / 100));
+          const histLeft = state.avpSettings?.placement === 'right' ? (minX + rectW) - maxBarW : minX;
+          if (isNearAnchor || (plotX >= histLeft && plotX <= histLeft + maxBarW)) {
+            state.setSelectedDrawingId(d.id);
             state.openFRVPSettingsModal('avp');
+            return;
+          }
+        } else {
+          const wPct = Math.max(10, Math.min(100, state.adpSettings?.widthPercent ?? 30));
+          const profileW = Math.max(50, Math.min(totalW * 0.45, totalW * (wPct / 100)));
+          const spanX = Math.max(40, maxX - minX);
+          const isLeft = state.adpSettings?.placement === 'left';
+          const profLeft = isLeft
+            ? Math.min(minX, Math.max(8, totalW - 8 - profileW))
+            : (state.adpSettings?.extendRight ? totalW - 8 : spanX >= profileW ? maxX : minX + profileW) - profileW;
+          if (isNearAnchor || (plotX >= profLeft && plotX <= profLeft + profileW)) {
+            state.setSelectedDrawingId(d.id);
+            state.openDeltaProfileSettingsModal('adp', d.id);
             return;
           }
         }
@@ -1169,7 +1282,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       // In headless test environments (e.g. JSDOM), synthetic fireEvent without coordinates emits all zeroes.
       const isSyntheticDefault = e.clientX === 0 && e.clientY === 0 && e.screenX === 0 && e.pageX === 0;
 
-      // Hit-test whether double-click occurred on an actual candle body/wick/cluster vs empty canvas
+      // Hit-test whether double-click occurred on an actual candle body/wick/cluster/line vs empty canvas
       const hitResult = isSyntheticDefault
         ? {
             hit: true,
@@ -1182,26 +1295,31 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         : controller.hitTestCandle(plotX, plotY);
 
       if (hitResult && hitResult.hit) {
-        // CANDLE HIT: Open candle-specific settings (Footprint / Renko / Symbol)
-        // Preserve selected candle timestamp and chart context
-        if (hitResult.timeMs) {
-          const legend = controller.getLegendAtTime(Math.floor(hitResult.timeMs / 1000));
+        // CANDLE HIT: Open settings specific to the active chart type
+        // Use logical `hitResult.timeSec` first so Renko / Range / Volume / Delta bars resolve accurately
+        const legendSec =
+          hitResult.timeSec !== null
+            ? hitResult.timeSec
+            : hitResult.timeMs
+              ? Math.floor(hitResult.timeMs / 1000)
+              : null;
+        if (legendSec !== null) {
+          const legend = controller.getLegendAtTime(legendSec);
           if (legend) {
             state.setCrosshairData(legend);
           }
         }
         if (state.activeChartType === 'renko') {
           state.setSettingsModalOpen(true, 'renko');
+        } else if (state.activeChartType === 'line-break') {
+          state.setSettingsModalOpen(true, 'line-break');
         } else if (state.activeChartType === 'range-bars') {
           state.setSettingsModalOpen(true, 'range-bars');
         } else if (state.activeChartType === 'volume-bars') {
           state.setSettingsModalOpen(true, 'volume-bars');
         } else if (state.activeChartType === 'delta-bars') {
           state.setSettingsModalOpen(true, 'delta-bars');
-        } else if (
-          state.activeChartType === 'footprint' ||
-          state.activeChartType === 'footprint-inner'
-        ) {
+        } else if (state.activeChartType === 'footprint') {
           footprintOverlayRef.current?.openControls();
         } else {
           state.setSettingsModalOpen(true, 'symbol');
@@ -1291,6 +1409,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       if (resizeObserver) {
         resizeObserver.disconnect();
       }
+      flushThrottledLogicalSave();
       void backendClient.flushPendingLogicalRange();
       controller.destroy();
       controllerRef.current = null;
@@ -1343,7 +1462,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   // 2. Request initial bounded window from HistoricalDataManager when instrument/timeframe/connection changes
   useEffect(() => {
     let isCancelled = false;
-    void backendClient.flushPendingLogicalRange();
     if (!window.insiderview?.candles || connectionState !== 'CONNECTED') {
       return;
     }
@@ -1371,11 +1489,64 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       setIsLoadingCandles(true);
     }
 
+    const isMultiChartActive = useAppStore.getState().multiChartLayout !== '1x';
+    const currentChartType = useAppStore.getState().activeChartType;
+    const profileBudgets = rendererFrameCapController.getProfileBudgets();
+    const initialLimitOverride = ['1D', '1W', '1M', '12M'].includes(activeTimeframe)
+      ? undefined
+      : isFootprintActive
+        ? Math.max(profileBudgets.initialCandleLimit, Math.min(3000, computeThirtyDayBarBudget(activeTimeframe)))
+        : currentChartType === 'renko' || currentChartType === 'line-break'
+          ? Math.max(profileBudgets.initialCandleLimit, 12_000)
+          : profileBudgets.initialCandleLimit;
+
+    const ownerId = `chart-primary:${activeTabId || 'default'}`;
+    const targetIdentifier = effectiveInstrumentId || selectedSymbol;
+
+    // Overlap WS subscription with initial historical load (eliminates serial waterfall)
+    if (window.insiderview?.stream) {
+      void backendClient
+        .subscribeStream({
+          instrumentId: effectiveInstrumentId,
+          symbol: selectedSymbol,
+          timeframe: activeTimeframe,
+          exclusiveView: !isMultiChartActive,
+          autoBackfill: false,
+          ownerId,
+          streamType: 'BARS',
+          reason: 'primary_chart',
+        })
+        .then((subResp) => {
+          if (!isCancelled && activeSeriesKeyRef.current === reqSeriesKey && subResp) {
+            const st =
+              typeof subResp.streamState === 'string'
+                ? (subResp.streamState as
+                    | 'DISCONNECTED'
+                    | 'CONNECTING'
+                    | 'CONNECTED'
+                    | 'RECONNECTING'
+                    | 'ERROR')
+                : 'DISCONNECTED';
+            const ch =
+              typeof subResp.channelName === 'string' ? subResp.channelName : null;
+            const subErr =
+              typeof subResp.error === 'string' && subResp.error.trim()
+                ? subResp.error
+                : null;
+            setStreamStatus(st, ch, subErr);
+          }
+        })
+        .catch(() => {
+          // Keep historical view working even if live subscription call fails
+        });
+    }
+
     void historicalDataManager
       .loadInitialWindow({
         instrumentId: effectiveInstrumentId,
         symbol: selectedSymbol,
         timeframe: activeTimeframe,
+        limit: initialLimitOverride,
       })
       .then((result) => {
         if (!isCancelled && activeSeriesKeyRef.current === reqSeriesKey) {
@@ -1399,39 +1570,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               );
             }
           }
-          if (window.insiderview?.stream) {
-            void backendClient
-              .subscribeStream({
-                instrumentId: effectiveInstrumentId,
-                symbol: selectedSymbol,
-                timeframe: activeTimeframe,
-                exclusiveView: true,
-                autoBackfill: false,
-              })
-              .then((subResp) => {
-                if (!isCancelled && subResp) {
-                  const st =
-                    typeof subResp.streamState === 'string'
-                      ? (subResp.streamState as
-                          | 'DISCONNECTED'
-                          | 'CONNECTING'
-                          | 'CONNECTED'
-                          | 'RECONNECTING'
-                          | 'ERROR')
-                      : 'DISCONNECTED';
-                  const ch =
-                    typeof subResp.channelName === 'string' ? subResp.channelName : null;
-                  const subErr =
-                    typeof subResp.error === 'string' && subResp.error.trim()
-                      ? subResp.error
-                      : null;
-                  setStreamStatus(st, ch, subErr);
-                }
-              })
-              .catch(() => {
-                // Keep historical view working even if live subscription call fails
-              });
-          }
         }
       })
       .catch((err: unknown) => {
@@ -1449,8 +1587,18 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     return () => {
       isCancelled = true;
       void backendClient.flushPendingLogicalRange();
+      if (window.insiderview?.stream) {
+        void backendClient
+          .unsubscribeStream({
+            instrumentId: targetIdentifier,
+            timeframe: activeTimeframe,
+            ownerId,
+          })
+          .catch(() => {});
+      }
     };
   }, [
+    activeTabId,
     effectiveInstrumentId,
     selectedSymbol,
     activeTimeframe,
@@ -1522,9 +1670,30 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
   // 2b. Listen to real-time WebSocket stream events via contextBridge without React re-render storms
   useEffect(() => {
+    // Also subscribe to platform_v2 60fps RafChartRenderBuffer sink when active
+    const targetInst = effectiveInstrumentId || selectedSymbol;
+    const provider = activeInstrument?.dataProvider;
+    const detachV2Sink = v2Bridge.addCandleSink((rendered) => {
+      if (useAppStore.getState().isReplayActive) return;
+      for (const candle of rendered) {
+        if (
+          candle.timeframe.toLowerCase() === activeTimeframe.toLowerCase() ||
+          (candle.timeframe === '1H' && activeTimeframe === '1h')
+        ) {
+          controllerRef.current?.updateCandle(candle);
+          chartPricePublisherRef.current();
+        }
+      }
+    });
+    if (v2Bridge.isActive() && targetInst) {
+      void v2Bridge.switchChart(targetInst, activeTimeframe, provider).catch(() => {});
+    }
+
     const streamApi = window.insiderview?.stream;
     if (!streamApi?.onEvent) {
-      return;
+      return () => {
+        detachV2Sink();
+      };
     }
     const targetKey = (effectiveInstrumentId || selectedSymbol).trim().toUpperCase();
     const expectedProduct = activeInstrument?.productType;
@@ -1567,6 +1736,49 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           if (isMatch && rec.updatedWindow && rec.candles) {
             const st = useAppStore.getState();
             setCandlesAndGaps(rec.candles, st.dataGaps, st.candleCoverage, null);
+          }
+          const needsFootprintClusters =
+            isTradeFootprintActive ||
+            Boolean(useAppStore.getState().chartSettings.showLargeOrderBubbles) ||
+            drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp');
+          if (isMatch && needsFootprintClusters) {
+            const tfSec = Math.max(1, getNominalTimeframeDurationSec(activeTimeframe) ?? 60);
+            const reconciledStartMs = rawCandles[0].openTimeMs;
+            const reconciledEndMs = rawCandles[rawCandles.length - 1].openTimeMs + tfSec * 1000;
+            const captureKey = activeSeriesKeyRef.current;
+            void backendClient
+              .fetchFootprintClusters({
+                instrumentId: effectiveInstrumentId,
+                symbol: selectedSymbol,
+                timeframe: activeTimeframe,
+                startTimeMs: reconciledStartMs,
+                endTimeMs: reconciledEndMs,
+                limit: Math.max(10, rawCandles.length + 2),
+              })
+              .then((fpResp) => {
+                if (activeSeriesKeyRef.current !== captureKey) return;
+                if (!fpResp?.candles || fpResp.candles.length === 0) return;
+                const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
+                for (const c of fpResp.candles) {
+                  const existing = mergedMap.get(c.candleOpenMs);
+                  if (!existing || (c.updatedAtMs ?? 0) >= (existing.updatedAtMs ?? 0)) {
+                    mergedMap.set(c.candleOpenMs, c);
+                  }
+                }
+                const sorted = Array.from(mergedMap.values()).sort(
+                  (a, b) => a.candleOpenMs - b.candleOpenMs,
+                );
+                footprintCandlesMapRef.current = mergedMap;
+                footprintCandlesSortedRef.current = sorted;
+                footprintOverlayRef.current?.setCandles(sorted);
+                setFootprintMeta((prev) => ({
+                  ...prev,
+                  latestCandle: sorted[sorted.length - 1] ?? prev.latestCandle,
+                  candleCount: sorted.length,
+                }));
+                setSvgTick((t) => t + 1);
+              })
+              .catch(() => {});
           }
         }
         return;
@@ -1622,8 +1834,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             if (tickRes.completedCandle) {
               controllerRef.current?.updateCandle(tickRes.completedCandle);
             }
-            controllerRef.current?.updateCandle(tickRes.updatedCandle);
-            recordLiveCandleUpdate(tickRes.updatedCandle);
+            const enrichedTickCandle: CanonicalCandle = {
+              ...tickRes.updatedCandle,
+              instrumentId:
+                effectiveInstrumentId || selectedInstrumentId || rawCandle.instrumentId,
+            };
+            controllerRef.current?.updateCandle(enrichedTickCandle);
+            recordLiveCandleUpdate(enrichedTickCandle);
             chartPricePublisherRef.current();
             rendererFrameCapController.recordEventReceived('candle');
           }
@@ -1634,14 +1851,28 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             effectiveInstrumentId || selectedSymbol,
             activeTimeframe,
           );
+          const currentCandles = useAppStore.getState().candles;
+          const prevMatchingCandle =
+            (seriesWin?.liveCandle && seriesWin.liveCandle.openTimeMs === rawCandle.openTimeMs
+              ? seriesWin.liveCandle
+              : null) ??
+            (currentCandles.length > 0 && currentCandles[currentCandles.length - 1].openTimeMs === rawCandle.openTimeMs
+              ? currentCandles[currentCandles.length - 1]
+              : null);
+          const mergedLiveCandle =
+            liveApplied.appliedCandle && liveApplied.appliedCandle.openTimeMs === rawCandle.openTimeMs
+              ? mergeCandlePreservingRange(prevMatchingCandle, liveApplied.appliedCandle)
+              : mergeCandlePreservingRange(prevMatchingCandle, rawCandle);
+          const mergedCompletedCandle = liveApplied.appliedCompletedCandle ?? rawCompleted;
+
           if (!seriesWin?.hasMoreAfter || liveApplied.updatedWindow) {
-            if (rawCompleted && isValidCanonicalCandle(rawCompleted)) {
-              controllerRef.current?.updateCandle(rawCompleted);
+            if (mergedCompletedCandle && isValidCanonicalCandle(mergedCompletedCandle)) {
+              controllerRef.current?.updateCandle(mergedCompletedCandle);
             }
-            controllerRef.current?.updateCandle(rawCandle);
+            controllerRef.current?.updateCandle(mergedLiveCandle);
             chartPricePublisherRef.current();
           }
-          recordLiveCandleUpdate(rawCandle);
+          recordLiveCandleUpdate(mergedLiveCandle);
           rendererFrameCapController.recordEventReceived('candle');
           if (drawingsRef.current.some((d) => d.tool === 'avp' || d.tool === 'frvp' || d.tool === 'adp' || d.tool === 'frdp')) {
             const now = Date.now();
@@ -1649,54 +1880,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               lastSvgTickTimeRef.current = now;
               svgViewportHostRef.current?.syncNow(false);
             }
-          }
-          if (isInnerFootprintActive && !innerFootprintRefreshTimerRef.current) {
-            const reqSeriesKey = `${effectiveInstrumentId || selectedSymbol}:${activeTimeframe}:inner`;
-            innerFootprintRefreshTimerRef.current = setTimeout(() => {
-              innerFootprintRefreshTimerRef.current = null;
-              if (
-                activeSeriesKeyRef.current !== `${effectiveInstrumentId || selectedSymbol}::${activeTimeframe}` &&
-                !isInnerFootprintActive
-              ) {
-                return;
-              }
-              void historicalDataManager
-                .loadInitialInnerFootprint({
-                  instrumentId: effectiveInstrumentId,
-                  symbol: selectedSymbol,
-                  timeframe: activeTimeframe,
-                  limit: 3,
-                })
-                .then((fpWindow) => {
-                  const currentKey = `${effectiveInstrumentId || selectedSymbol}:${activeTimeframe}:inner`;
-                  if (currentKey !== reqSeriesKey) return;
-                  const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
-                  for (const c of fpWindow.candles) {
-                    mergedMap.set(c.candleOpenMs, c);
-                  }
-                  const sorted = Array.from(mergedMap.values()).sort(
-                    (a, b) => a.candleOpenMs - b.candleOpenMs,
-                  );
-                  footprintCandlesMapRef.current = mergedMap;
-                  footprintOverlayRef.current?.setCandles(sorted);
-                  const latest = sorted.length > 0 ? sorted[sorted.length - 1] : null;
-                  const anyGap = sorted.some(
-                    (c) =>
-                      c.completenessStatus === 'PARTIAL_RECONNECT_GAP' ||
-                      c.completenessStatus === 'GAP_DETECTED' ||
-                      c.completenessStatus === 'DEGRADED_LOCAL_OVERFLOW' ||
-                      c.completenessStatus === 'DEGRADED_UNKNOWN_ATTRIBUTION',
-                  );
-                  setFootprintMeta((prev) => ({
-                    ...prev,
-                    availability: fpWindow.availability ?? prev.availability,
-                    latestCandle: latest,
-                    candleCount: sorted.length,
-                    hasGap: anyGap,
-                  }));
-                })
-                .catch(() => {});
-            }, 3000);
           }
         } else if (!isActiveMatch && rawCandle && isValidCanonicalCandle(rawCandle) && eventTf.toLowerCase() === activeTimeframe.toLowerCase()) {
           const isOption = isOptionSymbolLike(curSym, effectiveInstrumentId);
@@ -1802,19 +1985,46 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       } else if (event.type === 'stream_status_changed') {
         const payload = event.payload;
         const evProduct = String(payload.productType || '');
-        const evProvider = String(payload.provider || '');
+        const evProvider = String(payload.provider || '').toUpperCase();
+        const evInstId = String(payload.instrumentId || '').trim().toUpperCase();
+        const evSym = String(payload.symbol || '').trim().toUpperCase();
+        const adapterStatus = payload.adapterStatus as
+          | {
+              state?: 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'ERROR';
+              active_channels?: string[];
+              last_error?: string | null;
+            }
+          | undefined;
+        const rawChannel =
+          adapterStatus?.active_channels?.[0] ||
+          (payload.channelName ? String(payload.channelName) : null);
+        const channelSym = rawChannel && rawChannel.includes('@')
+          ? rawChannel.split('@')[0].trim().toUpperCase()
+          : '';
+        const normCurSym = selectedSymbol.toUpperCase().replace(/^(?:NSE|BSE):/i, '').replace(/[-_/]/g, '');
+        const normEvSym = evSym.replace(/^(?:NSE|BSE):/i, '').replace(/[-_/]/g, '');
+        const normChanSym = channelSym.replace(/^(?:NSE|BSE):/i, '').replace(/[-_/]/g, '');
+
+        const symbolDisqualified =
+          (evInstId &&
+            evInstId !== targetKey &&
+            (!effectiveInstrumentId || evInstId !== effectiveInstrumentId.toUpperCase()) &&
+            normEvSym &&
+            normEvSym !== normCurSym) ||
+          (normEvSym && normEvSym !== normCurSym) ||
+          (normChanSym && normChanSym !== normCurSym);
+
+        const activeProvUpper = (activeInstrument?.dataProvider || '').toUpperCase();
+        const providerDisqualified =
+          Boolean(evProvider && activeProvUpper && !evProvider.startsWith(activeProvUpper.split('_')[0]) && !activeProvUpper.startsWith(evProvider.split('_')[0]));
+
         const matchesCurrent =
-          (!expectedProduct || evProduct === expectedProduct) ||
-          (evProvider && activeInstrument?.dataProvider === evProvider);
+          !symbolDisqualified &&
+          !providerDisqualified &&
+          ((!expectedProduct || evProduct === expectedProduct) ||
+            Boolean(evProvider && activeProvUpper === evProvider));
 
         if (matchesCurrent) {
-          const adapterStatus = payload.adapterStatus as
-            | {
-                state?: 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'ERROR';
-                active_channels?: string[];
-                last_error?: string | null;
-              }
-            | undefined;
           const rawState =
             adapterStatus?.state ||
             (typeof payload.state === 'string'
@@ -1822,9 +2032,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               : undefined);
 
           if (rawState) {
-            const rawChannel =
-              adapterStatus?.active_channels?.[0] ||
-              (payload.channelName ? String(payload.channelName) : null);
             const rawErr =
               adapterStatus?.last_error ?? (payload.error ? String(payload.error) : null);
             setStreamStatus(
@@ -1832,6 +2039,16 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               rawChannel,
               rawErr,
             );
+          }
+        }
+      } else if (event.type === 'live_quote_update') {
+        const p = event.payload;
+        const instId = String(p?.instrumentId || '').trim();
+        if (instId) {
+          const store = useAppStore.getState();
+          const quoteSnap = buildQuoteTickerSnapshot(p, store.tickerSnapshots[instId]);
+          if (quoteSnap) {
+            store.setTickerSnapshot(quoteSnap.instrumentId, quoteSnap);
           }
         }
       } else if (event.type === 'stream_gap_recorded') {
@@ -1891,12 +2108,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             if (!footprintSummaryTimerRef.current) {
               footprintSummaryTimerRef.current = setTimeout(() => {
                 footprintSummaryTimerRef.current = null;
-                const keys = Array.from(footprintCandlesMapRef.current.keys()).sort((a, b) => a - b);
-                const latest =
-                  keys.length > 0
-                    ? footprintCandlesMapRef.current.get(keys[keys.length - 1]) ?? null
-                    : null;
-                const anyGap = Array.from(footprintCandlesMapRef.current.values()).some(
+                const sorted = Array.from(footprintCandlesMapRef.current.values()).sort(
+                  (a, b) => a.candleOpenMs - b.candleOpenMs,
+                );
+                footprintCandlesSortedRef.current = sorted;
+                const latest = sorted.length > 0 ? sorted[sorted.length - 1] : null;
+                const anyGap = sorted.some(
                   (c) =>
                     c.completenessStatus === 'PARTIAL_RECONNECT_GAP' ||
                     c.completenessStatus === 'GAP_DETECTED' ||
@@ -1921,10 +2138,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         clearTimeout(footprintSummaryTimerRef.current);
         footprintSummaryTimerRef.current = null;
       }
-      if (innerFootprintRefreshTimerRef.current) {
-        clearTimeout(innerFootprintRefreshTimerRef.current);
-        innerFootprintRefreshTimerRef.current = null;
-      }
+      detachV2Sink();
       unsubscribe();
     };
   }, [
@@ -1933,7 +2147,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     activeTimeframe,
     activeInstrument?.productType,
     isTradeFootprintActive,
-    isInnerFootprintActive,
     recordLiveCandleUpdate,
     setStreamStatus,
   ]);
@@ -2000,27 +2213,26 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     );
   }, [liveOptionLtp, isOptionSymbol, effectivePrecision, effectiveInstrumentId, selectedSymbol, evaluatePaperOrdersAndPositions]);
 
+  const hasDeltaProfileTool = useMemo(
+    () =>
+      drawings.some((d) => d.tool === 'adp' || d.tool === 'frdp') ||
+      activeDrawingTool === 'adp' ||
+      activeDrawingTool === 'frdp',
+    [drawings, activeDrawingTool],
+  );
+
   // 2c. Load persisted + in-memory Footprint clusters whenever Footprint overlay or Delta Profile is active
   useEffect(() => {
     footprintCandlesMapRef.current.clear();
+    footprintCandlesSortedRef.current = [];
     footprintOverlayRef.current?.clear();
-    const hasDeltaProfileTool =
-      drawings.some((d) => d.tool === 'adp' || d.tool === 'frdp') ||
-      activeDrawingTool === 'adp' ||
-      activeDrawingTool === 'frdp';
     const showVolumeBubbles = Boolean(chartSettings.showLargeOrderBubbles);
-    if (!isFootprintActive && !hasDeltaProfileTool && !showVolumeBubbles) {
-      return;
-    }
-    if (isTradeFootprintActive && activeInstrument?.productType === 'FOREX') {
-      setFootprintMeta({
-        loading: false,
-        error: null,
-        availability: null,
-        latestCandle: null,
-        candleCount: 0,
-        hasGap: false,
-      });
+    const isForex = activeInstrument?.productType === 'FOREX';
+    if (
+      !isFootprintActive &&
+      !hasDeltaProfileTool &&
+      (!showVolumeBubbles || isForex)
+    ) {
       return;
     }
     if (connectionState !== 'CONNECTED') {
@@ -2028,78 +2240,135 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
     let cancelled = false;
     setFootprintMeta((prev) => ({ ...prev, loading: true, error: null }));
-    const innerRangeParams = (() => {
-      if (!isInnerFootprintActive) return {};
-      const vis = controllerRef.current?.getSourceCandleVisibleRange();
-      const loaded = candles;
-      if (loaded.length > 0) {
-        const tailEndMs = loaded[loaded.length - 1].openTimeMs;
-        const isUltraHighTf = ['1D', '1W', '1M'].includes(activeTimeframe);
-        const isMidTf = ['3h', '4h', '6h', '8h', '12h'].includes(activeTimeframe);
-        const maxAllowedCount = isUltraHighTf ? 5 : isMidTf ? 15 : 80;
-        const defaultMinCount = isUltraHighTf ? 3 : isMidTf ? 8 : 50;
-        const targetCount = Math.min(maxAllowedCount, Math.max(defaultMinCount, isUltraHighTf ? 3 : isMidTf ? 8 : loaded.length));
-        const minAllowedIdx = Math.max(0, loaded.length - maxAllowedCount);
-        let startMs = loaded[minAllowedIdx].openTimeMs;
-        if (vis && Number.isFinite(vis.from)) {
-          const idxVis = Math.max(0, Math.min(loaded.length - 1, Math.floor(vis.from)));
-          const bufferedIdx = Math.max(minAllowedIdx, idxVis - (isUltraHighTf ? 1 : isMidTf ? 2 : 10));
-          startMs = Math.max(loaded[minAllowedIdx].openTimeMs, loaded[bufferedIdx].openTimeMs);
-        }
-        return {
-          startTimeMs: startMs,
-          endTimeMs: tailEndMs,
-          limit: targetCount,
-        };
-      }
-      return { limit: ['1D', '1W', '1M'].includes(activeTimeframe) ? 3 : 60 };
-    })();
-    const fpLoader = isInnerFootprintActive
-      ? historicalDataManager.loadInitialInnerFootprint({
+
+    const thirtyDayBars = computeThirtyDayBarBudget(activeTimeframe);
+    const thirtyDaysStartMs = Date.now() - FOOTPRINT_LOOKBACK_MS;
+    const immediateBars = Math.min(thirtyDayBars, 3000);
+    const fpIdentity = effectiveInstrumentId || selectedSymbol;
+
+    const existingSeries = historicalDataManager.getSeriesWindow(fpIdentity, activeTimeframe);
+    if (
+      isFootprintActive &&
+      (!existingSeries || (existingSeries.hasMoreBefore && existingSeries.candles.length < immediateBars))
+    ) {
+      void historicalDataManager
+        .loadInitialWindow({
           instrumentId: effectiveInstrumentId,
           symbol: selectedSymbol,
           timeframe: activeTimeframe,
-          ...innerRangeParams,
+          limit: immediateBars,
         })
-      : historicalDataManager.loadInitialFootprint({
-          instrumentId: effectiveInstrumentId,
-          symbol: selectedSymbol,
-          timeframe: activeTimeframe,
-        });
+        .then((res) => {
+          if (cancelled) return;
+          const prevCount = existingSeries?.candles.length ?? 0;
+          if (res.candles.length > prevCount) {
+            setCandlesAndGaps(res.candles, res.gaps, res.coverage ?? null, res.error ?? null);
+          }
+        })
+        .catch(() => {});
+    }
+
+    const applyFootprintList = (
+      incoming: FootprintCandle[],
+      availability: FootprintAvailability | null,
+      loading: boolean,
+    ) => {
+      const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
+      for (const c of incoming) {
+        const existing = mergedMap.get(c.candleOpenMs);
+        if (!existing || (c.updatedAtMs ?? 0) >= (existing.updatedAtMs ?? 0)) {
+          mergedMap.set(c.candleOpenMs, c);
+        }
+      }
+      const sortedMerged = Array.from(mergedMap.values()).sort(
+        (a, b) => a.candleOpenMs - b.candleOpenMs,
+      );
+      footprintCandlesMapRef.current = mergedMap;
+      footprintCandlesSortedRef.current = sortedMerged;
+      footprintOverlayRef.current?.setCandles(sortedMerged);
+      const latest = sortedMerged.length > 0 ? sortedMerged[sortedMerged.length - 1] : null;
+      const hasGap = sortedMerged.some(
+        (c) =>
+          c.completenessStatus === 'PARTIAL_RECONNECT_GAP' ||
+          c.completenessStatus === 'GAP_DETECTED' ||
+          c.completenessStatus === 'BACKFILL_UNAVAILABLE' ||
+          c.completenessStatus === 'DEGRADED_LOCAL_OVERFLOW' ||
+          c.completenessStatus === 'DEGRADED_UNKNOWN_ATTRIBUTION',
+      );
+      setFootprintMeta({
+        loading,
+        error: null,
+        availability,
+        latestCandle: latest,
+        candleCount: sortedMerged.length,
+        hasGap,
+      });
+      setSvgTick((t) => t + 1);
+      return sortedMerged;
+    };
+
+    const fpLoader = historicalDataManager.loadInitialFootprint({
+      instrumentId: effectiveInstrumentId,
+      symbol: selectedSymbol,
+      timeframe: activeTimeframe,
+      limit: immediateBars,
+      ...(immediateBars >= thirtyDayBars ? { startTimeMs: thirtyDaysStartMs } : {}),
+      maxActiveFootprintCandles: Math.max(45_000, thirtyDayBars),
+    });
     void fpLoader
-      .then((fpWindow) => {
+      .then(async (fpWindow) => {
         if (cancelled) return;
-        // Preserve any live WS updates that arrived while the initial REST/IPC query was in flight
-        const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
-        for (const c of fpWindow.candles) {
-          const existing = mergedMap.get(c.candleOpenMs);
-          if (!existing || (c.updatedAtMs ?? 0) >= (existing.updatedAtMs ?? 0)) {
-            mergedMap.set(c.candleOpenMs, c);
+        const sortedMerged = applyFootprintList(
+          fpWindow.candles,
+          fpWindow.availability ?? null,
+          false,
+        );
+
+        // For sub-15m dense timeframes (5m/3m/1m), progressively backfill remaining older chunks back to 30 days
+        if (isFootprintActive && thirtyDayBars > immediateBars && fpWindow.hasMoreBefore && sortedMerged.length > 0) {
+          let oldestMs = sortedMerged[0].candleOpenMs;
+          const maxBudget = Math.max(50_000, thirtyDayBars);
+          for (let step = 0; step < 20 && !cancelled && oldestMs > thirtyDaysStartMs; step += 1) {
+            await new Promise((r) => setTimeout(r, 10));
+            if (cancelled) break;
+
+            const currentWin = historicalDataManager.getFootprintWindow(fpIdentity, activeTimeframe);
+            if (!currentWin || !currentWin.hasMoreBefore) break;
+
+            const [candlePageRes, fpList] = await Promise.all([
+              historicalDataManager.loadOlderPage({
+                instrumentId: effectiveInstrumentId,
+                symbol: selectedSymbol,
+                timeframe: activeTimeframe,
+                pageSize: 3000,
+                maxActiveCandles: maxBudget,
+              }),
+              historicalDataManager.loadOlderFootprintPage({
+                instrumentId: effectiveInstrumentId,
+                symbol: selectedSymbol,
+                timeframe: activeTimeframe,
+                endTimeMs: oldestMs - 1,
+                limit: 3000,
+                maxActiveFootprintCandles: maxBudget,
+              }),
+            ]);
+
+            if (cancelled) break;
+            if (candlePageRes && candlePageRes.addedCount > 0) {
+              setCandlesAndGaps(
+                candlePageRes.candles,
+                candlePageRes.gaps,
+                candlePageRes.coverage ?? null,
+                candlePageRes.error ?? null,
+              );
+            }
+            if (fpList.length === 0 || fpList[0].candleOpenMs >= oldestMs) {
+              break;
+            }
+            oldestMs = fpList[0].candleOpenMs;
+            applyFootprintList(fpList, currentWin.availability ?? fpWindow.availability ?? null, false);
           }
         }
-        const sortedMerged = Array.from(mergedMap.values()).sort(
-          (a, b) => a.candleOpenMs - b.candleOpenMs,
-        );
-        footprintCandlesMapRef.current = mergedMap;
-        footprintOverlayRef.current?.setCandles(sortedMerged);
-        const latest = sortedMerged.length > 0 ? sortedMerged[sortedMerged.length - 1] : null;
-        const hasGap = sortedMerged.some(
-          (c) =>
-            c.completenessStatus === 'PARTIAL_RECONNECT_GAP' ||
-            c.completenessStatus === 'GAP_DETECTED' ||
-            c.completenessStatus === 'BACKFILL_UNAVAILABLE' ||
-            c.completenessStatus === 'DEGRADED_LOCAL_OVERFLOW' ||
-            c.completenessStatus === 'DEGRADED_UNKNOWN_ATTRIBUTION',
-        );
-        setFootprintMeta({
-          loading: false,
-          error: null,
-          availability: fpWindow.availability ?? null,
-          latestCandle: latest,
-          candleCount: sortedMerged.length,
-          hasGap,
-        });
-        setSvgTick((t) => t + 1);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -2120,15 +2389,14 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   }, [
     isFootprintActive,
     isTradeFootprintActive,
-    isInnerFootprintActive,
     effectiveInstrumentId,
     selectedSymbol,
     activeTimeframe,
     activeInstrument?.productType,
     connectionState,
-    drawings,
-    activeDrawingTool,
+    hasDeltaProfileTool,
     chartSettings.showLargeOrderBubbles,
+    setCandlesAndGaps,
   ]);
 
   const handleResetChartView = useCallback(
@@ -2178,8 +2446,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         symbol: selectedSymbol,
         timeframe: activeTimeframe,
         visibleRange: ctrl.getSourceCandleVisibleRange(),
-        ...(activeChartType === 'renko'
-          ? { pageSize: 5000, maxActiveCandles: 120_000 }
+        ...(usesLogicalOrderflowTimeMap(activeChartType)
+          ? { pageSize: 10_000, maxActiveCandles: 120_000 }
           : {}),
       })
       .then((res) => {
@@ -2191,7 +2459,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             res.coverage ?? null,
             res.error ?? null,
           );
-          if ((isTradeFootprintActive || isInnerFootprintActive) && res.candles.length > 0) {
+          if (isFootprintActive && res.candles.length > 0) {
             const oldestLoadedFp = Array.from(footprintCandlesMapRef.current.keys()).reduce(
               (min, t) => Math.min(min, t),
               Infinity,
@@ -2199,20 +2467,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             const targetEnd = Number.isFinite(oldestLoadedFp)
               ? oldestLoadedFp - 1
               : res.candles[res.candles.length - 1].openTimeMs;
-            const fpPagePromise = isInnerFootprintActive
-              ? historicalDataManager.loadOlderInnerFootprintPage({
-                  instrumentId: effectiveInstrumentId,
-                  symbol: selectedSymbol,
-                  timeframe: activeTimeframe,
-                  endTimeMs: targetEnd,
-                  limit: 60,
-                })
-              : historicalDataManager.loadOlderFootprintPage({
-                  instrumentId: effectiveInstrumentId,
-                  symbol: selectedSymbol,
-                  timeframe: activeTimeframe,
-                  endTimeMs: targetEnd,
-                });
+            const fpPagePromise = historicalDataManager.loadOlderFootprintPage({
+              instrumentId: effectiveInstrumentId,
+              symbol: selectedSymbol,
+              timeframe: activeTimeframe,
+              endTimeMs: targetEnd,
+            });
             void fpPagePromise
               .then((fpList) => {
                 if (activeSeriesKeyRef.current !== expectedKey) return;
@@ -2224,6 +2484,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                   (a, b) => a.candleOpenMs - b.candleOpenMs,
                 );
                 footprintCandlesMapRef.current = mergedMap;
+                footprintCandlesSortedRef.current = sorted;
                 footprintOverlayRef.current?.setCandles(sorted);
               });
           }
@@ -2280,6 +2541,20 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
     controller.setChartType(activeChartType);
     chartPricePublisherRef.current();
+    if (!usesLogicalOrderflowTimeMap(activeChartType)) {
+      return;
+    }
+    const rafId =
+      typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame(() => {
+            historyCheckRef.current();
+          })
+        : 0;
+    return () => {
+      if (rafId && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
   }, [activeChartType]);
 
   // 5. Imperatively apply chart settings changes
@@ -2386,6 +2661,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       clientY: number,
       clampInside = false,
       preciseTime = false,
+      bypassMagnet = false,
     ): { pt: ChartPoint; x: number; y: number } | null => {
       const wrapper = wrapperRef.current;
       const controller = controllerRef.current;
@@ -2408,9 +2684,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         }
         return null;
       }
-      const price = magnetEnabled
-        ? snapPriceToNearestOhlc(raw.price, raw.timeSec, candles)
-        : raw.price;
+      const price =
+        magnetEnabled && !bypassMagnet
+          ? snapPriceToNearestOhlc(raw.price, raw.timeSec, candles)
+          : raw.price;
       return { pt: { timeSec: raw.timeSec, price }, x, y };
     },
     [candles, magnetEnabled],
@@ -2497,7 +2774,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       }
     }
 
-    const hit = resolveCanvasPoint(e.clientX, e.clientY, false, activeDrawingTool === 'brush');
+    const isBrushTool = activeDrawingTool === 'brush';
+    const usePreciseTime = isBrushTool || (!magnetEnabled && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp' && activeDrawingTool !== 'avp' && activeDrawingTool !== 'adp' && activeDrawingTool !== 'avwap' && activeDrawingTool !== 'vline');
+    const hit = resolveCanvasPoint(e.clientX, e.clientY, false, usePreciseTime, isBrushTool);
     if (!hit) return;
 
     if (activeDrawingTool === 'hline' || activeDrawingTool === 'vline' || activeDrawingTool === 'hray') {
@@ -2518,23 +2797,88 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
 
     if (activeDrawingTool === 'longPosition' || activeDrawingTool === 'shortPosition') {
-      let stepSec = 3600;
+      // Compute gap-safe candle step (median of recent diffs, immune to weekend/session gaps)
+      let stepSec = 900;
       if (candles.length >= 2) {
-        const diffSec = Math.round(
-          (candles[candles.length - 1].openTimeMs - candles[candles.length - 2].openTimeMs) / 1000,
-        );
-        if (diffSec >= 1) stepSec = diffSec;
+        const diffs: number[] = [];
+        const startIdx = Math.max(1, candles.length - 20);
+        for (let i = startIdx; i < candles.length; i++) {
+          const d = Math.round((candles[i].openTimeMs - candles[i - 1].openTimeMs) / 1000);
+          if (d >= 1) diffs.push(d);
+        }
+        if (diffs.length > 0) {
+          diffs.sort((a, b) => a - b);
+          stepSec = diffs[Math.floor(diffs.length * 0.25)];
+        }
       }
-      const endTimeSec = hit.pt.timeSec + stepSec * 12;
-      const minTickDelta = Number((10 ** -effectivePrecision).toFixed(effectivePrecision)) * 8;
-      const baseDelta = Math.max(Math.abs(hit.pt.price) * 0.0045, minTickDelta);
+
+      const controller = controllerRef.current;
+      const bounds = controller?.getPlotAreaBounds() ?? plotBounds;
       const isLong = activeDrawingTool === 'longPosition';
-      const targetPrice = isLong
-        ? hit.pt.price + baseDelta * 2
-        : Math.max(10 ** -effectivePrecision, hit.pt.price - baseDelta * 2);
-      const stopPrice = isLong
-        ? Math.max(10 ** -effectivePrecision, hit.pt.price - baseDelta)
-        : hit.pt.price + baseDelta;
+      const minTick = 10 ** -effectivePrecision;
+      const minTickDelta = Number(minTick.toFixed(effectivePrecision)) * 5;
+      const roundPrice = (p: number) => Number(Math.max(minTick, p).toFixed(effectivePrecision));
+
+      // Viewport-proportional horizontal width (~14% of plot width, clamped 96–160px)
+      let endTimeSec = hit.pt.timeSec + stepSec * 10;
+      if (controller && bounds.width > 40) {
+        const defaultWidthPx = Math.max(96, Math.min(160, Math.round(bounds.width * 0.14)));
+        const rightPt = controller.coordinateToPoint(hit.x + defaultWidthPx, hit.y, false, true);
+        if (rightPt && Number.isFinite(rightPt.timeSec) && rightPt.timeSec > hit.pt.timeSec) {
+          endTimeSec = Math.round(rightPt.timeSec);
+        }
+      }
+
+      // Viewport-proportional vertical stop/target (compact ~7.5% stop, ~15% target => 1:2 RR)
+      let targetPrice: number | null = null;
+      let stopPrice: number | null = null;
+      if (controller && bounds.height > 60) {
+        const stopPx = Math.max(26, Math.min(48, Math.round(bounds.height * 0.075)));
+        const targetPx = stopPx * 2;
+        const tgtPt = controller.coordinateToPoint(
+          hit.x,
+          isLong ? hit.y - targetPx : hit.y + targetPx,
+          false,
+          true,
+        );
+        const stpPt = controller.coordinateToPoint(
+          hit.x,
+          isLong ? hit.y + stopPx : hit.y - stopPx,
+          false,
+          true,
+        );
+        if (
+          tgtPt &&
+          stpPt &&
+          Number.isFinite(tgtPt.price) &&
+          Number.isFinite(stpPt.price) &&
+          (isLong
+            ? tgtPt.price > hit.pt.price && stpPt.price < hit.pt.price
+            : tgtPt.price < hit.pt.price && stpPt.price > hit.pt.price)
+        ) {
+          targetPrice = roundPrice(tgtPt.price);
+          stopPrice = roundPrice(stpPt.price);
+        }
+      }
+
+      // Fallback when chart bounds are unavailable (e.g., headless tests): use recent ATR-like bar range
+      if (targetPrice === null || stopPrice === null) {
+        let avgRange = 0;
+        if (candles.length > 0) {
+          const sample = candles.slice(-14);
+          avgRange =
+            sample.reduce((sum, c) => sum + Math.max(0, c.high - c.low), 0) / sample.length;
+        }
+        const baseDelta = Math.max(
+          avgRange > 0 ? avgRange * 1.2 : Math.abs(hit.pt.price) * 0.001,
+          minTickDelta,
+        );
+        targetPrice = roundPrice(
+          isLong ? hit.pt.price + baseDelta * 2 : hit.pt.price - baseDelta * 2,
+        );
+        stopPrice = roundPrice(isLong ? hit.pt.price - baseDelta : hit.pt.price + baseDelta);
+      }
+
       const newObj = createDrawingForTool(activeDrawingTool, [
         hit.pt,
         { timeSec: endTimeSec, price: targetPrice },
@@ -2554,6 +2898,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
     if (activeDrawingTool === 'brush') {
       setIsBrushing(true);
+      brushDraftRef.current = [hit.pt];
+      brushLastScreenPtRef.current = { x: hit.x, y: hit.y };
       setDraftPoints([hit.pt]);
       return;
     }
@@ -2645,15 +2991,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         tag === 'SELECT' ||
         target?.isContentEditable
       ) {
-        if (e.key === 'Enter' && activeDrawingTool === 'path' && draftPoints.length >= 2) {
-        e.preventDefault();
-        commitPathDraft();
+        if (e.key === 'Escape') {
+          setTextDraftPoint(null);
+        }
         return;
       }
 
-      if (e.key === 'Escape') {
-          setTextDraftPoint(null);
-        }
+      if (e.key === 'Enter' && activeDrawingTool === 'path' && draftPoints.length >= 2) {
+        e.preventDefault();
+        commitPathDraft();
         return;
       }
 
@@ -2795,8 +3141,25 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       setDragMove(null);
       return;
     }
+    const isBrush = targetDrawing.tool === 'brush';
+    const usePrecise =
+      isBrush ||
+      (!magnetEnabled &&
+        targetDrawing.tool !== 'frvp' &&
+        targetDrawing.tool !== 'frdp' &&
+        targetDrawing.tool !== 'avp' &&
+        targetDrawing.tool !== 'adp' &&
+        targetDrawing.tool !== 'avwap' &&
+        targetDrawing.tool !== 'vline');
 
-    const onWindowMouseMove = (ev: MouseEvent) => {
+    let rafId: number | null = null;
+    let pendingEv: { clientX: number; clientY: number } | null = null;
+
+    const flushDragMove = () => {
+      rafId = null;
+      const ev = pendingEv;
+      if (!ev) return;
+      pendingEv = null;
       if (!dragMove.moved) {
         const dist = Math.hypot(
           ev.clientX - dragMove.startClientX,
@@ -2806,7 +3169,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         useAppStore.getState().pushDrawingsHistory();
         dragMove.moved = true;
       }
-      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true);
+      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true, usePrecise, isBrush);
       if (!hit) return;
       const dt = hit.pt.timeSec - dragMove.startPt.timeSec;
       const dp = hit.pt.price - dragMove.startPt.price;
@@ -2822,17 +3185,36 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       updateDrawing(dragMove.drawingId, nextPoints);
     };
 
+    const onWindowMouseMove = (ev: MouseEvent) => {
+      pendingEv = { clientX: ev.clientX, clientY: ev.clientY };
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(flushDragMove);
+        }
+      } else {
+        flushDragMove();
+      }
+    };
+
     const onWindowMouseUp = () => {
+      if (rafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (pendingEv) flushDragMove();
       setDragMove(null);
     };
 
     window.addEventListener('mousemove', onWindowMouseMove);
     window.addEventListener('mouseup', onWindowMouseUp);
     return () => {
+      if (rafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener('mousemove', onWindowMouseMove);
       window.removeEventListener('mouseup', onWindowMouseUp);
     };
-  }, [dragMove, drawingsLocked, resolveCanvasPoint, updateDrawing]);
+  }, [dragMove, drawingsLocked, magnetEnabled, resolveCanvasPoint, updateDrawing]);
 
   useEffect(() => {
     if (!dragAnchor || drawingsLocked) return;
@@ -2841,9 +3223,25 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       setDragAnchor(null);
       return;
     }
+    const isBrush = targetDrawing.tool === 'brush';
+    const usePrecise =
+      isBrush ||
+      (!magnetEnabled &&
+        targetDrawing.tool !== 'frvp' &&
+        targetDrawing.tool !== 'frdp' &&
+        targetDrawing.tool !== 'avp' &&
+        targetDrawing.tool !== 'adp' &&
+        targetDrawing.tool !== 'avwap');
 
-    const onWindowMouseMove = (ev: MouseEvent) => {
-      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true);
+    let rafId: number | null = null;
+    let pendingEv: { clientX: number; clientY: number } | null = null;
+
+    const flushDragAnchor = () => {
+      rafId = null;
+      const ev = pendingEv;
+      if (!ev) return;
+      pendingEv = null;
+      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true, usePrecise, isBrush);
       if (!hit) return;
       if (!dragAnchor.moved) {
         useAppStore.getState().pushDrawingsHistory();
@@ -2895,17 +3293,36 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       updateDrawing(dragAnchor.drawingId, nextPoints);
     };
 
+    const onWindowMouseMove = (ev: MouseEvent) => {
+      pendingEv = { clientX: ev.clientX, clientY: ev.clientY };
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(flushDragAnchor);
+        }
+      } else {
+        flushDragAnchor();
+      }
+    };
+
     const onWindowMouseUp = () => {
+      if (rafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (pendingEv) flushDragAnchor();
       setDragAnchor(null);
     };
 
     window.addEventListener('mousemove', onWindowMouseMove);
     window.addEventListener('mouseup', onWindowMouseUp);
     return () => {
+      if (rafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener('mousemove', onWindowMouseMove);
       window.removeEventListener('mouseup', onWindowMouseUp);
     };
-  }, [dragAnchor, drawingsLocked, resolveCanvasPoint, updateDrawing]);
+  }, [dragAnchor, drawingsLocked, magnetEnabled, resolveCanvasPoint, updateDrawing]);
 
   useEffect(() => {
     if (!dragBoxResize || drawingsLocked) return;
@@ -2914,9 +3331,18 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       setDragBoxResize(null);
       return;
     }
+    const isBrush = targetDrawing.tool === 'brush';
+    const usePrecise = isBrush || !magnetEnabled;
 
-    const onWindowMouseMove = (ev: MouseEvent) => {
-      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true);
+    let rafId: number | null = null;
+    let pendingEv: { clientX: number; clientY: number } | null = null;
+
+    const flushBoxResize = () => {
+      rafId = null;
+      const ev = pendingEv;
+      if (!ev) return;
+      pendingEv = null;
+      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true, usePrecise, isBrush);
       if (!hit) return;
       if (!dragBoxResize.moved) {
         useAppStore.getState().pushDrawingsHistory();
@@ -2948,42 +3374,80 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       updateDrawing(dragBoxResize.drawingId, nextPoints);
     };
 
+    const onWindowMouseMove = (ev: MouseEvent) => {
+      pendingEv = { clientX: ev.clientX, clientY: ev.clientY };
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(flushBoxResize);
+        }
+      } else {
+        flushBoxResize();
+      }
+    };
+
     const onWindowMouseUp = () => {
+      if (rafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (pendingEv) flushBoxResize();
       setDragBoxResize(null);
     };
 
     window.addEventListener('mousemove', onWindowMouseMove);
     window.addEventListener('mouseup', onWindowMouseUp);
     return () => {
+      if (rafId !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener('mousemove', onWindowMouseMove);
       window.removeEventListener('mouseup', onWindowMouseUp);
     };
-  }, [dragBoxResize, drawingsLocked, resolveCanvasPoint, updateDrawing]);
+  }, [dragBoxResize, drawingsLocked, magnetEnabled, resolveCanvasPoint, updateDrawing]);
 
   const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     if (isReplaySelecting) {
       const hit = resolveCanvasPoint(e.clientX, e.clientY, true);
       if (hit) {
+        hoverPointRef.current = hit.pt;
         setHoverPoint(hit.pt);
       }
       return;
     }
     if (!isDrawingInteractive) return;
     if (isBrushing && activeDrawingTool === 'brush') {
-      const hit = resolveCanvasPoint(e.clientX, e.clientY, true, true);
+      const hit = resolveCanvasPoint(e.clientX, e.clientY, true, true, true);
       if (hit) {
-        setDraftPoints((prev) => {
-          const last = prev[prev.length - 1];
-          if (last && Math.abs(last.timeSec - hit.pt.timeSec) < 0.0001 && Math.abs(last.price - hit.pt.price) < 0.0001) {
-            return prev;
+        const lastScr = brushLastScreenPtRef.current;
+        if (lastScr && Math.hypot(hit.x - lastScr.x, hit.y - lastScr.y) < 2.5) {
+          return;
+        }
+        brushLastScreenPtRef.current = { x: hit.x, y: hit.y };
+        brushDraftRef.current.push(hit.pt);
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          if (brushRafRef.current === null) {
+            brushRafRef.current = window.requestAnimationFrame(() => {
+              brushRafRef.current = null;
+              setDraftPoints([...brushDraftRef.current]);
+            });
           }
-          return [...prev, hit.pt];
-        });
+        } else {
+          setDraftPoints([...brushDraftRef.current]);
+        }
       }
       return;
     }
-    const hit = resolveCanvasPoint(e.clientX, e.clientY, true);
+    const usePrecise =
+      !magnetEnabled &&
+      activeDrawingTool !== 'frvp' &&
+      activeDrawingTool !== 'frdp' &&
+      activeDrawingTool !== 'avp' &&
+      activeDrawingTool !== 'adp' &&
+      activeDrawingTool !== 'avwap' &&
+      activeDrawingTool !== 'vline';
+    const hit = resolveCanvasPoint(e.clientX, e.clientY, true, usePrecise, false);
     if (!hit) return;
+    hoverPointRef.current = hit.pt;
     setHoverPoint(hit.pt);
   };
 
@@ -3062,11 +3526,33 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     });
   };
 
+  const commitActiveBrushStroke = useCallback(() => {
+    if (brushRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(brushRafRef.current);
+      brushRafRef.current = null;
+    }
+    const rawPts = brushDraftRef.current.length >= 2 ? brushDraftRef.current : draftPoints;
+    if (rawPts.length >= 2) {
+      const simplified = simplifyBrushPoints(rawPts, controllerRef.current, 1.5);
+      const created = createDrawingForTool('brush', simplified);
+      addDrawing(created);
+      setSelectedDrawingId(created.id);
+      finishActiveDrawing();
+    }
+    brushDraftRef.current = [];
+    brushLastScreenPtRef.current = null;
+    setIsBrushing(false);
+    setDraftPoints([]);
+  }, [addDrawing, createDrawingForTool, draftPoints, finishActiveDrawing, setSelectedDrawingId]);
+
   const handleSvgMouseUp = (e?: React.MouseEvent<SVGSVGElement>) => {
-    if (isBrushing && activeDrawingTool === 'brush' && draftPoints.length >= 2) {
-      addDrawing(createDrawingForTool('brush', draftPoints));
+    if (isBrushing && activeDrawingTool === 'brush') {
+      commitActiveBrushStroke();
+      return;
     }
     if (isBrushing) {
+      brushDraftRef.current = [];
+      brushLastScreenPtRef.current = null;
       setIsBrushing(false);
       setDraftPoints([]);
     }
@@ -3089,8 +3575,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const clientY = e ? e.clientY : start.clientY;
       const dist = Math.hypot(clientX - start.clientX, clientY - start.clientY);
       if (dist >= 6) {
-        const hit = resolveCanvasPoint(clientX, clientY, true);
-        const endPt = hit?.pt ?? hoverPoint;
+        const usePrecise =
+          !magnetEnabled && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp';
+        const hit = resolveCanvasPoint(clientX, clientY, true, usePrecise, false);
+        const endPt = hit?.pt ?? hoverPointRef.current ?? hoverPoint;
         if (endPt) {
           if (activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp') {
             const t0 = draftPoints[0].timeSec;
@@ -3127,7 +3615,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   };
 
   useEffect(() => {
+    if (!isBrushing && draftPoints.length === 0) return;
     const onWindowMouseUp = (e: MouseEvent) => {
+      if (isBrushing && activeDrawingTool === 'brush') {
+        commitActiveBrushStroke();
+        return;
+      }
       if (
         (activeDrawingTool === 'frvp' ||
           activeDrawingTool === 'frdp' ||
@@ -3144,8 +3637,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         draftDragStartRef.current = null;
         const dist = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
         if (dist >= 6) {
-          const hit = resolveCanvasPoint(e.clientX, e.clientY, true);
-          const endPt = hit?.pt ?? hoverPoint;
+          const usePrecise =
+            !magnetEnabled && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp';
+          const hit = resolveCanvasPoint(e.clientX, e.clientY, true, usePrecise, false);
+          const endPt = hit?.pt ?? hoverPointRef.current;
           if (endPt) {
             if (activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp') {
               const t0 = draftPoints[0].timeSec;
@@ -3167,6 +3662,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               setSelectedDrawingId(newObj.id);
               setDraftPoints([]);
               setHoverPoint(null);
+              hoverPointRef.current = null;
               finishActiveDrawing();
               return;
             }
@@ -3175,6 +3671,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             setSelectedDrawingId(newObj.id);
             setDraftPoints([]);
             setHoverPoint(null);
+            hoverPointRef.current = null;
             finishActiveDrawing();
           }
         }
@@ -3185,12 +3682,14 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   }, [
     activeDrawingTool,
     candles,
+    commitActiveBrushStroke,
     draftPoints,
-    hoverPoint,
+    finishActiveDrawing,
+    isBrushing,
+    magnetEnabled,
     resolveCanvasPoint,
     addDrawing,
     createDrawingForTool,
-    setActiveDrawingTool,
     setSelectedDrawingId,
   ]);
 
@@ -3296,7 +3795,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             }
             setSelectedDrawingId(drawing.id);
             if (!isItemLocked) {
-              const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true);
+              const isBrushDraw = drawing.tool === 'brush';
+              const usePreciseStart =
+                isBrushDraw ||
+                (!magnetEnabled &&
+                  drawing.tool !== 'frvp' &&
+                  drawing.tool !== 'frdp' &&
+                  drawing.tool !== 'avp' &&
+                  drawing.tool !== 'adp' &&
+                  drawing.tool !== 'avwap' &&
+                  drawing.tool !== 'vline');
+              const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true, usePreciseStart, isBrushDraw);
               if (hit) {
                 setDragMove({
                   drawingId: drawing.id,
@@ -3631,7 +4140,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                   />
                   <circle
                     key={`brush-anchor-end`}
-                    data-testid={`drawing-anchor-${drawing.id}-${pts.length - 1}`}
+                    data-testid={`drawing-anchor-${drawing.id}-${drawing.points.length - 1}`}
                     cx={pts[pts.length - 1].x}
                     cy={pts[pts.length - 1].y}
                     r={isSelected ? 5.5 : 4.8}
@@ -3646,7 +4155,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                       if (isItemLocked || isDraft) return;
                       ev.stopPropagation();
                       setSelectedDrawingId(drawing.id);
-                      setDragAnchor({ drawingId: drawing.id, pointIndex: pts.length - 1 });
+                      setDragAnchor({ drawingId: drawing.id, pointIndex: drawing.points.length - 1 });
                     }}
                   />
                 </>
@@ -3760,6 +4269,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
 
     if (drawing.tool === 'avp') {
+      if (avpSettings.hidden) {
+        return null;
+      }
       const formatAxisDate = (sec: number) => {
         const d = new Date(sec * 1000);
         const dayName = d.toLocaleDateString('en-US', { weekday: 'short' });
@@ -3777,25 +4289,28 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const chartCandles = controller.getValidCandles();
       const candleList = chartCandles.length > 0 ? chartCandles : candles;
 
-      // Find anchor candle index (matching or closest to t0)
-      let anchorIdx = candleList.findIndex((c) => Math.floor(c.openTimeMs / 1000) >= t0);
-      if (anchorIdx === -1) {
-        anchorIdx = Math.max(0, candleList.length - 1);
-      } else if (anchorIdx > 0) {
-        const prevC = candleList[anchorIdx - 1];
-        const nextC = candleList[anchorIdx];
-        const tPrev = Math.floor(prevC.openTimeMs / 1000);
-        const tNext = Math.floor(nextC.openTimeMs / 1000);
-        if (Math.abs(t0 - tPrev) < Math.abs(t0 - tNext)) {
-          anchorIdx = anchorIdx - 1;
+      // Binary-search anchor candle index (O(log N) instead of O(N) findIndex + unconditional slice)
+      let anchorIdx = 0;
+      if (candleList.length > 0) {
+        let lo = 0;
+        let hi = candleList.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (Math.floor(candleList[mid].openTimeMs / 1000) < t0) lo = mid + 1;
+          else hi = mid;
+        }
+        anchorIdx = lo >= candleList.length ? candleList.length - 1 : lo;
+        if (anchorIdx > 0) {
+          const tPrev = Math.floor(candleList[anchorIdx - 1].openTimeMs / 1000);
+          const tNext = Math.floor(candleList[anchorIdx].openTimeMs / 1000);
+          if (Math.abs(t0 - tPrev) < Math.abs(t0 - tNext)) {
+            anchorIdx = anchorIdx - 1;
+          }
         }
       }
 
-      // Filter candles from anchor bar (t0) up to latest candle live
-      const profileCandles = candleList.slice(anchorIdx);
-
-      // Latest candle coordinate or right edge
-      const latestCandle = profileCandles[profileCandles.length - 1] ?? candleList[candleList.length - 1];
+      const avpCount = Math.max(0, candleList.length - anchorIdx);
+      const latestCandle = candleList.length > 0 ? candleList[candleList.length - 1] : undefined;
       const lastCandleX = latestCandle
         ? (controller.timeToCoordinate(Math.floor(latestCandle.openTimeMs / 1000)) ?? w)
         : w;
@@ -3805,7 +4320,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const maxX = Math.max(anchorX, lastCandleX);
 
       // Compute volume profile for this anchored range with deterministic caching
-      const avpKey = `${drawing.id}:${anchorIdx}:${profileCandles.length}:${latestCandle?.openTimeMs}:${latestCandle?.close}:${avpSettings.rowSize}:${avpSettings.rowsLayout}:${avpSettings.valueAreaPercent}:${avpSettings.volumeMode}:${effectivePrecision}:${activeInstrument?.pipSize}`;
+      const avpSmoothing = avpSettings.smoothingStrength ?? 3;
+      const avpInstitutional = avpSettings.institutionalMode !== false;
+      const avpShowHvnLvn = avpSettings.showHvnLvn !== false;
+      const avpHvnZ = avpSettings.hvnZThreshold ?? 0.95;
+      const avpLvnZ = avpSettings.lvnZThreshold ?? -0.55;
+      const avpFpSize = footprintCandlesMapRef.current.size;
+      const avpKey = `${drawing.id}:${activeInstrument?.id ?? ''}:${t0}:${anchorIdx}:${avpCount}:${latestCandle?.openTimeMs}:${latestCandle?.close}:${latestCandle?.volume}:${avpFpSize}:${avpSettings.rowSize}:${avpSettings.rowsLayout}:${avpSettings.valueAreaPercent}:${avpSettings.volumeMode}:${avpSmoothing}:${avpHvnZ}:${avpLvnZ}:${effectivePrecision}:${activeInstrument?.pipSize}`;
       const cached = avpProfileCacheRef.current.get(drawing.id);
       let profileRes: VolumeProfileResult | null = null;
       let pHigh = pr0;
@@ -3816,6 +4337,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         pHigh = cached.pHigh;
         pLow = cached.pLow;
       } else {
+        const profileCandles = candleList.slice(anchorIdx);
         if (profileCandles.length > 0) {
           pHigh = profileCandles[0].high;
           pLow = profileCandles[0].low;
@@ -3824,17 +4346,28 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             if (profileCandles[i].low < pLow) pLow = profileCandles[i].low;
           }
         }
-        profileRes = computeVolumeProfile(profileCandles.length > 0 ? profileCandles : candles.slice(-20), {
-          provider: activeInstrument?.dataProvider,
-          productType: activeInstrument?.productType,
-          pipSize: activeInstrument?.pipSize,
-          pricePrecision: effectivePrecision,
-          rowsLayout: avpSettings.rowsLayout,
-          rowSize: avpSettings.rowSize,
-          volumeMode: avpSettings.volumeMode,
-          valueAreaPercent: avpSettings.valueAreaPercent,
-        });
+        profileRes =
+          profileCandles.length > 0
+            ? computeVolumeProfile(profileCandles, {
+                provider: activeInstrument?.dataProvider,
+                productType: activeInstrument?.productType,
+                pipSize: activeInstrument?.pipSize,
+                pricePrecision: effectivePrecision,
+                rowsLayout: avpSettings.rowsLayout,
+                rowSize: avpSettings.rowSize,
+                volumeMode: avpSettings.volumeMode,
+                valueAreaPercent: avpSettings.valueAreaPercent,
+                smoothingStrength: avpSmoothing,
+                hvnZThreshold: avpHvnZ,
+                lvnZThreshold: avpLvnZ,
+                footprintCandlesMap: footprintCandlesMapRef.current,
+              })
+            : null;
         if (profileRes) {
+          if (avpProfileCacheRef.current.size >= 16 && !avpProfileCacheRef.current.has(drawing.id)) {
+            const oldest = avpProfileCacheRef.current.keys().next().value;
+            if (oldest !== undefined) avpProfileCacheRef.current.delete(oldest);
+          }
           avpProfileCacheRef.current.set(drawing.id, { key: avpKey, result: profileRes, pHigh, pLow });
         }
       }
@@ -3923,7 +4456,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             strokeWidth={showBorder ? (isSelected ? 1.5 : 1) : 0}
             strokeOpacity={showBorder ? (isSelected ? 0.75 : 0.3) : 0}
             strokeDasharray={isSelected ? undefined : '3 3'}
-            style={{ pointerEvents: drawingsLocked ? 'none' : 'all', cursor: groupCursor }}
+            style={{ pointerEvents: 'none' }}
           />
 
           {/* Anchor Vertical Line Guide */}
@@ -3950,16 +4483,59 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 const bTop = Math.min(yTop, yBot);
                 const bH = Math.max(1, Math.abs(yBot - yTop) - 0.5);
 
-                const barW = Math.max(1, (row.totalVolume / profileRes.maxRowVolume) * maxBarW);
+                const useSmoothed = avpInstitutional && avpSmoothing > 0 && profileRes.maxSmoothedVolume > 0;
+                const effVol = useSmoothed ? row.smoothedVolume : row.totalVolume;
+                const barDenom = useSmoothed ? profileRes.maxSmoothedVolume : profileRes.maxRowVolume;
+                const barW = Math.max(1, (effVol / barDenom) * maxBarW);
                 const buyFrac = row.totalVolume > 0 ? row.buyVolume / row.totalVolume : 0.5;
                 const buyW = barW * buyFrac;
                 const sellW = barW - buyW;
 
-                const fillAlpha = row.inValueArea ? vaOpacity : outsideVaOpacity;
+                let fillAlpha = row.inValueArea ? vaOpacity : outsideVaOpacity;
+                if (avpInstitutional) {
+                  if (row.nodeType === 'hvn' || row.isPoc) {
+                    fillAlpha = Math.min(0.95, fillAlpha * 1.25);
+                  } else if (row.nodeType === 'lvn') {
+                    fillAlpha = Math.min(fillAlpha, 0.16);
+                  } else if (!row.inValueArea && row.zScore < 0.35) {
+                    fillAlpha = Math.min(fillAlpha, 0.12);
+                  }
+                }
                 const rowUpCol = row.inValueArea ? upColor : outsideUpColor;
                 const rowDnCol = row.inValueArea ? downColor : outsideDownColor;
 
                 const isRight = avpSettings.placement === 'right';
+                const avpVolMode = avpSettings.volumeMode ?? 'up_down';
+                if (avpVolMode === 'total') {
+                  const startX = isRight ? (minX + rectW) - barW : minX;
+                  return (
+                    <rect
+                      key={`avp-row-${drawing.id}-${idx}`}
+                      x={startX}
+                      y={bTop}
+                      width={barW}
+                      height={bH}
+                      fill={rowUpCol}
+                      fillOpacity={fillAlpha}
+                    />
+                  );
+                }
+                if (avpVolMode === 'delta') {
+                  const rowDelta = row.buyVolume - row.sellVolume;
+                  const deltaW = Math.max(1, (Math.abs(rowDelta) / Math.max(1e-9, profileRes.maxRowVolume)) * maxBarW);
+                  const startX = isRight ? (minX + rectW) - deltaW : minX;
+                  return (
+                    <rect
+                      key={`avp-row-${drawing.id}-${idx}`}
+                      x={startX}
+                      y={bTop}
+                      width={deltaW}
+                      height={bH}
+                      fill={rowDelta >= 0 ? rowUpCol : rowDnCol}
+                      fillOpacity={fillAlpha}
+                    />
+                  );
+                }
                 const startX = isRight ? (minX + rectW) - barW : minX;
                 return (
                   <g key={`avp-row-${drawing.id}-${idx}`}>
@@ -3995,9 +4571,51 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 y2={yPoc}
                 stroke={pocStroke}
                 strokeWidth={1.85}
-                strokeDasharray={avpSettings.pocLineStyle === 'dashed' ? '4 4' : undefined}
+                strokeDasharray={
+                  avpSettings.pocLineStyle === 'dashed'
+                    ? '4 4'
+                    : avpSettings.pocLineStyle === 'dotted'
+                      ? '2 2'
+                      : undefined
+                }
               />
               <line x1={minX} y1={yPoc} x2={pocEndX} y2={yPoc} stroke="transparent" strokeWidth={10} />
+            </g>
+          )}
+
+          {/* Institutional HVN (Acceptance) & LVN (Rejection) Lines for AVP */}
+          {profileRes && avpShowHvnLvn && (
+            <g data-testid={`avp-hvn-lvn-${drawing.id}`} style={{ pointerEvents: 'none' }}>
+              {profileRes.hvnNodes.map((node, ni) => {
+                if (Math.abs(node.price - profileRes.pocPrice) <= profileRes.priceStep * 1.25) return null;
+                const yn = controller.priceToCoordinate(node.price);
+                if (yn === null || yn < minY || yn > maxY) return null;
+                return (
+                  <g key={`avp-hvn-${ni}`}>
+                    <line x1={minX} y1={yn} x2={pocEndX} y2={yn} stroke="rgba(16, 185, 129, 0.72)" strokeWidth={1.1} strokeDasharray="3 3" />
+                    {avpSettings.showLabels && (
+                      <text x={minX + 4} y={yn - 3} fill="#10B981" fontSize={9.5} fontWeight={600}>
+                        HVN {node.price.toFixed(effectivePrecision)}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+              {profileRes.lvnNodes.map((node, ni) => {
+                const yn = controller.priceToCoordinate(node.price);
+                if (yn === null || yn < minY || yn > maxY) return null;
+                const histLeft = isRightPlacement ? (minX + rectW) - maxBarW : minX;
+                return (
+                  <g key={`avp-lvn-${ni}`}>
+                    <line x1={histLeft} y1={yn} x2={histLeft + maxBarW} y2={yn} stroke="rgba(244, 114, 182, 0.65)" strokeWidth={1} strokeDasharray="2 4" />
+                    {avpSettings.showLabels && (
+                      <text x={histLeft + 4} y={yn - 3} fill="#F472B6" fontSize={9.5} fontWeight={600}>
+                        LVN {node.price.toFixed(effectivePrecision)}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
             </g>
           )}
 
@@ -4231,6 +4849,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
 
     if (drawing.tool === 'adp') {
+      if (adpSettings.hidden) {
+        return null;
+      }
       const formatAxisDate = (sec: number) => {
         const d = new Date(sec * 1000);
         const dayName = d.toLocaleDateString('en-US', { weekday: 'short' });
@@ -4253,8 +4874,20 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const instId = activeInstrument?.id ?? '';
       const pip = activeInstrument?.pipSize ?? 0.01;
       const adpCalcMode = adpSettings.calculationMode || 'auto';
+      const adpRowLayout = adpSettings.rowLayout ?? 'auto_rows';
+      const adpRowsCount = adpSettings.rowsCount ?? 48;
+      const adpVaPct = adpSettings.valueAreaPercent ?? 70;
+      const adpImbRatio = adpSettings.imbalanceRatio ?? 3.0;
+      const adpZThresh = adpSettings.zScoreThreshold ?? 2.0;
 
-      const adpKey = `${drawing.id}:${t0}:${adpSettings.ticksPerRow}:${adpCalcMode}:${instId}:${pip}:${candleCount}:${latestCandleTime}:${fpCount}`;
+      const cached1m = activeInstrument
+        ? intrabar1mCacheRef.current.get(`${activeInstrument.id}:1m`)
+        : undefined;
+      const cached1mLen = cached1m?.length ?? 0;
+      const liveFpCandle = latestCandleTime > 0 ? footprintCandlesMapRef.current.get(latestCandleTime) : undefined;
+      const liveBarSig = `${latestCandle?.close ?? 0}:${latestCandle?.volume ?? 0}:${liveFpCandle?.totalVolume ?? 0}:${liveFpCandle?.levels?.length ?? 0}`;
+
+      const adpKey = `${drawing.id}:${t0}:${adpSettings.ticksPerRow}:${adpRowLayout}:${adpRowsCount}:${adpVaPct}:${adpImbRatio}:${adpZThresh}:${adpCalcMode}:${instId}:${pip}:${effectivePrecision}:${candleCount}:${latestCandleTime}:${fpCount}:${cached1mLen}:${liveBarSig}`;
       const cached = adpProfileCacheRef.current.get(drawing.id);
       let deltaRes: DeltaProfileResult;
       let pHigh = pr0;
@@ -4265,23 +4898,27 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         pHigh = cached.pHigh;
         pLow = cached.pLow;
       } else {
-        const fpCandleList =
-          footprintCandlesSortedRef.current.length === fpCount
-            ? footprintCandlesSortedRef.current
-            : Array.from(footprintCandlesMapRef.current.values()).sort(
-                (a, b) => a.candleOpenMs - b.candleOpenMs,
-              );
+        const sortedFp = footprintCandlesSortedRef.current;
+        const canReuseSorted =
+          sortedFp.length === fpCount &&
+          (!liveFpCandle || sortedFp[sortedFp.length - 1] === liveFpCandle);
+        const fpCandleList = canReuseSorted
+          ? sortedFp
+          : Array.from(footprintCandlesMapRef.current.values()).sort(
+              (a, b) => a.candleOpenMs - b.candleOpenMs,
+            );
         footprintCandlesSortedRef.current = fpCandleList;
         const profileCandles = fpCandleList.filter((c) => Math.floor(c.candleOpenMs / 1000) >= t0);
 
-        const cached1m = activeInstrument
-          ? intrabar1mCacheRef.current.get(`${activeInstrument.id}:1m`)
-          : undefined;
         const isForexInst = activeInstrument?.productType === 'FOREX' || activeInstrument?.dataProvider === 'EXNESS_API';
         const prefer1m = adpCalcMode === 'intrabar_1m' || (adpCalcMode === 'auto' && isForexInst);
-        const relevantOhlc =
+        const intrabarSlice =
           prefer1m && cached1m && cached1m.length > 0
             ? cached1m.filter((c) => Math.floor(c.openTimeMs / 1000) >= t0)
+            : [];
+        const relevantOhlc =
+          intrabarSlice.length > 0
+            ? intrabarSlice
             : candleList.filter((c) => Math.floor(c.openTimeMs / 1000) >= t0);
 
         if (relevantOhlc.length > 0) {
@@ -4295,6 +4932,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
         deltaRes = computeDeltaProfileFromFootprintCandles(profileCandles, {
           ticksPerRow: adpSettings.ticksPerRow,
+          rowLayout: adpRowLayout,
+          rowsCount: adpRowsCount,
+          valueAreaPercent: adpVaPct,
+          imbalanceRatio: adpImbRatio,
+          zScoreThreshold: adpZThresh,
           pricePrecision: effectivePrecision,
           tickSize: pip,
           provider: activeInstrument?.dataProvider,
@@ -4303,6 +4945,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           calculationMode: adpCalcMode,
         });
 
+        if (adpProfileCacheRef.current.size >= 16 && !adpProfileCacheRef.current.has(drawing.id)) {
+          const oldest = adpProfileCacheRef.current.keys().next().value;
+          if (oldest !== undefined) adpProfileCacheRef.current.delete(oldest);
+        }
         adpProfileCacheRef.current.set(drawing.id, {
           key: adpKey,
           result: deltaRes,
@@ -4335,10 +4981,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         return null;
       }
 
-      const profileRightX = adpSettings.extendRight ? w - 8 : (spanX >= profileW ? maxX : minX + profileW);
-      const profileLeftX = profileRightX - profileW;
+      const isLeftPlaced = adpSettings.placement === 'left';
+      const profileLeftX = isLeftPlaced
+        ? Math.min(minX, Math.max(8, w - 8 - profileW))
+        : (adpSettings.extendRight ? w - 8 : spanX >= profileW ? maxX : minX + profileW) - profileW;
+      const profileRightX = profileLeftX + profileW;
       const centerZeroX = profileLeftX + profileW / 2;
-      const halfBarMaxW = (profileW / 2) - 10;
+      const halfBarMaxW = Math.max(4, (profileW / 2) - 10);
 
       const posColor = adpSettings.positiveColor || '#22C55E';
       const negColor = adpSettings.negativeColor || '#EF4444';
@@ -4439,18 +5088,35 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             + Ask (Buys)
           </text>
 
-          {/* Center-Based Delta Profile Histogram Bars */}
+          {/* Institutional Anchored Delta Profile Histogram + Δ-VA + Stacked Imbalances + Climax + Absorption + Centroids */}
           {deltaRes.hasData && deltaRes.rows.length > 0 && (() => {
-            const tickStep = (activeInstrument?.pipSize ?? 0.01) * adpSettings.ticksPerRow;
+            const tickStep = deltaRes.priceStep && deltaRes.priceStep > 0
+              ? deltaRes.priceStep
+              : (activeInstrument?.pipSize ?? 0.01) * adpSettings.ticksPerRow;
             const yRef1 = controller.priceToCoordinate(deltaRes.minPrice);
             const yRef2 = controller.priceToCoordinate(deltaRes.minPrice + tickStep);
             const rowH = (yRef1 !== null && yRef2 !== null) ? Math.max(1, Math.abs(yRef1 - yRef2)) : 2;
             const halfRowH = rowH * 0.5;
             const bH = Math.max(1, rowH - 0.5);
 
+            const stats = deltaRes.statistics;
+            const vaColor = adpSettings.vaColor || '#38BDF8';
+            const showVa = adpSettings.showValueArea !== false;
+            const showImb = adpSettings.showImbalances !== false;
+            const showAbs = adpSettings.showAbsorption !== false;
+            const showCentroids = adpSettings.showCentroids !== false;
+
+            const yVah = showVa && stats.deltaVahPrice ? controller.priceToCoordinate(stats.deltaVahPrice) : null;
+            const yVal = showVa && stats.deltaValPrice ? controller.priceToCoordinate(stats.deltaValPrice) : null;
+            const yBuyCentroid = showCentroids && stats.buyingCentroidPrice ? controller.priceToCoordinate(stats.buyingCentroidPrice) : null;
+            const ySellCentroid = showCentroids && stats.sellingCentroidPrice ? controller.priceToCoordinate(stats.sellingCentroidPrice) : null;
+
             let posPath = '';
             let negPath = '';
+            let climaxPosPath = '';
+            let climaxNegPath = '';
             const textLabels: React.ReactNode[] = [];
+            const absorptionMarkers: React.ReactNode[] = [];
 
             for (let i = 0; i < deltaRes.rows.length; i++) {
               const row = deltaRes.rows[i];
@@ -4469,10 +5135,37 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               const startX = isPos ? centerZeroX : centerZeroX - barLen;
 
               const barD = `M${startX.toFixed(1)},${bTop.toFixed(1)}h${barLen.toFixed(1)}v${bH.toFixed(1)}h-${barLen.toFixed(1)}Z `;
-              if (isPos) {
+              if (row.isInstitutionalAnomaly) {
+                if (isPos) climaxPosPath += barD;
+                else climaxNegPath += barD;
+              } else if (isPos) {
                 posPath += barD;
               } else {
                 negPath += barD;
+              }
+
+              if (showAbs && row.absorptionType && absorptionMarkers.length < 10) {
+                const absColor = row.absorptionType === 'SUPPORT' ? '#38BDF8' : '#F59E0B';
+                const absOffset = adpSettings.showDeltaValues && bH >= 11 ? 38 : 4;
+                absorptionMarkers.push(
+                  <g key={`adp-abs-${drawing.id}-${i}`}>
+                    <circle cx={isPos ? startX + barLen + absOffset : startX - absOffset} cy={yCenter} r={2.5} fill={absColor} />
+                    {bH >= 8 && (
+                      <text
+                        x={isPos ? startX + barLen + absOffset + 5 : startX - absOffset - 5}
+                        y={yCenter}
+                        fill={absColor}
+                        fontSize={8}
+                        fontWeight={700}
+                        dominantBaseline="central"
+                        textAnchor={isPos ? 'start' : 'end'}
+                        fontFamily="var(--font-ui)"
+                      >
+                        ABS
+                      </text>
+                    )}
+                  </g>,
+                );
               }
 
               if (adpSettings.showDeltaValues && bH >= 11 && textLabels.length < 60) {
@@ -4481,9 +5174,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                     key={`adp-lbl-${drawing.id}-${i}`}
                     x={isPos ? startX + barLen + 3 : startX - 3}
                     y={yCenter}
-                    fill={isPos ? posColor : negColor}
+                    fill={row.isInstitutionalAnomaly ? '#FACC15' : isPos ? posColor : negColor}
                     fontSize={8.5}
-                    fontWeight={600}
+                    fontWeight={row.isInstitutionalAnomaly ? 700 : 600}
                     dominantBaseline="central"
                     textAnchor={isPos ? 'start' : 'end'}
                     fontFamily="var(--font-ui)"
@@ -4494,129 +5187,247 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               }
             }
 
+            const stackedZones = showImb ? (stats.stackedImbalanceZones ?? []) : [];
+
             return (
               <g data-testid={`adp-bars-${drawing.id}`}>
+                {/* Institutional Δ-Value Area Band (70% Δ-VAH / Δ-VAL) */}
+                {yVah !== null && yVal !== null && (
+                  <g data-testid={`adp-va-${drawing.id}`}>
+                    <rect
+                      x={profileLeftX}
+                      y={Math.min(yVah, yVal)}
+                      width={profileW}
+                      height={Math.max(2, Math.abs(yVal - yVah))}
+                      fill={vaColor}
+                      fillOpacity={0.08}
+                    />
+                    <line
+                      x1={profileLeftX}
+                      y1={yVah}
+                      x2={pocEndX}
+                      y2={yVah}
+                      stroke={vaColor}
+                      strokeWidth={1}
+                      strokeDasharray="3 3"
+                      strokeOpacity={0.75}
+                    />
+                    <line
+                      x1={profileLeftX}
+                      y1={yVal}
+                      x2={pocEndX}
+                      y2={yVal}
+                      stroke={vaColor}
+                      strokeWidth={1}
+                      strokeDasharray="3 3"
+                      strokeOpacity={0.75}
+                    />
+                    <text x={profileRightX - 3} y={yVah - 3} fill={vaColor} fontSize={8} fontWeight={600} textAnchor="end" fontFamily="var(--font-ui)">
+                      Δ-VAH
+                    </text>
+                    <text x={profileRightX - 3} y={yVal + 9} fill={vaColor} fontSize={8} fontWeight={600} textAnchor="end" fontFamily="var(--font-ui)">
+                      Δ-VAL
+                    </text>
+                  </g>
+                )}
+
+                {/* Institutional Stacked Diagonal Imbalance S/R Zones */}
+                {stackedZones.map((z, zIdx) => {
+                  const yTop = controller.priceToCoordinate(z.highPrice);
+                  const yBot = controller.priceToCoordinate(z.lowPrice);
+                  if (yTop === null || yBot === null) return null;
+                  const zColor = z.side === 'ASK' ? posColor : negColor;
+                  return (
+                    <rect
+                      key={`adp-stack-${drawing.id}-${zIdx}`}
+                      x={profileLeftX}
+                      y={Math.min(yTop, yBot)}
+                      width={Math.max(profileW, pocEndX - profileLeftX)}
+                      height={Math.max(4, Math.abs(yBot - yTop))}
+                      fill={zColor}
+                      fillOpacity={0.14}
+                      stroke={zColor}
+                      strokeOpacity={0.55}
+                      strokeWidth={0.8}
+                    />
+                  );
+                })}
+
                 {posPath && <path d={posPath} fill={posColor} fillOpacity={profileOpacity} />}
                 {negPath && <path d={negPath} fill={negColor} fillOpacity={profileOpacity} />}
+                {climaxPosPath && <path d={climaxPosPath} fill="#34D399" stroke="#FACC15" strokeWidth={0.75} fillOpacity={0.95} />}
+                {climaxNegPath && <path d={climaxNegPath} fill="#FB7185" stroke="#FACC15" strokeWidth={0.75} fillOpacity={0.95} />}
+
+                {/* VW-Δ Buying (μ+) & Selling (μ-) Centroids */}
+                {yBuyCentroid !== null && (
+                  <g data-testid={`adp-centroid-buy-${drawing.id}`}>
+                    <polygon
+                      points={`${centerZeroX},${yBuyCentroid - 4} ${centerZeroX + 4},${yBuyCentroid} ${centerZeroX},${yBuyCentroid + 4} ${centerZeroX - 4},${yBuyCentroid}`}
+                      fill="#22C55E"
+                      stroke="#0F172A"
+                      strokeWidth={0.8}
+                    />
+                    <text x={centerZeroX + 7} y={yBuyCentroid} fill="#22C55E" fontSize={8} fontWeight={700} dominantBaseline="central" fontFamily="var(--font-ui)">
+                      μ+
+                    </text>
+                  </g>
+                )}
+                {ySellCentroid !== null && (
+                  <g data-testid={`adp-centroid-sell-${drawing.id}`}>
+                    <polygon
+                      points={`${centerZeroX},${ySellCentroid - 4} ${centerZeroX + 4},${ySellCentroid} ${centerZeroX},${ySellCentroid + 4} ${centerZeroX - 4},${ySellCentroid}`}
+                      fill="#EF4444"
+                      stroke="#0F172A"
+                      strokeWidth={0.8}
+                    />
+                    <text x={centerZeroX - 7} y={ySellCentroid} fill="#EF4444" fontSize={8} fontWeight={700} dominantBaseline="central" textAnchor="end" fontFamily="var(--font-ui)">
+                      μ-
+                    </text>
+                  </g>
+                )}
+
+                {absorptionMarkers}
                 {textLabels}
               </g>
             );
           })()}
 
           {/* Delta Point of Control (Δ-POC) */}
-          {adpSettings.showDeltaPoc && yPoc !== null && yPoc >= minY - 2 && yPoc <= maxY + 2 && (
-            <g data-testid={`adp-poc-${drawing.id}`}>
-              <line
-                x1={profileLeftX}
-                y1={yPoc}
-                x2={pocEndX}
-                y2={yPoc}
-                stroke={pocLineColor}
-                strokeWidth={1.75}
-                strokeDasharray={adpSettings.pocLineStyle === 'dashed' ? '4 4' : undefined}
-              />
-              <rect
-                x={profileLeftX + 4}
-                y={yPoc - 9}
-                width={86}
-                height={18}
-                rx={3}
-                fill={pocLineColor}
-              />
-              <text
-                x={profileLeftX + 47}
-                y={yPoc}
-                fill="#000000"
-                textAnchor="middle"
-                dominantBaseline="central"
-                fontSize={9.5}
-                fontWeight={600}
-                fontFamily="var(--font-ui)"
-              >
-                Δ-POC {deltaRes.statistics.deltaPocPrice.toFixed(effectivePrecision)}
-              </text>
-            </g>
-          )}
+          {adpSettings.showDeltaPoc && yPoc !== null && yPoc >= minY - 2 && yPoc <= maxY + 2 && (() => {
+            const pocText = `Δ-POC ${Number.isFinite(deltaRes.statistics.deltaPocPrice) ? deltaRes.statistics.deltaPocPrice.toFixed(effectivePrecision) : '--'}`;
+            const pocPillW = Math.max(86, Math.ceil(pocText.length * 6.2 + 12));
+            const pocPillX = Math.max(4, Math.min(profileLeftX + 4, w - pocPillW - 6));
+            return (
+              <g data-testid={`adp-poc-${drawing.id}`}>
+                <line
+                  x1={profileLeftX}
+                  y1={yPoc}
+                  x2={pocEndX}
+                  y2={yPoc}
+                  stroke={pocLineColor}
+                  strokeWidth={1.75}
+                  strokeDasharray={adpSettings.pocLineStyle === 'dashed' ? '4 4' : undefined}
+                />
+                <rect
+                  x={pocPillX}
+                  y={yPoc - 9}
+                  width={pocPillW}
+                  height={18}
+                  rx={3}
+                  fill={pocLineColor}
+                />
+                <text
+                  x={pocPillX + pocPillW / 2}
+                  y={yPoc}
+                  fill="#000000"
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fontSize={9.5}
+                  fontWeight={600}
+                  fontFamily="var(--font-ui)"
+                >
+                  {pocText}
+                </text>
+              </g>
+            );
+          })()}
 
-          {/* Floating Profile Statistics Box */}
-          {adpSettings.showStats && deltaRes.hasData && (
-            <g
-              data-testid={`adp-stats-${drawing.id}`}
-              transform={`translate(${profileLeftX}, ${Math.max(16, minY - 68)})`}
-            >
-              <rect
-                width={profileW}
-                height={62}
-                rx={4}
-                fill={isDark ? 'rgba(11, 14, 20, 0.92)' : 'rgba(255, 255, 255, 0.92)'}
-                stroke={isDark ? '#2A2E39' : '#D1D4DC'}
-                strokeWidth={1}
-              />
-              <text x={8} y={15} fill={isDark ? '#FFFFFF' : '#131722'} fontSize={10} fontWeight={600}>
-                Anchored Delta Profile
-              </text>
-              {deltaRes.isEstimated ? (
-                <text x={profileW - 8} y={15} fill="#F59E0B" fontSize={8.5} fontWeight={600} textAnchor="end">
-                  {adpCalcMode === 'intrabar_1m'
-                    ? '1m Intrabar'
-                    : activeInstrument?.productType === 'FOREX'
-                    ? 'Forex (1m Estimated)'
-                    : 'Estimated Delta'}
-                </text>
-              ) : (
-                <text x={profileW - 8} y={15} fill="#10B981" fontSize={8.5} fontWeight={600} textAnchor="end">
-                  Real Trades
-                </text>
-              )}
-              <text x={8} y={30} fill={posColor} fontSize={9} fontFamily="var(--font-ui)">
-                Ask: {formatDeltaProfileVolume(deltaRes.statistics.totalAskVolume)}
-              </text>
-              <text x={profileW / 2} y={30} fill={negColor} fontSize={9} fontFamily="var(--font-ui)">
-                Bid: {formatDeltaProfileVolume(deltaRes.statistics.totalBidVolume)}
-              </text>
-              <text
-                x={8}
-                y={45}
-                fill={deltaRes.statistics.netDelta >= 0 ? posColor : negColor}
-                fontSize={9.5}
-                fontWeight={600}
-                fontFamily="var(--font-ui)"
+          {/* Floating Institutional Quant Profile Statistics Box */}
+          {adpSettings.showStats && deltaRes.hasData && (() => {
+            const statsW = Math.max(profileW, 216);
+            const statsX = Math.max(8, Math.min(profileLeftX, w - statsW - 8));
+            const statsY = minY >= 98 ? minY - 94 : Math.min(Math.max(16, h - 82), maxY + 10);
+            const regime = deltaRes.statistics.trappedTradersRegime ?? 'BALANCED';
+            const regimeColor =
+              regime === 'TRAPPED_BUYERS' || regime === 'BEARISH_INITIATION'
+                ? '#EF4444'
+                : regime === 'TRAPPED_SELLERS' || regime === 'BULLISH_INITIATION'
+                  ? '#22C55E'
+                  : '#94A3B8';
+            return (
+              <g
+                data-testid={`adp-stats-${drawing.id}`}
+                transform={`translate(${statsX}, ${statsY})`}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  openDeltaProfileSettingsModal('adp', drawing.id);
+                }}
+                style={{ cursor: 'pointer' }}
               >
-                Net Δ: {formatDeltaProfileVolume(deltaRes.statistics.netDelta, true)} ({deltaRes.statistics.deltaPercentage}%)
-              </text>
-              <text x={profileW / 2} y={45} fill={pocLineColor} fontSize={9} fontFamily="var(--font-ui)">
-                POC: {deltaRes.statistics.deltaPocPrice.toFixed(effectivePrecision)}
-              </text>
-            </g>
-          )}
+                <rect
+                  width={statsW}
+                  height={76}
+                  rx={4}
+                  fill={isDark ? 'rgba(11, 14, 20, 0.94)' : 'rgba(255, 255, 255, 0.94)'}
+                  stroke={isDark ? '#2A2E39' : '#D1D4DC'}
+                  strokeWidth={1}
+                />
+                <text x={8} y={14} fill={isDark ? '#FFFFFF' : '#131722'} fontSize={10} fontWeight={700}>
+                  Anchored Δ Profile
+                </text>
+                <text x={statsW - 8} y={14} fill={regimeColor} fontSize={8.5} fontWeight={700} textAnchor="end">
+                  {regime.replace(/_/g, ' ')}
+                </text>
+                <text x={8} y={29} fill={posColor} fontSize={9} fontFamily="var(--font-ui)">
+                  Ask: {formatDeltaProfileVolume(deltaRes.statistics.totalAskVolume)}
+                </text>
+                <text x={statsW / 2} y={29} fill={negColor} fontSize={9} fontFamily="var(--font-ui)">
+                  Bid: {formatDeltaProfileVolume(deltaRes.statistics.totalBidVolume)}
+                </text>
+                <text
+                  x={8}
+                  y={44}
+                  fill={deltaRes.statistics.netDelta >= 0 ? posColor : negColor}
+                  fontSize={9.5}
+                  fontWeight={700}
+                  fontFamily="var(--font-ui)"
+                >
+                  Net Δ: {formatDeltaProfileVolume(deltaRes.statistics.netDelta, true)} ({deltaRes.statistics.deltaPercentage.toFixed(1)}%)
+                </text>
+                <text x={statsW / 2} y={44} fill={pocLineColor} fontSize={9} fontWeight={600} fontFamily="var(--font-ui)">
+                  Δ-POC: {Number.isFinite(deltaRes.statistics.deltaPocPrice) ? deltaRes.statistics.deltaPocPrice.toFixed(effectivePrecision) : '--'}
+                </text>
+                <text x={8} y={59} fill={isDark ? '#94A3B8' : '#475569'} fontSize={8.5} fontFamily="var(--font-ui)">
+                  Max |Z|: {(deltaRes.statistics.maxAbsZScore ?? 0).toFixed(1)}σ · Imb ↑{deltaRes.statistics.askImbalanceCount ?? 0} ↓{deltaRes.statistics.bidImbalanceCount ?? 0}
+                </text>
+                <text x={statsW - 8} y={59} fill="#38BDF8" fontSize={8.5} fontWeight={600} textAnchor="end" fontFamily="var(--font-ui)">
+                  {deltaRes.statistics.stackedImbalanceZones?.length ?? 0} Stacks · H {(deltaRes.statistics.shannonEntropy ?? 0).toFixed(2)}
+                </text>
+              </g>
+            );
+          })()}
 
           {/* Honest Limitation / Empty Badge if no trade data */}
-          {!deltaRes.hasData && (
-            <g transform={`translate(${profileLeftX + 10}, ${minY + rectH / 2 - 14})`}>
-              <rect
-                width={profileW - 20}
-                height={28}
-                rx={4}
-                fill={isDark ? 'rgba(30, 41, 59, 0.9)' : 'rgba(241, 245, 249, 0.9)'}
-                stroke={isDark ? '#475569' : '#CBD5E1'}
-              />
-              <text
-                x={(profileW - 20) / 2}
-                y={14}
-                fill={isDark ? '#94A3B8' : '#64748B'}
-                fontSize={10}
-                fontWeight={600}
-                textAnchor="middle"
-                dominantBaseline="central"
-              >
-                {deltaRes.limitation
-                  ? deltaRes.limitation.length > 40
-                    ? 'Real trades unavailable (Switch to 1m Intrabar)'
-                    : deltaRes.limitation
-                  : 'Waiting for executed trade data...'}
-              </text>
-            </g>
-          )}
+          {!deltaRes.hasData && (() => {
+            const limW = Math.max(profileW - 20, 200);
+            const limX = Math.max(8, Math.min(profileLeftX + 10, w - limW - 8));
+            return (
+              <g transform={`translate(${limX}, ${minY + rectH / 2 - 14})`}>
+                <rect
+                  width={limW}
+                  height={28}
+                  rx={4}
+                  fill={isDark ? 'rgba(30, 41, 59, 0.9)' : 'rgba(241, 245, 249, 0.9)'}
+                  stroke={isDark ? '#475569' : '#CBD5E1'}
+                />
+                <text
+                  x={limW / 2}
+                  y={14}
+                  fill={isDark ? '#94A3B8' : '#64748B'}
+                  fontSize={10}
+                  fontWeight={600}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                >
+                  {deltaRes.limitation
+                    ? deltaRes.limitation.length > 40
+                      ? 'Real trades unavailable (Switch to 1m Intrabar)'
+                      : deltaRes.limitation
+                    : 'Waiting for executed trade data...'}
+                </text>
+              </g>
+            );
+          })()}
 
           {/* Time & Price badges at Anchor point */}
           {isSelected && (
@@ -4785,11 +5596,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const pr1 = pt1.price;
       const minTIdx = t0 <= t1 ? 0 : 1;
       const maxTIdx = t0 <= t1 ? 1 : 0;
-      // Smaller Y pixel coordinate on chart corresponds to HIGHER price!
-      const topIsMaxP = true;
       const minPIdx = pr0 <= pr1 ? 0 : 1;
       const maxPIdx = pr0 <= pr1 ? 1 : 0;
-      void topIsMaxP;
+      // Dynamically detect whether top visual edge (minY) corresponds to higher price or inverted scale
+      const topIsMaxP =
+        Math.abs(p0.y - p1.y) > 0.5 && Math.abs(pr0 - pr1) > 1e-12
+          ? (p0.y < p1.y ? pr0 > pr1 : pr1 > pr0)
+          : true;
+      const topAdjustMinP = !topIsMaxP;
+      const topAdjustMaxP = topIsMaxP;
+      const botAdjustMinP = topIsMaxP;
+      const botAdjustMaxP = !topIsMaxP;
 
       const makeBoxHandle = (
         cx: number,
@@ -4804,9 +5621,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         <circle
           key={`box-h-${role}`}
           data-testid={`drawing-resize-${drawing.id}-${role}`}
+          data-resize-role={role}
           cx={cx}
           cy={cy}
-          r={4.5}
+          r={isSelected ? 4.8 : 4.2}
           fill="#FFFFFF"
           stroke={drawing.color}
           strokeWidth={1.8}
@@ -4840,15 +5658,16 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
       return (
         <>
-          {renderHandle(p0, 0)}
-          {renderHandle(p1, 1)}
-          {makeBoxHandle(minX, minY, 'nw', true, false, false, true, 'nwse-resize')}
-          {makeBoxHandle(midX, minY, 'n', false, false, false, true, 'ns-resize')}
-          {makeBoxHandle(maxX, minY, 'ne', false, true, false, true, 'nesw-resize')}
+          {/* Non-visual anchor markers preserve anchor test selectors without stacking duplicate visible circles */}
+          <circle data-testid={`drawing-anchor-${drawing.id}-0`} cx={p0.x} cy={p0.y} r={0.1} fill="none" stroke="none" style={{ pointerEvents: 'none' }} />
+          <circle data-testid={`drawing-anchor-${drawing.id}-1`} cx={p1.x} cy={p1.y} r={0.1} fill="none" stroke="none" style={{ pointerEvents: 'none' }} />
+          {makeBoxHandle(minX, minY, 'nw', true, false, topAdjustMinP, topAdjustMaxP, 'nwse-resize')}
+          {makeBoxHandle(midX, minY, 'n', false, false, topAdjustMinP, topAdjustMaxP, 'ns-resize')}
+          {makeBoxHandle(maxX, minY, 'ne', false, true, topAdjustMinP, topAdjustMaxP, 'nesw-resize')}
           {makeBoxHandle(maxX, midY, 'e', false, true, false, false, 'ew-resize')}
-          {makeBoxHandle(maxX, maxY, 'se', false, true, true, false, 'nwse-resize')}
-          {makeBoxHandle(midX, maxY, 's', false, false, true, false, 'ns-resize')}
-          {makeBoxHandle(minX, maxY, 'sw', true, false, true, false, 'nesw-resize')}
+          {makeBoxHandle(maxX, maxY, 'se', false, true, botAdjustMinP, botAdjustMaxP, 'nwse-resize')}
+          {makeBoxHandle(midX, maxY, 's', false, false, botAdjustMinP, botAdjustMaxP, 'ns-resize')}
+          {makeBoxHandle(minX, maxY, 'sw', true, false, botAdjustMinP, botAdjustMaxP, 'nesw-resize')}
           {makeBoxHandle(minX, midY, 'w', true, false, false, false, 'ew-resize')}
         </>
       );
@@ -4859,8 +5678,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const maxX = Math.max(p0.x, p1.x);
       const minY = Math.min(p0.y, p1.y);
       const maxY = Math.max(p0.y, p1.y);
-      const rectW = Math.max(4, maxX - minX);
-      const rectH = Math.max(4, maxY - minY);
+      const rectW = Math.max(2, maxX - minX);
+      const rectH = Math.max(2, maxY - minY);
       const midX = minX + rectW / 2;
       const midY = minY + rectH / 2;
 
@@ -4873,8 +5692,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const rectFill = showRectFill
         ? hexToRgba(drawing.fillColor ?? defaults.fillColor, drawing.fillOpacity ?? defaults.fillOpacity)
         : 'transparent';
-      const fillStartX = extAll ? 0 : extL ? 0 : minX;
-      const fillWidth = extAll || (extL && extR) ? w : extL ? maxX : extR ? w - minX : rectW;
+      const fillStartX = extAll || extL ? 0 : minX;
+      const rawFillWidth = extAll || (extL && extR) ? w : extL ? maxX : extR ? w - minX : rectW;
+      const fillWidth = Math.max(0, rawFillWidth);
 
       const customText = [drawing.showInterval ? `[${activeTimeframe}]` : '', drawing.text?.trim() ?? '']
         .filter(Boolean)
@@ -4889,23 +5709,56 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           data-testid={`drawing-shape-${drawing.id}`}
           data-selected={isSelected ? 'true' : 'false'}
           {...selectHandlers}
-          style={{ pointerEvents: drawingsLocked ? 'none' : 'all', cursor: groupCursor }}
+          style={{ pointerEvents: drawingsLocked ? 'none' : showRectFill ? 'all' : 'visibleStroke', cursor: groupCursor }}
         >
-          <rect
-            x={fillStartX}
-            y={minY}
-            width={Math.max(4, fillWidth)}
-            height={rectH}
-            fill={rectFill}
-            stroke="none"
-          />
-          <line x1={lineStartX} y1={minY} x2={lineEndX} y2={minY} stroke={strokeColor} strokeWidth={effectiveStrokeW} strokeDasharray={dash} />
-          <line x1={lineStartX} y1={maxY} x2={lineEndX} y2={maxY} stroke={strokeColor} strokeWidth={effectiveStrokeW} strokeDasharray={dash} />
+          {fillWidth > 0 && (
+            <rect
+              x={fillStartX}
+              y={minY}
+              width={fillWidth}
+              height={rectH}
+              fill={rectFill}
+              stroke="none"
+              style={{ pointerEvents: drawingsLocked || !showRectFill ? 'none' : 'all' }}
+            />
+          )}
+          {/* Generous transparent 10px edge hit-areas for effortless TradingView-like border selection */}
+          {lineEndX > lineStartX && (
+            <>
+              <line x1={lineStartX} y1={minY} x2={lineEndX} y2={minY} stroke="transparent" strokeWidth={10} style={{ pointerEvents: drawingsLocked ? 'none' : 'stroke' }} />
+              <line x1={lineStartX} y1={maxY} x2={lineEndX} y2={maxY} stroke="transparent" strokeWidth={10} style={{ pointerEvents: drawingsLocked ? 'none' : 'stroke' }} />
+            </>
+          )}
           {!extL && (
-            <line x1={minX} y1={minY} x2={minX} y2={maxY} stroke={strokeColor} strokeWidth={effectiveStrokeW} strokeDasharray={dash} />
+            <line x1={minX} y1={minY} x2={minX} y2={maxY} stroke="transparent" strokeWidth={10} style={{ pointerEvents: drawingsLocked ? 'none' : 'stroke' }} />
           )}
           {!extR && (
-            <line x1={maxX} y1={minY} x2={maxX} y2={maxY} stroke={strokeColor} strokeWidth={effectiveStrokeW} strokeDasharray={dash} />
+            <line x1={maxX} y1={minY} x2={maxX} y2={maxY} stroke="transparent" strokeWidth={10} style={{ pointerEvents: drawingsLocked ? 'none' : 'stroke' }} />
+          )}
+          {!extL && !extR ? (
+            <rect
+              x={minX}
+              y={minY}
+              width={rectW}
+              height={rectH}
+              fill="none"
+              stroke={strokeColor}
+              strokeWidth={effectiveStrokeW}
+              strokeDasharray={dash}
+              strokeLinejoin="miter"
+              style={{ pointerEvents: 'none' }}
+            />
+          ) : (
+            <>
+              <line x1={lineStartX} y1={minY} x2={lineEndX} y2={minY} stroke={strokeColor} strokeWidth={effectiveStrokeW} strokeDasharray={dash} strokeLinecap="round" style={{ pointerEvents: 'none' }} />
+              <line x1={lineStartX} y1={maxY} x2={lineEndX} y2={maxY} stroke={strokeColor} strokeWidth={effectiveStrokeW} strokeDasharray={dash} strokeLinecap="round" style={{ pointerEvents: 'none' }} />
+              {!extL && (
+                <line x1={minX} y1={minY} x2={minX} y2={maxY} stroke={strokeColor} strokeWidth={effectiveStrokeW} strokeDasharray={dash} strokeLinecap="round" style={{ pointerEvents: 'none' }} />
+              )}
+              {!extR && (
+                <line x1={maxX} y1={minY} x2={maxX} y2={maxY} stroke={strokeColor} strokeWidth={effectiveStrokeW} strokeDasharray={dash} strokeLinecap="round" style={{ pointerEvents: 'none' }} />
+              )}
+            </>
           )}
           {drawing.showMiddleLine && (
             <line
@@ -4934,14 +5787,20 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               {customText}
             </text>
           ) : (
-            isSelected && (
+            isSelected && !isDraft && (
               <text
                 x={midX}
                 y={minY - 8}
                 fill={labelColor}
-                fillOpacity={0.65}
+                fillOpacity={0.72}
                 fontSize={11}
                 textAnchor="middle"
+                style={{ cursor: 'pointer', pointerEvents: 'all' }}
+                onMouseDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  setEditingDrawingId(drawing.id);
+                }}
               >
                 + Add Text +
               </text>
@@ -5444,7 +6303,21 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const targetPillY = targetPillOnTop ? tZoneTop - pillH - 4 : tZoneTop + tZoneH + 4;
       const stopPillOnBottom = stopY >= entryY;
       const stopPillY = stopPillOnBottom ? sZoneTop + sZoneH + 4 : sZoneTop - pillH - 4;
-      const entryPillY = targetY <= entryY ? entryY - pillH - 4 : entryY + 4;
+      // Avoid Entry Risk/Reward pill colliding with Target pill when TP zone is narrow
+      const rawEntryPillY = targetPillOnTop ? entryY - pillH - 4 : entryY + 4;
+      const entryPillY =
+        Math.abs(rawEntryPillY - targetPillY) < pillH + 2
+          ? entryY - pillH * 0.5
+          : rawEntryPillY;
+      const showPositionStats = drawing.showStats ?? defaults.showStats ?? true;
+      const posInfoOpacity = Math.max(
+        0.05,
+        Math.min(1, drawing.infoOpacity ?? defaults.infoOpacity ?? 0.92),
+      );
+      const entryStrokeColor = hexToRgba(
+        drawing.color || '#F59E0B',
+        drawing.opacity ?? defaults.opacity ?? 1,
+      );
 
       return (
         <g
@@ -5482,85 +6355,89 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             y1={entryY}
             x2={boxRight}
             y2={entryY}
-            stroke={drawing.color || '#F59E0B'}
+            stroke={entryStrokeColor}
             strokeWidth={effectiveStrokeW}
             strokeDasharray={dash}
           />
 
-          {/* Target badge */}
-          <g data-testid={`position-target-pill-${drawing.id}`}>
-            <rect
-              x={midX - targetPillW / 2}
-              y={targetPillY}
-              width={targetPillW}
-              height={pillH}
-              rx={4}
-              fill={isLong ? 'rgba(13, 148, 136, 0.92)' : 'rgba(8, 153, 129, 0.92)'}
-              stroke="#34D399"
-              strokeWidth={1}
-            />
-            <text
-              x={midX}
-              y={targetPillY + (compress ? 13 : 14.5)}
-              fill="#FFFFFF"
-              fontSize={compress ? 10 : 11}
-              fontFamily="var(--font-ui)"
-              fontWeight={600}
-              textAnchor="middle"
-            >
-              {targetText}
-            </text>
-          </g>
+          {showPositionStats && (
+            <>
+              {/* Target badge */}
+              <g data-testid={`position-target-pill-${drawing.id}`} opacity={posInfoOpacity}>
+                <rect
+                  x={midX - targetPillW / 2}
+                  y={targetPillY}
+                  width={targetPillW}
+                  height={pillH}
+                  rx={4}
+                  fill={isLong ? 'rgba(13, 148, 136, 0.95)' : 'rgba(8, 153, 129, 0.95)'}
+                  stroke="#34D399"
+                  strokeWidth={1}
+                />
+                <text
+                  x={midX}
+                  y={targetPillY + (compress ? 13 : 14.5)}
+                  fill="#FFFFFF"
+                  fontSize={compress ? 10 : 11}
+                  fontFamily="var(--font-ui)"
+                  fontWeight={600}
+                  textAnchor="middle"
+                >
+                  {targetText}
+                </text>
+              </g>
 
-          {/* Stop badge */}
-          <g data-testid={`position-stop-pill-${drawing.id}`}>
-            <rect
-              x={midX - stopPillW / 2}
-              y={stopPillY}
-              width={stopPillW}
-              height={pillH}
-              rx={4}
-              fill="rgba(225, 29, 72, 0.9)"
-              stroke="#FB7185"
-              strokeWidth={1}
-            />
-            <text
-              x={midX}
-              y={stopPillY + (compress ? 13 : 14.5)}
-              fill="#FFFFFF"
-              fontSize={compress ? 10 : 11}
-              fontFamily="var(--font-ui)"
-              fontWeight={600}
-              textAnchor="middle"
-            >
-              {stopText}
-            </text>
-          </g>
+              {/* Stop badge */}
+              <g data-testid={`position-stop-pill-${drawing.id}`} opacity={posInfoOpacity}>
+                <rect
+                  x={midX - stopPillW / 2}
+                  y={stopPillY}
+                  width={stopPillW}
+                  height={pillH}
+                  rx={4}
+                  fill="rgba(225, 29, 72, 0.95)"
+                  stroke="#FB7185"
+                  strokeWidth={1}
+                />
+                <text
+                  x={midX}
+                  y={stopPillY + (compress ? 13 : 14.5)}
+                  fill="#FFFFFF"
+                  fontSize={compress ? 10 : 11}
+                  fontFamily="var(--font-ui)"
+                  fontWeight={600}
+                  textAnchor="middle"
+                >
+                  {stopText}
+                </text>
+              </g>
 
-          {/* Entry Risk/Return badge */}
-          <g data-testid={`position-entry-pill-${drawing.id}`}>
-            <rect
-              x={midX - entryPillW / 2}
-              y={entryPillY}
-              width={entryPillW}
-              height={pillH}
-              rx={4}
-              fill="#F59E0B"
-              stroke="#FDE68A"
-              strokeWidth={1}
-            />
-            <text
-              x={midX}
-              y={entryPillY + (compress ? 13 : 14.5)}
-              fill="#111827"
-              fontSize={compress ? 10 : 11}
-              fontFamily="var(--font-ui)"
-              fontWeight={600}
-              textAnchor="middle"
-            >
-              {entryText}
-            </text>
-          </g>
+              {/* Entry Risk/Return badge */}
+              <g data-testid={`position-entry-pill-${drawing.id}`} opacity={posInfoOpacity}>
+                <rect
+                  x={midX - entryPillW / 2}
+                  y={entryPillY}
+                  width={entryPillW}
+                  height={pillH}
+                  rx={4}
+                  fill="#F59E0B"
+                  stroke="#FDE68A"
+                  strokeWidth={1}
+                />
+                <text
+                  x={midX}
+                  y={entryPillY + (compress ? 13 : 14.5)}
+                  fill="#111827"
+                  fontSize={compress ? 10 : 11}
+                  fontFamily="var(--font-ui)"
+                  fontWeight={600}
+                  textAnchor="middle"
+                >
+                  {entryText}
+                </text>
+              </g>
+            </>
+          )}
 
           {drawing.showPriceLabel && (
             <>
@@ -5981,14 +6858,38 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const pr0 = drawing.points[0].price;
       const pr1 = pt1.price;
 
-      // Filter candles in time range [minT, maxT]
-      const rangeCandles = candles.filter((c) => {
-        const s = Math.floor(c.openTimeMs / 1000);
-        return s >= minT && s <= maxT;
-      });
+      // Binary-search candles in time range [minT, maxT] (O(log N) instead of O(N) filter every frame)
+      let frvpStartIdx = 0;
+      let frvpEndIdx = -1;
+      if (candles.length > 0) {
+        let lo = 0;
+        let hi = candles.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (Math.floor(candles[mid].openTimeMs / 1000) < minT) lo = mid + 1;
+          else hi = mid;
+        }
+        frvpStartIdx = lo;
+        lo = frvpStartIdx;
+        hi = candles.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (Math.floor(candles[mid].openTimeMs / 1000) <= maxT) lo = mid + 1;
+          else hi = mid;
+        }
+        frvpEndIdx = lo - 1;
+      }
+      const rangeCount = frvpEndIdx >= frvpStartIdx ? frvpEndIdx - frvpStartIdx + 1 : 0;
+      const lastRangeCandle = rangeCount > 0 ? candles[frvpEndIdx] : undefined;
 
-      // Compute volume profile for this range with deterministic caching
-      const frvpKey = `${drawing.id}:${minT}:${maxT}:${rangeCandles.length}:${frvpSettings.rowSize}:${frvpSettings.rowsLayout}:${frvpSettings.valueAreaPercent}:${frvpSettings.volumeMode}:${effectivePrecision}:${activeInstrument?.pipSize}`;
+      // Compute volume profile for this range with deterministic caching (includes live last bar close/vol)
+      const frvpSmoothing = frvpSettings.smoothingStrength ?? 3;
+      const frvpInstitutional = frvpSettings.institutionalMode !== false;
+      const frvpShowHvnLvn = frvpSettings.showHvnLvn !== false;
+      const frvpHvnZ = frvpSettings.hvnZThreshold ?? 0.95;
+      const frvpLvnZ = frvpSettings.lvnZThreshold ?? -0.55;
+      const frvpFpSize = footprintCandlesMapRef.current.size;
+      const frvpKey = `${drawing.id}:${minT}:${maxT}:${rangeCount}:${lastRangeCandle?.openTimeMs}:${lastRangeCandle?.close}:${lastRangeCandle?.volume}:${frvpFpSize}:${frvpSettings.rowSize}:${frvpSettings.rowsLayout}:${frvpSettings.valueAreaPercent}:${frvpSettings.volumeMode}:${frvpSmoothing}:${frvpHvnZ}:${frvpLvnZ}:${effectivePrecision}:${activeInstrument?.pipSize}`;
       const cached = frvpProfileCacheRef.current.get(drawing.id);
       let profileRes: VolumeProfileResult | null = null;
       let pHigh = Math.max(pr0, pr1);
@@ -5999,6 +6900,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         pHigh = cached.pHigh;
         pLow = cached.pLow;
       } else {
+        const rangeCandles = rangeCount > 0 ? candles.slice(frvpStartIdx, frvpEndIdx + 1) : [];
         if (rangeCandles.length > 0) {
           pHigh = Math.max(pHigh, rangeCandles[0].high);
           pLow = Math.min(pLow, rangeCandles[0].low);
@@ -6007,19 +6909,23 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             if (rangeCandles[i].low < pLow) pLow = rangeCandles[i].low;
           }
         }
-        profileRes = computeVolumeProfile(
-          rangeCandles.length > 0 ? rangeCandles : candles.slice(-20),
-          {
-            provider: activeInstrument?.dataProvider,
-            productType: activeInstrument?.productType,
-            pipSize: activeInstrument?.pipSize,
-            pricePrecision: effectivePrecision,
-            rowsLayout: frvpSettings.rowsLayout,
-            rowSize: frvpSettings.rowSize,
-            volumeMode: frvpSettings.volumeMode,
-            valueAreaPercent: frvpSettings.valueAreaPercent,
-          },
-        );
+        profileRes =
+          rangeCandles.length > 0
+            ? computeVolumeProfile(rangeCandles, {
+                provider: activeInstrument?.dataProvider,
+                productType: activeInstrument?.productType,
+                pipSize: activeInstrument?.pipSize,
+                pricePrecision: effectivePrecision,
+                rowsLayout: frvpSettings.rowsLayout,
+                rowSize: frvpSettings.rowSize,
+                volumeMode: frvpSettings.volumeMode,
+                valueAreaPercent: frvpSettings.valueAreaPercent,
+                smoothingStrength: frvpSmoothing,
+                hvnZThreshold: frvpHvnZ,
+                lvnZThreshold: frvpLvnZ,
+                footprintCandlesMap: footprintCandlesMapRef.current,
+              })
+            : null;
         if (profileRes) {
           frvpProfileCacheRef.current.set(drawing.id, { key: frvpKey, result: profileRes, pHigh, pLow });
         }
@@ -6034,8 +6940,30 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const rectW = Math.max(4, maxX - minX);
       const rectH = Math.max(4, maxY - minY);
 
-      // If the fixed range is completely offscreen, hide profile
-      if (minX > w + 40 || (maxX < -20 && !frvpSettings.extendRight)) {
+      // Check if FRVP POC is an untested Naked POC (nPOC) — no candle strictly after the FRVP range touched or gapped through it
+      const frvpShowNakedPoc = frvpSettings.showNakedPoc !== false;
+      let frvpIsNakedPoc = false;
+      if (frvpShowNakedPoc && profileRes && frvpEndIdx >= 0 && frvpEndIdx < candles.length - 1) {
+        const pocP = profileRes.pocPrice;
+        let mitigated = false;
+        let prevClose = candles[frvpEndIdx].close;
+        for (let i = frvpEndIdx + 1; i < candles.length; i++) {
+          const c = candles[i];
+          const touched = c.low <= pocP && c.high >= pocP;
+          const gappedThrough =
+            (prevClose < pocP && c.low > pocP) ||
+            (prevClose > pocP && c.high < pocP);
+          if (touched || gappedThrough) {
+            mitigated = true;
+            break;
+          }
+          prevClose = c.close;
+        }
+        frvpIsNakedPoc = !mitigated;
+      }
+
+      // If the fixed range is completely offscreen, hide profile (unless extending right or showing an active nPOC ray)
+      if (minX > w + 40 || (maxX < -20 && !frvpSettings.extendRight && !frvpIsNakedPoc)) {
         return null;
       }
 
@@ -6099,7 +7027,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             strokeWidth={showBorder ? (isSelected ? 1.5 : 1) : 0}
             strokeOpacity={showBorder ? (isSelected ? 0.75 : 0.3) : 0}
             strokeDasharray={isSelected ? undefined : '3 3'}
-            style={{ pointerEvents: drawingsLocked ? 'none' : 'all', cursor: groupCursor }}
+            style={{ pointerEvents: 'none' }}
           />
 
           {/* Volume Profile histogram bars */}
@@ -6115,16 +7043,59 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 const bTop = Math.min(yTop, yBot);
                 const bH = Math.max(1, Math.abs(yBot - yTop) - 0.5);
 
-                const barW = Math.max(1, (row.totalVolume / profileRes.maxRowVolume) * maxBarW);
+                const useSmoothed = frvpInstitutional && frvpSmoothing > 0 && profileRes.maxSmoothedVolume > 0;
+                const effVol = useSmoothed ? row.smoothedVolume : row.totalVolume;
+                const barDenom = useSmoothed ? profileRes.maxSmoothedVolume : profileRes.maxRowVolume;
+                const barW = Math.max(1, (effVol / barDenom) * maxBarW);
                 const buyFrac = row.totalVolume > 0 ? row.buyVolume / row.totalVolume : 0.5;
                 const buyW = barW * buyFrac;
                 const sellW = barW - buyW;
 
-                const fillAlpha = row.inValueArea ? vaOpacity : outsideVaOpacity;
+                let fillAlpha = row.inValueArea ? vaOpacity : outsideVaOpacity;
+                if (frvpInstitutional) {
+                  if (row.nodeType === 'hvn' || row.isPoc) {
+                    fillAlpha = Math.min(0.95, fillAlpha * 1.25);
+                  } else if (row.nodeType === 'lvn') {
+                    fillAlpha = Math.min(fillAlpha, 0.16);
+                  } else if (!row.inValueArea && row.zScore < 0.35) {
+                    fillAlpha = Math.min(fillAlpha, 0.12);
+                  }
+                }
                 const rowUpCol = row.inValueArea ? upColor : outsideUpColor;
                 const rowDnCol = row.inValueArea ? downColor : outsideDownColor;
 
                 const isRight = frvpSettings.placement === 'right';
+                const frvpVolMode = frvpSettings.volumeMode ?? 'up_down';
+                if (frvpVolMode === 'total') {
+                  const startX = isRight ? maxX - barW : minX;
+                  return (
+                    <rect
+                      key={`frvp-row-${drawing.id}-${idx}`}
+                      x={startX}
+                      y={bTop}
+                      width={barW}
+                      height={bH}
+                      fill={rowUpCol}
+                      fillOpacity={fillAlpha}
+                    />
+                  );
+                }
+                if (frvpVolMode === 'delta') {
+                  const rowDelta = row.buyVolume - row.sellVolume;
+                  const deltaW = Math.max(1, (Math.abs(rowDelta) / Math.max(1e-9, profileRes.maxRowVolume)) * maxBarW);
+                  const startX = isRight ? maxX - deltaW : minX;
+                  return (
+                    <rect
+                      key={`frvp-row-${drawing.id}-${idx}`}
+                      x={startX}
+                      y={bTop}
+                      width={deltaW}
+                      height={bH}
+                      fill={rowDelta >= 0 ? rowUpCol : rowDnCol}
+                      fillOpacity={fillAlpha}
+                    />
+                  );
+                }
                 const startX = isRight ? maxX - barW : minX;
                 return (
                   <g key={`frvp-row-${drawing.id}-${idx}`}>
@@ -6160,9 +7131,78 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 y2={yPoc}
                 stroke={pocStroke}
                 strokeWidth={1.85}
-                strokeDasharray={frvpSettings.pocLineStyle === 'dashed' ? '4 4' : undefined}
+                strokeDasharray={
+                  frvpSettings.pocLineStyle === 'dashed'
+                    ? '4 4'
+                    : frvpSettings.pocLineStyle === 'dotted'
+                      ? '2 2'
+                      : undefined
+                }
               />
               <line x1={minX} y1={yPoc} x2={pocEndX} y2={yPoc} stroke="transparent" strokeWidth={10} />
+            </g>
+          )}
+
+          {/* Naked POC (nPOC) Untested Ray for FRVP — extends right until price touches/mitigates it */}
+          {profileRes && frvpIsNakedPoc && yPoc !== null && yPoc >= 4 && yPoc <= h - 4 && (
+            <g data-testid={`frvp-npoc-${drawing.id}`} style={{ pointerEvents: 'none' }}>
+              {Math.max(0, pocEndX) < w && (
+                <line
+                  x1={Math.max(0, pocEndX)}
+                  y1={yPoc}
+                  x2={w}
+                  y2={yPoc}
+                  stroke={pocStroke || '#FACC15'}
+                  strokeOpacity={0.78}
+                  strokeWidth={1.3}
+                  strokeDasharray="5 4"
+                />
+              )}
+              <text
+                x={w - 6}
+                y={yPoc - 4}
+                fill={pocStroke || '#FACC15'}
+                fontSize={9.5}
+                fontWeight={700}
+                textAnchor="end"
+              >
+                nPOC {profileRes.pocPrice.toFixed(effectivePrecision)}
+              </text>
+            </g>
+          )}
+
+          {/* Institutional HVN (Acceptance) & LVN (Rejection) Lines for FRVP */}
+          {profileRes && frvpShowHvnLvn && (
+            <g data-testid={`frvp-hvn-lvn-${drawing.id}`} style={{ pointerEvents: 'none' }}>
+              {profileRes.hvnNodes.map((node, ni) => {
+                if (Math.abs(node.price - profileRes.pocPrice) <= profileRes.priceStep * 1.25) return null;
+                const yn = controller.priceToCoordinate(node.price);
+                if (yn === null || yn < minY || yn > maxY) return null;
+                return (
+                  <g key={`frvp-hvn-${ni}`}>
+                    <line x1={minX} y1={yn} x2={pocEndX} y2={yn} stroke="rgba(16, 185, 129, 0.72)" strokeWidth={1.1} strokeDasharray="3 3" />
+                    {frvpSettings.showLabels && (
+                      <text x={minX + 4} y={yn - 3} fill="#10B981" fontSize={9.5} fontWeight={600}>
+                        HVN {node.price.toFixed(effectivePrecision)}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+              {profileRes.lvnNodes.map((node, ni) => {
+                const yn = controller.priceToCoordinate(node.price);
+                if (yn === null || yn < minY || yn > maxY) return null;
+                return (
+                  <g key={`frvp-lvn-${ni}`}>
+                    <line x1={minX} y1={yn} x2={minX + maxBarW} y2={yn} stroke="rgba(244, 114, 182, 0.65)" strokeWidth={1} strokeDasharray="2 4" />
+                    {frvpSettings.showLabels && (
+                      <text x={minX + 4} y={yn - 3} fill="#F472B6" fontSize={9.5} fontWeight={600}>
+                        LVN {node.price.toFixed(effectivePrecision)}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
             </g>
           )}
 
@@ -6361,9 +7401,28 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const fpCount = footprintCandlesMapRef.current.size;
       const instId = activeInstrument?.id ?? '';
       const pip = activeInstrument?.pipSize ?? 0.01;
+      if (frdpSettings.hidden) {
+        return null;
+      }
       const frdpCalcMode = frdpSettings.calculationMode || 'auto';
+      const frdpRowLayout = frdpSettings.rowLayout ?? 'auto_rows';
+      const frdpRowsCount = frdpSettings.rowsCount ?? 48;
+      const frdpVaPct = frdpSettings.valueAreaPercent ?? 70;
+      const frdpImbRatio = frdpSettings.imbalanceRatio ?? 3.0;
+      const frdpZThresh = frdpSettings.zScoreThreshold ?? 2.0;
 
-      const frdpKey = `${drawing.id}:${minT}:${maxT}:${frdpSettings.ticksPerRow}:${frdpCalcMode}:${instId}:${pip}:${candleCount}:${latestCandleTime}:${fpCount}`;
+      const cached1m = activeInstrument
+        ? intrabar1mCacheRef.current.get(`${activeInstrument.id}:1m`)
+        : undefined;
+      const cached1mLen = cached1m?.length ?? 0;
+      const latestCandleTimeSec = latestCandleTime > 0 ? Math.floor(latestCandleTime / 1000) : 0;
+      const coversLiveBar = latestCandleTimeSec > 0 && maxT >= latestCandleTimeSec;
+      const liveFpCandle = coversLiveBar ? footprintCandlesMapRef.current.get(latestCandleTime) : undefined;
+      const liveBarSig = coversLiveBar
+        ? `${latestCandle?.close ?? 0}:${latestCandle?.volume ?? 0}:${liveFpCandle?.totalVolume ?? 0}:${liveFpCandle?.levels?.length ?? 0}`
+        : 'hist';
+
+      const frdpKey = `${drawing.id}:${minT}:${maxT}:${frdpSettings.ticksPerRow}:${frdpRowLayout}:${frdpRowsCount}:${frdpVaPct}:${frdpImbRatio}:${frdpZThresh}:${frdpCalcMode}:${instId}:${pip}:${effectivePrecision}:${candleCount}:${latestCandleTime}:${fpCount}:${cached1mLen}:${liveBarSig}`;
       const cached = frdpProfileCacheRef.current.get(drawing.id);
       let deltaRes: DeltaProfileResult;
       let pHigh = Math.max(pr0, pr1);
@@ -6374,29 +7433,35 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         pHigh = cached.pHigh;
         pLow = cached.pLow;
       } else {
-        const fpCandleList =
-          footprintCandlesSortedRef.current.length === fpCount
-            ? footprintCandlesSortedRef.current
-            : Array.from(footprintCandlesMapRef.current.values()).sort(
-                (a, b) => a.candleOpenMs - b.candleOpenMs,
-              );
+        const sortedFp = footprintCandlesSortedRef.current;
+        const canReuseSorted =
+          sortedFp.length === fpCount &&
+          (!liveFpCandle || sortedFp[sortedFp.length - 1] === liveFpCandle);
+        const fpCandleList = canReuseSorted
+          ? sortedFp
+          : Array.from(footprintCandlesMapRef.current.values()).sort(
+              (a, b) => a.candleOpenMs - b.candleOpenMs,
+            );
         footprintCandlesSortedRef.current = fpCandleList;
         const profileCandles = fpCandleList.filter((c) => {
           const s = Math.floor(c.candleOpenMs / 1000);
           return s >= minT && s <= maxT;
         });
 
-        const cached1m = activeInstrument
-          ? intrabar1mCacheRef.current.get(`${activeInstrument.id}:1m`)
-          : undefined;
         const isForexInst = activeInstrument?.productType === 'FOREX' || activeInstrument?.dataProvider === 'EXNESS_API';
         const prefer1m = frdpCalcMode === 'intrabar_1m' || (frdpCalcMode === 'auto' && isForexInst);
-        const inRangeCandles =
+        const tfSec = Math.max(60, getNominalTimeframeDurationSec(activeTimeframe) ?? 60);
+        const endExclusiveSec = maxT + tfSec;
+        const intrabarSlice =
           prefer1m && cached1m && cached1m.length > 0
             ? cached1m.filter((c) => {
                 const s = Math.floor(c.openTimeMs / 1000);
-                return s >= minT && s <= maxT;
+                return s >= minT && s < endExclusiveSec;
               })
+            : [];
+        const inRangeCandles =
+          intrabarSlice.length > 0
+            ? intrabarSlice
             : candleList.filter((c) => {
                 const s = Math.floor(c.openTimeMs / 1000);
                 return s >= minT && s <= maxT;
@@ -6413,6 +7478,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
         deltaRes = computeDeltaProfileFromFootprintCandles(profileCandles, {
           ticksPerRow: frdpSettings.ticksPerRow,
+          rowLayout: frdpRowLayout,
+          rowsCount: frdpRowsCount,
+          valueAreaPercent: frdpVaPct,
+          imbalanceRatio: frdpImbRatio,
+          zScoreThreshold: frdpZThresh,
           pricePrecision: effectivePrecision,
           tickSize: pip,
           provider: activeInstrument?.dataProvider,
@@ -6421,6 +7491,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           calculationMode: frdpCalcMode,
         });
 
+        if (frdpProfileCacheRef.current.size >= 16 && !frdpProfileCacheRef.current.has(drawing.id)) {
+          const oldest = frdpProfileCacheRef.current.keys().next().value;
+          if (oldest !== undefined) frdpProfileCacheRef.current.delete(oldest);
+        }
         frdpProfileCacheRef.current.set(drawing.id, {
           key: frdpKey,
           result: deltaRes,
@@ -6439,17 +7513,18 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const rectH = Math.max(10, maxY - minY);
 
       const widthPct = Math.max(10, Math.min(100, frdpSettings.widthPercent ?? 30));
-      const profileW = Math.max(50, Math.min(rectW, rectW * (widthPct / 100)));
+      const profileW = Math.max(Math.min(50, rectW), Math.min(rectW, rectW * (widthPct / 100)));
 
       // If the fixed range is completely offscreen, hide profile
       if (minX > w + 40 || (maxX < -profileW - 40 && !frdpSettings.extendRight)) {
         return null;
       }
 
-      const profileRightX = frdpSettings.extendRight ? w - 8 : maxX;
-      const profileLeftX = profileRightX - profileW;
+      const isLeftPlaced = frdpSettings.placement === 'left' && !frdpSettings.extendRight;
+      const profileLeftX = isLeftPlaced ? minX : (frdpSettings.extendRight ? w - 8 : maxX) - profileW;
+      const profileRightX = profileLeftX + profileW;
       const centerZeroX = profileLeftX + profileW / 2;
-      const halfBarMaxW = (profileW / 2) - 10;
+      const halfBarMaxW = Math.max(4, (profileW / 2) - 10);
 
       const posColor = frdpSettings.positiveColor || '#22C55E';
       const negColor = frdpSettings.negativeColor || '#EF4444';
@@ -6500,7 +7575,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             strokeWidth={showBorder ? (isSelected ? 1.5 : 1) : 0}
             strokeOpacity={showBorder ? (isSelected ? 0.8 : 0.35) : 0}
             strokeDasharray={isSelected ? undefined : '3 3'}
-            style={{ pointerEvents: drawingsLocked ? 'none' : 'all', cursor: groupCursor }}
+            style={{ pointerEvents: 'none' }}
           />
 
           {/* Standalone Delta Profile Background & Zero Axis */}
@@ -6552,18 +7627,35 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             + Ask (Buys)
           </text>
 
-          {/* Center-Based Delta Profile Histogram Bars */}
+          {/* Center-Based Institutional Delta Profile Histogram + Imbalances + Climax + Absorption */}
           {deltaRes.hasData && deltaRes.rows.length > 0 && (() => {
-            const tickStep = (activeInstrument?.pipSize ?? 0.01) * frdpSettings.ticksPerRow;
+            const tickStep = deltaRes.priceStep && deltaRes.priceStep > 0
+              ? deltaRes.priceStep
+              : (activeInstrument?.pipSize ?? 0.01) * frdpSettings.ticksPerRow;
             const yRef1 = controller.priceToCoordinate(deltaRes.minPrice);
             const yRef2 = controller.priceToCoordinate(deltaRes.minPrice + tickStep);
             const rowH = (yRef1 !== null && yRef2 !== null) ? Math.max(1, Math.abs(yRef1 - yRef2)) : 2;
             const halfRowH = rowH * 0.5;
             const bH = Math.max(1, rowH - 0.5);
 
+            const stats = deltaRes.statistics;
+            const vaColor = frdpSettings.vaColor || '#38BDF8';
+            const showVa = frdpSettings.showValueArea !== false;
+            const showImb = frdpSettings.showImbalances !== false;
+            const showAbs = frdpSettings.showAbsorption !== false;
+            const showCentroids = frdpSettings.showCentroids !== false;
+
+            const yVah = showVa && stats.deltaVahPrice ? controller.priceToCoordinate(stats.deltaVahPrice) : null;
+            const yVal = showVa && stats.deltaValPrice ? controller.priceToCoordinate(stats.deltaValPrice) : null;
+            const yBuyCentroid = showCentroids && stats.buyingCentroidPrice ? controller.priceToCoordinate(stats.buyingCentroidPrice) : null;
+            const ySellCentroid = showCentroids && stats.sellingCentroidPrice ? controller.priceToCoordinate(stats.sellingCentroidPrice) : null;
+
             let posPath = '';
             let negPath = '';
+            let climaxPosPath = '';
+            let climaxNegPath = '';
             const textLabels: React.ReactNode[] = [];
+            const absorptionMarkers: React.ReactNode[] = [];
 
             for (let i = 0; i < deltaRes.rows.length; i++) {
               const row = deltaRes.rows[i];
@@ -6582,10 +7674,37 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               const startX = isPos ? centerZeroX : centerZeroX - barLen;
 
               const barD = `M${startX.toFixed(1)},${bTop.toFixed(1)}h${barLen.toFixed(1)}v${bH.toFixed(1)}h-${barLen.toFixed(1)}Z `;
-              if (isPos) {
+              if (row.isInstitutionalAnomaly) {
+                if (isPos) climaxPosPath += barD;
+                else climaxNegPath += barD;
+              } else if (isPos) {
                 posPath += barD;
               } else {
                 negPath += barD;
+              }
+
+              if (showAbs && row.absorptionType && absorptionMarkers.length < 10) {
+                const absColor = row.absorptionType === 'SUPPORT' ? '#38BDF8' : '#F59E0B';
+                const absOffset = frdpSettings.showDeltaValues && bH >= 11 ? 38 : 4;
+                absorptionMarkers.push(
+                  <g key={`frdp-abs-${drawing.id}-${i}`}>
+                    <circle cx={isPos ? startX + barLen + absOffset : startX - absOffset} cy={yCenter} r={2.5} fill={absColor} />
+                    {bH >= 8 && (
+                      <text
+                        x={isPos ? startX + barLen + absOffset + 5 : startX - absOffset - 5}
+                        y={yCenter}
+                        fill={absColor}
+                        fontSize={8}
+                        fontWeight={700}
+                        dominantBaseline="central"
+                        textAnchor={isPos ? 'start' : 'end'}
+                        fontFamily="var(--font-ui)"
+                      >
+                        ABS
+                      </text>
+                    )}
+                  </g>,
+                );
               }
 
               if (frdpSettings.showDeltaValues && bH >= 11 && textLabels.length < 60) {
@@ -6594,9 +7713,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                     key={`frdp-lbl-${drawing.id}-${i}`}
                     x={isPos ? startX + barLen + 3 : startX - 3}
                     y={yCenter}
-                    fill={isPos ? posColor : negColor}
+                    fill={row.isInstitutionalAnomaly ? '#FACC15' : isPos ? posColor : negColor}
                     fontSize={8.5}
-                    fontWeight={600}
+                    fontWeight={row.isInstitutionalAnomaly ? 700 : 600}
                     dominantBaseline="central"
                     textAnchor={isPos ? 'start' : 'end'}
                     fontFamily="var(--font-ui)"
@@ -6607,129 +7726,247 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               }
             }
 
+            const stackedZones = showImb ? (stats.stackedImbalanceZones ?? []) : [];
+
             return (
               <g data-testid={`frdp-bars-${drawing.id}`}>
+                {/* Institutional Δ-Value Area Band (70% Δ-VAH / Δ-VAL) */}
+                {yVah !== null && yVal !== null && (
+                  <g data-testid={`frdp-va-${drawing.id}`}>
+                    <rect
+                      x={profileLeftX}
+                      y={Math.min(yVah, yVal)}
+                      width={profileW}
+                      height={Math.max(2, Math.abs(yVal - yVah))}
+                      fill={vaColor}
+                      fillOpacity={0.08}
+                    />
+                    <line
+                      x1={profileLeftX}
+                      y1={yVah}
+                      x2={pocEndX}
+                      y2={yVah}
+                      stroke={vaColor}
+                      strokeWidth={1}
+                      strokeDasharray="3 3"
+                      strokeOpacity={0.75}
+                    />
+                    <line
+                      x1={profileLeftX}
+                      y1={yVal}
+                      x2={pocEndX}
+                      y2={yVal}
+                      stroke={vaColor}
+                      strokeWidth={1}
+                      strokeDasharray="3 3"
+                      strokeOpacity={0.75}
+                    />
+                    <text x={profileRightX - 3} y={yVah - 3} fill={vaColor} fontSize={8} fontWeight={600} textAnchor="end" fontFamily="var(--font-ui)">
+                      Δ-VAH
+                    </text>
+                    <text x={profileRightX - 3} y={yVal + 9} fill={vaColor} fontSize={8} fontWeight={600} textAnchor="end" fontFamily="var(--font-ui)">
+                      Δ-VAL
+                    </text>
+                  </g>
+                )}
+
+                {/* Institutional Stacked Diagonal Imbalance S/R Zones */}
+                {stackedZones.map((z, zIdx) => {
+                  const yTop = controller.priceToCoordinate(z.highPrice);
+                  const yBot = controller.priceToCoordinate(z.lowPrice);
+                  if (yTop === null || yBot === null) return null;
+                  const zColor = z.side === 'ASK' ? posColor : negColor;
+                  return (
+                    <rect
+                      key={`frdp-stack-${drawing.id}-${zIdx}`}
+                      x={profileLeftX}
+                      y={Math.min(yTop, yBot)}
+                      width={Math.max(profileW, pocEndX - profileLeftX)}
+                      height={Math.max(4, Math.abs(yBot - yTop))}
+                      fill={zColor}
+                      fillOpacity={0.14}
+                      stroke={zColor}
+                      strokeOpacity={0.55}
+                      strokeWidth={0.8}
+                    />
+                  );
+                })}
+
                 {posPath && <path d={posPath} fill={posColor} fillOpacity={profileOpacity} />}
                 {negPath && <path d={negPath} fill={negColor} fillOpacity={profileOpacity} />}
+                {climaxPosPath && <path d={climaxPosPath} fill="#34D399" stroke="#FACC15" strokeWidth={0.75} fillOpacity={0.95} />}
+                {climaxNegPath && <path d={climaxNegPath} fill="#FB7185" stroke="#FACC15" strokeWidth={0.75} fillOpacity={0.95} />}
+
+                {/* VW-Δ Buying (μ+) & Selling (μ-) Centroids */}
+                {yBuyCentroid !== null && (
+                  <g data-testid={`frdp-centroid-buy-${drawing.id}`}>
+                    <polygon
+                      points={`${centerZeroX},${yBuyCentroid - 4} ${centerZeroX + 4},${yBuyCentroid} ${centerZeroX},${yBuyCentroid + 4} ${centerZeroX - 4},${yBuyCentroid}`}
+                      fill="#22C55E"
+                      stroke="#0F172A"
+                      strokeWidth={0.8}
+                    />
+                    <text x={centerZeroX + 7} y={yBuyCentroid} fill="#22C55E" fontSize={8} fontWeight={700} dominantBaseline="central" fontFamily="var(--font-ui)">
+                      μ+
+                    </text>
+                  </g>
+                )}
+                {ySellCentroid !== null && (
+                  <g data-testid={`frdp-centroid-sell-${drawing.id}`}>
+                    <polygon
+                      points={`${centerZeroX},${ySellCentroid - 4} ${centerZeroX + 4},${ySellCentroid} ${centerZeroX},${ySellCentroid + 4} ${centerZeroX - 4},${ySellCentroid}`}
+                      fill="#EF4444"
+                      stroke="#0F172A"
+                      strokeWidth={0.8}
+                    />
+                    <text x={centerZeroX - 7} y={ySellCentroid} fill="#EF4444" fontSize={8} fontWeight={700} dominantBaseline="central" textAnchor="end" fontFamily="var(--font-ui)">
+                      μ-
+                    </text>
+                  </g>
+                )}
+
+                {absorptionMarkers}
                 {textLabels}
               </g>
             );
           })()}
 
           {/* Delta Point of Control (Δ-POC) */}
-          {frdpSettings.showDeltaPoc && yPoc !== null && yPoc >= minY - 2 && yPoc <= maxY + 2 && (
-            <g data-testid={`frdp-poc-${drawing.id}`}>
-              <line
-                x1={profileLeftX}
-                y1={yPoc}
-                x2={pocEndX}
-                y2={yPoc}
-                stroke={pocLineColor}
-                strokeWidth={1.75}
-                strokeDasharray={frdpSettings.pocLineStyle === 'dashed' ? '4 4' : undefined}
-              />
-              <rect
-                x={profileLeftX + 4}
-                y={yPoc - 9}
-                width={86}
-                height={18}
-                rx={3}
-                fill={pocLineColor}
-              />
-              <text
-                x={profileLeftX + 47}
-                y={yPoc}
-                fill="#000000"
-                textAnchor="middle"
-                dominantBaseline="central"
-                fontSize={9.5}
-                fontWeight={600}
-                fontFamily="var(--font-ui)"
-              >
-                Δ-POC {deltaRes.statistics.deltaPocPrice.toFixed(effectivePrecision)}
-              </text>
-            </g>
-          )}
+          {frdpSettings.showDeltaPoc && yPoc !== null && yPoc >= minY - 2 && yPoc <= maxY + 2 && (() => {
+            const pocText = `Δ-POC ${Number.isFinite(deltaRes.statistics.deltaPocPrice) ? deltaRes.statistics.deltaPocPrice.toFixed(effectivePrecision) : '--'}`;
+            const pocPillW = Math.max(86, Math.ceil(pocText.length * 6.2 + 12));
+            const pocPillX = Math.max(4, Math.min(profileLeftX + 4, w - pocPillW - 6));
+            return (
+              <g data-testid={`frdp-poc-${drawing.id}`}>
+                <line
+                  x1={profileLeftX}
+                  y1={yPoc}
+                  x2={pocEndX}
+                  y2={yPoc}
+                  stroke={pocLineColor}
+                  strokeWidth={1.75}
+                  strokeDasharray={frdpSettings.pocLineStyle === 'dashed' ? '4 4' : undefined}
+                />
+                <rect
+                  x={pocPillX}
+                  y={yPoc - 9}
+                  width={pocPillW}
+                  height={18}
+                  rx={3}
+                  fill={pocLineColor}
+                />
+                <text
+                  x={pocPillX + pocPillW / 2}
+                  y={yPoc}
+                  fill="#000000"
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fontSize={9.5}
+                  fontWeight={600}
+                  fontFamily="var(--font-ui)"
+                >
+                  {pocText}
+                </text>
+              </g>
+            );
+          })()}
 
-          {/* Floating Profile Statistics Box */}
-          {frdpSettings.showStats && deltaRes.hasData && (
-            <g
-              data-testid={`frdp-stats-${drawing.id}`}
-              transform={`translate(${profileLeftX}, ${Math.max(16, minY - 68)})`}
-            >
-              <rect
-                width={profileW}
-                height={62}
-                rx={4}
-                fill={isDark ? 'rgba(11, 14, 20, 0.92)' : 'rgba(255, 255, 255, 0.92)'}
-                stroke={isDark ? '#2A2E39' : '#D1D4DC'}
-                strokeWidth={1}
-              />
-              <text x={8} y={15} fill={isDark ? '#FFFFFF' : '#131722'} fontSize={10} fontWeight={600}>
-                Fixed Range Delta Profile
-              </text>
-              {deltaRes.isEstimated ? (
-                <text x={profileW - 8} y={15} fill="#F59E0B" fontSize={8.5} fontWeight={600} textAnchor="end">
-                  {frdpCalcMode === 'intrabar_1m'
-                    ? '1m Intrabar'
-                    : activeInstrument?.productType === 'FOREX'
-                    ? 'Forex (1m Estimated)'
-                    : 'Estimated Delta'}
-                </text>
-              ) : (
-                <text x={profileW - 8} y={15} fill="#10B981" fontSize={8.5} fontWeight={600} textAnchor="end">
-                  Real Trades
-                </text>
-              )}
-              <text x={8} y={30} fill={posColor} fontSize={9} fontFamily="var(--font-ui)">
-                Ask: {formatDeltaProfileVolume(deltaRes.statistics.totalAskVolume)}
-              </text>
-              <text x={profileW / 2} y={30} fill={negColor} fontSize={9} fontFamily="var(--font-ui)">
-                Bid: {formatDeltaProfileVolume(deltaRes.statistics.totalBidVolume)}
-              </text>
-              <text
-                x={8}
-                y={45}
-                fill={deltaRes.statistics.netDelta >= 0 ? posColor : negColor}
-                fontSize={9.5}
-                fontWeight={600}
-                fontFamily="var(--font-ui)"
+          {/* Floating Institutional Quant Profile Statistics Box */}
+          {frdpSettings.showStats && deltaRes.hasData && (() => {
+            const statsW = Math.max(profileW, 216);
+            const statsX = Math.max(8, Math.min(profileLeftX, w - statsW - 8));
+            const statsY = minY >= 98 ? minY - 94 : Math.min(Math.max(16, h - 82), maxY + 10);
+            const regime = deltaRes.statistics.trappedTradersRegime ?? 'BALANCED';
+            const regimeColor =
+              regime === 'TRAPPED_BUYERS' || regime === 'BEARISH_INITIATION'
+                ? '#EF4444'
+                : regime === 'TRAPPED_SELLERS' || regime === 'BULLISH_INITIATION'
+                  ? '#22C55E'
+                  : '#94A3B8';
+            return (
+              <g
+                data-testid={`frdp-stats-${drawing.id}`}
+                transform={`translate(${statsX}, ${statsY})`}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  openDeltaProfileSettingsModal('frdp', drawing.id);
+                }}
+                style={{ cursor: 'pointer' }}
               >
-                Net Δ: {formatDeltaProfileVolume(deltaRes.statistics.netDelta, true)} ({deltaRes.statistics.deltaPercentage}%)
-              </text>
-              <text x={profileW / 2} y={45} fill={pocLineColor} fontSize={9} fontFamily="var(--font-ui)">
-                POC: {deltaRes.statistics.deltaPocPrice.toFixed(effectivePrecision)}
-              </text>
-            </g>
-          )}
+                <rect
+                  width={statsW}
+                  height={76}
+                  rx={4}
+                  fill={isDark ? 'rgba(11, 14, 20, 0.94)' : 'rgba(255, 255, 255, 0.94)'}
+                  stroke={isDark ? '#2A2E39' : '#D1D4DC'}
+                  strokeWidth={1}
+                />
+                <text x={8} y={14} fill={isDark ? '#FFFFFF' : '#131722'} fontSize={10} fontWeight={700}>
+                  Fixed Range Δ Profile
+                </text>
+                <text x={statsW - 8} y={14} fill={regimeColor} fontSize={8.5} fontWeight={700} textAnchor="end">
+                  {regime.replace(/_/g, ' ')}
+                </text>
+                <text x={8} y={29} fill={posColor} fontSize={9} fontFamily="var(--font-ui)">
+                  Ask: {formatDeltaProfileVolume(deltaRes.statistics.totalAskVolume)}
+                </text>
+                <text x={statsW / 2} y={29} fill={negColor} fontSize={9} fontFamily="var(--font-ui)">
+                  Bid: {formatDeltaProfileVolume(deltaRes.statistics.totalBidVolume)}
+                </text>
+                <text
+                  x={8}
+                  y={44}
+                  fill={deltaRes.statistics.netDelta >= 0 ? posColor : negColor}
+                  fontSize={9.5}
+                  fontWeight={700}
+                  fontFamily="var(--font-ui)"
+                >
+                  Net Δ: {formatDeltaProfileVolume(deltaRes.statistics.netDelta, true)} ({deltaRes.statistics.deltaPercentage.toFixed(1)}%)
+                </text>
+                <text x={statsW / 2} y={44} fill={pocLineColor} fontSize={9} fontWeight={600} fontFamily="var(--font-ui)">
+                  Δ-POC: {Number.isFinite(deltaRes.statistics.deltaPocPrice) ? deltaRes.statistics.deltaPocPrice.toFixed(effectivePrecision) : '--'}
+                </text>
+                <text x={8} y={59} fill={isDark ? '#94A3B8' : '#475569'} fontSize={8.5} fontFamily="var(--font-ui)">
+                  Max |Z|: {(deltaRes.statistics.maxAbsZScore ?? 0).toFixed(1)}σ · Imb ↑{deltaRes.statistics.askImbalanceCount ?? 0} ↓{deltaRes.statistics.bidImbalanceCount ?? 0}
+                </text>
+                <text x={statsW - 8} y={59} fill="#38BDF8" fontSize={8.5} fontWeight={600} textAnchor="end" fontFamily="var(--font-ui)">
+                  {deltaRes.statistics.stackedImbalanceZones?.length ?? 0} Stacks · H {(deltaRes.statistics.shannonEntropy ?? 0).toFixed(2)}
+                </text>
+              </g>
+            );
+          })()}
 
           {/* Honest Limitation / Empty Badge if no trade data */}
-          {!deltaRes.hasData && (
-            <g transform={`translate(${profileLeftX + 10}, ${minY + rectH / 2 - 14})`}>
-              <rect
-                width={profileW - 20}
-                height={28}
-                rx={4}
-                fill={isDark ? 'rgba(30, 41, 59, 0.9)' : 'rgba(241, 245, 249, 0.9)'}
-                stroke={isDark ? '#475569' : '#CBD5E1'}
-              />
-              <text
-                x={(profileW - 20) / 2}
-                y={14}
-                fill={isDark ? '#94A3B8' : '#64748B'}
-                fontSize={10}
-                fontWeight={600}
-                textAnchor="middle"
-                dominantBaseline="central"
-              >
-                {deltaRes.limitation
-                  ? deltaRes.limitation.length > 40
-                    ? 'Real trades unavailable (Switch to 1m Intrabar)'
-                    : deltaRes.limitation
-                  : 'Waiting for executed trade data...'}
-              </text>
-            </g>
-          )}
+          {!deltaRes.hasData && (() => {
+            const limW = Math.max(profileW - 20, 200);
+            const limX = Math.max(8, Math.min(profileLeftX + 10, w - limW - 8));
+            return (
+              <g transform={`translate(${limX}, ${minY + rectH / 2 - 14})`}>
+                <rect
+                  width={limW}
+                  height={28}
+                  rx={4}
+                  fill={isDark ? 'rgba(30, 41, 59, 0.9)' : 'rgba(241, 245, 249, 0.9)'}
+                  stroke={isDark ? '#475569' : '#CBD5E1'}
+                />
+                <text
+                  x={limW / 2}
+                  y={14}
+                  fill={isDark ? '#94A3B8' : '#64748B'}
+                  fontSize={10}
+                  fontWeight={600}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                >
+                  {deltaRes.limitation
+                    ? deltaRes.limitation.length > 40
+                      ? 'Real trades unavailable (Switch to 1m Intrabar)'
+                      : deltaRes.limitation
+                    : 'Waiting for executed trade data...'}
+                </text>
+              </g>
+            );
+          })()}
 
           {/* Time & Price badges on Axis when selected */}
           {isSelected && (
@@ -6857,7 +8094,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
     for (const d of visibleDrawings) {
       if (d.tool === 'hline' || d.tool === 'hray') {
-        if (d.points && d.points.length > 0) {
+        if (d.showPriceLabel !== false && d.points && d.points.length > 0) {
           drawingsWithBadges.push(d);
         }
       }
@@ -7349,118 +8586,46 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     );
   };
 
-  const effectiveCandles = useMemo(() => {
-    if (isReplayActive) {
-      return candles;
-    }
-    return latestLiveCandle && isValidCanonicalCandle(latestLiveCandle)
-      ? candles.length > 0 && candles[candles.length - 1].openTimeMs === latestLiveCandle.openTimeMs
-        ? [...candles.slice(0, -1), latestLiveCandle]
-        : [...candles, latestLiveCandle]
-      : candles;
-  }, [isReplayActive, candles, latestLiveCandle]);
-
-  const indicatorStatusRows = useMemo(() => {
-    const showTitle = chartSettings.statusShowIndicatorTitles;
-    const showInputs = chartSettings.statusShowIndicatorInputs;
-    const showValues = chartSettings.statusShowIndicatorValues;
-    if (!showTitle && !showInputs && !showValues) {
-      return [];
-    }
-    if (indicators.length === 0) {
-      return [];
-    }
-    const targetTimeSec = crosshairData ? Math.floor(crosshairData.timeMs / 1000) : null;
-
-    return indicators.map((ind) => {
-      const baseName = ind.name || (ind.typeId ?? 'indicator').toUpperCase();
-      const paramValues = Object.values(ind.params ?? {});
-      const inputsText = paramValues.length > 0 ? `(${paramValues.join(', ')})` : '';
-      let formattedValues: string[] = [];
-
-      if (showValues && ind.enabled) {
-        if (ind.typeId === 'volume') {
-          const targetCandle =
-            targetTimeSec !== null
-              ? effectiveCandles.find((c) => Math.floor(c.openTimeMs / 1000) === targetTimeSec)
-              : effectiveCandles[effectiveCandles.length - 1];
-          if (targetCandle && Number.isFinite(targetCandle.volume)) {
-            formattedValues = [targetCandle.volume.toFixed(2)];
-          }
-        } else {
-          const computed = computeIndicatorSeries(effectiveCandles, ind, { provider: activeInstrument?.dataProvider });
-          if (computed) {
-            const dec = ind.typeId === 'rsi' ? 2 : effectivePrecision;
-            const pickPoint = <T extends { time: unknown }>(data: T[]): T | null => {
-              if (data.length === 0) return null;
-              return (
-                (targetTimeSec !== null ? data.find((d) => d.time === targetTimeSec) : undefined) ??
-                data[data.length - 1]
-              );
-            };
-            const candleValues = (computed.candles ?? [])
-              .map((series) => {
-                const pt = pickPoint(series.data);
-                return pt && Number.isFinite(pt.close) ? pt.close.toFixed(dec) : null;
-              })
-              .filter((v): v is string => v !== null);
-            const lineValues = computed.lines
-              .map((line) => {
-                const pt = pickPoint(line.data);
-                return pt && Number.isFinite(pt.value) ? pt.value.toFixed(dec) : null;
-              })
-              .filter((v): v is string => v !== null);
-            formattedValues = [...candleValues, ...lineValues];
-          }
-        }
+  const precomputedIndicatorMap = useMemo(() => {
+    const map = new Map<string, ComputedIndicatorOutput>();
+    if (candles.length === 0 || indicators.length === 0) return map;
+    for (const ind of indicators) {
+      if (!ind.enabled || ind.typeId === 'volume') continue;
+      const computed = computeIndicatorSeries(candles, ind, {
+        provider: activeInstrument?.dataProvider,
+        timeframe: activeTimeframe,
+      });
+      if (computed) {
+        map.set(ind.id, computed);
       }
-
-      return {
-        id: ind.id,
-        typeId: ind.typeId,
-        enabled: ind.enabled,
-        color: ind.color,
-        title: showTitle ? baseName : '',
-        inputs: showInputs ? inputsText : '',
-        valuesText: showValues && formattedValues.length > 0 ? formattedValues.join(' / ') : '',
-      };
-    });
-  }, [
-    chartSettings.statusShowIndicatorTitles,
-    chartSettings.statusShowIndicatorInputs,
-    chartSettings.statusShowIndicatorValues,
-    indicators,
-    effectiveCandles,
-    crosshairData,
-    effectivePrecision,
-  ]);
+    }
+    return map;
+  }, [candles, indicators, activeInstrument?.dataProvider, activeTimeframe]);
 
   const computeRenderedIndicatorLines = () => {
     const ctrl = controllerRef.current;
     if (!ctrl || !plotBounds || plotBounds.width <= 0) return [];
     const enabled = indicators.filter((ind) => ind.enabled && ind.typeId !== 'volume');
     if (enabled.length === 0) return [];
+    const minVisibleX = -60;
+    const maxVisibleX = plotBounds.width + 60;
 
     return enabled.flatMap((ind) => {
-      const computed = computeIndicatorSeries(effectiveCandles, ind, { provider: activeInstrument?.dataProvider });
+      const computed = precomputedIndicatorMap.get(ind.id);
       if (!computed || computed.pane !== 'overlay') return [];
 
       return computed.lines
         .map((line) => {
-          const points: Array<{ x: number; y: number }> = [];
-          for (const pt of line.data) {
+          const segments: string[] = [];
+          for (let i = 0; i < line.data.length; i++) {
+            const pt = line.data[i];
             const x = ctrl.timeToCoordinate(pt.time);
+            if (x === null || !Number.isFinite(x) || x < minVisibleX || x > maxVisibleX) continue;
             const y = ctrl.priceToCoordinate(pt.value);
-            if (x !== null && y !== null && Number.isFinite(x) && Number.isFinite(y)) {
-              points.push({ x, y });
-            }
+            if (y === null || !Number.isFinite(y)) continue;
+            segments.push(`${segments.length === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`);
           }
-          if (points.length < 2) return null;
-
-          let pathD = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
-          for (let i = 1; i < points.length; i++) {
-            pathD += ` L ${points[i].x.toFixed(1)} ${points[i].y.toFixed(1)}`;
-          }
+          if (segments.length < 2) return null;
 
           return {
             id: `${ind.id}-${line.key}`,
@@ -7470,7 +8635,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             color: line.color,
             lineWidth: line.lineWidth ?? 2,
             dashed: line.dashed,
-            pathD,
+            pathD: segments.join(' '),
           };
         })
         .filter((l): l is NonNullable<typeof l> => Boolean(l));
@@ -7556,8 +8721,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
   // Live Option Chain OI & GEX Levels (Call/Put Walls, Gamma Flip, Max Pain)
   const optionsRequestIdRef = useRef<number>(0);
-  const effectiveCandlesRef = useRef<CanonicalCandle[]>(effectiveCandles);
-  effectiveCandlesRef.current = effectiveCandles;
+  const effectiveCandlesRef = useRef<CanonicalCandle[]>(candles);
+  effectiveCandlesRef.current = candles;
   const prevOptionsSymbolRef = useRef<string | null>(null);
   const prevOptionsProviderRef = useRef<string | null>(null);
 
@@ -7605,10 +8770,14 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       prevOptionsProviderRef.current = provider;
     }
 
-    // Increment request ID immediately on every effect run
-    const currentReqId = ++optionsRequestIdRef.current;
+    // Track in-flight poll + per-call request ID so slow older polls can never overwrite newer ones
+    let pollInFlight = false;
+    ++optionsRequestIdRef.current;
 
     const fetchOptionsData = async () => {
+      if (pollInFlight) return;
+      pollInFlight = true;
+      const currentReqId = ++optionsRequestIdRef.current;
       try {
         const candles = effectiveCandlesRef.current;
         const spot = candles && candles.length > 0 ? candles[candles.length - 1].close : undefined;
@@ -7659,18 +8828,20 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           return;
         }
 
-        const expectedProviders: Record<string, string[]> = {
-          BINANCE: ['BINANCE', 'DERIBIT'],
-          DERIBIT: ['DERIBIT', 'BINANCE'],
-          COINDCX: ['COINDCX', 'DELTA', 'DELTA_INDIA', 'DERIBIT'],
-          DELTA: ['DELTA', 'DELTA_INDIA', 'COINDCX', 'DERIBIT'],
-          DELTA_INDIA: ['DELTA_INDIA', 'COINDCX', 'DELTA', 'DERIBIT'],
-          EXNESS: ['EXNESS', 'UNSUPPORTED'],
-          EXNESS_API: ['EXNESS_API', 'EXNESS', 'UNSUPPORTED'],
-          FYERS: ['FYERS', 'NSE'],
-          NSE: ['NSE', 'FYERS'],
-        };
-        const allowed = expectedProviders[provider.toUpperCase()] || [provider.toUpperCase(), 'UNSUPPORTED', 'NONE'];
+        const provUpperNorm = provider.toUpperCase();
+        const isCryptoVenue =
+          provUpperNorm.startsWith('BINANCE') ||
+          provUpperNorm.startsWith('COINDCX') ||
+          provUpperNorm === 'DERIBIT';
+        const isExnessVenue = provUpperNorm === 'EXNESS' || provUpperNorm === 'EXNESS_API';
+        const isIndianVenue = provUpperNorm === 'FYERS' || provUpperNorm === 'NSE';
+        const allowed = isIndianVenue
+          ? ['FYERS', 'NSE']
+          : isCryptoVenue
+            ? ['BINANCE', 'BINANCE_SPOT', 'BINANCE_FUTURES', 'COINDCX', 'COINDCX_SPOT', 'COINDCX_FUTURES', 'DERIBIT']
+            : isExnessVenue
+              ? ['EXNESS', 'EXNESS_API', 'DERIBIT', 'UNSUPPORTED']
+              : [provUpperNorm, 'DERIBIT', 'UNSUPPORTED', 'NONE'];
         const resProv = (res.provider || '').toUpperCase();
         if (!allowed.includes(resProv) && res.status !== 'UNAVAILABLE') {
           console.warn(
@@ -7807,16 +8978,28 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           underlying: cleanUnd,
           updatedAt: Date.now(),
         });
+      } finally {
+        pollInFlight = false;
       }
     };
 
     void fetchOptionsData();
-    const interval = setInterval(fetchOptionsData, 2500);
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void fetchOptionsData();
+    }, 2500);
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [chartSettings.showOiLevels, chartSettings.showGexLevels, selectedSymbol, activeInstrument?.dataProvider]);
+  }, [
+    chartSettings.showOiLevels,
+    chartSettings.showGexLevels,
+    selectedSymbol,
+    effectiveInstrumentId,
+    activeInstrument?.dataProvider,
+    activeInstrument?.assetCategory,
+  ]);
 
   // Synchronize native chart price lines with Open Interest levels (BUG-CHART-OI-001 / Option A)
   useEffect(() => {
@@ -8069,63 +9252,21 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           }}
         />
 
-        {isCandleVisible &&
-          candleCountdownText &&
-          activeLatestCandle &&
-          chartSettings.priceScalePosition !== 'none' &&
-          (() => {
-            void svgTick;
-            const ctrl = controllerRef.current;
-            const priceY = ctrl ? ctrl.priceToCoordinate(activeLatestCandle.close) : null;
-            if (priceY === null) return null;
-            const boundsH = plotBounds.height > 0 ? plotBounds.height : wrapperRef.current?.clientHeight || 400;
-            if (priceY < 0 || priceY > boundsH + 8) return null;
-            const isLeftOnly = chartSettings.priceScalePosition === 'left';
-            const totalW = wrapperRef.current?.clientWidth || 0;
-            const rightScaleW =
-              totalW > 0 && plotBounds.width > 0
-                ? Math.max(54, Math.min(96, totalW - (plotBounds.left + plotBounds.width)))
-                : 62;
-            const leftScaleW = plotBounds.left > 0 ? Math.max(54, Math.min(96, plotBounds.left)) : 62;
-            const isUp = activeLatestCandle.close >= activeLatestCandle.open;
-            const badgeBg = isUp ? chartSettings.bullishColor : chartSettings.bearishColor;
-            const topPx = Math.min(
-              Math.max(4, plotBounds.top + boundsH - 18),
-              Math.max(4, Math.round(plotBounds.top + priceY + 9)),
-            );
-            return (
-              <div
-                data-testid="candle-close-countdown"
-                className="candle-close-countdown"
-                title={`Candle closes in ${candleCountdownText} (${activeTimeframe})`}
-                style={{
-                  position: 'absolute',
-                  top: `${topPx}px`,
-                  ...(isLeftOnly
-                    ? { left: '2px', width: `${leftScaleW - 4}px` }
-                    : { right: '2px', width: `${rightScaleW - 4}px` }),
-                  backgroundColor: badgeBg,
-                  color: '#FFFFFF',
-                  zIndex: 9,
-                  pointerEvents: 'none',
-                  fontFamily: 'var(--font-ui)',
-                  fontVariantNumeric: 'tabular-nums',
-                  fontSize: '10px',
-                  fontWeight: 600,
-                  lineHeight: '15px',
-                  height: '16px',
-                  padding: '0 4px',
-                  borderRadius: '0 0 3px 3px',
-                  borderTop: '1px solid rgba(255, 255, 255, 0.24)',
-                  textAlign: 'center',
-                  letterSpacing: '0.02em',
-                  boxShadow: '0 2px 6px rgba(0, 0, 0, 0.28)',
-                }}
-              >
-                {candleCountdownText}
-              </div>
-            );
-          })()}
+        <CandleCloseCountdownBadge
+          controllerRef={controllerRef}
+          wrapperRef={wrapperRef}
+          candles={candles}
+          activeInstrument={activeInstrument}
+          selectedSymbol={selectedSymbol}
+          selectedInstrumentId={selectedInstrumentId}
+          activeTimeframe={activeTimeframe}
+          isCandleVisible={isCandleVisible}
+          priceScalePosition={chartSettings.priceScalePosition}
+          bullishColor={chartSettings.bullishColor}
+          bearishColor={chartSettings.bearishColor}
+          plotBounds={plotBounds}
+          svgTick={svgTick}
+        />
 
         {chartSettings.watermarkVisible && (
           <div
@@ -8152,37 +9293,209 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           </div>
         )}
 
-        {indicatorStatusRows.length > 0 && (
-          <div
-            className="chart-indicator-status-list"
-            data-testid="chart-indicator-status-list"
-            style={{
-              position: 'absolute',
-              top: (chartSettings.tradingShowBuySellButtons ?? true)
+        <div
+          className="chart-left-indicator-stack"
+          data-testid="chart-left-indicator-stack"
+          style={{
+            position: 'absolute',
+            top:
+              (chartSettings.tradingShowBuySellButtons ?? true)
                 ? isPaperBuySellWidgetOpen
                   ? 56
                   : 44
-                : (isFootprintActive && isCandleVisible)
+                : isFootprintActive && isCandleVisible
                   ? 44
                   : 8,
-              left: (plotBounds.left || 0) + 10,
-              zIndex: 12,
-              pointerEvents: 'auto',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 3,
-              fontSize: 11,
-              fontFamily: 'var(--font-ui)',
-            }}
-          >
-            {indicatorStatusRows.map((row) => (
+            left: (plotBounds.left || 0) + 10,
+            zIndex: 14,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'flex-start',
+            gap: 4,
+            pointerEvents: 'none',
+          }}
+        >
+          <ChartIndicatorStatusList
+            indicators={indicators}
+            precomputedIndicators={precomputedIndicatorMap}
+            candles={candles}
+            effectivePrecision={effectivePrecision}
+            showTitle={chartSettings.statusShowIndicatorTitles}
+            showInputs={chartSettings.statusShowIndicatorInputs}
+            showValues={chartSettings.statusShowIndicatorValues}
+            topPx={0}
+            leftPx={0}
+            inlineInStack
+            onToggleIndicator={toggleIndicator}
+            onOpenSettings={openIndicatorSettingsModal}
+            onRemoveIndicator={removeIndicator}
+          />
+
+          {svpSettings.enabled && (
+            <div
+              className={`chart-indicator-status-row${svpSettings.hidden ? ' hidden' : ''}`}
+              data-testid="indicator-status-svp"
+              style={{ pointerEvents: 'auto' }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                openFRVPSettingsModal('svp');
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  backgroundColor: '#2962FF',
+                  flexShrink: 0,
+                  opacity: svpSettings.hidden ? 0.4 : 1,
+                }}
+              />
+              <span
+                style={{
+                  color: svpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                  fontWeight: 600,
+                  textDecoration: svpSettings.hidden ? 'line-through' : 'none',
+                }}
+              >
+                Session Volume Profile
+              </span>
+              <div className="indicator-status-actions">
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="svp-hide-btn"
+                  title={svpSettings.hidden ? 'Show Session Volume Profile' : 'Hide Session Volume Profile'}
+                  aria-label={svpSettings.hidden ? 'Show Session Volume Profile' : 'Hide Session Volume Profile'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    updateSVPSettings({ hidden: !svpSettings.hidden });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  {svpSettings.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="svp-settings-btn"
+                  title="Session Volume Profile Settings"
+                  aria-label="Session Volume Profile Settings"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openFRVPSettingsModal('svp');
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <Settings size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn danger"
+                  data-testid="svp-remove-btn"
+                  title="Remove Session Volume Profile"
+                  aria-label="Remove Session Volume Profile"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSVP();
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {pvpSettings.enabled && (
+            <div
+              className={`chart-indicator-status-row${pvpSettings.hidden ? ' hidden' : ''}`}
+              data-testid="indicator-status-pvp"
+              style={{ pointerEvents: 'auto' }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                openFRVPSettingsModal('pvp');
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  backgroundColor: '#A855F7',
+                  flexShrink: 0,
+                  opacity: pvpSettings.hidden ? 0.4 : 1,
+                }}
+              />
+              <span
+                style={{
+                  color: pvpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                  fontWeight: 600,
+                  textDecoration: pvpSettings.hidden ? 'line-through' : 'none',
+                }}
+              >
+                Periodic Volume Profile
+              </span>
+              <div className="indicator-status-actions">
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="pvp-hide-btn"
+                  title={pvpSettings.hidden ? 'Show Periodic Volume Profile' : 'Hide Periodic Volume Profile'}
+                  aria-label={pvpSettings.hidden ? 'Show Periodic Volume Profile' : 'Hide Periodic Volume Profile'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    updatePVPSettings({ hidden: !pvpSettings.hidden });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  {pvpSettings.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="pvp-settings-btn"
+                  title="Periodic Volume Profile Settings"
+                  aria-label="Periodic Volume Profile Settings"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openFRVPSettingsModal('pvp');
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <Settings size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn danger"
+                  data-testid="pvp-remove-btn"
+                  title="Remove Periodic Volume Profile"
+                  aria-label="Remove Periodic Volume Profile"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    togglePVP();
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {drawings.some((d) => d.tool === 'frdp') && (() => {
+            const targetFrdp =
+              selectedDrawing?.tool === 'frdp'
+                ? selectedDrawing
+                : drawings.find((d) => d.tool === 'frdp');
+            return (
               <div
-                key={row.id}
-                className={`chart-indicator-status-row ${!row.enabled ? 'hidden' : ''}`}
-                data-testid={`indicator-status-${row.id}`}
+                className={`chart-indicator-status-row${frdpSettings.hidden ? ' hidden' : ''}`}
+                data-testid="indicator-status-frdp"
+                style={{ pointerEvents: 'auto' }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
-                  openIndicatorSettingsModal(row.id);
+                  openDeltaProfileSettingsModal('frdp', targetFrdp?.id);
                 }}
               >
                 <span
@@ -8190,98 +9503,272 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                     width: 7,
                     height: 7,
                     borderRadius: '50%',
-                    backgroundColor: row.color,
+                    backgroundColor: '#22C55E',
                     flexShrink: 0,
-                    opacity: row.enabled ? 1 : 0.4,
+                    opacity: frdpSettings.hidden ? 0.4 : 1,
                   }}
                 />
-                {row.title && (
-                  <span
-                    style={{
-                      color: row.enabled ? 'var(--text-primary)' : 'var(--text-muted)',
-                      fontWeight: 600,
-                      textDecoration: row.enabled ? 'none' : 'line-through',
-                    }}
-                  >
-                    {row.title}
-                  </span>
-                )}
-                {row.inputs && <span style={{ color: '#868993' }}>{row.inputs}</span>}
-                {row.valuesText && row.enabled && <span style={{ color: row.color }}>{row.valuesText}</span>}
-
-                {/* Hide / Setting / Cut action icons */}
-                <div className="indicator-status-actions" data-testid={`indicator-actions-${row.id}`}>
+                <span
+                  style={{
+                    color: frdpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                    fontWeight: 600,
+                    textDecoration: frdpSettings.hidden ? 'line-through' : 'none',
+                  }}
+                >
+                  Fixed Range Δ Profile
+                </span>
+                <div className="indicator-status-actions">
                   <button
                     type="button"
                     className="ind-action-btn"
-                    data-testid={`indicator-hide-btn-${row.id}`}
-                    title={row.enabled ? 'Hide' : 'Show'}
-                    aria-label={row.enabled ? 'Hide' : 'Show'}
+                    data-testid="frdp-hide-btn"
+                    title={frdpSettings.hidden ? 'Show Fixed Range Delta Profile' : 'Hide Fixed Range Delta Profile'}
+                    aria-label={frdpSettings.hidden ? 'Show Fixed Range Delta Profile' : 'Hide Fixed Range Delta Profile'}
                     onClick={(e) => {
                       e.stopPropagation();
-                      toggleIndicator(row.id);
+                      updateFRDPSettings({ hidden: !frdpSettings.hidden });
                     }}
+                    onDoubleClick={(e) => e.stopPropagation()}
                   >
-                    {row.enabled ? <Eye size={12} /> : <EyeOff size={12} />}
+                    {frdpSettings.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
                   </button>
-
                   <button
                     type="button"
                     className="ind-action-btn"
-                    data-testid={`indicator-settings-btn-${row.id}`}
-                    title="Settings"
-                    aria-label="Settings"
+                    data-testid="frdp-settings-btn"
+                    title="Fixed Range Delta Profile Settings"
+                    aria-label="Fixed Range Delta Profile Settings"
                     onClick={(e) => {
                       e.stopPropagation();
-                      openIndicatorSettingsModal(row.id);
+                      openDeltaProfileSettingsModal('frdp', targetFrdp?.id);
                     }}
+                    onDoubleClick={(e) => e.stopPropagation()}
                   >
                     <Settings size={12} />
                   </button>
-
                   <button
                     type="button"
                     className="ind-action-btn danger"
-                    data-testid={`indicator-remove-btn-${row.id}`}
-                    title="Remove"
-                    aria-label="Remove"
+                    data-testid="frdp-remove-btn"
+                    title="Remove Fixed Range Delta Profile"
+                    aria-label="Remove Fixed Range Delta Profile"
                     onClick={(e) => {
                       e.stopPropagation();
-                      removeIndicator(row.id);
+                      drawings
+                        .filter((d) => d.tool === 'frdp')
+                        .forEach((d) => removeDrawing(d.id));
                     }}
+                    onDoubleClick={(e) => e.stopPropagation()}
                   >
-                    <LucideX size={12} />
+                    <X size={12} />
                   </button>
                 </div>
               </div>
-            ))}
-          </div>
-        )}
+            );
+          })()}
 
-        <FootprintCanvasOverlay
-          ref={footprintOverlayRef}
+          {drawings.some((d) => d.tool === 'adp') && (() => {
+            const targetAdp =
+              selectedDrawing?.tool === 'adp'
+                ? selectedDrawing
+                : drawings.find((d) => d.tool === 'adp');
+            return (
+              <div
+                className={`chart-indicator-status-row${adpSettings.hidden ? ' hidden' : ''}`}
+                data-testid="indicator-status-adp"
+                style={{ pointerEvents: 'auto' }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  openDeltaProfileSettingsModal('adp', targetAdp?.id);
+                }}
+              >
+                <span
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: '50%',
+                    backgroundColor: '#10B981',
+                    flexShrink: 0,
+                    opacity: adpSettings.hidden ? 0.4 : 1,
+                  }}
+                />
+                <span
+                  style={{
+                    color: adpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                    fontWeight: 600,
+                    textDecoration: adpSettings.hidden ? 'line-through' : 'none',
+                  }}
+                >
+                  Anchored Δ Profile
+                </span>
+                <div className="indicator-status-actions">
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    data-testid="adp-hide-btn"
+                    title={adpSettings.hidden ? 'Show Anchored Delta Profile' : 'Hide Anchored Delta Profile'}
+                    aria-label={adpSettings.hidden ? 'Show Anchored Delta Profile' : 'Hide Anchored Delta Profile'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      updateADPSettings({ hidden: !adpSettings.hidden });
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    {adpSettings.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    data-testid="adp-settings-btn"
+                    title="Anchored Delta Profile Settings"
+                    aria-label="Anchored Delta Profile Settings"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openDeltaProfileSettingsModal('adp', targetAdp?.id);
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <Settings size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ind-action-btn danger"
+                    data-testid="adp-remove-btn"
+                    title="Remove Anchored Delta Profile"
+                    aria-label="Remove Anchored Delta Profile"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      drawings
+                        .filter((d) => d.tool === 'adp')
+                        .forEach((d) => removeDrawing(d.id));
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
+          {drawings.some((d) => d.tool === 'avp') && (() => {
+            const targetAvp =
+              selectedDrawing?.tool === 'avp'
+                ? selectedDrawing
+                : drawings.find((d) => d.tool === 'avp');
+            const openAvpSettings = () => {
+              if (targetAvp) setSelectedDrawingId(targetAvp.id);
+              openFRVPSettingsModal('avp');
+            };
+            return (
+            <div
+              className={`chart-indicator-status-row${avpSettings.hidden ? ' hidden' : ''}`}
+              data-testid="indicator-status-avp"
+              style={{ pointerEvents: 'auto' }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                openAvpSettings();
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  backgroundColor: '#00BCD4',
+                  flexShrink: 0,
+                  opacity: avpSettings.hidden ? 0.4 : 1,
+                }}
+              />
+              <span
+                style={{
+                  color: avpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                  fontWeight: 600,
+                  textDecoration: avpSettings.hidden ? 'line-through' : 'none',
+                }}
+              >
+                Anchored Volume Profile
+              </span>
+              <div className="indicator-status-actions">
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="avp-hide-btn"
+                  title={avpSettings.hidden ? 'Show Anchored Volume Profile' : 'Hide Anchored Volume Profile'}
+                  aria-label={avpSettings.hidden ? 'Show Anchored Volume Profile' : 'Hide Anchored Volume Profile'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    updateAVPSettings({ hidden: !avpSettings.hidden });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  {avpSettings.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="avp-settings-btn"
+                  title="Anchored Volume Profile Settings"
+                  aria-label="Anchored Volume Profile Settings"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openAvpSettings();
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <Settings size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn danger"
+                  data-testid="avp-remove-btn"
+                  title="Remove Anchored Volume Profile"
+                  aria-label="Remove Anchored Volume Profile"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    drawings
+                      .filter((d) => d.tool === 'avp')
+                      .forEach((d) => removeDrawing(d.id));
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+            );
+          })()}
+
+          {/* Portal slot for Volume Profile (VRVP), Delta Profile (VDP), and Market Profile (TPO) HUD pills */}
+          <div
+            ref={setLeftIndicatorStackEl}
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'flex-start',
+              gap: 4,
+              pointerEvents: 'none',
+            }}
+          />
+        </div>
+
+        <FootprintOverlayHost
+          overlayRef={footprintOverlayRef}
           controllerRef={controllerRef}
           plotBounds={plotBounds}
           active={isFootprintActive && isCandleVisible}
-          innerCandle={isInnerFootprintActive}
+          innerCandle={false}
           instrument={activeInstrument ?? null}
           selectedSymbol={selectedSymbol}
           timeframe={activeTimeframe}
           settings={footprintSettings}
           appTheme={appTheme}
-          availabilityState={resolveFootprintAvailabilityState({
-            candles: Array.from(footprintCandlesMapRef.current.values()),
-            availability: footprintMeta.availability,
-            productType: activeInstrument?.productType,
-            innerCandle: isInnerFootprintActive,
-          })}
+          footprintCandlesSortedRef={footprintCandlesSortedRef}
+          footprintCandlesMapRef={footprintCandlesMapRef}
+          availability={footprintMeta.availability}
           loading={footprintMeta.loading}
           error={footprintMeta.error}
-          summaryCandle={
-            (crosshairData?.timeMs
-              ? footprintCandlesMapRef.current.get(crosshairData.timeMs)
-              : undefined) ?? footprintMeta.latestCandle
-          }
+          latestCandle={footprintMeta.latestCandle}
           onUpdateSettings={updateFootprintSettings}
           onResetSettings={resetFootprintSettings}
           onToggleFootprintOff={toggleFootprintMode}
@@ -8295,13 +9782,33 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           controllerRef={controllerRef}
           plotBounds={plotBounds}
           candles={candles}
+          footprintCandlesMapRef={footprintCandlesMapRef}
           instrument={activeInstrument ?? null}
           settings={volumeProfileSettings}
           appTheme={appTheme}
           svgTick={svgTick}
           onUpdateSettings={updateVolumeProfileSettings}
           onToggleOff={toggleVolumeProfile}
+          hudPortalContainer={leftIndicatorStackEl}
         />
+
+        {vdpSettings.enabled && (
+          <DeltaProfileCanvasOverlay
+            ref={deltaProfileOverlayRef}
+            controllerRef={controllerRef}
+            plotBounds={plotBounds}
+            candles={candles}
+            footprintCandlesMapRef={footprintCandlesMapRef}
+            instrument={activeInstrument ?? null}
+            settings={vdpSettings}
+            appTheme={appTheme}
+            timeframe={activeTimeframe}
+            svgTick={svgTick}
+            onUpdateSettings={updateVDPSettings}
+            onToggleOff={toggleVDP}
+            hudPortalContainer={leftIndicatorStackEl}
+          />
+        )}
 
         <MarketProfileCanvasOverlay
           ref={marketProfileOverlayRef}
@@ -8316,6 +9823,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           onUpdateSettings={updateMarketProfileSettings}
           onToggleOff={toggleMarketProfile}
           onOpenSettings={openMarketProfileSettingsModal}
+          hudPortalContainer={leftIndicatorStackEl}
         />
 
         {svpSettings.enabled && (
@@ -8324,6 +9832,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             controllerRef={controllerRef}
             plotBounds={plotBounds}
             candles={candles}
+            footprintCandlesMapRef={footprintCandlesMapRef}
             instrument={activeInstrument ?? null}
             mode="session"
             settings={svpSettings}
@@ -8340,6 +9849,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             controllerRef={controllerRef}
             plotBounds={plotBounds}
             candles={candles}
+            footprintCandlesMapRef={footprintCandlesMapRef}
             instrument={activeInstrument ?? null}
             mode="periodic"
             settings={pvpSettings}
@@ -8629,7 +10139,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                     {(() => {
                       const isDelayed = optionsLevelsData?.oiStatus === 'DELAYED' || renderedOiLevels.status === 'DELAYED';
                       const delayTag = isDelayed ? ` (DELAYED ${optionsLevelsData?.oiDelayHours || 8}H)` : '';
-                      const label = `OI RESISTANCE${delayTag}: $${renderedOiLevels.callWall.strike.toLocaleString()} (${renderedOiLevels.callWall.oi.toFixed(0)} ${renderedOiLevels.underlying})`;
+                      const label = `OI RESISTANCE${delayTag}: $${Number(renderedOiLevels.callWall.strike || 0).toLocaleString()} (${Number(renderedOiLevels.callWall.oi || 0).toFixed(0)} ${renderedOiLevels.underlying})`;
                       const badgeW = Math.max(140, label.length * 6.8 + 16);
                       const badgeX = Math.max(8, (plotBounds.width || 800) - badgeW - 16);
                       const y = renderedOiLevels.callWall.y!;
@@ -8681,7 +10191,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                     {(() => {
                       const isDelayed = optionsLevelsData?.oiStatus === 'DELAYED' || renderedOiLevels.status === 'DELAYED';
                       const delayTag = isDelayed ? ` (DELAYED ${optionsLevelsData?.oiDelayHours || 8}H)` : '';
-                      const label = `OI SUPPORT${delayTag}: $${renderedOiLevels.putWall.strike.toLocaleString()} (${renderedOiLevels.putWall.oi.toFixed(0)} ${renderedOiLevels.underlying})`;
+                      const label = `OI SUPPORT${delayTag}: $${Number(renderedOiLevels.putWall.strike || 0).toLocaleString()} (${Number(renderedOiLevels.putWall.oi || 0).toFixed(0)} ${renderedOiLevels.underlying})`;
                       const badgeW = Math.max(140, label.length * 6.8 + 16);
                       const badgeX = Math.max(8, (plotBounds.width || 800) - badgeW - 16);
                       const y = renderedOiLevels.putWall.y!;
@@ -8813,7 +10323,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                       strokeOpacity={0.92}
                     />
                     {(() => {
-                      const label = `ESTIMATED GAMMA FLIP: $${renderedGexLevels.gammaFlip.strike.toLocaleString()} (Zero GEX)`;
+                      const gexCur =
+                        optionsLevelsData?.provider === 'NSE' || optionsLevelsData?.provider === 'FYERS' || activeInstrument?.dataProvider === 'NSE' || activeInstrument?.dataProvider === 'FYERS' ? '₹' : '$';
+                      const label = `ESTIMATED GAMMA FLIP: ${gexCur}${renderedGexLevels.gammaFlip.strike.toLocaleString()} (Zero GEX)`;
                       const badgeW = Math.max(140, label.length * 6.8 + 16);
                       const badgeX = Math.max(8, (plotBounds.width || 800) - badgeW - 16);
                       const y = renderedGexLevels.gammaFlip.y!;
@@ -8863,7 +10375,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                       strokeOpacity={0.88}
                     />
                     {(() => {
-                      const label = `+GEX CALL WALL (MODELLED): $${renderedGexLevels.callGammaWall.strike.toLocaleString()}`;
+                      const gexCur =
+                        optionsLevelsData?.provider === 'NSE' || optionsLevelsData?.provider === 'FYERS' || activeInstrument?.dataProvider === 'NSE' || activeInstrument?.dataProvider === 'FYERS' ? '₹' : '$';
+                      const label = `+GEX CALL WALL (MODELLED): ${gexCur}${renderedGexLevels.callGammaWall.strike.toLocaleString()}`;
                       const badgeW = Math.max(130, label.length * 6.8 + 16);
                       const badgeX = Math.max(8, (plotBounds.width || 800) - badgeW - 16);
                       const y = renderedGexLevels.callGammaWall.y!;
@@ -8913,7 +10427,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                       strokeOpacity={0.88}
                     />
                     {(() => {
-                      const label = `-GEX PUT WALL (MODELLED): $${renderedGexLevels.putGammaWall.strike.toLocaleString()}`;
+                      const gexCur =
+                        optionsLevelsData?.provider === 'NSE' || optionsLevelsData?.provider === 'FYERS' || activeInstrument?.dataProvider === 'NSE' || activeInstrument?.dataProvider === 'FYERS' ? '₹' : '$';
+                      const label = `-GEX PUT WALL (MODELLED): ${gexCur}${renderedGexLevels.putGammaWall.strike.toLocaleString()}`;
                       const badgeW = Math.max(130, label.length * 6.8 + 16);
                       const badgeX = Math.max(8, (plotBounds.width || 800) - badgeW - 16);
                       const y = renderedGexLevels.putGammaWall.y!;
@@ -9046,7 +10562,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                         : hoverPoint
                           ? [draftPoints[0], hoverPoint]
                           : draftPoints,
-                  color: '#2962FF',
+                  color:
+                    useAppStore.getState().drawingToolDefaults[activeDrawingTool as DrawingToolType]?.color ??
+                    getDefaultDrawingStyleForTool(activeDrawingTool as DrawingToolType).color,
                 },
                 true,
               )}
@@ -9081,31 +10599,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           controllerRef={controllerRef}
           plotBounds={plotBounds}
           candles={candles}
-          svgTick={svgTick}
-        />
-        <HeatmapCanvasOverlay
-          ref={heatmapOverlayRef}
-          controllerRef={controllerRef}
-          plotBounds={plotBounds}
-          active={isHeatmapActive}
-          instrument={activeInstrument ?? null}
-          selectedSymbol={selectedSymbol}
-          settings={heatmapSettings}
-          appTheme={appTheme}
-          onUpdateSettings={(partial) => {
-            updateHeatmapSettings(partial);
-            void backendClient.saveChartSettings();
-          }}
-          onResetSettings={() => {
-            resetHeatmapSettings();
-            void backendClient.saveChartSettings();
-          }}
-          onToggleOff={() => {
-            setIsHeatmapActive(false);
-            void backendClient.saveChartSettings();
-          }}
-          isReplayActive={isReplayActive}
-          replayMaxTimestampMs={replayMaxTimestampMs}
           svgTick={svgTick}
         />
         <VolumeBubblesOverlay
@@ -9143,9 +10636,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                       text: textDraftPoint.value.trim().slice(0, 48),
                     }),
                   );
+                  useAppStore.getState().setActiveSticker(null);
                   setTextDraftPoint(null);
                   finishActiveDrawing();
                 } else if (e.key === 'Escape') {
+                  useAppStore.getState().setActiveSticker(null);
                   setTextDraftPoint(null);
                 }
               }}
@@ -9161,6 +10656,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                     }),
                   );
                 }
+                useAppStore.getState().setActiveSticker(null);
                 setTextDraftPoint(null);
                 finishActiveDrawing();
               }}
@@ -9309,7 +10805,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             </button>
           </div>
         )}
-        {selectedDrawing && !editingDrawingId && !dragMove && !dragAnchor && !dragBoxResize && (
+        {selectedDrawing &&
+          selectedDrawing.tool !== 'adp' &&
+          selectedDrawing.tool !== 'frdp' &&
+          !editingDrawingId &&
+          !dragMove &&
+          !dragAnchor &&
+          !dragBoxResize && (
           <DrawingQuickToolbar
             drawing={selectedDrawing}
             globalLocked={drawingsLocked}
@@ -9455,30 +10957,24 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       {(() => {
         const barStatsInd = indicators.find((i) => i.enabled && i.typeId === 'bar_statistics');
         return (
-          <BarStatsMatrixOverlay
-            active={Boolean(barStatsInd)}
+          <BarStatsMatrixHost
+            barStatsIndicatorId={barStatsInd?.id ?? null}
             controllerRef={controllerRef}
-            candles={effectiveCandles}
+            candles={candles}
+            isReplayActive={isReplayActive}
             footprintCandlesMapRef={footprintCandlesMapRef}
-            hoveredTimeMs={crosshairData?.timeMs ?? null}
             plotLeft={plotBounds.left}
             plotWidth={plotBounds.width}
             svgTick={svgTick}
             appTheme={appTheme}
-            onClose={() => {
-              if (barStatsInd) {
-                toggleIndicator(barStatsInd.id);
-              }
-            }}
+            onToggleIndicator={toggleIndicator}
           />
         );
       })()}
 
-      <BottomTradingPanel />
-
+      <DrawingToolSettingsModal />
       <React.Suspense fallback={null}>
         <ChartSettingsModal />
-        <DrawingToolSettingsModal />
         <FRVPSettingsModal />
         <DeltaProfileSettingsModal />
         <IndicatorsModal />
@@ -9743,7 +11239,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 data-testid="ctx-trade-buy-limit"
                 style={{ color: '#2962FF', fontWeight: 600 }}
                 onClick={() => {
-                  placePaperOrder({
+                  placeChartRoutedOrder({
                     side: 'BUY',
                     type: 'LIMIT',
                     price: contextMenu.priceAtCursor!,
@@ -9760,7 +11256,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 data-testid="ctx-trade-sell-limit"
                 style={{ color: '#F23645', fontWeight: 600 }}
                 onClick={() => {
-                  placePaperOrder({
+                  placeChartRoutedOrder({
                     side: 'SELL',
                     type: 'LIMIT',
                     price: contextMenu.priceAtCursor!,

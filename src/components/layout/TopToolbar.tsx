@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Rows,
   Search,
+  SlidersHorizontal,
   Square,
   Star,
   Table,
@@ -71,26 +72,52 @@ const DEFAULT_TIMEFRAME_GROUPS: readonly TimeframeGroupDef[] = [
   },
 ];
 
-const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, size = 14 }) => {
+const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, size = 16 }) => {
   const common = {
     width: size,
     height: size,
     viewBox: '0 0 24 24',
     fill: 'none',
     stroke: 'currentColor',
-    strokeWidth: 1.65,
+    strokeWidth: 1.5,
     strokeLinecap: 'round' as const,
     strokeLinejoin: 'round' as const,
   };
+  if (type === 'bar') {
+    return (
+      <svg {...common}>
+        <line x1="7.5" y1="4" x2="7.5" y2="20" />
+        <line x1="4.5" y1="13.5" x2="7.5" y2="13.5" />
+        <line x1="7.5" y1="7.5" x2="10.5" y2="7.5" />
+        <line x1="16.5" y1="5" x2="16.5" y2="19" />
+        <line x1="13.5" y1="9" x2="16.5" y2="9" />
+        <line x1="16.5" y1="14.5" x2="19.5" y2="14.5" />
+      </svg>
+    );
+  }
   if (type === 'candlestick') {
     return (
       <svg {...common}>
-        <line x1="7.5" y1="3.5" x2="7.5" y2="7" />
-        <rect x="5" y="7" width="5" height="9" rx="0.6" fill="currentColor" />
-        <line x1="7.5" y1="16" x2="7.5" y2="20" />
-        <line x1="16.5" y1="5" x2="16.5" y2="8.5" />
-        <rect x="14" y="8.5" width="5" height="8" rx="0.6" fill="currentColor" />
-        <line x1="16.5" y1="16.5" x2="16.5" y2="20.5" />
+        <line x1="7.5" y1="3.5" x2="7.5" y2="6.5" />
+        <rect x="5" y="6.5" width="5" height="9.5" rx="0.5" />
+        <line x1="7.5" y1="16" x2="7.5" y2="20.5" />
+        <line x1="16.5" y1="5.5" x2="16.5" y2="9" />
+        <rect x="14" y="9" width="5" height="7" rx="0.5" />
+        <line x1="16.5" y1="16" x2="16.5" y2="19.5" />
+      </svg>
+    );
+  }
+  if (type === 'hollow-candles') {
+    return (
+      <svg {...common}>
+        <line x1="7.5" y1="3.5" x2="7.5" y2="6.5" />
+        <rect x="5" y="6.5" width="5" height="9.5" rx="0.5" fill="currentColor" fillOpacity="0.24" />
+        <line x1="5.5" y1="9.5" x2="9.5" y2="9.5" strokeWidth={1.1} />
+        <line x1="5.5" y1="13" x2="9.5" y2="13" strokeWidth={1.1} />
+        <line x1="7.5" y1="16" x2="7.5" y2="20.5" />
+        <line x1="16.5" y1="5.5" x2="16.5" y2="9" />
+        <rect x="14" y="9" width="5" height="7" rx="0.5" />
+        <line x1="16.5" y1="16" x2="16.5" y2="19.5" />
       </svg>
     );
   }
@@ -98,139 +125,139 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
     return (
       <svg {...common}>
         <line x1="7.5" y1="3.5" x2="7.5" y2="6.5" />
-        <rect x="4" y="6.5" width="7" height="10.5" rx="0.6" fill="currentColor" />
-        <line x1="7.5" y1="17" x2="7.5" y2="20.5" />
-        <line x1="17" y1="5" x2="17" y2="8.5" />
-        <rect x="15.5" y="8.5" width="3" height="8.5" rx="0.4" fill="currentColor" />
-        <line x1="17" y1="17" x2="17" y2="20.5" />
-      </svg>
-    );
-  }
-  if (type === 'heikin-ashi') {
-    return (
-      <svg {...common}>
-        <line x1="7.5" y1="7" x2="7.5" y2="10" />
-        <rect x="5" y="10" width="5" height="7" rx="0.6" fill="currentColor" />
-        <line x1="7.5" y1="17" x2="7.5" y2="20.5" />
-        <line x1="16.5" y1="3.5" x2="16.5" y2="6.5" />
-        <rect x="14" y="6.5" width="5" height="7.5" rx="0.6" />
-        <line x1="16.5" y1="14" x2="16.5" y2="17.5" />
-      </svg>
-    );
-  }
-  if (type === 'renko') {
-    return (
-      <svg {...common}>
-        <rect x="3.5" y="14.5" width="4" height="4.5" rx="0.4" fill="currentColor" />
-        <rect x="7.5" y="10" width="4" height="4.5" rx="0.4" fill="currentColor" />
-        <rect x="11.5" y="5.5" width="4" height="4.5" rx="0.4" fill="currentColor" />
-        <rect x="15.5" y="10" width="4" height="4.5" rx="0.4" />
-      </svg>
-    );
-  }
-  if (type === 'range-bars' || type === 'volume-bars' || type === 'delta-bars') {
-    return (
-      <svg {...common}>
-        <rect x="4" y="6" width="4.5" height="12" rx="0.5" fill="currentColor" />
-        <rect x="10" y="6" width="4.5" height="12" rx="0.5" fill={type === 'delta-bars' ? 'none' : 'currentColor'} />
-        <rect x="16" y="6" width="4.5" height="12" rx="0.5" fill="currentColor" fillOpacity="0.65" />
-      </svg>
-    );
-  }
-  if (type === 'footprint') {
-    return (
-      <svg {...common}>
-        <line x1="12" y1="3" x2="12" y2="21" />
-        <rect x="4" y="5.5" width="6.5" height="3.5" rx="0.5" fill="currentColor" fillOpacity="0.45" />
-        <rect x="13.5" y="5.5" width="4.5" height="3.5" rx="0.5" />
-        <rect x="5.5" y="10.5" width="5" height="3.5" rx="0.5" />
-        <rect x="13.5" y="10.5" width="6.5" height="3.5" rx="0.5" fill="currentColor" fillOpacity="0.45" />
-        <rect x="4" y="15.5" width="6.5" height="3.5" rx="0.5" />
-        <rect x="13.5" y="15.5" width="5" height="3.5" rx="0.5" fill="currentColor" fillOpacity="0.45" />
-      </svg>
-    );
-  }
-  if (type === 'footprint-inner') {
-    return (
-      <svg {...common}>
-        <line x1="12" y1="2.5" x2="12" y2="5" />
-        <rect x="4.5" y="5" width="15" height="14" rx="1" />
-        <line x1="12" y1="5" x2="12" y2="19" strokeOpacity="0.45" />
-        <rect x="6.5" y="7" width="4.5" height="3" rx="0.4" fill="currentColor" fillOpacity="0.45" stroke="none" />
-        <rect x="13" y="7" width="4.5" height="3" rx="0.4" fill="currentColor" fillOpacity="0.85" stroke="none" />
-        <rect x="6.5" y="11" width="4.5" height="3" rx="0.4" fill="currentColor" fillOpacity="0.85" stroke="none" />
-        <rect x="13" y="11" width="4.5" height="3" rx="0.4" fill="currentColor" fillOpacity="0.45" stroke="none" />
-        <rect x="6.5" y="15" width="4.5" height="2.5" rx="0.4" fill="currentColor" fillOpacity="0.55" stroke="none" />
-        <rect x="13" y="15" width="4.5" height="2.5" rx="0.4" fill="currentColor" fillOpacity="0.65" stroke="none" />
-        <line x1="12" y1="19" x2="12" y2="21.5" />
-      </svg>
-    );
-  }
-  if (type === 'hollow-candles') {
-    return (
-      <svg {...common}>
-        <line x1="7.5" y1="3.5" x2="7.5" y2="7.5" />
-        <rect x="5" y="7.5" width="5" height="9" rx="0.6" fill="none" />
+        <rect x="4" y="6.5" width="7" height="10" rx="0.5" />
         <line x1="7.5" y1="16.5" x2="7.5" y2="20.5" />
-        <line x1="16.5" y1="4.5" x2="16.5" y2="8.5" />
-        <rect x="14" y="8.5" width="5" height="8" rx="0.6" fill="currentColor" />
-        <line x1="16.5" y1="16.5" x2="16.5" y2="20.5" />
+        <line x1="17" y1="5.5" x2="17" y2="8.5" />
+        <rect x="15" y="8.5" width="4" height="7.5" rx="0.5" />
+        <line x1="17" y1="16" x2="17" y2="19.5" />
       </svg>
     );
   }
-  if (type === 'bar') {
+  if (type === 'line') {
     return (
       <svg {...common}>
-        <line x1="7.5" y1="3.5" x2="7.5" y2="20.5" />
-        <line x1="4" y1="12" x2="7.5" y2="12" />
-        <line x1="7.5" y1="8" x2="11" y2="8" />
-        <line x1="16.5" y1="3.5" x2="16.5" y2="20.5" />
-        <line x1="13" y1="15" x2="16.5" y2="15" />
-        <line x1="16.5" y1="10" x2="20" y2="10" />
+        <polyline points="3.5,16.5 8.5,10 13.5,13.5 20.5,6" />
       </svg>
     );
   }
   if (type === 'area') {
     return (
       <svg {...common}>
-        <polyline points="3.5,16.5 8.5,10.5 13.5,13.5 20.5,6" />
-        <polygon points="3.5,16.5 8.5,10.5 13.5,13.5 20.5,6 20.5,21 3.5,21" fill="currentColor" fillOpacity="0.25" stroke="none" />
+        <polygon points="3.5,16.5 8.5,10 13.5,13.5 20.5,6 20.5,19 3.5,19" fill="currentColor" fillOpacity="0.16" stroke="none" />
+        <line x1="6" y1="18.5" x2="9.5" y2="13" strokeOpacity="0.45" strokeWidth={1.1} />
+        <line x1="10.5" y1="18.5" x2="14" y2="13.5" strokeOpacity="0.45" strokeWidth={1.1} />
+        <line x1="15" y1="18.5" x2="19.5" y2="11" strokeOpacity="0.45" strokeWidth={1.1} />
+        <polyline points="3.5,16.5 8.5,10 13.5,13.5 20.5,6" />
       </svg>
     );
   }
   if (type === 'baseline') {
     return (
       <svg {...common}>
-        <line x1="3" y1="12" x2="21" y2="12" strokeDasharray="2 2" strokeOpacity="0.6" />
-        <polyline points="3.5,16 8.5,8 13.5,14 20.5,7" />
+        <line x1="3" y1="12.5" x2="21" y2="12.5" strokeDasharray="1.8 2" strokeOpacity="0.7" />
+        <polyline points="3.5,15.5 7,8.5 11.5,16 15.5,7.5 20.5,13.5" />
+      </svg>
+    );
+  }
+  if (type === 'footprint') {
+    return (
+      <svg {...common}>
+        <line x1="6.5" y1="4" x2="6.5" y2="7" />
+        <rect x="4.5" y="7" width="4" height="10" rx="0.4" />
+        <line x1="6.5" y1="17" x2="6.5" y2="20" />
+        <line x1="11.5" y1="7.5" x2="18.5" y2="7.5" />
+        <line x1="11.5" y1="12" x2="20" y2="12" />
+        <line x1="11.5" y1="16.5" x2="16.5" y2="16.5" />
+      </svg>
+    );
+  }
+  if (type === 'volume-bars') {
+    return (
+      <svg {...common}>
+        <rect x="4.5" y="10" width="3.5" height="9.5" rx="0.4" />
+        <rect x="10.25" y="5" width="3.5" height="14.5" rx="0.4" />
+        <rect x="16" y="12.5" width="3.5" height="7" rx="0.4" />
+      </svg>
+    );
+  }
+  if (type === 'delta-bars') {
+    return (
+      <svg {...common}>
+        <line x1="3" y1="13" x2="21" y2="13" strokeOpacity="0.45" />
+        <rect x="4.5" y="6.5" width="3.5" height="6.5" rx="0.4" />
+        <rect x="10.25" y="13" width="3.5" height="6" rx="0.4" />
+        <rect x="16" y="5" width="3.5" height="8" rx="0.4" />
+      </svg>
+    );
+  }
+  if (type === 'heikin-ashi') {
+    return (
+      <svg {...common}>
+        <line x1="7.5" y1="8.5" x2="7.5" y2="11" />
+        <rect x="5" y="11" width="5" height="7.5" rx="0.5" />
+        <line x1="7.5" y1="18.5" x2="7.5" y2="20.5" />
+        <line x1="16.5" y1="3.5" x2="16.5" y2="6.5" />
+        <rect x="14" y="6.5" width="5" height="8" rx="0.5" />
+        <line x1="16.5" y1="14.5" x2="16.5" y2="17" />
+      </svg>
+    );
+  }
+  if (type === 'renko') {
+    return (
+      <svg {...common}>
+        <rect x="4" y="15.5" width="3.8" height="3.8" rx="0.3" />
+        <rect x="7.8" y="11.7" width="3.8" height="3.8" rx="0.3" />
+        <rect x="11.6" y="7.9" width="3.8" height="3.8" rx="0.3" />
+        <rect x="15.4" y="4.1" width="3.8" height="3.8" rx="0.3" />
+      </svg>
+    );
+  }
+  if (type === 'line-break') {
+    return (
+      <svg {...common}>
+        <rect x="4.5" y="4" width="4" height="7" rx="0.4" />
+        <rect x="10" y="9" width="4" height="10.5" rx="0.4" />
+        <rect x="15.5" y="5.5" width="4" height="9" rx="0.4" />
+      </svg>
+    );
+  }
+  if (type === 'range-bars') {
+    return (
+      <svg {...common}>
+        <line x1="7.5" y1="4.5" x2="7.5" y2="19.5" />
+        <line x1="4.5" y1="4.5" x2="7.5" y2="4.5" />
+        <line x1="7.5" y1="19.5" x2="10.5" y2="19.5" />
+        <line x1="16.5" y1="7" x2="16.5" y2="17" />
+        <line x1="13.5" y1="7" x2="16.5" y2="7" />
+        <line x1="16.5" y1="17" x2="19" y2="17" />
       </svg>
     );
   }
   return (
     <svg {...common}>
-      <polyline points="3.5,16.5 8.5,10.5 13.5,13.5 20.5,6" />
+      <polyline points="3.5,16.5 8.5,10 13.5,13.5 20.5,6" />
     </svg>
   );
 };
 
-const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string; short: string }> = [
-  { id: 'candlestick', label: 'Candlestick', short: 'Candles' },
-  { id: 'hollow-candles', label: 'Hollow Candles', short: 'Hollow' },
-  { id: 'bar', label: 'Bar', short: 'Bars' },
-  { id: 'line', label: 'Line', short: 'Line' },
-  { id: 'area', label: 'Area', short: 'Area' },
-  { id: 'baseline', label: 'Baseline', short: 'Baseline' },
-  { id: 'volume-candles', label: 'Volume Candles', short: 'Vol Candles' },
-  { id: 'heikin-ashi', label: 'Heikin Ashi', short: 'HA' },
-  { id: 'renko', label: 'Renko', short: 'Renko' },
-  { id: 'range-bars', label: 'Range Bars', short: 'Range' },
-  { id: 'volume-bars', label: 'Volume Bars', short: 'Vol Bars' },
-  { id: 'delta-bars', label: 'Delta Bars', short: 'Delta Bars' },
-  { id: 'footprint', label: 'Footprint', short: 'Footprint' },
-  { id: 'footprint-inner', label: 'Footprint (Inner Candle)', short: 'Footprint (Inner)' },
+const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string; short: string; group: string }> = [
+  { id: 'bar', label: 'Bars', short: 'Bars', group: 'candles' },
+  { id: 'candlestick', label: 'Candles', short: 'Candles', group: 'candles' },
+  { id: 'hollow-candles', label: 'Hollow candles', short: 'Hollow', group: 'candles' },
+  { id: 'volume-candles', label: 'Volume Candles', short: 'Vol Candles', group: 'candles' },
+  { id: 'line', label: 'Line', short: 'Line', group: 'line' },
+  { id: 'area', label: 'Area', short: 'Area', group: 'area' },
+  { id: 'baseline', label: 'Baseline', short: 'Baseline', group: 'area' },
+  { id: 'footprint', label: 'Volume footprint', short: 'Footprint', group: 'orderflow' },
+  { id: 'volume-bars', label: 'Volume bars', short: 'Vol Bars', group: 'orderflow' },
+  { id: 'delta-bars', label: 'Delta bars', short: 'Delta Bars', group: 'orderflow' },
+  { id: 'heikin-ashi', label: 'Heikin Ashi', short: 'HA', group: 'price' },
+  { id: 'renko', label: 'Renko', short: 'Renko', group: 'price' },
+  { id: 'line-break', label: 'Line break', short: 'Line break', group: 'price' },
+  { id: 'range-bars', label: 'Range', short: 'Range', group: 'price' },
 ];
 
-type OpenMenu = null | 'chartType' | 'timeframe' | 'layers' | 'layout';
+type OpenMenu = null | 'chartType' | 'timeframe' | 'layout';
 
 export const TopToolbar: React.FC = () => {
   const headerRef = useRef<HTMLElement | null>(null);
@@ -276,16 +303,16 @@ export const TopToolbar: React.FC = () => {
   const addCustomTimeframe = useAppStore((s) => s.addCustomTimeframe);
   const removeCustomTimeframe = useAppStore((s) => s.removeCustomTimeframe);
   const setFyersSettingsModalOpen = useAppStore((s) => s.setFyersSettingsModalOpen);
-  const drawingsHistory = useAppStore((s) => s.drawingsHistory);
-  const drawingsFuture = useAppStore((s) => s.drawingsFuture);
+  const canUndo = useAppStore((s) => s.drawingsHistory.length > 0);
+  const canRedo = useAppStore((s) => s.drawingsFuture.length > 0);
   const undoDrawings = useAppStore((s) => s.undoDrawings);
   const redoDrawings = useAppStore((s) => s.redoDrawings);
-  const canUndo = drawingsHistory.length > 0;
-  const canRedo = drawingsFuture.length > 0;
 
   const isReplayActive = useAppStore((s) => s.isReplayActive);
   const startReplaySelect = useAppStore((s) => s.startReplaySelect);
   const exitReplay = useAppStore((s) => s.exitReplay);
+  const isIndicatorsModalOpen = useAppStore((s) => s.isIndicatorsModalOpen);
+  const setIndicatorsModalOpen = useAppStore((s) => s.setIndicatorsModalOpen);
   const activeWorkspace = useAppStore((s) => s.activeWorkspace);
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
 
@@ -569,10 +596,11 @@ export const TopToolbar: React.FC = () => {
               }
             }
           }}
+          aria-label="Chart Workspace"
           title="Interactive Candlestick Chart Workspace"
         >
           <BarChart2 size={14} />
-          <span>Chart</span>
+          <span className="workspace-nav-label">Chart</span>
         </button>
 
         <button
@@ -586,10 +614,11 @@ export const TopToolbar: React.FC = () => {
             setOpenMenu(null);
             setActiveWorkspace('options');
           }}
+          aria-label="Options Workspace"
           title="Dedicated Options Terminal & Strategy Workspace"
         >
           <Table size={14} />
-          <span>Options</span>
+          <span className="workspace-nav-label">Options</span>
         </button>
 
         <button
@@ -603,10 +632,11 @@ export const TopToolbar: React.FC = () => {
             setOpenMenu(null);
             setActiveWorkspace('scanner');
           }}
+          aria-label="Scanner Workspace"
           title="Live Multi-Instrument Market Scanner & Alerts Workspace"
         >
           <Activity size={14} />
-          <span>Scanner</span>
+          <span className="workspace-nav-label">Scanner</span>
         </button>
       </div>
 
@@ -1027,38 +1057,42 @@ export const TopToolbar: React.FC = () => {
 
         {openMenu === 'chartType' && (
           <div className="header-popover menu-popover chart-type-popover" data-testid="chart-type-menu">
-            <div className="popover-section-title">Chart Styles</div>
-            {CHART_TYPES.map((ct) => {
+            {CHART_TYPES.map((ct, idx) => {
+              const prevGroup = idx > 0 ? CHART_TYPES[idx - 1].group : ct.group;
+              const isNewGroup = idx > 0 && ct.group !== prevGroup;
               const isFav = favoriteChartTypes.includes(ct.id);
               const isSelected = activeChartType === ct.id;
               return (
-                <div key={ct.id} className={`menu-option-row ${isSelected ? 'active' : ''}`}>
-                  <button
-                    type="button"
-                    className="menu-option-main"
-                    data-testid={`chart-type-menu-option-${ct.id}`}
-                    onClick={() => {
-                      setActiveChartType(ct.id);
-                      setOpenMenu(null);
-                    }}
-                  >
-                    <ChartTypeIcon type={ct.id} size={20} />
-                    <span>{ct.label}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`menu-star-btn ${isFav ? 'fav' : ''}`}
-                    data-testid={`chart-type-star-${ct.id}`}
-                    title={isFav ? 'Remove favorite' : 'Add favorite'}
-                    onClick={() => toggleFavoriteChartType(ct.id)}
-                  >
-                    <Star
-                      size={16}
-                      fill={isFav ? '#F59E0B' : 'none'}
-                      color={isFav ? '#F59E0B' : 'currentColor'}
-                    />
-                  </button>
-                </div>
+                <React.Fragment key={ct.id}>
+                  {isNewGroup && <div className="chart-type-divider" />}
+                  <div className={`menu-option-row ${isSelected ? 'active' : ''}`}>
+                    <button
+                      type="button"
+                      className="menu-option-main"
+                      data-testid={`chart-type-menu-option-${ct.id}`}
+                      onClick={() => {
+                        setActiveChartType(ct.id);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <ChartTypeIcon type={ct.id} size={18} />
+                      <span>{ct.label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`menu-star-btn ${isFav ? 'fav' : ''}`}
+                      data-testid={`chart-type-star-${ct.id}`}
+                      title={isFav ? 'Remove favorite' : 'Add favorite'}
+                      onClick={() => toggleFavoriteChartType(ct.id)}
+                    >
+                      <Star
+                        size={14}
+                        fill={isFav ? '#F59E0B' : 'none'}
+                        color={isFav ? '#F59E0B' : 'currentColor'}
+                      />
+                    </button>
+                  </div>
+                </React.Fragment>
               );
             })}
           </div>
@@ -1090,6 +1124,13 @@ export const TopToolbar: React.FC = () => {
             data-testid="favorite-timeframes-strip"
             role="group"
             aria-label="Favorite Timeframes"
+            onWheel={(e) => {
+              const strip = e.currentTarget;
+              const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+              if (delta !== 0) {
+                strip.scrollLeft += delta;
+              }
+            }}
           >
             {(() => {
               const customSet = new Set(customTimeframes);
@@ -1232,61 +1273,91 @@ export const TopToolbar: React.FC = () => {
         )}
       </div>
 
-      <div className="toolbar-divider" />
-
-      {/* Undo / Redo */}
-      <button
-        type="button"
-        className={`tf-btn ${!canUndo ? 'disabled' : ''}`}
-        data-testid="toolbar-undo-button"
-        onClick={() => undoDrawings()}
-        disabled={!canUndo}
-        title="Undo (Ctrl+Z)"
-        style={{ opacity: canUndo ? 1 : 0.45, cursor: canUndo ? 'pointer' : 'default' }}
-      >
-        <Undo2 size={16} />
-      </button>
-
-      <button
-        type="button"
-        className={`tf-btn ${!canRedo ? 'disabled' : ''}`}
-        data-testid="toolbar-redo-button"
-        onClick={() => redoDrawings()}
-        disabled={!canRedo}
-        title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
-        style={{ opacity: canRedo ? 1 : 0.45, cursor: canRedo ? 'pointer' : 'default' }}
-      >
-        <Redo2 size={16} />
-      </button>
-
       <div className="toolbar-separator" />
 
-      {/* Bar Replay Button */}
+      {/* Indicators Button */}
       <button
         type="button"
-        className={`tf-btn toolbar-replay-btn ${isReplayActive ? 'active' : ''}`}
-        data-testid="toolbar-replay-button"
+        className={`tf-btn toolbar-indicators-btn ${isIndicatorsModalOpen ? 'active' : ''}`}
+        data-testid="header-indicators-btn"
         onClick={() => {
-          if (isReplayActive) {
-            exitReplay();
-          } else {
-            startReplaySelect();
-          }
+          closeHeaderSearch();
+          setOpenMenu(null);
+          setIndicatorsModalOpen(true);
         }}
-        title={isReplayActive ? 'Exit Bar Replay' : 'Bar Replay (Historical Simulation)'}
+        title="Indicators, metrics, and strategies"
+        aria-label="Indicators, metrics, and strategies"
         style={{
           display: 'flex',
           alignItems: 'center',
           gap: '5px',
-          color: isReplayActive ? 'var(--accent-primary)' : undefined,
-          background: isReplayActive ? 'var(--accent-primary-muted)' : undefined,
+          color: isIndicatorsModalOpen ? 'var(--accent-primary)' : undefined,
+          background: isIndicatorsModalOpen ? 'var(--accent-primary-muted)' : undefined,
         }}
       >
-        <RotateCcw size={15} />
-        <span className="toolbar-replay-label" style={{ fontSize: '12px', fontWeight: 600 }}>Replay</span>
+        <SlidersHorizontal size={15} />
+        <span className="toolbar-indicators-label" style={{ fontSize: '12px', fontWeight: 600 }}>
+          Indicators
+        </span>
       </button>
 
       <div className="toolbar-spacer" aria-hidden="true" style={{ flex: '1 1 0', minWidth: 0 }} />
+
+      <div className="toolbar-right-group" data-testid="toolbar-right-group">
+        {/* Undo / Redo */}
+        <button
+          type="button"
+          className={`tf-btn ${!canUndo ? 'disabled' : ''}`}
+          data-testid="toolbar-undo-button"
+          onClick={() => undoDrawings()}
+          disabled={!canUndo}
+          title="Undo (Ctrl+Z)"
+          style={{ opacity: canUndo ? 1 : 0.45, cursor: canUndo ? 'pointer' : 'default' }}
+        >
+          <Undo2 size={16} />
+        </button>
+
+        <button
+          type="button"
+          className={`tf-btn ${!canRedo ? 'disabled' : ''}`}
+          data-testid="toolbar-redo-button"
+          onClick={() => redoDrawings()}
+          disabled={!canRedo}
+          title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+          style={{ opacity: canRedo ? 1 : 0.45, cursor: canRedo ? 'pointer' : 'default' }}
+        >
+          <Redo2 size={16} />
+        </button>
+
+        <div className="toolbar-separator" />
+
+        {/* Bar Replay Button */}
+        <button
+          type="button"
+          className={`tf-btn toolbar-replay-btn ${isReplayActive ? 'active' : ''}`}
+          data-testid="toolbar-replay-button"
+          onClick={() => {
+            if (isReplayActive) {
+              exitReplay();
+            } else {
+              startReplaySelect();
+            }
+          }}
+          title={isReplayActive ? 'Exit Bar Replay' : 'Bar Replay (Historical Simulation)'}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '5px',
+            color: isReplayActive ? 'var(--accent-primary)' : undefined,
+            background: isReplayActive ? 'var(--accent-primary-muted)' : undefined,
+          }}
+        >
+          <RotateCcw size={15} />
+          <span className="toolbar-replay-label" style={{ fontSize: '12px', fontWeight: 600 }}>Replay</span>
+        </button>
+
+        <div className="toolbar-separator" />
+      </div>
 
       {/* Option 5: Multi-Chart Layouts (Split Screen 1x / 2x / 4x) */}
       <div className="header-dropdown-wrap">

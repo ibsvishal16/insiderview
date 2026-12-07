@@ -32,6 +32,7 @@ import type {
   ChartType,
   PriceScaleModeId,
   PriceScalePosition,
+  RenkoAtrTimeframe,
   RenkoBoxMethod,
   RenkoPriceSource,
   Timeframe,
@@ -41,6 +42,7 @@ import { TradingViewColorPicker } from '../common/TradingViewColorPicker';
 type SettingsSectionId =
   | 'symbol'
   | 'renko'
+  | 'line-break'
   | 'range-bars'
   | 'volume-bars'
   | 'delta-bars'
@@ -61,6 +63,7 @@ interface NavSectionMeta {
 const NAV_SECTIONS: ReadonlyArray<NavSectionMeta> = [
   { id: 'symbol', label: 'Symbol', testId: 'settings-nav-symbol', icon: <CandlestickChart size={15} /> },
   { id: 'renko', label: 'Renko', testId: 'settings-nav-renko', icon: <SlidersHorizontal size={15} /> },
+  { id: 'line-break', label: 'Line Break', testId: 'settings-nav-line-break', icon: <SlidersHorizontal size={15} /> },
   { id: 'range-bars', label: 'Range Bars', testId: 'settings-nav-range-bars', icon: <SlidersHorizontal size={15} /> },
   { id: 'volume-bars', label: 'Volume Bars', testId: 'settings-nav-volume-bars', icon: <SlidersHorizontal size={15} /> },
   { id: 'delta-bars', label: 'Delta Bars', testId: 'settings-nav-delta-bars', icon: <SlidersHorizontal size={15} /> },
@@ -129,9 +132,11 @@ const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string }> = [
   { id: 'volume-candles', label: 'Volume Candles' },
   { id: 'heikin-ashi', label: 'Heikin Ashi' },
   { id: 'renko', label: 'Renko' },
+  { id: 'line-break', label: 'Line Break' },
   { id: 'range-bars', label: 'Range Bars' },
   { id: 'volume-bars', label: 'Volume Bars' },
   { id: 'delta-bars', label: 'Delta Bars' },
+  { id: 'footprint', label: 'Footprint' },
 ];
 
 const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartSettings>> = {
@@ -148,14 +153,26 @@ const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartS
     'bearishBorderColor',
     'bullishWickColor',
     'bearishWickColor',
+    'lineColor',
+    'lineWidth',
+    'areaLineColor',
+    'areaTopColor',
+    'areaBottomColor',
+    'baselineBasePrice',
+    'baselineTopLineColor',
+    'baselineBottomLineColor',
+    'barThinBars',
+    'barOpenVisible',
     'adjustDataForDividends',
     'precision',
     'timezone',
     'renkoMethod',
     'renkoSource',
+    'renkoWicks',
     'renkoBoxSize',
     'renkoAtrPeriod',
     'renkoAtrMultiplier',
+    'renkoAtrTimeframe',
     'renkoBullishColor',
     'renkoBearishColor',
     'renkoLockedAtrBoxes',
@@ -164,14 +181,17 @@ const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartS
   renko: [
     'renkoMethod',
     'renkoSource',
+    'renkoWicks',
     'renkoBoxSize',
     'renkoAtrPeriod',
     'renkoAtrMultiplier',
+    'renkoAtrTimeframe',
     'renkoBullishColor',
     'renkoBearishColor',
     'renkoLockedAtrBoxes',
     'renkoLockedAnchors',
   ],
+  'line-break': ['lineBreakCount', 'bullishColor', 'bearishColor', 'bullishBorderColor', 'bearishBorderColor'],
   'range-bars': ['rangeBarMode', 'rangeBarSize', 'rangeBarWickless', 'bullishColor', 'bearishColor'],
   'volume-bars': ['volumeBarSize', 'bullishColor', 'bearishColor'],
   'delta-bars': ['deltaBarSize', 'bullishColor', 'bearishColor'],
@@ -248,6 +268,7 @@ const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartS
     'gridLineStyle',
     'showCurrentPriceLine',
     'showPreviousCloseLine',
+    'showHighLowPriceLabels',
     'showCrosshair',
     'crosshairLabelsVisible',
     'crosshairColor',
@@ -630,6 +651,7 @@ export const ChartSettingsModal: React.FC = () => {
         setActiveSection(settingsModalSection as SettingsSectionId);
       } else if (
         activeChartType === 'renko' ||
+        activeChartType === 'line-break' ||
         activeChartType === 'range-bars' ||
         activeChartType === 'volume-bars' ||
         activeChartType === 'delta-bars'
@@ -758,9 +780,14 @@ export const ChartSettingsModal: React.FC = () => {
 
   const providerLabel = activeInstrument
     ? `${activeInstrument.dataProvider} (${activeInstrument.assetCategory})`
-    : 'CoinDCX / Exness';
+    : 'Binance / Exness';
 
-  const currentSectionTitle = NAV_SECTIONS.find((s) => s.id === activeSection)?.label ?? 'Settings';
+  const activeChartTypeLabel =
+    CHART_TYPES.find((t) => t.id === activeChartType)?.label ?? 'Candlestick';
+  const currentSectionTitle =
+    activeSection === 'symbol'
+      ? `Symbol · ${activeChartTypeLabel}`
+      : (NAV_SECTIONS.find((s) => s.id === activeSection)?.label ?? 'Settings');
 
   const renderRenkoControls = () => (
     <>
@@ -783,39 +810,62 @@ export const ChartSettingsModal: React.FC = () => {
           />
         </div>
       </div>
+      <SettingToggleRow
+        label="Wicks"
+        checked={chartSettings.renkoWicks !== false}
+        onChange={(v) => applyAndPersist({ renkoWicks: v })}
+        testId="setting-renko-wicks"
+      />
       <SettingSelectRow
         label="Renko Sizing Method"
         value={chartSettings.renkoMethod}
         testId="setting-renko-method"
         options={[
           { value: 'ATR', label: 'ATR Dynamic (Default 1 × 14)' },
-          { value: 'FIXED', label: 'FIXED Box Size' },
+          { value: 'FIXED', label: 'Manual / Fixed Box Size' },
         ]}
         onChange={(val) => applyAndPersist({ renkoMethod: val as RenkoBoxMethod })}
       />
+      <div className="tv-setting-row">
+        <span>
+          Manual Box Size
+          {chartSettings.renkoMethod === 'ATR' && (
+            <span className="tv-setting-subhint">(auto-switches to Manual)</span>
+          )}
+        </span>
+        <div className="tv-setting-controls">
+          <RenkoNumericInput
+            value={chartSettings.renkoBoxSize}
+            testId="setting-renko-box-size"
+            ariaLabel="Renko Manual Box Size"
+            allowDecimal
+            min={0.0001}
+            onCommit={(v) => applyAndPersist({ renkoMethod: 'FIXED', renkoBoxSize: v })}
+          />
+          {chartSettings.renkoMethod !== 'FIXED' && (
+            <button
+              type="button"
+              className="tv-section-reset-btn"
+              data-testid="setting-renko-use-manual"
+              title="Switch to Manual Box Size"
+              onClick={() => applyAndPersist({ renkoMethod: 'FIXED' })}
+            >
+              Use Manual
+            </button>
+          )}
+        </div>
+      </div>
       <SettingSelectRow
         label="Renko Source"
         value={chartSettings.renkoSource}
         testId="setting-renko-source"
         options={[
-          { value: 'CLOSE', label: 'Close (CoinDCX / TradingView)' },
+          { value: 'CLOSE', label: 'Close (Standard / TradingView)' },
           { value: 'OHLC', label: 'OHLC (Intrabar)' },
         ]}
         onChange={(val) => applyAndPersist({ renkoSource: val as RenkoPriceSource })}
       />
-      {chartSettings.renkoMethod === 'FIXED' ? (
-        <div className="tv-setting-row">
-          <span>Renko Fixed Box Size</span>
-          <RenkoNumericInput
-            value={chartSettings.renkoBoxSize}
-            testId="setting-renko-box-size"
-            ariaLabel="Renko Fixed Box Size"
-            allowDecimal
-            min={0.0001}
-            onCommit={(v) => applyAndPersist({ renkoBoxSize: v })}
-          />
-        </div>
-      ) : (
+      {chartSettings.renkoMethod === 'ATR' && (
         <>
           <div className="tv-setting-row">
             <span>Renko ATR Multiplier</span>
@@ -839,6 +889,40 @@ export const ChartSettingsModal: React.FC = () => {
               max={200}
               onCommit={(v) => applyAndPersist({ renkoAtrPeriod: v })}
             />
+          </div>
+          <SettingSelectRow
+            label="Renko ATR Timeframe"
+            value={chartSettings.renkoAtrTimeframe ?? 'chart'}
+            testId="setting-renko-atr-timeframe"
+            options={[
+              { value: 'chart', label: 'Chart Timeframe (Default)' },
+              { value: '1h', label: '1h (CoinDCX / TV Multi-Month Match)' },
+              { value: '4h', label: '4h' },
+              { value: '1D', label: '1D' },
+            ]}
+            onChange={(val) =>
+              applyAndPersist({ renkoAtrTimeframe: val as RenkoAtrTimeframe })
+            }
+          />
+          <div className="tv-setting-row">
+            <span>Locked ATR Box Cache</span>
+            <div className="tv-setting-controls">
+              <button
+                type="button"
+                className="tv-section-reset-btn"
+                data-testid="setting-renko-recalc-atr"
+                title="Clear locked ATR box size and recalculate from current historical candles"
+                onClick={() =>
+                  applyAndPersist({
+                    renkoLockedAtrBoxes: {},
+                    renkoLockedAnchors: {},
+                  })
+                }
+              >
+                <RotateCcw size={12} />
+                <span>Recalculate ATR Now</span>
+              </button>
+            </div>
           </div>
         </>
       )}
@@ -913,95 +997,273 @@ export const ChartSettingsModal: React.FC = () => {
               </button>
             </div>
 
-            {/* 1. SYMBOL */}
+            {/* 1. SYMBOL (Context-aware for active chart style: Candlestick, Hollow, Bar, Line, Area, Baseline, Volume Candles, Heikin Ashi) */}
             {activeSection === 'symbol' && (
               <div data-testid="settings-section-symbol" className="tv-settings-group">
-                <div className="tv-settings-group">
-                  <div className="tv-settings-group-label">Candles</div>
+                {activeChartType === 'line' && (
+                  <div className="tv-settings-group" data-testid="settings-style-line">
+                    <div className="tv-settings-group-label">Line Chart Style</div>
+                    <div className="tv-setting-row">
+                      <span>Line Color</span>
+                      <div className="tv-setting-controls">
+                        <TradingViewColorPicker
+                          color={chartSettings.lineColor || '#2962FF'}
+                          showOpacity={false}
+                          testId="setting-line-color"
+                          ariaLabel="Line chart color"
+                          onApply={(hex) => applyAndPersist({ lineColor: hex })}
+                        />
+                      </div>
+                    </div>
+                    <SettingSelectRow
+                      label="Line Width"
+                      value={String(chartSettings.lineWidth ?? 2)}
+                      testId="setting-line-width"
+                      options={[
+                        { value: '1', label: '1 px (Thin)' },
+                        { value: '2', label: '2 px (Standard)' },
+                        { value: '3', label: '3 px (Medium)' },
+                        { value: '4', label: '4 px (Bold)' },
+                      ]}
+                      onChange={(val) => applyAndPersist({ lineWidth: Number(val) })}
+                    />
+                  </div>
+                )}
 
-                  <SettingToggleRow
-                    label="Color bars based on previous close"
-                    checked={chartSettings.colorBarsBasedOnPreviousClose}
-                    onChange={(v) => applyAndPersist({ colorBarsBasedOnPreviousClose: v })}
-                    testId="setting-color-prev-close"
-                  />
+                {activeChartType === 'area' && (
+                  <div className="tv-settings-group" data-testid="settings-style-area">
+                    <div className="tv-settings-group-label">Area Chart Style</div>
+                    <div className="tv-setting-row">
+                      <span>Line &amp; Gradient Fill (Line / Top / Bottom)</span>
+                      <div className="tv-setting-controls">
+                        <TradingViewColorPicker
+                          color={chartSettings.areaLineColor || '#2962FF'}
+                          showOpacity={false}
+                          testId="setting-area-line-color"
+                          ariaLabel="Area line color"
+                          onApply={(hex) => applyAndPersist({ areaLineColor: hex })}
+                        />
+                        <TradingViewColorPicker
+                          color={chartSettings.areaTopColor || '#2962FF'}
+                          showOpacity={false}
+                          testId="setting-area-top-color"
+                          ariaLabel="Area top fill color"
+                          onApply={(hex) => applyAndPersist({ areaTopColor: hex })}
+                        />
+                        <TradingViewColorPicker
+                          color={chartSettings.areaBottomColor || '#2962FF'}
+                          showOpacity={false}
+                          testId="setting-area-bottom-color"
+                          ariaLabel="Area bottom fill color"
+                          onApply={(hex) => applyAndPersist({ areaBottomColor: hex })}
+                        />
+                      </div>
+                    </div>
+                    <SettingSelectRow
+                      label="Line Width"
+                      value={String(chartSettings.lineWidth ?? 2)}
+                      testId="setting-area-line-width"
+                      options={[
+                        { value: '1', label: '1 px (Thin)' },
+                        { value: '2', label: '2 px (Standard)' },
+                        { value: '3', label: '3 px (Medium)' },
+                        { value: '4', label: '4 px (Bold)' },
+                      ]}
+                      onChange={(val) => applyAndPersist({ lineWidth: Number(val) })}
+                    />
+                  </div>
+                )}
 
-                  <SettingToggleRow
-                    label="Body"
-                    checked={chartSettings.candleBodyVisible}
-                    onChange={(v) => applyAndPersist({ candleBodyVisible: v })}
-                    testId="setting-candle-body-visible"
-                  >
-                    <TradingViewColorPicker
-                      color={chartSettings.bullishColor}
-                      opacity={chartSettings.bullishColorOpacity}
-                      disabled={!chartSettings.candleBodyVisible}
-                      testId="setting-bullish-color"
-                      ariaLabel="Bullish body color"
-                      onApply={(hex, op) =>
-                        applyAndPersist({ bullishColor: hex, bullishColorOpacity: op })
-                      }
+                {activeChartType === 'baseline' && (
+                  <div className="tv-settings-group" data-testid="settings-style-baseline">
+                    <div className="tv-settings-group-label">Baseline Chart Style</div>
+                    <div className="tv-setting-row">
+                      <span>Base Price Level (0 = Auto)</span>
+                      <RenkoNumericInput
+                        value={chartSettings.baselineBasePrice ?? 0}
+                        testId="setting-baseline-base-price"
+                        ariaLabel="Baseline Base Price"
+                        allowDecimal
+                        min={0}
+                        onCommit={(v) => applyAndPersist({ baselineBasePrice: v })}
+                      />
+                    </div>
+                    <div className="tv-setting-row">
+                      <span>Top / Bottom Colors</span>
+                      <div className="tv-setting-controls">
+                        <TradingViewColorPicker
+                          color={chartSettings.baselineTopLineColor || chartSettings.bullishColor}
+                          showOpacity={false}
+                          testId="setting-baseline-top-color"
+                          ariaLabel="Baseline top color"
+                          onApply={(hex) => applyAndPersist({ baselineTopLineColor: hex })}
+                        />
+                        <TradingViewColorPicker
+                          color={chartSettings.baselineBottomLineColor || chartSettings.bearishColor}
+                          showOpacity={false}
+                          testId="setting-baseline-bottom-color"
+                          ariaLabel="Baseline bottom color"
+                          onApply={(hex) => applyAndPersist({ baselineBottomLineColor: hex })}
+                        />
+                      </div>
+                    </div>
+                    <SettingSelectRow
+                      label="Line Width"
+                      value={String(chartSettings.lineWidth ?? 2)}
+                      testId="setting-baseline-line-width"
+                      options={[
+                        { value: '1', label: '1 px (Thin)' },
+                        { value: '2', label: '2 px (Standard)' },
+                        { value: '3', label: '3 px (Medium)' },
+                        { value: '4', label: '4 px (Bold)' },
+                      ]}
+                      onChange={(val) => applyAndPersist({ lineWidth: Number(val) })}
                     />
-                    <TradingViewColorPicker
-                      color={chartSettings.bearishColor}
-                      opacity={chartSettings.bearishColorOpacity}
-                      disabled={!chartSettings.candleBodyVisible}
-                      testId="setting-bearish-color"
-                      ariaLabel="Bearish body color"
-                      onApply={(hex, op) =>
-                        applyAndPersist({ bearishColor: hex, bearishColorOpacity: op })
-                      }
-                    />
-                  </SettingToggleRow>
+                  </div>
+                )}
 
-                  <SettingToggleRow
-                    label="Borders"
-                    checked={chartSettings.candleBorderVisible}
-                    onChange={(v) => applyAndPersist({ candleBorderVisible: v })}
-                    testId="setting-candle-border-visible"
-                  >
-                    <TradingViewColorPicker
-                      color={chartSettings.bullishBorderColor}
-                      showOpacity={false}
-                      disabled={!chartSettings.candleBorderVisible}
-                      testId="setting-bullish-border-color"
-                      ariaLabel="Bullish border color"
-                      onApply={(hex) => applyAndPersist({ bullishBorderColor: hex })}
+                {activeChartType === 'bar' && (
+                  <div className="tv-settings-group" data-testid="settings-style-bar">
+                    <div className="tv-settings-group-label">OHLC Bar Style</div>
+                    <SettingToggleRow
+                      label="Color bars based on previous close"
+                      checked={chartSettings.colorBarsBasedOnPreviousClose}
+                      onChange={(v) => applyAndPersist({ colorBarsBasedOnPreviousClose: v })}
+                      testId="setting-color-prev-close"
                     />
-                    <TradingViewColorPicker
-                      color={chartSettings.bearishBorderColor}
-                      showOpacity={false}
-                      disabled={!chartSettings.candleBorderVisible}
-                      testId="setting-bearish-border-color"
-                      ariaLabel="Bearish border color"
-                      onApply={(hex) => applyAndPersist({ bearishBorderColor: hex })}
+                    <div className="tv-setting-row">
+                      <span>Bar Colors (Up / Down)</span>
+                      <div className="tv-setting-controls">
+                        <TradingViewColorPicker
+                          color={chartSettings.bullishColor}
+                          showOpacity={false}
+                          testId="setting-bullish-color"
+                          ariaLabel="Up bar color"
+                          onApply={(hex) => applyAndPersist({ bullishColor: hex })}
+                        />
+                        <TradingViewColorPicker
+                          color={chartSettings.bearishColor}
+                          showOpacity={false}
+                          testId="setting-bearish-color"
+                          ariaLabel="Down bar color"
+                          onApply={(hex) => applyAndPersist({ bearishColor: hex })}
+                        />
+                      </div>
+                    </div>
+                    <SettingToggleRow
+                      label="Thin bars"
+                      checked={Boolean(chartSettings.barThinBars)}
+                      onChange={(v) => applyAndPersist({ barThinBars: v })}
+                      testId="setting-bar-thin-bars"
                     />
-                  </SettingToggleRow>
+                    <SettingToggleRow
+                      label="Show open ticks"
+                      checked={chartSettings.barOpenVisible !== false}
+                      onChange={(v) => applyAndPersist({ barOpenVisible: v })}
+                      testId="setting-bar-open-visible"
+                    />
+                  </div>
+                )}
 
-                  <SettingToggleRow
-                    label="Wick"
-                    checked={chartSettings.candleWickVisible}
-                    onChange={(v) => applyAndPersist({ candleWickVisible: v })}
-                    testId="setting-candle-wick-visible"
-                  >
-                    <TradingViewColorPicker
-                      color={chartSettings.bullishWickColor}
-                      showOpacity={false}
-                      disabled={!chartSettings.candleWickVisible}
-                      testId="setting-bullish-wick-color"
-                      ariaLabel="Bullish wick color"
-                      onApply={(hex) => applyAndPersist({ bullishWickColor: hex })}
-                    />
-                    <TradingViewColorPicker
-                      color={chartSettings.bearishWickColor}
-                      showOpacity={false}
-                      disabled={!chartSettings.candleWickVisible}
-                      testId="setting-bearish-wick-color"
-                      ariaLabel="Bearish wick color"
-                      onApply={(hex) => applyAndPersist({ bearishWickColor: hex })}
-                    />
-                  </SettingToggleRow>
-                </div>
+                {activeChartType !== 'line' &&
+                  activeChartType !== 'area' &&
+                  activeChartType !== 'baseline' &&
+                  activeChartType !== 'bar' && (
+                    <div className="tv-settings-group" data-testid={`settings-style-${activeChartType}`}>
+                      <div className="tv-settings-group-label">
+                        {activeChartType === 'hollow-candles'
+                          ? 'Hollow Candles'
+                          : activeChartType === 'heikin-ashi'
+                            ? 'Heikin Ashi Candles'
+                            : activeChartType === 'volume-candles'
+                              ? 'Volume Candles'
+                              : 'Candles'}
+                      </div>
+
+                      <SettingToggleRow
+                        label="Color bars based on previous close"
+                        checked={chartSettings.colorBarsBasedOnPreviousClose}
+                        onChange={(v) => applyAndPersist({ colorBarsBasedOnPreviousClose: v })}
+                        testId="setting-color-prev-close"
+                      />
+
+                      <SettingToggleRow
+                        label="Body"
+                        checked={chartSettings.candleBodyVisible}
+                        onChange={(v) => applyAndPersist({ candleBodyVisible: v })}
+                        testId="setting-candle-body-visible"
+                      >
+                        <TradingViewColorPicker
+                          color={chartSettings.bullishColor}
+                          opacity={chartSettings.bullishColorOpacity}
+                          disabled={!chartSettings.candleBodyVisible}
+                          testId="setting-bullish-color"
+                          ariaLabel="Bullish body color"
+                          onApply={(hex, op) =>
+                            applyAndPersist({ bullishColor: hex, bullishColorOpacity: op })
+                          }
+                        />
+                        <TradingViewColorPicker
+                          color={chartSettings.bearishColor}
+                          opacity={chartSettings.bearishColorOpacity}
+                          disabled={!chartSettings.candleBodyVisible}
+                          testId="setting-bearish-color"
+                          ariaLabel="Bearish body color"
+                          onApply={(hex, op) =>
+                            applyAndPersist({ bearishColor: hex, bearishColorOpacity: op })
+                          }
+                        />
+                      </SettingToggleRow>
+
+                      <SettingToggleRow
+                        label="Borders"
+                        checked={chartSettings.candleBorderVisible}
+                        onChange={(v) => applyAndPersist({ candleBorderVisible: v })}
+                        testId="setting-candle-border-visible"
+                      >
+                        <TradingViewColorPicker
+                          color={chartSettings.bullishBorderColor}
+                          showOpacity={false}
+                          disabled={!chartSettings.candleBorderVisible}
+                          testId="setting-bullish-border-color"
+                          ariaLabel="Bullish border color"
+                          onApply={(hex) => applyAndPersist({ bullishBorderColor: hex })}
+                        />
+                        <TradingViewColorPicker
+                          color={chartSettings.bearishBorderColor}
+                          showOpacity={false}
+                          disabled={!chartSettings.candleBorderVisible}
+                          testId="setting-bearish-border-color"
+                          ariaLabel="Bearish border color"
+                          onApply={(hex) => applyAndPersist({ bearishBorderColor: hex })}
+                        />
+                      </SettingToggleRow>
+
+                      <SettingToggleRow
+                        label="Wick"
+                        checked={chartSettings.candleWickVisible}
+                        onChange={(v) => applyAndPersist({ candleWickVisible: v })}
+                        testId="setting-candle-wick-visible"
+                      >
+                        <TradingViewColorPicker
+                          color={chartSettings.bullishWickColor}
+                          showOpacity={false}
+                          disabled={!chartSettings.candleWickVisible}
+                          testId="setting-bullish-wick-color"
+                          ariaLabel="Bullish wick color"
+                          onApply={(hex) => applyAndPersist({ bullishWickColor: hex })}
+                        />
+                        <TradingViewColorPicker
+                          color={chartSettings.bearishWickColor}
+                          showOpacity={false}
+                          disabled={!chartSettings.candleWickVisible}
+                          testId="setting-bearish-wick-color"
+                          ariaLabel="Bearish wick color"
+                          onApply={(hex) => applyAndPersist({ bearishWickColor: hex })}
+                        />
+                      </SettingToggleRow>
+                    </div>
+                  )}
 
                 <div className="tv-settings-group">
                   <div className="tv-settings-group-label">Data modification</div>
@@ -1035,7 +1297,7 @@ export const ChartSettingsModal: React.FC = () => {
                 </div>
 
                 <div className="tv-settings-group">
-                  <div className="tv-settings-group-label">Chart Series &amp; Renko Engine</div>
+                  <div className="tv-settings-group-label">Chart Series</div>
                   <SettingSelectRow
                     label="Chart Type"
                     value={activeChartType}
@@ -1050,7 +1312,7 @@ export const ChartSettingsModal: React.FC = () => {
                     options={TIMEFRAMES.map((tf) => ({ value: tf, label: tf }))}
                     onChange={(val) => setActiveTimeframe(val as Timeframe)}
                   />
-                  {renderRenkoControls()}
+                  {activeChartType === 'renko' && renderRenkoControls()}
                 </div>
               </div>
             )}
@@ -1199,6 +1461,45 @@ export const ChartSettingsModal: React.FC = () => {
                         showOpacity={false}
                         testId="setting-deltabar-bear-color"
                         ariaLabel="Negative delta bar color"
+                        onApply={(hex) => applyAndPersist({ bearishColor: hex })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 1F. LINE BREAK */}
+            {activeSection === 'line-break' && (
+              <div data-testid="settings-section-line-break" className="tv-settings-group">
+                <div className="tv-settings-group">
+                  <div className="tv-settings-group-label">Line Break</div>
+                  <div className="tv-setting-row">
+                    <span>Number of lines (Reversal lookback)</span>
+                    <RenkoNumericInput
+                      value={chartSettings.lineBreakCount ?? 3}
+                      testId="setting-line-break-count"
+                      ariaLabel="Number of lines"
+                      min={1}
+                      max={20}
+                      onCommit={(v) => applyAndPersist({ lineBreakCount: Math.max(1, Math.min(20, Math.round(v))) })}
+                    />
+                  </div>
+                  <div className="tv-setting-row">
+                    <span>Line Colors (Up / Down)</span>
+                    <div className="tv-setting-controls">
+                      <TradingViewColorPicker
+                        color={chartSettings.bullishColor}
+                        showOpacity={false}
+                        testId="setting-linebreak-bull-color"
+                        ariaLabel="Up line break color"
+                        onApply={(hex) => applyAndPersist({ bullishColor: hex })}
+                      />
+                      <TradingViewColorPicker
+                        color={chartSettings.bearishColor}
+                        showOpacity={false}
+                        testId="setting-linebreak-bear-color"
+                        ariaLabel="Down line break color"
                         onApply={(hex) => applyAndPersist({ bearishColor: hex })}
                       />
                     </div>
@@ -1704,6 +2005,12 @@ export const ChartSettingsModal: React.FC = () => {
                     checked={chartSettings.showPreviousCloseLine}
                     onChange={(v) => applyAndPersist({ showPreviousCloseLine: v })}
                     testId="setting-prev-close-line"
+                  />
+                  <SettingToggleRow
+                    label="High and low price labels"
+                    checked={chartSettings.showHighLowPriceLabels !== false}
+                    onChange={(v) => applyAndPersist({ showHighLowPriceLabels: v })}
+                    testId="setting-show-high-low-labels"
                   />
                   <SettingToggleRow
                     label="Crosshair visibility"

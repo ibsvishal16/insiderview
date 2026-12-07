@@ -63,9 +63,10 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
     fireEvent.click(screen.getByTestId('ai-assistant-close-btn'));
     expect(useAppStore.getState().isAiAssistantOpen).toBe(false);
 
-    // 2. Open from BottomTradingPanel pill
+    // 2. Open directly inside BottomTradingPanel when clicking bottom Gemini AI pill
     fireEvent.click(screen.getByTestId('open-ai-assistant-bottom-btn'));
-    expect(useAppStore.getState().isAiAssistantOpen).toBe(true);
+    expect(useAppStore.getState().isPaperBottomPanelOpen).toBe(true);
+    expect(useAppStore.getState().bottomTradingMode).toBe('ai');
     expect(await screen.findByTestId('ai-assistant-modal')).toBeInTheDocument();
   });
 

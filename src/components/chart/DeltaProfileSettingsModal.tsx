@@ -4,6 +4,10 @@ import { useAppStore } from '../../store/useAppStore';
 import {
   DEFAULT_ADP_SETTINGS,
   DEFAULT_FRDP_SETTINGS,
+  DEFAULT_VDP_SETTINGS,
+  type DeltaProfileDisplayMode,
+  type DeltaProfileRowLayout,
+  type DeltaProfileScopeMode,
   type DeltaProfileSettings,
 } from '../../types/market';
 import { TradingViewColorPicker } from '../common/TradingViewColorPicker';
@@ -18,8 +22,10 @@ export const DeltaProfileSettingsModal: React.FC = () => {
 
   const adpSettings = useAppStore((s) => s.adpSettings);
   const frdpSettings = useAppStore((s) => s.frdpSettings);
+  const vdpSettings = useAppStore((s) => s.vdpSettings);
   const updateADPSettings = useAppStore((s) => s.updateADPSettings);
   const updateFRDPSettings = useAppStore((s) => s.updateFRDPSettings);
+  const updateVDPSettings = useAppStore((s) => s.updateVDPSettings);
 
   const drawings = useAppStore((s) => s.drawings);
   const candles = useAppStore((s) => s.candles);
@@ -28,45 +34,115 @@ export const DeltaProfileSettingsModal: React.FC = () => {
   const appTheme = useAppStore((s) => s.appTheme);
   const isDark = appTheme !== 'light';
 
+  const isVdp = target === 'vdp';
   const isAdp = target === 'adp';
-  const toolTitle = isAdp ? 'Anchored Delta Profile' : 'Fixed Range Delta Profile';
+  const toolTitle = isVdp
+    ? 'Delta Profile Indicator (Quantitative Orderflow)'
+    : isAdp
+      ? 'Anchored Delta Profile'
+      : 'Fixed Range Delta Profile';
 
-  const globalSettings = isAdp ? adpSettings : frdpSettings;
-  const selectedDrawing = drawings.find((d) => d.id === selectedDrawingId);
+  const globalSettings = isVdp ? vdpSettings : isAdp ? adpSettings : frdpSettings;
+  const selectedDrawing =
+    drawings.find((d) => d.id === selectedDrawingId) ??
+    (!isVdp ? drawings.find((d) => d.tool === (isAdp ? 'adp' : 'frdp')) : undefined);
 
   // Local draft state initialized when modal opens
   const [localDraft, setLocalDraft] = useState<DeltaProfileSettings>({
-    ...(isAdp ? DEFAULT_ADP_SETTINGS : DEFAULT_FRDP_SETTINGS),
+    ...(isVdp ? DEFAULT_VDP_SETTINGS : isAdp ? DEFAULT_ADP_SETTINGS : DEFAULT_FRDP_SETTINGS),
   });
   const [activeTab, setActiveTab] = useState<DeltaProfileTabId>('inputs');
 
+  const findNearestCandleIndex = (timeSec: number): number => {
+    if (!candles.length) return 0;
+    let bestIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < candles.length; i++) {
+      const diff = Math.abs(Math.floor(candles[i].openTimeMs / 1000) - timeSec);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  };
+
   useEffect(() => {
     if (isOpen) {
-      setLocalDraft({ ...globalSettings });
+      const nextDraft: DeltaProfileSettings = { ...globalSettings };
+      if (!isVdp && selectedDrawing && selectedDrawing.points.length > 0 && candles.length > 0) {
+        nextDraft.coordinateBar1 = findNearestCandleIndex(selectedDrawing.points[0].timeSec);
+        if (selectedDrawing.points.length >= 2) {
+          nextDraft.coordinateBar2 = findNearestCandleIndex(selectedDrawing.points[1].timeSec);
+        }
+      }
+      setLocalDraft(nextDraft);
+      setActiveTab('inputs');
     }
-  }, [isOpen, globalSettings]);
+  }, [isOpen, globalSettings, isVdp, selectedDrawing?.id]);
 
   const modalRef = useRef<HTMLDivElement | null>(null);
 
   if (!isOpen) return null;
 
   const handleSave = () => {
-    if (isAdp) {
+    if (isVdp) {
+      updateVDPSettings(localDraft);
+    } else if (isAdp) {
       updateADPSettings(localDraft);
     } else {
       updateFRDPSettings(localDraft);
     }
 
-    if (selectedDrawing) {
-      updateDrawing(selectedDrawing.id, selectedDrawing.points);
+    if (!isVdp && selectedDrawing) {
+      let nextPoints = selectedDrawing.points;
+      if (candles.length > 0 && typeof localDraft.coordinateBar1 === 'number') {
+        const idx1 = Math.max(0, Math.min(candles.length - 1, Math.round(localDraft.coordinateBar1)));
+        const c1 = candles[idx1];
+        if (!isAdp && selectedDrawing.points.length >= 2 && typeof localDraft.coordinateBar2 === 'number') {
+          const idx2 = Math.max(0, Math.min(candles.length - 1, Math.round(localDraft.coordinateBar2)));
+          const loIdx = Math.min(idx1, idx2);
+          const hiIdx = Math.max(idx1, idx2);
+          let pHigh = candles[loIdx].high;
+          let pLow = candles[loIdx].low;
+          for (let i = loIdx + 1; i <= hiIdx; i++) {
+            if (candles[i].high > pHigh) pHigh = candles[i].high;
+            if (candles[i].low < pLow) pLow = candles[i].low;
+          }
+          nextPoints = [
+            { timeSec: Math.floor(candles[loIdx].openTimeMs / 1000), price: pHigh },
+            { timeSec: Math.floor(candles[hiIdx].openTimeMs / 1000), price: pLow },
+          ];
+        } else if (c1) {
+          const nextTimeSec = Math.floor(c1.openTimeMs / 1000);
+          if (selectedDrawing.points[0]?.timeSec !== nextTimeSec) {
+            nextPoints = [
+              { timeSec: nextTimeSec, price: selectedDrawing.points[0]?.price ?? c1.close },
+              ...selectedDrawing.points.slice(1),
+            ];
+          }
+        }
+      }
+      if (nextPoints !== selectedDrawing.points) {
+        updateDrawing(selectedDrawing.id, nextPoints);
+      }
     }
 
     closeDeltaProfileSettingsModal();
   };
 
   const handleReset = () => {
-    const defaults = isAdp ? DEFAULT_ADP_SETTINGS : DEFAULT_FRDP_SETTINGS;
-    setLocalDraft({ ...defaults });
+    const defaults = isVdp
+      ? { ...DEFAULT_VDP_SETTINGS, enabled: localDraft.enabled }
+      : isAdp
+        ? DEFAULT_ADP_SETTINGS
+        : DEFAULT_FRDP_SETTINGS;
+    setLocalDraft({
+      ...defaults,
+      hidden: localDraft.hidden,
+      coordinateBar1: localDraft.coordinateBar1,
+      coordinateBar2: localDraft.coordinateBar2,
+    });
   };
 
   const themeColors = {
@@ -177,7 +253,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
             gap: 16,
           }}
         >
-          {(['inputs', 'style', 'coordinates'] as DeltaProfileTabId[]).map((tab) => {
+          {(isVdp ? (['inputs', 'style'] as DeltaProfileTabId[]) : (['inputs', 'style', 'coordinates'] as DeltaProfileTabId[])).map((tab) => {
             const isActive = activeTab === tab;
             const labels: Record<DeltaProfileTabId, string> = {
               inputs: 'Inputs',
@@ -211,7 +287,197 @@ export const DeltaProfileSettingsModal: React.FC = () => {
         {/* Tab Content */}
         <div style={{ padding: '16px 20px', overflowY: 'auto', flex: 1 }}>
           {activeTab === 'inputs' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 15 }}>
+              {isVdp && (
+                <>
+                  {/* Scope Mode */}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <div>
+                      <div style={{ fontWeight: 600 }}>Profile Scope</div>
+                      <div style={{ fontSize: 11, color: themeColors.subText }}>
+                        Viewport range, daily trading session, or periodic blocks
+                      </div>
+                    </div>
+                    <select
+                      data-testid="delta-profile-scope-select"
+                      value={localDraft.scopeMode || 'visible'}
+                      onChange={(e) =>
+                        setLocalDraft((d) => ({
+                          ...d,
+                          scopeMode: e.target.value as DeltaProfileScopeMode,
+                        }))
+                      }
+                      style={{
+                        backgroundColor: themeColors.inputBg,
+                        color: themeColors.inputText,
+                        border: `1px solid ${themeColors.inputBorder}`,
+                        borderRadius: 4,
+                        padding: '6px 10px',
+                        fontSize: 12,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <option value="visible">Visible Range</option>
+                      <option value="session">Daily Session</option>
+                      <option value="periodic">Periodic Multi-Block</option>
+                    </select>
+                  </div>
+
+                  {localDraft.scopeMode === 'periodic' && (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontWeight: 600 }}>Periodic Interval</span>
+                      <select
+                        data-testid="delta-profile-period-select"
+                        value={localDraft.periodicInterval || '4h'}
+                        onChange={(e) =>
+                          setLocalDraft((d) => ({
+                            ...d,
+                            periodicInterval: e.target.value as '1h' | '4h' | '1D' | '1W',
+                          }))
+                        }
+                        style={{
+                          backgroundColor: themeColors.inputBg,
+                          color: themeColors.inputText,
+                          border: `1px solid ${themeColors.inputBorder}`,
+                          borderRadius: 4,
+                          padding: '6px 10px',
+                          fontSize: 12,
+                        }}
+                      >
+                        <option value="1h">1 Hour</option>
+                        <option value="4h">4 Hours</option>
+                        <option value="1D">1 Day</option>
+                        <option value="1W">1 Week</option>
+                      </select>
+                    </div>
+                  )}
+
+                  {localDraft.scopeMode === 'session' && (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontWeight: 600 }}>Session Boundary</span>
+                      <select
+                        data-testid="delta-profile-timezone-select"
+                        value={localDraft.sessionTimezone || 'UTC'}
+                        onChange={(e) =>
+                          setLocalDraft((d) => ({ ...d, sessionTimezone: e.target.value }))
+                        }
+                        style={{
+                          backgroundColor: themeColors.inputBg,
+                          color: themeColors.inputText,
+                          border: `1px solid ${themeColors.inputBorder}`,
+                          borderRadius: 4,
+                          padding: '6px 10px',
+                          fontSize: 12,
+                        }}
+                      >
+                        <option value="UTC">UTC (00:00 UTC)</option>
+                        <option value="Exchange">Exchange Auto</option>
+                        <option value="Asia/Kolkata">NSE / IST (09:15 IST)</option>
+                        <option value="America/New_York">New York (EST)</option>
+                        <option value="Europe/London">London (GMT)</option>
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Mathematical Formula / Display Mode */}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <div>
+                      <div style={{ fontWeight: 600 }}>Formula & Visualization</div>
+                      <div style={{ fontSize: 11, color: themeColors.subText }}>
+                        Net Δ, Butterfly Bid/Ask, Δ% Conviction, or Cumulative Curve
+                      </div>
+                    </div>
+                    <select
+                      data-testid="delta-profile-display-mode-select"
+                      value={localDraft.displayMode || 'net_delta'}
+                      onChange={(e) =>
+                        setLocalDraft((d) => ({
+                          ...d,
+                          displayMode: e.target.value as DeltaProfileDisplayMode,
+                        }))
+                      }
+                      style={{
+                        backgroundColor: themeColors.inputBg,
+                        color: themeColors.inputText,
+                        border: `1px solid ${themeColors.inputBorder}`,
+                        borderRadius: 4,
+                        padding: '6px 10px',
+                        fontSize: 12,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <option value="net_delta">Net Delta (Ask − Bid)</option>
+                      <option value="bid_ask_butterfly">Mirrored Bid / Ask Butterfly</option>
+                      <option value="delta_pct">Delta % Conviction (|Δ|/V)</option>
+                      <option value="cumulative">Cumulative Price-Level Delta</option>
+                    </select>
+                  </div>
+                </>
+              )}
+
+              {/* Row Layout (Available for VDP, FRDP & ADP) */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div>
+                  <div style={{ fontWeight: 600 }}>Row Binning Mode</div>
+                  <div style={{ fontSize: 11, color: themeColors.subText }}>
+                    Adaptive target rows or fixed ticks per row
+                  </div>
+                </div>
+                <select
+                  data-testid="delta-profile-row-layout-select"
+                  value={localDraft.rowLayout || 'auto_rows'}
+                  onChange={(e) =>
+                    setLocalDraft((d) => ({
+                      ...d,
+                      rowLayout: e.target.value as DeltaProfileRowLayout,
+                    }))
+                  }
+                  style={{
+                    backgroundColor: themeColors.inputBg,
+                    color: themeColors.inputText,
+                    border: `1px solid ${themeColors.inputBorder}`,
+                    borderRadius: 4,
+                    padding: '6px 10px',
+                    fontSize: 12,
+                  }}
+                >
+                  <option value="auto_rows">Auto Target Rows</option>
+                  <option value="ticks_per_row">Fixed Ticks / Row</option>
+                </select>
+              </div>
+
+              {(localDraft.rowLayout ?? 'auto_rows') === 'auto_rows' && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>Target Row Count</div>
+                    <div style={{ fontSize: 11, color: themeColors.subText }}>
+                      {localDraft.rowsCount ?? 48} discrete price buckets
+                    </div>
+                  </div>
+                  <input
+                    type="number"
+                    min={16}
+                    max={160}
+                    data-testid="delta-profile-rows-count-input"
+                    value={localDraft.rowsCount ?? 48}
+                    onChange={(e) =>
+                      setLocalDraft((d) => ({
+                        ...d,
+                        rowsCount: Math.max(16, Math.min(160, parseInt(e.target.value, 10) || 48)),
+                      }))
+                    }
+                    style={{
+                      width: 96,
+                      padding: '6px 8px',
+                      backgroundColor: themeColors.inputBg,
+                      color: themeColors.inputText,
+                      border: `1px solid ${themeColors.inputBorder}`,
+                      borderRadius: 4,
+                    }}
+                  />
+                </div>
+              )}
+
               {/* Volume Source / Calculation Mode */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div>
@@ -254,14 +520,19 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                 <div>
                   <div style={{ fontWeight: 600 }}>Price Aggregation (Ticks / Row)</div>
                   <div style={{ fontSize: 11, color: themeColors.subText }}>
-                    Integer multiple of exchange tick size
+                    {localDraft.rowLayout === 'auto_rows'
+                      ? 'Active when Row Binning Mode is Fixed Ticks / Row'
+                      : 'Integer multiple of exchange tick size'}
                   </div>
                 </div>
                 <select
                   data-testid="delta-profile-ticks-per-row-select"
                   value={localDraft.ticksPerRow}
                   onChange={(e) =>
-                    setLocalDraft((d) => ({ ...d, ticksPerRow: Math.max(1, parseInt(e.target.value, 10)) }))
+                    setLocalDraft((d) => ({
+                      ...d,
+                      ticksPerRow: Math.max(1, parseInt(e.target.value, 10)),
+                    }))
                   }
                   style={{
                     backgroundColor: themeColors.inputBg,
@@ -302,6 +573,109 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                   }
                   style={{ width: 130, cursor: 'pointer' }}
                 />
+              </div>
+
+              {/* Quantitative Microstructure Parameters */}
+              <div
+                style={{
+                  borderTop: `1px solid ${themeColors.border}`,
+                  paddingTop: 12,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>Delta Value Area (Δ-VA %)</div>
+                    <div style={{ fontSize: 11, color: themeColors.subText }}>
+                      Steidlmayer dual-row |Δ| concentration ({localDraft.valueAreaPercent ?? 70}%)
+                    </div>
+                  </div>
+                  <input
+                    type="number"
+                    min={50}
+                    max={95}
+                    data-testid="delta-profile-va-pct-input"
+                    value={localDraft.valueAreaPercent ?? 70}
+                    onChange={(e) =>
+                      setLocalDraft((d) => ({
+                        ...d,
+                        valueAreaPercent: Math.max(50, Math.min(95, parseInt(e.target.value, 10) || 70)),
+                      }))
+                    }
+                    style={{
+                      width: 90,
+                      padding: '5px 8px',
+                      backgroundColor: themeColors.inputBg,
+                      color: themeColors.inputText,
+                      border: `1px solid ${themeColors.inputBorder}`,
+                      borderRadius: 4,
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>Diagonal Imbalance Ratio</div>
+                    <div style={{ fontSize: 11, color: themeColors.subText }}>
+                      Ask[i]/Bid[i−1] dominance multiple (e.g. 3.0x = 300%)
+                    </div>
+                  </div>
+                  <input
+                    type="number"
+                    min={1.5}
+                    max={15}
+                    step={0.5}
+                    data-testid="delta-profile-imbalance-ratio-input"
+                    value={localDraft.imbalanceRatio ?? 3.0}
+                    onChange={(e) =>
+                      setLocalDraft((d) => ({
+                        ...d,
+                        imbalanceRatio: Math.max(1.5, Math.min(15, parseFloat(e.target.value) || 3.0)),
+                      }))
+                    }
+                    style={{
+                      width: 90,
+                      padding: '5px 8px',
+                      backgroundColor: themeColors.inputBg,
+                      color: themeColors.inputText,
+                      border: `1px solid ${themeColors.inputBorder}`,
+                      borderRadius: 4,
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>Z-Score Climax Threshold (σ)</div>
+                    <div style={{ fontSize: 11, color: themeColors.subText }}>
+                      Flags institutional outlier delta levels (|Z| ≥ σ)
+                    </div>
+                  </div>
+                  <input
+                    type="number"
+                    min={1.0}
+                    max={5.0}
+                    step={0.25}
+                    data-testid="delta-profile-zscore-input"
+                    value={localDraft.zScoreThreshold ?? 2.0}
+                    onChange={(e) =>
+                      setLocalDraft((d) => ({
+                        ...d,
+                        zScoreThreshold: Math.max(1.0, Math.min(5.0, parseFloat(e.target.value) || 2.0)),
+                      }))
+                    }
+                    style={{
+                      width: 90,
+                      padding: '5px 8px',
+                      backgroundColor: themeColors.inputBg,
+                      color: themeColors.inputText,
+                      border: `1px solid ${themeColors.inputBorder}`,
+                      borderRadius: 4,
+                    }}
+                  />
+                </div>
               </div>
 
               {/* Show Delta Values */}
@@ -375,11 +749,71 @@ export const DeltaProfileSettingsModal: React.FC = () => {
                 />
                 <span>Extend Guidelines & Profile to Right Edge</span>
               </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={localDraft.showValueArea ?? true}
+                  onChange={(e) => setLocalDraft((d) => ({ ...d, showValueArea: e.target.checked }))}
+                />
+                <span>Show Absolute Delta Value Area (Δ-VAH / Δ-VAL)</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={localDraft.showImbalances ?? true}
+                  onChange={(e) => setLocalDraft((d) => ({ ...d, showImbalances: e.target.checked }))}
+                />
+                <span>Show Diagonal & Stacked Imbalance Zones</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={localDraft.showAbsorption ?? true}
+                  onChange={(e) => setLocalDraft((d) => ({ ...d, showAbsorption: e.target.checked }))}
+                />
+                <span>Show Passive Limit Absorption Tags (ABS)</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontWeight: 600 }}>
+                <input
+                  type="checkbox"
+                  checked={localDraft.showCentroids ?? true}
+                  onChange={(e) => setLocalDraft((d) => ({ ...d, showCentroids: e.target.checked }))}
+                />
+                <span>Show Buying / Selling Centroids (μ+ / μ−)</span>
+              </label>
             </div>
           )}
 
           {activeTab === 'style' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              {(!isVdp || (localDraft.scopeMode ?? 'visible') === 'visible') && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span style={{ fontWeight: 600 }}>Chart Edge Placement</span>
+                  <select
+                    data-testid="delta-profile-placement-select"
+                    value={localDraft.placement || 'right'}
+                    onChange={(e) =>
+                      setLocalDraft((d) => ({
+                        ...d,
+                        placement: e.target.value as 'right' | 'left',
+                      }))
+                    }
+                    style={{
+                      backgroundColor: themeColors.inputBg,
+                      color: themeColors.inputText,
+                      border: `1px solid ${themeColors.inputBorder}`,
+                      borderRadius: 4,
+                      padding: '4px 8px',
+                      fontSize: 12,
+                    }}
+                  >
+                    <option value="right">Right Edge</option>
+                    <option value="left">Left Edge</option>
+                  </select>
+                </div>
+              )}
+
               {/* Positive Delta Color */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span style={{ fontWeight: 600 }}>Positive Delta Color (+Ask)</span>

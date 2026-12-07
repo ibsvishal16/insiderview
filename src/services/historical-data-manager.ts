@@ -13,6 +13,8 @@ import {
   isForexMarketClosedAt,
 } from '../utils/timeframe';
 import { backendClient } from './backend-client';
+import type { HardwareProfileBudgets } from '../utils/frameRateLimiter';
+import { mergeCandlePreservingRange } from '../utils/candle-merge';
 
 export interface HistoricalDataManagerConfig {
   initialLimit: number;
@@ -25,15 +27,24 @@ export interface HistoricalDataManagerConfig {
   maxActiveFootprintCandles: number;
 }
 
+export const FOOTPRINT_LOOKBACK_DAYS = 30;
+export const FOOTPRINT_LOOKBACK_MS = FOOTPRINT_LOOKBACK_DAYS * 86_400_000;
+
+export function computeThirtyDayBarBudget(timeframe: string, maxBars = 45_000): number {
+  const tfSec = Math.max(1, getNominalTimeframeDurationSec(timeframe) ?? 60);
+  const raw = Math.ceil(FOOTPRINT_LOOKBACK_MS / (tfSec * 1000)) + 4;
+  return Math.max(30, Math.min(maxBars, raw));
+}
+
 export const DEFAULT_HISTORICAL_DATA_CONFIG: Readonly<HistoricalDataManagerConfig> = {
   initialLimit: 350,
   pageSize: 300,
   prefetchThresholdBars: 60,
-  maxActiveCandles: 35000,
+  maxActiveCandles: 50000,
   maxCachedSeries: 16,
-  footprintInitialLimit: 100,
-  footprintPageSize: 50,
-  maxActiveFootprintCandles: 300,
+  footprintInitialLimit: 750,
+  footprintPageSize: 500,
+  maxActiveFootprintCandles: 50000,
 };
 
 export interface HistoricalSeriesWindow {
@@ -82,16 +93,12 @@ function mergeSortedCandles(
   const byTime = new Map<number, CanonicalCandle>();
   for (const c of older) {
     if (Number.isFinite(c.openTimeMs) && c.openTimeMs > 0) {
-      byTime.set(c.openTimeMs, c);
+      byTime.set(c.openTimeMs, mergeCandlePreservingRange(byTime.get(c.openTimeMs), c));
     }
   }
   for (const c of newer) {
     if (Number.isFinite(c.openTimeMs) && c.openTimeMs > 0) {
-      const prev = byTime.get(c.openTimeMs);
-      if (prev && prev.isComplete && !prev.hasIncompleteVolume && c.hasIncompleteVolume) {
-        continue;
-      }
-      byTime.set(c.openTimeMs, c);
+      byTime.set(c.openTimeMs, mergeCandlePreservingRange(byTime.get(c.openTimeMs), c));
     }
   }
   return Array.from(byTime.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
@@ -120,8 +127,10 @@ export class HistoricalDataManager {
   private readonly config: HistoricalDataManagerConfig;
   private readonly seriesMap = new Map<string, HistoricalSeriesWindow>();
   private readonly footprintMap = new Map<string, FootprintSeriesWindow>();
+  private readonly inFlightInitialLoads = new Map<string, Promise<HistoricalPageResult>>();
   private readonly inFlightCandleLoads = new Map<string, Promise<HistoricalPageResult>>();
   private readonly inFlightFootprintLoads = new Map<string, Promise<FootprintCandle[]>>();
+  private readonly pendingLiveUpdates = new Map<string, { candle: CanonicalCandle; completed?: CanonicalCandle; receivedAtMs: number }>();
   private totalEvictedCandles = 0;
   private totalPaginationRequests = 0;
 
@@ -131,6 +140,14 @@ export class HistoricalDataManager {
 
   public getConfig(): Readonly<HistoricalDataManagerConfig> {
     return this.config;
+  }
+
+  public applyHardwareProfileBudgets(budgets: HardwareProfileBudgets): void {
+    this.config.initialLimit = budgets.initialCandleLimit;
+    this.config.maxActiveCandles = budgets.maxActiveCandles;
+    this.config.maxCachedSeries = budgets.maxCachedSeries;
+    this.config.prefetchThresholdBars = budgets.prefetchThresholdBars;
+    this.evictInactiveSeriesIfNeeded();
   }
 
   public makeSeriesKey(instrumentIdOrSymbol: string, timeframe: string): string {
@@ -160,7 +177,12 @@ export class HistoricalDataManager {
       (latestCandleMs > 0 &&
         (latestCandleMs >= nowMs - (2 * tfMs + 60_000) ||
           (isForex && isForexMarketClosedAt(nowMs, latestCandleMs, instrumentIdOrSymbol))));
-    const isContinuous = isCandleSeriesContinuous(entry.candles, timeframe, instrumentIdOrSymbol);
+    const isContinuous = isCandleSeriesContinuous(
+      entry.candles,
+      timeframe,
+      instrumentIdOrSymbol,
+      entry.gaps,
+    );
     if (!isFresh || !isContinuous) {
       this.seriesMap.delete(key);
       return null;
@@ -198,8 +220,10 @@ export class HistoricalDataManager {
   public clear(): void {
     this.seriesMap.clear();
     this.footprintMap.clear();
+    this.inFlightInitialLoads.clear();
     this.inFlightCandleLoads.clear();
     this.inFlightFootprintLoads.clear();
+    this.pendingLiveUpdates.clear();
   }
 
   private touchSeries(key: string, entry: HistoricalSeriesWindow): void {
@@ -305,11 +329,15 @@ export class HistoricalDataManager {
     const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
     const key = this.makeSeriesKey(identity, params.timeframe);
 
-    // Instant Cache-First Return: If the series window is already in memory and not bypassed,
+    // Instant Cache-First Return: If the series window is already in memory and satisfies any requested limit,
     // return it immediately (0ms latency), allowing chart and timeframe to switch instantaneously!
     if (!params.bypassCache) {
       const existing = this.seriesMap.get(key);
       if (existing && existing.candles.length > 0) {
+        const satisfiesRequestedLimit =
+          !params.limit ||
+          existing.candles.length >= params.limit ||
+          !existing.hasMoreBefore;
         const tfSec = getNominalTimeframeDurationSec(params.timeframe) ?? 60;
         const tfMs = tfSec * 1000;
         const nowMs = Date.now();
@@ -322,9 +350,14 @@ export class HistoricalDataManager {
           (latestCandleMs > 0 &&
             (latestCandleMs >= nowMs - (2 * tfMs + 60_000) ||
               (isForex && isForexMarketClosedAt(nowMs, latestCandleMs, identity))));
-        const isContinuous = isCandleSeriesContinuous(existing.candles, params.timeframe, identity);
+        const isContinuous = isCandleSeriesContinuous(
+          existing.candles,
+          params.timeframe,
+          identity,
+          existing.gaps,
+        );
 
-        if (isFresh && isContinuous) {
+        if (satisfiesRequestedLimit && isFresh && isContinuous) {
           existing.lastAccessedAtMs = Date.now();
           this.touchSeries(key, existing);
           return {
@@ -360,60 +393,90 @@ export class HistoricalDataManager {
       params.timeframe === '12M' ? 12 : 50,
       params.limit ?? Math.max(this.config.initialLimit, minThreeYearLimit),
     );
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const inflightInitKey = `${key}::${targetLimit}`;
+    if (!params.bypassCache) {
+      const existingLoad = this.inFlightInitialLoads.get(inflightInitKey);
+      if (existingLoad) {
+        return existingLoad;
+      }
+    }
 
-    const resp = await backendClient.fetchCandles({
-      instrumentId: params.instrumentId,
-      symbol: params.symbol,
-      timeframe: params.timeframe,
-      limit: targetLimit,
-      bypassCache: params.bypassCache,
-      autoBackfill: true,
+    const executeLoad = async (): Promise<HistoricalPageResult> => {
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const loadStartedAtMs = Date.now();
+
+      const resp = await backendClient.fetchCandles({
+        instrumentId: params.instrumentId,
+        symbol: params.symbol,
+        timeframe: params.timeframe,
+        limit: targetLimit,
+        bypassCache: params.bypassCache,
+        autoBackfill: true,
+      });
+
+      const fetchDurationMs =
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+      let sorted = mergeSortedCandles([], resp.candles ?? []);
+      const pending = this.pendingLiveUpdates.get(key);
+      if (
+        pending &&
+        pending.receivedAtMs >= loadStartedAtMs &&
+        (sorted.length === 0 || pending.candle.openTimeMs >= sorted[sorted.length - 1].openTimeMs)
+      ) {
+        const incomingLive = pending.completed ? [pending.completed, pending.candle] : [pending.candle];
+        sorted = mergeSortedCandles(sorted, incomingLive);
+        this.pendingLiveUpdates.delete(key);
+      }
+      const existing = this.seriesMap.get(key);
+      const liveCandle =
+        sorted.length > 0
+          ? sorted[sorted.length - 1]
+          : existing?.liveCandle ?? null;
+
+      const hasMoreBefore =
+        typeof resp.hasMoreBefore === 'boolean'
+          ? resp.hasMoreBefore
+          : sorted.length > 0;
+
+      const entry: HistoricalSeriesWindow = {
+        key,
+        instrumentId: identity,
+        symbol: params.symbol.toUpperCase(),
+        timeframe: params.timeframe,
+        candles: sorted,
+        gaps: resp.gaps ?? [],
+        coverage: resp.coverage ?? null,
+        hasMoreBefore,
+        hasMoreAfter: false,
+        liveCandle,
+        isLoadingMore: false,
+        lastError: resp.error ?? null,
+        lastAccessedAtMs: Date.now(),
+      };
+      this.touchSeries(key, entry);
+      this.evictInactiveSeriesIfNeeded(key);
+
+      return {
+        candles: entry.candles,
+        gaps: entry.gaps,
+        coverage: entry.coverage,
+        hasMoreBefore: entry.hasMoreBefore,
+        hasMoreAfter: entry.hasMoreAfter,
+        addedCount: sorted.length,
+        evictedCount: 0,
+        fetchDurationMs,
+        error: entry.lastError,
+      };
+    };
+
+    if (params.bypassCache) {
+      return executeLoad();
+    }
+    const promise = executeLoad().finally(() => {
+      this.inFlightInitialLoads.delete(inflightInitKey);
     });
-
-    const fetchDurationMs =
-      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
-    const sorted = mergeSortedCandles([], resp.candles ?? []);
-    const existing = this.seriesMap.get(key);
-    const liveCandle =
-      sorted.length > 0
-        ? sorted[sorted.length - 1]
-        : existing?.liveCandle ?? null;
-
-    const hasMoreBefore =
-      typeof resp.hasMoreBefore === 'boolean'
-        ? resp.hasMoreBefore
-        : sorted.length >= targetLimit;
-
-    const entry: HistoricalSeriesWindow = {
-      key,
-      instrumentId: identity,
-      symbol: params.symbol.toUpperCase(),
-      timeframe: params.timeframe,
-      candles: sorted,
-      gaps: resp.gaps ?? [],
-      coverage: resp.coverage ?? null,
-      hasMoreBefore,
-      hasMoreAfter: false,
-      liveCandle,
-      isLoadingMore: false,
-      lastError: resp.error ?? null,
-      lastAccessedAtMs: Date.now(),
-    };
-    this.touchSeries(key, entry);
-    this.evictInactiveSeriesIfNeeded(key);
-
-    return {
-      candles: entry.candles,
-      gaps: entry.gaps,
-      coverage: entry.coverage,
-      hasMoreBefore: entry.hasMoreBefore,
-      hasMoreAfter: entry.hasMoreAfter,
-      addedCount: sorted.length,
-      evictedCount: 0,
-      fetchDurationMs,
-      error: entry.lastError,
-    };
+    this.inFlightInitialLoads.set(inflightInitKey, promise);
+    return promise;
   }
 
   public shouldPrefetchOlder(
@@ -584,8 +647,26 @@ export class HistoricalDataManager {
     candle: CanonicalCandle,
     completedCandle?: CanonicalCandle,
     visibleRange?: { from: number; to: number } | null,
-  ): { updatedWindow: boolean; candles: CanonicalCandle[] | null } {
+  ): {
+    updatedWindow: boolean;
+    candles: CanonicalCandle[] | null;
+    appliedCandle?: CanonicalCandle | null;
+    appliedCompletedCandle?: CanonicalCandle | null;
+  } {
     const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    if (this.pendingLiveUpdates.has(key)) {
+      this.pendingLiveUpdates.delete(key);
+    } else if (this.pendingLiveUpdates.size >= Math.max(32, this.config.maxCachedSeries * 4)) {
+      const oldestPending = this.pendingLiveUpdates.keys().next().value;
+      if (oldestPending !== undefined) {
+        this.pendingLiveUpdates.delete(oldestPending);
+      }
+    }
+    this.pendingLiveUpdates.set(key, {
+      candle,
+      completed: completedCandle,
+      receivedAtMs: Date.now(),
+    });
     let entry = this.seriesMap.get(key);
     if (!entry) {
       if (instrumentIdOrSymbol.includes(':')) {
@@ -593,7 +674,7 @@ export class HistoricalDataManager {
         const altKey = this.makeSeriesKey(parts[parts.length - 1], timeframe);
         entry = this.seriesMap.get(altKey);
       } else {
-        const tfSuffix = `::${timeframe.toUpperCase()}`;
+        const tfSuffix = `::${timeframe.trim()}`;
         for (const [k, v] of this.seriesMap.entries()) {
           if (k.endsWith(tfSuffix)) {
             const prefix = k.slice(0, -tfSuffix.length);
@@ -606,20 +687,42 @@ export class HistoricalDataManager {
       }
     }
     if (!entry) {
-      return { updatedWindow: false, candles: null };
+      return {
+        updatedWindow: false,
+        candles: null,
+        appliedCandle: candle,
+        appliedCompletedCandle: completedCandle ?? null,
+      };
     }
 
-    entry.liveCandle = candle;
     if (entry.hasMoreAfter) {
+      entry.liveCandle = mergeCandlePreservingRange(entry.liveCandle, candle);
       // User is scrolled deep in detached history; keep liveCandle protected without snapping view
-      return { updatedWindow: false, candles: null };
+      return {
+        updatedWindow: false,
+        candles: null,
+        appliedCandle: entry.liveCandle,
+        appliedCompletedCandle: completedCandle ?? null,
+      };
     }
 
     const incoming = completedCandle ? [completedCandle, candle] : [candle];
     entry.candles = mergeSortedCandles(entry.candles, incoming);
+    const mergedLive =
+      entry.candles.find((c) => c.openTimeMs === candle.openTimeMs) ??
+      mergeCandlePreservingRange(entry.liveCandle, candle);
+    const mergedCompleted = completedCandle
+      ? (entry.candles.find((c) => c.openTimeMs === completedCandle.openTimeMs) ?? completedCandle)
+      : null;
+    entry.liveCandle = mergedLive;
     this.enforceWindowBudget(entry, visibleRange);
     this.touchSeries(key, entry);
-    return { updatedWindow: true, candles: entry.candles };
+    return {
+      updatedWindow: true,
+      candles: entry.candles,
+      appliedCandle: mergedLive,
+      appliedCompletedCandle: mergedCompleted,
+    };
   }
 
   public reconcileCandles(
@@ -665,16 +768,22 @@ export class HistoricalDataManager {
     symbol: string;
     timeframe: Timeframe;
     limit?: number;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    maxActiveFootprintCandles?: number;
   }): Promise<FootprintSeriesWindow> {
     const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
     const key = this.makeSeriesKey(identity, params.timeframe);
     const limit = Math.max(10, params.limit ?? this.config.footprintInitialLimit);
+    const maxKeep = Math.max(limit, params.maxActiveFootprintCandles ?? this.config.maxActiveFootprintCandles);
 
     const resp = await backendClient.fetchFootprintClusters({
       instrumentId: params.instrumentId,
       symbol: params.symbol,
       timeframe: params.timeframe,
       limit,
+      ...(typeof params.startTimeMs === 'number' ? { startTimeMs: params.startTimeMs } : {}),
+      ...(typeof params.endTimeMs === 'number' ? { endTimeMs: params.endTimeMs } : {}),
     });
 
     const byTime = new Map<number, FootprintCandle>();
@@ -692,7 +801,7 @@ export class HistoricalDataManager {
     }
     const sorted = Array.from(byTime.values())
       .sort((a, b) => a.candleOpenMs - b.candleOpenMs)
-      .slice(-this.config.maxActiveFootprintCandles);
+      .slice(-maxKeep);
 
     const fpWindow: FootprintSeriesWindow = {
       key,
@@ -702,7 +811,7 @@ export class HistoricalDataManager {
       isLoadingMore: false,
       lastAccessedAtMs: Date.now(),
     };
-    this.footprintMap.set(key, fpWindow);
+    this.touchInnerFootprintLru(key, fpWindow);
     return fpWindow;
   }
 
@@ -860,8 +969,10 @@ export class HistoricalDataManager {
     instrumentId?: string;
     symbol: string;
     timeframe: Timeframe;
+    startTimeMs?: number;
     endTimeMs: number;
     limit?: number;
+    maxActiveFootprintCandles?: number;
   }): Promise<FootprintCandle[]> {
     const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
     const key = this.makeSeriesKey(identity, params.timeframe);
@@ -877,6 +988,7 @@ export class HistoricalDataManager {
     }
 
     const pageLimit = Math.max(10, params.limit ?? this.config.footprintPageSize);
+    const maxKeep = Math.max(pageLimit, params.maxActiveFootprintCandles ?? this.config.maxActiveFootprintCandles);
     fpWindow.isLoadingMore = true;
 
     const promise = (async (): Promise<FootprintCandle[]> => {
@@ -885,6 +997,7 @@ export class HistoricalDataManager {
           instrumentId: params.instrumentId,
           symbol: params.symbol,
           timeframe: params.timeframe,
+          ...(typeof params.startTimeMs === 'number' ? { startTimeMs: params.startTimeMs } : {}),
           endTimeMs: params.endTimeMs,
           limit: pageLimit,
         });
@@ -903,8 +1016,8 @@ export class HistoricalDataManager {
           (a, b) => a.candleOpenMs - b.candleOpenMs,
         );
         fpWindow.candles =
-          merged.length > this.config.maxActiveFootprintCandles
-            ? merged.slice(0, this.config.maxActiveFootprintCandles)
+          merged.length > maxKeep
+            ? merged.slice(-maxKeep)
             : merged;
         fpWindow.hasMoreBefore = (resp.candles?.length ?? 0) >= pageLimit;
         fpWindow.lastAccessedAtMs = Date.now();

@@ -31,7 +31,12 @@ export const DeltaProfileQuickToolbar: React.FC<DeltaProfileQuickToolbarProps> =
   const calcMode = activeSettings.calculationMode || 'auto';
 
   const toggleMode = () => {
-    const nextMode = calcMode === 'real_volume' ? 'intrabar_1m' : 'real_volume';
+    const nextMode =
+      calcMode === 'auto'
+        ? 'real_volume'
+        : calcMode === 'real_volume'
+          ? 'intrabar_1m'
+          : 'auto';
     if (target === 'adp') {
       updateADPSettings({ calculationMode: nextMode });
     } else {
@@ -39,22 +44,30 @@ export const DeltaProfileQuickToolbar: React.FC<DeltaProfileQuickToolbarProps> =
     }
   };
 
+  const hasFavBarVisible = useAppStore((s) => s.showFavoriteBar && s.favoriteDrawingTools.length > 0);
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    if (!isDragging) return;
     const onMove = (e: MouseEvent) => {
       if (!dragRef.current) return;
+      const el = barRef.current;
+      const parent = el?.parentElement;
+      const maxX = parent ? Math.max(8, parent.clientWidth - (el?.offsetWidth ?? 260) - 8) : 1400;
+      const maxY = parent ? Math.max(8, parent.clientHeight - (el?.offsetHeight ?? 44) - 8) : 900;
       const dx = e.clientX - dragRef.current.startX;
       const dy = e.clientY - dragRef.current.startY;
       setPos({
-        x: Math.max(8, dragRef.current.origX + dx),
-        y: Math.max(8, dragRef.current.origY + dy),
+        x: Math.max(8, Math.min(maxX, dragRef.current.origX + dx)),
+        y: Math.max(8, Math.min(maxY, dragRef.current.origY + dy)),
       });
     };
     const onUp = () => {
       dragRef.current = null;
+      setIsDragging(false);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -62,14 +75,36 @@ export const DeltaProfileQuickToolbar: React.FC<DeltaProfileQuickToolbarProps> =
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, []);
+  }, [isDragging]);
+
+  const startDrag = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const el = barRef.current;
+    const parent = el?.parentElement;
+    if (!el || !parent) return;
+    const r = el.getBoundingClientRect();
+    const pr = parent.getBoundingClientRect();
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: pos ? pos.x : r.left - pr.left,
+      origY: pos ? pos.y : r.top - pr.top,
+    };
+    setIsDragging(true);
+  };
 
   return (
     <div
       ref={barRef}
       className="drawing-quick-toolbar"
       data-testid="delta-profile-quick-toolbar"
-      style={pos ? { left: `${pos.x}px`, top: `${pos.y}px`, transform: 'none' } : undefined}
+      style={
+        pos
+          ? { left: `${pos.x}px`, top: `${pos.y}px`, transform: 'none' }
+          : hasFavBarVisible
+            ? { top: '56px' }
+            : undefined
+      }
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
@@ -79,20 +114,7 @@ export const DeltaProfileQuickToolbar: React.FC<DeltaProfileQuickToolbarProps> =
         className="dqt-drag-grip"
         title="Drag toolbar"
         aria-label="Drag toolbar"
-        onMouseDown={(e) => {
-          e.preventDefault();
-          const el = barRef.current;
-          const parent = el?.parentElement;
-          if (!el || !parent) return;
-          const r = el.getBoundingClientRect();
-          const pr = parent.getBoundingClientRect();
-          dragRef.current = {
-            startX: e.clientX,
-            startY: e.clientY,
-            origX: pos ? pos.x : r.left - pr.left,
-            origY: pos ? pos.y : r.top - pr.top,
-          };
-        }}
+        onMouseDown={startDrag}
       >
         <GripVertical size={13} />
       </button>
@@ -100,19 +122,8 @@ export const DeltaProfileQuickToolbar: React.FC<DeltaProfileQuickToolbarProps> =
       <span
         className="dqt-tool-badge"
         data-testid="delta-profile-quick-title"
-        style={{ cursor: 'grab', userSelect: 'none', color: '#22C55E' }}
-        onMouseDown={(e) => {
-          e.preventDefault();
-          const r = barRef.current?.getBoundingClientRect();
-          const pr = barRef.current?.parentElement?.getBoundingClientRect();
-          if (!r || !pr) return;
-          dragRef.current = {
-            startX: e.clientX,
-            startY: e.clientY,
-            origX: pos ? pos.x : r.left - pr.left,
-            origY: pos ? pos.y : r.top - pr.top,
-          };
-        }}
+        style={{ cursor: isDragging ? 'grabbing' : 'grab', userSelect: 'none', color: '#22C55E' }}
+        onMouseDown={startDrag}
       >
         {TITLE_MAP[target]}
       </span>
@@ -173,20 +184,31 @@ export const DeltaProfileQuickToolbar: React.FC<DeltaProfileQuickToolbarProps> =
         type="button"
         className="dqt-btn"
         data-testid="delta-profile-quick-mode-toggle"
-        title={`Volume Source: ${calcMode === 'intrabar_1m' ? '1m Intrabar (Click to switch to Real Volume)' : 'Real Volume (Click to switch to 1m Intrabar)'}`}
+        title={`Volume Source: ${calcMode === 'intrabar_1m' ? '1m Intrabar (Click to switch to Auto)' : calcMode === 'real_volume' ? 'Real Volume (Click to switch to 1m Intrabar)' : 'Auto (Click to switch to Real Volume)'}`}
         onClick={toggleMode}
         style={{
           fontSize: 10.5,
           fontWeight: 600,
           padding: '2px 8px',
-          color: calcMode === 'intrabar_1m' ? '#F59E0B' : '#10B981',
-          backgroundColor: calcMode === 'intrabar_1m' ? 'rgba(245, 158, 11, 0.14)' : 'rgba(16, 185, 129, 0.14)',
+          color: calcMode === 'intrabar_1m' ? '#F59E0B' : calcMode === 'real_volume' ? '#10B981' : '#38BDF8',
+          backgroundColor:
+            calcMode === 'intrabar_1m'
+              ? 'rgba(245, 158, 11, 0.14)'
+              : calcMode === 'real_volume'
+                ? 'rgba(16, 185, 129, 0.14)'
+                : 'rgba(56, 189, 248, 0.14)',
           borderRadius: 3,
-          border: `1px solid ${calcMode === 'intrabar_1m' ? 'rgba(245, 158, 11, 0.35)' : 'rgba(16, 185, 129, 0.35)'}`,
+          border: `1px solid ${
+            calcMode === 'intrabar_1m'
+              ? 'rgba(245, 158, 11, 0.35)'
+              : calcMode === 'real_volume'
+                ? 'rgba(16, 185, 129, 0.35)'
+                : 'rgba(56, 189, 248, 0.35)'
+          }`,
           cursor: 'pointer',
         }}
       >
-        {calcMode === 'intrabar_1m' ? '1m Intrabar' : 'Real Volume'}
+        {calcMode === 'intrabar_1m' ? '1m Intrabar' : calcMode === 'real_volume' ? 'Real Volume' : 'Auto Vol'}
       </button>
 
       <div className="dqt-separator" />

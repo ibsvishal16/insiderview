@@ -11,6 +11,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
   const setShowFavoriteBar = useAppStore((s) => s.setShowFavoriteBar);
 
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const barRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
     startX: number;
@@ -20,11 +21,12 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
   } | null>(null);
 
   useEffect(() => {
+    if (!isDragging) return;
     const onMove = (e: MouseEvent) => {
       if (!dragRef.current) return;
       const parent = barRef.current?.parentElement;
       const maxX = parent ? Math.max(8, parent.clientWidth - (barRef.current?.offsetWidth ?? 160) - 8) : 1200;
-      const maxY = parent ? Math.max(8, parent.clientHeight - 44) : 800;
+      const maxY = parent ? Math.max(8, parent.clientHeight - (barRef.current?.offsetHeight ?? 40) - 8) : 800;
       setPos({
         x: Math.max(8, Math.min(maxX, dragRef.current.origX + (e.clientX - dragRef.current.startX))),
         y: Math.max(8, Math.min(maxY, dragRef.current.origY + (e.clientY - dragRef.current.startY))),
@@ -32,6 +34,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
     };
     const onUp = () => {
       dragRef.current = null;
+      setIsDragging(false);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -39,7 +42,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, []);
+  }, [isDragging]);
 
   const favoriteItems = favoriteDrawingTools
     .map((id) => ALL_DRAWING_TOOLS_META_MAP.get(id))
@@ -80,6 +83,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
             origX: pos ? pos.x : r.left - pr.left,
             origY: pos ? pos.y : r.top - pr.top,
           };
+          setIsDragging(true);
         }}
       >
         <svg width="12" height="20" viewBox="0 0 10 18" fill="currentColor">

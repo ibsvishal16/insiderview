@@ -1,0 +1,508 @@
+/**
+ * Tier 1: Ultra-Fast In-Memory Circular Ring-Buffer & Bounded LRU Market Cache.
+ *
+ * - Zero `Array.shift()` O(N) re-indexing: fixed-capacity circular array with O(1) push & tail slice.
+ * - Candle Ring-Buffer supports O(1) in-place update when incoming bar matches the latest `openTimeMs`
+ *   (forming live candle), or binary-search merge for out-of-order candle updates.
+ * - Bounded LRU eviction prevents unbounded memory growth across multi-symbol browsing.
+ */
+
+import type {
+  LargeOrderEvent,
+  QuoteSnapshot,
+  StoredCandle,
+  TimeSalesTick,
+} from './types';
+
+export class CircularRingBuffer<T> {
+  private readonly buffer: Array<T | undefined>;
+  private head = 0; // Index of oldest element when size > 0
+  private count = 0;
+
+  public readonly capacity: number;
+  public hydratedFromDisk = false;
+
+  constructor(capacity: number) {
+    if (!Number.isInteger(capacity) || capacity < 1) {
+      throw new Error(`CircularRingBuffer capacity must be >= 1 (received ${capacity})`);
+    }
+    this.capacity = capacity;
+    this.buffer = new Array<T | undefined>(capacity);
+  }
+
+  public get size(): number {
+    return this.count;
+  }
+
+  public clear(): void {
+    this.buffer.fill(undefined);
+    this.head = 0;
+    this.count = 0;
+    this.hydratedFromDisk = false;
+  }
+
+  /** O(1) append; overwrites oldest slot when full. */
+  public push(item: T): void {
+    if (this.count < this.capacity) {
+      const writeIdx = (this.head + this.count) % this.capacity;
+      this.buffer[writeIdx] = item;
+      this.count += 1;
+    } else {
+      this.buffer[this.head] = item;
+      this.head = (this.head + 1) % this.capacity;
+    }
+  }
+
+  /** O(1) read at logical index `0 .. size - 1` (oldest -> newest). */
+  public getAt(logicalIndex: number): T | undefined {
+    if (logicalIndex < 0 || logicalIndex >= this.count) return undefined;
+    return this.buffer[(this.head + logicalIndex) % this.capacity];
+  }
+
+  /** O(1) overwrite at logical index `0 .. size - 1`. */
+  public setAt(logicalIndex: number, item: T): void {
+    if (logicalIndex < 0 || logicalIndex >= this.count) {
+      throw new RangeError(`Index ${logicalIndex} out of bounds (size=${this.count})`);
+    }
+    this.buffer[(this.head + logicalIndex) % this.capacity] = item;
+  }
+
+  public peekLast(): T | undefined {
+    if (this.count === 0) return undefined;
+    return this.buffer[(this.head + this.count - 1) % this.capacity];
+  }
+
+  public peekFirst(): T | undefined {
+    if (this.count === 0) return undefined;
+    return this.buffer[this.head];
+  }
+
+  /** Return up to `limit` newest items in chronological order (oldest -> newest). */
+  public toRecentArray(limit?: number): T[] {
+    if (this.count === 0) return [];
+    const take = limit !== undefined && limit > 0 ? Math.min(limit, this.count) : this.count;
+    const startOffset = this.count - take;
+    const out = new Array<T>(take);
+    for (let i = 0; i < take; i++) {
+      out[i] = this.buffer[(this.head + startOffset + i) % this.capacity] as T;
+    }
+    return out;
+  }
+
+  /** Return up to `limit` newest items in reverse-chronological order (newest -> oldest, ideal for Time & Sales tape). */
+  public toNewestFirstArray(limit?: number): T[] {
+    if (this.count === 0) return [];
+    const take = limit !== undefined && limit > 0 ? Math.min(limit, this.count) : this.count;
+    const out = new Array<T>(take);
+    for (let i = 0; i < take; i++) {
+      const logicalIdx = this.count - 1 - i;
+      out[i] = this.buffer[(this.head + logicalIdx) % this.capacity] as T;
+    }
+    return out;
+  }
+}
+
+export interface MarketHotCacheOptions {
+  maxCandleSeries?: number;
+  candleRingCapacity?: number;
+  maxTickStreams?: number;
+  tickRingCapacity?: number;
+  maxLargeOrderStreams?: number;
+  largeOrderRingCapacity?: number;
+  maxQuotes?: number;
+}
+
+export function normalizeSeriesKey(instrumentId: string, timeframe: string): string {
+  return `${instrumentId.trim().toUpperCase()}::${timeframe.trim()}`;
+}
+
+export function normalizeStreamKey(instrumentId: string): string {
+  return instrumentId.trim().toUpperCase();
+}
+
+export class MarketHotCache {
+  private readonly maxCandleSeries: number;
+  private readonly candleRingCapacity: number;
+  private readonly maxTickStreams: number;
+  private readonly tickRingCapacity: number;
+  private readonly maxLargeOrderStreams: number;
+  private readonly largeOrderRingCapacity: number;
+  private readonly maxQuotes: number;
+
+  // JavaScript Map preserves insertion order -> delete+set gives O(1) LRU promotion
+  private readonly candleSeries = new Map<string, CircularRingBuffer<StoredCandle>>();
+  private readonly tickStreams = new Map<string, CircularRingBuffer<TimeSalesTick>>();
+  private readonly largeOrderStreams = new Map<string, CircularRingBuffer<LargeOrderEvent>>();
+  private readonly globalLargeOrders: CircularRingBuffer<LargeOrderEvent>;
+  private readonly quotes = new Map<string, QuoteSnapshot>();
+
+  public cacheHits = 0;
+  public cacheMisses = 0;
+
+  constructor(options?: MarketHotCacheOptions) {
+    this.maxCandleSeries = Math.max(1, options?.maxCandleSeries ?? 64);
+    this.candleRingCapacity = Math.max(10, options?.candleRingCapacity ?? 4_500);
+    this.maxTickStreams = Math.max(1, options?.maxTickStreams ?? 64);
+    this.tickRingCapacity = Math.max(10, options?.tickRingCapacity ?? 1_000);
+    this.maxLargeOrderStreams = Math.max(1, options?.maxLargeOrderStreams ?? 64);
+    this.largeOrderRingCapacity = Math.max(10, options?.largeOrderRingCapacity ?? 500);
+    this.maxQuotes = Math.max(32, options?.maxQuotes ?? 512);
+    this.globalLargeOrders = new CircularRingBuffer<LargeOrderEvent>(this.largeOrderRingCapacity * 2);
+  }
+
+  private touchLru<V>(map: Map<string, V>, key: string, maxEntries: number, factory: () => V): V {
+    const existing = map.get(key);
+    if (existing !== undefined) {
+      map.delete(key);
+      map.set(key, existing);
+      return existing;
+    }
+    if (map.size >= maxEntries) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) {
+        map.delete(oldestKey);
+      }
+    }
+    const created = factory();
+    map.set(key, created);
+    return created;
+  }
+
+  /**
+   * Upsert a single candle into the series ring-buffer:
+   * - Fast path O(1): appends strictly newer `openTimeMs`, or updates latest `openTimeMs` in-place.
+   * - Out-of-order path O(log N): binary searches within ring-buffer; updates matching bucket in-place
+   *   if incoming `updatedAtMs >= existing.updatedAtMs`.
+   */
+  public upsertCandle(candle: StoredCandle): void {
+    const key = normalizeSeriesKey(candle.instrumentId, candle.timeframe);
+    const ring = this.touchLru(
+      this.candleSeries,
+      key,
+      this.maxCandleSeries,
+      () => new CircularRingBuffer<StoredCandle>(this.candleRingCapacity),
+    );
+
+    const last = ring.peekLast();
+    if (!last || candle.openTimeMs > last.openTimeMs) {
+      ring.push(candle);
+      return;
+    }
+
+    if (candle.openTimeMs === last.openTimeMs) {
+      if (candle.updatedAtMs >= last.updatedAtMs || (candle.isComplete && !last.isComplete)) {
+        ring.setAt(ring.size - 1, candle);
+      }
+      return;
+    }
+
+    // Binary search for matching bucket inside ring
+    let lo = 0;
+    let hi = ring.size - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const midBar = ring.getAt(mid)!;
+      if (midBar.openTimeMs === candle.openTimeMs) {
+        if (candle.updatedAtMs >= midBar.updatedAtMs || (candle.isComplete && !midBar.isComplete)) {
+          ring.setAt(mid, candle);
+        }
+        return;
+      }
+      if (midBar.openTimeMs < candle.openTimeMs) {
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    // Out-of-order missing historical bar: rebuild sorted window cleanly
+    const wasHydrated = ring.hydratedFromDisk;
+    const all = ring.toRecentArray();
+    all.splice(lo, 0, candle);
+    ring.clear();
+    ring.hydratedFromDisk = wasHydrated;
+    const startIdx = Math.max(0, all.length - ring.capacity);
+    for (let i = startIdx; i < all.length; i++) {
+      ring.push(all[i]);
+    }
+  }
+
+  /** Hydrate or merge a batch of sorted/unsorted candles into the hot cache. */
+  public upsertCandlesBatch(candles: readonly StoredCandle[]): void {
+    if (candles.length === 0) return;
+    const sorted = [...candles].sort((a, b) => a.openTimeMs - b.openTimeMs);
+    for (const c of sorted) {
+      this.upsertCandle(c);
+    }
+  }
+
+  /**
+   * Read recent candles directly from RAM if cached and covering the requested window.
+   * Returns `null` on cache miss so the caller can fall back to DuckDB + Parquet.
+   */
+  public getRecentCandles(
+    instrumentId: string,
+    timeframe: string,
+    limit = 500,
+  ): StoredCandle[] | null {
+    const key = normalizeSeriesKey(instrumentId, timeframe);
+    const ring = this.candleSeries.get(key);
+    if (!ring || ring.size === 0) {
+      this.cacheMisses += 1;
+      return null;
+    }
+    // Promote in LRU
+    this.candleSeries.delete(key);
+    this.candleSeries.set(key, ring);
+    this.cacheHits += 1;
+    return ring.toRecentArray(limit);
+  }
+
+  /**
+   * Serve bounded historical range queries directly from RAM when the hydrated ring-buffer
+   * already covers `[startTimeMs, endTimeMs]` without hitting DuckDB SQL locks.
+   */
+  public getCandlesInRange(
+    instrumentId: string,
+    timeframe: string,
+    startTimeMs?: number,
+    endTimeMs?: number,
+    limit = 500,
+  ): StoredCandle[] | null {
+    const key = normalizeSeriesKey(instrumentId, timeframe);
+    const ring = this.candleSeries.get(key);
+    if (!ring || ring.size === 0 || !ring.hydratedFromDisk) {
+      return null;
+    }
+    const oldest = ring.peekFirst();
+    const newest = ring.peekLast();
+    if (!oldest || !newest) return null;
+
+    if (typeof startTimeMs === 'number' && startTimeMs > 0) {
+      // If ring hit capacity and oldest bar is still newer than requested start, fall back to DuckDB
+      if (oldest.openTimeMs > startTimeMs && ring.size >= ring.capacity) {
+        return null;
+      }
+      if (oldest.openTimeMs > startTimeMs + 1) {
+        // Older bars beyond ring's first cached bar might exist in DuckDB unless ring didn't reach capacity
+        return null;
+      }
+    }
+    if (typeof endTimeMs === 'number' && endTimeMs > 0 && newest.openTimeMs < endTimeMs - 1) {
+      // Newer bars not yet pushed might still exist in DuckDB if ring holds stale tail
+      return null;
+    }
+
+    this.candleSeries.delete(key);
+    this.candleSeries.set(key, ring);
+    this.cacheHits += 1;
+
+    const all = ring.toRecentArray();
+    const filtered = all.filter((c) => {
+      if (typeof startTimeMs === 'number' && startTimeMs > 0 && c.openTimeMs < startTimeMs) return false;
+      if (typeof endTimeMs === 'number' && endTimeMs > 0 && c.openTimeMs > endTimeMs) return false;
+      return true;
+    });
+    return filtered.slice(-Math.max(1, limit));
+  }
+
+  public hasCandleSeries(instrumentId: string, timeframe: string): boolean {
+    const ring = this.candleSeries.get(normalizeSeriesKey(instrumentId, timeframe));
+    return Boolean(ring && ring.size > 0);
+  }
+
+  public isCandleSeriesHydrated(instrumentId: string, timeframe: string): boolean {
+    return Boolean(this.candleSeries.get(normalizeSeriesKey(instrumentId, timeframe))?.hydratedFromDisk);
+  }
+
+  public markCandleSeriesHydrated(instrumentId: string, timeframe: string): void {
+    const key = normalizeSeriesKey(instrumentId, timeframe);
+    const ring = this.touchLru(
+      this.candleSeries,
+      key,
+      this.maxCandleSeries,
+      () => new CircularRingBuffer<StoredCandle>(this.candleRingCapacity),
+    );
+    ring.hydratedFromDisk = true;
+  }
+
+  public isTickStreamHydrated(instrumentId: string): boolean {
+    return Boolean(this.tickStreams.get(normalizeStreamKey(instrumentId))?.hydratedFromDisk);
+  }
+
+  public markTickStreamHydrated(instrumentId: string): void {
+    const key = normalizeStreamKey(instrumentId);
+    const ring = this.touchLru(
+      this.tickStreams,
+      key,
+      this.maxTickStreams,
+      () => new CircularRingBuffer<TimeSalesTick>(this.tickRingCapacity),
+    );
+    ring.hydratedFromDisk = true;
+  }
+
+  public isLargeOrderStreamHydrated(instrumentId?: string): boolean {
+    if (!instrumentId) {
+      return this.globalLargeOrders.hydratedFromDisk;
+    }
+    return Boolean(this.largeOrderStreams.get(normalizeStreamKey(instrumentId))?.hydratedFromDisk);
+  }
+
+  public markLargeOrderStreamHydrated(instrumentId?: string): void {
+    if (!instrumentId) {
+      this.globalLargeOrders.hydratedFromDisk = true;
+      return;
+    }
+    const key = normalizeStreamKey(instrumentId);
+    const ring = this.touchLru(
+      this.largeOrderStreams,
+      key,
+      this.maxLargeOrderStreams,
+      () => new CircularRingBuffer<LargeOrderEvent>(this.largeOrderRingCapacity),
+    );
+    ring.hydratedFromDisk = true;
+  }
+
+  private putBoundedQuote(key: string, snapshot: QuoteSnapshot): void {
+    if (this.quotes.has(key)) {
+      this.quotes.delete(key);
+    } else if (this.quotes.size >= this.maxQuotes) {
+      const oldestKey = this.quotes.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.quotes.delete(oldestKey);
+      }
+    }
+    this.quotes.set(key, snapshot);
+  }
+
+  public pushTick(tick: TimeSalesTick): void {
+    const key = normalizeStreamKey(tick.instrumentId);
+    const ring = this.touchLru(
+      this.tickStreams,
+      key,
+      this.maxTickStreams,
+      () => new CircularRingBuffer<TimeSalesTick>(this.tickRingCapacity),
+    );
+    ring.push(tick);
+
+    const prevQuote = this.quotes.get(key);
+    this.putBoundedQuote(key, {
+      instrumentId: key,
+      symbol: tick.symbol,
+      lastPrice: tick.price,
+      bid: prevQuote?.bid,
+      ask: prevQuote?.ask,
+      changeAbs: prevQuote?.changeAbs ?? 0,
+      changePercent: prevQuote?.changePercent ?? 0,
+      volume24h: prevQuote?.volume24h ?? 0,
+      updatedAtMs: tick.timestampMs,
+    });
+  }
+
+  public pushTicksBatch(ticks: readonly TimeSalesTick[]): void {
+    for (const t of ticks) {
+      this.pushTick(t);
+    }
+  }
+
+  /** Returns newest-first Time & Sales tape from RAM, or `null` on cache miss. */
+  public getRecentTicks(instrumentId: string, limit = 100): TimeSalesTick[] | null {
+    const key = normalizeStreamKey(instrumentId);
+    const ring = this.tickStreams.get(key);
+    if (!ring || ring.size === 0) {
+      this.cacheMisses += 1;
+      return null;
+    }
+    this.tickStreams.delete(key);
+    this.tickStreams.set(key, ring);
+    this.cacheHits += 1;
+    return ring.toNewestFirstArray(limit);
+  }
+
+  public pushLargeOrder(event: LargeOrderEvent): void {
+    const key = normalizeStreamKey(event.instrumentId);
+    const ring = this.touchLru(
+      this.largeOrderStreams,
+      key,
+      this.maxLargeOrderStreams,
+      () => new CircularRingBuffer<LargeOrderEvent>(this.largeOrderRingCapacity),
+    );
+    ring.push(event);
+    this.globalLargeOrders.push(event);
+  }
+
+  public pushLargeOrdersBatch(events: readonly LargeOrderEvent[]): void {
+    for (const ev of events) {
+      this.pushLargeOrder(ev);
+    }
+  }
+
+  /** Returns newest-first Large Orders (per-instrument or global across all symbols). */
+  public getRecentLargeOrders(instrumentId?: string, limit = 100): LargeOrderEvent[] | null {
+    if (!instrumentId) {
+      if (this.globalLargeOrders.size === 0) {
+        this.cacheMisses += 1;
+        return null;
+      }
+      this.cacheHits += 1;
+      return this.globalLargeOrders.toNewestFirstArray(limit);
+    }
+    const key = normalizeStreamKey(instrumentId);
+    const ring = this.largeOrderStreams.get(key);
+    if (!ring || ring.size === 0) {
+      this.cacheMisses += 1;
+      return null;
+    }
+    this.largeOrderStreams.delete(key);
+    this.largeOrderStreams.set(key, ring);
+    this.cacheHits += 1;
+    return ring.toNewestFirstArray(limit);
+  }
+
+  public setQuote(snapshot: QuoteSnapshot): void {
+    this.putBoundedQuote(normalizeStreamKey(snapshot.instrumentId), snapshot);
+  }
+
+  public getQuote(instrumentId: string): QuoteSnapshot | undefined {
+    const key = normalizeStreamKey(instrumentId);
+    const hit = this.quotes.get(key);
+    if (hit !== undefined) {
+      this.quotes.delete(key);
+      this.quotes.set(key, hit);
+    }
+    return hit;
+  }
+
+  public clearAll(): void {
+    this.candleSeries.clear();
+    this.tickStreams.clear();
+    this.largeOrderStreams.clear();
+    this.globalLargeOrders.clear();
+    this.quotes.clear();
+    this.cacheHits = 0;
+    this.cacheMisses = 0;
+  }
+
+  public stats() {
+    let totalCachedCandles = 0;
+    for (const r of this.candleSeries.values()) totalCachedCandles += r.size;
+
+    let totalCachedTicks = 0;
+    for (const r of this.tickStreams.values()) totalCachedTicks += r.size;
+
+    let totalCachedLargeOrders = 0;
+    for (const r of this.largeOrderStreams.values()) totalCachedLargeOrders += r.size;
+
+    return {
+      candleSeriesCount: this.candleSeries.size,
+      totalCachedCandles,
+      timeSalesStreamsCount: this.tickStreams.size,
+      totalCachedTicks,
+      largeOrderStreamsCount: this.largeOrderStreams.size,
+      totalCachedLargeOrders,
+      quotesCount: this.quotes.size,
+      cacheHits: this.cacheHits,
+      cacheMisses: this.cacheMisses,
+    };
+  }
+}

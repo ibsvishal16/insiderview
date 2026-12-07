@@ -31,13 +31,13 @@ import type {
 
 const CATALOG: Instrument[] = [
   {
-    id: 'COINDCX:SPOT:BTCUSDT',
+    id: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerSymbol: 'BTCUSDT',
     providerPair: 'B-BTC_USDT',
@@ -48,13 +48,13 @@ const CATALOG: Instrument[] = [
     feedStatus: 'DISCOVERED_ACTIVE',
   },
   {
-    id: 'COINDCX:FUTURES:BTCUSDT',
+    id: 'BINANCE:FUTURES:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether (Futures)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'FUTURES',
     providerSymbol: 'BTCUSDT',
     providerPair: 'B-BTC_USDT',
@@ -97,7 +97,7 @@ function makeCandles(instrumentId: string, count = 25): CanonicalCandle[] {
       close: base + 4,
       volume: 10 + i,
       isComplete: i < count - 1,
-      source: 'COINDCX_SPOT_REST',
+      source: 'BINANCE_SPOT_REST',
       ingestedAt: new Date(baseMs).toISOString(),
     });
   }
@@ -121,9 +121,9 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     expect(FOOTPRINT_RENDERING_ENABLED).toBe(true);
 
     const fpCandle: FootprintCandle = {
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'SPOT',
       timeframe: '1m',
       candleOpenMs: Date.UTC(2026, 10, 10, 12, 0, 0),
@@ -137,7 +137,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
       totalVolume: 25.0,
       tradeCount: 22,
       unclassifiedTradeCount: 2,
-      provenance: 'COINDCX_SPOT_LIVE_WS',
+      provenance: 'BINANCE_SPOT_LIVE_WS',
       aggressorClassification: 'PARTIAL_UNCLASSIFIED',
       completenessStatus: 'PARTIAL_LIVE_SESSION',
       isComplete: false,
@@ -259,7 +259,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     ).toBe(2.5);
 
     // ATR-based Block Size uses Wilder's ATR(14) * 1 by default (and custom multiplier/period)
-    const atrCandles = makeCandles('COINDCX:SPOT:BTCUSDT', 25); // each bar TR = 20 -> ATR(14) = 20
+    const atrCandles = makeCandles('BINANCE:SPOT:BTCUSDT', 25); // each bar TR = 20 -> ATR(14) = 20
     expect(
       resolveEffectiveTickStep({
         baseTickSize: 0.1,
@@ -287,7 +287,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     const baseOpen = Date.UTC(2026, 10, 10, 12, 0, 0);
 
     const spotEvt: FootprintLiveUpdateEvent = {
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       productType: 'SPOT',
       timeframe: '1m',
@@ -307,9 +307,9 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         unclassifiedTradeCount: 0,
       },
       candle: {
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         symbol: 'BTCUSDT',
-        provider: 'COINDCX',
+        provider: 'BINANCE',
         productType: 'SPOT',
         timeframe: '1m',
         candleOpenMs: baseOpen,
@@ -323,7 +323,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         totalVolume: 1.5,
         tradeCount: 1,
         unclassifiedTradeCount: 0,
-        provenance: 'COINDCX_SPOT_LIVE_WS',
+        provenance: 'BINANCE_SPOT_LIVE_WS',
         aggressorClassification: 'EXCHANGE_MAKER_FLAG',
         completenessStatus: 'PARTIAL_LIVE_SESSION',
         isComplete: false,
@@ -346,7 +346,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
 
     expect(
       mergeLiveFootprintUpdate(map, spotEvt, {
-        expectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+        expectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
         expectedTimeframe: '1m',
       }),
     ).toBe(true);
@@ -358,11 +358,11 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         map,
         {
           ...spotEvt,
-          instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+          instrumentId: 'BINANCE:FUTURES:BTCUSDT',
           productType: 'FUTURES',
-          candle: { ...spotEvt.candle, instrumentId: 'COINDCX:FUTURES:BTCUSDT', updatedAtMs: 3000 },
+          candle: { ...spotEvt.candle, instrumentId: 'BINANCE:FUTURES:BTCUSDT', updatedAtMs: 3000 },
         },
-        { expectedInstrumentId: 'COINDCX:SPOT:BTCUSDT', expectedTimeframe: '1m' },
+        { expectedInstrumentId: 'BINANCE:SPOT:BTCUSDT', expectedTimeframe: '1m' },
       ),
     ).toBe(false);
 
@@ -371,7 +371,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
       mergeLiveFootprintUpdate(
         map,
         { ...spotEvt, candle: { ...spotEvt.candle, updatedAtMs: 1500 } },
-        { expectedInstrumentId: 'COINDCX:SPOT:BTCUSDT', expectedTimeframe: '1m' },
+        { expectedInstrumentId: 'BINANCE:SPOT:BTCUSDT', expectedTimeframe: '1m' },
       ),
     ).toBe(false);
 
@@ -386,22 +386,22 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
           wasOutOfOrder: true,
           candle: { ...spotEvt.candle, candleOpenMs: priorOpen, updatedAtMs: 2100 },
         },
-        { expectedInstrumentId: 'COINDCX:SPOT:BTCUSDT', expectedTimeframe: '1m' },
+        { expectedInstrumentId: 'BINANCE:SPOT:BTCUSDT', expectedTimeframe: '1m' },
       ),
     ).toBe(true);
     expect(map.size).toBe(2);
   });
 
   it('integrates Footprint mode with API loading, live WS updates, visual controls, Forex/empty states, zoom/pan, and candlestick return without regressions', async () => {
-    const spotCandles = makeCandles('COINDCX:SPOT:BTCUSDT', 20);
-    const futuresCandles = makeCandles('COINDCX:FUTURES:BTCUSDT', 20);
+    const spotCandles = makeCandles('BINANCE:SPOT:BTCUSDT', 20);
+    const futuresCandles = makeCandles('BINANCE:FUTURES:BTCUSDT', 20);
     const spotOpen = spotCandles[spotCandles.length - 1].openTimeMs;
     const futuresOpen = futuresCandles[futuresCandles.length - 1].openTimeMs;
 
     const spotFpCandle: FootprintCandle = {
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'SPOT',
       timeframe: '1m',
       candleOpenMs: spotOpen,
@@ -415,7 +415,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
       totalVolume: 8.5,
       tradeCount: 12,
       unclassifiedTradeCount: 0,
-      provenance: 'COINDCX_SPOT_LIVE_WS',
+      provenance: 'BINANCE_SPOT_LIVE_WS',
       aggressorClassification: 'EXCHANGE_MAKER_FLAG',
       completenessStatus: 'PARTIAL_LIVE_SESSION',
       isComplete: false,
@@ -447,7 +447,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
 
     const futuresGapFpCandle: FootprintCandle = {
       ...spotFpCandle,
-      instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+      instrumentId: 'BINANCE:FUTURES:BTCUSDT',
       productType: 'FUTURES',
       candleOpenMs: futuresOpen,
       tickSize: 0.1,
@@ -461,12 +461,12 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
 
     let streamListener: ((event: { type: string; seq: number; timestampMs: number; payload: Record<string, unknown> }) => void) | null = null;
     const fpGetMock = vi.fn().mockImplementation(async (params: { instrumentId?: string; timeframe: string }) => {
-      const id = (params.instrumentId || 'COINDCX:SPOT:BTCUSDT').toUpperCase();
+      const id = (params.instrumentId || 'BINANCE:SPOT:BTCUSDT').toUpperCase();
       if (params.timeframe !== '1m') {
         return {
           instrumentId: id,
           symbol: 'BTCUSDT',
-          provider: 'COINDCX',
+          provider: 'BINANCE',
           productType: id.includes('FUTURES') ? 'FUTURES' : 'SPOT',
           timeframe: params.timeframe,
           tickSize: 0.01,
@@ -494,11 +494,11 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
           },
         };
       }
-      if (id === 'COINDCX:FUTURES:BTCUSDT') {
+      if (id === 'BINANCE:FUTURES:BTCUSDT') {
         return {
           instrumentId: id,
           symbol: 'BTCUSDT',
-          provider: 'COINDCX',
+          provider: 'BINANCE',
           productType: 'FUTURES',
           timeframe: '1m',
           tickSize: 0.1,
@@ -507,7 +507,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
           hasData: true,
           historicalFootprintAvailable: false,
           aggressorMethod: 'EXCHANGE_MAKER_FLAG',
-          provenance: 'COINDCX_FUTURES_LIVE_WS',
+          provenance: 'BINANCE_FUTURES_LIVE_WS',
           limitation: 'No historical replay.',
           availability: {
             instrumentId: id,
@@ -527,9 +527,9 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         };
       }
       return {
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         symbol: 'BTCUSDT',
-        provider: 'COINDCX',
+        provider: 'BINANCE',
         productType: 'SPOT',
         timeframe: '1m',
         tickSize: 0.01,
@@ -538,10 +538,10 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         hasData: true,
         historicalFootprintAvailable: false,
         aggressorMethod: 'EXCHANGE_MAKER_FLAG',
-        provenance: 'COINDCX_SPOT_LIVE_WS',
+        provenance: 'BINANCE_SPOT_LIVE_WS',
         limitation: 'No historical replay.',
         availability: {
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           timeframe: '1m',
           hasCapturedFootprint: true,
           capturedCandleCount: 1,
@@ -585,7 +585,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         get: vi.fn().mockImplementation(async (p: { instrumentId?: string; timeframe: string }) => {
           const isFut = (p.instrumentId || '').includes('FUTURES');
           return {
-            instrumentId: isFut ? 'COINDCX:FUTURES:BTCUSDT' : 'COINDCX:SPOT:BTCUSDT',
+            instrumentId: isFut ? 'BINANCE:FUTURES:BTCUSDT' : 'BINANCE:SPOT:BTCUSDT',
             symbol: 'BTCUSDT',
             timeframe: p.timeframe,
             count: 20,
@@ -685,7 +685,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
       expect(screen.getByTestId('footprint-metrics-readout')).toBeInTheDocument();
     });
     expect(fpGetMock).toHaveBeenCalledWith(
-      expect.objectContaining({ instrumentId: 'COINDCX:SPOT:BTCUSDT', timeframe: '1m' }),
+      expect.objectContaining({ instrumentId: 'BINANCE:SPOT:BTCUSDT', timeframe: '1m' }),
     );
     expect(screen.getByTestId('footprint-delta-value')).toHaveTextContent('+4.50');
     expect(screen.getByTestId('footprint-poc-value')).toHaveTextContent('POC 74096.00');
@@ -697,7 +697,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         seq: 1,
         timestampMs: Date.now(),
         payload: {
-          instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+          instrumentId: 'BINANCE:FUTURES:BTCUSDT',
           symbol: 'BTCUSDT',
           productType: 'FUTURES',
           timeframe: '1m',
@@ -719,7 +719,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         seq: 2,
         timestampMs: Date.now(),
         payload: {
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           productType: 'SPOT',
           timeframe: '1m',
@@ -924,7 +924,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
   }, 25000);
 
   it('keeps underlying candlestick body, border, and wick transparent in Footprint mode while preserving Candlestick mode', () => {
-    const sampleCandles = makeCandles('COINDCX:SPOT:BTCUSDT', 3);
+    const sampleCandles = makeCandles('BINANCE:SPOT:BTCUSDT', 3);
     const footprintPipeline = buildChartSeriesForType({
       candles: sampleCandles,
       chartType: 'footprint',
@@ -948,22 +948,22 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     }
   });
 
-  it('supports footprint-inner chart type with transparent base candles and inner-candle store selection', () => {
-    const sampleCandles = makeCandles('COINDCX:SPOT:BTCUSDT', 3);
-    const innerPipeline = buildChartSeriesForType({
+  it('renders transparent base candles for footprint and toggles cleanly via toggleFootprintMode without footprint-inner', () => {
+    const sampleCandles = makeCandles('BINANCE:SPOT:BTCUSDT', 3);
+    const fpPipeline = buildChartSeriesForType({
       candles: sampleCandles,
-      chartType: 'footprint-inner',
+      chartType: 'footprint',
       pipSize: 0.01,
     });
-    expect(innerPipeline.candleData).toHaveLength(3);
-    for (const bar of innerPipeline.candleData) {
+    expect(fpPipeline.candleData).toHaveLength(3);
+    for (const bar of fpPipeline.candleData) {
       expect(bar.color).toBe('rgba(0, 0, 0, 0)');
       expect(bar.borderColor).toBe('rgba(0, 0, 0, 0)');
       expect(bar.wickColor).toBe('rgba(0, 0, 0, 0)');
     }
 
-    useAppStore.getState().setActiveChartType('footprint-inner');
-    expect(useAppStore.getState().activeChartType).toBe('footprint-inner');
+    useAppStore.getState().setActiveChartType('footprint');
+    expect(useAppStore.getState().activeChartType).toBe('footprint');
     useAppStore.getState().toggleFootprintMode();
     expect(useAppStore.getState().activeChartType).toBe('candlestick');
   });
@@ -971,9 +971,9 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
   it('labels footprint-inner HUD clearly as ESTIMATED for COMPLETE_ESTIMATED and GAP_DETECTED', () => {
     const baseOpen = Date.UTC(2026, 10, 10, 12, 0, 0);
     const completeEstCandle: FootprintCandle = {
-      instrumentId: 'COINDCX:FUTURES:BTCUSDT',
+      instrumentId: 'BINANCE:FUTURES:BTCUSDT',
       symbol: 'BTCUSDT',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'FUTURES',
       timeframe: '1h',
       candleOpenMs: baseOpen,

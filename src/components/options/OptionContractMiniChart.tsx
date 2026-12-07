@@ -30,7 +30,7 @@ interface MiniCandle {
   volume: number;
 }
 
-export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = ({
+export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = React.memo(({
   contract,
   underlyingPrice,
   currencySymbol = '$',
@@ -42,16 +42,18 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = (
   const [realCandles, setRealCandles] = useState<MiniCandle[] | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
 
-  // Fetch real option candles from Deribit/analytical backend
+  // Fetch real option candles from FYERS/Deribit/analytical backend (limit: 50 hits backendClient seriesCache!)
   useEffect(() => {
     let cancelled = false;
+    setRealCandles(null);
+    setHoveredCandle(null);
     setIsLoading(true);
 
     backendClient
       .fetchCandles({
         symbol: contract.symbol,
         timeframe: activeTf,
-        limit: 30,
+        limit: 50,
       })
       .then((res) => {
         if (cancelled) return;
@@ -85,13 +87,19 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = (
     };
   }, [contract.symbol, activeTf]);
 
-  // Analytical Black-Scholes fallback anchored at contract.price
+  const initialPriceRef = React.useRef<number>(contract.price);
+  React.useEffect(() => {
+    initialPriceRef.current = contract.price;
+  }, [contract.symbol]);
+
+  // Analytical Black-Scholes fallback ONLY computed when realCandles are unavailable (zero wasted BS calls on ticks!)
   const fallbackCandles: MiniCandle[] = useMemo(() => {
+    if (realCandles && realCandles.length > 0) return [];
     const generated = generateOptionCandles({
       symbol: contract.symbol,
       timeframe: activeTf,
       limit: 30,
-      basePrice: contract.price,
+      basePrice: initialPriceRef.current > 0 ? initialPriceRef.current : contract.price,
       iv: contract.iv,
     });
     return generated.map((c) => {
@@ -106,7 +114,7 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = (
         volume: c.volume,
       };
     });
-  }, [contract.symbol, contract.price, activeTf]);
+  }, [realCandles, contract.symbol, contract.iv, activeTf]);
 
   const rawCandles = realCandles && realCandles.length > 0 ? realCandles : fallbackCandles;
   const candles = useMemo(() => {
@@ -144,14 +152,16 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = (
   const height = 140;
   const paddingBottom = 22;
   const chartHeight = height - paddingBottom;
-  const candleWidth = width / candles.length;
+  const candleWidth = width / Math.max(1, candles.length);
 
   const isCall = contract.type === 'CALL';
-  const priceChange = candles.length > 1 ? contract.price - candles[0].open : 0;
-  const priceChangePct = candles[0]?.open > 0 ? (priceChange / candles[0].open) * 100 : 0;
+  const safeContractPrice = typeof contract.price === 'number' && Number.isFinite(contract.price) ? contract.price : 0;
+  const priceChange = candles.length > 1 ? safeContractPrice - candles[0].open : 0;
+  const priceChangePct = candles[0]?.open > 0 && Number.isFinite(priceChange) ? (priceChange / candles[0].open) * 100 : 0;
   const isUp = priceChange >= 0;
 
-  const formatPrice = (p: number) => {
+  const formatPrice = (p: number | undefined | null) => {
+    if (typeof p !== 'number' || !Number.isFinite(p)) return '--';
     return p >= 100 ? p.toFixed(2) : p >= 1 ? p.toFixed(2) : p.toFixed(4);
   };
 
@@ -251,19 +261,27 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = (
       >
         <div>
           <span style={{ color: isDark ? '#64748b' : '#94a3b8' }}>Delta: </span>
-          <span style={{ fontWeight: 600, color: '#089981' }}>{contract.delta ?? (isCall ? 0.5 : -0.5)}</span>
+          <span style={{ fontWeight: 600, color: '#089981' }}>
+            {typeof contract.delta === 'number' && Number.isFinite(contract.delta) ? contract.delta.toFixed(3) : '—'}
+          </span>
         </div>
         <div>
           <span style={{ color: isDark ? '#64748b' : '#94a3b8' }}>Theta: </span>
-          <span style={{ fontWeight: 600, color: '#f23645' }}>{contract.theta ?? -25.5}</span>
+          <span style={{ fontWeight: 600, color: '#f23645' }}>
+            {typeof contract.theta === 'number' && Number.isFinite(contract.theta) ? contract.theta.toFixed(2) : '—'}
+          </span>
         </div>
         <div>
           <span style={{ color: isDark ? '#64748b' : '#94a3b8' }}>Gamma: </span>
-          <span style={{ fontWeight: 600, color: '#f59e0b' }}>{contract.gamma ?? 0.002}</span>
+          <span style={{ fontWeight: 600, color: '#f59e0b' }}>
+            {typeof contract.gamma === 'number' && Number.isFinite(contract.gamma) ? contract.gamma.toFixed(4) : '—'}
+          </span>
         </div>
         <div>
           <span style={{ color: isDark ? '#64748b' : '#94a3b8' }}>IV: </span>
-          <span style={{ fontWeight: 600, color: '#38bdf8' }}>{contract.iv ?? 50}%</span>
+          <span style={{ fontWeight: 600, color: '#38bdf8' }}>
+            {typeof contract.iv === 'number' && Number.isFinite(contract.iv) && contract.iv > 0 ? `${contract.iv.toFixed(1)}%` : '—'}
+          </span>
         </div>
       </div>
 
@@ -406,4 +424,4 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = (
       </div>
     </div>
   );
-};
+});

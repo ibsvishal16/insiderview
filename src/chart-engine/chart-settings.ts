@@ -30,9 +30,11 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   volumeOpacity: 0.38,
   renkoMethod: 'ATR',
   renkoSource: 'CLOSE',
+  renkoWicks: true,
   renkoBoxSize: 100,
   renkoAtrPeriod: 14,
   renkoAtrMultiplier: 1.0,
+  renkoAtrTimeframe: 'chart',
   renkoBullishColor: '#089981',
   renkoBearishColor: '#F23645',
   renkoLockedAtrBoxes: {},
@@ -42,6 +44,17 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   rangeBarWickless: true,
   volumeBarSize: 0,
   deltaBarSize: 0,
+  lineColor: '#2962FF',
+  lineWidth: 2,
+  areaLineColor: '#2962FF',
+  areaTopColor: '#2962FF',
+  areaBottomColor: '#2962FF',
+  baselineBasePrice: 0,
+  baselineTopLineColor: '#089981',
+  baselineBottomLineColor: '#F23645',
+  barThinBars: false,
+  barOpenVisible: true,
+  lineBreakCount: 3,
 
   // Section 1: Symbol
   colorBarsBasedOnPreviousClose: false,
@@ -93,8 +106,11 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   showGexLevels: false,
   showLargeOrderBubbles: false,
   bigTradesMinQty: 0,
+  bigTradesMinNotional: 0,
+  bigTradesLookbackDays: 30,
   bigTradesAggregationMs: 0,
   bigTradesAudioAlert: false,
+  bigTradesOpacity: 1,
   showMonthVertical: true,
   showMonthHorizontal: true,
   showWeekVertical: true,
@@ -130,6 +146,7 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   showLondonSession: true,
   showNewYorkSession: true,
   showSessionHighLow: true,
+  showHighLowPriceLabels: true,
   showSessionBorders: true,
   tokyoSessionColor: '#00E5FF',
   londonSessionColor: '#2962FF',
@@ -290,6 +307,8 @@ const BOOLEAN_KEYS: ReadonlyArray<keyof ChartSettings> = [
   'showLondonSession',
   'showNewYorkSession',
   'showSessionHighLow',
+  'showHighLowPriceLabels',
+  'renkoWicks',
   'showSessionBorders',
   'showCurrentPriceLine',
   'showPreviousCloseLine',
@@ -353,6 +372,12 @@ const HEX_COLOR_KEYS: ReadonlyArray<keyof ChartSettings> = [
   'tokyoSessionColor',
   'londonSessionColor',
   'newYorkSessionColor',
+  'lineColor',
+  'areaLineColor',
+  'areaTopColor',
+  'areaBottomColor',
+  'baselineTopLineColor',
+  'baselineBottomLineColor',
 ];
 
 export function isValidHexColor(value: unknown): value is string {
@@ -371,6 +396,70 @@ export function hexToRgba(hex: string, opacity: number): string {
 function clampOpacity(val: unknown, fallback: number, min = 0.05): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
   return Math.max(min, Math.min(1.0, Number(val.toFixed(2))));
+}
+
+function areRecordValuesEqual<T>(
+  a: Readonly<Record<string, T>> | null | undefined,
+  b: Readonly<Record<string, T>> | null | undefined,
+  eq: (va: T, vb: T) => boolean,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) {
+    return (!a || Object.keys(a).length === 0) && (!b || Object.keys(b).length === 0);
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !eq(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+/**
+ * Compares persisted Renko ATR box-size maps by key/value equality.
+ */
+export function areRenkoBoxMapsEqual(
+  a?: Readonly<Record<string, number>> | null,
+  b?: Readonly<Record<string, number>> | null,
+): boolean {
+  return areRecordValuesEqual(a, b, (va, vb) => va === vb);
+}
+
+/**
+ * Compares persisted Renko anchor maps by key and anchor coordinates.
+ */
+export function areRenkoAnchorMapsEqual(
+  a?: Readonly<Record<string, RenkoLockedAnchor>> | null,
+  b?: Readonly<Record<string, RenkoLockedAnchor>> | null,
+): boolean {
+  return areRecordValuesEqual(
+    a,
+    b,
+    (va, vb) => Boolean(va && vb && va.anchorTimeMs === vb.anchorTimeMs && va.anchorPrice === vb.anchorPrice),
+  );
+}
+
+/**
+ * Compares two ChartSettings objects structurally across scalar fields and Renko lock maps.
+ */
+export function areChartSettingsEqual(a: ChartSettings, b: ChartSettings): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a) as Array<keyof ChartSettings>;
+  const keysB = Object.keys(b) as Array<keyof ChartSettings>;
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (key === 'renkoLockedAtrBoxes') {
+      if (!areRenkoBoxMapsEqual(a.renkoLockedAtrBoxes, b.renkoLockedAtrBoxes)) return false;
+      continue;
+    }
+    if (key === 'renkoLockedAnchors') {
+      if (!areRenkoAnchorMapsEqual(a.renkoLockedAnchors, b.renkoLockedAnchors)) return false;
+      continue;
+    }
+    if (!Object.is(a[key], b[key])) return false;
+  }
+  return true;
 }
 
 /**
@@ -447,6 +536,21 @@ export function sanitizeChartSettings(
   }
   if (typeof partial.scaleTextSize === 'number' && Number.isFinite(partial.scaleTextSize)) {
     next.scaleTextSize = Math.max(9, Math.min(18, Math.round(partial.scaleTextSize)));
+  }
+  if (typeof partial.lineWidth === 'number' && Number.isFinite(partial.lineWidth)) {
+    next.lineWidth = Math.max(1, Math.min(4, Math.round(partial.lineWidth)));
+  }
+  if (typeof partial.baselineBasePrice === 'number' && Number.isFinite(partial.baselineBasePrice)) {
+    next.baselineBasePrice = Math.max(0, partial.baselineBasePrice);
+  }
+  if (typeof partial.barThinBars === 'boolean') {
+    next.barThinBars = partial.barThinBars;
+  }
+  if (typeof partial.barOpenVisible === 'boolean') {
+    next.barOpenVisible = partial.barOpenVisible;
+  }
+  if (typeof partial.lineBreakCount === 'number' && Number.isFinite(partial.lineBreakCount)) {
+    next.lineBreakCount = Math.max(1, Math.min(20, Math.round(partial.lineBreakCount)));
   }
 
   if (typeof partial.sessionTimezoneOffsetHours === 'number' && Number.isFinite(partial.sessionTimezoneOffsetHours)) {
@@ -600,6 +704,14 @@ export function sanitizeChartSettings(
   ) {
     next.renkoAtrMultiplier = Math.min(50, Number(partial.renkoAtrMultiplier));
   }
+  if (
+    partial.renkoAtrTimeframe === 'chart' ||
+    partial.renkoAtrTimeframe === '1h' ||
+    partial.renkoAtrTimeframe === '4h' ||
+    partial.renkoAtrTimeframe === '1D'
+  ) {
+    next.renkoAtrTimeframe = partial.renkoAtrTimeframe;
+  }
   if (partial.renkoLockedAtrBoxes && typeof partial.renkoLockedAtrBoxes === 'object') {
     const cleanLocks: Record<string, number> = {};
     for (const [k, v] of Object.entries(partial.renkoLockedAtrBoxes as Record<string, unknown>)) {
@@ -607,7 +719,9 @@ export function sanitizeChartSettings(
         cleanLocks[k] = v;
       }
     }
-    next.renkoLockedAtrBoxes = cleanLocks;
+    next.renkoLockedAtrBoxes = areRenkoBoxMapsEqual(base.renkoLockedAtrBoxes, cleanLocks)
+      ? base.renkoLockedAtrBoxes
+      : cleanLocks;
   }
   if (partial.renkoLockedAnchors && typeof partial.renkoLockedAnchors === 'object') {
     const cleanAnchors: Record<string, RenkoLockedAnchor> = {};
@@ -622,7 +736,7 @@ export function sanitizeChartSettings(
         Number.isFinite(candidate.anchorTimeMs) &&
         typeof candidate.anchorPrice === 'number' &&
         Number.isFinite(candidate.anchorPrice) &&
-        candidate.anchorPrice > 0
+        candidate.anchorPrice >= 0
       ) {
         cleanAnchors[k] = {
           anchorTimeMs: candidate.anchorTimeMs,
@@ -630,7 +744,9 @@ export function sanitizeChartSettings(
         };
       }
     }
-    next.renkoLockedAnchors = cleanAnchors;
+    next.renkoLockedAnchors = areRenkoAnchorMapsEqual(base.renkoLockedAnchors, cleanAnchors)
+      ? base.renkoLockedAnchors
+      : cleanAnchors;
   }
 
   // Big Trades (Iceberg micro-aggregation & threshold filters)
@@ -638,10 +754,19 @@ export function sanitizeChartSettings(
     next.bigTradesMinQty = Math.max(0, Math.min(1000000, partial.bigTradesMinQty));
   }
   if (typeof partial.bigTradesAggregationMs === 'number' && Number.isFinite(partial.bigTradesAggregationMs)) {
-    next.bigTradesAggregationMs = Math.max(0, Math.min(2000, Math.round(partial.bigTradesAggregationMs)));
+    next.bigTradesAggregationMs = Math.max(0, Math.min(15_000, Math.round(partial.bigTradesAggregationMs)));
   }
   if (typeof partial.bigTradesAudioAlert === 'boolean') {
     next.bigTradesAudioAlert = partial.bigTradesAudioAlert;
+  }
+  if (typeof partial.bigTradesOpacity === 'number' && Number.isFinite(partial.bigTradesOpacity)) {
+    next.bigTradesOpacity = Math.round(Math.max(0.1, Math.min(1, partial.bigTradesOpacity)) * 100) / 100;
+  }
+  if (typeof partial.bigTradesMinNotional === 'number' && Number.isFinite(partial.bigTradesMinNotional)) {
+    next.bigTradesMinNotional = Math.max(0, Math.round(partial.bigTradesMinNotional));
+  }
+  if (typeof partial.bigTradesLookbackDays === 'number' && Number.isFinite(partial.bigTradesLookbackDays)) {
+    next.bigTradesLookbackDays = Math.max(30, Math.min(180, Math.round(partial.bigTradesLookbackDays)));
   }
 
   return next;

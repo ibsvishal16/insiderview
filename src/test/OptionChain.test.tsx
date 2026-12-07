@@ -160,7 +160,7 @@ const mockOptionChainData: OptionChainSnapshot = {
   ],
 };
 
-describe('Dedicated Option Chain (Binance & CoinDCX)', () => {
+describe('Dedicated Option Chain (Binance & Delta Exchange)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.spyOn(backendClient, 'fetchOptionChain').mockResolvedValue(mockOptionChainData);
@@ -279,7 +279,7 @@ describe('Dedicated Option Chain (Binance & CoinDCX)', () => {
     expect(useAppStore.getState().optionChainUnderlying).toBe('ETH');
   });
 
-  it('switches provider between Binance and CoinDCX', async () => {
+  it('switches provider between Deribit and NSE India (without removed Delta Exchange)', async () => {
     act(() => {
       useAppStore.setState({ isOptionChainOpen: true });
     });
@@ -290,27 +290,36 @@ describe('Dedicated Option Chain (Binance & CoinDCX)', () => {
       expect(screen.getByTestId('option-chain-modal')).toBeDefined();
     });
 
-    const coindcxBtn = screen.getByRole('button', { name: 'CoinDCX' });
+    expect(screen.queryByRole('button', { name: 'Delta Exchange' })).toBeNull();
+    const nseBtn = screen.getByTestId('opt-provider-nse');
     await act(async () => {
-      fireEvent.click(coindcxBtn);
+      fireEvent.click(nseBtn);
     });
 
-    expect(useAppStore.getState().optionChainProvider).toBe('COINDCX');
+    expect(useAppStore.getState().optionChainProvider).toBe('NSE');
+
+    const deribitBtn = screen.getByTestId('opt-provider-deribit');
+    await act(async () => {
+      fireEvent.click(deribitBtn);
+    });
+
+    expect(useAppStore.getState().optionChainProvider).toBe('DERIBIT');
   });
 
   it('searches any crypto script (e.g. ADA, DOGE) using the search input', async () => {
     act(() => {
       useAppStore.setState({
         isOptionChainOpen: true,
+        optionChainProvider: 'DERIBIT',
         instruments: [
           {
-            id: 'COINDCX:FUTURES:ADAUSDT',
+            id: 'DERIBIT:OPTIONS:ADAUSDT',
             symbol: 'ADAUSDT',
             displayName: 'ADA / USDT',
             assetCategory: 'CRYPTO',
             baseCurrency: 'ADA',
             quoteCurrency: 'USDT',
-            dataProvider: 'COINDCX',
+            dataProvider: 'DERIBIT',
             pipSize: 0.0001,
             pricePrecision: 4,
             isActive: true,
@@ -340,7 +349,7 @@ describe('Dedicated Option Chain (Binance & CoinDCX)', () => {
     });
 
     expect(useAppStore.getState().optionChainUnderlying).toBe('ADA');
-    expect(useAppStore.getState().optionChainProvider).toBe('COINDCX');
+    expect(useAppStore.getState().optionChainProvider).toBe('DERIBIT');
   });
 
   it('places a paper trading limit order when clicking a Call or Put LTP button', async () => {
@@ -420,12 +429,12 @@ describe('Dedicated Option Chain (Binance & CoinDCX)', () => {
       })
     );
 
-    // Verify CoinDCX-style order panel submit button
+    // Verify Delta-style order panel submit button
     const submitOrderBtn = screen.getByTestId('opt-order-ticket-submit');
     expect(submitOrderBtn).toBeDefined();
   });
 
-  it('renders CoinDCX and Delta style multiple expiry tabs ribbon and switches expiry on tab click', async () => {
+  it('renders Delta-style multiple expiry tabs ribbon and switches expiry on tab click', async () => {
     act(() => {
       useAppStore.setState({ isOptionChainOpen: true, optionChainExpiry: '261127' });
     });
@@ -453,7 +462,7 @@ describe('Dedicated Option Chain (Binance & CoinDCX)', () => {
       useAppStore.setState({
         isOptionChainOpen: true,
         optionChainUnderlying: 'BTC',
-        optionChainProvider: 'COINDCX',
+        optionChainProvider: 'DELTA',
         optionChainExpiry: '261127',
       });
     });
@@ -489,12 +498,12 @@ describe('Dedicated Option Chain (Binance & CoinDCX)', () => {
     expect(screen.queryByTitle(/Daily time decay loss/i)).toBeNull();
   });
 
-  it('verifies CoinDCX-style Greeks dropdown selector allowing individual Greek column toggling', async () => {
+  it('verifies Delta-style Greeks dropdown selector allowing individual Greek column toggling', async () => {
     await act(async () => {
       useAppStore.setState({
         isOptionChainOpen: true,
         optionChainUnderlying: 'BTC',
-        optionChainProvider: 'COINDCX',
+        optionChainProvider: 'DELTA',
         optionChainExpiry: '261127',
       });
     });
@@ -536,12 +545,12 @@ describe('Dedicated Option Chain (Binance & CoinDCX)', () => {
     expect(screen.queryAllByTitle(/Daily time decay loss/i).length).toBeGreaterThan(0);
   });
 
-  it('verifies CoinDCX style [ Chain | OI Chart ] tab switcher, rendering SVG bar chart, PCR trend and Max Pain indicator', async () => {
+  it('verifies Delta-style [ Chain | OI Chart ] tab switcher, rendering SVG bar chart, PCR trend and Max Pain indicator', async () => {
     await act(async () => {
       useAppStore.setState({
         isOptionChainOpen: true,
         optionChainUnderlying: 'BTC',
-        optionChainProvider: 'COINDCX',
+        optionChainProvider: 'DELTA',
         optionChainExpiry: '261127',
       });
     });
@@ -1814,51 +1823,51 @@ describe('OI-04: OI Symbol Switch & Response Identity Remediation (DEF-OI-01, DE
 
   // 17. DEF-OI-03: Modal provider switch race protection
   it('DEF-OI-03: Provider switch updates option chain without race condition', async () => {
-    const binanceDeferred = createDeferred<OptionChainSnapshot>();
-    const coindcxDeferred = createDeferred<OptionChainSnapshot>();
+    const deribitDeferred = createDeferred<OptionChainSnapshot>();
+    const nseDeferred = createDeferred<OptionChainSnapshot>();
 
     vi.spyOn(backendClient, 'fetchOptionChain').mockImplementation(async (params: any) => {
-      if (params.provider === 'BINANCE') return binanceDeferred.promise;
-      if (params.provider === 'COINDCX') return coindcxDeferred.promise;
-      return mockOptionChainData;
+      if (params.provider === 'NSE') return nseDeferred.promise;
+      return deribitDeferred.promise;
     });
 
     act(() => {
       useAppStore.setState({
         isOptionChainOpen: true,
         optionChainUnderlying: 'BTC',
-        optionChainProvider: 'BINANCE',
+        optionChainProvider: 'DERIBIT',
       });
     });
 
     render(<OptionChainModal />);
 
-    // Switch provider to CoinDCX
-    const coindcxBtn = screen.getByRole('button', { name: 'CoinDCX' });
+    // Switch provider to NSE India
+    const nseBtn = screen.getByTestId('opt-provider-nse');
     await act(async () => {
-      fireEvent.click(coindcxBtn);
+      fireEvent.click(nseBtn);
     });
 
-    // CoinDCX resolves
+    // NSE resolves first
     await act(async () => {
-      coindcxDeferred.resolve({
+      nseDeferred.resolve({
         ...mockOptionChainData,
-        provider: 'COINDCX',
-        spotPrice: 94500,
+        underlying: 'NIFTY',
+        provider: 'NSE',
+        exchange: 'NSE',
+        spotPrice: 25650,
       });
     });
 
     await waitFor(() => {
-      expect(screen.getByText('$94,500.00')).toBeDefined();
+      expect(screen.getByText('₹25,650.00')).toBeDefined();
     });
 
-    // Binance resolves late
+    // Deribit resolves late -> must not overwrite newer NSE chain
     await act(async () => {
-      binanceDeferred.resolve(mockOptionChainData);
+      deribitDeferred.resolve(mockOptionChainData);
     });
 
-    // CoinDCX data stays
-    expect(screen.getByText('$94,500.00')).toBeDefined();
+    expect(screen.getByText('₹25,650.00')).toBeDefined();
   });
 
   // 18. DEF-OI-01: Modal clears data immediately upon tab switch
@@ -2015,7 +2024,7 @@ const mockSolOptionChain: OptionChainSnapshot = {
 
 const mockXautOptionChain: OptionChainSnapshot = {
   underlying: 'XAUT',
-  provider: 'COINDCX',
+  provider: 'DELTA',
   exchange: 'DELTA_INDIA',
   spotPrice: 3570.0,
   spotChange24hPct: 0.8,
@@ -2131,13 +2140,13 @@ describe('OI-05: Full Options Chain Coverage & Dynamic Discovery', () => {
             feedStatus: 'CONNECTED',
           },
           {
-            id: 'COINDCX:SPOT:XAUT',
+            id: 'DELTA:SPOT:XAUT',
             symbol: 'XAUT',
             displayName: 'Tether Gold',
             assetCategory: 'CRYPTO',
             baseCurrency: 'XAUT',
             quoteCurrency: 'USDT',
-            dataProvider: 'COINDCX',
+            dataProvider: 'DELTA',
             pipSize: 0.01,
             pricePrecision: 2,
             isActive: true,
@@ -2152,17 +2161,14 @@ describe('OI-05: Full Options Chain Coverage & Dynamic Discovery', () => {
 
   // 1. Dynamic underlying discovery
   it('discovers supported underlyings dynamically from backendClient', async () => {
-    const binanceData = await backendClient.fetchSupportedOptionsUnderlyings('BINANCE');
-    expect(binanceData.supportedUnderlyings).toContain('BTC');
-    expect(binanceData.supportedUnderlyings).toContain('ETH');
-    expect(binanceData.supportedUnderlyings).toContain('SOL');
-    expect(binanceData.supportedUnderlyings).toContain('XRP');
-    expect(binanceData.supportedUnderlyings).toContain('AVAX');
-
-    const coindcxData = await backendClient.fetchSupportedOptionsUnderlyings('COINDCX');
-    expect(coindcxData.supportedUnderlyings).toContain('BTC');
-    expect(coindcxData.supportedUnderlyings).toContain('ETH');
-    expect(coindcxData.supportedUnderlyings).toContain('XAUT');
+    const deribitData = await backendClient.fetchSupportedOptionsUnderlyings('DERIBIT');
+    expect(deribitData.supportedUnderlyings).toContain('BTC');
+    expect(deribitData.supportedUnderlyings).toContain('ETH');
+    expect(deribitData.supportedUnderlyings).toContain('SOL');
+    expect(deribitData.supportedUnderlyings).toContain('XRP');
+    expect(deribitData.supportedUnderlyings).toContain('AVAX');
+    expect(deribitData.allSupported).not.toHaveProperty('DELTA');
+    expect(deribitData.allSupported).not.toHaveProperty('DELTA_INDIA');
   });
 
   // 2. SOL options chain rendering
@@ -2209,15 +2215,15 @@ describe('OI-05: Full Options Chain Coverage & Dynamic Discovery', () => {
     });
   });
 
-  // 4. Gold options (XAUT) from Delta India / CoinDCX
-  it('renders genuine XAUT gold options chain from CoinDCX/Delta India with 0.001 multiplier', async () => {
+  // 4. Gold options (XAUT) from Delta India
+  it('renders genuine XAUT gold options chain from Delta India with 0.001 multiplier', async () => {
     vi.spyOn(backendClient, 'fetchOptionChain').mockResolvedValue(mockXautOptionChain);
 
     act(() => {
       useAppStore.setState({
         isOptionChainOpen: true,
         optionChainUnderlying: 'XAUT',
-        optionChainProvider: 'COINDCX',
+        optionChainProvider: 'DELTA',
       });
     });
 
@@ -2305,12 +2311,12 @@ describe('OI-05: Full Options Chain Coverage & Dynamic Discovery', () => {
     expect(screen.queryByTestId('chart-oi-support-level')).toBeNull();
   });
 
-  // 7. Dynamic tab buttons rendering for Binance vs CoinDCX
-  it('renders dynamic tabs for Binance (BTC, ETH, SOL, XRP, AVAX) and CoinDCX (BTC, ETH, XAUT)', async () => {
+  // 7. Dynamic tab buttons rendering for Deribit vs NSE (without removed Delta Exchange)
+  it('renders dynamic tabs for Deribit (BTC, ETH, SOL, XRP, AVAX) and NSE (NIFTY, BANKNIFTY)', async () => {
     act(() => {
       useAppStore.setState({
         isOptionChainOpen: true,
-        optionChainProvider: 'BINANCE',
+        optionChainProvider: 'DERIBIT',
       });
     });
 
@@ -2319,16 +2325,19 @@ describe('OI-05: Full Options Chain Coverage & Dynamic Discovery', () => {
     expect(screen.getByTestId('opt-und-sol')).toBeDefined();
     expect(screen.getByTestId('opt-und-xrp')).toBeDefined();
     expect(screen.getByTestId('opt-und-avax')).toBeDefined();
+    expect(screen.queryByTestId('opt-provider-delta')).toBeNull();
 
     act(() => {
       useAppStore.setState({
-        optionChainProvider: 'COINDCX',
+        optionChainProvider: 'NSE',
+        optionChainUnderlying: 'NIFTY',
       });
     });
 
     rerender(<OptionChainModal />);
 
-    expect(screen.getByTestId('opt-und-xaut')).toBeDefined();
+    expect(screen.getByTestId('opt-und-nifty')).toBeDefined();
+    expect(screen.getByTestId('opt-und-banknifty')).toBeDefined();
   });
 
   // 8. Cross-symbol data isolation during rapid switching BTC -> SOL -> ETH
@@ -3072,7 +3081,7 @@ describe('NSE India Options Chain', () => {
     });
   });
 
-  it('displays 1-lot share/unit sizes and total quantity across NSE, CoinDCX (Delta Exchange), and Deribit Crypto in the buy panel', async () => {
+  it('displays 1-lot share/unit sizes and total quantity across NSE, Delta Exchange, and Deribit Crypto in the buy panel', async () => {
     const placePaperOrderSpy = vi.spyOn(useAppStore.getState(), 'placePaperOrder');
 
     // 1. NSE RELIANCE -> 1 Lot = 500 Shares
@@ -3167,11 +3176,11 @@ describe('NSE India Options Chain', () => {
           dataProvenance: 'EXCHANGE_REAL',
         };
       }
-      if (prov === 'COINDCX' || prov === 'DELTA') {
+      if (prov === 'DELTA') {
         return {
           ...mockOptionChainData,
           underlying: und,
-          provider: 'COINDCX',
+          provider: 'DELTA',
           exchange: 'DELTA_INDIA',
           contractMultiplier: 1.0,
           strikes: [
@@ -3218,16 +3227,7 @@ describe('NSE India Options Chain', () => {
       })
     );
 
-    // 2. CoinDCX (Delta Exchange) BTC -> 1 Lot = 0.001 BTC
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('opt-provider-delta'));
-    });
-
-    await waitFor(() => {
-      expect(screen.getByTestId('opt-ticket-lot-size').textContent).toBe('1 Lot = 0.001 BTC');
-    });
-
-    // 3. Crypto Deribit BTC -> 1 Lot = 1 BTC
+    // 2. Crypto Deribit BTC -> 1 Lot = 1 BTC
     await act(async () => {
       fireEvent.click(screen.getByTestId('opt-provider-deribit'));
     });

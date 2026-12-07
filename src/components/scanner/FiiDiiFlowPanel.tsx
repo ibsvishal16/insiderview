@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, RefreshCw, TrendingDown, TrendingUp } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
@@ -103,6 +103,15 @@ function getSeriesForMode(mode: FiiDiiChartMode): SeriesConfig[] {
           getValue: (pt) => (pt.cash ? pt.cash.combinedNetCr : null),
         },
       ];
+    default:
+      return [
+        {
+          key: 'fiiFutIdxNet',
+          label: 'FII Idx Fut Net',
+          color: '#2962FF',
+          getValue: (pt) => (pt.fno ? pt.fno.fiiFutIdxNet : null),
+        },
+      ];
   }
 }
 
@@ -149,8 +158,18 @@ export const FiiDiiFlowPanel: React.FC = () => {
 
   const [data, setData] = useState<FiiDiiFlowResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [hiddenSeries, setHiddenSeries] = useState<Record<string, boolean>>({});
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const reqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const colors = useMemo(
     () => ({
@@ -167,15 +186,23 @@ export const FiiDiiFlowPanel: React.FC = () => {
   );
 
   const loadData = useCallback(async (targetDays: number, forceRefresh = false) => {
+    const reqId = ++reqIdRef.current;
     setIsLoading(true);
+    setFetchError(null);
     try {
       const resp = await backendClient.fetchFiiDiiFlow({
         days: targetDays,
         refresh: forceRefresh,
       });
+      if (!isMountedRef.current || reqId !== reqIdRef.current) return;
       setData(resp);
+    } catch (err) {
+      if (!isMountedRef.current || reqId !== reqIdRef.current) return;
+      setFetchError(err instanceof Error ? err.message : 'Unable to load FII/DII money flow.');
     } finally {
-      setIsLoading(false);
+      if (isMountedRef.current && reqId === reqIdRef.current) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
@@ -275,24 +302,29 @@ export const FiiDiiFlowPanel: React.FC = () => {
     return { W, H, padL, padR, padT, padB, plotW, plotH, toX, toY, yTicks, paths, refY };
   }, [chartPoints, visibleSeries, activeModeMeta]);
 
-  const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (chartPoints.length === 0) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (!rect.width) return;
-    const svgX = ((e.clientX - rect.left) / rect.width) * chartGeometry.W;
-    const relX = svgX - chartGeometry.padL;
-    if (relX < -10 || relX > chartGeometry.plotW + 10) {
-      setHoverIdx(null);
-      return;
-    }
-    if (chartPoints.length === 1) {
-      setHoverIdx(0);
-      return;
-    }
-    const clamped = Math.max(0, Math.min(1, relX / chartGeometry.plotW));
-    const idx = Math.round(clamped * (chartPoints.length - 1));
-    setHoverIdx(idx);
-  };
+  const reversedHistory = useMemo(() => [...(data?.history ?? [])].reverse(), [data?.history]);
+
+  const handleSvgMouseMove = useCallback(
+    (e: React.MouseEvent<SVGSVGElement>) => {
+      if (chartPoints.length === 0) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((e.clientX - rect.left) / rect.width) * chartGeometry.W;
+      const relX = svgX - chartGeometry.padL;
+      if (relX < -10 || relX > chartGeometry.plotW + 10) {
+        setHoverIdx((prev) => (prev === null ? prev : null));
+        return;
+      }
+      if (chartPoints.length === 1) {
+        setHoverIdx((prev) => (prev === 0 ? prev : 0));
+        return;
+      }
+      const clamped = Math.max(0, Math.min(1, relX / chartGeometry.plotW));
+      const idx = Math.round(clamped * (chartPoints.length - 1));
+      setHoverIdx((prev) => (prev === idx ? prev : idx));
+    },
+    [chartPoints.length, chartGeometry.W, chartGeometry.padL, chartGeometry.plotW],
+  );
 
   const latestCash = data?.latestCash ?? null;
   const summary = data?.summary;
@@ -415,7 +447,7 @@ export const FiiDiiFlowPanel: React.FC = () => {
             gap: 14,
           }}
         >
-        {data?.statusReason && (
+        {(fetchError || data?.statusReason) && (
           <div
             data-testid="fii-dii-status-banner"
             style={{
@@ -428,7 +460,7 @@ export const FiiDiiFlowPanel: React.FC = () => {
               fontWeight: 500,
             }}
           >
-            {data.statusReason}
+            {fetchError || data?.statusReason}
           </div>
         )}
 
@@ -595,7 +627,11 @@ export const FiiDiiFlowPanel: React.FC = () => {
                 gap: 6,
               }}
             >
-              <span>{summary ? `${summary.fiiIdxFutLongPct.toFixed(2)}%` : '--'}</span>
+              <span>
+                {summary && Number.isFinite(summary.fiiIdxFutLongPct)
+                  ? `${summary.fiiIdxFutLongPct.toFixed(2)}%`
+                  : '--'}
+              </span>
               {summary && summary.fiiIdxFutBias === 'BULLISH' && <TrendingUp size={15} />}
               {summary && summary.fiiIdxFutBias === 'BEARISH' && <TrendingDown size={15} />}
             </div>
@@ -775,8 +811,10 @@ export const FiiDiiFlowPanel: React.FC = () => {
 
                 {/* X-axis date labels */}
                 {chartPoints.map((pt, idx) => {
+                  const lastIdx = chartPoints.length - 1;
                   const step = Math.max(1, Math.ceil(chartPoints.length / 8));
-                  if (idx !== 0 && idx !== chartPoints.length - 1 && idx % step !== 0) {
+                  const isEdge = idx === 0 || idx === lastIdx;
+                  if (!isEdge && (idx % step !== 0 || lastIdx - idx < Math.max(1, Math.floor(step / 2)))) {
                     return null;
                   }
                   const x = chartGeometry.toX(idx);
@@ -785,7 +823,7 @@ export const FiiDiiFlowPanel: React.FC = () => {
                       key={pt.date}
                       x={x}
                       y={chartGeometry.H - 7}
-                      textAnchor="middle"
+                      textAnchor={idx === 0 ? 'start' : idx === lastIdx ? 'end' : 'middle'}
                       fontSize={10}
                       fill={colors.subText}
                     >
@@ -846,7 +884,7 @@ export const FiiDiiFlowPanel: React.FC = () => {
                 style={{
                   position: 'absolute',
                   top: 8,
-                  right: 14,
+                  ...(hoverIdx !== null && hoverIdx > chartPoints.length * 0.6 ? { left: 72 } : { right: 14 }),
                   padding: '8px 10px',
                   borderRadius: 7,
                   border: `1px solid ${colors.border}`,
@@ -974,7 +1012,7 @@ export const FiiDiiFlowPanel: React.FC = () => {
                           {formatContracts(row.futIdxNet)}
                         </td>
                         <td style={{ padding: '8px 8px', color: colors.text, fontWeight: 600 }}>
-                          {row.futIdxLongPct.toFixed(1)}%
+                          {Number.isFinite(row.futIdxLongPct) ? `${row.futIdxLongPct.toFixed(1)}%` : '--'}
                         </td>
                         <td
                           style={{
@@ -1054,7 +1092,7 @@ export const FiiDiiFlowPanel: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {[...(data?.history ?? [])].reverse().map((row) => (
+                  {reversedHistory.map((row) => (
                     <tr
                       key={row.date}
                       style={{
@@ -1100,7 +1138,9 @@ export const FiiDiiFlowPanel: React.FC = () => {
                         {row.cash ? formatCrore(row.cash.diiNetCr) : '--'}
                       </td>
                       <td style={{ padding: '7px 8px', color: colors.text }}>
-                        {row.fno ? `${row.fno.fiiFutIdxLongPct.toFixed(1)}%` : '--'}
+                        {row.fno && Number.isFinite(row.fno.fiiFutIdxLongPct)
+                          ? `${row.fno.fiiFutIdxLongPct.toFixed(1)}%`
+                          : '--'}
                       </td>
                       <td
                         style={{

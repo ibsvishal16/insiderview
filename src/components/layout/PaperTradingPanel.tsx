@@ -24,6 +24,12 @@ import {
   formatPaperTradeDateTime,
 } from '../../services/trading/OptionPricingEngine';
 import type { PaperOrderSide, PaperOrderType } from '../../types/market';
+import {
+  findBestTickerSnapshot,
+  isCandleMatchingChart,
+  resolveActiveInstrument,
+  resolveRealtimeExecutionPrices,
+} from '../../utils/live-price';
 
 interface PaperTradingPanelProps {
   isCollapsed?: boolean;
@@ -39,13 +45,30 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
   const selectedExchange = useAppStore((s) => s.selectedExchange);
   const instruments = useAppStore((s) => s.instruments);
   const candles = useAppStore((s) => s.candles);
-  const currentSnap = useAppStore(
-    (s) =>
-      s.tickerSnapshots[s.selectedInstrumentId || s.selectedSymbol] ||
-      s.tickerSnapshots[s.selectedSymbol] ||
-      s.tickerSnapshots[`OPTION:${s.selectedSymbol}`]
+  const activeInst = resolveActiveInstrument(
+    instruments,
+    selectedInstrumentId,
+    selectedSymbol,
+    selectedExchange,
   );
-  const activeInst = instruments.find((i) => i.id === selectedInstrumentId || i.symbol === selectedSymbol);
+  const currentSnap = useAppStore((s) =>
+    findBestTickerSnapshot(
+      s.tickerSnapshots,
+      s.selectedInstrumentId,
+      s.selectedSymbol,
+      activeInst?.id,
+    ),
+  );
+  const latestLiveCandle = useAppStore((s) =>
+    isCandleMatchingChart(
+      s.latestLiveCandle,
+      s.selectedInstrumentId,
+      s.selectedSymbol,
+      activeInst?.id,
+    )
+      ? s.latestLiveCandle
+      : null,
+  );
   const spec = getExchangeSpecification(activeInst, selectedSymbol);
   const isReplayActive = useAppStore((s) => s.isReplayActive);
   const replayCutIndex = useAppStore((s) => s.replayCutIndex);
@@ -68,7 +91,6 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
     if (selectedExchange && selectedExchange !== 'ALL') return selectedExchange;
     if (selectedInstrumentId?.toUpperCase().includes('BINANCE') || selectedSymbol.includes('-C') || selectedSymbol.includes('-P')) return 'BINANCE';
     if (selectedInstrumentId?.toUpperCase().includes('EXNESS')) return 'EXNESS_API';
-    if (selectedInstrumentId?.toUpperCase().includes('COINDCX')) return 'COINDCX';
     if (selectedInstrumentId?.toUpperCase().includes('FYERS')) return 'FYERS';
     return 'ALL';
   }, [exchangeFilter, selectedExchange, selectedInstrumentId, selectedSymbol]);
@@ -146,9 +168,17 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
   const [confirmReset, setConfirmReset] = useState(false);
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
 
-  // Derive Current Price
-  const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
-  const currentPrice = currentSnap?.lastPrice ?? lastCandle?.close ?? 50000;
+  // Derive Current Price (Replay preserves active replay bar; Live uses latest tick/quote)
+  const { basePrice: currentPrice } = resolveRealtimeExecutionPrices({
+    isReplayActive,
+    spec,
+    currentSnap,
+    candles,
+    latestLiveCandle,
+    selectedInstrumentId,
+    selectedSymbol,
+    resolvedInstrumentId: activeInst?.id,
+  });
 
   const isIndianActive =
     effectiveExchange === 'FYERS' ||
@@ -166,7 +196,8 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
     }).format(val);
   };
 
-  const formatPrice = (val: number) => {
+  const formatPrice = (val: number | undefined | null) => {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return '--';
     return val >= 1000 ? val.toFixed(2) : val >= 1 ? val.toFixed(4) : val.toFixed(6);
   };
 
@@ -427,7 +458,6 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
           { id: 'ALL', label: 'All' },
           { id: 'BINANCE', label: 'Binance' },
           { id: 'EXNESS_API', label: 'Exness' },
-          { id: 'COINDCX', label: 'CoinDCX' },
           { id: 'INDIAN', label: 'Indian (NSE/MCX)' },
         ].map((item) => {
           const isSel = exchangeFilter === item.id;
@@ -950,7 +980,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                         <div style={{ color: '#787b86', fontSize: '10px' }}>P&L</div>
                         <div style={{ color: isProfitable ? '#22c55e' : '#f23645', fontWeight: 600 }}>
                           {isProfitable ? '+' : ''}
-                          {formatCurrency(pos.unrealizedPnl, 2, pos.currency)} ({pos.unrealizedPnlPercent.toFixed(2)}%)
+                          {formatCurrency(Number.isFinite(pos.unrealizedPnl) ? pos.unrealizedPnl : 0, 2, pos.currency)} ({(Number.isFinite(pos.unrealizedPnlPercent) ? pos.unrealizedPnlPercent : 0).toFixed(2)}%)
                         </div>
                       </div>
                     </div>

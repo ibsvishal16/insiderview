@@ -16,13 +16,13 @@ import type { CanonicalCandle, Instrument } from '../types/market';
 
 const CATALOG: Instrument[] = [
   {
-    id: 'COINDCX:SPOT:BTCUSDT',
+    id: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerSymbol: 'BTCUSDT',
     providerPair: 'B-BTC_USDT',
@@ -45,7 +45,7 @@ function makeCandles(count = 40): CanonicalCandle[] {
     const high = Math.max(open, close) + 15;
     const low = Math.min(open, close) - 12;
     out.push({
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '15m',
       openTimeMs: baseMs + i * 12 * 3600_000,
@@ -55,7 +55,7 @@ function makeCandles(count = 40): CanonicalCandle[] {
       close,
       volume: 12.5 + i * 0.25,
       isComplete: true,
-      source: 'COINDCX_SPOT_REST',
+      source: 'BINANCE_SPOT_REST',
       ingestedAt: new Date(baseMs).toISOString(),
     });
     price = close;
@@ -121,7 +121,7 @@ function setupInsiderviewBridge() {
     },
     candles: {
       get: vi.fn().mockResolvedValue({
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         symbol: 'BTCUSDT',
         timeframe: '15m',
         count: TEST_CANDLES.length,
@@ -239,10 +239,14 @@ describe('Complete TradingView-Style Chart Settings (All 7 Sections)', () => {
     expect(useAppStore.getState().chartSettings.bullishColor).toBe('#00BCD4');
     expect(useAppStore.getState().chartSettings.bullishColorOpacity).toBe(0.75);
 
-    // Switch to Indicator enabled & test Status line indicator title / input / value toggles
+    // Add EMA indicator manually & test Status line indicator title / input / value toggles
     await act(async () => {
-      const ema = useAppStore.getState().indicators.find((i) => i.typeId === 'ema');
-      if (ema) useAppStore.getState().toggleIndicator(ema.id);
+      const existingEma = useAppStore.getState().indicators.find((i) => i.typeId === 'ema');
+      if (existingEma) {
+        if (!existingEma.enabled) useAppStore.getState().toggleIndicator(existingEma.id);
+      } else {
+        useAppStore.getState().addIndicator('ema');
+      }
     });
     expect(screen.getByTestId('chart-indicator-status-list')).toBeInTheDocument();
 

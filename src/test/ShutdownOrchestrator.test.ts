@@ -86,6 +86,7 @@ function createMockWindow(options: {
   };
   return {
     isDestroyed: vi.fn(() => options.isDestroyed ?? false),
+    hide: vi.fn(),
     destroy: vi.fn(),
     close: vi.fn(),
     webContents,
@@ -519,5 +520,36 @@ describe('ISTS-3.4: Shutdown Orchestrator & Electron-Sidecar Lifecycle', () => {
 
     await singleSupervisor.stop();
     expect(activePids).toBe(0);
+  });
+
+  it('26. Hides main window immediately after renderer flush before backend teardown completes', async () => {
+    const eventsOrder: string[] = [];
+    const mockWin = createMockWindow();
+    mockWin.hide = vi.fn(() => {
+      eventsOrder.push('hide');
+    });
+    mockWin.destroy = vi.fn(() => {
+      eventsOrder.push('destroy');
+    });
+    const slowSupervisor = {
+      stop: vi.fn(async () => {
+        eventsOrder.push('backend_stop_start');
+        await new Promise((r) => setTimeout(r, 80));
+        eventsOrder.push('backend_stop_end');
+      }),
+    };
+
+    const orchestrator = new ShutdownOrchestrator(
+      () => mockWin as any,
+      () => slowSupervisor as any,
+      { rendererFlushTimeoutMs: 50 },
+    );
+
+    await orchestrator.requestShutdown({ reason: 'WINDOW_CLOSE' });
+
+    expect(mockWin.hide).toHaveBeenCalledTimes(1);
+    expect(mockWin.destroy).toHaveBeenCalledTimes(1);
+    expect(eventsOrder).toEqual(['hide', 'backend_stop_start', 'backend_stop_end', 'destroy']);
+    expect(orchestrator.getState()).toBe('EXITED');
   });
 });

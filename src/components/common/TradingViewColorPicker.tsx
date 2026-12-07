@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { hexToRgba, isValidHexColor } from '../../chart-engine/chart-settings';
 
 const TV_COLOR_PALETTE: ReadonlyArray<string> = [
@@ -28,6 +29,7 @@ export const TradingViewColorPicker: React.FC<TradingViewColorPickerProps> = ({
   onApply,
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const [open, setOpen] = useState(false);
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -47,7 +49,12 @@ export const TradingViewColorPicker: React.FC<TradingViewColorPickerProps> = ({
   useEffect(() => {
     if (!open) return;
     const onDocDown = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        wrapRef.current &&
+        !wrapRef.current.contains(target) &&
+        (!popoverRef.current || !popoverRef.current.contains(target))
+      ) {
         setOpen(false);
       }
     };
@@ -104,13 +111,18 @@ export const TradingViewColorPicker: React.FC<TradingViewColorPickerProps> = ({
         <span className="tv-swatch-fill" style={{ backgroundColor: swatchFill }} />
       </button>
 
-      {open && (
-        <div
-          className="tv-color-popover"
-          data-testid={testId ? `${testId}-popover` : 'tv-color-popover'}
-          style={{ position: 'fixed', top: popoverPos.top, left: popoverPos.left }}
-          onClick={(e) => e.stopPropagation()}
-        >
+      {open &&
+        (() => {
+          const popoverEl = (
+            <div
+              ref={popoverRef}
+              className="tv-color-popover"
+              data-interactive-overlay="true"
+              data-testid={testId ? `${testId}-popover` : 'tv-color-popover'}
+              style={{ position: 'fixed', top: popoverPos.top, left: popoverPos.left, zIndex: 9999 }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+            >
           <div className="tv-color-palette">
             {TV_COLOR_PALETTE.map((hex) => (
               <button
@@ -167,7 +179,7 @@ export const TradingViewColorPicker: React.FC<TradingViewColorPickerProps> = ({
               <span>Opacity</span>
               <input
                 type="range"
-                min={0.1}
+                min={0.05}
                 max={1.0}
                 step={0.05}
                 value={draftOpacity}
@@ -200,7 +212,9 @@ export const TradingViewColorPicker: React.FC<TradingViewColorPickerProps> = ({
             </button>
           </div>
         </div>
-      )}
+          );
+          return typeof document !== 'undefined' ? createPortal(popoverEl, document.body) : popoverEl;
+        })()}
     </div>
   );
 };

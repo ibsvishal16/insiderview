@@ -13,7 +13,7 @@ import type { CanonicalCandle, RenkoLockedAnchor } from '../types/market';
 function makeCandles(
   count: number,
   startMs = 1700000000000,
-  instrumentId = 'COINDCX_FUTURES:BTCUSDT',
+  instrumentId = 'BINANCE:FUTURES:BTCUSDT',
   basePrice = 78169.5,
 ): CanonicalCandle[] {
   const out: CanonicalCandle[] = [];
@@ -119,7 +119,7 @@ describe('P0 Renko Stability Fix — Strict Regression Audit', () => {
     for (let t = 1; t <= 25; t++) {
       ctrl.updateCandle({
         symbol: 'BTCUSDT',
-        instrumentId: 'COINDCX_FUTURES:BTCUSDT',
+        instrumentId: 'BINANCE:FUTURES:BTCUSDT',
         timeframe: '15m',
         openTimeMs: formingOpenMs,
         open: baseClose,
@@ -164,8 +164,8 @@ describe('P0 Renko Stability Fix — Strict Regression Audit', () => {
   });
 
   it('isolates Spot vs Futures series identities and rebuilds cleanly on explicit ATR change', () => {
-    const futuresCandles = makeCandles(60, 1700000000000, 'COINDCX_FUTURES:BTCUSDT', 78100);
-    const spotCandles = makeCandles(60, 1700000000000, 'COINDCX_SPOT:BTCUSDT', 78250).map((c) => ({
+    const futuresCandles = makeCandles(60, 1700000000000, 'BINANCE:FUTURES:BTCUSDT', 78100);
+    const spotCandles = makeCandles(60, 1700000000000, 'BINANCE:SPOT:BTCUSDT', 78250).map((c) => ({
       ...c,
       high: c.high + 140,
       low: c.low - 120,
@@ -173,8 +173,8 @@ describe('P0 Renko Stability Fix — Strict Regression Audit', () => {
 
     const futKey = buildRenkoAtrLockKey(futuresCandles, 14, 1.0);
     const spotKey = buildRenkoAtrLockKey(spotCandles, 14, 1.0);
-    expect(futKey).toBe('COINDCX_FUTURES:BTCUSDT|15m|14|1');
-    expect(spotKey).toBe('COINDCX_SPOT:BTCUSDT|15m|14|1');
+    expect(futKey).toBe('BINANCE:FUTURES:BTCUSDT|15m|14|1');
+    expect(spotKey).toBe('BINANCE:SPOT:BTCUSDT|15m|14|1');
     expect(futKey).not.toBe(spotKey);
 
     const container = document.createElement('div');
@@ -230,7 +230,7 @@ describe('P0 Renko Stability Fix — Strict Regression Audit', () => {
         configuredBoxSize: 100,
         atrPeriod: 14,
         atrMultiplier: 1,
-        lockedAtrBoxes: { 'COINDCX_FUTURES:BTCUSDT|15m|14|1': 159.14 },
+        lockedAtrBoxes: { 'BINANCE:FUTURES:BTCUSDT|15m|14|1': 159.14 },
       }),
     ).toBe(159.14);
     expect(calculateRenkoBricks(candles, 159.14).resolvedAnchor?.anchorTimeMs).toBe(
@@ -239,7 +239,7 @@ describe('P0 Renko Stability Fix — Strict Regression Audit', () => {
   });
 
   it('keeps Fixed Renko viewport horizontally stable on live ticks and maps visible range to source candle indices', () => {
-    const candles = makeCandles(1200, 1700000000000, 'COINDCX_FUTURES:BTCUSDT', 75000);
+    const candles = makeCandles(1200, 1700000000000, 'BINANCE:FUTURES:BTCUSDT', 75000);
     const container = document.createElement('div');
     container.style.width = '1000px';
     container.style.height = '500px';

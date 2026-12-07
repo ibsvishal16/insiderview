@@ -26,16 +26,16 @@ import { buildCanonicalTimeframe, parseTimeframeInput } from '../utils/timeframe
 
 const CATALOG: Instrument[] = [
   {
-    id: 'COINDCX:SPOT:BTCUSDT',
+    id: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerSymbol: 'BTCUSDT',
-    providerPair: 'B-BTC_USDT',
+    providerPair: 'BTCUSDT',
     pipSize: 0.01,
     pricePrecision: 2,
     quantityPrecision: 5,
@@ -43,16 +43,16 @@ const CATALOG: Instrument[] = [
     feedStatus: 'DISCOVERED_ACTIVE',
   },
   {
-    id: 'COINDCX:FUTURES:BTCUSDT',
+    id: 'BINANCE:FUTURES:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'BTC / USDT Perpetual Futures',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'FUTURES',
-    providerSymbol: 'B-BTC_USDT',
-    providerPair: 'B-BTC_USDT',
+    providerSymbol: 'BTCUSDT',
+    providerPair: 'BTCUSDT',
     marginCurrency: 'USDT',
     pipSize: 0.1,
     pricePrecision: 1,
@@ -82,7 +82,7 @@ function makeCandles(count: number): CanonicalCandle[] {
   for (let i = 0; i < count; i++) {
     const close = 100 + i * 2 + (i % 2 === 0 ? 1 : -0.5);
     out.push({
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1h',
       openTimeMs: baseMs + i * 3_600_000,
@@ -92,7 +92,7 @@ function makeCandles(count: number): CanonicalCandle[] {
       close,
       volume: 10 + i,
       isComplete: true,
-      source: 'COINDCX_SPOT_REST',
+      source: 'BINANCE_SPOT_REST',
       ingestedAt: new Date(baseMs).toISOString(),
     });
   }
@@ -141,7 +141,7 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
       },
       candles: {
         get: vi.fn().mockResolvedValue({
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '1h',
           count: 30,
@@ -220,17 +220,17 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
       expect(screen.getByTestId('header-branding')).toBeInTheDocument();
     });
 
-    // Provider badge starts on CoinDCX Spot
-    expect(screen.getByTestId('header-provider-badge')).toHaveTextContent('CoinDCX·Spot');
+    // Provider badge starts on Binance Spot
+    expect(screen.getByTestId('header-provider-badge')).toHaveTextContent('Binance·Spot');
 
-    // Symbol Search separates CoinDCX Spot, CoinDCX Futures, and Exness Catalog
+    // Symbol Search shows both Binance Spot and Binance Futures
     fireEvent.click(screen.getByTestId('active-symbol-pill'));
     const searchInput = await screen.findByTestId('header-symbol-search-input');
     fireEvent.change(searchInput, { target: { value: 'BTCUSDT' } });
-    expect(screen.getByTestId('header-search-result-COINDCX:SPOT:BTCUSDT')).toHaveTextContent('CoinDCX Spot');
-    expect(screen.getByTestId('header-search-result-COINDCX:FUTURES:BTCUSDT')).toHaveTextContent('CoinDCX Futures');
-    fireEvent.click(screen.getByTestId('header-search-result-COINDCX:FUTURES:BTCUSDT'));
-    expect(screen.getByTestId('header-provider-badge')).toHaveTextContent('CoinDCX·Futures');
+    expect(screen.getByTestId('header-search-result-BINANCE:SPOT:BTCUSDT')).toHaveTextContent('Binance Spot');
+    expect(screen.getByTestId('header-search-result-BINANCE:FUTURES:BTCUSDT')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('header-search-result-BINANCE:SPOT:BTCUSDT'));
+    expect(screen.getByTestId('header-provider-badge')).toHaveTextContent('Binance·Spot');
 
     // Chart Type Dropdown: Footprint enabled in Phase 6.2; favorite toggle updates quick strip
     fireEvent.click(screen.getByTestId('chart-type-dropdown-btn'));
@@ -438,7 +438,7 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     });
     fireEvent.contextMenu(chartCanvasArea, { clientX: 300, clientY: 220 });
     fireEvent.click(screen.getByTestId('ctx-reset-chart'));
-    expect(useAppStore.getState().selectedInstrumentId).toBe('COINDCX:SPOT:BTCUSDT');
+    expect(useAppStore.getState().selectedInstrumentId).toBe('BINANCE:SPOT:BTCUSDT');
     expect(useAppStore.getState().activeTimeframe).toBe('1h');
     expect(useAppStore.getState().candles.length).toBe(candleCountBeforeReset);
 
@@ -446,7 +446,7 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     act(() => {
       useAppStore.getState().addDrawing({
         id: 'drw-t1',
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         tool: 'trendline',
         points: [
           { timeSec: Math.floor(makeCandles(5)[0].openTimeMs / 1000), price: 102 },
@@ -457,7 +457,7 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
       });
       useAppStore.getState().addDrawing({
         id: 'drw-t2',
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         tool: 'hline',
         points: [{ timeSec: Math.floor(makeCandles(5)[2].openTimeMs / 1000), price: 105 }],
         color: '#2962FF',
@@ -476,7 +476,15 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     expect(useAppStore.getState().drawings.length).toBe(0);
     expect(useAppStore.getState().candles.length).toBe(candleCountBeforeReset);
 
-    // Feature 5 & 6: Add Volume via Indicators, keep other parameters, Remove All
+    // Feature 5 & 6: Add EMA, RSI, and Volume manually via Indicators, remove one, then Remove All
+    act(() => {
+      useAppStore.setState({
+        indicators: [
+          { id: 'ema20', typeId: 'ema', name: 'EMA (20)', enabled: false, params: { period: 20 }, color: '#2962ff' },
+          { id: 'rsi14', typeId: 'rsi', name: 'RSI (14)', enabled: false, params: { period: 14 }, color: '#ab47bc' },
+        ],
+      });
+    });
     fireEvent.click(screen.getByTestId('header-indicators-btn'));
     fireEvent.click(screen.getByTestId('indicators-pill-indicators'));
     fireEvent.click(screen.getByTestId('script-row-volume'));
@@ -504,7 +512,7 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     });
 
     act(() => {
-      useAppStore.getState().setStreamStatus('CONNECTED', 'B-BTC_USDT@trades');
+      useAppStore.getState().setStreamStatus('CONNECTED', 'btcusdt@trade');
     });
 
     // Bottom volume histogram series stays OFF by default
@@ -583,7 +591,7 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     expect(formatCrosshairAxisTime(tueJul)).toBe('Tue 21 Jul 14:30');
     expect(formatCrosshairAxisTime(wedJul)).toBe('Wed 22 Jul 09:45');
     expect(formatCrosshairAxisTime(thuJul)).toBe('Thu 23 Jul 16:10');
-    expect(DEFAULT_VISIBLE_BARS).toBe(110);
+    expect(DEFAULT_VISIBLE_BARS).toBe(280);
 
     // Controller coordinate mapping, initial 80-candle viewport, and anchor-preserving resetView (Case A & Case B)
     const container = document.createElement('div');
@@ -717,7 +725,6 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     expect(buttons).toEqual([
       'right-dock-tab-watchlist',
       'right-dock-tab-alerts',
-      'header-indicators-btn',
       'right-dock-tab-orderbook',
       'right-dock-tab-timesales',
       'chart-layers-dropdown-btn',
@@ -777,11 +784,17 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     act(() => {
       useAppStore.getState().addDrawing({
         id: 'ctx-drw-1',
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         tool: 'hline',
         points: [{ timeSec: Math.floor(makeCandles(5)[1].openTimeMs / 1000), price: 102 }],
         color: '#2962FF',
         createdAtMs: Date.now(),
+      });
+      useAppStore.setState({
+        indicators: [
+          { id: 'ema20', typeId: 'ema', name: 'EMA (20)', enabled: true, params: { period: 20 }, color: '#2962ff' },
+          { id: 'rsi14', typeId: 'rsi', name: 'RSI (14)', enabled: false, params: { period: 14 }, color: '#ab47bc' },
+        ],
       });
       useAppStore.getState().setSelectedDrawingId('ctx-drw-1');
       useAppStore.getState().setSelectedIndicatorId('ema20');

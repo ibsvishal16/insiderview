@@ -49,7 +49,12 @@ export const ExnessSettingsModal: React.FC = () => {
       setTestResult(null);
       return;
     }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
     loadConfig();
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen]);
 
   const loadConfig = async () => {
@@ -60,14 +65,19 @@ export const ExnessSettingsModal: React.FC = () => {
         setConfigView(cfg);
         setEnvironment(cfg.environment || 'real');
         setAccountId(cfg.accountId || '');
-        setApiKey(cfg.maskedApiKey || '');
-        setApiSecret(cfg.maskedApiSecret || '');
+        // Never pre-fill masked asterisks into editable secret inputs — show clean placeholder instead
+        setApiKey('');
+        setApiSecret('');
         setRestBaseUrl(cfg.restBaseUrl || '');
         setWsUrl(cfg.wsUrl || '');
         setSymbolSuffix(cfg.symbolSuffix || '');
       }
     } catch (err) {
-      console.error('Failed to load Exness config:', err);
+      setTestResult({
+        success: false,
+        state: 'ERROR',
+        message: err instanceof Error ? err.message : 'Failed to load Exness configuration.',
+      });
     } finally {
       setIsLoading(false);
     }
@@ -82,10 +92,10 @@ export const ExnessSettingsModal: React.FC = () => {
       const payload: Partial<ExnessConfigPayload> = {
         environment,
         accountId: accountId.trim(),
-        apiKey: apiKey.trim(),
-        apiSecret: apiSecret.trim(),
-        restBaseUrl: restBaseUrl.trim() || undefined,
-        wsUrl: wsUrl.trim() || undefined,
+        apiKey: apiKey.trim() || undefined,
+        apiSecret: apiSecret.trim() || undefined,
+        restBaseUrl: restBaseUrl.trim(),
+        wsUrl: wsUrl.trim(),
         symbolSuffix: symbolSuffix.trim(),
       };
       const res = await backendClient.testExnessConnection(payload);
@@ -115,10 +125,10 @@ export const ExnessSettingsModal: React.FC = () => {
       const payload: Partial<ExnessConfigPayload> = {
         environment,
         accountId: accountId.trim(),
-        apiKey: apiKey.trim(),
-        apiSecret: apiSecret.trim(),
-        restBaseUrl: restBaseUrl.trim() || undefined,
-        wsUrl: wsUrl.trim() || undefined,
+        apiKey: apiKey.trim() || undefined,
+        apiSecret: apiSecret.trim() || undefined,
+        restBaseUrl: restBaseUrl.trim(),
+        wsUrl: wsUrl.trim(),
         symbolSuffix: symbolSuffix.trim(),
         enabled: true,
       };
@@ -172,8 +182,12 @@ export const ExnessSettingsModal: React.FC = () => {
       const cleared = await backendClient.disconnectExness();
       if (cleared) {
         setConfigView(cleared);
+        setAccountId('');
         setApiKey('');
         setApiSecret('');
+        setRestBaseUrl('');
+        setWsUrl('');
+        setSymbolSuffix('');
         setTestResult({
           success: false,
           state: 'DISCONNECTED',
@@ -181,7 +195,11 @@ export const ExnessSettingsModal: React.FC = () => {
         });
       }
     } catch (err) {
-      console.error('Failed to disconnect Exness:', err);
+      setTestResult({
+        success: false,
+        state: 'ERROR',
+        message: err instanceof Error ? err.message : 'Failed to disconnect Exness.',
+      });
     } finally {
       setIsSaving(false);
     }
@@ -353,7 +371,11 @@ export const ExnessSettingsModal: React.FC = () => {
                       type={showApiKey ? 'text' : 'password'}
                       value={apiKey}
                       onChange={(e) => setApiKey(e.target.value)}
-                      placeholder="Exness API Key"
+                      placeholder={
+                        configView?.hasApiKey
+                          ? `Saved (${configView.maskedApiKey || '****'}) — leave blank to keep`
+                          : 'Exness API Key'
+                      }
                       className="tv-setting-input"
                       style={{ width: '100%', height: 32, fontSize: 12, paddingRight: 32 }}
                     />
@@ -386,7 +408,11 @@ export const ExnessSettingsModal: React.FC = () => {
                       type={showApiSecret ? 'text' : 'password'}
                       value={apiSecret}
                       onChange={(e) => setApiSecret(e.target.value)}
-                      placeholder="Exness API Secret Key"
+                      placeholder={
+                        configView?.hasApiSecret
+                          ? `Saved (${configView.maskedApiSecret || '****'}) — leave blank to keep`
+                          : 'Exness API Secret Key'
+                      }
                       className="tv-setting-input"
                       style={{ width: '100%', height: 32, fontSize: 12, paddingRight: 32 }}
                     />
@@ -413,45 +439,25 @@ export const ExnessSettingsModal: React.FC = () => {
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                     <label style={{ fontSize: 11, fontWeight: 600, color: '#787b86' }}>
-                      REST API Base URL
+                      Custom REST Gateway URL <span style={{ color: '#5d606b' }}>(Optional)</span>
                     </label>
-                    <span style={{ fontSize: 10, color: '#2962ff', fontWeight: 600 }}>
-                      Auto-Discovered
+                    <span style={{ fontSize: 10, color: '#10B981', fontWeight: 600 }}>
+                      HTTP REST
                     </span>
                   </div>
                   <input
                     type="text"
                     value={restBaseUrl}
-                    readOnly
-                    placeholder="Auto-resolved via Key Management Gateway (/v1/trading/access-point)"
+                    onChange={(e) => {
+                      setRestBaseUrl(e.target.value);
+                      setTestResult(null);
+                    }}
+                    placeholder="Optional bridge URL (e.g. https://your-exness-bridge.example.com)"
                     className="tv-setting-input"
-                    style={{ width: '100%', height: 32, fontSize: 11.5, background: '#191d26', color: '#9db2c8', cursor: 'default' }}
+                    style={{ width: '100%', height: 32, fontSize: 11.5 }}
                   />
                   <div style={{ fontSize: 10, color: '#5d606b', marginTop: 3 }}>
-                    Signed Gateway discovery se dynamically resolve hota hai (e.g. https://api.exness.com)
-                  </div>
-                </div>
-
-                {/* WebSocket URL - Auto-Discovered & Read-Only */}
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                    <label style={{ fontSize: 11, fontWeight: 600, color: '#787b86' }}>
-                      WebSocket Stream URL
-                    </label>
-                    <span style={{ fontSize: 10, color: '#2962ff', fontWeight: 600 }}>
-                      Auto-Discovered
-                    </span>
-                  </div>
-                  <input
-                    type="text"
-                    value={wsUrl}
-                    readOnly
-                    placeholder="Auto-derived: wss://{access_point}/v1/server-events/accounts/{account_id}/ws/ticks"
-                    className="tv-setting-input"
-                    style={{ width: '100%', height: 32, fontSize: 11.5, background: '#191d26', color: '#9db2c8', cursor: 'default' }}
-                  />
-                  <div style={{ fontSize: 10, color: '#5d606b', marginTop: 3 }}>
-                    Ed25519-signed live ticks stream path: /v1/server-events/accounts/{accountId || '{id}'}/ws/ticks
+                    Leave blank to use Insiderview&apos;s built-in live Forex/Metals/Energy HTTP REST feed for all 31 scripts.
                   </div>
                 </div>
 

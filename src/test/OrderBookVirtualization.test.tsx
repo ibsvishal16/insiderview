@@ -195,7 +195,7 @@ describe('OrderBook Virtualized Windowing Tests (OPT-02)', () => {
         asks.push({ price: ap, quantity: 1.5, total: cumAsk });
       }
       return {
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         symbol: 'BTCUSDT',
         status: 'SYNCHRONIZED',
         depth: 50,
@@ -222,7 +222,7 @@ describe('OrderBook Virtualized Windowing Tests (OPT-02)', () => {
 
       act(() => {
         useAppStore.setState({
-          selectedInstrumentId: 'COINDCX:SPOT:BTCUSDT',
+          selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
           rightDockTab: 'orderbook',
           isOrderBookEnabled: true,
           workspaceLayout: {

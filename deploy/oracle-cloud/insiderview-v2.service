@@ -1,0 +1,32 @@
+[Unit]
+Description=Insiderview platform_v2 FastAPI + WebSocket Market Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=insiderview
+Group=insiderview
+WorkingDirectory=/opt/insiderview
+EnvironmentFile=-/etc/insiderview/insiderview.env
+Environment=PYTHONPATH=/opt/insiderview/platform_v2
+Environment=PYTHONUNBUFFERED=1
+Environment=PLATFORM_V2_DB_PATH=/var/lib/insiderview/platform_v2.db
+ExecStart=/opt/insiderview/venv/bin/python -m platform_v2.server --host 127.0.0.1 --port 8000 --db-path /var/lib/insiderview/platform_v2.db
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+MemoryMax=2G
+MemoryHigh=1536M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/insiderview /var/log/insiderview
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=insiderview-v2
+
+[Install]
+WantedBy=multi-user.target

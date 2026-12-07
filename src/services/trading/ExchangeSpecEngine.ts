@@ -4,20 +4,20 @@
  * - INDIAN_MARKET (NSE / BSE / MCX via Fyers) in ₹ INR
  * - EXNESS (Forex & Metals CFDs) with Standard/Mini/Micro Lots & Raw Commissions in $ USD
  * - BINANCE_SPOT (Base crypto units, 0.1% maker/taker fee, $5 min notional)
- * - BINANCE_OPTIONS / DERIBIT / COINDCX_OPTIONS (Contract units, Strike, Expiry, Black-Scholes Greeks)
- * - COINDCX (INR & USDT spot and futures tiers)
+ * - DERIBIT_OPTIONS / CRYPTO_OPTIONS (Contract units, Strike, Expiry, Black-Scholes Greeks)
+ * - DERIBIT_FUTURES (Deribit perpetual & dated Futures / historical contract compatibility)
  */
 
-import { Instrument } from '../../types/market';
+import { Instrument, LiveBrokerId, PaperBrokerProfile } from '../../types/market';
 
 export type ExchangeType =
   | 'INDIAN_MARKET'
   | 'EXNESS'
-  | 'BINANCE_SPOT'
-  | 'BINANCE_FUTURES'
-  | 'BINANCE_OPTIONS'
-  | 'COINDCX'
+  | 'COINDCX_SPOT'
   | 'COINDCX_FUTURES'
+  | 'BINANCE_SPOT'
+  | 'DERIBIT_FUTURES'
+  | 'BINANCE_OPTIONS'
   | 'GENERIC';
 
 export interface ExchangeSpecification {
@@ -68,15 +68,14 @@ export const INDIAN_FO_EQUITY_LOT_SIZES: Record<string, number> = {
 export interface OptionLotMeta {
   lotSize: number;
   unitLabel: string;
-  venueLabel: 'NSE' | 'COINDCX' | 'DERIBIT' | 'BINANCE';
+  venueLabel: 'NSE' | 'DERIBIT';
   minStep: number;
   defaultLots: number;
   isIntegerLots: boolean;
 }
 
 /**
- * Resolves the authoritative 1-Lot / 1-Contract share or unit size across NSE, Crypto (Deribit/Binance),
- * and CoinDCX (Delta Exchange India) options.
+ * Resolves the authoritative 1-Lot / 1-Contract share or unit size across NSE and Deribit Crypto options.
  */
 export function resolveOptionLotMeta(params: {
   underlying?: string;
@@ -116,37 +115,6 @@ export function resolveOptionLotMeta(params: {
     };
   }
 
-  const isCoinDcx =
-    prov === 'COINDCX' ||
-    prov === 'DELTA' ||
-    prov === 'DELTA_INDIA' ||
-    contractSym.startsWith('C-') ||
-    contractSym.startsWith('P-');
-
-  if (isCoinDcx) {
-    let lotSize = 1;
-    if (cleanUnd === 'BTC' || cleanUnd === 'XAUT') {
-      lotSize = 0.001;
-    } else if (cleanUnd === 'ETH') {
-      lotSize = 0.01;
-    } else if (
-      typeof params.backendMultiplier === 'number' &&
-      Number.isFinite(params.backendMultiplier) &&
-      params.backendMultiplier > 0
-    ) {
-      lotSize = params.backendMultiplier;
-    }
-    return {
-      lotSize,
-      unitLabel: cleanUnd || 'Units',
-      venueLabel: 'COINDCX',
-      minStep: 1,
-      defaultLots: 1,
-      isIntegerLots: true,
-    };
-  }
-
-  const venueLabel: 'DERIBIT' | 'BINANCE' = prov === 'BINANCE' || prov === 'BINANCE_OPTIONS' ? 'BINANCE' : 'DERIBIT';
   let lotSize = 1;
   if (cleanUnd === 'ETH') {
     lotSize = 0.1;
@@ -160,7 +128,7 @@ export function resolveOptionLotMeta(params: {
   return {
     lotSize,
     unitLabel: cleanUnd || 'Contracts',
-    venueLabel,
+    venueLabel: 'DERIBIT',
     minStep: 0.1,
     defaultLots: 1,
     isIntegerLots: false,
@@ -189,22 +157,20 @@ export function getExchangeSpecification(
   const rawSym = (symbol || instrument?.symbol || '').toUpperCase();
   const rawId = (instrument?.id || '').toUpperCase();
   const sym = rawSym;
-  const cleanSym = rawSym.replace(/^(?:BINANCE:|COINDCX:|EXNESS_API:|EXNESS:|DERIBIT:|DELTA:|DELTA_INDIA:|FYERS:|NSE:|BSE:|MCX:)(?:SPOT:|FUTURES:|OPTIONS:|FOREX:|INDEX:|STOCK:)?/i, '');
+  const cleanSym = rawSym.replace(/^(?:BINANCE_SPOT:|BINANCE_FUTURES:|BINANCE:|COINDCX_SPOT:|COINDCX_FUTURES:|COINDCX:|EXNESS_API:|EXNESS:|DERIBIT:|FYERS:|NSE:|BSE:|MCX:)(?:SPOT:|FUTURES:|OPTIONS:|FOREX:|INDEX:|STOCK:)?/i, '');
   const provider = (instrument?.dataProvider || '').toUpperCase();
   const category = (instrument?.assetCategory || '').toUpperCase();
   const productType = (instrument?.productType || '').toUpperCase();
 
   // 1. Indian Markets (Fyers, NSE, BSE, MCX)
   const isExplicitNonIndian =
-    provider === 'BINANCE' ||
-    provider === 'COINDCX' ||
+    provider.startsWith('BINANCE') ||
+    provider.startsWith('COINDCX') ||
     provider === 'EXNESS' ||
     provider === 'EXNESS_API' ||
     provider === 'DERIBIT' ||
-    provider === 'DELTA' ||
-    provider === 'DELTA_INDIA' ||
-    /^(?:BINANCE|COINDCX|EXNESS|EXNESS_API|DERIBIT|DELTA|DELTA_INDIA):/.test(rawSym) ||
-    /^(?:BINANCE|COINDCX|EXNESS|EXNESS_API|DERIBIT|DELTA|DELTA_INDIA):/.test(rawId);
+    /^(?:BINANCE|BINANCE_SPOT|BINANCE_FUTURES|COINDCX|COINDCX_SPOT|COINDCX_FUTURES|EXNESS|EXNESS_API|DERIBIT):/.test(rawSym) ||
+    /^(?:BINANCE|BINANCE_SPOT|BINANCE_FUTURES|COINDCX|COINDCX_SPOT|COINDCX_FUTURES|EXNESS|EXNESS_API|DERIBIT):/.test(rawId);
 
   const isIndian =
     !isExplicitNonIndian &&
@@ -290,7 +256,7 @@ export function getExchangeSpecification(
     };
   }
 
-  // 2. Crypto Options (Binance Options, Deribit, CoinDCX / Delta India Options)
+  // 2. Crypto Options (Deribit)
   const isOption =
     category === 'OPTIONS' ||
     category === 'CRYPTO_OPTIONS' ||
@@ -307,22 +273,8 @@ export function getExchangeSpecification(
     cleanSym.includes('_P_');
 
   if (isOption) {
-    const isDeltaOrCoinDcxOpt =
-      provider === 'COINDCX' ||
-      provider === 'DELTA' ||
-      provider === 'DELTA_INDIA' ||
-      rawId.startsWith('COINDCX:') ||
-      rawSym.startsWith('COINDCX:') ||
-      cleanSym.startsWith('C-') ||
-      cleanSym.startsWith('P-');
     let optionMult = 1.0;
-    if (cleanSym.includes('XAUT')) {
-      optionMult = 0.001; // Delta India / CoinDCX Gold options (0.001 XAUT per contract)
-    } else if (isDeltaOrCoinDcxOpt && cleanSym.includes('BTC')) {
-      optionMult = 0.001; // Delta India BTC contract size = 0.001 BTC
-    } else if (isDeltaOrCoinDcxOpt && cleanSym.includes('ETH')) {
-      optionMult = 0.01; // Delta India ETH contract size = 0.01 ETH
-    } else if (cleanSym.includes('ETH')) {
+    if (cleanSym.includes('ETH')) {
       optionMult = 0.1;
     }
 
@@ -332,7 +284,7 @@ export function getExchangeSpecification(
       currencySymbol: '$',
       unitLabel: 'Contracts',
       defaultQty: 1,
-      minStep: isDeltaOrCoinDcxOpt ? 1 : 0.1,
+      minStep: 0.1,
       contractMultiplier: optionMult,
       typicalSpreadPips: 1.0,
       pipSize: 0.1,
@@ -340,8 +292,8 @@ export function getExchangeSpecification(
       makerFeeRate: 0.0002, // 0.02% underlying index fee
       takerFeeRate: 0.0003, // 0.03% underlying index fee (capped at 10% of premium)
       fixedFeePerOrder: 0,
-      regulatoryTaxRate: isDeltaOrCoinDcxOpt ? 0.18 : 0, // 18% GST on trading fee for CoinDCX/Delta India
-      lotPresets: isDeltaOrCoinDcxOpt ? [1, 5, 10, 25, 50] : [1, 2, 5, 10, 25],
+      regulatoryTaxRate: 0,
+      lotPresets: [1, 2, 5, 10, 25],
     };
   }
 
@@ -407,101 +359,99 @@ export function getExchangeSpecification(
     };
   }
 
-  // 4. CoinDCX (Spot INR/USDT & Crypto Futures)
-  const isCoinDCX =
-    provider === 'COINDCX' ||
-    rawId.startsWith('COINDCX:') ||
-    cleanSym.endsWith('INR') ||
-    cleanSym.startsWith('B-');
-  if (isCoinDCX) {
-    const isCoinDcxFutures =
-      productType === 'FUTURES' ||
-      category === 'FUTURES' ||
-      rawId.includes(':FUTURES:') ||
-      rawSym.includes(':FUTURES:') ||
-      cleanSym.startsWith('B-');
-
-    if (isCoinDcxFutures) {
-      const baseFutAsset = cleanSym.replace(/^B-/, '').replace(/_?(USDT|USD|INR)$/i, '') || 'BTC';
-      return {
-        exchangeType: 'COINDCX_FUTURES',
-        currency: 'USD',
-        currencySymbol: '$',
-        unitLabel: baseFutAsset,
-        defaultQty: 0.1,
-        minStep: 0.001,
-        contractMultiplier: 1,
-        typicalSpreadPips: 0.05,
-        pipSize: 0.01,
-        minNotional: 5.0,
-        makerFeeRate: 0.0002, // 0.02% maker
-        takerFeeRate: 0.0005, // 0.05% taker (settled in USDT, no 1% VDA TDS)
-        fixedFeePerOrder: 0,
-        regulatoryTaxRate: 0.18, // 18% GST applied on trading fee
-        lotPresets: [0.001, 0.01, 0.05, 0.1, 0.5, 1.0],
-      };
-    }
-
-    const isINR = cleanSym.endsWith('INR') || (instrument?.quoteCurrency || '').toUpperCase() === 'INR';
-    return {
-      exchangeType: 'COINDCX',
-      currency: isINR ? 'INR' : 'USD',
-      currencySymbol: isINR ? '₹' : '$',
-      unitLabel: cleanSym.replace(/(USDT|INR)$/, '') || 'Units',
-      defaultQty: 0.1,
-      minStep: 0.0001,
-      contractMultiplier: 1,
-      typicalSpreadPips: 0.05,
-      pipSize: 0.01,
-      minNotional: isINR ? 100 : 5.0,
-      makerFeeRate: isINR ? 0.002 : 0.001, // 0.20% INR / 0.10% USDT
-      takerFeeRate: isINR ? 0.005 : 0.002, // 0.50% INR / 0.20% USDT
-      fixedFeePerOrder: 0,
-      regulatoryTaxRate: isINR ? 0.01 : 0, // 1% Indian VDA TDS on SELL leg for INR spot + 18% GST on fee
-      lotPresets: [0.001, 0.01, 0.05, 0.1, 0.5, 1.0],
-    };
-  }
-
-  // 5. Binance Futures (USD-M Perpetual / Delivery)
-  const isBinanceFutures =
+  // 4. Crypto Futures (Deribit, Binance Futures, CoinDCX Futures)
+  const isCryptoFutures =
+    (provider === 'DERIBIT' && (productType === 'FUTURES' || cleanSym.includes('PERPETUAL'))) ||
     productType === 'FUTURES' ||
     category === 'FUTURES' ||
     rawId.includes(':FUTURES:') ||
+    rawId.includes('_FUTURES:') ||
     rawSym.includes(':FUTURES:') ||
+    cleanSym.includes('PERPETUAL') ||
     cleanSym.includes('PERP');
-  const baseAsset = cleanSym.replace(/(USDT|BUSD|USDC|BTC|FDUSD|_PERP)$/, '') || 'BTC';
-  if (isBinanceFutures) {
+  const isCoinDcxVenue =
+    provider.startsWith('COINDCX') ||
+    rawId.startsWith('COINDCX:') ||
+    rawId.startsWith('COINDCX_') ||
+    rawSym.startsWith('COINDCX:') ||
+    rawSym.startsWith('COINDCX_');
+  const isInrQuotedCrypto =
+    isCoinDcxVenue &&
+    (instrument?.quoteCurrency?.toUpperCase() === 'INR' || cleanSym.endsWith('INR'));
+  const baseAsset = cleanSym.replace(/(-PERPETUAL|USDT|BUSD|USDC|INR|BTC|FDUSD|_PERP)$/, '') || 'BTC';
+
+  if (isCoinDcxVenue && isCryptoFutures) {
     return {
-      exchangeType: 'BINANCE_FUTURES',
-      currency: 'USD',
-      currencySymbol: '$',
+      exchangeType: 'COINDCX_FUTURES',
+      currency: isInrQuotedCrypto ? 'INR' : 'USD',
+      currencySymbol: isInrQuotedCrypto ? '₹' : '$',
       unitLabel: baseAsset,
       defaultQty: 0.1,
       minStep: 0.001,
       contractMultiplier: 1,
-      typicalSpreadPips: 0.01,
-      pipSize: 0.01,
-      minNotional: 5.0,
-      makerFeeRate: 0.0002, // 0.02% USD-M maker
-      takerFeeRate: 0.0005, // 0.05% USD-M taker
+      typicalSpreadPips: isInrQuotedCrypto ? 1 : 0.01,
+      pipSize: instrument?.pipSize && instrument.pipSize > 0 ? instrument.pipSize : isInrQuotedCrypto ? 1 : 0.01,
+      minNotional: isInrQuotedCrypto ? 100.0 : 5.0,
+      makerFeeRate: 0.0002, // CoinDCX Futures 0.02% maker
+      takerFeeRate: 0.0005, // CoinDCX Futures 0.05% taker (+ 18% GST on fee)
       fixedFeePerOrder: 0,
       regulatoryTaxRate: 0,
       lotPresets: [0.001, 0.01, 0.05, 0.1, 0.5, 1.0],
     };
   }
 
-  // 6. Binance Spot (Default Crypto)
+  if (isCryptoFutures) {
+    return {
+      exchangeType: 'DERIBIT_FUTURES',
+      currency: isInrQuotedCrypto ? 'INR' : 'USD',
+      currencySymbol: isInrQuotedCrypto ? '₹' : '$',
+      unitLabel: provider === 'DERIBIT' ? 'Contracts' : baseAsset,
+      defaultQty: provider === 'DERIBIT' ? 10 : 0.1,
+      minStep: provider === 'DERIBIT' ? 1 : 0.001,
+      contractMultiplier: 1,
+      typicalSpreadPips: 0.01,
+      pipSize: instrument?.pipSize && instrument.pipSize > 0 ? instrument.pipSize : 0.01,
+      minNotional: isInrQuotedCrypto ? 100.0 : 5.0,
+      makerFeeRate: 0.0002,
+      takerFeeRate: 0.0005,
+      fixedFeePerOrder: 0,
+      regulatoryTaxRate: 0,
+      lotPresets: provider === 'DERIBIT' ? [1, 10, 50, 100, 500] : [0.001, 0.01, 0.05, 0.1, 0.5, 1.0],
+    };
+  }
+
+  if (isCoinDcxVenue) {
+    return {
+      exchangeType: 'COINDCX_SPOT',
+      currency: isInrQuotedCrypto ? 'INR' : 'USD',
+      currencySymbol: isInrQuotedCrypto ? '₹' : '$',
+      unitLabel: baseAsset,
+      defaultQty: 0.1,
+      minStep: 0.0001,
+      contractMultiplier: 1,
+      typicalSpreadPips: isInrQuotedCrypto ? 1 : 0.01,
+      pipSize: instrument?.pipSize && instrument.pipSize > 0 ? instrument.pipSize : isInrQuotedCrypto ? 1 : 0.01,
+      minNotional: isInrQuotedCrypto ? 100.0 : 5.0,
+      makerFeeRate: 0.002, // CoinDCX Spot 0.20% standard fee
+      takerFeeRate: 0.002, // CoinDCX Spot 0.20% standard fee (+ 18% GST on brokerage)
+      fixedFeePerOrder: 0,
+      regulatoryTaxRate: 0,
+      lotPresets: [0.001, 0.01, 0.05, 0.1, 0.5, 1.0],
+    };
+  }
+
+  // 6. Crypto Spot (Binance Spot — USDT)
   return {
     exchangeType: 'BINANCE_SPOT',
-    currency: 'USD',
-    currencySymbol: '$',
+    currency: isInrQuotedCrypto ? 'INR' : 'USD',
+    currencySymbol: isInrQuotedCrypto ? '₹' : '$',
     unitLabel: baseAsset,
     defaultQty: 0.1,
     minStep: 0.0001,
     contractMultiplier: 1,
-    typicalSpreadPips: 0.01,
-    pipSize: 0.01,
-    minNotional: 5.0,
+    typicalSpreadPips: isInrQuotedCrypto ? 1 : 0.01,
+    pipSize: instrument?.pipSize && instrument.pipSize > 0 ? instrument.pipSize : isInrQuotedCrypto ? 1 : 0.01,
+    minNotional: isInrQuotedCrypto ? 100.0 : 5.0,
     makerFeeRate: 0.001, // 0.10%
     takerFeeRate: 0.001, // 0.10%
     fixedFeePerOrder: 0,
@@ -675,22 +625,113 @@ export function calculateOrderFees(
     // 18% GST on Brokerage + Exchange Txn + SEBI/IPFT
     const gst = (fixedFee + exchangeTxn + sebiAndIpft) * 0.18;
     taxes = exchangeTxn + sebiAndIpft + stt + stampDuty + gst;
-  } else if (spec.exchangeType === 'COINDCX') {
-    // CoinDCX India VDA rules: 18% GST on trading fee + 1% TDS ONLY on SELL leg (INR spot)
-    const gst = pctFee * 0.18;
-    const tds = side === 'SELL' && spec.regulatoryTaxRate > 0 ? notional * spec.regulatoryTaxRate : 0;
-    taxes = gst + tds;
-  } else if (spec.exchangeType === 'COINDCX_FUTURES') {
-    // CoinDCX Futures (USDT-settled): 18% GST on trading fee, ZERO 1% VDA TDS
+  } else if (spec.exchangeType === 'COINDCX_SPOT' || spec.exchangeType === 'COINDCX_FUTURES') {
+    // CoinDCX charges 18% GST on trading fee + 1% VDA TDS on Indian INR sell leg is tax-creditable (not PnL loss), so 18% GST on brokerage applies
     taxes = pctFee * 0.18;
-  } else if (spec.exchangeType === 'BINANCE_OPTIONS' && spec.regulatoryTaxRate > 0) {
-    // Delta India / CoinDCX Options: 18% GST on option fee
-    taxes = (fixedFee + pctFee) * spec.regulatoryTaxRate;
   } else if (spec.regulatoryTaxRate > 0) {
     taxes = notional * spec.regulatoryTaxRate;
   }
 
   return fixedFee + pctFee + taxes;
+}
+
+/**
+ * Resolves the authoritative broker-matched ExchangeSpecification for Live or Paper Trading.
+ * When `broker` is 'FYERS', 'COINDCX', or 'EXNESS', guarantees that exact broker's
+ * contract multiplier, lot size, currency, brokerage, and tax schedule are used —
+ * even if the chart is displaying a cross-provider symbol!
+ */
+export function getBrokerSpecification(
+  broker: LiveBrokerId | PaperBrokerProfile | null | undefined,
+  instrument?: Partial<Instrument> | null,
+  symbol?: string,
+): ExchangeSpecification {
+  if (!broker || broker === 'AUTO') {
+    return getExchangeSpecification(instrument, symbol);
+  }
+
+  const rawSym = (symbol || instrument?.symbol || '').toUpperCase();
+  const cleanSym = rawSym.replace(
+    /^(?:BINANCE_SPOT:|BINANCE_FUTURES:|BINANCE:|COINDCX_SPOT:|COINDCX_FUTURES:|COINDCX:|EXNESS_API:|EXNESS:|DERIBIT:|FYERS:|NSE:|BSE:|MCX:)(?:SPOT:|FUTURES:|OPTIONS:|FOREX:|INDEX:|STOCK:)?/i,
+    '',
+  );
+
+  if (broker === 'FYERS') {
+    return getExchangeSpecification(
+      {
+        ...(instrument || {}),
+        dataProvider: 'FYERS',
+      },
+      rawSym.startsWith('NSE:') || rawSym.startsWith('BSE:') || rawSym.startsWith('MCX:') || rawSym.startsWith('FYERS:')
+        ? rawSym
+        : `NSE:${cleanSym}`,
+    );
+  }
+
+  if (broker === 'COINDCX') {
+    const isFut =
+      instrument?.productType === 'FUTURES' ||
+      rawSym.includes('FUTURES') ||
+      cleanSym.includes('PERP');
+    const isInr =
+      instrument?.quoteCurrency?.toUpperCase() === 'INR' || cleanSym.endsWith('INR');
+    return getExchangeSpecification(
+      {
+        ...(instrument || {}),
+        id: `COINDCX:${isFut ? 'FUTURES' : 'SPOT'}:${cleanSym}`,
+        dataProvider: isFut ? 'COINDCX_FUTURES' : 'COINDCX_SPOT',
+        productType: isFut ? 'FUTURES' : 'SPOT',
+        quoteCurrency: isInr ? 'INR' : 'USDT',
+      },
+      `COINDCX:${isFut ? 'FUTURES' : 'SPOT'}:${cleanSym}`,
+    );
+  }
+
+  // EXNESS
+  return getExchangeSpecification(
+    {
+      ...(instrument || {}),
+      id: `EXNESS_API:FOREX:${cleanSym}`,
+      dataProvider: 'EXNESS_API',
+      assetCategory: 'FOREX',
+    },
+    `EXNESS_API:FOREX:${cleanSym}`,
+  );
+}
+
+/**
+ * Converts a monetary P&L or fee amount between INR and USD using live USDINR snapshot
+ * when available (fallback 84.50 INR/USD) so multi-currency trades never corrupt account equity.
+ */
+export function convertAmountToAccountCurrency(
+  amount: number,
+  fromCurrency: string | undefined,
+  toCurrency: string | undefined,
+  snapshots?: Record<string, { lastPrice?: number }>,
+): number {
+  if (!Number.isFinite(amount) || amount === 0) return 0;
+  const from = (fromCurrency || 'USD').toUpperCase();
+  const to = (toCurrency || 'USD').toUpperCase();
+  if (from === to) return amount;
+
+  let usdInr = FX_FALLBACK_QUOTE_PER_USD.INR ?? 84.5;
+  if (snapshots) {
+    for (const key of ['EXNESS_API:FOREX:USDINR', 'EXNESS:FOREX:USDINR', 'NSE:USDINR', 'USDINR']) {
+      const px = snapshots[key]?.lastPrice;
+      if (typeof px === 'number' && Number.isFinite(px) && px > 40 && px < 200) {
+        usdInr = px;
+        break;
+      }
+    }
+  }
+
+  if (from === 'INR' && to === 'USD') {
+    return amount / usdInr;
+  }
+  if (from === 'USD' && to === 'INR') {
+    return amount * usdInr;
+  }
+  return amount;
 }
 
 /**

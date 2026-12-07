@@ -195,6 +195,14 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
     const maxBarW = Math.max(20, boxW * (settings.widthPercent / 100));
     const isRight = settings.placement === 'right';
     const halfStep = res.priceStep * 0.5;
+    const volMode = settings.volumeMode ?? 'up_down';
+    let maxAbsRowDelta = 1e-9;
+    if (volMode === 'delta') {
+      for (const r of res.rows) {
+        const ad = Math.abs(r.buyVolume - r.sellVolume);
+        if (ad > maxAbsRowDelta) maxAbsRowDelta = ad;
+      }
+    }
 
     for (const row of res.rows) {
       const yCenter = controller.priceToCoordinate(row.price);
@@ -207,34 +215,47 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
       const barTop = Math.min(yTop, yBot);
       const barH = Math.max(1, Math.abs(yBot - yTop) - 0.5);
 
-      const barW = Math.max(1, (row.totalVolume / res.maxRowVolume) * maxBarW);
-      const buyFraction = row.totalVolume > 0 ? row.buyVolume / row.totalVolume : 0.5;
-      const buyW = barW * buyFraction;
-      const sellW = barW - buyW;
-
       const alpha = row.inValueArea ? settings.valueAreaOpacity : settings.outsideValueAreaOpacity;
       const upColor = row.inValueArea ? settings.vaUpColor || settings.upVolumeColor : settings.upVolumeColor;
       const downColor = row.inValueArea ? settings.vaDownColor || settings.downVolumeColor : settings.downVolumeColor;
 
-      if (isRight) {
-        // Right placement: anchor to maxX
-        const startX = maxX - barW;
+      if (volMode === 'delta') {
+        const rowDelta = row.buyVolume - row.sellVolume;
+        const deltaW = Math.max(1, (Math.abs(rowDelta) / maxAbsRowDelta) * maxBarW);
+        const startX = isRight ? maxX - deltaW : minX;
+        ctx.fillStyle = rowDelta >= 0 ? upColor : downColor;
+        ctx.globalAlpha = alpha;
+        ctx.fillRect(startX, barTop, deltaW, barH);
+      } else if (volMode === 'total') {
+        const barW = Math.max(1, (row.totalVolume / res.maxRowVolume) * maxBarW);
+        const startX = isRight ? maxX - barW : minX;
         ctx.fillStyle = upColor;
         ctx.globalAlpha = alpha;
-        ctx.fillRect(startX, barTop, buyW, barH);
-
-        ctx.fillStyle = downColor;
-        ctx.globalAlpha = alpha * 0.95;
-        ctx.fillRect(startX + buyW, barTop, sellW, barH);
+        ctx.fillRect(startX, barTop, barW, barH);
       } else {
-        // Left placement: anchor to minX
-        ctx.fillStyle = upColor;
-        ctx.globalAlpha = alpha;
-        ctx.fillRect(minX, barTop, buyW, barH);
+        const barW = Math.max(1, (row.totalVolume / res.maxRowVolume) * maxBarW);
+        const buyFraction = row.totalVolume > 0 ? row.buyVolume / row.totalVolume : 0.5;
+        const buyW = barW * buyFraction;
+        const sellW = barW - buyW;
 
-        ctx.fillStyle = downColor;
-        ctx.globalAlpha = alpha * 0.95;
-        ctx.fillRect(minX + buyW, barTop, sellW, barH);
+        if (isRight) {
+          const startX = maxX - barW;
+          ctx.fillStyle = upColor;
+          ctx.globalAlpha = alpha;
+          ctx.fillRect(startX, barTop, buyW, barH);
+
+          ctx.fillStyle = downColor;
+          ctx.globalAlpha = alpha * 0.95;
+          ctx.fillRect(startX + buyW, barTop, sellW, barH);
+        } else {
+          ctx.fillStyle = upColor;
+          ctx.globalAlpha = alpha;
+          ctx.fillRect(minX, barTop, buyW, barH);
+
+          ctx.fillStyle = downColor;
+          ctx.globalAlpha = alpha * 0.95;
+          ctx.fillRect(minX + buyW, barTop, sellW, barH);
+        }
       }
     }
     ctx.globalAlpha = 1.0;
@@ -476,7 +497,7 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
           <span style={{ opacity: 0.35 }}>|</span>
 
           <span>
-            POC: <b style={{ color: settings.pocColor }}>{profileResult.pocPrice.toFixed(instrument?.pricePrecision ?? 2)}</b>
+            POC: <b style={{ color: settings.pocColor }}>{Number.isFinite(profileResult.pocPrice) ? profileResult.pocPrice.toFixed(instrument?.pricePrecision ?? 2) : '--'}</b>
           </span>
 
           <span style={{ opacity: 0.35 }}>|</span>

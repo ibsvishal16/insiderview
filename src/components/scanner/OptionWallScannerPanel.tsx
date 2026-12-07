@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Crosshair, RefreshCw, Shield, Target } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
+import { openNseSpotChart } from './nse-chart-helper';
 import type {
   OptionWallScanItem,
   OptionWallScanResponse,
@@ -45,7 +46,7 @@ function formatPrice(val: number | null | undefined, market: 'NSE' | 'CRYPTO'): 
   })}`;
 }
 
-function wallColor(type: OptionWallType): string {
+function wallColor(type: OptionWallType | null | undefined): string {
   switch (type) {
     case 'OI_SUPPORT':
       return '#089981';
@@ -55,18 +56,20 @@ function wallColor(type: OptionWallType): string {
       return '#10B981';
     case 'GEX_CALL_WALL':
       return '#F59E0B';
+    default:
+      return '#848E9C';
   }
 }
 
-export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
+export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = React.memo(({
   onPickStrikesForScript,
 }) => {
   const appTheme = useAppStore((s) => s.appTheme);
-  const instruments = useAppStore((s) => s.instruments);
   const addChartTab = useAppStore((s) => s.addChartTab);
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const setOptionChainUnderlying = useAppStore((s) => s.setOptionChainUnderlying);
   const setOptionChainProvider = useAppStore((s) => s.setOptionChainProvider);
+  const setOptionChainExpiry = useAppStore((s) => s.setOptionChainExpiry);
   const { market, wallFilter, thresholdPct, onlyMatched } = useAppStore(
     (s) => s.scannerPreferences.optionWalls,
   );
@@ -75,6 +78,21 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
 
   const [scanData, setScanData] = useState<OptionWallScanResponse | null>(null);
   const [isScanning, setIsScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+
+  const scanReqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const thresholdPctRef = useRef(thresholdPct);
+  thresholdPctRef.current = thresholdPct;
+  const wallFilterRef = useRef(wallFilter);
+  wallFilterRef.current = wallFilter;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const colors = useMemo(
     () => ({
@@ -91,65 +109,158 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
 
   const runWallScan = useCallback(
     async (tgtMarket: MarketScope, tgtThreshold: number, tgtFilter: WallFilterMode) => {
+      const reqId = ++scanReqIdRef.current;
       setIsScanning(true);
+      setScanError(null);
       try {
         const res = await backendClient.fetchOptionWallScan({
           market: tgtMarket,
           thresholdPct: tgtThreshold,
           wallFilter: tgtFilter,
         });
+        if (!isMountedRef.current || reqId !== scanReqIdRef.current) return;
         setScanData(res);
+      } catch (err) {
+        if (!isMountedRef.current || reqId !== scanReqIdRef.current) return;
+        setScanError(err instanceof Error ? err.message : 'Unable to scan option walls.');
       } finally {
-        setIsScanning(false);
+        if (isMountedRef.current && reqId === scanReqIdRef.current) {
+          setIsScanning(false);
+        }
       }
     },
     [],
   );
 
+  // Only re-fetch across network when market scope changes (filter & threshold re-score client-side in O(N))
   useEffect(() => {
-    void runWallScan(market, thresholdPct, wallFilter);
-  }, [market, thresholdPct, wallFilter, runWallScan]);
+    void runWallScan(market, thresholdPctRef.current, wallFilterRef.current);
+  }, [market, runWallScan]);
 
-  const visibleRows = useMemo(() => {
+  const { visibleRows, displaySummary } = useMemo(() => {
     const raw = scanData?.results ?? [];
-    if (!onlyMatched) return raw;
-    return raw.filter((r) => r.proximityStatus !== 'WATCH');
-  }, [scanData, onlyMatched]);
+    if (raw.length === 0) {
+      return { visibleRows: [], displaySummary: scanData?.summary ?? null };
+    }
+
+    const atLimit = Math.min(0.35, thresholdPct * 0.4);
+    const rescored: OptionWallScanItem[] = raw.map((item) => {
+      const sourceWalls =
+        Array.isArray(item.allWalls) && item.allWalls.length > 0
+          ? item.allWalls
+          : item.matchedWalls ?? [];
+      if (sourceWalls.length === 0) return item;
+
+      const typedWalls =
+        wallFilter === 'ALL'
+          ? sourceWalls
+          : sourceWalls.filter((w) => w.type === wallFilter);
+      const sortedWalls = [...typedWalls].sort(
+        (a, b) =>
+          (Number.isFinite(a.distancePct) ? a.distancePct : 999) -
+          (Number.isFinite(b.distancePct) ? b.distancePct : 999),
+      );
+      const matchedWalls = sortedWalls.filter((w) => w.distancePct <= thresholdPct);
+      const nearest = sortedWalls[0] ?? null;
+
+      let proximityStatus: OptionWallScanItem['proximityStatus'] = 'WATCH';
+      if (nearest && nearest.distancePct <= atLimit) {
+        proximityStatus = 'AT_WALL';
+      } else if (matchedWalls.length > 0) {
+        proximityStatus = 'NEAR_WALL';
+      }
+
+      return {
+        ...item,
+        nearestWallType: nearest?.type ?? null,
+        nearestWallLabel: nearest?.label ?? null,
+        nearestWallStrike: nearest?.strike ?? null,
+        nearestDistancePct: nearest?.distancePct ?? null,
+        proximityStatus,
+        matchedWalls,
+      };
+    });
+
+    rescored.sort((a, b) => {
+      const rank = (s: OptionWallScanItem['proximityStatus']) =>
+        s === 'AT_WALL' ? 0 : s === 'NEAR_WALL' ? 1 : 2;
+      const rDiff = rank(a.proximityStatus) - rank(b.proximityStatus);
+      if (rDiff !== 0) return rDiff;
+      return (a.nearestDistancePct ?? 999) - (b.nearestDistancePct ?? 999);
+    });
+
+    const summary = {
+      scannedCount: scanData?.summary?.scannedCount ?? rescored.length,
+      matchedCount: rescored.filter((r) => r.proximityStatus !== 'WATCH').length,
+      atOiSupport: rescored.filter((r) => r.matchedWalls.some((w) => w.type === 'OI_SUPPORT')).length,
+      atOiResistance: rescored.filter((r) => r.matchedWalls.some((w) => w.type === 'OI_RESISTANCE')).length,
+      atGexPutWall: rescored.filter((r) => r.matchedWalls.some((w) => w.type === 'GEX_PUT_WALL')).length,
+      atGexCallWall: rescored.filter((r) => r.matchedWalls.some((w) => w.type === 'GEX_CALL_WALL')).length,
+    };
+
+    const filtered = onlyMatched
+      ? rescored.filter((r) => r.proximityStatus !== 'WATCH')
+      : rescored;
+
+    return { visibleRows: filtered, displaySummary: summary };
+  }, [scanData, wallFilter, thresholdPct, onlyMatched]);
 
   const handleOpenChart = (item: OptionWallScanItem) => {
     const clean = item.underlying.toUpperCase();
-    const matched = instruments.find((i) => {
+    if (item.market === 'NSE') {
+      openNseSpotChart(clean, { timeframe: '5m' });
+      return;
+    }
+    const allInstruments = useAppStore.getState().instruments;
+    const matched = allInstruments.find((i) => {
       const sym = i.symbol.toUpperCase();
-      if (item.market === 'NSE') {
-        if (clean === 'NIFTY') return i.id === 'FYERS:INDEX:NIFTY50' || sym === 'NIFTY 50';
-        if (clean === 'BANKNIFTY') return i.id === 'FYERS:INDEX:BANKNIFTY' || sym === 'BANKNIFTY';
-        return (i.dataProvider === 'FYERS' || i.dataProvider === 'NSE') && sym === clean;
-      }
-      return (i.dataProvider === 'BINANCE' || i.dataProvider === 'COINDCX') && sym.startsWith(clean);
+      const base = (i.baseCurrency || '').toUpperCase();
+      const prov = (i.dataProvider || '').toUpperCase();
+      const isCryptoProv =
+        prov === 'BINANCE' ||
+        prov === 'BINANCE_SPOT' ||
+        prov === 'BINANCE_FUTURES' ||
+        prov === 'COINDCX' ||
+        prov === 'COINDCX_SPOT' ||
+        prov === 'COINDCX_FUTURES' ||
+        prov === 'DERIBIT';
+      return (
+        isCryptoProv &&
+        (base === clean || sym === `${clean}USDT` || sym === `${clean}USD` || sym === clean)
+      );
     });
-    const instId =
-      matched?.id ||
-      (item.market === 'NSE'
-        ? clean === 'NIFTY'
-          ? 'FYERS:INDEX:NIFTY50'
-          : clean === 'BANKNIFTY'
-            ? 'FYERS:INDEX:BANKNIFTY'
-            : `FYERS:EQUITY:${clean}`
-        : `BINANCE:SPOT:${clean}USDT`);
+    const instId = matched?.id || `BINANCE_SPOT:${clean}USDT`;
+    const matchedProv = (matched?.dataProvider || '').toUpperCase();
+    const resolvedExchange: 'FYERS' | 'BINANCE' | 'COINDCX' | 'DERIBIT' =
+      matchedProv.startsWith('COINDCX')
+        ? 'COINDCX'
+        : matchedProv === 'DERIBIT'
+          ? 'DERIBIT'
+          : 'BINANCE';
     addChartTab({
-      symbol: matched?.symbol || clean,
+      symbol: matched?.symbol || `${clean}USDT`,
       instrumentId: instId,
       title: `${clean} · 5m`,
       timeframe: '5m',
       chartType: 'candlestick',
-      exchange: item.market === 'NSE' ? 'FYERS' : 'BINANCE',
+      exchange: resolvedExchange,
     });
     setActiveWorkspace('chart');
   };
 
   const handleOpenChain = (item: OptionWallScanItem) => {
-    setOptionChainProvider(item.market === 'NSE' ? 'NSE' : 'DERIBIT');
+    const provUpper = (item.provider || '').toUpperCase();
+    const resolvedProvider =
+      item.market === 'NSE'
+        ? provUpper === 'FYERS'
+          ? 'FYERS'
+          : 'NSE'
+        : provUpper === 'COINDCX'
+          ? 'COINDCX'
+          : 'DERIBIT';
+    setOptionChainProvider(resolvedProvider);
     setOptionChainUnderlying(item.underlying);
+    setOptionChainExpiry(item.selectedExpiry || '');
     setActiveWorkspace('options');
   };
 
@@ -341,7 +452,7 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
         </div>
 
         {/* Summary KPI Strip */}
-        {scanData?.summary && (
+        {displaySummary && (
           <div
             data-testid="ows-summary-strip"
             style={{
@@ -354,27 +465,27 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
             }}
           >
             <span>
-              Scanned: <strong style={{ color: colors.text }}>{scanData.summary.scannedCount}</strong>
+              Scanned: <strong style={{ color: colors.text }}>{displaySummary.scannedCount}</strong>
             </span>
             <span>
               Near Wall (±{thresholdPct}%):{' '}
-              <strong style={{ color: '#2962FF' }}>{scanData.summary.matchedCount}</strong>
+              <strong style={{ color: '#2962FF' }}>{displaySummary.matchedCount}</strong>
             </span>
             <span>
               OI Support:{' '}
-              <strong style={{ color: '#089981' }}>{scanData.summary.atOiSupport}</strong>
+              <strong style={{ color: '#089981' }}>{displaySummary.atOiSupport}</strong>
             </span>
             <span>
               OI Resistance:{' '}
-              <strong style={{ color: '#F23645' }}>{scanData.summary.atOiResistance}</strong>
+              <strong style={{ color: '#F23645' }}>{displaySummary.atOiResistance}</strong>
             </span>
             <span>
               GEX Put Wall:{' '}
-              <strong style={{ color: '#10B981' }}>{scanData.summary.atGexPutWall}</strong>
+              <strong style={{ color: '#10B981' }}>{displaySummary.atGexPutWall}</strong>
             </span>
             <span>
               GEX Call Wall:{' '}
-              <strong style={{ color: '#F59E0B' }}>{scanData.summary.atGexCallWall}</strong>
+              <strong style={{ color: '#F59E0B' }}>{displaySummary.atGexCallWall}</strong>
             </span>
           </div>
         )}
@@ -396,7 +507,7 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
             gap: 12,
           }}
         >
-        {scanData?.error && (
+        {(scanError || scanData?.error) && (
           <div
             data-testid="ows-error"
             style={{
@@ -408,7 +519,7 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
               fontSize: 12,
             }}
           >
-            {scanData.error}
+            {scanError || scanData?.error}
           </div>
         )}
 
@@ -501,7 +612,7 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
                       </span>
                     </div>
                     <span style={{ fontSize: 10, color: colors.subText }}>
-                      PCR {item.pcrRatio.toFixed(2)}
+                      PCR {Number.isFinite(item.pcrRatio) ? item.pcrRatio.toFixed(2) : '--'}
                       {item.selectedExpiry ? ` · ${item.selectedExpiry}` : ''}
                     </span>
                   </div>
@@ -517,8 +628,9 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
                         fontWeight: 600,
                       }}
                     >
-                      {item.spotChange24hPct >= 0 ? '+' : ''}
-                      {item.spotChange24hPct.toFixed(2)}%
+                      {Number.isFinite(item.spotChange24hPct)
+                        ? `${item.spotChange24hPct >= 0 ? '+' : ''}${item.spotChange24hPct.toFixed(2)}%`
+                        : '--'}
                     </span>
                   </div>
 
@@ -540,15 +652,23 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
                         }}
                       >
                         <Target size={11} />
-                        {item.nearestWallLabel} ({item.nearestWallStrike})
+                        {item.nearestWallType && item.nearestWallLabel
+                          ? `${item.nearestWallLabel} (${item.nearestWallStrike ?? '--'})`
+                          : 'No matching wall'}
                       </span>
                     </div>
                     <span style={{ fontSize: 10.5, color: isNear ? badgeColor : colors.subText, fontWeight: 600 }}>
-                      {item.proximityStatus === 'AT_WALL'
-                        ? `AT WALL (${item.nearestDistancePct.toFixed(2)}%)`
-                        : item.proximityStatus === 'NEAR_WALL'
-                          ? `NEAR WALL (${item.nearestDistancePct.toFixed(2)}%)`
-                          : `${item.nearestDistancePct.toFixed(2)}% away`}
+                      {(() => {
+                        const dStr =
+                          item.nearestDistancePct !== null && Number.isFinite(item.nearestDistancePct)
+                            ? item.nearestDistancePct.toFixed(2)
+                            : '--';
+                        return item.proximityStatus === 'AT_WALL'
+                          ? `AT WALL (${dStr}%)`
+                          : item.proximityStatus === 'NEAR_WALL'
+                            ? `NEAR WALL (${dStr}%)`
+                            : `${dStr}% away`;
+                      })()}
                     </span>
                   </div>
 
@@ -640,4 +760,4 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = ({
       </div>
     </div>
   );
-};
+});

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDownRight,
   ArrowUpRight,
   BarChart2,
   BarChart3,
@@ -20,7 +21,9 @@ import {
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
 import {
+  getOptionStrikeIv,
   isIndianOptionUnderlying,
+  isOptionSymbolLike,
   normalizeOptionUnderlyingKey,
   parseOptionExpiryTimestampMs,
   recordOptionStrikeMeta,
@@ -74,7 +77,7 @@ function normalizeOptionUnderlying(raw: string): string {
   return clean;
 }
 
-function publishOptionTicker(symbol: string, price: number, timeMs = Date.now()): void {
+function publishOptionTicker(symbol: string, price: number, iv?: number, timeMs = Date.now()): void {
   if (!symbol || typeof price !== 'number' || !Number.isFinite(price) || price <= 0) return;
   const store = useAppStore.getState();
   const snap = {
@@ -88,7 +91,14 @@ function publishOptionTicker(symbol: string, price: number, timeMs = Date.now())
   };
   store.setTickerSnapshot(symbol, snap);
   store.setTickerSnapshot(`OPTION:${symbol}`, { ...snap, instrumentId: `OPTION:${symbol}` });
-  recordOptionStrikeMeta(symbol, 50, price);
+  const existingIv = getOptionStrikeIv(symbol);
+  const resolvedIv =
+    typeof iv === 'number' && Number.isFinite(iv) && iv > 0
+      ? iv
+      : typeof existingIv === 'number' && Number.isFinite(existingIv) && existingIv > 0
+        ? existingIv
+        : 50;
+  recordOptionStrikeMeta(symbol, resolvedIv, price);
 }
 
 function getStrikeInterval(spot: number, underlying: string, provider?: string): number {
@@ -167,9 +177,14 @@ function calculateBsPrice(
   iv: number,
   isCall: boolean
 ): { price: number; delta: number; gamma: number; theta: number; vega: number } {
-  const t = Math.max(0.0005, dteDays / 365.0);
+  if (!Number.isFinite(spot) || spot <= 0 || !Number.isFinite(strike) || strike <= 0) {
+    return { price: 0, delta: 0, gamma: 0, theta: 0, vega: 0 };
+  }
+  const safeDte = Number.isFinite(dteDays) ? dteDays : 1;
+  const safeIv = Number.isFinite(iv) ? iv : 30;
+  const t = Math.max(0.0005, safeDte / 365.0);
   const r = 0.04;
-  const v = Math.max(0.1, iv / 100.0);
+  const v = Math.max(0.1, safeIv / 100.0);
   const precision = spot < 1.0 ? 4 : spot < 10.0 ? 3 : 2;
   const minP = Math.max(0.0001, spot * 0.002);
   const sqrtT = Math.sqrt(t);
@@ -194,7 +209,7 @@ function calculateBsPrice(
 
   const theta = Number((thetaAnnual / 365.0).toFixed(2));
   const gammaVal = phiD1 / (spot * v * sqrtT);
-  const gammaPrec = spot >= 10000 ? 5 : spot >= 1000 ? 4 : 3;
+  const gammaPrec = spot >= 10000 ? 6 : spot >= 1000 ? 5 : 4;
   const gamma = Number(gammaVal.toFixed(gammaPrec));
   const vega = Number(((spot * sqrtT * phiD1) / 100.0).toFixed(2));
 
@@ -243,17 +258,16 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
   const placePaperOrder = useAppStore((s) => s.placePaperOrder);
   const paperDefaultQty = useAppStore((s) => s.paperDefaultQty);
   const instruments = useAppStore((s) => s.instruments);
-  const activeTickerSpotPrice = useAppStore((s) => {
-    if (!isOptionChainOpen && !embedded) return undefined;
-    const cleanUnd = normalizeOptionUnderlying(s.optionChainUnderlying);
-    const prov = s.optionChainProvider;
-    const nseSelected = isNseProvider(prov);
+  const tickerCandidateKeys = useMemo(() => {
+    const cleanUnd = normalizeOptionUnderlying(optionChainUnderlying);
+    const nseSelected = isNseProvider(optionChainProvider);
+    const keys: string[] = [];
     const match =
-      s.instruments.find((i) => {
+      instruments.find((i) => {
         const provUpper = i.dataProvider.toUpperCase();
         const provMatch = nseSelected
           ? provUpper === 'FYERS' || provUpper === 'NSE'
-          : !prov || provUpper === prov.toUpperCase();
+          : !optionChainProvider || provUpper === optionChainProvider.toUpperCase();
         return (
           provMatch &&
           (normalizeOptionUnderlying(i.baseCurrency || '') === cleanUnd ||
@@ -261,38 +275,37 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         );
       }) ||
       (!nseSelected
-        ? s.instruments.find(
+        ? instruments.find(
             (i) =>
               normalizeOptionUnderlying(i.baseCurrency || '') === cleanUnd ||
               normalizeOptionUnderlying(i.symbol) === cleanUnd,
           )
         : undefined);
     if (match) {
-      const p = s.tickerSnapshots[match.id]?.lastPrice ?? s.tickerSnapshots[match.symbol]?.lastPrice;
-      if (p) return p;
+      keys.push(match.id, match.symbol);
     }
     const fyersIdx = cleanUnd === 'NIFTY' ? 'NIFTY50' : cleanUnd === 'BANKNIFTY' ? 'NIFTYBANK' : cleanUnd;
-    const directKeys = nseSelected
-      ? [
-          `FYERS:INDEX:${fyersIdx}`,
-          `FYERS:STOCK:${cleanUnd}`,
-          `NSE:${cleanUnd}`,
-          cleanUnd,
-        ]
-      : [
-          `COINDCX:SPOT:${cleanUnd}USDT`,
-          `COINDCX:FUTURES:B-${cleanUnd}_USDT`,
-          `BINANCE:SPOT:${cleanUnd}USDT`,
-          `BINANCE:FUTURES:${cleanUnd}USDT`,
-          `${cleanUnd}USDT`,
-          `B-${cleanUnd}_USDT`,
-          cleanUnd,
-        ];
-    for (let i = 0; i < directKeys.length; i++) {
-      const p = s.tickerSnapshots[directKeys[i]]?.lastPrice;
+    if (nseSelected) {
+      keys.push(`FYERS:INDEX:${fyersIdx}`, `FYERS:STOCK:${cleanUnd}`, `NSE:${cleanUnd}`, cleanUnd);
+    } else {
+      keys.push(
+        `COINDCX_FUTURES:B-${cleanUnd}_USDT`,
+        `BINANCE_SPOT:${cleanUnd}USDT`,
+        `BINANCE:SPOT:${cleanUnd}USDT`,
+        `${cleanUnd}USDT`,
+        cleanUnd,
+      );
+    }
+    return { cleanUnd, keys: Array.from(new Set(keys)) };
+  }, [instruments, optionChainUnderlying, optionChainProvider]);
+
+  const activeTickerSpotPrice = useAppStore((s) => {
+    if (!isModalActive) return undefined;
+    for (let i = 0; i < tickerCandidateKeys.keys.length; i += 1) {
+      const p = s.tickerSnapshots[tickerCandidateKeys.keys[i]]?.lastPrice;
       if (p) return p;
     }
-    if (s.selectedInstrumentId && normalizeOptionUnderlying(s.selectedInstrumentId) === cleanUnd) {
+    if (s.selectedInstrumentId && normalizeOptionUnderlying(s.selectedInstrumentId) === tickerCandidateKeys.cleanUnd) {
       return s.tickerSnapshots[s.selectedInstrumentId]?.lastPrice;
     }
     return undefined;
@@ -425,7 +438,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
   const [lastTickDirection, setLastTickDirection] = useState<'up' | 'down' | null>(null);
   const prevSpotRef = useRef<number | null>(null);
 
-  // CoinDCX-Style Selected Order Contract Ticket State
+  // Selected Order Contract Ticket State
   const [selectedContract, setSelectedContract] = useState<{
     symbol: string;
     strike: number;
@@ -507,9 +520,25 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
   const handleSelectUnderlying = useCallback(
     (coin: string, newProvider?: string) => {
       const clean = normalizeOptionUnderlying(coin);
+      const prevClean = normalizeOptionUnderlying(optionChainUnderlying);
+      if (clean !== prevClean) {
+        setStreamSpotState(null);
+        prevSpotRef.current = null;
+        setLastTickDirection(null);
+        setOptionChainExpiry('');
+      }
       setOptionChainUnderlying(clean);
       if (newProvider) {
-        setOptionChainProvider(newProvider);
+        const up = newProvider.toUpperCase();
+        const normalizedProv =
+          up === 'NSE' || up === 'FYERS'
+            ? 'NSE'
+            : up === 'COINDCX'
+              ? 'COINDCX'
+              : up === 'DERIBIT'
+                ? 'DERIBIT'
+                : optionChainProvider;
+        setOptionChainProvider(normalizedProv);
       }
       if (embedded) {
         useAppStore.getState().updateActiveTabInfo({
@@ -520,7 +549,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         });
       }
     },
-    [embedded, optionChainProvider, setOptionChainUnderlying, setOptionChainProvider],
+    [embedded, optionChainUnderlying, optionChainProvider, setOptionChainUnderlying, setOptionChainProvider, setOptionChainExpiry],
   );
 
   const handleSwitchProvider = useCallback(
@@ -529,6 +558,9 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       const currentClean = normalizeOptionUnderlying(optionChainUnderlying);
       setData(null);
       setSelectedContract(null);
+      setStreamSpotState(null);
+      prevSpotRef.current = null;
+      setLastTickDirection(null);
       setOptionChainExpiry('');
       if (targetIsNse) {
         setOrderQty((prev) => (prev < 1 ? 1 : prev));
@@ -635,7 +667,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     }
 
     for (const inst of instruments) {
-      if (inst.assetCategory === 'CRYPTO' || inst.dataProvider === 'COINDCX' || inst.dataProvider === 'BINANCE') {
+      if (inst.assetCategory === 'CRYPTO' || inst.dataProvider === 'BINANCE') {
         const base = inst.baseCurrency || inst.symbol.replace(/USDT|USD|B-/g, '');
         const key = `${inst.dataProvider}:${base}`;
         if (!seen.has(key)) {
@@ -652,9 +684,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       }
     }
 
-    const allowedForProv = (optionChainProvider === 'COINDCX' || optionChainProvider === 'DELTA')
-      ? ['BTC', 'ETH', 'XAUT', 'SOL']
-      : POPULAR_CRYPTO_SCRIPTS;
+    const allowedForProv = POPULAR_CRYPTO_SCRIPTS;
 
     for (const p of allowedForProv) {
       if (!list.some((i) => i.baseAsset === p)) {
@@ -679,27 +709,35 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     ).slice(0, 15);
   }, [availableCryptoList, searchQuery]);
 
-  // Stream Spot Price directly from real-time WebSocket events
-  const [streamSpotPrice, setStreamSpotPrice] = useState<number | null>(null);
+  // Stream Spot Price directly from real-time WebSocket events (throttled & strictly matched to underlying)
+  const [streamSpotState, setStreamSpotState] = useState<{ underlying: string; price: number } | null>(null);
+  const cleanOptionUnderlying = useMemo(
+    () => normalizeOptionUnderlying(optionChainUnderlying),
+    [optionChainUnderlying],
+  );
+  const streamSpotPrice =
+    streamSpotState && streamSpotState.underlying === cleanOptionUnderlying ? streamSpotState.price : null;
+  const nseSelectedForStream = isNseProvider(optionChainProvider);
+  const symbolToSub = useMemo(() => {
+    if (!nseSelectedForStream) return `${cleanOptionUnderlying}USDT`;
+    const matchedIndianInst = instruments.find((i) => {
+      const p = i.dataProvider.toUpperCase();
+      return (p === 'FYERS' || p === 'NSE') && normalizeOptionUnderlying(i.symbol) === cleanOptionUnderlying;
+    });
+    return matchedIndianInst?.symbol || '';
+  }, [nseSelectedForStream, cleanOptionUnderlying, instruments]);
 
-  // Subscribe to live WebSocket feed for the active option underlying
+  // Reset stale stream spot whenever underlying or provider switches
+  useEffect(() => {
+    setStreamSpotState(null);
+    prevSpotRef.current = null;
+    setLastTickDirection(null);
+  }, [cleanOptionUnderlying, optionChainProvider]);
+
+  // Subscribe to live feed for the active option underlying (decoupled from instruments array churn)
   useEffect(() => {
     if (!isModalActive) return;
-    const cleanUnd = normalizeOptionUnderlying(optionChainUnderlying);
-    const nseSelected = isNseProvider(optionChainProvider);
-    const matchedIndianInst = nseSelected
-      ? instruments.find((i) => {
-          const p = i.dataProvider.toUpperCase();
-          return (p === 'FYERS' || p === 'NSE') && normalizeOptionUnderlying(i.symbol) === cleanUnd;
-        })
-      : undefined;
-    const symbolToSub = nseSelected
-      ? (matchedIndianInst?.symbol || '')
-      : optionChainProvider === 'COINDCX'
-      ? `B-${cleanUnd}_USDT`
-      : `${cleanUnd}USDT`;
 
-    // Proactively subscribe to real-time WebSocket channel without hijacking the main chart's exclusive stream
     if (symbolToSub && window.insiderview?.stream?.subscribe) {
       window.insiderview.stream
         .subscribe({ symbol: symbolToSub, timeframe: '1m', exclusiveView: false })
@@ -709,32 +747,51 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     const streamApi = window.insiderview?.stream;
     if (!streamApi?.onEvent) return;
 
+    const boundUnderlying = cleanOptionUnderlying;
+    let pendingPrice: number | null = null;
+    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+    const schedulePrice = (nextPx: number) => {
+      pendingPrice = nextPx;
+      if (throttleTimer !== null) return;
+      throttleTimer = setTimeout(() => {
+        throttleTimer = null;
+        if (pendingPrice !== null) {
+          const val = pendingPrice;
+          pendingPrice = null;
+          setStreamSpotState({ underlying: boundUnderlying, price: val });
+        }
+      }, 200);
+    };
+
     const unsubscribe = streamApi.onEvent((event: { type?: string; payload?: Record<string, unknown> }) => {
+      const payload = event.payload;
+      if (!payload) return;
+      const rawSym = String(payload.symbol || payload.instrumentId || '');
+      if (!rawSym || isOptionSymbolLike(rawSym, String(payload.instrumentId || ''))) return;
+      const evSym = normalizeOptionUnderlying(rawSym);
+      if (evSym !== cleanOptionUnderlying) return;
+
       if (event.type === 'live_candle_update') {
-        const payload = event.payload;
-        const candle = payload?.candle as { close?: number } | undefined;
+        const candle = payload.candle as { close?: number } | undefined;
         if (candle && typeof candle.close === 'number' && Number.isFinite(candle.close) && candle.close > 0) {
-          const evSym = normalizeOptionUnderlying(String(payload?.symbol || payload?.instrumentId || ''));
-          if (evSym === cleanUnd || (!nseSelected && evSym.startsWith(cleanUnd))) {
-            setStreamSpotPrice(candle.close);
-          }
+          schedulePrice(candle.close);
         }
       } else if (event.type === 'live_trade_update' || event.type === 'trade_tick') {
-        const payload = event.payload;
-        const price = payload?.price;
+        const price = payload.price;
         if (typeof price === 'number' && Number.isFinite(price) && price > 0) {
-          const evSym = normalizeOptionUnderlying(String(payload?.symbol || payload?.instrumentId || ''));
-          if (evSym === cleanUnd || (!nseSelected && evSym.startsWith(cleanUnd))) {
-            setStreamSpotPrice(price);
-          }
+          schedulePrice(price);
         }
       }
     });
 
     return () => {
       unsubscribe?.();
+      if (throttleTimer !== null) {
+        clearTimeout(throttleTimer);
+        throttleTimer = null;
+      }
     };
-  }, [isModalActive, optionChainUnderlying, optionChainProvider, instruments]);
+  }, [isModalActive, symbolToSub, cleanOptionUnderlying]);
 
   // Current Live Spot Price from Ticker Snapshots / WebSocket Real-Time Feed
   const currentLivePrice = streamSpotPrice && streamSpotPrice > 0 ? streamSpotPrice : activeTickerSpotPrice;
@@ -748,13 +805,11 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     if (baseSnapshot.status === 'UNAVAILABLE') return baseSnapshot;
 
     const snapshotIsNse = isNseProvider(baseSnapshot.provider) || baseSnapshot.quoteCurrency === 'INR';
+    const isExchangeReal = baseSnapshot.dataProvenance === 'EXCHANGE_REAL';
     let sourceStrikes = baseSnapshot.strikes || [];
-    if (snapshotIsNse) {
-      // Never synthesize NSE options or mutate exchange-quoted premiums/Greeks when spot has not moved.
+    if (snapshotIsNse || isExchangeReal) {
+      // Never synthesize strikes for genuine exchange feeds when empty
       if (sourceStrikes.length === 0) return baseSnapshot;
-      if (!baseSnapshot.spotPrice || Math.abs(liveSpot - baseSnapshot.spotPrice) < 1e-6) {
-        return baseSnapshot;
-      }
     }
 
     const interval = getStrikeInterval(liveSpot, baseSnapshot.underlying, baseSnapshot.provider);
@@ -863,15 +918,26 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       let callVega = row.call.vega;
       let putVega = row.put.vega;
 
-      if (callGamma === undefined || callTheta === undefined || callVega === undefined || !callLtp || callLtp <= 0) {
+      const needsMissingGreeks =
+        callGamma === undefined ||
+        callTheta === undefined ||
+        callVega === undefined ||
+        putGamma === undefined ||
+        putTheta === undefined ||
+        putVega === undefined;
+      const needsSyntheticPrice = !isExchangeReal && (!callLtp || callLtp <= 0);
+
+      if (needsMissingGreeks || needsSyntheticPrice) {
         const callCalc = calculateBsPrice(liveSpot, strike, dte, row.call.iv, true);
         const putCalc = calculateBsPrice(liveSpot, strike, dte, row.put.iv, false);
-        if (!callLtp || callLtp <= 0) {
+        if (needsSyntheticPrice) {
           callLtp = callCalc.price;
           putLtp = putCalc.price;
           callDelta = callCalc.delta;
           putDelta = putCalc.delta;
         }
+        if (callDelta === undefined) callDelta = callCalc.delta;
+        if (putDelta === undefined) putDelta = putCalc.delta;
         if (callGamma === undefined) callGamma = callCalc.gamma;
         if (putGamma === undefined) putGamma = putCalc.gamma;
         if (callTheta === undefined) callTheta = callCalc.theta;
@@ -880,13 +946,43 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         if (putVega === undefined) putVega = putCalc.vega;
       }
 
-      if (dSpot !== 0) {
-        // Delta-adjusted live tick sensitivity
-        const callDeltaMove = callDelta ? callDelta * dSpot : 0.5 * dSpot;
-        const putDeltaMove = putDelta ? putDelta * dSpot : -0.5 * dSpot;
-        callLtp = Math.max(0.01, Number((callLtp + callDeltaMove).toFixed(precision || 2)));
-        putLtp = Math.max(0.01, Number((putLtp + putDeltaMove).toFixed(precision || 2)));
+      if (dSpot !== 0 && !isExchangeReal) {
+        // Delta-adjusted live tick sensitivity for synthetic/modelled chains (never mutate EXCHANGE_REAL LTP/Bid/Ask out of sync!)
+        const callDeltaMove = (typeof callDelta === 'number' && Number.isFinite(callDelta) ? callDelta : 0.5) * dSpot;
+        const putDeltaMove = (typeof putDelta === 'number' && Number.isFinite(putDelta) ? putDelta : -0.5) * dSpot;
+        if (callLtp > 0) {
+          callLtp = Math.max(0.01, Number((callLtp + callDeltaMove).toFixed(precision || 2)));
+        }
+        if (putLtp > 0) {
+          putLtp = Math.max(0.01, Number((putLtp + putDeltaMove).toFixed(precision || 2)));
+        }
       }
+
+      // Preserve genuine exchange Bid/Ask quotes; only estimate if exchange did not report bid/ask
+      const nextCallBid =
+        isExchangeReal && row.call.bid > 0
+          ? row.call.bid
+          : callLtp > 0
+            ? Number((callLtp * 0.995).toFixed(precision || 2))
+            : 0;
+      const nextCallAsk =
+        isExchangeReal && row.call.ask > 0
+          ? row.call.ask
+          : callLtp > 0
+            ? Number((callLtp * 1.005).toFixed(precision || 2))
+            : 0;
+      const nextPutBid =
+        isExchangeReal && row.put.bid > 0
+          ? row.put.bid
+          : putLtp > 0
+            ? Number((putLtp * 0.995).toFixed(precision || 2))
+            : 0;
+      const nextPutAsk =
+        isExchangeReal && row.put.ask > 0
+          ? row.put.ask
+          : putLtp > 0
+            ? Number((putLtp * 1.005).toFixed(precision || 2))
+            : 0;
 
       return {
         ...row,
@@ -895,8 +991,8 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         call: {
           ...row.call,
           ltp: callLtp,
-          bid: Number((callLtp * 0.995).toFixed(precision || 2)),
-          ask: Number((callLtp * 1.005).toFixed(precision || 2)),
+          bid: nextCallBid,
+          ask: nextCallAsk,
           delta: callDelta,
           gamma: callGamma,
           theta: callTheta,
@@ -906,8 +1002,8 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         put: {
           ...row.put,
           ltp: putLtp,
-          bid: Number((putLtp * 0.995).toFixed(precision || 2)),
-          ask: Number((putLtp * 1.005).toFixed(precision || 2)),
+          bid: nextPutBid,
+          ask: nextPutAsk,
           delta: putDelta,
           gamma: putGamma,
           theta: putTheta,
@@ -917,12 +1013,14 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       };
     });
 
-    for (const r of updatedStrikes) {
-      if (r.call?.symbol && r.call.ltp > 0) {
-        recordOptionStrikeMeta(r.call.symbol, r.call.iv || 50, r.call.ltp);
-      }
-      if (r.put?.symbol && r.put.ltp > 0) {
-        recordOptionStrikeMeta(r.put.symbol, r.put.iv || 50, r.put.ltp);
+    if (!isExchangeReal) {
+      for (const r of updatedStrikes) {
+        if (r.call?.symbol && r.call.ltp > 0) {
+          recordOptionStrikeMeta(r.call.symbol, r.call.iv || 50, r.call.ltp);
+        }
+        if (r.put?.symbol && r.put.ltp > 0) {
+          recordOptionStrikeMeta(r.put.symbol, r.put.iv || 50, r.put.ltp);
+        }
       }
     }
 
@@ -958,8 +1056,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
   const userManuallySelectedStrikeRef = useRef<boolean>(false);
 
   const scrollToAtm = useCallback(() => {
-    userManuallySelectedStrikeRef.current = false;
-    if (data?.strikes?.length) {
+    if (!userManuallySelectedStrikeRef.current && data?.strikes?.length) {
       const atmRow = data.strikes.find((s) => s.isAtm) || data.strikes[Math.floor(data.strikes.length / 2)];
       if (atmRow) {
         setSelectedContract({
@@ -996,13 +1093,22 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     }
   }, [data?.strikes]);
 
+  const foregroundLoadingRef = useRef<boolean>(false);
+  const pendingExpiryRef = useRef<string | null>(null);
+
   const loadChain = useCallback(async (isBackground = false) => {
+    // Never let a background poll supersede an in-flight foreground fetch (prevents permanent loading lock)
+    if (isBackground && foregroundLoadingRef.current) {
+      return;
+    }
+
     const reqId = ++modalReqIdRef.current;
     const targetUnderlying = optionChainUnderlying;
     const targetProvider = optionChainProvider;
     const targetExpiry = optionChainExpiry;
 
     if (!isBackground) {
+      foregroundLoadingRef.current = true;
       setLoading(true);
     }
     try {
@@ -1014,8 +1120,14 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         spotPrice: spotToUse,
       });
 
-      // DEF-OI-03 & Race Guard: Discard if component unmounted, superseded by newer request, or underlying changed
-      if (!isMountedRef.current || reqId !== modalReqIdRef.current || targetUnderlying !== optionChainUnderlying) {
+      // DEF-OI-03 & Race Guard: Discard if component unmounted, superseded by newer request, or underlying/provider changed
+      const liveState = useAppStore.getState();
+      if (
+        !isMountedRef.current ||
+        reqId !== modalReqIdRef.current ||
+        targetUnderlying !== liveState.optionChainUnderlying ||
+        targetProvider !== liveState.optionChainProvider
+      ) {
         return;
       }
 
@@ -1027,21 +1139,36 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         return;
       }
 
-      const effectiveSpot = spotToUse && spotToUse > 0 ? spotToUse : res.spotPrice;
+      const effectiveSpot =
+        res.dataProvenance === 'EXCHANGE_REAL' && res.spotPrice > 0
+          ? res.spotPrice
+          : spotToUse && spotToUse > 0
+            ? spotToUse
+            : res.spotPrice;
       const finalData = recalculateChainWithLiveSpot(res, effectiveSpot);
 
       lastLoadedExpiryRef.current = res.selectedExpiry || targetExpiry || null;
+      pendingExpiryRef.current = null;
       setData(finalData);
 
-      if (!optionChainExpiry && res.selectedExpiry) {
+      const isRequestedExpiryMissing =
+        !targetExpiry ||
+        (Array.isArray(res.availableExpiries) &&
+          res.availableExpiries.length > 0 &&
+          !res.availableExpiries.includes(targetExpiry));
+      if (res.selectedExpiry && isRequestedExpiryMissing) {
         setOptionChainExpiry(res.selectedExpiry);
       }
     } catch (err) {
       if (!isMountedRef.current || reqId !== modalReqIdRef.current) return;
+      pendingExpiryRef.current = null;
       console.warn('Failed to load option chain:', err);
     } finally {
-      if (!isBackground && reqId === modalReqIdRef.current && isMountedRef.current) {
-        setLoading(false);
+      if (!isBackground && reqId === modalReqIdRef.current) {
+        foregroundLoadingRef.current = false;
+        if (isMountedRef.current) {
+          setLoading(false);
+        }
       }
     }
   }, [optionChainUnderlying, optionChainProvider, optionChainExpiry, recalculateChainWithLiveSpot, setOptionChainExpiry]);
@@ -1061,16 +1188,22 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     // DEF-OI-01: When underlying or provider changes, immediately clear old data
     if (underlyingChanged || providerChanged) {
       isInitialOpenRef.current = false;
+      userManuallySelectedStrikeRef.current = false;
       setData(null);
       setSelectedContract(null);
       lastLoadedExpiryRef.current = null;
+      pendingExpiryRef.current = null;
       void loadChain(false);
       return;
     }
 
-    // Expiry change from user interaction (different from what's already loaded)
-    if (optionChainExpiry && optionChainExpiry !== lastLoadedExpiryRef.current) {
-      lastLoadedExpiryRef.current = optionChainExpiry;
+    // Expiry change from user interaction (different from what's already loaded or currently loading)
+    if (
+      optionChainExpiry &&
+      optionChainExpiry !== lastLoadedExpiryRef.current &&
+      optionChainExpiry !== pendingExpiryRef.current
+    ) {
+      pendingExpiryRef.current = optionChainExpiry;
       void loadChain(false);
       return;
     }
@@ -1082,7 +1215,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     }
   }, [isModalActive, optionChainUnderlying, optionChainExpiry, optionChainProvider, loadChain]);
 
-  // Continuous background synchronization (2000ms for live FYERS NSE / 1000ms for crypto / 5000ms NSE public fallback)
+  // Continuous background synchronization with per-effect in-flight guard & hidden-tab pause (zero UI lag)
   const loadChainRef = useRef(loadChain);
   loadChainRef.current = loadChain;
   const isFyersLiveSource = data?.source === 'FYERS_V3_OPTIONS_API';
@@ -1090,13 +1223,17 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
   useEffect(() => {
     if (!isModalActive) return;
     let active = true;
+    let localInFlight = false;
     const pollIntervalMs = isNseProvider(optionChainProvider)
-      ? (isFyersLiveSource ? 2000 : 5000)
-      : 1000;
+      ? (isFyersLiveSource ? 2500 : 4000)
+      : 2500;
     const intervalId = setInterval(() => {
-      if (active) {
-        void loadChainRef.current(true);
-      }
+      if (!active || localInFlight || foregroundLoadingRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      localInFlight = true;
+      void loadChainRef.current(true).finally(() => {
+        localInFlight = false;
+      });
     }, pollIntervalMs);
     return () => {
       active = false;
@@ -1125,6 +1262,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     if (isTest) return;
 
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setData((prev) => {
         if (!prev) return prev;
         if (isNseProvider(prev.provider) || prev.dataProvenance === 'EXCHANGE_REAL' || prev.status === 'UNAVAILABLE' || prev.status === 'STALE') {
@@ -1244,12 +1382,14 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     const atmRow = data.strikes.find((s) => s.isAtm) || data.strikes[Math.floor(data.strikes.length / 2)];
     if (!atmRow) return;
 
-    const current = selectedContractRef.current;
-    if (current && current.strike === atmRow.strike) {
+      const current = selectedContractRef.current;
+    if (current && current.strike === atmRow.strike && current.symbol === atmRow.call.symbol) {
       return;
     }
 
-    const currentExists = current && data.strikes.some((s) => s.strike === current.strike);
+    const currentExists =
+      current &&
+      data.strikes.some((s) => s.strike === current.strike && (s.call.symbol === current.symbol || s.put.symbol === current.symbol));
 
     if (!current || !currentExists || !hasInitializedContractRef.current || !userManuallySelectedStrikeRef.current) {
       hasInitializedContractRef.current = true;
@@ -1277,8 +1417,8 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
   // Auto-center table on ATM strike when strikes load or underlying/expiry changes
   useEffect(() => {
     if (data?.strikes?.length && !hasAutoCenteredRef.current) {
-      hasAutoCenteredRef.current = true;
       const timer = setTimeout(() => {
+        hasAutoCenteredRef.current = true;
         scrollToAtm();
       }, 100);
       return () => clearTimeout(timer);
@@ -1290,23 +1430,26 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     hasAutoCenteredRef.current = false;
   }, [optionChainUnderlying, optionChainExpiry, strikeRange]);
 
-  // Keep selected contract price synchronized with live ticking strikes and update ticker snapshots
+  // Keep selected contract price & symbol synchronized with live ticking strikes and expiry switches
   useEffect(() => {
     if (!selectedContract || !data?.strikes?.length) return;
     const matchRow = data.strikes.find((s) => s.strike === selectedContract.strike);
     if (!matchRow) return;
     const q = selectedContract.type === 'CALL' ? matchRow.call : matchRow.put;
-    if (q && q.ltp && q.ltp !== selectedContract.price) {
+    if (q && (q.symbol !== selectedContract.symbol || (q.ltp && q.ltp !== selectedContract.price))) {
       setSelectedContract((prev) => (prev ? {
         ...prev,
-        price: q.ltp,
+        symbol: q.symbol,
+        price: q.ltp > 0 ? q.ltp : prev.price,
         iv: q.iv ?? prev.iv,
         delta: q.delta ?? prev.delta,
         gamma: q.gamma ?? prev.gamma,
         theta: q.theta ?? prev.theta,
         vega: q.vega ?? prev.vega,
       } : null));
-      publishOptionTicker(selectedContract.symbol, q.ltp);
+      if (q.ltp > 0) {
+        publishOptionTicker(q.symbol, q.ltp, q.iv);
+      }
     }
   }, [data?.strikes, selectedContract?.symbol, selectedContract?.strike, selectedContract?.type, selectedContract?.price]);
 
@@ -1338,14 +1481,11 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       ? data.spotPrice
       : (currentLivePriceRef.current && currentLivePriceRef.current > 0 ? currentLivePriceRef.current : undefined);
 
-    const activeProviderUpper = (activeProvider || '').trim().toUpperCase();
     const resolvedExchange = isIndianOpt
       ? 'INDIAN_MARKET'
-      : activeProviderUpper === 'COINDCX' || activeProviderUpper === 'DELTA' || activeProviderUpper === 'DELTA_INDIA'
-      ? 'COINDCX'
-      : activeProviderUpper === 'BINANCE'
-      ? 'BINANCE_OPTIONS'
-      : 'DERIBIT';
+      : activeProvider.toUpperCase() === 'COINDCX'
+        ? 'COINDCX'
+        : 'DERIBIT';
 
     return {
       isIndianOpt,
@@ -1373,6 +1513,30 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     };
   };
 
+  const tradeToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showTradeToast = useCallback((message: string, durationMs = 3000) => {
+    if (tradeToastTimerRef.current !== null) {
+      clearTimeout(tradeToastTimerRef.current);
+      tradeToastTimerRef.current = null;
+    }
+    setTradeToast(message);
+    tradeToastTimerRef.current = setTimeout(() => {
+      tradeToastTimerRef.current = null;
+      if (isMountedRef.current) {
+        setTradeToast(null);
+      }
+    }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (tradeToastTimerRef.current !== null) {
+        clearTimeout(tradeToastTimerRef.current);
+        tradeToastTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const handleQuickTrade = (
     side: 'BUY' | 'SELL',
     symbol: string,
@@ -1385,15 +1549,17 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     theta?: number,
     vega?: number
   ) => {
+    if (!Number.isFinite(price) || price <= 0) {
+      showTradeToast('Cannot place order: contract price must be greater than 0.');
+      return;
+    }
     const qtyToUse = lotMeta.isIntegerLots
       ? Math.max(1, Math.round(orderQty || 1))
       : Math.max(0.01, orderQty || lotMeta.defaultLots || paperDefaultQty || 0.1);
     const meta = strike !== undefined && type
       ? buildOrderOptionMeta(symbol, price, strike, type, iv, delta, gamma, theta, vega)
       : null;
-    if (price > 0) {
-      publishOptionTicker(symbol, price);
-    }
+    publishOptionTicker(symbol, price);
     placePaperOrder({
       side,
       type: 'LIMIT',
@@ -1406,6 +1572,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       optionDetails: meta?.optionDetails,
     });
     if (strike !== undefined && type) {
+      userManuallySelectedStrikeRef.current = true;
       setSelectedContract({
         symbol,
         strike,
@@ -1420,13 +1587,16 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       });
       setOrderPrice(price);
     }
-    setTradeToast(`Placed Paper ${side} Limit for ${symbol} @ ${currencySymbol}${price}`);
-    setTimeout(() => setTradeToast(null), 3000);
+    showTradeToast(`Placed Paper ${side} Limit for ${symbol} @ ${currencySymbol}${price}`, 3000);
   };
 
   const handlePlaceOrderTicket = () => {
     if (!selectedContract) return;
-    const finalPrice = orderType === 'MARKET' ? selectedContract.price : (orderPrice || selectedContract.price);
+    const finalPrice = orderType === 'MARKET' ? selectedContract.price : (orderPrice > 0 ? orderPrice : selectedContract.price);
+    if (!Number.isFinite(finalPrice) || finalPrice <= 0) {
+      showTradeToast('Cannot place order: contract price must be greater than 0.');
+      return;
+    }
     const qtyToUse = lotMeta.isIntegerLots
       ? Math.max(1, Math.round(orderQty || 1))
       : Math.max(0.01, orderQty || lotMeta.defaultLots || paperDefaultQty || 0.1);
@@ -1456,10 +1626,10 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       optionDetails: meta.optionDetails,
     });
     const totalUnitsText = formatLotAmount(qtyToUse * lotMeta.lotSize);
-    setTradeToast(
-      `Placed Paper ${selectedContract.side} ${selectedContract.type} (${formatStrike(selectedContract.strike)}) @ ${currencySymbol}${finalPrice} (${qtyToUse} ${qtyToUse === 1 ? 'Lot' : 'Lots'} = ${totalUnitsText} ${lotMeta.unitLabel})`
+    showTradeToast(
+      `Placed Paper ${selectedContract.side} ${selectedContract.type} (${formatStrike(selectedContract.strike)}) @ ${currencySymbol}${finalPrice} (${qtyToUse} ${qtyToUse === 1 ? 'Lot' : 'Lots'} = ${totalUnitsText} ${lotMeta.unitLabel})`,
+      3500
     );
-    setTimeout(() => setTradeToast(null), 3500);
   };
 
   const formatLotAmount = (value: number) => {
@@ -1470,12 +1640,14 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
   };
 
   const formatStrike = (strike: number) => {
+    if (!Number.isFinite(strike)) return '—';
     if (strike >= 100) return strike.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 });
     if (strike >= 1) return strike.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 3 });
     return strike.toLocaleString(undefined, { minimumFractionDigits: 3, maximumFractionDigits: 5 });
   };
 
   const formatPrice = (price: number) => {
+    if (!Number.isFinite(price)) return '—';
     if (price >= 100) return price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     if (price >= 1) return price.toLocaleString(undefined, { minimumFractionDigits: 3, maximumFractionDigits: 3 });
     return price.toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 5 });
@@ -1527,7 +1699,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
 
   const formatOiChangePct = (quote: OptionContractQuote, strike?: number) => {
     let pct = quote.oiChangePct;
-    if (pct === undefined) {
+    if (pct === undefined || pct === null || !Number.isFinite(pct)) {
       if (!quote.oi || quote.oi <= 0) {
         pct = 0;
       } else {
@@ -1638,17 +1810,13 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                     textTransform: 'uppercase',
                     backgroundColor: isNseMode
                       ? 'rgba(16, 185, 129, 0.2)'
-                      : optionChainProvider === 'COINDCX'
-                      ? 'rgba(255, 115, 0, 0.2)'
                       : 'rgba(41, 98, 255, 0.2)',
-                    color: isNseMode ? '#10b981' : optionChainProvider === 'COINDCX' ? '#ff9800' : '#2962ff',
+                    color: isNseMode ? '#10b981' : '#2962ff',
                     padding: '2px 7px',
                     borderRadius: '4px',
                     border: `1px solid ${
                       isNseMode
                         ? 'rgba(16, 185, 129, 0.35)'
-                        : optionChainProvider === 'COINDCX'
-                        ? 'rgba(255, 115, 0, 0.35)'
                         : 'rgba(41, 98, 255, 0.35)'
                     }`,
                     letterSpacing: '0.05em',
@@ -1658,7 +1826,24 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                 </span>
 
                 {/* Live Real-Time Ticker Pulse Badge / Status Badge */}
-                {data?.status === 'UNAVAILABLE' ? (
+                {!data ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      fontSize: '10px',
+                      fontWeight: 600,
+                      color: '#94a3b8',
+                      backgroundColor: 'rgba(148, 163, 184, 0.12)',
+                      border: '1px solid rgba(148, 163, 184, 0.25)',
+                      padding: '2px 7px',
+                      borderRadius: '4px',
+                    }}
+                  >
+                    <span>LOADING</span>
+                  </div>
+                ) : data.status === 'UNAVAILABLE' ? (
                   <div
                     style={{
                       display: 'flex',
@@ -1675,7 +1860,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                   >
                     <span>UNAVAILABLE</span>
                   </div>
-                ) : data?.status === 'STALE' || (isNseMode && data?.statusReason?.toLowerCase().includes('closing/off-hours')) ? (
+                ) : data.status === 'DELAYED' ? (
                   <div
                     style={{
                       display: 'flex',
@@ -1683,14 +1868,31 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                       gap: '5px',
                       fontSize: '10px',
                       fontWeight: 600,
-                      color: data?.dataProvenance === 'EXCHANGE_REAL' ? '#38bdf8' : '#f59e0b',
-                      backgroundColor: data?.dataProvenance === 'EXCHANGE_REAL' ? 'rgba(56, 189, 248, 0.12)' : 'rgba(245, 158, 11, 0.12)',
-                      border: `1px solid ${data?.dataProvenance === 'EXCHANGE_REAL' ? 'rgba(56, 189, 248, 0.25)' : 'rgba(245, 158, 11, 0.25)'}`,
+                      color: '#f59e0b',
+                      backgroundColor: 'rgba(245, 158, 11, 0.12)',
+                      border: '1px solid rgba(245, 158, 11, 0.25)',
                       padding: '2px 7px',
                       borderRadius: '4px',
                     }}
                   >
-                    <span>{data?.dataProvenance === 'EXCHANGE_REAL' ? 'EXCHANGE CLOSING' : 'STALE'}</span>
+                    <span>DELAYED</span>
+                  </div>
+                ) : data.status === 'STALE' || (isNseMode && data.statusReason?.toLowerCase().includes('closing/off-hours')) ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      fontSize: '10px',
+                      fontWeight: 600,
+                      color: data.dataProvenance === 'EXCHANGE_REAL' ? '#38bdf8' : '#f59e0b',
+                      backgroundColor: data.dataProvenance === 'EXCHANGE_REAL' ? 'rgba(56, 189, 248, 0.12)' : 'rgba(245, 158, 11, 0.12)',
+                      border: `1px solid ${data.dataProvenance === 'EXCHANGE_REAL' ? 'rgba(56, 189, 248, 0.25)' : 'rgba(245, 158, 11, 0.25)'}`,
+                      padding: '2px 7px',
+                      borderRadius: '4px',
+                    }}
+                  >
+                    <span>{data.dataProvenance === 'EXCHANGE_REAL' ? 'EXCHANGE CLOSING' : 'STALE'}</span>
                   </div>
                 ) : (
                   <div
@@ -1744,10 +1946,26 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                 >
                   {currencySymbol}{data?.spotPrice ? formatPrice(data.spotPrice) : '---'}
                 </span>
-                <span style={{ color: '#089981', fontWeight: 600, display: 'flex', alignItems: 'center', fontSize: '11px' }}>
-                  <ArrowUpRight size={13} />
-                  +{data?.spotChange24hPct ?? 0.31}%
-                </span>
+                {(() => {
+                  const pct = data?.spotChange24hPct;
+                  const hasPct = typeof pct === 'number' && Number.isFinite(pct);
+                  const isNeg = hasPct && pct < 0;
+                  const isPos = hasPct && pct > 0;
+                  return (
+                    <span
+                      style={{
+                        color: isNeg ? '#f23645' : isPos ? '#089981' : themeStyles.subtextColor,
+                        fontWeight: 600,
+                        display: 'flex',
+                        alignItems: 'center',
+                        fontSize: '11px',
+                      }}
+                    >
+                      {isNeg ? <ArrowDownRight size={13} /> : <ArrowUpRight size={13} />}
+                      {hasPct ? `${isPos ? '+' : ''}${pct.toFixed(2)}%` : '--'}
+                    </span>
+                  );
+                })()}
               </div>
             </div>
           </div>
@@ -2037,10 +2255,8 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                               borderRadius: '3px',
                               backgroundColor: itemIsNse
                                 ? 'rgba(16, 185, 129, 0.18)'
-                                : item.provider === 'COINDCX'
-                                ? 'rgba(255, 115, 0, 0.18)'
                                 : 'rgba(41, 98, 255, 0.18)',
-                              color: itemIsNse ? '#10b981' : item.provider === 'COINDCX' ? '#ff9800' : '#2962ff',
+                              color: itemIsNse ? '#10b981' : '#2962ff',
                               fontWeight: 600,
                             }}
                           >
@@ -2099,8 +2315,6 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
             >
               {(isNseMode
                 ? NSE_POPULAR_SCRIPTS
-                : optionChainProvider === 'COINDCX' || optionChainProvider === 'DELTA'
-                ? ['BTC', 'ETH', 'XAUT', 'SOL']
                 : ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX']
               ).map((und) => (
                 <button
@@ -2126,7 +2340,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
               ))}
             </div>
 
-            {/* Provider Switcher (Deribit Benchmark benchmark, Delta Exchange, NSE India) */}
+            {/* Provider Switcher (Deribit, CoinDCX, NSE · FYERS) */}
             <div
               style={{
                 display: 'inline-flex',
@@ -2153,29 +2367,29 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                   transition: 'all 0.15s ease',
                 }}
                 onClick={() => handleSwitchProvider('DERIBIT')}
-                title="Deribit: Institutional Crypto Options Venue (>85% Global Volume)"
+                title="Deribit: Real-Time Crypto Options (BTC, ETH, SOL, XRP, AVAX)"
               >
                 Deribit
               </button>
               <button
                 type="button"
-                data-testid="opt-provider-delta"
+                data-testid="opt-provider-coindcx"
                 aria-label="CoinDCX"
                 style={{
                   padding: '4px 9px',
                   fontSize: '11px',
                   fontWeight: 600,
-                  color: optionChainProvider === 'DELTA' || optionChainProvider === 'COINDCX' ? '#ffffff' : themeStyles.pillText,
-                  backgroundColor: optionChainProvider === 'DELTA' || optionChainProvider === 'COINDCX' ? '#2962ff' : 'transparent',
+                  color: optionChainProvider === 'COINDCX' ? '#ffffff' : themeStyles.pillText,
+                  backgroundColor: optionChainProvider === 'COINDCX' ? '#f59e0b' : 'transparent',
                   border: 'none',
                   borderRadius: '6px',
                   cursor: 'pointer',
                   transition: 'all 0.15s ease',
                 }}
                 onClick={() => handleSwitchProvider('COINDCX')}
-                title="Delta Exchange (CoinDCX): Compliant Crypto Options for India"
+                title="CoinDCX: Live CoinDCX Underlying Spot/Futures anchored to Real-Time Deribit Option Chain"
               >
-                Delta Exchange
+                CoinDCX
               </button>
               <button
                 type="button"
@@ -2193,13 +2407,13 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                   transition: 'all 0.15s ease',
                 }}
                 onClick={() => handleSwitchProvider('NSE')}
-                title="NSE India: NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY & NSE F&O Equity Options (₹)"
+                title="NSE · FYERS: Live NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY & NSE F&O Stock Options (₹)"
               >
-                NSE India
+                NSE · FYERS
               </button>
             </div>
 
-            {/* Expiry Selector (Daily / Weekly / Monthly matching CoinDCX) */}
+            {/* Expiry Selector (Daily / Weekly / Monthly) */}
             <div
               style={{
                 display: 'inline-flex',
@@ -2276,7 +2490,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
               </select>
             </div>
 
-            {/* CoinDCX-Style Greeks Dropdown Selector */}
+            {/* Greeks Dropdown Selector */}
             <div ref={greeksDropdownRef} style={{ position: 'relative', display: 'inline-block' }}>
               <div
                 style={{
@@ -2552,7 +2766,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
               : data?.status === 'LIVE'
               ? (data?.source === 'FYERS_V3_OPTIONS_API'
                 ? 'Live real-time FYERS v3 feed: Genuine NSE LTP, Bid/Ask, Open Interest, Volume and Greeks (2s live sync).'
-                : `Live exchange feed: Genuine Open Interest, volume, mark prices and Greeks from ${data?.exchange || data?.provider || 'DELTA_INDIA'}.`)
+                : `Live exchange feed: Genuine Open Interest, volume, mark prices and Greeks from ${data?.exchange || data?.provider || 'DERIBIT'}.`)
               : 'Synthetic model — Black–Scholes estimates. Open interest, volume, prices and Greeks are not live exchange options data.'}
           </span>
           <span
@@ -2570,7 +2784,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
           </span>
         </div>
 
-        {/* Expiry Selector Bar (Delta Exchange & CoinDCX Style Expiry Ribbon + [ Chain | OI Chart | PCR Chart | Premium Chart ] Tab Switcher) */}
+        {/* Expiry Selector Bar (Expiry Ribbon + [ Chain | OI Chart | PCR Chart | Premium Chart ] Tab Switcher) */}
         <div
           className="option-chain-expiry-bar"
           data-testid="option-chain-expiry-bar"
@@ -2587,7 +2801,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
             flexShrink: 0,
           }}
         >
-          {/* CoinDCX Style [ Chain | OI Chart | PCR Chart | Premium Chart ] Tab Switcher */}
+          {/* [ Chain | OI Chart | PCR Chart | Premium Chart ] Tab Switcher */}
           <div
             className="option-chain-view-switcher"
             data-testid="option-chain-view-switcher"
@@ -2796,10 +3010,10 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
             <div>
               <span style={{ color: themeStyles.subtextColor }}>PCR:</span>{' '}
               <span style={{ fontWeight: 600, color: '#ffd166' }}>
-                {data?.pcrRatio ?? 0.89}
+                {data && Number.isFinite(currentPcr) ? currentPcr.toFixed(2) : '---'}
               </span>{' '}
-              <span style={{ fontSize: '10px', color: themeStyles.subtextColor }}>
-                ({(data?.pcrRatio ?? 0.89) < 1 ? 'Bullish / Put Light' : 'Bearish / Put Heavy'})
+              <span style={{ fontSize: '10px', color: data ? pcrSentiment.color : themeStyles.subtextColor }}>
+                ({data ? pcrSentiment.label : 'Loading'})
               </span>
             </div>
             <div style={{ width: '1px', height: '14px', backgroundColor: themeStyles.ribbonBorder }} />
@@ -2891,7 +3105,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
           </div>
         )}
 
-        {/* Main Content Area: Table on Left + CoinDCX-Style Order Drawer on Right */}
+        {/* Main Content Area: Table on Left + Order Drawer on Right */}
         <div style={{ flex: 1, display: 'flex', overflow: 'hidden', position: 'relative' }}>
           {viewMode === 'chain' ? (
             /* Option Chain Table Grid */
@@ -3098,8 +3312,8 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                               </>
                             ) : (
                               <>
-                                Worldwide crypto options exchanges (Deribit, Delta India) do not list options contracts for {optionChainUnderlying}.
-                                Genuine exchange options are available for: <strong>BTC, ETH, SOL, XRP, AVAX, TRX, HYPE, and XAUT</strong>.
+                                Deribit crypto options do not list contracts for {optionChainUnderlying}.
+                                Genuine exchange options are available for: <strong>BTC, ETH, SOL, XRP, AVAX, TRX, and HYPE</strong>.
                               </>
                             )}
                           </div>
@@ -3107,8 +3321,6 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center', marginTop: '6px' }}>
                           {(isNseMode
                             ? ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'RELIANCE']
-                            : optionChainProvider === 'COINDCX' || optionChainProvider === 'DELTA'
-                            ? ['BTC', 'ETH', 'XAUT', 'SOL']
                             : ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX']
                           ).map((sym) => (
                             <button
@@ -3825,7 +4037,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
               }}
             />
           ) : viewMode === 'chart' ? (
-            /* CoinDCX OI Chart View */
+            /* OI Chart View */
             <div
               className="option-chain-chart-container"
               data-testid="option-chain-chart-container"
@@ -4210,7 +4422,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                                   opacity: isHovered || !hoveredChartStrike ? 1.0 : 0.6,
                                 }}
                                 onClick={() => {
-                                  handleQuickTrade('BUY', s.call.symbol, s.call.ltp, s.strike, 'CALL', s.call.iv, s.call.delta, s.call.gamma, s.call.theta, s.call.vega);
+                                  userManuallySelectedStrikeRef.current = true;
                                   setSelectedContract({
                                     symbol: s.call.symbol,
                                     strike: s.strike,
@@ -4224,10 +4436,13 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                                     vega: s.call.vega,
                                   });
                                   setOrderPrice(s.call.ltp);
+                                  if (s.call.ltp > 0) {
+                                    publishOptionTicker(s.call.symbol, s.call.ltp);
+                                  }
                                   setIsOrderPanelOpen(true);
                                 }}
                               >
-                                <title>{`Call OI: ${s.call.oi} (Click to Buy Call)`}</title>
+                                <title>{`Call OI: ${(s.call.oi ?? 0).toLocaleString()} (Click to open in Ticket Drawer)`}</title>
                               </rect>
 
                               {/* Put Bar (Red) */}
@@ -4244,7 +4459,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                                   opacity: isHovered || !hoveredChartStrike ? 1.0 : 0.6,
                                 }}
                                 onClick={() => {
-                                  handleQuickTrade('SELL', s.put.symbol, s.put.ltp, s.strike, 'PUT', s.put.iv, s.put.delta, s.put.gamma, s.put.theta, s.put.vega);
+                                  userManuallySelectedStrikeRef.current = true;
                                   setSelectedContract({
                                     symbol: s.put.symbol,
                                     strike: s.strike,
@@ -4258,10 +4473,13 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                                     vega: s.put.vega,
                                   });
                                   setOrderPrice(s.put.ltp);
+                                  if (s.put.ltp > 0) {
+                                    publishOptionTicker(s.put.symbol, s.put.ltp);
+                                  }
                                   setIsOrderPanelOpen(true);
                                 }}
                               >
-                                <title>{`Put OI: ${s.put.oi} (Click to Sell Put)`}</title>
+                                <title>{`Put OI: ${(s.put.oi ?? 0).toLocaleString()} (Click to open in Ticket Drawer)`}</title>
                               </rect>
 
                               {/* RES Badge above Call Bar */}
@@ -4391,18 +4609,17 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                     </span>
                   </div>
 
-                  {/* Expiry-wise PCR Trend Chips */}
+                  {/* Expiry Quick Switcher Chips (Active expiry shows genuine PCR; other expiries show DTE without synthetic PCR fabrication) */}
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
-                    <span style={{ fontSize: '10px', color: themeStyles.subtextColor }}>Expiry Trend:</span>
+                    <span style={{ fontSize: '10px', color: themeStyles.subtextColor }}>Expiries:</span>
                     {(data?.availableExpiriesMeta ?? []).slice(0, 6).map((exp) => {
                       const isThis = (optionChainExpiry || data?.selectedExpiry) === exp.code;
-                      const expPcr = Number((currentPcr * (1 + (exp.dte - 1) * 0.015)).toFixed(2));
                       return (
                         <button
                           key={exp.code}
                           type="button"
                           onClick={() => setOptionChainExpiry(exp.code)}
-                          title={`Switch to ${exp.formatted} (PCR: ${expPcr})`}
+                          title={isThis ? `Active expiry ${exp.formatted} (PCR: ${currentPcr.toFixed(2)})` : `Switch to ${exp.formatted} (${exp.dte}d)`}
                           style={{
                             padding: '2px 6px',
                             fontSize: '10px',
@@ -4415,7 +4632,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                             cursor: 'pointer',
                           }}
                         >
-                          {exp.label || exp.code}: {expPcr}
+                          {exp.label || exp.code}{isThis ? `: ${currentPcr.toFixed(2)}` : ` (${Math.round(exp.dte)}d)`}
                         </button>
                       );
                     })}
@@ -4752,7 +4969,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
             </div>
           )}
 
-          {/* Right Order Ticket Drawer (CoinDCX Style) */}
+          {/* Right Order Ticket Drawer */}
           {isOrderPanelOpen && selectedContract && (
             <div
               className="option-chain-order-drawer"
@@ -4796,14 +5013,15 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                 </button>
               </div>
 
-              {/* Interactive Option Contract Candlestick Chart & Greeks */}
+              {/* Interactive Option Contract Candlestick Chart & Greeks (skip duplicate mount in Premium viewMode) */}
+              {viewMode !== 'premium' && (
               <OptionContractMiniChart
                 contract={selectedContract}
                 underlyingPrice={data?.spotPrice}
                 currencySymbol={currencySymbol}
                 isDark={isDark}
                 onOpenInMainTab={() => {
-                  publishOptionTicker(selectedContract.symbol, selectedContract.price);
+                  publishOptionTicker(selectedContract.symbol, selectedContract.price, selectedContract.iv);
                   addChartTab({
                     symbol: selectedContract.symbol,
                     instrumentId: `OPTION:${selectedContract.symbol}`,
@@ -4818,6 +5036,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                   }
                 }}
               />
+              )}
 
               {/* Side Switcher: BUY / SELL */}
               <div
@@ -5022,7 +5241,13 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                   <button
                     type="button"
                     disabled={orderType === 'MARKET'}
-                    onClick={() => setOrderPrice((prev) => Math.max(0.01, Number((prev - 5).toFixed(2))))}
+                    onClick={() =>
+                      setOrderPrice((prev) => {
+                        const step = prev >= 100 ? 5 : prev >= 10 ? 1 : prev >= 1 ? 0.1 : 0.01;
+                        const dec = step < 0.1 ? 4 : 2;
+                        return Math.max(step < 0.1 ? 0.0001 : 0.01, Number((prev - step).toFixed(dec)));
+                      })
+                    }
                     style={{
                       border: 'none',
                       background: 'transparent',
@@ -5035,9 +5260,13 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                   </button>
                   <input
                     type="number"
+                    min={0.0001}
                     disabled={orderType === 'MARKET'}
                     value={orderType === 'MARKET' ? selectedContract.price : orderPrice}
-                    onChange={(e) => setOrderPrice(Number(e.target.value))}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v >= 0) setOrderPrice(v);
+                    }}
                     style={{
                       flex: 1,
                       backgroundColor: 'transparent',
@@ -5053,7 +5282,13 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                   <button
                     type="button"
                     disabled={orderType === 'MARKET'}
-                    onClick={() => setOrderPrice((prev) => Number((prev + 5).toFixed(2)))}
+                    onClick={() =>
+                      setOrderPrice((prev) => {
+                        const step = prev >= 100 ? 5 : prev >= 10 ? 1 : prev >= 1 ? 0.1 : 0.01;
+                        const dec = step < 0.1 ? 4 : 2;
+                        return Number((prev + step).toFixed(dec));
+                      })
+                    }
                     style={{
                       border: 'none',
                       background: 'transparent',

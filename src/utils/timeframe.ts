@@ -378,6 +378,7 @@ export function isCandleSeriesContinuous(
   candles: readonly { openTimeMs: number }[],
   timeframe: string,
   identityKey: string,
+  knownGaps?: readonly { gapStartMs: number; gapEndMs: number }[],
 ): boolean {
   if (candles.length < 2) return true;
   const tfSec = getNominalTimeframeDurationSec(timeframe);
@@ -395,6 +396,10 @@ export function isCandleSeriesContinuous(
   const bareSym = extractBareSymbol(upperId);
   const is247 = (!isExnessOrForex && !isIndianMarket) || CRYPTO_247_SYMBOLS.has(bareSym);
   const hasDailyBreak = FOREX_DAILY_BREAK_SYMBOLS.has(bareSym);
+  const isCoveredByKnownGap = (prevMs: number, currMs: number): boolean => {
+    if (!knownGaps || knownGaps.length === 0) return false;
+    return knownGaps.some((g) => g.gapStartMs <= currMs && g.gapEndMs >= prevMs);
+  };
 
   for (let i = 1; i < candles.length; i += 1) {
     const prevMs = candles[i - 1].openTimeMs;
@@ -405,6 +410,7 @@ export function isCandleSeriesContinuous(
     // Calendar month / year lengths vary (1M: 28..31d, 12M: 365..366d)
     if (timeframe === '1M' && diffMs <= 34 * 86_400_000) continue;
     if (timeframe === '12M' && diffMs <= 370 * 86_400_000) continue;
+    if (isCoveredByKnownGap(prevMs, currMs)) continue;
 
     if (is247) return false;
 
@@ -452,12 +458,22 @@ export function computeReplayCutoffTimestampMs(
   candles: readonly { openTimeMs: number }[],
   isReplayActive: boolean,
 ): number | null {
-  if (!isReplayActive || candles.length === 0) return null;
+  if (!isReplayActive) return null;
+  if (candles.length === 0) return 0;
   const last = candles[candles.length - 1];
   let intervalMs = 60_000;
   if (candles.length >= 2) {
-    const diff = last.openTimeMs - candles[candles.length - 2].openTimeMs;
-    if (diff > 0) intervalMs = diff;
+    // Use 25th-percentile positive diff over recent bars (immune to weekend/session gaps)
+    const diffs: number[] = [];
+    const start = Math.max(1, candles.length - 12);
+    for (let i = start; i < candles.length; i++) {
+      const diff = candles[i].openTimeMs - candles[i - 1].openTimeMs;
+      if (diff > 0) diffs.push(diff);
+    }
+    if (diffs.length > 0) {
+      diffs.sort((a, b) => a - b);
+      intervalMs = diffs[Math.floor(diffs.length * 0.25)];
+    }
   }
   return last.openTimeMs + intervalMs - 1;
 }

@@ -30,8 +30,8 @@ describe('ISTS-6.6 — Frontend Scanner Endurance & High-Volume Stability', () =
       sourceEventId: `src-${i}`,
       sourceType: i % 2 === 0 ? 'BIG_TRADE' : 'LIQUIDITY_WALL',
       scannerId: `sc-${i % 5}`,
-      instrumentId: i % 2 === 0 ? 'BINANCE:SPOT:BTCUSDT' : 'COINDCX:SPOT:ETHUSDT',
-      provider: i % 2 === 0 ? 'BINANCE' : 'COINDCX',
+      instrumentId: i % 2 === 0 ? 'BINANCE:SPOT:BTCUSDT' : 'BINANCE:SPOT:ETHUSDT',
+      provider: 'BINANCE',
       productType: 'SPOT',
       symbol: i % 2 === 0 ? 'BTCUSDT' : 'ETHUSDT',
       timestampMs: 1700000000000 + i * 1000,
@@ -56,7 +56,7 @@ describe('ISTS-6.6 — Frontend Scanner Endurance & High-Volume Stability', () =
       suppressionCount: 0,
       chartContext: {
         symbol: i % 2 === 0 ? 'BTCUSDT' : 'ETHUSDT',
-        instrument_id: i % 2 === 0 ? 'BINANCE:SPOT:BTCUSDT' : 'COINDCX:SPOT:ETHUSDT',
+        instrument_id: i % 2 === 0 ? 'BINANCE:SPOT:BTCUSDT' : 'BINANCE:SPOT:ETHUSDT',
         timestamp_ms: 1700000000000 + i * 1000,
       },
     }));

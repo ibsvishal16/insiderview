@@ -52,8 +52,52 @@ export function buildVolumeHistogramData(
   const bullishRgba = hexToRgba(bullishHex, opacity);
   const bearishRgba = hexToRgba(bearishHex, opacity);
 
-  const dedupedByTimeSec = new Map<number, HistogramData<UTCTimestamp>>();
+  // Fast linear pass when timestamps are already strictly ascending (true for validated series)
+  const fastBars: HistogramData<UTCTimestamp>[] = [];
+  let prevTimeSec = -1;
   let missingVolumeCount = 0;
+  let needsFallbackDedupe = false;
+
+  for (let i = 0; i < sources.length; i++) {
+    const src = sources[i];
+    if (!src || typeof src !== 'object') {
+      missingVolumeCount += 1;
+      continue;
+    }
+    const timeSec =
+      typeof src.timeSec === 'number' && Number.isFinite(src.timeSec) && src.timeSec > 0
+        ? Math.floor(src.timeSec)
+        : typeof src.openTimeMs === 'number' &&
+            Number.isFinite(src.openTimeMs) &&
+            src.openTimeMs > 0
+          ? Math.floor(src.openTimeMs / 1000)
+          : 0;
+    if (timeSec <= 0 || src.volumeAvailable === false || !isValidVolumeValue(src.volume)) {
+      missingVolumeCount += 1;
+      continue;
+    }
+    if (timeSec <= prevTimeSec) {
+      needsFallbackDedupe = true;
+      break;
+    }
+    prevTimeSec = timeSec;
+    const isBullish = src.direction !== undefined ? src.direction === 1 : src.close >= src.open;
+    fastBars.push({
+      time: timeSec as UTCTimestamp,
+      value: src.volume,
+      color: isBullish ? bullishRgba : bearishRgba,
+    });
+  }
+
+  if (!needsFallbackDedupe) {
+    return {
+      bars: fastBars,
+      missingVolumeCount,
+    };
+  }
+
+  const dedupedByTimeSec = new Map<number, HistogramData<UTCTimestamp>>();
+  missingVolumeCount = 0;
 
   for (const src of sources) {
     if (!src || typeof src !== 'object') {

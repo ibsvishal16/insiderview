@@ -35,6 +35,7 @@ export const FyersSettingsModal: React.FC = () => {
   const [pin, setPin] = useState('');
   const [totpKey, setTotpKey] = useState('');
   const [accessToken, setAccessToken] = useState('');
+  const [redirectUri, setRedirectUri] = useState('https://trade.fyers.in/api-login/redirect-uri/index.html');
 
   // Password visibility
   const [showSecret, setShowSecret] = useState(false);
@@ -49,7 +50,12 @@ export const FyersSettingsModal: React.FC = () => {
       setTestResult(null);
       return;
     }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
     loadConfig();
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen]);
 
   const loadConfig = async () => {
@@ -58,11 +64,14 @@ export const FyersSettingsModal: React.FC = () => {
       const cfg = await backendClient.getFyersConfig();
       if (cfg) {
         setConfigView(cfg);
-        if (cfg.appId || cfg.appIdMasked) setAppId(cfg.appId || cfg.appIdMasked);
-        if (cfg.fyersId) setFyersId(cfg.fyersId);
-        if (cfg.hasSecretKey) setSecretKey('***');
-        if (cfg.hasPin) setPin('****');
-        if (cfg.hasTotpKey) setTotpKey('***');
+        setAppId(cfg.appId || '');
+        setFyersId(cfg.fyersId || '');
+        // Never pre-fill masked asterisks into editable secret inputs — show crisp placeholders instead
+        setSecretKey('');
+        setPin('');
+        setTotpKey('');
+        setAccessToken('');
+        setRedirectUri(cfg.redirectUri || 'https://trade.fyers.in/api-login/redirect-uri/index.html');
         if (!cfg.hasSession && cfg.lastError) {
           setTestResult({
             success: false,
@@ -71,7 +80,10 @@ export const FyersSettingsModal: React.FC = () => {
         }
       }
     } catch (err) {
-      console.error('Failed to load FYERS config:', err);
+      setTestResult({
+        success: false,
+        message: err instanceof Error ? err.message : 'Failed to load FYERS configuration.',
+      });
     } finally {
       setIsLoading(false);
     }
@@ -85,11 +97,12 @@ export const FyersSettingsModal: React.FC = () => {
     try {
       const payload: Partial<FyersConfigPayload> = {
         appId: appId.trim(),
-        secretKey: secretKey.trim(),
+        secretKey: secretKey.trim() || undefined,
         fyersId: fyersId.trim(),
-        pin: pin.trim(),
-        totpKey: totpKey.trim(),
+        pin: pin.trim() || undefined,
+        totpKey: totpKey.trim() || undefined,
         accessToken: accessToken.trim() || undefined,
+        redirectUri: redirectUri.trim() || undefined,
       };
       const res = await backendClient.testFyersConnection(payload);
       setTestResult(res);
@@ -120,21 +133,24 @@ export const FyersSettingsModal: React.FC = () => {
       const payload: Partial<FyersConfigPayload> = {
         enabled: true,
         appId: appId.trim(),
-        secretKey: secretKey.trim(),
+        secretKey: secretKey.trim() || undefined,
         fyersId: fyersId.trim(),
-        pin: pin.trim(),
-        totpKey: totpKey.trim(),
+        pin: pin.trim() || undefined,
+        totpKey: totpKey.trim() || undefined,
         accessToken: accessToken.trim() || undefined,
+        redirectUri: redirectUri.trim() || undefined,
       };
       const updated = await backendClient.saveFyersConfig(payload);
       if (updated) {
         setConfigView(updated);
       }
       bumpProviderConfigVersion();
-      if (updated && !updated.hasSession && updated.lastError) {
+      if (updated && !updated.hasSession) {
         setTestResult({
           success: false,
-          message: updated.lastError,
+          message:
+            updated.lastError ||
+            'Credentials saved, but live session is not active yet. Click "Test & Verify Token" or complete all Auto-TOTP fields.',
         });
         return;
       }
@@ -163,21 +179,29 @@ export const FyersSettingsModal: React.FC = () => {
         setPin('');
         setTotpKey('');
         setAccessToken('');
+        setRedirectUri('https://trade.fyers.in/api-login/redirect-uri/index.html');
         setTestResult(null);
         bumpProviderConfigVersion();
       }
     } catch (err) {
-      console.error('Failed to disconnect FYERS:', err);
+      setTestResult({
+        success: false,
+        message: err instanceof Error ? err.message : 'Failed to disconnect FYERS.',
+      });
     } finally {
       setIsSaving(false);
     }
   };
 
+  const hasSecret = Boolean(secretKey.trim() || configView?.hasSecretKey);
+  const hasPinVal = Boolean(pin.trim() || configView?.hasPin);
+  const hasTotpVal = Boolean(totpKey.trim() || configView?.hasTotpKey);
   const isConnected = Boolean(configView?.hasSession);
   const isSaveEnabled = Boolean(
     !isSaving &&
       !isTesting &&
-      ((appId.trim() && secretKey.trim() && fyersId.trim() && pin.trim() && totpKey.trim()) || accessToken.trim() || configView?.configured)
+      appId.trim() &&
+      ((hasSecret && fyersId.trim() && hasPinVal && hasTotpVal) || accessToken.trim() || configView?.configured),
   );
 
   return (
@@ -354,7 +378,11 @@ export const FyersSettingsModal: React.FC = () => {
                       type={showSecret ? 'text' : 'password'}
                       value={secretKey}
                       onChange={(e) => setSecretKey(e.target.value)}
-                      placeholder="e.g. sec_xxxxxxxxxxxxxxxx"
+                      placeholder={
+                        configView?.hasSecretKey
+                          ? 'Saved securely — leave blank to keep'
+                          : 'e.g. sec_xxxxxxxxxxxxxxxx'
+                      }
                       className="tv-setting-input"
                       style={{ width: '100%', height: 32, fontSize: 12, paddingRight: 32 }}
                     />
@@ -391,7 +419,7 @@ export const FyersSettingsModal: React.FC = () => {
                         maxLength={4}
                         value={pin}
                         onChange={(e) => setPin(e.target.value)}
-                        placeholder="e.g. 1234"
+                        placeholder={configView?.hasPin ? 'Saved — leave blank to keep' : 'e.g. 1234'}
                         className="tv-setting-input"
                         style={{ width: '100%', height: 32, fontSize: 12, paddingRight: 32 }}
                       />
@@ -424,7 +452,11 @@ export const FyersSettingsModal: React.FC = () => {
                         type={showTotp ? 'text' : 'password'}
                         value={totpKey}
                         onChange={(e) => setTotpKey(e.target.value)}
-                        placeholder="e.g. JBSWY3DPEHPK3PXP"
+                        placeholder={
+                          configView?.hasTotpKey
+                            ? 'Saved securely — leave blank to keep'
+                            : 'e.g. JBSWY3DPEHPK3PXP'
+                        }
                         className="tv-setting-input"
                         style={{ width: '100%', height: 32, fontSize: 12, paddingRight: 32 }}
                       />
@@ -449,6 +481,21 @@ export const FyersSettingsModal: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Redirect URI (Optional) */}
+                <div>
+                  <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
+                    MyAPI Redirect URI (Must match myapi.fyers.in)
+                  </label>
+                  <input
+                    type="text"
+                    value={redirectUri}
+                    onChange={(e) => setRedirectUri(e.target.value)}
+                    placeholder="https://trade.fyers.in/api-login/redirect-uri/index.html"
+                    className="tv-setting-input"
+                    style={{ width: '100%', height: 32, fontSize: 11.5 }}
+                  />
+                </div>
+
                 {/* Direct Access Token (Optional Alternative) */}
                 <div>
                   <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#787b86', marginBottom: 4 }}>
@@ -458,7 +505,11 @@ export const FyersSettingsModal: React.FC = () => {
                     type="password"
                     value={accessToken}
                     onChange={(e) => setAccessToken(e.target.value)}
-                    placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                    placeholder={
+                      configView?.hasSession
+                        ? `Active session (${configView.tokenMasked || 'token stored'}) — leave blank to keep`
+                        : 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...'
+                    }
                     className="tv-setting-input"
                     style={{ width: '100%', height: 32, fontSize: 12 }}
                   />

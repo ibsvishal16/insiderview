@@ -13,13 +13,13 @@ import type { CanonicalCandle, Instrument } from '../types/market';
 
 const CATALOG: Instrument[] = [
   {
-    id: 'COINDCX:SPOT:BTCUSDT',
+    id: 'BINANCE:SPOT:BTCUSDT',
     symbol: 'BTCUSDT',
     displayName: 'Bitcoin / Tether (Spot)',
     assetCategory: 'CRYPTO',
     baseCurrency: 'BTC',
     quoteCurrency: 'USDT',
-    dataProvider: 'COINDCX',
+    dataProvider: 'BINANCE',
     productType: 'SPOT',
     providerSymbol: 'BTCUSDT',
     providerPair: 'B-BTC_USDT',
@@ -40,7 +40,7 @@ function makeCandles(count = 40): CanonicalCandle[] {
     const open = price;
     const close = price + dir * 25;
     out.push({
-      instrumentId: 'COINDCX:SPOT:BTCUSDT',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       timeframe: '1h',
       openTimeMs: baseMs + i * 3600_000,
@@ -50,7 +50,7 @@ function makeCandles(count = 40): CanonicalCandle[] {
       close,
       volume: 10 + i,
       isComplete: true,
-      source: 'COINDCX_SPOT_REST',
+      source: 'BINANCE_SPOT_REST',
       ingestedAt: new Date(baseMs).toISOString(),
     });
     price = close;
@@ -87,7 +87,7 @@ function setupMockBridge() {
     },
     candles: {
       get: vi.fn().mockResolvedValue({
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         symbol: 'BTCUSDT',
         timeframe: '1h',
         count: TEST_CANDLES.length,
@@ -168,7 +168,7 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     act(() => {
       useAppStore.getState().addDrawing({
         id: 'drw-trend-1',
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         tool: 'trendline',
         points: [
           { timeSec: t0, price: 74010 },
@@ -250,7 +250,7 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     act(() => {
       useAppStore.getState().addDrawing({
         id: 'drw-hline-1',
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         tool: 'hline',
         points: [{ timeSec: t0, price: 74000 }],
         color: '#2962FF',
@@ -340,7 +340,7 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     act(() => {
       useAppStore.getState().addDrawing({
         id: 'drw-pr-1',
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         tool: 'measure',
         points: [
           { timeSec: t0, price: 74200 },
@@ -450,7 +450,7 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     act(() => {
       useAppStore.getState().addDrawing({
         id: 'drw-rect-1',
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         tool: 'rectangle',
         points: [
           { timeSec: t0, price: 74060 },
@@ -955,7 +955,7 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     act(() => {
       useAppStore.getState().addDrawing({
         id: 'drw-sync-1',
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         tool: 'trendline',
         points: [
           { timeSec: t0, price: 74020 },
@@ -1113,7 +1113,7 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
       for (const item of cases) {
         useAppStore.getState().addDrawing({
           id: item.id,
-          instrumentId: 'COINDCX:SPOT:BTCUSDT',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
           tool: item.tool,
           points: item.points,
           color: '#2962FF',
@@ -1176,7 +1176,7 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     act(() => {
       useAppStore.getState().addDrawing({
         id: 'test-vline-badge-1',
-        instrumentId: 'COINDCX:SPOT:BTCUSDT',
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
         tool: 'vline',
         points: [{ timeSec: lastCandleSec, price: 74000 }],
         color: '#2962FF',

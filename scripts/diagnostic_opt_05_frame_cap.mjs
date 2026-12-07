@@ -282,10 +282,10 @@ async function main() {
   await cdp.eval(`(() => {
     const store = (window.__APP_STORE__ || window.__appStore)?.getState?.();
     const inst = {
-      id: 'COINDCX:SPOT:BTCUSDT',
+      id: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
       name: 'Bitcoin',
-      provider: 'COINDCX',
+      provider: 'BINANCE',
       productType: 'SPOT',
       baseAsset: 'BTC',
       quoteAsset: 'USDT',
@@ -535,7 +535,7 @@ async function main() {
               seq: barT,
               timestampMs: Date.now(),
               payload: {
-                instrumentId: 'COINDCX:SPOT:BTCUSDT',
+                instrumentId: 'BINANCE:SPOT:BTCUSDT',
                 symbol: 'BTCUSDT',
                 timeframe: '15m',
                 candle: {
@@ -601,9 +601,9 @@ async function main() {
               timestampMs: Date.now(),
               payload: {
                 isBenchmark: true,
-                instrumentId: 'COINDCX:SPOT:BTCUSDT',
+                instrumentId: 'BINANCE:SPOT:BTCUSDT',
                 symbol: 'BTCUSDT',
-                provider: 'COINDCX',
+                provider: 'BINANCE',
                 productType: 'SPOT',
                 tickSize,
                 status: 'SYNCHRONIZED',
@@ -696,9 +696,9 @@ async function main() {
               timestampMs: Date.now(),
               payload: {
                 isBenchmark: true,
-                instrumentId: 'COINDCX:SPOT:BTCUSDT',
+                instrumentId: 'BINANCE:SPOT:BTCUSDT',
                 symbol: 'BTCUSDT',
-                provider: 'COINDCX',
+                provider: 'BINANCE',
                 productType: 'SPOT',
                 tickSize,
                 status: 'SYNCHRONIZED',
@@ -751,7 +751,7 @@ async function main() {
               seq: barT,
               timestampMs: Date.now(),
               payload: {
-                instrumentId: 'COINDCX:SPOT:BTCUSDT',
+                instrumentId: 'BINANCE:SPOT:BTCUSDT',
                 symbol: 'BTCUSDT',
                 timeframe: '15m',
                 candle: {
@@ -795,9 +795,9 @@ async function main() {
               timestampMs: Date.now(),
               payload: {
                 isBenchmark: true,
-                instrumentId: 'COINDCX:SPOT:BTCUSDT',
+                instrumentId: 'BINANCE:SPOT:BTCUSDT',
                 symbol: 'BTCUSDT',
-                provider: 'COINDCX',
+                provider: 'BINANCE',
                 productType: 'SPOT',
                 tickSize,
                 status: 'SYNCHRONIZED',
