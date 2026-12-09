@@ -87,6 +87,8 @@ function resolveMedianThreshold(values: number[], multiplier: number, fallback: 
  * - Continuation DOWN: next red brick steps cleanly [bandLow - R, bandLow]
  * - Reversal UP (1x R bounce): green brick shares trough band [bandLow, bandHigh]
  */
+const MAX_DERIVED_ORDERFLOW_BARS = 10_000;
+
 export function buildRangeBars(
   candles: readonly CanonicalCandle[],
   configuredRangeSize?: number | null,
@@ -103,11 +105,27 @@ export function buildRangeBars(
       ? configuredRangeSize
       : resolveAutoRangeSize(candles, pipSize, alreadyValidated);
 
+  // Pre-bound input candle tail if fixed rangeSize is tiny relative to multi-thousand-candle history (prevents OOM)
+  let estRangeBars = 0;
+  let startCandleIdx = candles.length;
+  for (let i = candles.length - 1; i >= 0; i -= 1) {
+    const c = candles[i];
+    const span = Math.max(0, c.high - c.low);
+    const gap = i > 0 ? Math.abs(c.open - candles[i - 1].close) : 0;
+    const approx = Math.min(256, Math.ceil((span * 2 + gap) / rangeSize));
+    if (estRangeBars + approx > MAX_DERIVED_ORDERFLOW_BARS && startCandleIdx < candles.length) {
+      break;
+    }
+    estRangeBars += approx;
+    startCandleIdx = i;
+  }
+  const boundedCandles = startCandleIdx > 0 ? candles.slice(startCandleIdx) : candles;
+
   const bars: DerivedOrderflowBar[] = [];
   let lastSec = 0;
 
   // Snap starting anchor cleanly onto range grid for crisp round levels
-  const anchor = Math.round(candles[0].open / rangeSize) * rangeSize || candles[0].open;
+  const anchor = Math.round(boundedCandles[0].open / rangeSize) * rangeSize || boundedCandles[0].open;
   let bandLow = anchor;
   let bandHigh = anchor;
   let lastDir: 1 | -1 | 0 = 0;
@@ -115,7 +133,7 @@ export function buildRangeBars(
   let curDelta = 0;
   let formingHigh = anchor;
   let formingLow = anchor;
-  let curSourceMs = candles[0].openTimeMs;
+  let curSourceMs = boundedCandles[0].openTimeMs;
   const eps = rangeSize * 1e-9;
 
   const emitBrick = (
@@ -150,8 +168,8 @@ export function buildRangeBars(
     formingLow = outClose;
   };
 
-  for (let i = 0; i < candles.length; i++) {
-    const c = candles[i];
+  for (let i = 0; i < boundedCandles.length; i++) {
+    const c = boundedCandles[i];
     curSourceMs = c.openTimeMs;
     const candleVol = Math.max(0, c.volume || 0);
     const candleDelta = estimateCandleDelta(c);
@@ -252,13 +270,21 @@ export function buildRangeBars(
       curVol = 0;
       curDelta = 0;
     }
+
+    if (bars.length > MAX_DERIVED_ORDERFLOW_BARS + 2_000) {
+      const dropCount = bars.length - MAX_DERIVED_ORDERFLOW_BARS;
+      const dropped = bars.splice(0, dropCount);
+      for (const d of dropped) {
+        timeMap.delete(d.logicalTimeSec);
+      }
+    }
   }
 
   // Emit trailing forming brick anchored cleanly at the active close
-  const finalClose = candles[candles.length - 1].close;
+  const finalClose = boundedCandles[boundedCandles.length - 1].close;
   if (bars.length === 0) {
-    const isBull = finalClose >= candles[0].open;
-    const fOpen = candles[0].open;
+    const isBull = finalClose >= boundedCandles[0].open;
+    const fOpen = boundedCandles[0].open;
     emitBrick(fOpen, finalClose, Math.max(fOpen, finalClose), Math.min(fOpen, finalClose), isBull, curSourceMs);
     curVol = 0;
     curDelta = 0;
@@ -289,6 +315,14 @@ export function buildRangeBars(
     }
     curVol = 0;
     curDelta = 0;
+  }
+
+  if (bars.length > MAX_DERIVED_ORDERFLOW_BARS) {
+    const dropCount = bars.length - MAX_DERIVED_ORDERFLOW_BARS;
+    const dropped = bars.splice(0, dropCount);
+    for (const d of dropped) {
+      timeMap.delete(d.logicalTimeSec);
+    }
   }
 
   return { bars, threshold: rangeSize, timeMap };

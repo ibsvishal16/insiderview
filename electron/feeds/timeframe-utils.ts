@@ -1,0 +1,172 @@
+import type { StoredCandle } from '../storage/types';
+
+export type CanonicalTfUnit = 's' | 'm' | 'h' | 'D' | 'W' | 'M' | 'T';
+
+export interface ParsedCanonicalTimeframe {
+  canonical: string;
+  count: number;
+  unit: CanonicalTfUnit;
+  durationMs: number;
+}
+
+export const TIMEFRAME_UNIT_MS: Record<CanonicalTfUnit, number> = {
+  T: 1_000,
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  D: 86_400_000,
+  W: 604_800_000,
+  M: 2_592_000_000,
+};
+
+export const TIMEFRAME_MAX_COUNT: Record<CanonicalTfUnit, number> = {
+  T: 100_000,
+  s: 300,
+  m: 1_440,
+  h: 168,
+  D: 365,
+  W: 52,
+  M: 60,
+};
+
+const CANONICAL_TF_RE = /^([1-9][0-9]{0,5})([smhDWMT])$/;
+const MONDAY_EPOCH_MS = Date.UTC(1970, 0, 5, 0, 0, 0); // 1970-01-05 was Monday
+
+export function parseCanonicalTimeframe(raw: unknown): ParsedCanonicalTimeframe | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = CANONICAL_TF_RE.exec(trimmed);
+  if (!match) return null;
+  const count = Number(match[1]);
+  const unit = match[2] as CanonicalTfUnit;
+  if (!Number.isInteger(count) || count < 1 || count > TIMEFRAME_MAX_COUNT[unit]) {
+    return null;
+  }
+  return {
+    canonical: `${count}${unit}`,
+    count,
+    unit,
+    durationMs: count * TIMEFRAME_UNIT_MS[unit],
+  };
+}
+
+export function getTimeframeDurationMs(timeframe: string): number {
+  const trimmed = String(timeframe || '').trim();
+  // Case-insensitive compatibility for '1d', '1w', '3d' aliases
+  const lowerMatch = /^([1-9][0-9]{0,5})([dw])$/.exec(trimmed);
+  if (lowerMatch) {
+    const count = Number(lowerMatch[1]);
+    const unit = lowerMatch[2].toUpperCase() as 'D' | 'W';
+    if (Number.isInteger(count) && count >= 1 && count <= TIMEFRAME_MAX_COUNT[unit]) {
+      return count * TIMEFRAME_UNIT_MS[unit];
+    }
+  }
+  const parsed = parseCanonicalTimeframe(trimmed);
+  return parsed ? parsed.durationMs : 60_000;
+}
+
+/**
+ * Align any timestamp to the target timeframe bucket open boundary:
+ * - Weekly (`W`): aligns cleanly to Monday 00:00 (multi-week anchored to Monday 1970-01-05)
+ * - Monthly (`M`): aligns to exact calendar month multiples (`1M` = 1st of month, `3M` = quarters, `12M` = Jan 1)
+ * - `tzOffsetMs`: use `19_800_000` (+05:30 IST) for NSE/BSE daily candles whose timestamps encode 00:00 IST.
+ */
+export function alignTimeframeBucketOpenMs(
+  openTimeMs: number,
+  timeframe: string,
+  bucketMs: number,
+  tzOffsetMs = 0,
+): number {
+  const tf = String(timeframe || '').trim();
+  const normTf = tf === '1w' ? '1W' : tf === '1d' ? '1D' : tf === '3d' ? '3D' : tf;
+  const parsed = parseCanonicalTimeframe(normTf);
+
+  if (parsed?.unit === 'W') {
+    const dt = new Date(openTimeMs + tzOffsetMs);
+    const dow = dt.getUTCDay();
+    const diffToMonday = dow === 0 ? -6 : 1 - dow;
+    const mondayMs = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() + diffToMonday);
+    if (parsed.count === 1) return mondayMs;
+    const weeksSinceEpoch = Math.floor((mondayMs - MONDAY_EPOCH_MS) / 604_800_000);
+    const alignedWeeks = Math.floor(weeksSinceEpoch / parsed.count) * parsed.count;
+    return MONDAY_EPOCH_MS + alignedWeeks * 604_800_000;
+  }
+
+  if (parsed?.unit === 'M') {
+    const dt = new Date(openTimeMs + tzOffsetMs);
+    const totalMonths = dt.getUTCFullYear() * 12 + dt.getUTCMonth();
+    const bucketMonths = Math.floor(totalMonths / parsed.count) * parsed.count;
+    const year = Math.floor(bucketMonths / 12);
+    const month = bucketMonths % 12;
+    return Date.UTC(year, month, 1);
+  }
+
+  if (parsed?.unit === 'D' && tzOffsetMs !== 0) {
+    const dt = new Date(openTimeMs + tzOffsetMs);
+    const dayStartUtcMs = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+    if (parsed.count === 1) return dayStartUtcMs;
+    const dayIndex = Math.floor(dayStartUtcMs / 86_400_000);
+    return Math.floor(dayIndex / parsed.count) * parsed.count * 86_400_000;
+  }
+
+  return Math.floor(openTimeMs / Math.max(1, bucketMs)) * Math.max(1, bucketMs);
+}
+
+export function computeTimeframeBucketCloseMs(
+  bucketOpenMs: number,
+  timeframe: string,
+  bucketMs: number,
+): number {
+  const tf = String(timeframe || '').trim();
+  const parsed = parseCanonicalTimeframe(tf);
+  if (parsed?.unit === 'M') {
+    const dt = new Date(bucketOpenMs);
+    return Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + parsed.count, 1) - 1;
+  }
+  return bucketOpenMs + bucketMs - 1;
+}
+
+export function resampleStoredCandles(
+  candles: readonly StoredCandle[],
+  targetTimeframe: string,
+  bucketMs: number,
+  nowMs: number,
+  tzOffsetMs = 0,
+): StoredCandle[] {
+  if (candles.length === 0) return [];
+  const sorted = [...candles].sort((a, b) => a.openTimeMs - b.openTimeMs);
+  const buckets = new Map<number, StoredCandle>();
+
+  for (const c of sorted) {
+    const bucketOpen = alignTimeframeBucketOpenMs(c.openTimeMs, targetTimeframe, bucketMs, tzOffsetMs);
+    const closeMs = computeTimeframeBucketCloseMs(bucketOpen, targetTimeframe, bucketMs);
+    const existing = buckets.get(bucketOpen);
+    if (!existing) {
+      buckets.set(bucketOpen, {
+        ...c,
+        timeframe: targetTimeframe,
+        openTimeMs: bucketOpen,
+        isComplete: closeMs <= nowMs,
+        updatedAtMs: nowMs,
+      });
+    } else {
+      existing.high = Math.max(existing.high, c.high);
+      existing.low = Math.min(existing.low, c.low);
+      existing.close = c.close;
+      existing.volume += c.volume;
+      if (typeof c.buyVolume === 'number') {
+        existing.buyVolume = (existing.buyVolume ?? 0) + c.buyVolume;
+      }
+      if (typeof c.sellVolume === 'number') {
+        existing.sellVolume = (existing.sellVolume ?? 0) + c.sellVolume;
+      }
+      if (typeof c.tradeCount === 'number' || typeof existing.tradeCount === 'number') {
+        existing.tradeCount = (existing.tradeCount ?? 0) + (c.tradeCount ?? 0);
+      }
+      existing.isComplete = closeMs <= nowMs;
+      existing.updatedAtMs = nowMs;
+    }
+  }
+
+  return Array.from(buckets.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+}

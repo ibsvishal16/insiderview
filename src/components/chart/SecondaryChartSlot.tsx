@@ -17,6 +17,7 @@ import { historicalDataManager } from '../../services/historical-data-manager';
 import { useAppStore } from '../../store/useAppStore';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 import { mergeCandlePreservingRange } from '../../utils/candle-merge';
+import { isSameTimeframe } from '../../utils/timeframe';
 import type { CanonicalCandle, ChartTabItem, Timeframe } from '../../types/market';
 
 export interface SecondaryChartSlotProps {
@@ -355,7 +356,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         const pId = payload.instrumentId || payload.symbol;
         if (
           (pId === targetId || payload.symbol === tab.symbol) &&
-          payload.timeframe === tab.timeframe &&
+          isSameTimeframe(payload.timeframe, tab.timeframe) &&
           payload.candle &&
           seriesRef.current
         ) {
@@ -425,7 +426,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         const pId = payload.instrumentId || payload.symbol;
         if (
           (pId === targetId || payload.symbol === tab.symbol) &&
-          payload.timeframe === tab.timeframe &&
+          isSameTimeframe(payload.timeframe, tab.timeframe) &&
           Array.isArray(payload.candles) &&
           payload.candles.length > 0 &&
           seriesRef.current

@@ -227,12 +227,78 @@ export class MarketHotCache {
     }
   }
 
-  /** Hydrate or merge a batch of sorted/unsorted candles into the hot cache. */
+  /**
+   * Hydrate or merge a batch of sorted/unsorted candles into the hot cache in O((N + M) log(N + M))
+   * per series (never O(N * capacity) per out-of-order bar).
+   */
   public upsertCandlesBatch(candles: readonly StoredCandle[]): void {
     if (candles.length === 0) return;
-    const sorted = [...candles].sort((a, b) => a.openTimeMs - b.openTimeMs);
-    for (const c of sorted) {
-      this.upsertCandle(c);
+    if (candles.length <= 4) {
+      for (const c of candles) {
+        this.upsertCandle(c);
+      }
+      return;
+    }
+
+    const bySeries = new Map<string, StoredCandle[]>();
+    for (const c of candles) {
+      const key = normalizeSeriesKey(c.instrumentId, c.timeframe);
+      let list = bySeries.get(key);
+      if (!list) {
+        list = [];
+        bySeries.set(key, list);
+      }
+      list.push(c);
+    }
+
+    for (const [key, batch] of bySeries.entries()) {
+      const ring = this.touchLru(
+        this.candleSeries,
+        key,
+        this.maxCandleSeries,
+        () => new CircularRingBuffer<StoredCandle>(this.candleRingCapacity),
+      );
+
+      // Fast append path: empty ring or all incoming candles are strictly newer than existing tail
+      const sortedBatch = batch.length > 1 ? [...batch].sort((a, b) => a.openTimeMs - b.openTimeMs) : batch;
+      const existingLast = ring.peekLast();
+      if (!existingLast || sortedBatch[0].openTimeMs > existingLast.openTimeMs) {
+        // Deduplicate within batch and push only the tail that fits in ring capacity
+        const deduped = new Map<number, StoredCandle>();
+        for (const c of sortedBatch) {
+          const prev = deduped.get(c.openTimeMs);
+          if (!prev || c.updatedAtMs >= prev.updatedAtMs || (c.isComplete && !prev.isComplete)) {
+            deduped.set(c.openTimeMs, c);
+          }
+        }
+        const vals = Array.from(deduped.values());
+        const startIdx = Math.max(0, vals.length - ring.capacity);
+        for (let i = startIdx; i < vals.length; i += 1) {
+          ring.push(vals[i]);
+        }
+        continue;
+      }
+
+      // Single sorted merge with existing ring contents
+      const merged = new Map<number, StoredCandle>();
+      const existing = ring.toRecentArray();
+      for (const c of existing) {
+        merged.set(c.openTimeMs, c);
+      }
+      for (const c of sortedBatch) {
+        const prev = merged.get(c.openTimeMs);
+        if (!prev || c.updatedAtMs >= prev.updatedAtMs || (c.isComplete && !prev.isComplete)) {
+          merged.set(c.openTimeMs, c);
+        }
+      }
+      const allSorted = Array.from(merged.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+      const wasHydrated = ring.hydratedFromDisk;
+      ring.clear();
+      ring.hydratedFromDisk = wasHydrated;
+      const startIdx = Math.max(0, allSorted.length - ring.capacity);
+      for (let i = startIdx; i < allSorted.length; i += 1) {
+        ring.push(allSorted[i]);
+      }
     }
   }
 

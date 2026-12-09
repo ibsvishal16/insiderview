@@ -1093,11 +1093,20 @@ export class CandlestickChartController {
     const prevValidCandles = this.validCandles;
 
     const firstValid = validCandles[0];
+    const prevDatasetKey = this.lastDatasetKey;
     const nextDatasetKey = firstValid
       ? `${firstValid.instrumentId ?? firstValid.symbol}|${firstValid.timeframe}`
       : '';
     const isDatasetSwitch =
-      this.renderedTimeSecs.length === 0 || nextDatasetKey !== this.lastDatasetKey;
+      this.renderedTimeSecs.length === 0 || nextDatasetKey !== prevDatasetKey;
+    const prevSymbolPart = prevDatasetKey ? prevDatasetKey.split('|')[0] : '';
+    const nextSymbolPart = nextDatasetKey ? nextDatasetKey.split('|')[0] : '';
+    const isSameSymbolTimeframeSwitch =
+      isDatasetSwitch &&
+      this.renderedTimeSecs.length > 0 &&
+      prevSymbolPart !== '' &&
+      prevSymbolPart === nextSymbolPart &&
+      prevDatasetKey !== nextDatasetKey;
     const formatUnchanged =
       this.pricePrecision === prevPricePrecision &&
       this.pipSize === prevPipSize &&
@@ -1146,11 +1155,14 @@ export class CandlestickChartController {
     this.validCandles = validCandles;
     this.lastDatasetKey = nextDatasetKey;
 
-    const renderedCount = this.renderCurrentSeries(isDatasetSwitch);
+    const renderedCount = this.renderCurrentSeries(isDatasetSwitch, isSameSymbolTimeframeSwitch);
     return { renderedCount, rejectedCount };
   }
 
-  private renderCurrentSeries(applyDefaultViewport = false): number {
+  private renderCurrentSeries(
+    applyDefaultViewport = false,
+    preserveLiveHorizontalAnchor = false,
+  ): number {
     if (
       this.isDisposed ||
       !this.chart ||
@@ -1388,8 +1400,9 @@ export class CandlestickChartController {
     this.syncPreviousCloseLine();
     this.syncOiPriceLines();
 
+    const prevRenderedCount = this.renderedTimeSecs.length;
     const prevRange =
-      !applyDefaultViewport && this.renderedTimeSecs.length > 0
+      (!applyDefaultViewport || preserveLiveHorizontalAnchor) && prevRenderedCount > 0
         ? this.chart.timeScale().getVisibleLogicalRange()
         : null;
     const prevAnchorIdx =
@@ -1483,7 +1496,42 @@ export class CandlestickChartController {
 
       this.runTrackedRangeMutation('renderCurrentSeries.applyDefaultViewport', () => {
         let appliedRange: { from: number; to: number } | null = null;
+
+        // TradingView-style same-symbol timeframe switch: keep the live candle pinned at the
+        // exact same horizontal screen X-position (same right-edge ratio) across 1m/15m/1h/4h/1D/1W/1M
+        // without letting short higher-TF datasets distort zoom when returning to lower timeframes.
         if (
+          preserveLiveHorizontalAnchor &&
+          prevRange &&
+          Number.isFinite(prevRange.from) &&
+          Number.isFinite(prevRange.to) &&
+          prevRange.to > prevRange.from
+        ) {
+          this.pendingInitialLogicalRange = null;
+          const prevCount = prevRenderedCount;
+          const prevSpan = Math.max(12, prevRange.to - prevRange.from + 1);
+          const rawRightOffset = prevCount > 0 ? prevRange.to - (prevCount - 1) : DEFAULT_RIGHT_OFFSET_BARS;
+          const defaultRightRatio = DEFAULT_RIGHT_OFFSET_BARS / DEFAULT_VISIBLE_BARS;
+          const preservedRightRatio =
+            rawRightOffset >= 0 && rawRightOffset / prevSpan <= 0.38
+              ? Math.max(0.02, rawRightOffset / prevSpan)
+              : defaultRightRatio;
+          const defaultPlan = this.computeLatestDefaultLogicalRange(renderedCount);
+          const defaultSpan = defaultPlan ? defaultPlan.to - defaultPlan.from + 1 : DEFAULT_VISIBLE_BARS;
+          // In Footprint mode, preserve zoomed-in cluster spacing when switching timeframes so users stay in cluster view
+          const targetSpan =
+            this.activeChartType === 'footprint' && prevSpan < defaultSpan
+              ? Math.max(12, Math.min(prevSpan, renderedCount + Math.max(2, prevSpan * preservedRightRatio)))
+              : defaultSpan;
+          const targetRightOffset = Math.max(2, targetSpan * preservedRightRatio);
+          const rightBar = renderedCount - 1 + targetRightOffset;
+          const leftBar = rightBar - (targetSpan - 1);
+          appliedRange = { from: leftBar, to: rightBar };
+          this.chart!.timeScale().setVisibleLogicalRange(appliedRange);
+        }
+
+        if (
+          !appliedRange &&
           this.pendingInitialLogicalRange &&
           Number.isFinite(this.pendingInitialLogicalRange.from) &&
           Number.isFinite(this.pendingInitialLogicalRange.to) &&
@@ -1492,14 +1540,18 @@ export class CandlestickChartController {
           const initRange = this.pendingInitialLogicalRange;
           this.pendingInitialLogicalRange = null;
           const span = initRange.to - initRange.from;
-          // Valid range must have at least 5 bars and must not be completely disconnected from current dataset
-          const isSpanValid = span >= 5;
+          // Valid range must have at least 5 bars, intersect current data, and align with the current
+          // dataset's live tail (prevents stale pre-pagination logical indices from teleporting the chart
+          // months into the past when switching timeframes after older history is prepended).
+          const isSpanValid = span >= 5 && span <= Math.max(DEFAULT_VISIBLE_BARS * 2, 500);
           const intersectsData =
             initRange.to >= 0 && initRange.from <= renderedCount + DEFAULT_RIGHT_OFFSET_BARS;
-          const notStrandedInDistantPast =
-            renderedCount < 50 || initRange.to >= Math.min(renderedCount * 0.2, 50);
+          const alignedWithLiveTail =
+            renderedCount < 50 ||
+            (initRange.to >= renderedCount - 5 &&
+              initRange.to <= renderedCount + Math.max(DEFAULT_RIGHT_OFFSET_BARS + 8, span * 0.5));
 
-          if (isSpanValid && intersectsData && notStrandedInDistantPast) {
+          if (isSpanValid && intersectsData && alignedWithLiveTail) {
             this.chart!.timeScale().setVisibleLogicalRange(initRange);
             appliedRange = initRange;
           }
@@ -1514,8 +1566,12 @@ export class CandlestickChartController {
             appliedRange = { from: 0, to: Math.max(0, renderedCount - 1) };
           }
         }
-        if (appliedRange) {
+        if (appliedRange && !this.currentSettings.autoScale) {
           this.applyDeterministicPriceRange(appliedRange.from, appliedRange.to);
+        } else if (this.currentSettings.autoScale) {
+          this.chart!.priceScale('right').applyOptions({ autoScale: true });
+          const primarySeries = this.getActivePrimarySeries();
+          primarySeries?.priceScale().applyOptions({ autoScale: true });
         }
       });
     } else if (
@@ -1755,7 +1811,7 @@ export class CandlestickChartController {
     const isAboveBrick = livePrice >= lastDerivedClose;
     const lineOpts = {
       price: livePrice,
-      color: isAboveBrick ? '#26A69A' : '#EF5350',
+      color: isAboveBrick ? '#089981' : '#F23645',
       lineWidth: 1 as const,
       lineStyle: LineStyle.Dotted,
       lineVisible: false,
@@ -5565,7 +5621,12 @@ export class CandlestickChartController {
 
     // For Renko, Line Break, Range, Volume, and Delta bars, avoid full setData() + viewport reset
     // on live ticks when historical bricks are unchanged; update only the forming/appended tail bars.
-    if (usesLogicalOrderflowTimeMap(this.activeChartType) && this.tryIncrementalDerivedTailUpdate()) {
+    const isUpdatingFormingTail =
+      existingIdx === this.validCandles.length - 1 && candle.isComplete === false;
+    if (
+      usesLogicalOrderflowTimeMap(this.activeChartType) &&
+      this.tryIncrementalDerivedTailUpdate(candle, isUpdatingFormingTail)
+    ) {
       return true;
     }
 
@@ -5709,7 +5770,10 @@ export class CandlestickChartController {
     return true;
   }
 
-  private tryIncrementalDerivedTailUpdate(): boolean {
+  private tryIncrementalDerivedTailUpdate(
+    incomingCandle?: CanonicalCandle,
+    isUpdatingFormingTail = false,
+  ): boolean {
     if (
       this.isDisposed ||
       !this.chart ||
@@ -5718,6 +5782,34 @@ export class CandlestickChartController {
       this.lastRenderedDerivedBars.length === 0
     ) {
       return false;
+    }
+
+    // O(1) Renko live-tick fast path: if the forming candle opened strictly after the last confirmed brick
+    // and its price range stays inside the brick continuation/reversal thresholds, no brick can change.
+    if (
+      this.activeChartType === 'renko' &&
+      isUpdatingFormingTail &&
+      incomingCandle &&
+      this.lastEffectiveRenkoBoxSize !== null &&
+      this.lastEffectiveRenkoBoxSize > 0 &&
+      this.lastRenderedRenkoBricks.length > 0
+    ) {
+      const lastBrick = this.lastRenderedRenkoBricks[this.lastRenderedRenkoBricks.length - 1];
+      if (incomingCandle.openTimeMs > lastBrick.sourceTimeMs) {
+        const box = this.lastEffectiveRenkoBoxSize;
+        const eps = box * 1e-6;
+        const useCloseOnly = this.currentSettings.renkoSource === 'CLOSE';
+        const hi = useCloseOnly ? incomingCandle.close : incomingCandle.high;
+        const lo = useCloseOnly ? incomingCandle.close : incomingCandle.low;
+        const withinThreshold =
+          lastBrick.direction === 1
+            ? hi < lastBrick.close + box - eps && lo > lastBrick.close - 2 * box + eps
+            : lo > lastBrick.close - box + eps && hi < lastBrick.close + 2 * box - eps;
+        if (withinThreshold) {
+          this.syncLiveMarketPriceLine(incomingCandle.close);
+          return true;
+        }
+      }
     }
 
     const pipeline = buildChartSeriesForType({

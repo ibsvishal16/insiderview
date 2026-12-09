@@ -64,8 +64,8 @@ describe('Renko Settings, Brick Colors & Default ATR 1*14', () => {
     expect(DEFAULT_CHART_SETTINGS.renkoSource).toBe('CLOSE');
     expect(DEFAULT_CHART_SETTINGS.renkoAtrMultiplier).toBe(1);
     expect(DEFAULT_CHART_SETTINGS.renkoAtrPeriod).toBe(14);
-    expect(DEFAULT_CHART_SETTINGS.renkoBullishColor).toBe('#2EBD85');
-    expect(DEFAULT_CHART_SETTINGS.renkoBearishColor).toBe('#F6465D');
+    expect(DEFAULT_CHART_SETTINGS.renkoBullishColor).toBe('#089981');
+    expect(DEFAULT_CHART_SETTINGS.renkoBearishColor).toBe('#F23645');
 
     const sanitized = sanitizeChartSettings({
       renkoBullishColor: '#00ffaa',

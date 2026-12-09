@@ -2251,6 +2251,7 @@ export class BackendSupervisor {
       notes: string | null;
     }>;
     coverage?: Record<string, unknown>;
+    error?: string;
   }> {
     if (!this.port || this.usePlatformV2) {
       if (this.feedManager && this.storage?.isStarted()) {
@@ -2280,6 +2281,7 @@ export class BackendSupervisor {
             ingestedAt: new Date(c.updatedAtMs).toISOString(),
           })),
           gaps: [],
+          ...(res.error ? { error: res.error } : {}),
         };
       }
       if (this.storage?.isStarted()) {
@@ -2716,6 +2718,7 @@ export class BackendSupervisor {
     const owners = Array.from(this.rendererLeaseOwners);
     this.rendererLeaseOwners.clear();
     if (!this.port) {
+      this.liveBatcher?.clearPending();
       this.feedManager?.releaseAllLeases();
       return;
     }
@@ -2987,6 +2990,7 @@ export class BackendSupervisor {
     market?: string;
     thresholdPct?: number;
     wallFilter?: string;
+    forceRefresh?: boolean;
   }): Promise<Record<string, unknown>> {
     if (!this.port) {
       return {
@@ -3011,6 +3015,9 @@ export class BackendSupervisor {
       thresholdPct: String(params.thresholdPct ?? 1.0),
       wallFilter: params.wallFilter || 'ALL',
     });
+    if (params.forceRefresh) {
+      query.set('forceRefresh', 'true');
+    }
     return this.authenticatedGet<Record<string, unknown>>(`/api/v1/scanner/option-walls?${query.toString()}`);
   }
 
@@ -3049,24 +3056,7 @@ export class BackendSupervisor {
     refresh?: boolean;
   }): Promise<Record<string, unknown>> {
     if (!this.port) {
-      return {
-        horizon: (params.horizon || '1D').toUpperCase(),
-        bucketFilter: (params.bucketFilter || 'ALL').toUpperCase(),
-        scope: (params.scope || 'ALL').toUpperCase(),
-        tradeDate: null,
-        baseDate: null,
-        summary: {
-          totalCount: 0,
-          longBuildupCount: 0,
-          shortCoveringCount: 0,
-          shortBuildupCount: 0,
-          longUnwindingCount: 0,
-        },
-        items: [],
-        dataProvenance: 'UNAVAILABLE',
-        updatedAtMs: Date.now(),
-        statusReason: 'NSE EOD F&O Bhavcopy archive is required for multi-day F&O buildup analysis.',
-      };
+      return await this.getOrCreateNseScannerService().getFoBuildupScan(params);
     }
     const query = new URLSearchParams({
       horizon: (params.horizon || '1D').toUpperCase(),
@@ -3085,26 +3075,7 @@ export class BackendSupervisor {
     refresh?: boolean;
   }): Promise<Record<string, unknown>> {
     if (!this.port) {
-      return {
-        universe: (params.universe || 'FO').toUpperCase(),
-        minDelivPct: params.minDelivPct ?? 50,
-        minVolRatio: params.minVolRatio ?? 1.0,
-        signalFilter: (params.signalFilter || 'ALL').toUpperCase(),
-        tradeDate: null,
-        baselineDays: 0,
-        summary: {
-          scannedCount: 0,
-          matchedCount: 0,
-          strongAccumulationCount: 0,
-          highDeliveryCount: 0,
-          distributionCount: 0,
-          avgDelivPct: 0,
-        },
-        items: [],
-        dataProvenance: 'UNAVAILABLE',
-        updatedAtMs: Date.now(),
-        statusReason: 'NSE EOD Deliverable Quantity CSV archive is required for delivery accumulation analysis.',
-      };
+      return await this.getOrCreateNseScannerService().getDeliveryScan(params);
     }
     const query = new URLSearchParams({
       universe: (params.universe || 'FO').toUpperCase(),

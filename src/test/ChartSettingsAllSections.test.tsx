@@ -230,7 +230,7 @@ describe('Complete TradingView-Style Chart Settings (All 7 Sections)', () => {
     expect(screen.getByTestId('setting-bullish-color-popover')).toBeInTheDocument();
     fireEvent.change(screen.getByTestId('setting-bullish-color-hex'), { target: { value: '#00BCD4' } });
     fireEvent.click(screen.getByTestId('setting-bullish-color-cancel'));
-    expect(useAppStore.getState().chartSettings.bullishColor).toBe('#2EBD85');
+    expect(useAppStore.getState().chartSettings.bullishColor).toBe('#089981');
 
     fireEvent.click(screen.getByTestId('setting-bullish-color'));
     fireEvent.change(screen.getByTestId('setting-bullish-color-hex'), { target: { value: '#00BCD4' } });

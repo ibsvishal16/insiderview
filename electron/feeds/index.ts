@@ -8,3 +8,4 @@ export * from './market-feed-manager';
 export * from './option-chain-service';
 export * from './live-quotes-service';
 export * from './nse-scanner-service';
+export * from './timeframe-utils';

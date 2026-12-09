@@ -133,12 +133,15 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     const candleCountdownText = useMemo(() => {
       if (!isMarketOpen) return null;
       if (isTickTimeframe(activeTimeframe)) {
-        const progress = tickAggregator.getLiveProgress(selectedSymbol, activeTimeframe);
+        const progress =
+          (selectedInstrumentId
+            ? tickAggregator.getLiveProgress(selectedInstrumentId, activeTimeframe)
+            : null) ?? tickAggregator.getLiveProgress(selectedSymbol, activeTimeframe);
         return progress ? `${progress.currentTicks}/${progress.targetTicks} T` : activeTimeframe;
       }
       if (!activeLatestCandle) return null;
       return formatCandleCloseCountdown(activeTimeframe, activeLatestCandle.openTimeMs, countdownNowMs);
-    }, [isMarketOpen, activeLatestCandle, activeTimeframe, countdownNowMs, selectedSymbol]);
+    }, [isMarketOpen, activeLatestCandle, activeTimeframe, countdownNowMs, selectedSymbol, selectedInstrumentId]);
 
     void svgTick;
     // Price-driven derived chart types (Renko, Line Break, Range, Volume, Delta bars) do not close on wall-clock timers

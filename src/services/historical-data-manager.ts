@@ -11,6 +11,7 @@ import {
   getNominalTimeframeDurationSec,
   isCandleSeriesContinuous,
   isForexMarketClosedAt,
+  parseTimeframeInput,
 } from '../utils/timeframe';
 import { backendClient } from './backend-client';
 import type { HardwareProfileBudgets } from '../utils/frameRateLimiter';
@@ -329,15 +330,40 @@ export class HistoricalDataManager {
     const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
     const key = this.makeSeriesKey(identity, params.timeframe);
 
+    // Ensure higher timeframes (including custom multi-day/week/month) load deep historical windows immediately
+    const parsedTf = parseTimeframeInput(params.timeframe);
+    const minThreeYearLimit =
+      parsedTf?.unit === 'D'
+        ? Math.max(50, Math.ceil(1100 / parsedTf.count))
+        : parsedTf?.unit === 'W'
+          ? Math.max(24, Math.ceil(200 / parsedTf.count))
+          : parsedTf?.unit === 'M'
+            ? Math.max(12, Math.ceil(96 / parsedTf.count))
+            : this.config.initialLimit;
+    const minTargetFloor = parsedTf?.unit === 'M' && parsedTf.count >= 3 ? 12 : 50;
+    const targetLimit = Math.max(
+      minTargetFloor,
+      params.limit ?? Math.max(this.config.initialLimit, minThreeYearLimit),
+    );
+
     // Instant Cache-First Return: If the series window is already in memory and satisfies any requested limit,
     // return it immediately (0ms latency), allowing chart and timeframe to switch instantaneously!
+    let evictedStaleOrShort = false;
     if (!params.bypassCache) {
       const existing = this.seriesMap.get(key);
       if (existing && existing.candles.length > 0) {
-        const satisfiesRequestedLimit =
-          !params.limit ||
-          existing.candles.length >= params.limit ||
-          !existing.hasMoreBefore;
+        const baseMinBars =
+          parsedTf?.unit === 'M'
+            ? parsedTf.count >= 3
+              ? 4
+              : 12
+            : parsedTf?.unit === 'W'
+              ? Math.max(6, Math.min(20, Math.ceil(20 / parsedTf.count)))
+              : 20;
+        const minUnboundedBars = Math.min(targetLimit, baseMinBars);
+        const satisfiesRequestedLimit = params.limit
+          ? existing.candles.length >= params.limit || !existing.hasMoreBefore
+          : existing.candles.length >= minUnboundedBars || !existing.hasMoreBefore;
         const tfSec = getNominalTimeframeDurationSec(params.timeframe) ?? 60;
         const tfMs = tfSec * 1000;
         const nowMs = Date.now();
@@ -374,27 +400,14 @@ export class HistoricalDataManager {
         } else {
           // Stale or gapped series: invalidate from seriesMap so fresh data is retrieved!
           this.seriesMap.delete(key);
+          evictedStaleOrShort = true;
         }
       }
     }
 
-    // Ensure higher timeframes load deep historical windows immediately
-    const minThreeYearLimit =
-      params.timeframe === '1D'
-        ? 1100
-        : params.timeframe === '1W'
-          ? 160
-          : params.timeframe === '1M'
-            ? 48
-            : params.timeframe === '12M'
-              ? 12
-              : this.config.initialLimit;
-    const targetLimit = Math.max(
-      params.timeframe === '12M' ? 12 : 50,
-      params.limit ?? Math.max(this.config.initialLimit, minThreeYearLimit),
-    );
+    const effectiveBypassCache = Boolean(params.bypassCache || evictedStaleOrShort);
     const inflightInitKey = `${key}::${targetLimit}`;
-    if (!params.bypassCache) {
+    if (!effectiveBypassCache) {
       const existingLoad = this.inFlightInitialLoads.get(inflightInitKey);
       if (existingLoad) {
         return existingLoad;
@@ -410,7 +423,7 @@ export class HistoricalDataManager {
         symbol: params.symbol,
         timeframe: params.timeframe,
         limit: targetLimit,
-        bypassCache: params.bypassCache,
+        bypassCache: effectiveBypassCache,
         autoBackfill: true,
       });
 
@@ -544,12 +557,14 @@ export class HistoricalDataManager {
         if (resp.coverage) {
           entry.coverage = resp.coverage;
         }
-        entry.hasMoreBefore =
-          typeof resp.hasMoreBefore === 'boolean'
-            ? resp.hasMoreBefore
-            : olderBars.length > 0;
-        if (addedCount === 0 && !resp.error) {
-          entry.hasMoreBefore = false;
+        if (!(resp.error && addedCount === 0)) {
+          entry.hasMoreBefore =
+            typeof resp.hasMoreBefore === 'boolean'
+              ? resp.hasMoreBefore
+              : olderBars.length > 0;
+          if (addedCount === 0 && !resp.error) {
+            entry.hasMoreBefore = false;
+          }
         }
         entry.lastError = resp.error ?? null;
         entry.lastErrorAtMs = entry.lastError ? Date.now() : undefined;

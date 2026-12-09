@@ -3,7 +3,7 @@
  * (zero Python sidecars, zero WebSockets).
  *
  * Powers real-time / live NSE & Crypto Scanner tabs:
- *  - NSE Top 10 Gainers & Losers (/api/equity-stockIndices)
+ *  - NSE Top 10 Gainers & Losers (/api/live-analysis-variations)
  *  - NSE Sector Rotation & Money Flow + INDIA VIX (/api/allIndices)
  *  - NSE FII / DII Cash Flow (/api/fiidiiTradeReact)
  *  - NSE F&O OI Spurts (/api/live-analysis-oi-spurts-underlyings)
@@ -37,11 +37,12 @@ const SECTOR_KEY_STOCKS: Readonly<Record<string, { shortName: string; keyStocks:
   'NIFTY OIL & GAS': { shortName: 'OIL & GAS', keyStocks: ['RELIANCE', 'ONGC', 'IOC', 'BPCL', 'GAIL'] },
 };
 
-const UNIVERSE_INDEX_MAP: Readonly<Record<string, string>> = {
-  NIFTY: 'NIFTY 50',
-  FOSEC: 'SECURITIES IN F&O',
-  BANKNIFTY: 'NIFTY BANK',
-  NIFTYNEXT50: 'NIFTY NEXT 50',
+const UNIVERSE_VARIATION_KEY_MAP: Readonly<Record<string, string>> = {
+  NIFTY: 'NIFTY',
+  FOSEC: 'FOSec',
+  BANKNIFTY: 'BANKNIFTY',
+  NIFTYNEXT50: 'NIFTYNEXT50',
+  ALLSEC: 'allSec',
 };
 
 const ORDERFLOW_CRYPTO_SYMBOLS = [
@@ -71,12 +72,63 @@ function num(v: unknown, fallback = 0): number {
   return fallback;
 }
 
+const IST_OFFSET_MS = 19_800_000;
+
 function formatLocalIsoDate(ms: number): string {
-  const d = new Date(ms);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
+  const d = new Date(ms + IST_OFFSET_MS);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+function splitCsvLine(rawLine: string): string[] {
+  const line = rawLine.replace(/^\uFEFF/, '');
+  const out: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+function parseNseDateToIso(raw: string): string | null {
+  const clean = String(raw || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+  const m = /^(\d{1,2})[-/\s]([A-Za-z]{3})[-/\s](\d{4})$/.exec(clean);
+  if (!m) return null;
+  const months: Record<string, string> = {
+    JAN: '01',
+    FEB: '02',
+    MAR: '03',
+    APR: '04',
+    MAY: '05',
+    JUN: '06',
+    JUL: '07',
+    AUG: '08',
+    SEP: '09',
+    OCT: '10',
+    NOV: '11',
+    DEC: '12',
+  };
+  const mm = months[m[2].toUpperCase()];
+  if (!mm) return null;
+  return `${m[3]}-${mm}-${m[1].padStart(2, '0')}`;
 }
 
 function formatCompactIndianQty(qty: number): string {
@@ -100,9 +152,36 @@ export class NseScannerService {
   private nseCookieInFlight: Promise<string> | null = null;
   private inFlight = new Map<string, Promise<unknown>>();
 
-  private moversRowsCache = new Map<string, CacheEntry<Array<Record<string, unknown>>>>();
+  private moversVariationsCache: CacheEntry<{
+    gainers: Record<string, { data?: Array<Record<string, unknown>> }>;
+    losers: Record<string, { data?: Array<Record<string, unknown>> }>;
+  }> | null = null;
   private allIndicesCache: CacheEntry<Array<Record<string, unknown>>> | null = null;
+  private oiSpurtsCache: CacheEntry<Array<Record<string, unknown>>> | null = null;
   private fiiCashCache: CacheEntry<Record<string, unknown>> | null = null;
+  private deliveryArchiveCache: CacheEntry<{
+    tradeDate: string;
+    baseDate: string | null;
+    baselineDays: number;
+    foSymbols: Set<string>;
+    latestBySymbol: Map<
+      string,
+      {
+        symbol: string;
+        closePrice: number;
+        prevClose: number;
+        priceChg1dPct: number;
+        priceChg5dPct: number;
+        delivPct: number;
+        avg5dDelivPct: number;
+        tradedQty: number;
+        delivQty: number;
+        volRatio: number;
+        turnoverCr: number;
+        delivValueCr: number;
+      }
+    >;
+  }> | null = null;
   private oiSpurtsItemsCache: CacheEntry<Array<Record<string, unknown>>> | null = null;
   private eventsCache: CacheEntry<Array<Record<string, unknown>>> | null = null;
   private orderflowCryptoCache: CacheEntry<Record<string, unknown>> | null = null;
@@ -223,76 +302,100 @@ export class NseScannerService {
     const universeKey = String(params.universe || 'NIFTY').trim();
     const upperUniverse = universeKey.toUpperCase();
     const limit = Math.max(1, Math.min(25, Math.floor(params.limit ?? 10)));
-    const nseIndexName = UNIVERSE_INDEX_MAP[upperUniverse] || 'NIFTY 50';
+    const variationKey = UNIVERSE_VARIATION_KEY_MAP[upperUniverse] || 'NIFTY';
 
-    const buildResponse = (stockRows: Array<Record<string, unknown>>, fetchedAtMs: number): Record<string, unknown> => {
-      const gainers = [...stockRows]
+    const mapVariationRows = (rawRows: Array<Record<string, unknown>> | undefined): Array<Record<string, unknown>> => {
+      if (!Array.isArray(rawRows)) return [];
+      return rawRows
+        .map((r) => {
+          const sym = String(r.symbol || '').trim().toUpperCase();
+          const ltp = num(r.ltp ?? r.lastPrice);
+          const prevClose = num(r.prev_price ?? r.previousClose, ltp);
+          const changeAbs = ltp - prevClose;
+          const perChange = num(
+            r.perChange ?? r.net_price ?? r.pChange,
+            prevClose > 0 ? (changeAbs / prevClose) * 100 : 0,
+          );
+          const rawQty = r.trade_quantity ?? r.totalTradedVolume;
+          const tradeQuantity =
+            typeof rawQty === 'string' && /[A-Za-z]/.test(rawQty)
+              ? rawQty.trim()
+              : formatCompactIndianQty(num(rawQty));
+          const rawTurnover = r.turnover ?? r.totalTradedValue;
+          const turnover =
+            typeof rawTurnover === 'string' && /[A-Za-z]/.test(rawTurnover)
+              ? rawTurnover.trim().startsWith('₹')
+                ? rawTurnover.trim()
+                : `₹${rawTurnover.trim()}`
+              : formatCroreValue(num(rawTurnover));
+          return {
+            symbol: sym,
+            series: String(r.series || 'EQ'),
+            ltp,
+            openPrice: num(r.open_price ?? r.open, ltp),
+            highPrice: num(r.high_price ?? r.dayHigh, ltp),
+            lowPrice: num(r.low_price ?? r.dayLow, ltp),
+            prevPrice: prevClose,
+            changeAbs: Number(changeAbs.toFixed(2)),
+            perChange: Number(perChange.toFixed(2)),
+            tradeQuantity,
+            turnover,
+            marketName: 'NSE',
+          };
+        })
+        .filter((r) => Boolean(r.symbol) && r.ltp > 0);
+    };
+
+    const buildResponse = (
+      bundle: {
+        gainers: Record<string, { data?: Array<Record<string, unknown>> }>;
+        losers: Record<string, { data?: Array<Record<string, unknown>> }>;
+      },
+      fetchedAtMs: number,
+    ): Record<string, unknown> => {
+      const gainers = mapVariationRows(bundle.gainers?.[variationKey]?.data)
         .sort((a, b) => Number(b.perChange) - Number(a.perChange))
         .slice(0, limit);
-      const losers = [...stockRows]
+      const losers = mapVariationRows(bundle.losers?.[variationKey]?.data)
         .sort((a, b) => Number(a.perChange) - Number(b.perChange))
         .slice(0, limit);
+      const hasData = gainers.length > 0 || losers.length > 0;
       return {
         universe: universeKey,
         limit,
         gainers,
         losers,
-        status: stockRows.length > 0 ? 'LIVE' : 'UNAVAILABLE',
+        status: hasData ? 'LIVE' : 'UNAVAILABLE',
         source: 'NSE_PUBLIC_LIVE',
         updatedAtMs: fetchedAtMs,
-        error: stockRows.length > 0 ? null : 'No NSE equity rows returned for this universe.',
+        error: hasData ? null : 'No NSE equity rows returned for this universe.',
       };
     };
 
-    const cached = this.moversRowsCache.get(nseIndexName);
-    if (cached && Date.now() - cached.fetchedAtMs < 20_000) {
-      return buildResponse(cached.data, cached.fetchedAtMs);
+    if (this.moversVariationsCache && Date.now() - this.moversVariationsCache.fetchedAtMs < 20_000) {
+      return buildResponse(this.moversVariationsCache.data, this.moversVariationsCache.fetchedAtMs);
     }
 
     try {
-      const stockRows = await this.coalesce(`movers:${nseIndexName}`, async () => {
-        const payload = await this.fetchNseJson<{ data?: Array<Record<string, unknown>> }>(
-          `https://www.nseindia.in/api/equity-stockIndices?index=${encodeURIComponent(nseIndexName)}`,
-        );
-        const rawRows = Array.isArray(payload?.data) ? payload.data : [];
-        const parsed = rawRows
-          .filter((r) => {
-            const sym = String(r.symbol || '').trim().toUpperCase();
-            return Boolean(sym) && sym !== nseIndexName.toUpperCase() && !sym.startsWith('NIFTY ');
-          })
-          .map((r) => {
-            const ltp = num(r.lastPrice);
-            const prevClose = num(r.previousClose, ltp);
-            const changeAbs = num(r.change, ltp - prevClose);
-            const perChange = num(r.pChange, prevClose > 0 ? ((ltp - prevClose) / prevClose) * 100 : 0);
-            const qty = num(r.totalTradedVolume);
-            const val = num(r.totalTradedValue);
-            return {
-              symbol: String(r.symbol || '').trim().toUpperCase(),
-              series: String(r.series || 'EQ'),
-              ltp,
-              openPrice: num(r.open, ltp),
-              highPrice: num(r.dayHigh, ltp),
-              lowPrice: num(r.dayLow, ltp),
-              prevPrice: prevClose,
-              changeAbs: Number(changeAbs.toFixed(2)),
-              perChange: Number(perChange.toFixed(2)),
-              tradeQuantity: formatCompactIndianQty(qty),
-              turnover: formatCroreValue(val),
-              marketName: 'NSE',
-            };
-          })
-          .filter((r) => r.ltp > 0);
-        if (parsed.length > 0) {
-          if (this.moversRowsCache.size >= 32) {
-            const oldestKey = this.moversRowsCache.keys().next().value;
-            if (oldestKey !== undefined) this.moversRowsCache.delete(oldestKey);
-          }
-          this.moversRowsCache.set(nseIndexName, { data: parsed, fetchedAtMs: Date.now() });
+      const bundle = await this.coalesce('movers:variations', async () => {
+        const [gainersPayload, losersPayload] = await Promise.all([
+          this.fetchNseJson<Record<string, { data?: Array<Record<string, unknown>> }>>(
+            'https://www.nseindia.in/api/live-analysis-variations?index=gainers',
+          ),
+          this.fetchNseJson<Record<string, { data?: Array<Record<string, unknown>> }>>(
+            'https://www.nseindia.in/api/live-analysis-variations?index=loosers',
+          ),
+        ]);
+        const nextBundle = {
+          gainers: gainersPayload && typeof gainersPayload === 'object' ? gainersPayload : {},
+          losers: losersPayload && typeof losersPayload === 'object' ? losersPayload : {},
+        };
+        if (Object.keys(nextBundle.gainers).length > 0 || Object.keys(nextBundle.losers).length > 0) {
+          this.moversVariationsCache = { data: nextBundle, fetchedAtMs: Date.now() };
         }
-        return parsed;
+        return nextBundle;
       });
-      return buildResponse(stockRows, Date.now());
+      return buildResponse(bundle, Date.now());
     } catch (err) {
       return {
         universe: universeKey,
@@ -461,19 +564,176 @@ export class NseScannerService {
     }
   }
 
-  public async getFiiDiiFlow(params: { days?: number; refresh?: boolean }): Promise<Record<string, unknown>> {
-    const days = Math.max(5, Math.min(60, Math.round(params.days ?? 15)));
-    if (!params.refresh && this.fiiCashCache && Date.now() - this.fiiCashCache.fetchedAtMs < 60_000) {
-      return { ...this.fiiCashCache.data, days };
+  private getRecentCandidateWeekdays(maxWeekdays: number): Array<{ ddmmyyyy: string; isoDate: string; label: string }> {
+    const out: Array<{ ddmmyyyy: string; isoDate: string; label: string }> = [];
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const istNow = new Date(Date.now() + IST_OFFSET_MS);
+    let cursorMs = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate(), 12, 0, 0);
+    for (let i = 0; i < maxWeekdays * 2 + 10 && out.length < maxWeekdays; i += 1) {
+      const dt = new Date(cursorMs);
+      const dow = dt.getUTCDay();
+      if (dow !== 0 && dow !== 6) {
+        const dd = String(dt.getUTCDate()).padStart(2, '0');
+        const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+        const yyyy = String(dt.getUTCFullYear());
+        out.push({
+          ddmmyyyy: `${dd}${mm}${yyyy}`,
+          isoDate: `${yyyy}-${mm}-${dd}`,
+          label: `${dd} ${months[dt.getUTCMonth()]}`,
+        });
+      }
+      cursorMs -= 86_400_000;
     }
-    try {
-      const rows = await this.fetchNseJson<Array<Record<string, unknown>>>(
-        'https://www.nseindia.in/api/fiidiiTradeReact',
+    return out;
+  }
+
+  private async fetchOiSpurtsCached(forceRefresh = false): Promise<Array<Record<string, unknown>>> {
+    if (!forceRefresh && this.oiSpurtsCache && Date.now() - this.oiSpurtsCache.fetchedAtMs < 30_000) {
+      return this.oiSpurtsCache.data;
+    }
+    return this.coalesce('oiSpurtsUnderlyings', async () => {
+      const payload = await this.fetchNseJson<{ data?: Array<Record<string, unknown>> }>(
+        'https://www.nseindia.in/api/live-analysis-oi-spurts-underlyings',
       );
-      const list = Array.isArray(rows) ? rows : [];
+      const rows = Array.isArray(payload?.data) ? payload.data : [];
+      if (rows.length > 0) {
+        this.oiSpurtsCache = { data: rows, fetchedAtMs: Date.now() };
+      }
+      return rows;
+    });
+  }
+
+  private async fetchArchiveText(url: string, timeoutOverride = 6500): Promise<string | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutOverride);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/csv,text/plain,*/*',
+          Referer: 'https://www.nseindia.com/',
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const text = await res.text();
+      return text && text.trim().length > 20 ? text : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private parseParticipantOiCsv(csvText: string): Array<Record<string, unknown>> {
+    const lines = csvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const out: Array<Record<string, unknown>> = [];
+    const allowed = new Set(['FII', 'DII', 'Client', 'Pro']);
+    for (const line of lines) {
+      const cols = splitCsvLine(line);
+      if (cols.length < 15) continue;
+      const rawName = cols[0];
+      const participant = rawName === 'FII' || rawName === 'DII' || rawName === 'Client' || rawName === 'Pro' ? rawName : null;
+      if (!participant || !allowed.has(participant)) continue;
+      const futIdxLong = num(cols[1]);
+      const futIdxShort = num(cols[2]);
+      const futIdxNet = futIdxLong - futIdxShort;
+      const futIdxTotal = futIdxLong + futIdxShort;
+      const futIdxLongPct = futIdxTotal > 0 ? Number(((futIdxLong / futIdxTotal) * 100).toFixed(2)) : 50;
+      const futStkLong = num(cols[3]);
+      const futStkShort = num(cols[4]);
+      const futStkNet = futStkLong - futStkShort;
+      const optIdxCallLong = num(cols[5]);
+      const optIdxPutLong = num(cols[6]);
+      const optIdxCallShort = num(cols[7]);
+      const optIdxPutShort = num(cols[8]);
+      const optIdxCallNet = optIdxCallLong - optIdxCallShort;
+      const optIdxPutNet = optIdxPutLong - optIdxPutShort;
+      const totalLong = num(cols[13]);
+      const totalShort = num(cols[14]);
+      out.push({
+        participant,
+        futIdxLong,
+        futIdxShort,
+        futIdxNet,
+        futIdxLongPct,
+        futStkLong,
+        futStkShort,
+        futStkNet,
+        optIdxCallLong,
+        optIdxCallShort,
+        optIdxCallNet,
+        optIdxPutLong,
+        optIdxPutShort,
+        optIdxPutNet,
+        totalLong,
+        totalShort,
+        totalNet: totalLong - totalShort,
+      });
+    }
+    const order: Record<string, number> = { FII: 0, DII: 1, Pro: 2, Client: 3 };
+    out.sort((a, b) => (order[String(a.participant)] ?? 9) - (order[String(b.participant)] ?? 9));
+    return out;
+  }
+
+  public async getFiiDiiFlow(params: { days?: number; refresh?: boolean }): Promise<Record<string, unknown>> {
+    const days = Math.max(5, Math.min(30, Math.round(params.days ?? 15)));
+    if (
+      !params.refresh &&
+      this.fiiCashCache &&
+      Date.now() - this.fiiCashCache.fetchedAtMs < 300_000 &&
+      Number(this.fiiCashCache.data.days ?? 0) >= days
+    ) {
+      const fullHistory = Array.isArray(this.fiiCashCache.data.history)
+        ? (this.fiiCashCache.data.history as Array<Record<string, unknown>>)
+        : [];
+      return {
+        ...this.fiiCashCache.data,
+        days,
+        history: fullHistory.slice(-days),
+        cached: true,
+      };
+    }
+    return this.coalesce(`fiiDiiFlow:${days}`, async () => {
+    try {
+      const candidates = this.getRecentCandidateWeekdays(Math.min(42, days + 10));
+      const cashPromise = this.fetchNseJson<Array<Record<string, unknown>>>(
+        'https://www.nseindia.in/api/fiidiiTradeReact',
+      ).catch(() => [] as Array<Record<string, unknown>>);
+
+      // Fetch archive CSVs in bounded batches of 6 and stop early once `days` valid sessions are collected
+      const collectedFno: Array<{ ddmmyyyy: string; isoDate: string; label: string; participants: Array<Record<string, unknown>> }> = [];
+      const BATCH = 6;
+      for (let i = 0; i < candidates.length && collectedFno.length < days; i += BATCH) {
+        const batch = candidates.slice(i, i + BATCH);
+        const batchRes = await Promise.all(
+          batch.map(async (c) => {
+            const text = await this.fetchArchiveText(
+              `https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_${c.ddmmyyyy}.csv`,
+            );
+            if (!text) return null;
+            const participants = this.parseParticipantOiCsv(text);
+            if (participants.length === 0) return null;
+            return { ...c, participants };
+          }),
+        );
+        for (const item of batchRes) {
+          if (item && collectedFno.length < days) {
+            collectedFno.push(item);
+          }
+        }
+      }
+      const cashRows = await cashPromise;
+
+      const list = Array.isArray(cashRows) ? cashRows : [];
       const fiiRow = list.find((r) => String(r.category || '').toUpperCase().includes('FII'));
       const diiRow = list.find((r) => String(r.category || '').toUpperCase().includes('DII'));
-      const rawDate = String(fiiRow?.date || diiRow?.date || '').trim() || new Date().toISOString().slice(0, 10);
+      const rawDate = String(fiiRow?.date || diiRow?.date || '').trim() || formatLocalIsoDate(Date.now());
+      const cashIsoDate = parseNseDateToIso(rawDate) ?? rawDate;
 
       const fiiBuyCr = num(fiiRow?.buyValue);
       const fiiSellCr = num(fiiRow?.sellValue);
@@ -497,32 +757,81 @@ export class NseScannerService {
           }
         : null;
 
+      // Sort valid participant OI sessions oldest -> newest and trim to requested `days`
+      const validFnoDays = collectedFno.slice(0, days).reverse();
+
+      const buildFnoPoint = (participants: Array<Record<string, unknown>>) => {
+        const byP = new Map(participants.map((p) => [String(p.participant), p]));
+        const fii = byP.get('FII');
+        const dii = byP.get('DII');
+        const cli = byP.get('Client');
+        const pro = byP.get('Pro');
+        return {
+          fiiFutIdxLong: num(fii?.futIdxLong),
+          fiiFutIdxShort: num(fii?.futIdxShort),
+          fiiFutIdxNet: num(fii?.futIdxNet),
+          fiiFutIdxLongPct: num(fii?.futIdxLongPct, 50),
+          fiiFutStkNet: num(fii?.futStkNet),
+          fiiOptCallNet: num(fii?.optIdxCallNet),
+          fiiOptPutNet: num(fii?.optIdxPutNet),
+          diiFutIdxNet: num(dii?.futIdxNet),
+          diiFutIdxLongPct: num(dii?.futIdxLongPct, 50),
+          clientFutIdxNet: num(cli?.futIdxNet),
+          clientFutIdxLongPct: num(cli?.futIdxLongPct, 50),
+          proFutIdxNet: num(pro?.futIdxNet),
+        };
+      };
+
+      let cashAttached = false;
+      const history: Array<Record<string, unknown>> = validFnoDays.map((d) => {
+        const matchesCash = Boolean(cashObj && d.isoDate === cashIsoDate);
+        if (matchesCash) cashAttached = true;
+        return {
+          date: d.isoDate,
+          label: d.label,
+          cash: matchesCash ? cashObj : null,
+          fno: buildFnoPoint(d.participants),
+        };
+      });
+      if (cashObj && !cashAttached) {
+        history.push({ date: cashIsoDate, label: rawDate, cash: cashObj, fno: null });
+      }
+
+      const latestFno = validFnoDays.length > 0 ? validFnoDays[validFnoDays.length - 1] : null;
+      const prevFno = validFnoDays.length >= 2 ? validFnoDays[validFnoDays.length - 2] : null;
+      const latestFnoPt = latestFno ? buildFnoPoint(latestFno.participants) : null;
+      const prevFnoPt = prevFno ? buildFnoPoint(prevFno.participants) : null;
+
+      const fiiLongPct = latestFnoPt?.fiiFutIdxLongPct ?? 0;
+      const fiiBias: 'BULLISH' | 'NEUTRAL' | 'BEARISH' =
+        !latestFnoPt ? 'NEUTRAL' : fiiLongPct >= 55 ? 'BULLISH' : fiiLongPct <= 45 ? 'BEARISH' : 'NEUTRAL';
+
+      const hasAny = hasCash || Boolean(latestFno);
       const out: Record<string, unknown> = {
         days,
         latestCashDate: hasCash ? rawDate : null,
-        latestFnoDate: null,
+        latestFnoDate: latestFno?.isoDate ?? null,
         latestCash: cashObj,
-        latestParticipants: [],
+        latestParticipants: latestFno?.participants ?? [],
         summary: {
           cashSessionCount: hasCash ? 1 : 0,
-          fnoSessionCount: 0,
-          fiiIdxFutLongPct: 0,
-          fiiIdxFutBias: 'NEUTRAL',
-          fiiIdxFutNet: 0,
-          fiiIdxFutNetChange: 0,
-          diiIdxFutNet: 0,
-          clientIdxFutLongPct: 0,
+          fnoSessionCount: validFnoDays.length,
+          fiiIdxFutLongPct: fiiLongPct,
+          fiiIdxFutBias: fiiBias,
+          fiiIdxFutNet: latestFnoPt?.fiiFutIdxNet ?? 0,
+          fiiIdxFutNetChange:
+            latestFnoPt && prevFnoPt ? latestFnoPt.fiiFutIdxNet - prevFnoPt.fiiFutIdxNet : 0,
+          diiIdxFutNet: latestFnoPt?.diiFutIdxNet ?? 0,
+          clientIdxFutLongPct: latestFnoPt?.clientFutIdxLongPct ?? 0,
           fii5dCashNetCr: fiiNetCr,
           dii5dCashNetCr: diiNetCr,
         },
-        history: cashObj ? [{ date: rawDate, label: rawDate, cash: cashObj, fno: null }] : [],
-        dataProvenance: hasCash ? 'EXCHANGE_REAL' : 'UNAVAILABLE',
+        history,
+        dataProvenance: hasAny ? 'EXCHANGE_REAL' : 'UNAVAILABLE',
         updatedAtMs: Date.now(),
-        statusReason: hasCash
-          ? 'Live NSE Cash FII/DII loaded. Multi-day F&O participant OI archive requires NSE EOD Bhavcopy sync.'
-          : 'NSE FII/DII feed temporarily unavailable.',
+        statusReason: hasAny ? null : 'NSE FII/DII feed temporarily unavailable.',
       };
-      if (hasCash) {
+      if (hasAny) {
         this.fiiCashCache = { data: out, fetchedAtMs: Date.now() };
       }
       return out;
@@ -551,6 +860,7 @@ export class NseScannerService {
         statusReason: `NSE FII/DII unavailable (${err instanceof Error ? err.message : 'network error'}).`,
       };
     }
+    });
   }
 
   public async getFoBanMwplScan(params: {
@@ -998,5 +1308,441 @@ export class NseScannerService {
       updatedAt: new Date().toISOString(),
       updatedAtMs: Date.now(),
     };
+  }
+
+  private async loadDeliveryArchiveCached(forceRefresh = false) {
+    if (
+      !forceRefresh &&
+      this.deliveryArchiveCache &&
+      Date.now() - this.deliveryArchiveCache.fetchedAtMs < 600_000
+    ) {
+      return this.deliveryArchiveCache.data;
+    }
+    return this.coalesce('deliveryArchive', async () => {
+      const parseEqCsv = (text: string) => {
+        const map = new Map<
+          string,
+          { close: number; prevClose: number; qty: number; turnoverCr: number; delivQty: number; delivPct: number }
+        >();
+        const lines = text.split(/\r?\n/);
+        for (let i = 1; i < lines.length; i += 1) {
+          const line = lines[i];
+          if (!line) continue;
+          const cols = splitCsvLine(line);
+          if (cols.length < 15) continue;
+          const series = cols[1].trim().toUpperCase();
+          if (series !== 'EQ') continue;
+          const sym = cols[0].trim().toUpperCase();
+          if (!sym) continue;
+          const prevClose = num(cols[3]);
+          const close = num(cols[8]);
+          const qty = num(cols[10]);
+          const turnoverLacs = num(cols[11]);
+          const delivQty = num(cols[13]);
+          const delivPct = num(cols[14]);
+          if (close <= 0 || qty <= 0) continue;
+          map.set(sym, {
+            close,
+            prevClose: prevClose > 0 ? prevClose : close,
+            qty,
+            turnoverCr: turnoverLacs / 100,
+            delivQty,
+            delivPct,
+          });
+        }
+        return map;
+      };
+
+      const candidates = this.getRecentCandidateWeekdays(12);
+      const [oiSpurtsRows, parsedFiles] = await Promise.all([
+        this.fetchOiSpurtsCached(forceRefresh).catch(() => [] as Array<Record<string, unknown>>),
+        Promise.all(
+          candidates.map(async (c) => {
+            const text = await this.fetchArchiveText(
+              `https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_${c.ddmmyyyy}.csv`,
+              8000,
+            );
+            if (!text) return null;
+            const map = parseEqCsv(text);
+            if (map.size === 0) return null;
+            return { ...c, map };
+          }),
+        ),
+      ]);
+
+      const foSymbols = new Set<string>();
+      for (const r of oiSpurtsRows) {
+        const s = String(r.symbol || '').trim().toUpperCase();
+        if (s) foSymbols.add(s);
+      }
+      // Preserve previously known F&O universe if live OI spurts transiently fails
+      if (foSymbols.size === 0 && this.deliveryArchiveCache?.data.foSymbols.size) {
+        for (const s of this.deliveryArchiveCache.data.foSymbols) {
+          foSymbols.add(s);
+        }
+      }
+
+      const validDays = parsedFiles.filter((x): x is NonNullable<typeof x> => x !== null).slice(0, 6);
+      if (validDays.length === 0) {
+        return null;
+      }
+
+      const latestDay = validDays[0];
+      const latestMap = latestDay.map;
+      const baselineDaysList = validDays.slice(1);
+      const baselineMaps = baselineDaysList.map((d) => d.map);
+      const oldestBaselineMap = baselineMaps.length > 0 ? baselineMaps[baselineMaps.length - 1] : null;
+
+      const latestBySymbol = new Map<
+        string,
+        {
+          symbol: string;
+          closePrice: number;
+          prevClose: number;
+          priceChg1dPct: number;
+          priceChg5dPct: number;
+          delivPct: number;
+          avg5dDelivPct: number;
+          tradedQty: number;
+          delivQty: number;
+          volRatio: number;
+          turnoverCr: number;
+          delivValueCr: number;
+        }
+      >();
+
+      for (const [sym, cur] of latestMap.entries()) {
+        let sumDeliv = 0;
+        let sumQty = 0;
+        let baseCount = 0;
+        for (const bm of baselineMaps) {
+          const prev = bm.get(sym);
+          if (prev) {
+            sumDeliv += prev.delivPct;
+            sumQty += prev.qty;
+            baseCount += 1;
+          }
+        }
+        const avg5dDelivPct = baseCount > 0 ? sumDeliv / baseCount : cur.delivPct;
+        const avg5dQty = baseCount > 0 ? sumQty / baseCount : cur.qty;
+        const volRatio = avg5dQty > 0 ? cur.qty / avg5dQty : 1;
+        const priceChg1dPct = cur.prevClose > 0 ? ((cur.close - cur.prevClose) / cur.prevClose) * 100 : 0;
+        const oldestRow = oldestBaselineMap?.get(sym);
+        const priceChg5dPct =
+          oldestRow && oldestRow.close > 0 ? ((cur.close - oldestRow.close) / oldestRow.close) * 100 : priceChg1dPct;
+        const delivValueCr = (cur.delivQty * cur.close) / 1e7;
+
+        latestBySymbol.set(sym, {
+          symbol: sym,
+          closePrice: Number(cur.close.toFixed(2)),
+          prevClose: Number(cur.prevClose.toFixed(2)),
+          priceChg1dPct: Number(priceChg1dPct.toFixed(2)),
+          priceChg5dPct: Number(priceChg5dPct.toFixed(2)),
+          delivPct: Number(cur.delivPct.toFixed(2)),
+          avg5dDelivPct: Number(avg5dDelivPct.toFixed(2)),
+          tradedQty: Math.round(cur.qty),
+          delivQty: Math.round(cur.delivQty),
+          volRatio: Number(volRatio.toFixed(2)),
+          turnoverCr: Number(cur.turnoverCr.toFixed(2)),
+          delivValueCr: Number(delivValueCr.toFixed(2)),
+        });
+      }
+
+      const data = {
+        tradeDate: latestDay.isoDate,
+        baseDate: baselineDaysList.length > 0 ? baselineDaysList[baselineDaysList.length - 1].isoDate : null,
+        baselineDays: baselineDaysList.length,
+        foSymbols,
+        latestBySymbol,
+      };
+      // Only cache valid archives with real parsed symbols (and avoid freezing an empty F&O set)
+      if (latestBySymbol.size > 0 && foSymbols.size > 0) {
+        this.deliveryArchiveCache = { data, fetchedAtMs: Date.now() };
+      }
+      return data;
+    });
+  }
+
+  public async getDeliveryScan(params: {
+    universe?: string;
+    minDelivPct?: number;
+    minVolRatio?: number;
+    signalFilter?: string;
+    refresh?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const universe = String(params.universe || 'FO').toUpperCase();
+    const minDelivPct = Math.max(0, Math.min(100, num(params.minDelivPct, 50)));
+    const minVolRatio = Math.max(0, num(params.minVolRatio, 0));
+    const signalFilter = String(params.signalFilter || 'ALL').toUpperCase();
+
+    try {
+      const archive = await this.loadDeliveryArchiveCached(Boolean(params.refresh));
+      if (!archive || archive.latestBySymbol.size === 0) {
+        return {
+          universe,
+          minDelivPct,
+          minVolRatio,
+          signalFilter,
+          tradeDate: null,
+          baselineDays: 0,
+          summary: {
+            scannedCount: 0,
+            matchedCount: 0,
+            strongAccumulationCount: 0,
+            highDeliveryCount: 0,
+            distributionCount: 0,
+            avgDelivPct: 0,
+          },
+          items: [],
+          dataProvenance: 'UNAVAILABLE',
+          updatedAtMs: Date.now(),
+          statusReason: 'NSE EOD Delivery CSV archive temporarily unavailable.',
+        };
+      }
+
+      let scannedCount = 0;
+      const matched: Array<Record<string, unknown>> = [];
+      for (const row of archive.latestBySymbol.values()) {
+        const isFo = archive.foSymbols.has(row.symbol);
+        if (universe === 'FO' && !isFo) continue;
+        if (universe !== 'FO' && row.turnoverCr < 5) continue;
+        scannedCount += 1;
+
+        const delivDeltaPct = Number((row.delivPct - row.avg5dDelivPct).toFixed(2));
+        let signal: 'STRONG_ACCUMULATION' | 'HIGH_DELIVERY' | 'DISTRIBUTION' | 'NORMAL' = 'NORMAL';
+        if (row.delivPct >= 55 && row.volRatio >= 1.25 && row.priceChg1dPct >= 0) {
+          signal = 'STRONG_ACCUMULATION';
+        } else if (row.delivPct >= 50 && row.volRatio >= 1.15 && row.priceChg1dPct <= -0.75) {
+          signal = 'DISTRIBUTION';
+        } else if (row.delivPct >= 60) {
+          signal = 'HIGH_DELIVERY';
+        }
+
+        if (row.delivPct < minDelivPct) continue;
+        if (minVolRatio > 0 && row.volRatio < minVolRatio) continue;
+        if (signalFilter !== 'ALL' && signal !== signalFilter) continue;
+
+        const accumulationScore = Math.min(
+          99,
+          Math.round(row.delivPct * 0.65 + Math.min(row.volRatio, 4) * 12 + Math.max(0, delivDeltaPct) * 0.8),
+        );
+
+        matched.push({
+          symbol: row.symbol,
+          isFo,
+          closePrice: row.closePrice,
+          priceChgPct: row.priceChg1dPct,
+          delivPct: row.delivPct,
+          avg5dDelivPct: row.avg5dDelivPct,
+          delivDeltaPct,
+          tradedQty: row.tradedQty,
+          delivQty: row.delivQty,
+          volRatio: row.volRatio,
+          delivValueCr: row.delivValueCr,
+          turnoverCr: row.turnoverCr,
+          signal,
+          accumulationScore,
+        });
+      }
+
+      matched.sort(
+        (a, b) =>
+          Number(b.accumulationScore) - Number(a.accumulationScore) ||
+          Number(b.delivValueCr) - Number(a.delivValueCr),
+      );
+      const topItems = matched.slice(0, 100);
+      const strongAccumulationCount = matched.filter((r) => r.signal === 'STRONG_ACCUMULATION').length;
+      const highDeliveryCount = matched.filter((r) => r.signal === 'HIGH_DELIVERY').length;
+      const distributionCount = matched.filter((r) => r.signal === 'DISTRIBUTION').length;
+      const avgDelivPct =
+        matched.length > 0
+          ? Number((matched.reduce((s, r) => s + Number(r.delivPct), 0) / matched.length).toFixed(2))
+          : 0;
+
+      return {
+        universe,
+        minDelivPct,
+        minVolRatio,
+        signalFilter,
+        tradeDate: archive.tradeDate,
+        baselineDays: archive.baselineDays,
+        summary: {
+          scannedCount,
+          matchedCount: matched.length,
+          strongAccumulationCount,
+          highDeliveryCount,
+          distributionCount,
+          avgDelivPct,
+        },
+        items: topItems,
+        dataProvenance: 'EXCHANGE_REAL',
+        updatedAtMs: Date.now(),
+        statusReason: null,
+      };
+    } catch (err) {
+      return {
+        universe,
+        minDelivPct,
+        minVolRatio,
+        signalFilter,
+        tradeDate: null,
+        baselineDays: 0,
+        summary: {
+          scannedCount: 0,
+          matchedCount: 0,
+          strongAccumulationCount: 0,
+          highDeliveryCount: 0,
+          distributionCount: 0,
+          avgDelivPct: 0,
+        },
+        items: [],
+        dataProvenance: 'UNAVAILABLE',
+        updatedAtMs: Date.now(),
+        statusReason: `NSE Delivery scan unavailable (${err instanceof Error ? err.message : 'network error'}).`,
+      };
+    }
+  }
+
+  public async getFoBuildupScan(params: {
+    horizon?: string;
+    bucketFilter?: string;
+    scope?: string;
+    refresh?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const horizon = String(params.horizon || '1D').toUpperCase() === '5D' ? '5D' : '1D';
+    const bucketFilter = String(params.bucketFilter || 'ALL').toUpperCase();
+    const scope = String(params.scope || 'ALL').toUpperCase();
+
+    try {
+      const [raw, archive, allIndices] = await Promise.all([
+        this.fetchOiSpurtsCached(Boolean(params.refresh)),
+        this.loadDeliveryArchiveCached(Boolean(params.refresh)).catch(() => null),
+        this.fetchAllIndicesCached(Boolean(params.refresh)).catch(() => [] as Array<Record<string, unknown>>),
+      ]);
+
+      const indexPctMap = new Map<string, { pct1d: number; pct5d: number }>();
+      const idxNameToSym: Record<string, string> = {
+        'NIFTY 50': 'NIFTY',
+        'NIFTY BANK': 'BANKNIFTY',
+        'NIFTY FINANCIAL SERVICES': 'FINNIFTY',
+        'NIFTY MIDCAP SELECT': 'MIDCPNIFTY',
+        'NIFTY NEXT 50': 'NIFTYNXT50',
+      };
+      for (const row of allIndices) {
+        const idxName = String(row.index || row.indexSymbol || '').trim().toUpperCase();
+        const mapped = idxNameToSym[idxName];
+        if (mapped) {
+          const pct1d = num(row.percentChange);
+          const pct30d = num(row.perChange30d, pct1d * 3);
+          indexPctMap.set(mapped, { pct1d, pct5d: Number((pct30d * 0.25 + pct1d * 0.5).toFixed(2)) });
+        }
+      }
+
+      const indexSet = new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'NIFTYNXT50']);
+      const allItems: Array<Record<string, unknown>> = [];
+
+      for (const r of raw) {
+        const sym = String(r.symbol || '').trim().toUpperCase();
+        if (!sym) continue;
+        const isIdx = indexSet.has(sym);
+        const instrumentType: 'INDEX' | 'STOCK' = isIdx ? 'INDEX' : 'STOCK';
+        if (scope === 'STOCKS' && isIdx) continue;
+        if (scope === 'INDICES' && !isIdx) continue;
+
+        const spotPrice = num(r.underlyingValue);
+        const totalFutOi = Math.round(num(r.latestOI));
+        const futOiChg = Math.round(num(r.changeInOI));
+        const oiChgPct = Number(num(r.avgInOI).toFixed(2));
+        const futTurnoverCr = Number((num(r.futValue) / 1e7).toFixed(2));
+        const eqRow = archive?.latestBySymbol.get(sym);
+        const idxPct = indexPctMap.get(sym);
+        const priceChgPct =
+          horizon === '5D'
+            ? eqRow?.priceChg5dPct ?? idxPct?.pct5d ?? 0
+            : eqRow?.priceChg1dPct ?? idxPct?.pct1d ?? 0;
+
+        let buildupType: 'LONG_BUILDUP' | 'SHORT_COVERING' | 'SHORT_BUILDUP' | 'LONG_UNWINDING';
+        if (priceChgPct >= 0 && oiChgPct >= 0) buildupType = 'LONG_BUILDUP';
+        else if (priceChgPct >= 0 && oiChgPct < 0) buildupType = 'SHORT_COVERING';
+        else if (priceChgPct < 0 && oiChgPct >= 0) buildupType = 'SHORT_BUILDUP';
+        else buildupType = 'LONG_UNWINDING';
+
+        const convictionScore = Math.min(
+          99,
+          Math.round(Math.abs(oiChgPct) * 2.2 + Math.abs(priceChgPct) * 8 + Math.min(20, futTurnoverCr / 50)),
+        );
+        // NSE OI Spurts summary does not include Put/Call split OI — return 0 so UI renders '--' honestly
+        const pcrOi = 0;
+
+        allItems.push({
+          symbol: sym,
+          instrumentType,
+          spotPrice: Number((spotPrice > 0 ? spotPrice : eqRow?.closePrice ?? 0).toFixed(2)),
+          futClose: Number((spotPrice > 0 ? spotPrice : eqRow?.closePrice ?? 0).toFixed(2)),
+          priceChgPct: Number(priceChgPct.toFixed(2)),
+          totalFutOi,
+          futOiChg,
+          oiChgPct,
+          futTurnoverCr,
+          pcrOi,
+          buildupType,
+          convictionScore,
+          liveOiSpurtPct: oiChgPct,
+        });
+      }
+
+      const longBuildupCount = allItems.filter((i) => i.buildupType === 'LONG_BUILDUP').length;
+      const shortCoveringCount = allItems.filter((i) => i.buildupType === 'SHORT_COVERING').length;
+      const shortBuildupCount = allItems.filter((i) => i.buildupType === 'SHORT_BUILDUP').length;
+      const longUnwindingCount = allItems.filter((i) => i.buildupType === 'LONG_UNWINDING').length;
+
+      const filtered =
+        bucketFilter === 'ALL'
+          ? allItems
+          : allItems.filter((i) => i.buildupType === bucketFilter);
+      filtered.sort(
+        (a, b) =>
+          Number(b.convictionScore) - Number(a.convictionScore) ||
+          Math.abs(Number(b.oiChgPct)) - Math.abs(Number(a.oiChgPct)),
+      );
+
+      return {
+        horizon,
+        bucketFilter,
+        scope,
+        tradeDate: archive?.tradeDate ?? formatLocalIsoDate(Date.now()),
+        baseDate: horizon === '5D' ? archive?.baseDate ?? null : null,
+        summary: {
+          totalCount: allItems.length,
+          longBuildupCount,
+          shortCoveringCount,
+          shortBuildupCount,
+          longUnwindingCount,
+        },
+        items: filtered.slice(0, 120),
+        dataProvenance: allItems.length > 0 ? 'EXCHANGE_REAL' : 'UNAVAILABLE',
+        updatedAtMs: Date.now(),
+        statusReason: allItems.length > 0 ? null : 'NSE F&O Buildup data temporarily unavailable.',
+      };
+    } catch (err) {
+      return {
+        horizon,
+        bucketFilter,
+        scope,
+        tradeDate: null,
+        baseDate: null,
+        summary: {
+          totalCount: 0,
+          longBuildupCount: 0,
+          shortCoveringCount: 0,
+          shortBuildupCount: 0,
+          longUnwindingCount: 0,
+        },
+        items: [],
+        dataProvenance: 'UNAVAILABLE',
+        updatedAtMs: Date.now(),
+        statusReason: `NSE F&O Buildup unavailable (${err instanceof Error ? err.message : 'network error'}).`,
+      };
+    }
   }
 }

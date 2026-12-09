@@ -13,6 +13,12 @@
  */
 
 import type { StoredCandle, TimeSalesTick } from '../storage/types';
+import {
+  alignTimeframeBucketOpenMs,
+  computeTimeframeBucketCloseMs,
+  getTimeframeDurationMs,
+  parseCanonicalTimeframe,
+} from './timeframe-utils';
 import type {
   CatalogInstrument,
   FeedCandleRequest,
@@ -112,18 +118,32 @@ const INTERVAL_DURATION_MS: Record<string, number> = {
   '1M': 2_592_000_000,
 };
 
+function resolveFuturesResampleRule(timeframe: string): { bucketMs: number; factor: number } | null {
+  const clean = timeframe.trim();
+  if (FUTURES_RESAMPLE_TARGET_MS[clean]) return FUTURES_RESAMPLE_TARGET_MS[clean];
+  const res = toCoinDcxFuturesResolution(clean);
+  const resMsMap: Record<string, number> = {
+    '1': 60_000,
+    '5': 300_000,
+    '15': 900_000,
+    '30': 1_800_000,
+    '60': 3_600_000,
+    '240': 14_400_000,
+    '480': 28_800_000,
+    '1D': 86_400_000,
+    '1w': 604_800_000,
+    '1M': 2_592_000_000,
+  };
+  const sourceMs = resMsMap[res] ?? 60_000;
+  const targetMs = getTimeframeDurationMs(clean);
+  if (targetMs > sourceMs) {
+    return { bucketMs: targetMs, factor: Math.max(1, Math.ceil(targetMs / sourceMs)) };
+  }
+  return null;
+}
+
 function alignBucketOpenMs(openTimeMs: number, timeframe: string, bucketMs: number): number {
-  const tf = timeframe.trim();
-  if (tf === '1w' || tf === '1W') {
-    const d = new Date(openTimeMs);
-    const diffToMonday = (d.getUTCDay() + 6) % 7;
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diffToMonday);
-  }
-  if (tf === '1M') {
-    const d = new Date(openTimeMs);
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
-  }
-  return Math.floor(openTimeMs / bucketMs) * bucketMs;
+  return alignTimeframeBucketOpenMs(openTimeMs, timeframe, bucketMs, 0);
 }
 
 const CORE_COINDCX_SEEDS: Array<{
@@ -250,11 +270,43 @@ export function resolveCoinDcxTarget(
 }
 
 export function toCoinDcxSpotInterval(timeframe: string): string {
-  return COINDCX_SPOT_INTERVAL_MAP[timeframe.trim()] ?? '1m';
+  const clean = timeframe.trim();
+  if (COINDCX_SPOT_INTERVAL_MAP[clean]) return COINDCX_SPOT_INTERVAL_MAP[clean];
+  const norm = clean === '1d' ? '1D' : clean === '3d' ? '3D' : clean === '1w' ? '1W' : clean;
+  const parsed = parseCanonicalTimeframe(norm);
+  if (!parsed) return '1m';
+  if (parsed.unit === 'D' || parsed.unit === 'W' || parsed.unit === 'M') return '1d';
+  if (parsed.unit === 'h') return '1h';
+  if (parsed.unit === 'm') {
+    if (parsed.count % 60 === 0) return '1h';
+    if (parsed.count % 15 === 0) return '15m';
+    return '1m';
+  }
+  return '1m';
 }
 
 export function toCoinDcxFuturesResolution(timeframe: string): string {
-  return COINDCX_FUTURES_RESOLUTION_MAP[timeframe.trim()] ?? '1';
+  const clean = timeframe.trim();
+  if (COINDCX_FUTURES_RESOLUTION_MAP[clean]) return COINDCX_FUTURES_RESOLUTION_MAP[clean];
+  const norm = clean === '1d' ? '1D' : clean === '3d' ? '3D' : clean === '1w' ? '1W' : clean;
+  const parsed = parseCanonicalTimeframe(norm);
+  if (!parsed) return '1';
+  if (parsed.unit === 'M') return '1M';
+  if (parsed.unit === 'W') return '1w';
+  if (parsed.unit === 'D') return '1D';
+  if (parsed.unit === 'h') {
+    if (parsed.count % 8 === 0) return '480';
+    if (parsed.count % 4 === 0) return '240';
+    return '60';
+  }
+  if (parsed.unit === 'm') {
+    if (parsed.count % 60 === 0) return '60';
+    if (parsed.count % 30 === 0) return '30';
+    if (parsed.count % 15 === 0) return '15';
+    if (parsed.count % 5 === 0) return '5';
+    return '1';
+  }
+  return '1';
 }
 
 function normalizeEpochMs(ts: number): number {
@@ -709,12 +761,19 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
     limit: number,
   ): Promise<StoredCandle[]> {
     const cleanTf = req.timeframe.trim();
-    const futuresResampleRule = FUTURES_RESAMPLE_TARGET_MS[cleanTf];
+    const parsedTf = parseCanonicalTimeframe(
+      cleanTf === '1d' ? '1D' : cleanTf === '3d' ? '3D' : cleanTf === '1w' ? '1W' : cleanTf,
+    );
+    // CoinDCX REST API only provides >= 1m candles (no tick or sub-minute 1s klines)
+    if (parsedTf && (parsedTf.unit === 'T' || parsedTf.unit === 's')) {
+      return [];
+    }
+    const futuresResampleRule = resolveFuturesResampleRule(cleanTf);
     const stats = target.productType === 'FUTURES' ? this.futuresStats : this.spotStats;
     const nowMs = Date.now();
     const spotInterval = toCoinDcxSpotInterval(cleanTf);
-    const spotSourceBarMs = INTERVAL_DURATION_MS[spotInterval] ?? 60_000;
-    const targetBarMs = INTERVAL_DURATION_MS[cleanTf] ?? spotSourceBarMs;
+    const spotSourceBarMs = INTERVAL_DURATION_MS[spotInterval] ?? getTimeframeDurationMs(spotInterval);
+    const targetBarMs = INTERVAL_DURATION_MS[cleanTf] ?? getTimeframeDurationMs(cleanTf);
     const spotResampleFactor = Math.max(1, Math.ceil(targetBarMs / Math.max(1, spotSourceBarMs)));
     const futuresResampleFactor = futuresResampleRule ? futuresResampleRule.factor : 1;
     const futuresSourceBarMs = futuresResampleRule
@@ -738,7 +797,7 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
       const defaultFromSec = Math.max(0, toSec - Math.ceil((futuresSourceBarMs * (futuresFetchLimit + 2)) / 1000));
       const fromSec =
         req.startTimeMs && req.startTimeMs > 0
-          ? Math.floor(req.startTimeMs / 1000)
+          ? Math.max(defaultFromSec, Math.floor(req.startTimeMs / 1000))
           : defaultFromSec;
 
       const qs = new URLSearchParams({
@@ -765,61 +824,99 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
 
     // Spot endpoint (also used as fallback if futures candlesticks returned empty)
     if (rawRows.length === 0) {
-      const spotFetchLimit = Math.min(1_000, limit * spotResampleFactor + spotResampleFactor + 2);
-      const qs = new URLSearchParams({
-        pair: target.pair,
-        interval: spotInterval,
-        limit: String(spotFetchLimit),
-      });
+      const totalSpotNeeded = Math.min(4_000, limit * spotResampleFactor + spotResampleFactor + 2);
       const hasEnd = typeof req.endTimeMs === 'number' && Number.isFinite(req.endTimeMs) && req.endTimeMs > 0;
       const hasStart = typeof req.startTimeMs === 'number' && Number.isFinite(req.startTimeMs) && req.startTimeMs > 0;
-      if (hasEnd) {
-        const endMs = Math.floor(req.endTimeMs!);
-        // CoinDCX Spot `/market_data/candles` ignores `endTime` unless `startTime` is also supplied!
-        const startMs = hasStart
-          ? Math.floor(req.startTimeMs!)
-          : Math.max(0, endMs - spotSourceBarMs * (spotFetchLimit + 4));
-        qs.set('startTime', String(startMs));
-        qs.set('endTime', String(endMs));
-      } else if (hasStart) {
-        qs.set('startTime', String(Math.floor(req.startTimeMs!)));
+      if (totalSpotNeeded <= 1_000) {
+        const spotFetchLimit = Math.min(1_000, totalSpotNeeded);
+        const qs = new URLSearchParams({
+          pair: target.pair,
+          interval: spotInterval,
+          limit: String(spotFetchLimit),
+        });
+        if (hasEnd) {
+          const endMs = Math.floor(req.endTimeMs!);
+          // CoinDCX Spot `/market_data/candles` ignores `endTime` unless `startTime` is also supplied!
+          const startMs = hasStart
+            ? Math.floor(req.startTimeMs!)
+            : Math.max(0, endMs - spotSourceBarMs * (spotFetchLimit + 4));
+          qs.set('startTime', String(startMs));
+          qs.set('endTime', String(endMs));
+        } else if (hasStart) {
+          qs.set('startTime', String(Math.floor(req.startTimeMs!)));
+        }
+        const resp = await this.fetchJson<Array<Record<string, unknown>>>(
+          `${this.publicBaseUrl}/market_data/candles?${qs.toString()}`,
+          stats,
+        );
+        rawRows = this.parseCandlePayload(resp);
+      } else {
+        const pageCount = Math.min(4, Math.ceil(totalSpotNeeded / 1_000));
+        let cursorEndMs = hasEnd ? Math.floor(req.endTimeMs!) : nowMs;
+        const minBoundMs = hasStart ? Math.floor(req.startTimeMs!) : 0;
+        let firstSpotErr: unknown = null;
+        const pagePromises: Promise<typeof rawRows>[] = [];
+        for (let p = 0; p < pageCount; p += 1) {
+          if (cursorEndMs <= 0 || (hasStart && cursorEndMs < minBoundMs)) break;
+          const cursorStartMs = Math.max(minBoundMs, cursorEndMs - spotSourceBarMs * 1_000);
+          const qs = new URLSearchParams({
+            pair: target.pair,
+            interval: spotInterval,
+            limit: '1000',
+            startTime: String(cursorStartMs),
+            endTime: String(cursorEndMs),
+          });
+          pagePromises.push(
+            this.fetchJson<Array<Record<string, unknown>>>(
+              `${this.publicBaseUrl}/market_data/candles?${qs.toString()}`,
+              stats,
+            )
+              .then((r) => this.parseCandlePayload(r))
+              .catch((err: unknown) => {
+                if (firstSpotErr === null) firstSpotErr = err;
+                return [];
+              }),
+          );
+          cursorEndMs = cursorStartMs - 1;
+        }
+        const pages = await Promise.all(pagePromises);
+        rawRows = pages.flat();
+        if (rawRows.length === 0 && firstSpotErr !== null) {
+          throw firstSpotErr;
+        }
       }
-      const resp = await this.fetchJson<Array<Record<string, unknown>>>(
-        `${this.publicBaseUrl}/market_data/candles?${qs.toString()}`,
-        stats,
-      );
-      rawRows = this.parseCandlePayload(resp);
     }
 
     const needsResample = fetchedFromFutures
       ? Boolean(futuresResampleRule && futuresResampleRule.factor > 1)
-      : targetBarMs > spotSourceBarMs;
+      : targetBarMs > spotSourceBarMs || spotResampleFactor > 1;
 
+    // Deduplicate overlapping timestamps across Spot multi-page windows before resampling so volume is never double-counted
+    const dedupRawByOpenMs = new Map<
+      number,
+      { time: number; open: number; high: number; low: number; close: number; volume: number; openTimeMs: number }
+    >();
+    for (const row of rawRows) {
+      const openTimeMs = normalizeEpochMs(row.time);
+      if (
+        openTimeMs > 0 &&
+        Number.isFinite(row.open) &&
+        Number.isFinite(row.high) &&
+        Number.isFinite(row.low) &&
+        Number.isFinite(row.close) &&
+        row.close > 0
+      ) {
+        dedupRawByOpenMs.set(openTimeMs, { ...row, openTimeMs });
+      }
+    }
+    const normalizedRows = Array.from(dedupRawByOpenMs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
     const byOpenMs = new Map<number, StoredCandle>();
-    const normalizedRows = rawRows
-      .map((row) => ({ ...row, openTimeMs: normalizeEpochMs(row.time) }))
-      .filter(
-        (row) =>
-          row.openTimeMs > 0 &&
-          Number.isFinite(row.open) &&
-          Number.isFinite(row.high) &&
-          Number.isFinite(row.low) &&
-          Number.isFinite(row.close) &&
-          row.close > 0,
-      )
-      .sort((a, b) => a.openTimeMs - b.openTimeMs);
 
     for (const row of normalizedRows) {
       const bucketOpenMs = needsResample
         ? alignBucketOpenMs(row.openTimeMs, cleanTf, targetBarMs)
         : row.openTimeMs;
-      let closeTimeMs: number;
-      if (cleanTf === '1M') {
-        const d = new Date(bucketOpenMs);
-        closeTimeMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) - 1;
-      } else {
-        closeTimeMs = bucketOpenMs + targetBarMs - 1;
-      }
+      const closeTimeMs = computeTimeframeBucketCloseMs(bucketOpenMs, cleanTf, targetBarMs);
       const existing = byOpenMs.get(bucketOpenMs);
       if (!existing || !needsResample) {
         byOpenMs.set(bucketOpenMs, {

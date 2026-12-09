@@ -96,12 +96,12 @@ export function parseTimeframeInput(raw: string): ParsedTimeframe | null {
   const trimmed = raw.trim().replace(/\s+/g, '');
   if (!trimmed) return null;
 
-  const bareDigits = /^([1-9][0-9]{0,3})$/.exec(trimmed);
+  const bareDigits = /^([1-9][0-9]{0,5})$/.exec(trimmed);
   if (bareDigits) {
     return buildCanonicalTimeframe(Number(bareDigits[1]), 'm');
   }
 
-  const withNumber = /^([1-9][0-9]{0,3})([A-Za-z]+)$/.exec(trimmed);
+  const withNumber = /^([1-9][0-9]{0,5})([A-Za-z]+)$/.exec(trimmed);
   let count = 1;
   let suffix = trimmed;
   if (withNumber) {
@@ -160,6 +160,26 @@ export function getNominalTimeframeDurationSec(timeframe: string): number | null
   const parsed = parseTimeframeInput(timeframe);
   if (!parsed) return null;
   return parsed.count * UNIT_DURATION_SEC[parsed.unit];
+}
+
+/**
+ * Case-safe timeframe equality check that strictly separates lowercase minutes ('1m')
+ * from uppercase months ('1M') while treating D/W/H/S case-insensitively ('1d' === '1D').
+ */
+export function isSameTimeframe(a: string | undefined | null, b: string | undefined | null): boolean {
+  const ta = (a || '').trim();
+  const tb = (b || '').trim();
+  if (!ta || !tb) return false;
+  if (ta === tb) return true;
+  const pa = parseTimeframeInput(ta);
+  const pb = parseTimeframeInput(tb);
+  if (pa && pb) {
+    return pa.canonical === pb.canonical;
+  }
+  if (ta.endsWith('m') !== tb.endsWith('m') || ta.endsWith('M') !== tb.endsWith('M')) {
+    return false;
+  }
+  return ta.toLowerCase() === tb.toLowerCase();
 }
 
 function addWholeUtcMonthsSec(baseTimeSec: number, wholeMonths: number): number {
@@ -384,6 +404,8 @@ export function isCandleSeriesContinuous(
   const tfSec = getNominalTimeframeDurationSec(timeframe);
   if (!tfSec || tfSec <= 0) return true;
   const stepMs = tfSec * 1000;
+  const parsedTf = parseTimeframeInput(timeframe);
+  if (parsedTf?.unit === 'T') return true;
 
   const upperId = String(identityKey || '').trim().toUpperCase();
   const isExnessOrForex = upperId.startsWith('EXNESS') || upperId.includes('FOREX');
@@ -407,20 +429,20 @@ export function isCandleSeriesContinuous(
     const diffMs = currMs - prevMs;
     if (diffMs <= stepMs) continue;
 
-    // Calendar month / year lengths vary (1M: 28..31d, 12M: 365..366d)
-    if (timeframe === '1M' && diffMs <= 34 * 86_400_000) continue;
-    if (timeframe === '12M' && diffMs <= 370 * 86_400_000) continue;
+    // Calendar month / year lengths vary (1M: 28..31d, NM: up to 31d/mo + leap buffer)
+    if (parsedTf?.unit === 'M' && diffMs <= (parsedTf.count * 31 + 5) * 86_400_000) continue;
     if (isCoveredByKnownGap(prevMs, currMs)) continue;
 
     if (is247) return false;
 
     if (isIndianMarket) {
       // NSE/BSE sessions close overnight (15:30 -> 09:15 IST), weekends, and exchange holidays
-      if (timeframe === '1W' && diffMs <= 14 * 86_400_000) continue;
+      if (parsedTf?.unit === 'W' && diffMs <= (parsedTf.count * 7 + 7) * 86_400_000) continue;
       const prevIst = new Date(prevMs + 330 * 60_000);
       const currIst = new Date(currMs + 330 * 60_000);
       if (currIst.getUTCDate() !== prevIst.getUTCDate() || currIst.getUTCMonth() !== prevIst.getUTCMonth()) {
-        if (diffMs <= 6 * 86_400_000) continue;
+        const maxIndianGapDays = parsedTf?.unit === 'D' ? parsedTf.count + 6 : 6;
+        if (diffMs <= maxIndianGapDays * 86_400_000) continue;
       }
       return false;
     }

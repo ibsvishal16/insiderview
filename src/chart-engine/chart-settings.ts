@@ -16,8 +16,8 @@ import type {
 export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   // Core / Legacy fields
   backgroundColor: '#0C0E14',
-  bullishColor: '#2EBD85',
-  bearishColor: '#F6465D',
+  bullishColor: '#089981',
+  bearishColor: '#F23645',
   showGrid: true,
   showHorizontalGrid: true,
   showVerticalGrid: true,
@@ -35,8 +35,8 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   renkoAtrPeriod: 14,
   renkoAtrMultiplier: 1.0,
   renkoAtrTimeframe: 'chart',
-  renkoBullishColor: '#2EBD85',
-  renkoBearishColor: '#F6465D',
+  renkoBullishColor: '#089981',
+  renkoBearishColor: '#F23645',
   renkoLockedAtrBoxes: {},
   renkoLockedAnchors: {},
   rangeBarMode: 'auto',
@@ -50,8 +50,8 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   areaTopColor: '#2962FF',
   areaBottomColor: '#2962FF',
   baselineBasePrice: 0,
-  baselineTopLineColor: '#2EBD85',
-  baselineBottomLineColor: '#F6465D',
+  baselineTopLineColor: '#089981',
+  baselineBottomLineColor: '#F23645',
   barThinBars: false,
   barOpenVisible: true,
   lineBreakCount: 3,
@@ -63,10 +63,10 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   candleWickVisible: true,
   bullishColorOpacity: 1.0,
   bearishColorOpacity: 1.0,
-  bullishBorderColor: '#2EBD85',
-  bearishBorderColor: '#F6465D',
-  bullishWickColor: '#2EBD85',
-  bearishWickColor: '#F6465D',
+  bullishBorderColor: '#089981',
+  bearishBorderColor: '#F23645',
+  bullishWickColor: '#089981',
+  bearishWickColor: '#F23645',
   adjustDataForDividends: false,
   precision: 'default',
   timezone: 'UTC',
@@ -522,24 +522,26 @@ export function sanitizeChartSettings(
     next.bearishWickColor = next.bearishColor;
   }
 
-  // Auto-upgrade untouched legacy pre-v0.2.0-beta.2 default candle colors (#089981 / #F23645)
-  // to vibrant HD emerald (#2EBD85) & coral-crimson (#F6465D) when hydrating saved settings.
+  // Auto-upgrade untouched legacy v0.2.0-beta.2 default candle colors (#2EBD85 / #F6465D)
+  // to standard green (#089981) & red (#F23645) when hydrating saved settings.
   if (
     isValidHexColor(partial.bullishColor) &&
     isValidHexColor(partial.bearishColor) &&
-    partial.bullishColor.trim().toUpperCase() === '#089981' &&
-    partial.bearishColor.trim().toUpperCase() === '#F23645' &&
-    base.bullishColor === '#2EBD85' &&
-    base.bearishColor === '#F6465D'
+    partial.bullishColor.trim().toUpperCase() === '#2EBD85' &&
+    partial.bearishColor.trim().toUpperCase() === '#F6465D' &&
+    base.bullishColor === '#089981' &&
+    base.bearishColor === '#F23645'
   ) {
-    next.bullishColor = '#2EBD85';
-    next.bearishColor = '#F6465D';
-    if (next.bullishBorderColor === '#089981') next.bullishBorderColor = '#2EBD85';
-    if (next.bearishBorderColor === '#F23645') next.bearishBorderColor = '#F6465D';
-    if (next.bullishWickColor === '#089981') next.bullishWickColor = '#2EBD85';
-    if (next.bearishWickColor === '#F23645') next.bearishWickColor = '#F6465D';
-    if (next.renkoBullishColor === '#089981') next.renkoBullishColor = '#2EBD85';
-    if (next.renkoBearishColor === '#F23645') next.renkoBearishColor = '#F6465D';
+    next.bullishColor = '#089981';
+    next.bearishColor = '#F23645';
+    if (next.bullishBorderColor === '#2EBD85') next.bullishBorderColor = '#089981';
+    if (next.bearishBorderColor === '#F6465D') next.bearishBorderColor = '#F23645';
+    if (next.bullishWickColor === '#2EBD85') next.bullishWickColor = '#089981';
+    if (next.bearishWickColor === '#F6465D') next.bearishWickColor = '#F23645';
+    if (next.renkoBullishColor === '#2EBD85') next.renkoBullishColor = '#089981';
+    if (next.renkoBearishColor === '#F6465D') next.renkoBearishColor = '#F23645';
+    if (next.baselineTopLineColor === '#2EBD85') next.baselineTopLineColor = '#089981';
+    if (next.baselineBottomLineColor === '#F6465D') next.baselineBottomLineColor = '#F23645';
   }
 
   next.gridOpacity = clampOpacity(partial.gridOpacity, base.gridOpacity, 0.05);

@@ -73,7 +73,7 @@ export class StorageEngine {
     const duckPath = options.duckDbPath ?? path.join(this.baseDir, 'market_analytics.duckdb');
     const parquetDir = options.parquetRootDir ?? path.join(this.baseDir, 'parquet');
 
-    this.flushIntervalMs = Math.max(25, options.flushIntervalMs ?? 250);
+    this.flushIntervalMs = Math.max(25, options.flushIntervalMs ?? 500);
     this.maxBatchSize = Math.max(50, options.maxBatchSize ?? 500);
 
     this.hotCache = new MarketHotCache(options.hotCache);
@@ -100,6 +100,21 @@ export class StorageEngine {
       if (!mig.value || mig.value.done !== true) {
         await this.marketStore.purgeLegacyYahooExnessCandles();
         this.appStore.saveSetting('migration_purged_legacy_yahoo_v2', { done: true, at: new Date().toISOString() }, 'system');
+      }
+    } catch {
+      // Non-fatal — retry on next startup
+    }
+
+    // One-time automatic purge of off-grid legacy custom timeframe rows (e.g. v0.2.0-beta.2 1m rows stored under 20m)
+    try {
+      const migCustom = this.appStore.getSetting('migration_purge_offgrid_custom_tf_v1');
+      if (!migCustom.value || migCustom.value.done !== true) {
+        await this.marketStore.purgeOffGridCustomTimeframeCandles();
+        this.appStore.saveSetting(
+          'migration_purge_offgrid_custom_tf_v1',
+          { done: true, at: new Date().toISOString() },
+          'system',
+        );
       }
     } catch {
       // Non-fatal — retry on next startup

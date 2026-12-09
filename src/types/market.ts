@@ -391,6 +391,8 @@ export interface FootprintDisplaySettings {
   cellOpacity: number;
   showUnclassifiedBadge: boolean;
   showCellColor?: boolean;
+  showValueArea?: boolean;
+  showClusterBorder?: boolean;
   buyCellColor?: string;
   sellCellColor?: string;
   showBarHeaderStats?: boolean;
@@ -2559,6 +2561,7 @@ export interface InsiderviewBridge {
       market?: string;
       thresholdPct?: number;
       wallFilter?: string;
+      forceRefresh?: boolean;
     }) => Promise<OptionWallScanResponse>;
     fiiDii?: (params?: {
       days?: number;

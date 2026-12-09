@@ -129,7 +129,9 @@ export class LiveEventBatcher {
   }): void {
     if (this.stopped || params.candles.length === 0) return;
     const key = `${params.instrumentId}::${params.timeframe}`;
-    const mapped = params.candles.map((c) => ({
+    // Cap per-event reconciliation slice to 500 newest bars so giant gap-heals never spike renderer IPC/RAM
+    const capped = params.candles.length > 500 ? params.candles.slice(-500) : params.candles;
+    const mapped = capped.map((c) => ({
       instrumentId: c.instrumentId,
       symbol: c.symbol,
       productType: c.productType,
@@ -204,6 +206,10 @@ export class LiveEventBatcher {
 
   public pushLargeOrderAlert(event: LargeOrderEvent): void {
     if (this.stopped) return;
+    if (this.pendingLargeOrders.length >= 50) {
+      this.pendingLargeOrders.shift();
+      this.totalCoalescedDrops += 1;
+    }
     this.pendingLargeOrders.push(event);
     this.scheduleFlush();
   }
@@ -221,6 +227,10 @@ export class LiveEventBatcher {
 
   public pushStreamStatusChanged(payload: Record<string, unknown>): void {
     if (this.stopped) return;
+    if (this.pendingStatusEvents.length >= 20) {
+      this.pendingStatusEvents.shift();
+      this.totalCoalescedDrops += 1;
+    }
     this.pendingStatusEvents.push(payload);
     this.scheduleFlush();
   }
@@ -339,8 +349,8 @@ export class LiveEventBatcher {
     };
   }
 
-  public stop(): void {
-    this.stopped = true;
+  /** Discard all queued unsent events without permanently stopping the batcher (e.g. on renderer crash/reload). */
+  public clearPending(): void {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -352,5 +362,10 @@ export class LiveEventBatcher {
     this.pendingStatusEvents.length = 0;
     this.pendingTrades.length = 0;
     this.pendingLargeOrders.length = 0;
+  }
+
+  public stop(): void {
+    this.stopped = true;
+    this.clearPending();
   }
 }

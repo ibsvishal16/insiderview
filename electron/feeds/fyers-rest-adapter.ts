@@ -16,6 +16,7 @@
 
 import crypto from 'crypto';
 import type { StoredCandle, TimeSalesTick } from '../storage/types';
+import { alignTimeframeBucketOpenMs, resampleStoredCandles } from './timeframe-utils';
 import type {
   CatalogInstrument,
   FeedCandleRequest,
@@ -205,12 +206,17 @@ interface TimeframePlan {
 
 const FYERS_TIMEFRAME_PLANS: Record<string, TimeframePlan> = {
   '1m': { fyersResolution: '1', yahooInterval: '1m', yahooRange: '5d', maxYahooLookbackMs: 6 * 86_400_000, fyersLookbackDays: 5, sourceBucketMs: 60_000, targetBucketMs: 60_000, fyersNeedsResample: false, yahooNeedsResample: false },
+  '2m': { fyersResolution: '2', yahooInterval: '1m', yahooRange: '5d', maxYahooLookbackMs: 6 * 86_400_000, fyersLookbackDays: 8, sourceBucketMs: 120_000, targetBucketMs: 120_000, fyersNeedsResample: false, yahooNeedsResample: true },
   '3m': { fyersResolution: '3', yahooInterval: '1m', yahooRange: '5d', maxYahooLookbackMs: 6 * 86_400_000, fyersLookbackDays: 10, sourceBucketMs: 60_000, targetBucketMs: 180_000, fyersNeedsResample: false, yahooNeedsResample: true },
   '5m': { fyersResolution: '5', yahooInterval: '5m', yahooRange: '1mo', maxYahooLookbackMs: 55 * 86_400_000, fyersLookbackDays: 25, sourceBucketMs: 300_000, targetBucketMs: 300_000, fyersNeedsResample: false, yahooNeedsResample: false },
+  '10m': { fyersResolution: '10', yahooInterval: '5m', yahooRange: '1mo', maxYahooLookbackMs: 55 * 86_400_000, fyersLookbackDays: 45, sourceBucketMs: 600_000, targetBucketMs: 600_000, fyersNeedsResample: false, yahooNeedsResample: true },
   '15m': { fyersResolution: '15', yahooInterval: '15m', yahooRange: '1mo', maxYahooLookbackMs: 55 * 86_400_000, fyersLookbackDays: 60, sourceBucketMs: 900_000, targetBucketMs: 900_000, fyersNeedsResample: false, yahooNeedsResample: false },
+  '20m': { fyersResolution: '20', yahooInterval: '5m', yahooRange: '1mo', maxYahooLookbackMs: 55 * 86_400_000, fyersLookbackDays: 70, sourceBucketMs: 1_200_000, targetBucketMs: 1_200_000, fyersNeedsResample: false, yahooNeedsResample: true },
   '30m': { fyersResolution: '30', yahooInterval: '30m', yahooRange: '1mo', maxYahooLookbackMs: 55 * 86_400_000, fyersLookbackDays: 80, sourceBucketMs: 1_800_000, targetBucketMs: 1_800_000, fyersNeedsResample: false, yahooNeedsResample: false },
+  '45m': { fyersResolution: '45', yahooInterval: '15m', yahooRange: '1mo', maxYahooLookbackMs: 55 * 86_400_000, fyersLookbackDays: 90, sourceBucketMs: 2_700_000, targetBucketMs: 2_700_000, fyersNeedsResample: false, yahooNeedsResample: true },
   '1h': { fyersResolution: '60', yahooInterval: '60m', yahooRange: '3mo', maxYahooLookbackMs: 700 * 86_400_000, fyersLookbackDays: 95, sourceBucketMs: 3_600_000, targetBucketMs: 3_600_000, fyersNeedsResample: false, yahooNeedsResample: false },
   '2h': { fyersResolution: '120', yahooInterval: '60m', yahooRange: '6mo', maxYahooLookbackMs: 700 * 86_400_000, fyersLookbackDays: 95, sourceBucketMs: 3_600_000, targetBucketMs: 7_200_000, fyersNeedsResample: false, yahooNeedsResample: true },
+  '3h': { fyersResolution: '60', yahooInterval: '60m', yahooRange: '6mo', maxYahooLookbackMs: 700 * 86_400_000, fyersLookbackDays: 95, sourceBucketMs: 3_600_000, targetBucketMs: 10_800_000, fyersNeedsResample: true, yahooNeedsResample: true },
   '4h': { fyersResolution: '240', yahooInterval: '60m', yahooRange: '6mo', maxYahooLookbackMs: 700 * 86_400_000, fyersLookbackDays: 95, sourceBucketMs: 3_600_000, targetBucketMs: 14_400_000, fyersNeedsResample: false, yahooNeedsResample: true },
   '6h': { fyersResolution: '60', yahooInterval: '60m', yahooRange: '1y', maxYahooLookbackMs: 700 * 86_400_000, fyersLookbackDays: 95, sourceBucketMs: 3_600_000, targetBucketMs: 21_600_000, fyersNeedsResample: true, yahooNeedsResample: true },
   '8h': { fyersResolution: '60', yahooInterval: '60m', yahooRange: '1y', maxYahooLookbackMs: 700 * 86_400_000, fyersLookbackDays: 95, sourceBucketMs: 3_600_000, targetBucketMs: 28_800_000, fyersNeedsResample: true, yahooNeedsResample: true },
@@ -222,7 +228,59 @@ const FYERS_TIMEFRAME_PLANS: Record<string, TimeframePlan> = {
   '1w': { fyersResolution: 'D', yahooInterval: '1wk', yahooRange: '5y', maxYahooLookbackMs: 10 * 365 * 86_400_000, fyersLookbackDays: 365, sourceBucketMs: 604_800_000, targetBucketMs: 604_800_000, fyersNeedsResample: true, yahooNeedsResample: false },
   '1W': { fyersResolution: 'D', yahooInterval: '1wk', yahooRange: '5y', maxYahooLookbackMs: 10 * 365 * 86_400_000, fyersLookbackDays: 365, sourceBucketMs: 604_800_000, targetBucketMs: 604_800_000, fyersNeedsResample: true, yahooNeedsResample: false },
   '1M': { fyersResolution: 'D', yahooInterval: '1mo', yahooRange: '10y', maxYahooLookbackMs: 20 * 365 * 86_400_000, fyersLookbackDays: 365, sourceBucketMs: 2_592_000_000, targetBucketMs: 2_592_000_000, fyersNeedsResample: true, yahooNeedsResample: false },
+  '12M': { fyersResolution: 'D', yahooInterval: '1mo', yahooRange: 'max', maxYahooLookbackMs: 20 * 365 * 86_400_000, fyersLookbackDays: 365, sourceBucketMs: 2_592_000_000, targetBucketMs: 31_536_000_000, fyersNeedsResample: true, yahooNeedsResample: true },
 };
+
+function resolveFyersPlan(timeframe: string): TimeframePlan | null {
+  const direct = FYERS_TIMEFRAME_PLANS[timeframe];
+  if (direct) return direct;
+  const m = /^(\d+)([smhDWMT])$/.exec(String(timeframe || '').trim());
+  if (!m) return FYERS_TIMEFRAME_PLANS['5m'];
+  const count = Math.max(1, Number(m[1]));
+  const unit = m[2];
+  // FYERS REST v3 history does not provide tick bars or sub-minute 1s klines
+  if (unit === 'T' || unit === 's') return null;
+  if (unit === 'm') {
+    const targetBucketMs = count * 60_000;
+    const base = count % 15 === 0 ? '15' : count % 5 === 0 ? '5' : '1';
+    const srcMs = Number(base) * 60_000;
+    return {
+      fyersResolution: base,
+      yahooInterval: `${base}m`,
+      yahooRange: '1mo',
+      maxYahooLookbackMs: 55 * 86_400_000,
+      fyersLookbackDays: base === '15' ? 90 : base === '5' ? 45 : 20,
+      sourceBucketMs: srcMs,
+      targetBucketMs,
+      fyersNeedsResample: count !== Number(base),
+      yahooNeedsResample: true,
+    };
+  }
+  if (unit === 'h') {
+    return {
+      fyersResolution: '60',
+      yahooInterval: '60m',
+      yahooRange: '6mo',
+      maxYahooLookbackMs: 700 * 86_400_000,
+      fyersLookbackDays: 95,
+      sourceBucketMs: 3_600_000,
+      targetBucketMs: count * 3_600_000,
+      fyersNeedsResample: count !== 1,
+      yahooNeedsResample: true,
+    };
+  }
+  return {
+    fyersResolution: 'D',
+    yahooInterval: '1d',
+    yahooRange: '5y',
+    maxYahooLookbackMs: 10 * 365 * 86_400_000,
+    fyersLookbackDays: 365,
+    sourceBucketMs: 86_400_000,
+    targetBucketMs: unit === 'M' ? count * 2_592_000_000 : unit === 'W' ? count * 604_800_000 : count * 86_400_000,
+    fyersNeedsResample: !(unit === 'D' && count === 1),
+    yahooNeedsResample: true,
+  };
+}
 
 export function resolveFyersTarget(instrumentIdOrSymbol: string): FyersTarget {
   const raw = String(instrumentIdOrSymbol || '').trim().toUpperCase();
@@ -330,33 +388,7 @@ function resampleCandles(
   bucketMs: number,
   nowMs: number,
 ): StoredCandle[] {
-  if (candles.length === 0) return [];
-  const sorted = [...candles].sort((a, b) => a.openTimeMs - b.openTimeMs);
-  const buckets = new Map<number, StoredCandle>();
-
-  for (const c of sorted) {
-    const bucketOpen = Math.floor(c.openTimeMs / bucketMs) * bucketMs;
-    const existing = buckets.get(bucketOpen);
-    if (!existing) {
-      buckets.set(bucketOpen, {
-        ...c,
-        timeframe: targetTimeframe,
-        openTimeMs: bucketOpen,
-        isComplete: bucketOpen + bucketMs <= nowMs,
-        updatedAtMs: nowMs,
-      });
-    } else {
-      existing.high = Math.max(existing.high, c.high);
-      existing.low = Math.min(existing.low, c.low);
-      existing.close = c.close;
-      existing.volume += c.volume;
-      existing.tradeCount = (existing.tradeCount ?? 0) + (c.tradeCount ?? 0);
-      existing.isComplete = bucketOpen + bucketMs <= nowMs;
-      existing.updatedAtMs = nowMs;
-    }
-  }
-
-  return Array.from(buckets.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+  return resampleStoredCandles(candles, targetTimeframe, bucketMs, nowMs, 19_800_000);
 }
 
 function parseTickSize(raw: string | undefined, fallback = 0.05): number {
@@ -443,7 +475,17 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     { lastVolume: number; lastLtt: number; lastPrice: number; seq: number }
   >();
   private optionsCatalog: CatalogInstrument[] = [];
-  private readonly pollCache = new Map<string, { candles: StoredCandle[]; fetchedAtMs: number }>();
+  private readonly pollCache = new Map<
+    string,
+    { candles: StoredCandle[]; fetchedAtMs: number; requestedLimit?: number; exhausted?: boolean }
+  >();
+  private readonly inFlightCandleRequests = new Map<string, Promise<StoredCandle[]>>();
+  private readonly inFlightDepthRequests = new Map<
+    string,
+    Promise<NonNullable<FyersDepthResponse['d']>[string] | null>
+  >();
+  private dataApiBlockedUntilMs = 0;
+  private dataApiBlockMessage: string | null = null;
 
   private status: FeedProviderStatus;
 
@@ -456,13 +498,14 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     this.lastTradeState.clear();
     this.lastQuotes.clear();
     this.pollCache.clear();
+    this.inFlightCandleRequests.clear();
     this.lastTokenRefreshAttemptMs = 0;
   }
 
   constructor(options: FyersRestAdapterOptions = {}) {
     this.fyersApiBaseUrl = (options.fyersApiBaseUrl ?? DEFAULT_FYERS_API_BASE_URL).replace(/\/+$/, '');
     this.symbolMasterBaseUrl = (options.symbolMasterBaseUrl ?? DEFAULT_SYMBOL_MASTER_BASE_URL).replace(/\/+$/, '');
-    this.timeoutMs = Math.max(2_000, options.timeoutMs ?? 6_000);
+    this.timeoutMs = Math.max(2_000, options.timeoutMs ?? 15_000);
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.getCredentials = options.getCredentials;
     this.onTokenRefreshed = options.onTokenRefreshed;
@@ -587,6 +630,10 @@ export class FyersRestAdapter implements MarketFeedAdapter {
   }
 
   private async requestJsonWithTimeout<T>(url: string, headers: Record<string, string> = {}): Promise<T> {
+    const isDataApiRequest = /\/data\//i.test(url);
+    if (isDataApiRequest && Date.now() < this.dataApiBlockedUntilMs) {
+      throw new Error(this.dataApiBlockMessage || 'FYERS Data API is temporarily paused after a rate limit response.');
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -601,12 +648,56 @@ export class FyersRestAdapter implements MarketFeedAdapter {
       });
       if (!res.ok) {
         const body = await res.text().catch(() => '');
+        if (isDataApiRequest && (res.status === 429 || this.isRateLimitErrorMessage(body))) {
+          this.blockDataApiForRateLimit(body);
+          throw new Error(this.dataApiBlockMessage || 'FYERS Data API rate limit reached.');
+        }
         throw new Error(`HTTP ${res.status} (${url}): ${body.slice(0, 160)}`);
       }
-      return (await res.json()) as T;
+      const payload = (await res.json()) as T;
+      if (isDataApiRequest && payload && typeof payload === 'object') {
+        const apiResult = payload as { code?: unknown; message?: unknown };
+        const detail = `${String(apiResult.code ?? '')} ${String(apiResult.message ?? '')}`;
+        if (this.isRateLimitErrorMessage(detail)) {
+          this.blockDataApiForRateLimit(detail);
+          throw new Error(`FYERS Data API rate limit reached: ${String(apiResult.message || apiResult.code)}.`);
+        }
+      }
+      return payload;
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  private blockDataApiForRateLimit(detail: string): void {
+    const message = detail.trim();
+    const isDailyLimit = /(?:requests?|request limit).{0,50}(?:per day|\/day|daily)|(?:per day|\/day).{0,50}(?:requests?|request limit)/i.test(
+      message,
+    );
+    // FYERS Standard's daily limit is shared across its Data APIs. Pause until
+    // the next India calendar day when the response identifies that limit;
+    // otherwise use a conservative minute cooldown for a second/minute 429.
+    let untilMs = Date.now() + 60_000;
+    if (isDailyLimit) {
+      const now = new Date();
+      const indiaDate = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+      const nextIndiaMidnightUtcMs = Date.UTC(
+        indiaDate.getUTCFullYear(),
+        indiaDate.getUTCMonth(),
+        indiaDate.getUTCDate() + 1,
+        -5,
+        -30,
+      );
+      untilMs = Math.max(untilMs, nextIndiaMidnightUtcMs);
+    }
+    if (untilMs > this.dataApiBlockedUntilMs) {
+      this.dataApiBlockedUntilMs = untilMs;
+      this.dataApiBlockMessage = isDailyLimit
+        ? `FYERS Standard Data API daily limit reached. Requests are paused until ${new Date(untilMs).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST.`
+        : `FYERS Data API rate limit reached. Requests are paused for 60 seconds to avoid further throttling.`;
+    }
+    this.status.status = 'DEGRADED';
+    this.status.lastError = this.dataApiBlockMessage;
   }
 
   private getAuthHeader(): string | null {
@@ -676,7 +767,27 @@ export class FyersRestAdapter implements MarketFeedAdapter {
   ): Promise<NonNullable<FyersDepthResponse['d']>[string] | null> {
     const nowMs = Date.now();
     const cached = this.lastDepthRawCache.get(fyersSymbol);
-    if (cached && nowMs - cached.fetchedAtMs < 450) {
+    if (cached && nowMs - cached.fetchedAtMs < 30_000) {
+      return cached.entry;
+    }
+    const existing = this.inFlightDepthRequests.get(fyersSymbol);
+    if (existing) return existing;
+    const inFlight = this.fetchRawDepthEntryUncached(fyersSymbol, authHeader).finally(() => {
+      if (this.inFlightDepthRequests.get(fyersSymbol) === inFlight) {
+        this.inFlightDepthRequests.delete(fyersSymbol);
+      }
+    });
+    this.inFlightDepthRequests.set(fyersSymbol, inFlight);
+    return inFlight;
+  }
+
+  private async fetchRawDepthEntryUncached(
+    fyersSymbol: string,
+    authHeader: string,
+  ): Promise<NonNullable<FyersDepthResponse['d']>[string] | null> {
+    const nowMs = Date.now();
+    const cached = this.lastDepthRawCache.get(fyersSymbol);
+    if (cached && nowMs - cached.fetchedAtMs < 30_000) {
       return cached.entry;
     }
     const url = `${this.fyersApiBaseUrl}/data/depth?symbol=${encodeURIComponent(fyersSymbol)}&ohlcv_flag=1`;
@@ -1248,6 +1359,223 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     };
   }
 
+  private isRateLimitErrorMessage(msg: string): boolean {
+    const lower = msg.toLowerCase();
+    return (
+      lower.includes('429') ||
+      lower.includes('-360') ||
+      lower.includes('-429') ||
+      lower.includes('rate limit') ||
+      lower.includes('too many requests') ||
+      lower.includes('limit exceeded') ||
+      lower.includes('requests/day') ||
+      lower.includes('requests per day')
+    );
+  }
+
+  private async requestFyersHistoryRows(
+    fyersSymbol: string,
+    resolution: string,
+    startSec: number,
+    endSec: number,
+    contFlag: '0' | '1',
+    authHeader: string,
+  ): Promise<Array<[number, number, number, number, number, number]>> {
+    const qs = new URLSearchParams({
+      symbol: fyersSymbol,
+      resolution,
+      date_format: '0',
+      range_from: String(startSec),
+      range_to: String(endSec),
+      cont_flag: contFlag,
+    });
+    const url = `${this.fyersApiBaseUrl}/data/history?${qs.toString()}`;
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const payload = await this.requestJsonWithTimeout<FyersHistoryResponse>(url, {
+          Authorization: authHeader,
+        });
+        if (payload?.s === 'no_data') {
+          return [];
+        }
+        if (payload?.s === 'error' || (payload?.s !== 'ok' && !Array.isArray(payload?.candles))) {
+          const msg = payload?.message || `FYERS history error (${payload?.code ?? 'ERR'})`;
+          throw new Error(msg);
+        }
+        return payload.candles ?? [];
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (attempt < 2 && !this.isRateLimitErrorMessage(msg) && msg.toLowerCase().includes('abort')) {
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr ?? new Error('FYERS history request failed');
+  }
+
+  private parseFyersHistoryRows(
+    rows: Array<[number, number, number, number, number, number]>,
+    target: FyersTarget,
+    timeframe: string,
+    targetBucketMs: number,
+    nowMs: number,
+  ): StoredCandle[] {
+    const out: StoredCandle[] = [];
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length < 6) continue;
+      const [tsSec, o, h, l, c, v] = row;
+      if (![tsSec, o, h, l, c].every((n) => typeof n === 'number' && Number.isFinite(n))) continue;
+      const openTimeMs = tsSec < 1e12 ? tsSec * 1000 : tsSec;
+      const vol = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+      out.push({
+        instrumentId: target.instrumentId,
+        symbol: target.symbol,
+        provider: 'FYERS',
+        productType: target.productType,
+        timeframe,
+        openTimeMs,
+        open: o,
+        high: Math.max(o, h, l, c),
+        low: Math.min(o, h, l, c),
+        close: c,
+        volume: vol,
+        tradeCount: 0,
+        isComplete: openTimeMs + targetBucketMs <= nowMs,
+        source: 'fyers_rest',
+        updatedAtMs: nowMs,
+      });
+    }
+    return out;
+  }
+
+  private computeFyersHistoryChunkSpec(
+    timeframe: string,
+    plan: TimeframePlan,
+    limit: number,
+    isBoundedStart: boolean,
+    requestedSpanSec: number,
+  ): { chunkSpanSec: number; maxChunks: number } {
+    const isDaily = plan.fyersResolution === 'D';
+    // Use 355d (daily) & 90d (intraday) to stay safely inside FYERS's 366d / 100d IST calendar-date limits
+    const maxApiSpanSec = isDaily ? 355 * 86_400 : 90 * 86_400;
+    const tf = timeframe.trim();
+
+    let chunkSpanSec = maxApiSpanSec;
+    if (!isDaily) {
+      if (plan.targetBucketMs <= 60_000) {
+        chunkSpanSec = 20 * 86_400; // ~5,000 1m bars per chunk
+      } else if (plan.targetBucketMs <= 180_000) {
+        chunkSpanSec = 30 * 86_400;
+      } else if (plan.targetBucketMs <= 300_000) {
+        chunkSpanSec = 45 * 86_400;
+      } else {
+        chunkSpanSec = 90 * 86_400;
+      }
+    }
+
+    if (isBoundedStart && requestedSpanSec > 0) {
+      return {
+        chunkSpanSec,
+        maxChunks: Math.min(12, Math.max(1, Math.ceil(requestedSpanSec / chunkSpanSec))),
+      };
+    }
+
+    if (isDaily) {
+      if (tf === '12M') return { chunkSpanSec, maxChunks: 12 };
+      if (tf.endsWith('M')) return { chunkSpanSec, maxChunks: 10 };
+      if (tf === '1W' || tf === '1w' || tf.endsWith('W')) return { chunkSpanSec, maxChunks: 6 };
+      if (plan.targetBucketMs > 86_400_000) return { chunkSpanSec, maxChunks: 6 };
+      return { chunkSpanSec, maxChunks: limit > 600 ? 6 : limit > 240 ? 4 : 2 };
+    }
+
+    if (plan.targetBucketMs >= 6 * 3_600_000) return { chunkSpanSec, maxChunks: 5 };
+    if (plan.targetBucketMs >= 4 * 3_600_000) return { chunkSpanSec, maxChunks: 4 };
+    if (plan.targetBucketMs >= 2 * 3_600_000) return { chunkSpanSec, maxChunks: 3 };
+    if (plan.targetBucketMs >= 3_600_000) return { chunkSpanSec, maxChunks: limit > 350 ? 3 : 2 };
+    return { chunkSpanSec, maxChunks: 2 };
+  }
+
+  private async fetchSingleFyersWindowRows(
+    fyersSymbol: string,
+    plan: TimeframePlan,
+    fallbackBaseRes: string | null,
+    startSec: number,
+    endSec: number,
+    contFlag: '0' | '1',
+    authHeader: string,
+    preferFallbackRes: { active: boolean },
+    allowFallbackSwitch: boolean,
+  ): Promise<{ rows: Array<[number, number, number, number, number, number]>; usedResolution: string }> {
+    const primaryRes = preferFallbackRes.active && fallbackBaseRes ? fallbackBaseRes : plan.fyersResolution;
+    let rows: Array<[number, number, number, number, number, number]> = [];
+    let usedResolution = primaryRes;
+    let caughtPrimaryErr: unknown = null;
+
+    try {
+      rows = await this.requestFyersHistoryRows(
+        fyersSymbol,
+        primaryRes,
+        startSec,
+        endSec,
+        contFlag,
+        authHeader,
+      );
+    } catch (primaryErr) {
+      const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      if (
+        !fallbackBaseRes ||
+        preferFallbackRes.active ||
+        !allowFallbackSwitch ||
+        this.isAuthErrorMessage(msg) ||
+        this.isRateLimitErrorMessage(msg)
+      ) {
+        throw primaryErr;
+      }
+      caughtPrimaryErr = primaryErr;
+      rows = [];
+    }
+
+    // Fallback: if FYERS rejected native 2m/3m/10m/20m/45m/2h/4h (caughtPrimaryErr) OR returned
+    // suspiciously few bars (<= 5) over a multi-day span (>= 5 days), retry with divisor base resolution.
+    const shouldTryFallback =
+      !preferFallbackRes.active &&
+      allowFallbackSwitch &&
+      Boolean(fallbackBaseRes) &&
+      (caughtPrimaryErr !== null || (rows.length <= 5 && endSec - startSec >= 5 * 86_400));
+
+    if (shouldTryFallback && fallbackBaseRes) {
+      try {
+        const baseRows = await this.requestFyersHistoryRows(
+          fyersSymbol,
+          fallbackBaseRes,
+          startSec,
+          endSec,
+          contFlag,
+          authHeader,
+        );
+        if (baseRows.length > rows.length || caughtPrimaryErr !== null) {
+          rows = baseRows;
+          usedResolution = fallbackBaseRes;
+          preferFallbackRes.active = true;
+        }
+      } catch (fallbackErr) {
+        if (caughtPrimaryErr !== null) {
+          throw caughtPrimaryErr;
+        }
+        // Keep original native bars if native call succeeded and only sparse fallback failed
+        void fallbackErr;
+      }
+    } else if (caughtPrimaryErr !== null) {
+      throw caughtPrimaryErr;
+    }
+
+    return { rows, usedResolution };
+  }
+
   private async fetchCandlesFromFyersV3(
     target: FyersTarget,
     fyersSymbol: string,
@@ -1257,79 +1585,298 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     limit: number,
   ): Promise<StoredCandle[]> {
     const nowMs = Date.now();
+    const isUnbounded = (!req.startTimeMs || req.startTimeMs <= 0) && (!req.endTimeMs || req.endTimeMs <= 0);
+    const hasStart = typeof req.startTimeMs === 'number' && Number.isFinite(req.startTimeMs) && req.startTimeMs > 0;
     const endSec = Math.floor((req.endTimeMs && req.endTimeMs > 0 ? Math.min(req.endTimeMs, nowMs) : nowMs) / 1000);
-    const defaultSpanSec = plan.fyersLookbackDays * 86_400;
-    // Clamp range_from to FYERS API v3 maximum window (100 days intraday, 366 days daily)
-    const maxFyersSpanSec = plan.fyersResolution === 'D' ? 365 * 86_400 : 99 * 86_400;
-    const rawStartSec =
-      req.startTimeMs && req.startTimeMs > 0
-        ? Math.floor(req.startTimeMs / 1000)
-        : Math.max(0, endSec - defaultSpanSec);
-    const startSec = Math.max(endSec - maxFyersSpanSec, Math.min(rawStartSec, endSec - 60));
+    const historyCacheKey = `${fyersSymbol}::${req.timeframe}::history`;
+    const pollCacheKey = `${fyersSymbol}::${req.timeframe}::poll`;
+    const isLivePoll = isUnbounded && limit <= 10;
 
-    const qs = new URLSearchParams({
-      symbol: fyersSymbol,
-      resolution: plan.fyersResolution,
-      date_format: '0',
-      range_from: String(startSec),
-      range_to: String(endSec),
-      cont_flag: '1',
-    });
-
-    const url = `${this.fyersApiBaseUrl}/data/history?${qs.toString()}`;
-    const payload = await this.requestJsonWithTimeout<FyersHistoryResponse>(url, {
-      Authorization: authHeader,
-    });
-
-    if (payload?.s === 'no_data') {
-      return [];
-    }
-    if (payload?.s === 'error' || (payload?.s !== 'ok' && !Array.isArray(payload?.candles))) {
-      throw new Error(payload?.message || `FYERS history error (${payload?.code ?? 'ERR'})`);
+    if (isLivePoll) {
+      // Reuse in-flight full history fetch if chart just opened (zero duplicate call!)
+      const activeHistoryFlight = this.inFlightCandleRequests.get(historyCacheKey);
+      if (activeHistoryFlight) {
+        const all = await activeHistoryFlight;
+        return all.slice(-limit);
+      }
+      // Reuse fresh history or poll cache (< 1.5s)
+      const freshHistory = this.pollCache.get(historyCacheKey);
+      if (freshHistory && freshHistory.candles.length > 0 && nowMs - freshHistory.fetchedAtMs < 1_500) {
+        return freshHistory.candles.slice(-limit);
+      }
+      const freshPoll = this.pollCache.get(pollCacheKey);
+      if (freshPoll && freshPoll.candles.length > 0 && nowMs - freshPoll.fetchedAtMs < 1_500) {
+        return freshPoll.candles.slice(-limit);
+      }
     }
 
-    const rows = payload.candles ?? [];
-    const rawCandles: StoredCandle[] = [];
-    for (const row of rows) {
-      if (!Array.isArray(row) || row.length < 6) continue;
-      const [tsSec, o, h, l, c, v] = row;
-      if (![tsSec, o, h, l, c].every((n) => typeof n === 'number' && Number.isFinite(n))) continue;
-      const openTimeMs = tsSec < 1e12 ? tsSec * 1000 : tsSec;
-      const vol = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
-      rawCandles.push({
-        instrumentId: target.instrumentId,
-        symbol: target.symbol,
-        provider: 'FYERS',
-        productType: target.productType,
-        timeframe: plan.fyersNeedsResample ? plan.fyersResolution : req.timeframe,
-        openTimeMs,
-        open: o,
-        high: Math.max(o, h, l, c),
-        low: Math.min(o, h, l, c),
-        close: c,
-        volume: vol,
-        tradeCount: 0,
-        isComplete: openTimeMs + plan.targetBucketMs <= nowMs,
-        source: 'fyers_rest',
-        updatedAtMs: nowMs,
+    // If a live poll runs on a cold symbol (no history cached yet), let it warm ::history directly
+    // so the parallel initial chart load joins the exact same request instead of racing.
+    const useLightweightPoll = isLivePoll && this.pollCache.has(historyCacheKey);
+    const cacheKey = useLightweightPoll
+      ? pollCacheKey
+      : isUnbounded
+        ? historyCacheKey
+        : `${fyersSymbol}::${req.timeframe}::${hasStart ? Math.floor(req.startTimeMs! / 60_000) : 0}::${Math.floor(endSec / 60)}::${limit}`;
+
+    const pollTtlMs = useLightweightPoll ? 1_500 : isUnbounded ? 4_000 : 60_000;
+    const cached = this.pollCache.get(cacheKey);
+    if (
+      cached &&
+      cached.candles.length > 0 &&
+      nowMs - cached.fetchedAtMs < pollTtlMs &&
+      (useLightweightPoll || cached.exhausted || (cached.requestedLimit ?? cached.candles.length) >= limit)
+    ) {
+      return cached.candles.slice(-limit);
+    }
+
+    let inFlight = this.inFlightCandleRequests.get(cacheKey);
+    if (!inFlight) {
+      const contFlag: '0' | '1' = target.productType === 'FUTURES' ? '1' : '0';
+      const fallbackBaseRes =
+        plan.fyersResolution === '240' || plan.fyersResolution === '120'
+          ? '60'
+          : plan.fyersResolution === '45'
+            ? '15'
+            : plan.fyersResolution === '20' || plan.fyersResolution === '10'
+              ? '5'
+              : plan.fyersResolution === '2' || plan.fyersResolution === '3'
+                ? '1'
+                : null;
+
+      const requestedStartSec = hasStart ? Math.floor(req.startTimeMs! / 1000) : 0;
+      const requestedSpanSec = hasStart ? Math.max(60, endSec - requestedStartSec) : 0;
+      const effectiveTargetBars = useLightweightPoll ? Math.max(limit, 5) : Math.max(limit, 350);
+      const formingBucketOpenMs = alignTimeframeBucketOpenMs(nowMs, req.timeframe, plan.targetBucketMs, 19_800_000);
+      const lightweightPollSpanSec = (() => {
+        if (!plan.fyersNeedsResample) {
+          return plan.fyersResolution === 'D' ? 35 * 86_400 : 10 * 86_400;
+        }
+        // For resampled higher TFs (1W/1M/3M/12M/3D/3h...), fetch from the start of the active forming
+        // period (+ 2d IST buffer) so the forming candle has exact full OHLCV and never truncates history.
+        const spanFromFormingSec = Math.ceil((nowMs - formingBucketOpenMs) / 1000) + 2 * 86_400;
+        const maxSingleSec = plan.fyersResolution === 'D' ? 355 * 86_400 : 90 * 86_400;
+        return Math.min(maxSingleSec, Math.max(10 * 86_400, spanFromFormingSec));
+      })();
+      const { chunkSpanSec, maxChunks } = useLightweightPoll
+        ? {
+            chunkSpanSec: lightweightPollSpanSec,
+            maxChunks: 1,
+          }
+        : this.computeFyersHistoryChunkSpec(
+            req.timeframe,
+            plan,
+            effectiveTargetBars,
+            hasStart,
+            requestedSpanSec,
+          );
+
+      inFlight = (async (): Promise<StoredCandle[]> => {
+        const rawByOpenMs = new Map<number, StoredCandle>();
+        const preferFallbackRes = { active: false };
+        let anyNeedsResample = plan.fyersNeedsResample;
+        let cursorEndSec = endSec;
+        let oldestWindowStartSec = endSec;
+        let consecutiveEmpty = 0;
+        let firstError: unknown = null;
+        let hitRateLimit = false;
+        let fetchedChunks = 0;
+
+        // Build backward chunk windows; fetch chunk 0 first so fast timeframes (1m/5m/15m/1h)
+        // that already satisfy `effectiveTargetBars` in 1 call exit immediately with zero extra traffic.
+        const ingestChunkResult = (
+          res: { rows: Array<[number, number, number, number, number, number]>; usedResolution: string },
+        ): number => {
+          if (res.usedResolution !== plan.fyersResolution) {
+            anyNeedsResample = true;
+          }
+          const parsed = this.parseFyersHistoryRows(
+            res.rows,
+            target,
+            anyNeedsResample ? res.usedResolution : req.timeframe,
+            plan.targetBucketMs,
+            nowMs,
+          );
+          const beforeSize = rawByOpenMs.size;
+          for (const c of parsed) {
+            rawByOpenMs.set(c.openTimeMs, c);
+          }
+          return rawByOpenMs.size - beforeSize;
+        };
+
+        const estimateCurrentBars = (): number => {
+          if (rawByOpenMs.size === 0) return 0;
+          if (!anyNeedsResample) return rawByOpenMs.size;
+          return resampleCandles(
+            Array.from(rawByOpenMs.values()),
+            req.timeframe,
+            plan.targetBucketMs,
+            nowMs,
+          ).length;
+        };
+
+        while (fetchedChunks < maxChunks && cursorEndSec > 0) {
+          if (hasStart && cursorEndSec <= requestedStartSec) break;
+          // Chunk 0 runs alone to detect fallbackBaseRes & allow 1-call fast exit; remaining run in gentle batches of 2
+          const isFirstChunk = fetchedChunks === 0;
+          const batchSize = isFirstChunk ? 1 : Math.min(2, maxChunks - fetchedChunks);
+          const batchWindows: Array<{ startSec: number; endSec: number }> = [];
+          for (let b = 0; b < batchSize && cursorEndSec > 0; b += 1) {
+            if (hasStart && cursorEndSec <= requestedStartSec) break;
+            const winStartSec = hasStart
+              ? Math.max(requestedStartSec, cursorEndSec - chunkSpanSec)
+              : Math.max(0, cursorEndSec - chunkSpanSec);
+            if (winStartSec >= cursorEndSec) break;
+            batchWindows.push({ startSec: winStartSec, endSec: cursorEndSec });
+            oldestWindowStartSec = Math.min(oldestWindowStartSec, winStartSec);
+            // Step back by 1 second so adjacent windows don't drop midnight bars (rawByOpenMs deduplicates)
+            cursorEndSec = winStartSec - 1;
+          }
+          if (batchWindows.length === 0) break;
+
+          const batchResults = await Promise.all(
+            batchWindows.map((w) =>
+              this.fetchSingleFyersWindowRows(
+                fyersSymbol,
+                plan,
+                fallbackBaseRes,
+                w.startSec,
+                w.endSec,
+                contFlag,
+                authHeader,
+                preferFallbackRes,
+                isFirstChunk,
+              )
+                .then((res) => ({ ok: true as const, res }))
+                .catch((err: unknown) => ({ ok: false as const, err })),
+            ),
+          );
+
+          fetchedChunks += batchWindows.length;
+          let batchAdded = 0;
+          for (const item of batchResults) {
+            if (item.ok) {
+              const count = ingestChunkResult(item.res);
+              batchAdded += count;
+              if (count === 0) {
+                consecutiveEmpty += 1;
+              } else {
+                consecutiveEmpty = 0;
+              }
+            } else {
+              if (firstError === null) firstError = item.err;
+              const msg = item.err instanceof Error ? item.err.message : String(item.err);
+              if (this.isAuthErrorMessage(msg)) {
+                throw item.err;
+              }
+              if (this.isRateLimitErrorMessage(msg)) {
+                hitRateLimit = true;
+              }
+              consecutiveEmpty += 1;
+            }
+          }
+
+          if (hitRateLimit) {
+            break;
+          }
+          // Stop once we have enough bars (unless caller asked for an explicit startTimeMs range)
+          if (!hasStart && estimateCurrentBars() >= effectiveTargetBars) {
+            break;
+          }
+          // Stop after 2 consecutive empty windows (genuinely reached listing/2017 history start)
+          if (batchAdded === 0 && consecutiveEmpty >= 2) {
+            break;
+          }
+          // Gentle pacing between multi-window batches to stay well below FYERS 10 req/s burst cap
+          if (fetchedChunks < maxChunks && cursorEndSec > 0) {
+            await new Promise((r) => setTimeout(r, 100));
+          }
+        }
+
+        if (rawByOpenMs.size === 0 && firstError !== null) {
+          throw firstError;
+        }
+
+        const mergedRaw = Array.from(rawByOpenMs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+        let finalCandles = anyNeedsResample
+          ? resampleCandles(mergedRaw, req.timeframe, plan.targetBucketMs, nowMs)
+          : mergedRaw.map((c) => ({ ...c, timeframe: req.timeframe }));
+
+        // On lightweight poll for resampled higher TFs, emit ONLY the complete active forming bar
+        // so partial window edges NEVER overwrite completed historical bars in HotCache/DuckDB.
+        if (useLightweightPoll && anyNeedsResample) {
+          const activeBars = finalCandles.filter((c) => c.openTimeMs >= formingBucketOpenMs);
+          if (activeBars.length > 0) {
+            finalCandles = activeBars;
+          }
+        } else if (
+          !useLightweightPoll &&
+          anyNeedsResample &&
+          !hasStart &&
+          finalCandles.length > 1 &&
+          consecutiveEmpty < 2 &&
+          oldestWindowStartSec > 0
+        ) {
+          // Drop the oldest partial bucket if the window cut off mid-week/mid-month/mid-year
+          // so scroll-left pagination fetches that full boundary period cleanly without data loss.
+          const oldestWinMs = oldestWindowStartSec * 1000;
+          const boundarySlackMs = plan.fyersResolution === 'D' ? 3 * 86_400_000 : plan.sourceBucketMs * 2;
+          if (oldestWinMs > finalCandles[0].openTimeMs + boundarySlackMs) {
+            finalCandles = finalCandles.slice(1);
+          }
+        }
+
+        if (typeof req.endTimeMs === 'number' && Number.isFinite(req.endTimeMs) && req.endTimeMs > 0) {
+          finalCandles = finalCandles.filter((c) => c.openTimeMs <= req.endTimeMs!);
+        }
+        if (hasStart) {
+          finalCandles = finalCandles.filter((c) => c.openTimeMs >= req.startTimeMs!);
+        }
+
+        if (finalCandles.length > 0) {
+          const last = finalCandles[finalCandles.length - 1];
+          this.lastQuotes.set(target.instrumentId, {
+            price: last.close,
+            bid: null,
+            ask: null,
+            updatedAtMs: nowMs,
+          });
+          // Never cache error-truncated partial results into pollCache
+          if (firstError === null) {
+            if (this.pollCache.size >= 128) {
+              const oldest = this.pollCache.keys().next().value;
+              if (oldest !== undefined) this.pollCache.delete(oldest);
+            }
+            const fetchedAtMs = Date.now();
+            const exhausted = consecutiveEmpty >= 2;
+            this.pollCache.set(cacheKey, {
+              candles: finalCandles,
+              fetchedAtMs,
+              requestedLimit: limit,
+              exhausted,
+            });
+            if (cacheKey === historyCacheKey) {
+              this.pollCache.set(pollCacheKey, {
+                candles: finalCandles.slice(-10),
+                fetchedAtMs,
+                requestedLimit: 10,
+                exhausted,
+              });
+            }
+          }
+        }
+
+        return finalCandles;
+      })().finally(() => {
+        if (this.inFlightCandleRequests.get(cacheKey) === inFlight) {
+          this.inFlightCandleRequests.delete(cacheKey);
+        }
       });
+      this.inFlightCandleRequests.set(cacheKey, inFlight);
     }
 
-    const finalCandles = plan.fyersNeedsResample
-      ? resampleCandles(rawCandles, req.timeframe, plan.targetBucketMs, nowMs)
-      : rawCandles.map((c) => ({ ...c, timeframe: req.timeframe }));
-
-    if (finalCandles.length > 0) {
-      const last = finalCandles[finalCandles.length - 1];
-      this.lastQuotes.set(target.instrumentId, {
-        price: last.close,
-        bid: null,
-        ask: null,
-        updatedAtMs: nowMs,
-      });
-    }
-
-    return finalCandles.slice(-limit);
+    const allCandles = await inFlight;
+    return allCandles.slice(-limit);
   }
 
   // Yahoo Finance public fallback removed — FYERS adapter strictly uses FYERS v3 API.
@@ -1338,8 +1885,11 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     const target = resolveFyersTarget(req.instrumentId || req.symbol);
     const meta = this.catalogMetaById.get(target.instrumentId.toUpperCase());
     const fyersSymbol = meta?.fyersSymbol ?? target.fyersSymbol;
-    const plan = FYERS_TIMEFRAME_PLANS[req.timeframe] ?? FYERS_TIMEFRAME_PLANS['5m'];
-    const limit = Math.max(1, Math.min(1000, Math.floor(req.limit ?? 500)));
+    const plan = resolveFyersPlan(req.timeframe);
+    if (!plan) {
+      return [];
+    }
+    const limit = Math.max(1, Math.min(5_000, Math.floor(req.limit ?? 500)));
 
     let authHeader = this.getAuthHeader();
     if (!authHeader) {

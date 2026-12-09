@@ -29,11 +29,17 @@ export interface TickAggregationResult {
 
 interface ActiveTickSeries {
   symbol: string;
+  instrumentId?: string;
   timeframe: string;
   targetTicks: number;
   currentTickCount: number;
   currentCandle: CanonicalCandle | null;
   history: CanonicalCandle[];
+}
+
+export interface TickSeriesMeta {
+  symbol?: string;
+  instrumentId?: string;
 }
 
 export class TickAggregatorEngine {
@@ -48,16 +54,23 @@ export class TickAggregatorEngine {
     return `${symbol.trim().toUpperCase()}::${timeframe.trim()}`;
   }
 
-  public getOrCreateSeries(symbol: string, timeframe: string): ActiveTickSeries | null {
+  public getOrCreateSeries(
+    seriesIdentity: string,
+    timeframe: string,
+    meta?: TickSeriesMeta,
+  ): ActiveTickSeries | null {
     if (!isTickTimeframe(timeframe)) return null;
     const targetTicks = parseTickCount(timeframe);
     if (!targetTicks || targetTicks <= 0) return null;
 
-    const key = this.getSeriesKey(symbol, timeframe);
+    const key = this.getSeriesKey(seriesIdentity, timeframe);
     let series = this.seriesMap.get(key);
+    const displaySymbol = (meta?.symbol || seriesIdentity).trim().toUpperCase();
+    const normalizedInstId = meta?.instrumentId?.trim().toUpperCase() || undefined;
     if (!series) {
       series = {
-        symbol: symbol.trim().toUpperCase(),
+        symbol: displaySymbol,
+        ...(normalizedInstId ? { instrumentId: normalizedInstId } : {}),
         timeframe,
         targetTicks,
         currentTickCount: 0,
@@ -65,19 +78,25 @@ export class TickAggregatorEngine {
         history: [],
       };
       this.seriesMap.set(key, series);
+    } else if (normalizedInstId && !series.instrumentId) {
+      series.instrumentId = normalizedInstId;
+      if (meta?.symbol) {
+        series.symbol = displaySymbol;
+      }
     }
     return series;
   }
 
   /**
-   * Process a single incoming tick (trade or quote update) for a specific symbol.
+   * Process a single incoming tick (trade or quote update) for a specific symbol or instrument identity.
    */
   public processTick(
-    symbol: string,
+    seriesIdentity: string,
     timeframe: string,
     tick: RawTick,
+    meta?: TickSeriesMeta,
   ): TickAggregationResult | null {
-    const series = this.getOrCreateSeries(symbol, timeframe);
+    const series = this.getOrCreateSeries(seriesIdentity, timeframe, meta);
     if (!series) return null;
 
     const price = tick.price;
@@ -97,6 +116,7 @@ export class TickAggregatorEngine {
       const sellVol = tick.side === 'SELL' ? qty : 0;
       series.currentTickCount = 1;
       series.currentCandle = {
+        ...(series.instrumentId ? { instrumentId: series.instrumentId } : {}),
         symbol: series.symbol,
         timeframe: series.timeframe as Timeframe,
         openTimeMs: safeOpenMs,
@@ -200,11 +220,12 @@ export class TickAggregatorEngine {
    * Accurately groups source bars proportionally by targetTicks (e.g. 100T vs 1000T).
    */
   public seedFromCandles(
-    symbol: string,
+    seriesIdentity: string,
     timeframe: string,
     sourceCandles: readonly CanonicalCandle[],
+    meta?: TickSeriesMeta,
   ): void {
-    const series = this.getOrCreateSeries(symbol, timeframe);
+    const series = this.getOrCreateSeries(seriesIdentity, timeframe, meta);
     if (!series || sourceCandles.length === 0) return;
     if (series.history.length > 0) return; // Already has history
 
@@ -247,6 +268,7 @@ export class TickAggregatorEngine {
 
       if (accumulatedTicks >= targetTicks) {
         seededHistory.push({
+          ...(series.instrumentId ? { instrumentId: series.instrumentId } : {}),
           symbol: series.symbol,
           timeframe: timeframe as Timeframe,
           openTimeMs: currentOpenTimeMs,
@@ -266,6 +288,7 @@ export class TickAggregatorEngine {
 
     if (accumulatedTicks > 0) {
       series.currentCandle = {
+        ...(series.instrumentId ? { instrumentId: series.instrumentId } : {}),
         symbol: series.symbol,
         timeframe: timeframe as Timeframe,
         openTimeMs: currentOpenTimeMs,

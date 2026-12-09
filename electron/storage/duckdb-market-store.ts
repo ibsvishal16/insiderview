@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
+import { getTimeframeDurationMs, parseCanonicalTimeframe } from '../feeds/timeframe-utils';
 import type {
   CandleQueryFilter,
   LargeOrderEvent,
@@ -108,6 +109,7 @@ function listParquetFilesRecursive(dirPath: string): { count: number; totalBytes
 }
 
 export const DEFAULT_ROLLING_INTRADAY_RETENTION_MS = 30 * 86_400_000;
+export const DEFAULT_ROLLING_TICK_RETENTION_MS = 3 * 86_400_000;
 export const DEFAULT_ROLLING_DAILY_PLUS_RETENTION_MS = 1825 * 86_400_000;
 
 export interface DuckDbMarketStoreOptions {
@@ -178,10 +180,47 @@ export class DuckDbMarketStore {
     }
     fs.mkdirSync(this.parquetRootDir, { recursive: true });
 
-    this.instance = await DuckDBInstance.create(this.dbPath, {
+    const duckOpts: Record<string, string> = {
       threads: String(this.threads),
-    });
-    const conn = await this.instance.connect();
+      memory_limit: '512MB',
+    };
+    if (this.dbPath !== ':memory:') {
+      duckOpts.checkpoint_threshold = '16MB';
+    }
+    let inst: DuckDBInstance | null = null;
+    try {
+      inst = await DuckDBInstance.create(this.dbPath, duckOpts);
+    } catch (openErr) {
+      // Automatic corrupt-WAL & corrupt-cache recovery: DuckDB holds only re-fetchable market cache
+      // (user accounts, watchlists, drawings & paper trades live safely in app_state.sqlite3).
+      if (this.dbPath !== ':memory:') {
+        const walPath = `${this.dbPath}.wal`;
+        const stamp = Date.now();
+        if (fs.existsSync(walPath)) {
+          try {
+            fs.renameSync(walPath, `${walPath}.corrupt.${stamp}`);
+            inst = await DuckDBInstance.create(this.dbPath, duckOpts);
+          } catch {
+            inst = null;
+          }
+        }
+        if (!inst && fs.existsSync(this.dbPath)) {
+          try {
+            fs.renameSync(this.dbPath, `${this.dbPath}.corrupt.${stamp}`);
+            inst = await DuckDBInstance.create(this.dbPath, duckOpts);
+          } catch {
+            inst = null;
+          }
+        }
+        if (!inst) {
+          throw openErr;
+        }
+      } else {
+        throw openErr;
+      }
+    }
+    this.instance = inst;
+    const conn = await inst.connect();
 
     await conn.run(`
       CREATE TABLE IF NOT EXISTS candles (
@@ -260,6 +299,7 @@ export class DuckDbMarketStore {
       this.instance = null;
     }
     this.cachedDiskUsage = null;
+    this.parquetGlobCache.clear();
   }
 
   public async checkpoint(): Promise<void> {
@@ -316,7 +356,16 @@ export class DuckDbMarketStore {
     return this.cachedDiskUsage;
   }
 
+  private readonly parquetGlobCache = new Map<string, { sql: string | null; checkedAtMs: number }>();
+
   private getCandleParquetGlobSql(cleanInst: string, cleanTf: string): string | null {
+    const cacheKey = `${cleanInst}::${cleanTf}`;
+    const now = Date.now();
+    const cached = this.parquetGlobCache.get(cacheKey);
+    if (cached && now - cached.checkedAtMs < 30_000) {
+      return cached.sql;
+    }
+
     const instSeg = sanitizePathSegment(cleanInst);
     const primaryDir = path.join(this.parquetRootDir, 'candles', instSeg, sanitizeTimeframeSegment(cleanTf));
     const legacyDir = path.join(this.parquetRootDir, 'candles', instSeg, sanitizePathSegment(cleanTf));
@@ -332,8 +381,13 @@ export class DuckDbMarketStore {
       globs.push(`'${toDuckSqlPath(path.join(legacyDir, '*.parquet'))}'`);
     }
 
-    if (globs.length === 0) return null;
-    return globs.length === 1 ? globs[0] : `[${globs.join(', ')}]`;
+    const sql = globs.length === 0 ? null : globs.length === 1 ? globs[0] : `[${globs.join(', ')}]`;
+    if (this.parquetGlobCache.size >= 256) {
+      const oldest = this.parquetGlobCache.keys().next().value;
+      if (oldest !== undefined) this.parquetGlobCache.delete(oldest);
+    }
+    this.parquetGlobCache.set(cacheKey, { sql, checkedAtMs: now });
+    return sql;
   }
 
   // ---------------------------------------------------------------------------
@@ -592,8 +646,24 @@ export class DuckDbMarketStore {
    * (e.g. instant `1m` -> `5m`, `15m`, `30m`, `1h`, `4h`, `1D` without storing duplicate series).
    */
   public async resampleCandlesFrom1m(filter: CandleQueryFilter): Promise<StoredCandle[]> {
-    const bucketMs = TIMEFRAME_BUCKET_MS[filter.timeframe];
-    if (!bucketMs || bucketMs <= 60_000) {
+    const tf = filter.timeframe.trim();
+    const parsed = parseCanonicalTimeframe(
+      tf === '1d' ? '1D' : tf === '3d' ? '3D' : tf === '1w' ? '1W' : tf,
+    );
+    // Restrict integer-modulus 1m SQL resampling strictly to exact minute multiples <= 1D
+    // (excludes ticks 'T', non-multiple seconds, Thursday-drifting weeks 'W', and 30d-drifting months 'M')
+    if (
+      parsed &&
+      (parsed.unit === 'T' ||
+        parsed.unit === 'W' ||
+        parsed.unit === 'M' ||
+        (parsed.unit === 's' && parsed.durationMs % 60_000 !== 0) ||
+        (parsed.unit === 'D' && parsed.count > 1))
+    ) {
+      return [];
+    }
+    const bucketMs = TIMEFRAME_BUCKET_MS[tf] ?? (tf !== '1m' ? getTimeframeDurationMs(tf) : 60_000);
+    if (!bucketMs || bucketMs <= 60_000 || bucketMs > 86_400_000 || bucketMs % 60_000 !== 0) {
       return [];
     }
 
@@ -1126,6 +1196,7 @@ export class DuckDbMarketStore {
       }
 
       this.cachedDiskUsage = null;
+      this.parquetGlobCache.clear();
       return { exportedFiles, prunedRows };
     });
   }
@@ -1175,7 +1246,59 @@ export class DuckDbMarketStore {
       };
       walkAndCleanParquet(path.join(this.parquetRootDir, 'candles'));
       this.cachedDiskUsage = null;
+      this.parquetGlobCache.clear();
       return { deletedRows, deletedParquetFiles };
+    });
+  }
+
+  /**
+   * One-time migration: purges off-grid custom timeframe rows (e.g. legacy v0.2.0-beta.2
+   * 1-minute CoinDCX/Binance/Exness bars stored under timeframe='20m', '2m', '3h', etc.)
+   * so upgraded laptops immediately serve clean aligned custom-timeframe candles.
+   */
+  public async purgeOffGridCustomTimeframeCandles(): Promise<{ deletedRows: number }> {
+    if (!this.conn) return { deletedRows: 0 };
+    return this.withLock(async (conn) => {
+      const tfRows = (
+        await conn.runAndReadAll(`SELECT DISTINCT timeframe FROM candles`)
+      ).getRowObjects();
+      const standardNative = new Set(['1s', '1m', '5m', '15m', '30m', '1h', '4h', '1D', '1W', '1M']);
+      let deletedRows = 0;
+
+      for (const row of tfRows) {
+        const tf = String(row.timeframe ?? '').trim();
+        if (!tf || standardNative.has(tf)) continue;
+        const parsed = parseCanonicalTimeframe(tf);
+        if (!parsed || (parsed.unit !== 'm' && parsed.unit !== 'h')) continue;
+        const bucketMs = getTimeframeDurationMs(tf);
+        if (!Number.isFinite(bucketMs) || bucketMs <= 60_000 || bucketMs > 86_400_000) continue;
+
+        const countRow = (
+          await conn.runAndReadAll(
+            `SELECT COUNT(*) AS c FROM candles WHERE timeframe = $tf AND provider <> 'FYERS' AND (open_time_ms % $bucket) <> 0`,
+            { tf, bucket: bucketMs },
+          )
+        ).getRowObjects()[0];
+        const badCount = Number(countRow?.c ?? 0);
+        if (badCount > 0) {
+          await conn.run(
+            `DELETE FROM candles WHERE timeframe = $tf AND provider <> 'FYERS' AND (open_time_ms % $bucket) <> 0`,
+            { tf, bucket: bucketMs },
+          );
+          deletedRows += badCount;
+        }
+      }
+
+      if (deletedRows > 0) {
+        try {
+          await conn.run('CHECKPOINT;');
+        } catch {
+          // Non-fatal
+        }
+        this.cachedDiskUsage = null;
+        this.parquetGlobCache.clear();
+      }
+      return { deletedRows };
     });
   }
 

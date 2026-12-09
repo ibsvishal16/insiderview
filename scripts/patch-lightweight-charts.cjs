@@ -16,8 +16,8 @@ const buildAssetsDir = path.resolve(__dirname, '../dist/assets');
 
 const WICK_PATCH_MARKER = '/* iv-adaptive-wick-v3 */';
 const LEGACY_WICK_PATCH_MARKERS = ['/* iv-adaptive-wick-v2 */', '/* iv-adaptive-wick */'];
-const SLIM_CANDLE_MARKER = '/* iv-slim-candle-v2 */';
-const LEGACY_SLIM_CANDLE_MARKER = '/* iv-slim-candle */';
+const SLIM_CANDLE_MARKER = '/* iv-slim-candle-v3 */';
+const LEGACY_SLIM_CANDLE_MARKERS = ['/* iv-slim-candle-v2 */', '/* iv-slim-candle */'];
 const AFTER_PAINT_MARKER = '/* iv-after-paint */';
 
 function buildAdaptiveWickExpr(barWidthExpr, dprExpr) {
@@ -152,16 +152,19 @@ function patchSlimCandleWidth(content) {
   let next = content;
   let modified = false;
 
-  // Upgrade v1 slim-candle patch in-place to v2 (prevents 2px -> 1px parity body collapse on default zoom)
-  if (next.includes(LEGACY_SLIM_CANDLE_MARKER)) {
+  // Upgrade v1/v2 slim-candle patch in-place to v3 (slightly slimmer candlestick body with clean breathing room)
+  const matchedLegacySlim = LEGACY_SLIM_CANDLE_MARKERS.find((marker) => next.includes(marker));
+  if (matchedLegacySlim) {
     next = next
-      .split(LEGACY_SLIM_CANDLE_MARKER)
+      .split(matchedLegacySlim)
       .join(SLIM_CANDLE_MARKER)
       .split('const barSpacingSpecialCaseCoeff = 2;')
       .join('const barSpacingSpecialCaseCoeff = 3;')
       .split('const barSpacingReducingCoeff = 0.42;')
-      .join('const barSpacingReducingCoeff = 0.28;')
-      .replace(/return Math\.floor\(2\*([a-zA-Z_$]+)\);const ([a-zA-Z_$]+)=1-\.42\*/g, 'return Math.floor(3*$1);const $2=1-.28*');
+      .join('const barSpacingReducingCoeff = 0.34;')
+      .split('const barSpacingReducingCoeff = 0.28;')
+      .join('const barSpacingReducingCoeff = 0.34;')
+      .replace(/return Math\.floor\([23]\*([a-zA-Z_$]+)\);const ([a-zA-Z_$]+)=1-\.(?:42|28)\*/g, 'return Math.floor(3*$1);const $2=1-.34*');
     return { content: next, modified: next !== content };
   }
 
@@ -171,7 +174,7 @@ function patchSlimCandleWidth(content) {
   if (devRegex.test(next)) {
     next = next.replace(
       devRegex,
-      `${SLIM_CANDLE_MARKER} const barSpacingSpecialCaseCoeff = 3;$1const barSpacingReducingCoeff = 0.28;`,
+      `${SLIM_CANDLE_MARKER} const barSpacingSpecialCaseCoeff = 3;$1const barSpacingReducingCoeff = 0.34;`,
     );
     modified = true;
     return { content: next, modified };
@@ -183,7 +186,7 @@ function patchSlimCandleWidth(content) {
   if (prodRegex.test(next)) {
     next = next.replace(
       prodRegex,
-      `${SLIM_CANDLE_MARKER}if($1>=2.5&&$1<=4)return Math.floor(3*$2);const $3=1-.28*Math.atan(Math.max(4,$1)-4)/(.5*Math.PI)`,
+      `${SLIM_CANDLE_MARKER}if($1>=2.5&&$1<=4)return Math.floor(3*$2);const $3=1-.34*Math.atan(Math.max(4,$1)-4)/(.5*Math.PI)`,
     );
     modified = true;
   }

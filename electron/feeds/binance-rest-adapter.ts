@@ -13,6 +13,11 @@
  */
 
 import type { StoredCandle, TimeSalesTick } from '../storage/types';
+import {
+  getTimeframeDurationMs,
+  parseCanonicalTimeframe,
+  resampleStoredCandles,
+} from './timeframe-utils';
 import type {
   CatalogInstrument,
   FeedCandleRequest,
@@ -50,28 +55,6 @@ const DEFAULT_FUTURES_MIRROR_URL = 'https://public.coindcx.com';
 const HOST_CIRCUIT_BREAKER_MS = 5 * 60_000;
 const LIVE_POLL_STALE_GRACE_MS = 20_000;
 
-const TIMEFRAME_MS_MAP: Record<string, number> = {
-  '1s': 1_000,
-  '1m': 60_000,
-  '3m': 180_000,
-  '5m': 300_000,
-  '15m': 900_000,
-  '30m': 1_800_000,
-  '1h': 3_600_000,
-  '2h': 7_200_000,
-  '4h': 14_400_000,
-  '6h': 21_600_000,
-  '8h': 28_800_000,
-  '12h': 43_200_000,
-  '1d': 86_400_000,
-  '1D': 86_400_000,
-  '3d': 259_200_000,
-  '3D': 259_200_000,
-  '1w': 604_800_000,
-  '1W': 604_800_000,
-  '1M': 2_592_000_000,
-};
-
 function toBrokerFuturesPair(symbol: string): string | null {
   const upper = symbol.trim().toUpperCase();
   for (const quote of ['USDT', 'USDC']) {
@@ -85,40 +68,27 @@ function toBrokerFuturesPair(symbol: string): string | null {
 
 function toBrokerFuturesResolution(timeframe: string): { resolution: string; sourceMs: number; targetMs: number } | null {
   const tf = timeframe.trim();
-  const targetMs = TIMEFRAME_MS_MAP[tf];
-  if (!targetMs) return null;
-  switch (tf) {
-    case '1m':
-      return { resolution: '1', sourceMs: 60_000, targetMs };
-    case '3m':
-      return { resolution: '1', sourceMs: 60_000, targetMs };
-    case '5m':
-      return { resolution: '5', sourceMs: 300_000, targetMs };
-    case '15m':
-      return { resolution: '15', sourceMs: 900_000, targetMs };
-    case '30m':
-      return { resolution: '30', sourceMs: 1_800_000, targetMs };
-    case '1h':
-    case '2h':
-      return { resolution: '60', sourceMs: 3_600_000, targetMs };
-    case '4h':
-    case '6h':
-    case '8h':
-    case '12h':
-      return { resolution: '240', sourceMs: 14_400_000, targetMs };
-    case '1d':
-    case '1D':
-    case '3d':
-    case '3D':
-      return { resolution: '1D', sourceMs: 86_400_000, targetMs };
-    case '1w':
-    case '1W':
-      return { resolution: '1w', sourceMs: 604_800_000, targetMs };
-    case '1M':
-      return { resolution: '1M', sourceMs: 2_592_000_000, targetMs };
-    default:
-      return null;
+  const normTf = tf === '1d' ? '1D' : tf === '3d' ? '3D' : tf === '1w' ? '1W' : tf;
+  const parsed = parseCanonicalTimeframe(normTf);
+  if (!parsed || parsed.unit === 's' || parsed.unit === 'T') return null;
+  const targetMs = parsed.durationMs;
+  const { count, unit } = parsed;
+
+  if (unit === 'm') {
+    if (count % 30 === 0) return { resolution: '30', sourceMs: 1_800_000, targetMs };
+    if (count % 15 === 0) return { resolution: '15', sourceMs: 900_000, targetMs };
+    if (count % 5 === 0) return { resolution: '5', sourceMs: 300_000, targetMs };
+    return { resolution: '1', sourceMs: 60_000, targetMs };
   }
+  if (unit === 'h') {
+    if (count % 8 === 0) return { resolution: '480', sourceMs: 28_800_000, targetMs };
+    if (count % 4 === 0) return { resolution: '240', sourceMs: 14_400_000, targetMs };
+    return { resolution: '60', sourceMs: 3_600_000, targetMs };
+  }
+  if (unit === 'D') return { resolution: '1D', sourceMs: 86_400_000, targetMs };
+  if (unit === 'W') return { resolution: '1w', sourceMs: 604_800_000, targetMs };
+  if (unit === 'M') return { resolution: '1M', sourceMs: 2_592_000_000, targetMs };
+  return null;
 }
 
 const BINANCE_INTERVAL_MAP: Record<string, string> = {
@@ -142,6 +112,91 @@ const BINANCE_INTERVAL_MAP: Record<string, string> = {
   '1W': '1w',
   '1M': '1M',
 };
+
+interface BinanceFetchPlan {
+  baseInterval: string;
+  sourceMs: number;
+  targetMs: number;
+  needsResample: boolean;
+  useSpotRouteFor1s: boolean;
+}
+
+function resolveBinanceFetchPlan(timeframe: string, productType: 'SPOT' | 'FUTURES'): BinanceFetchPlan | null {
+  const tf = timeframe.trim();
+  const native = BINANCE_INTERVAL_MAP[tf];
+  if (native) {
+    const ms = getTimeframeDurationMs(tf);
+    return {
+      baseInterval: native,
+      sourceMs: ms,
+      targetMs: ms,
+      needsResample: false,
+      useSpotRouteFor1s: productType === 'FUTURES' && native === '1s',
+    };
+  }
+  const normTf = tf === '1d' ? '1D' : tf === '3d' ? '3D' : tf === '1w' ? '1W' : tf;
+  const parsed = parseCanonicalTimeframe(normTf);
+  if (!parsed || parsed.unit === 'T') return null;
+
+  const { count, unit, durationMs } = parsed;
+  if (unit === 's') {
+    return {
+      baseInterval: '1s',
+      sourceMs: 1_000,
+      targetMs: durationMs,
+      needsResample: count > 1,
+      useSpotRouteFor1s: productType === 'FUTURES',
+    };
+  }
+  if (unit === 'm') {
+    const divisors = [30, 15, 5, 3, 1];
+    const div = divisors.find((d) => count % d === 0) ?? 1;
+    return {
+      baseInterval: `${div}m`,
+      sourceMs: div * 60_000,
+      targetMs: durationMs,
+      needsResample: count !== div,
+      useSpotRouteFor1s: false,
+    };
+  }
+  if (unit === 'h') {
+    const divisors = [12, 8, 6, 4, 2, 1];
+    const div = divisors.find((d) => count % d === 0) ?? 1;
+    return {
+      baseInterval: `${div}h`,
+      sourceMs: div * 3_600_000,
+      targetMs: durationMs,
+      needsResample: count !== div,
+      useSpotRouteFor1s: false,
+    };
+  }
+  if (unit === 'D') {
+    const use3d = count % 3 === 0;
+    return {
+      baseInterval: use3d ? '3d' : '1d',
+      sourceMs: (use3d ? 3 : 1) * 86_400_000,
+      targetMs: durationMs,
+      needsResample: !(use3d && count === 3) && count !== 1,
+      useSpotRouteFor1s: false,
+    };
+  }
+  if (unit === 'W') {
+    return {
+      baseInterval: '1w',
+      sourceMs: 604_800_000,
+      targetMs: durationMs,
+      needsResample: count !== 1,
+      useSpotRouteFor1s: false,
+    };
+  }
+  return {
+    baseInterval: '1M',
+    sourceMs: 2_592_000_000,
+    targetMs: durationMs,
+    needsResample: count !== 1,
+    useSpotRouteFor1s: false,
+  };
+}
 
 const CORE_CRYPTO_SEEDS: Array<{
   symbol: string;
@@ -623,7 +678,6 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
 
         const rows = Array.isArray(resp?.data) ? resp.data : [];
         if (rows.length > 0) {
-          const byOpen = new Map<number, StoredCandle>();
           const sorted = [...rows]
             .map((r) => {
               const rawT = Number(r.time ?? 0);
@@ -640,41 +694,27 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
             .filter((r) => r.openTimeMs > 0 && Number.isFinite(r.open) && Number.isFinite(r.close) && r.close > 0)
             .sort((a, b) => a.openTimeMs - b.openTimeMs);
 
-          for (const r of sorted) {
-            const bucketOpenMs = needsResample
-              ? Math.floor(r.openTimeMs / resPlan.targetMs) * resPlan.targetMs
-              : r.openTimeMs;
-            const closeTimeMs = bucketOpenMs + resPlan.targetMs - 1;
-            const ex = byOpen.get(bucketOpenMs);
-            if (!ex || !needsResample) {
-              byOpen.set(bucketOpenMs, {
-                instrumentId: outInstId,
-                symbol: target.symbol,
-                provider: target.provider,
-                productType: 'FUTURES',
-                timeframe: req.timeframe,
-                openTimeMs: bucketOpenMs,
-                open: r.open,
-                high: Math.max(r.high, r.open, r.close),
-                low: Math.min(r.low, r.open, r.close),
-                close: r.close,
-                volume: r.volume,
-                isComplete: closeTimeMs <= nowMs,
-                source: 'binance_rest',
-                updatedAtMs: nowMs,
-              });
-            } else {
-              ex.high = Math.max(ex.high, r.high, r.open, r.close);
-              ex.low = Math.min(ex.low, r.low, r.open, r.close);
-              ex.close = r.close;
-              ex.volume += r.volume;
-              ex.isComplete = closeTimeMs <= nowMs;
-            }
-          }
-
-          const built = Array.from(byOpen.values())
-            .sort((a, b) => a.openTimeMs - b.openTimeMs)
-            .slice(-limit);
+          const built = resampleStoredCandles(
+            sorted.map((r) => ({
+              instrumentId: outInstId,
+              symbol: target.symbol,
+              provider: target.provider,
+              productType: 'FUTURES' as const,
+              timeframe: req.timeframe,
+              openTimeMs: r.openTimeMs,
+              open: r.open,
+              high: Math.max(r.high, r.open, r.close),
+              low: Math.min(r.low, r.open, r.close),
+              close: r.close,
+              volume: r.volume,
+              isComplete: r.openTimeMs + resPlan.targetMs <= nowMs,
+              source: 'binance_rest',
+              updatedAtMs: nowMs,
+            })),
+            req.timeframe,
+            resPlan.targetMs,
+            nowMs,
+          ).slice(-limit);
           if (built.length > 0) {
             this.activeFuturesEndpoint = this.futuresMirrorBaseUrl;
             this.futuresStats.requestsSucceeded += 1;
@@ -689,25 +729,94 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
     }
 
     // Mirror Tier B: Unblocked Binance CloudFront CDN (`data-api.binance.vision`)
-    const spotInterval = toBinanceInterval(req.timeframe, 'SPOT');
-    if (!spotInterval) return [];
-    const qs = new URLSearchParams({
-      symbol: target.symbol,
-      interval: spotInterval,
-      limit: String(limit),
-    });
-    if (typeof req.startTimeMs === 'number' && Number.isFinite(req.startTimeMs) && req.startTimeMs > 0) {
-      qs.set('startTime', String(Math.floor(req.startTimeMs)));
-    }
-    if (typeof req.endTimeMs === 'number' && Number.isFinite(req.endTimeMs) && req.endTimeMs > 0) {
-      qs.set('endTime', String(Math.floor(req.endTimeMs)));
-    }
-    const rawRows = await this.requestJson<Array<Array<string | number>>>('SPOT', `/api/v3/klines?${qs}`);
+    const spotPlan = resolveBinanceFetchPlan(req.timeframe, 'SPOT');
+    if (!spotPlan) return [];
+    const parsed = await this.fetchBinanceCandlesWithPlan('SPOT', req, target, spotPlan, limit);
     this.activeFuturesEndpoint = this.preferredSpotUrl ?? this.spotBaseUrls[0];
     this.futuresStats.requestsSucceeded += 1;
     this.futuresStats.status = 'OK';
     this.futuresStats.lastError = null;
-    return this.parseBinanceKlineRows(rawRows, req, target, nowMs);
+    return parsed;
+  }
+
+  private async fetchBinanceCandlesWithPlan(
+    routeProduct: 'SPOT' | 'FUTURES',
+    req: FeedCandleRequest,
+    target: { productType: 'SPOT' | 'FUTURES'; provider: 'BINANCE_SPOT' | 'BINANCE_FUTURES'; symbol: string; instrumentId: string },
+    plan: BinanceFetchPlan,
+    limit: number,
+  ): Promise<StoredCandle[]> {
+    const endpointPath = routeProduct === 'FUTURES' ? '/fapi/v1/klines' : '/api/v3/klines';
+    const mult = plan.needsResample ? Math.max(1, Math.ceil(plan.targetMs / Math.max(1, plan.sourceMs))) : 1;
+    const totalRawNeeded = plan.needsResample ? Math.min(4_000, Math.max(limit * mult + mult, 10)) : limit;
+    const nowMs = Date.now();
+
+    if (totalRawNeeded <= 1_000) {
+      const qs = new URLSearchParams({
+        symbol: target.symbol,
+        interval: plan.baseInterval,
+        limit: String(Math.max(1, Math.min(1000, totalRawNeeded))),
+      });
+      if (typeof req.startTimeMs === 'number' && Number.isFinite(req.startTimeMs) && req.startTimeMs > 0) {
+        qs.set('startTime', String(Math.floor(req.startTimeMs)));
+      }
+      if (typeof req.endTimeMs === 'number' && Number.isFinite(req.endTimeMs) && req.endTimeMs > 0) {
+        qs.set('endTime', String(Math.floor(req.endTimeMs)));
+      }
+      const rawRows = await this.requestJson<Array<Array<string | number>>>(
+        routeProduct,
+        `${endpointPath}?${qs}`,
+      );
+      const parsed = this.parseBinanceKlineRows(rawRows, req, target, nowMs);
+      if (!plan.needsResample) return parsed;
+      return resampleStoredCandles(parsed, req.timeframe, plan.targetMs, nowMs).slice(-limit);
+    }
+
+    const effectiveEndMs =
+      typeof req.endTimeMs === 'number' && Number.isFinite(req.endTimeMs) && req.endTimeMs > 0
+        ? Math.floor(req.endTimeMs)
+        : nowMs;
+    const batchCount = Math.min(4, Math.ceil(totalRawNeeded / 1_000));
+    const chunkMs = 1_000 * plan.sourceMs;
+    let firstBatchErr: unknown = null;
+    const reqs: Promise<StoredCandle[]>[] = [];
+    let cursorEnd = effectiveEndMs;
+    for (let i = 0; i < batchCount; i += 1) {
+      if (cursorEnd <= 0) break;
+      if (typeof req.startTimeMs === 'number' && req.startTimeMs > 0 && cursorEnd < req.startTimeMs) break;
+      const cursorStart = Math.max(req.startTimeMs ?? 0, cursorEnd - chunkMs + plan.sourceMs);
+      const qs = new URLSearchParams({
+        symbol: target.symbol,
+        interval: plan.baseInterval,
+        limit: '1000',
+        endTime: String(cursorEnd),
+      });
+      if (cursorStart > 0 && typeof req.startTimeMs === 'number' && req.startTimeMs > 0) {
+        qs.set('startTime', String(Math.floor(cursorStart)));
+      }
+      reqs.push(
+        this.requestJson<Array<Array<string | number>>>(routeProduct, `${endpointPath}?${qs}`)
+          .then((rows) => this.parseBinanceKlineRows(rows, req, target, nowMs))
+          .catch((err: unknown) => {
+            if (firstBatchErr === null) firstBatchErr = err;
+            return [];
+          }),
+      );
+      cursorEnd = cursorStart - 1;
+    }
+
+    const batches = await Promise.all(reqs);
+    const byOpen = new Map<number, StoredCandle>();
+    for (const batch of batches) {
+      for (const c of batch) {
+        byOpen.set(c.openTimeMs, c);
+      }
+    }
+    if (byOpen.size === 0 && firstBatchErr !== null) {
+      throw firstBatchErr;
+    }
+    const combined = Array.from(byOpen.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+    return resampleStoredCandles(combined, req.timeframe, plan.targetMs, nowMs).slice(-limit);
   }
 
   private parseBinanceKlineRows(
@@ -761,24 +870,12 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
 
   public async fetchCandles(req: FeedCandleRequest): Promise<StoredCandle[]> {
     const target = resolveBinanceTarget(req.instrumentId || req.symbol);
-    const interval = toBinanceInterval(req.timeframe, target.productType);
-    if (!interval) {
+    const plan = resolveBinanceFetchPlan(req.timeframe, target.productType);
+    if (!plan) {
       return [];
     }
 
     const limit = Math.max(1, Math.min(1000, Math.floor(req.limit ?? 500)));
-    const qs = new URLSearchParams({
-      symbol: target.symbol,
-      interval,
-      limit: String(limit),
-    });
-    if (typeof req.startTimeMs === 'number' && Number.isFinite(req.startTimeMs) && req.startTimeMs > 0) {
-      qs.set('startTime', String(Math.floor(req.startTimeMs)));
-    }
-    if (typeof req.endTimeMs === 'number' && Number.isFinite(req.endTimeMs) && req.endTimeMs > 0) {
-      qs.set('endTime', String(Math.floor(req.endTimeMs)));
-    }
-
     const isLivePoll =
       (!req.startTimeMs || req.startTimeMs <= 0) &&
       (!req.endTimeMs || req.endTimeMs <= 0) &&
@@ -787,6 +884,7 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
 
     const allFuturesCoolingDown =
       target.productType === 'FUTURES' &&
+      !plan.useSpotRouteFor1s &&
       this.enableFuturesMirrorFallback &&
       this.futuresBaseUrls.every((u) => this.isHostCoolingDown(u));
     if (allFuturesCoolingDown) {
@@ -795,10 +893,9 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
       return mirrored;
     }
 
-    const path = target.productType === 'FUTURES' ? `/fapi/v1/klines?${qs}` : `/api/v3/klines?${qs}`;
+    const routeProduct: 'SPOT' | 'FUTURES' = plan.useSpotRouteFor1s ? 'SPOT' : target.productType;
     try {
-      const rawRows = await this.requestJson<Array<Array<string | number>>>(target.productType, path);
-      const parsed = this.parseBinanceKlineRows(rawRows, req, target, Date.now());
+      const parsed = await this.fetchBinanceCandlesWithPlan(routeProduct, req, target, plan, limit);
       if (isLivePoll && parsed.length > 0) this.setLivePollCache(pollCacheKey, parsed);
       return parsed;
     } catch (err) {

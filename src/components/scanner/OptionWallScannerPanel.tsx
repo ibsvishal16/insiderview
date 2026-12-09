@@ -108,7 +108,12 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
   );
 
   const runWallScan = useCallback(
-    async (tgtMarket: MarketScope, tgtThreshold: number, tgtFilter: WallFilterMode) => {
+    async (
+      tgtMarket: MarketScope,
+      tgtThreshold: number,
+      tgtFilter: WallFilterMode,
+      forceRefresh = false,
+    ) => {
       const reqId = ++scanReqIdRef.current;
       setIsScanning(true);
       setScanError(null);
@@ -117,6 +122,7 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
           market: tgtMarket,
           thresholdPct: tgtThreshold,
           wallFilter: tgtFilter,
+          ...(forceRefresh ? { forceRefresh: true } : {}),
         });
         if (!isMountedRef.current || reqId !== scanReqIdRef.current) return;
         setScanData(res);
@@ -311,7 +317,7 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
           <button
             type="button"
             data-testid="ows-scan-btn"
-            onClick={() => void runWallScan(market, thresholdPct, wallFilter)}
+            onClick={() => void runWallScan(market, thresholdPct, wallFilter, true)}
             disabled={isScanning}
             style={{
               display: 'inline-flex',

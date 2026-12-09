@@ -5,6 +5,7 @@ import {
   isCandleSeriesContinuous,
   isForexMarketClosedAt,
   isTickTimeframe,
+  parseTimeframeInput,
 } from '../utils/timeframe';
 import { tickAggregator } from '../chart-engine/tick-aggregator';
 import {
@@ -380,8 +381,23 @@ export class BackendCommunicationClient {
       );
 
       const requestedLimit = params.limit ?? 350;
+      const parsedTf = parseTimeframeInput(params.timeframe);
+      const minExpectedBars =
+        parsedTf?.unit === 'M'
+          ? parsedTf.count >= 3
+            ? 3
+            : 8
+          : parsedTf?.unit === 'W'
+            ? 6
+            : 10;
+      const isTinyTruncatedFallback =
+        entry.hasMoreBefore === true &&
+        entry.candles.length < minExpectedBars &&
+        requestedLimit >= Math.max(20, minExpectedBars * 2);
       const cachedLimitSatisfies =
-        typeof entry.requestedLimit === 'number' && entry.requestedLimit >= requestedLimit;
+        !isTinyTruncatedFallback &&
+        typeof entry.requestedLimit === 'number' &&
+        entry.requestedLimit >= requestedLimit;
       const hasSufficientDepth =
         entry.candles.length >= requestedLimit ||
         entry.hasMoreBefore === false ||
@@ -407,17 +423,21 @@ export class BackendCommunicationClient {
     }
 
     if (isTickTimeframe(params.timeframe)) {
-      let tickCandles = tickAggregator.getCandles(params.symbol, params.timeframe);
+      let tickCandles = tickAggregator.getCandles(identityKey, params.timeframe);
       if (tickCandles.length === 0 && window.insiderview?.candles) {
         try {
           const baseResp = await window.insiderview.candles.get({
+            ...(params.instrumentId ? { instrumentId: params.instrumentId } : {}),
             symbol: params.symbol,
             timeframe: '1m',
             limit: Math.max(500, params.limit ?? 500),
           });
           if (baseResp?.candles && baseResp.candles.length > 0) {
-            tickAggregator.seedFromCandles(params.symbol, params.timeframe, baseResp.candles);
-            tickCandles = tickAggregator.getCandles(params.symbol, params.timeframe);
+            tickAggregator.seedFromCandles(identityKey, params.timeframe, baseResp.candles, {
+              symbol: params.symbol,
+              instrumentId: identityKey,
+            });
+            tickCandles = tickAggregator.getCandles(identityKey, params.timeframe);
           }
         } catch (err) {
           console.warn('[TickAggregator] Base seed fetch fallback:', err);
@@ -1767,23 +1787,28 @@ export class BackendCommunicationClient {
     market?: 'ALL' | 'NSE' | 'CRYPTO';
     thresholdPct?: number;
     wallFilter?: string;
+    forceRefresh?: boolean;
   }): Promise<import('../types/market').OptionWallScanResponse> {
     const market = (params?.market || 'ALL') as 'ALL' | 'NSE' | 'CRYPTO';
     const thresholdPct = Math.max(0.1, Math.min(15.0, Number(params?.thresholdPct ?? 1.0) || 1.0));
     const wallFilter = (params?.wallFilter || 'ALL').toUpperCase();
+    const forceRefresh = Boolean(params?.forceRefresh);
     const cacheKey = `${market}::${thresholdPct.toFixed(2)}::${wallFilter}`;
     const cached = this.optionWallScanCache.get(cacheKey);
-    if (cached && Date.now() - cached.atMs < 15_000) {
+    if (!forceRefresh && cached && Date.now() - cached.atMs < 15_000) {
       return cached.data;
     }
     const existingFlight = this.inFlightOptionWallScans.get(cacheKey);
-    if (existingFlight) {
+    if (!forceRefresh && existingFlight) {
       return existingFlight;
     }
     const flightPromise = (async (): Promise<import('../types/market').OptionWallScanResponse> => {
     try {
       if (window.insiderview?.scanner?.optionWalls) {
-        const ipcWalls = await window.insiderview.scanner.optionWalls({ market, thresholdPct, wallFilter });
+        const ipcParams = forceRefresh
+          ? { market, thresholdPct, wallFilter, forceRefresh: true }
+          : { market, thresholdPct, wallFilter };
+        const ipcWalls = await window.insiderview.scanner.optionWalls(ipcParams);
         if (ipcWalls && Array.isArray(ipcWalls.results) && ipcWalls.results.length > 0) {
           this.optionWallScanCache.set(cacheKey, { atMs: Date.now(), data: ipcWalls });
           return ipcWalls;
@@ -1795,6 +1820,9 @@ export class BackendCommunicationClient {
           thresholdPct: String(thresholdPct),
           wallFilter,
         });
+        if (forceRefresh) {
+          query.set('forceRefresh', 'true');
+        }
         const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/option-walls?${query.toString()}`, {
           signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(6000) : undefined,
         });

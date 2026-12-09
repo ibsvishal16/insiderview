@@ -18,6 +18,7 @@ import {
   resolveExnessTarget,
 } from './exness-rest-adapter';
 import { FyersRestAdapter, resolveFyersTarget } from './fyers-rest-adapter';
+import { getTimeframeDurationMs } from './timeframe-utils';
 import type { LiveEventBatcher } from './live-event-batcher';
 import type {
   CatalogInstrument,
@@ -44,7 +45,9 @@ interface ActiveLeaseEntry {
   timeframe: string;
   owners: Set<string>;
   bookOwners: Set<string>;
+  tradeOwners: Set<string>;
   includeOrderBook: boolean;
+  includeTrades: boolean;
   lastPolledAtMs: number;
   lastCandleOpenMs: number;
   firstErrorAtMs: number;
@@ -60,32 +63,8 @@ interface CachedOrderBookEntry {
   fetchedAtMs: number;
 }
 
-const TIMEFRAME_DURATION_MS: Record<string, number> = {
-  '1s': 1_000,
-  '5s': 5_000,
-  '15s': 15_000,
-  '30s': 30_000,
-  '1m': 60_000,
-  '3m': 180_000,
-  '5m': 300_000,
-  '15m': 900_000,
-  '30m': 1_800_000,
-  '1h': 3_600_000,
-  '2h': 7_200_000,
-  '4h': 14_400_000,
-  '6h': 21_600_000,
-  '8h': 28_800_000,
-  '12h': 43_200_000,
-  '1d': 86_400_000,
-  '1D': 86_400_000,
-  '3d': 259_200_000,
-  '1w': 604_800_000,
-  '1W': 604_800_000,
-  '1M': 2_592_000_000,
-};
-
 export function getTimeframeMs(timeframe: string): number {
-  return TIMEFRAME_DURATION_MS[timeframe.trim()] ?? 60_000;
+  return getTimeframeDurationMs(timeframe);
 }
 
 export class MarketFeedManager {
@@ -99,7 +78,10 @@ export class MarketFeedManager {
 
   private readonly inFlightCandleBackfills = new Map<string, Promise<StoredCandle[]>>();
   private readonly inFlightTradeBackfills = new Map<string, Promise<TimeSalesTick[]>>();
-  private readonly backfilledRangeWatermark = new Map<string, { minRequestedStartMs: number; updatedAtMs: number }>();
+  private readonly backfilledRangeWatermark = new Map<
+    string,
+    { minRequestedStartMs: number; maxLimit: number; updatedAtMs: number }
+  >();
   private readonly orderBookCache = new Map<string, CachedOrderBookEntry>();
   private readonly activeLeases = new Map<string, ActiveLeaseEntry>();
   private readonly lastTradeWatermark = new Map<string, { maxMs: number; seenIdsAtMaxMs: Set<string> }>();
@@ -116,6 +98,7 @@ export class MarketFeedManager {
   private totalGapHeals = 0;
   private lastRecoveredAtMs = 0;
   private catalogSyncedFromRemote = false;
+  private catalogSeededOnce = false;
 
   constructor(options: MarketFeedManagerOptions) {
     this.storage = options.storage;
@@ -178,7 +161,7 @@ export class MarketFeedManager {
   }
 
   private ensureDefaultCatalogSeeded(): void {
-    if (!this.storage.isStarted()) return;
+    if (this.catalogSeededOnce || !this.storage.isStarted()) return;
     const missingDefaults: CatalogInstrument[] = [];
     for (const adapter of this.adapters) {
       if (adapter instanceof ExnessRestAdapter) {
@@ -214,6 +197,7 @@ export class MarketFeedManager {
     if (missingDefaults.length > 0) {
       this.storage.appStore.upsertInstrumentsBatch(missingDefaults);
     }
+    this.catalogSeededOnce = true;
   }
 
   private findAdapter(instrumentIdOrSymbol: string, productType?: string): MarketFeedAdapter | null {
@@ -437,7 +421,15 @@ export class MarketFeedManager {
     endTimeMs?: number;
   }): Promise<StoredCandle[]> {
     const { adapter, instrumentId, symbol, timeframe, tfMs, targetBars, startTimeMs, endTimeMs } = params;
-    const singleRequestMax = instrumentId.startsWith('COINDCX_FUTURES:') ? 15_000 : 1000;
+    const isFyers = instrumentId.startsWith('FYERS:');
+    // FyersRestAdapter natively performs 90d/355d multi-window chunking and merges raw daily bars
+    // before resampling (1W/1M/12M) so chunk boundaries never split weekly/monthly candles.
+    const singleRequestMax = instrumentId.startsWith('COINDCX_FUTURES:')
+      ? 15_000
+      : isFyers
+        ? 5_000
+        : 1000;
+
     if (targetBars <= singleRequestMax || tfMs <= 0) {
       return adapter.fetchCandles({
         instrumentId,
@@ -458,19 +450,27 @@ export class MarketFeedManager {
         ? Math.floor(startTimeMs)
         : effectiveEndMs - targetBars * tfMs;
 
-    const totalChunks = Math.min(50, Math.max(1, Math.ceil(targetBars / 1000)));
-    const chunkDurationMs = 1000 * tfMs;
+    const fyersWindowDurationMs = Math.min(
+      tfMs >= 86_400_000 ? 355 * 86_400_000 : 90 * 86_400_000,
+      singleRequestMax * tfMs,
+    );
+    const chunkDurationMs = isFyers ? fyersWindowDurationMs : 1000 * tfMs;
+    const totalChunks = isFyers
+      ? Math.min(10, Math.max(1, Math.ceil((effectiveEndMs - effectiveStartMs) / chunkDurationMs)))
+      : Math.min(50, Math.max(1, Math.ceil(targetBars / 1000)));
     const windows: Array<{ start: number; end: number; limit: number }> = [];
     let cursorEnd = effectiveEndMs;
     for (let i = 0; i < totalChunks && cursorEnd > effectiveStartMs; i += 1) {
       const cursorStart = Math.max(effectiveStartMs, cursorEnd - chunkDurationMs + tfMs);
-      const barsInChunk = Math.max(1, Math.min(1000, Math.ceil((cursorEnd - cursorStart) / tfMs) + 1));
+      const barsInChunk = Math.max(1, Math.min(singleRequestMax, Math.ceil((cursorEnd - cursorStart) / tfMs) + 1));
       windows.push({ start: cursorStart, end: cursorEnd, limit: barsInChunk });
       cursorEnd = cursorStart - 1;
     }
 
     const byOpenMs = new Map<number, StoredCandle>();
-    const BATCH_SIZE = 8;
+    const BATCH_SIZE = isFyers ? 2 : 8;
+    let firstFetchError: unknown = null;
+    let failedWindows = 0;
     for (let offset = 0; offset < windows.length; offset += BATCH_SIZE) {
       const batch = windows.slice(offset, offset + BATCH_SIZE);
       const results = await Promise.all(
@@ -484,19 +484,30 @@ export class MarketFeedManager {
               startTimeMs: w.start,
               endTimeMs: w.end,
             })
-            .catch(() => [] as StoredCandle[]),
+            .then((candles) => ({ candles }))
+            .catch((error: unknown) => {
+              if (firstFetchError === null) firstFetchError = error;
+              failedWindows += 1;
+              return { candles: [] as StoredCandle[] };
+            }),
         ),
       );
       let anyReturned = false;
-      for (const rows of results) {
-        if (rows.length > 0) {
+      for (const result of results) {
+        if (result.candles.length > 0) {
           anyReturned = true;
-          for (const c of rows) {
+          for (const c of result.candles) {
             byOpenMs.set(c.openTimeMs, c);
           }
         }
       }
       if (!anyReturned) break;
+    }
+
+    // Keep usable history when only an older window fails, but don't turn a
+    // complete upstream outage/auth failure into an indistinguishable empty chart.
+    if (isFyers && byOpenMs.size === 0 && failedWindows > 0 && firstFetchError !== null) {
+      throw firstFetchError;
     }
 
     return Array.from(byOpenMs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
@@ -520,6 +531,7 @@ export class MarketFeedManager {
     source: string;
     candles: StoredCandle[];
     hasMoreBefore: boolean;
+    error?: string;
   }> {
     const instrumentId = this.normalizeInstrumentId(params.instrumentId, params.symbol);
     const symbol = this.extractSymbolFromInstrumentId(instrumentId, params.symbol);
@@ -537,9 +549,25 @@ export class MarketFeedManager {
     });
 
     const isExnessSeries = instrumentId.startsWith('EXNESS:');
+    const isFyersSeries = instrumentId.startsWith('FYERS:');
+    const standardNativeTfs = new Set(['1s', '1m', '5m', '15m', '30m', '1h', '4h', '1D', '1W', '1M']);
+    const isCustomIntradayTf =
+      !isFyersSeries &&
+      !standardNativeTfs.has(params.timeframe.trim()) &&
+      tfMs > 60_000 &&
+      tfMs < 86_400_000;
     const sanitizeExnessAligned = (candles: StoredCandle[]): { candles: StoredCandle[]; hadOffGrid: boolean } => {
-      if (!isExnessSeries || tfMs <= 0 || tfMs > 86_400_000 || candles.length === 0) {
+      if ((!isExnessSeries && !isCustomIntradayTf) || tfMs <= 0 || tfMs > 86_400_000 || candles.length === 0) {
         return { candles, hadOffGrid: false };
+      }
+      if (!isExnessSeries && isCustomIntradayTf) {
+        // For non-Exness custom intraday timeframes (e.g. 20m, 3h), strip any legacy off-grid 1m rows
+        // saved by older versions instead of merging them with real resampled bars.
+        const onGrid = candles.filter((c) => c.openTimeMs % tfMs === 0);
+        return {
+          candles: onGrid,
+          hadOffGrid: onGrid.length < candles.length,
+        };
       }
       let hadOffGrid = false;
       const merged = new Map<number, StoredCandle>();
@@ -626,9 +654,17 @@ export class MarketFeedManager {
       (local.candles.length === 0 || earliestLocalMs > effectiveTargetStartMs + tfMs * 4) &&
       local.candles.length < expectedTargetBars * 0.85;
     const isOlderPagination = typeof params.endTimeMs === 'number' && params.endTimeMs > 0;
+    const fyersAlreadyBackfilledRecently =
+      isFyersSeries &&
+      !isOlderPagination &&
+      existingWatermark !== undefined &&
+      Date.now() - existingWatermark.updatedAtMs < 300_000 &&
+      existingWatermark.maxLimit >= limit;
     const minLocalForPage = isOlderPagination
       ? Math.min(limit, Math.max(20, Math.floor(limit * 0.6)))
-      : Math.min(limit, 20);
+      : isFyersSeries && !fyersAlreadyBackfilledRecently
+        ? Math.min(limit, Math.max(20, Math.floor(limit * 0.6)))
+        : Math.min(limit, 20);
     const isInsufficient = local.candles.length < minLocalForPage || missingDeepHistory;
     const needsBackfill =
       params.autoBackfill !== false &&
@@ -636,6 +672,7 @@ export class MarketFeedManager {
 
     const adapter = this.findAdapter(instrumentId);
     let source: string = local.source;
+    let backfillError: string | undefined;
 
     if (needsBackfill && adapter) {
       const targetBarsNeeded = Math.max(limit, expectedTargetBars);
@@ -669,21 +706,29 @@ export class MarketFeedManager {
           this.inFlightCandleBackfills.set(coarseKey, inflight);
         }
       }
-      if (effectiveTargetStartMs > 0) {
-        if (this.backfilledRangeWatermark.size >= 256) {
-          const oldest = this.backfilledRangeWatermark.keys().next().value;
-          if (oldest !== undefined) this.backfilledRangeWatermark.delete(oldest);
-        }
-        this.backfilledRangeWatermark.set(watermarkKey, {
-          minRequestedStartMs: existingWatermark
-            ? Math.min(existingWatermark.minRequestedStartMs, effectiveTargetStartMs)
-            : effectiveTargetStartMs,
-          updatedAtMs: Date.now(),
-        });
-      }
+      const watermarkStartMs =
+        effectiveTargetStartMs > 0
+          ? effectiveTargetStartMs
+          : isFyersSeries && !isOlderPagination
+            ? Math.max(1, expectedSpanEnd - limit * tfMs)
+            : 0;
 
       try {
         const fetched = await inflight;
+        // Only record backfill watermark AFTER inflight succeeds so transient errors never lock out retries
+        if (watermarkStartMs > 0) {
+          if (this.backfilledRangeWatermark.size >= 256) {
+            const oldest = this.backfilledRangeWatermark.keys().next().value;
+            if (oldest !== undefined) this.backfilledRangeWatermark.delete(oldest);
+          }
+          this.backfilledRangeWatermark.set(watermarkKey, {
+            minRequestedStartMs: existingWatermark
+              ? Math.min(existingWatermark.minRequestedStartMs, watermarkStartMs)
+              : watermarkStartMs,
+            maxLimit: Math.max(existingWatermark?.maxLimit ?? 0, limit),
+            updatedAtMs: Date.now(),
+          });
+        }
         if (fetched.length > 0) {
           const isDailyPlusTf = tfMs >= 86_400_000;
           const retentionMs = (isDailyPlusTf ? 1825 : 30) * 86_400_000;
@@ -737,8 +782,9 @@ export class MarketFeedManager {
                   ? 'coindcx_rest'
                   : 'binance_rest';
         }
-      } catch {
-        // Offline or rate-limited: gracefully fall back to local 3-tier cache
+      } catch (err) {
+        // Offline or rate-limited: gracefully fall back to local 3-tier cache and surface error when empty
+        backfillError = err instanceof Error ? err.message : String(err);
       }
     }
 
@@ -759,6 +805,7 @@ export class MarketFeedManager {
       source,
       candles: local.candles,
       hasMoreBefore: isOlderPagination ? local.candles.length > 0 : true,
+      ...(backfillError && local.candles.length === 0 ? { error: backfillError } : {}),
     };
   }
 
@@ -1041,6 +1088,11 @@ export class MarketFeedManager {
       String(params.streamType ?? '').toUpperCase().includes('BOOK') ||
       String(params.streamType ?? '').toUpperCase().includes('DEPTH') ||
       String(params.reason ?? '').toLowerCase().includes('orderbook');
+    const wantsTrades =
+      provider !== 'FYERS' ||
+      String(params.streamType ?? '').toUpperCase().includes('TRADES') ||
+      String(params.streamType ?? '').toUpperCase().includes('FOOTPRINT') ||
+      String(params.reason ?? '').toLowerCase().includes('timesales');
 
     let entry = this.activeLeases.get(key);
     if (!entry) {
@@ -1051,7 +1103,9 @@ export class MarketFeedManager {
         timeframe,
         owners: new Set<string>(),
         bookOwners: new Set<string>(),
+        tradeOwners: new Set<string>(),
         includeOrderBook: wantsBook,
+        includeTrades: wantsTrades,
         lastPolledAtMs: 0,
         lastCandleOpenMs: 0,
         firstErrorAtMs: 0,
@@ -1067,7 +1121,11 @@ export class MarketFeedManager {
     if (wantsBook) {
       entry.bookOwners.add(ownerId);
     }
+    if (wantsTrades) {
+      entry.tradeOwners.add(ownerId);
+    }
     entry.includeOrderBook = entry.bookOwners.size > 0;
+    entry.includeTrades = entry.tradeOwners.size > 0;
 
     if (this.enableAutoPoll && adapter) {
       this.ensurePollerRunning();
@@ -1114,11 +1172,15 @@ export class MarketFeedManager {
       if (params.ownerId) {
         entry.owners.delete(params.ownerId);
         entry.bookOwners.delete(params.ownerId);
+        entry.tradeOwners.delete(params.ownerId);
         entry.includeOrderBook = entry.bookOwners.size > 0;
+        entry.includeTrades = entry.tradeOwners.size > 0;
       } else {
         entry.owners.clear();
         entry.bookOwners.clear();
+        entry.tradeOwners.clear();
         entry.includeOrderBook = false;
+        entry.includeTrades = false;
       }
       if (entry.owners.size === 0) {
         this.activeLeases.delete(key);
@@ -1141,7 +1203,9 @@ export class MarketFeedManager {
       if (params.timeframe && entry.timeframe !== params.timeframe) continue;
       entry.owners.delete(params.ownerId);
       entry.bookOwners.delete(params.ownerId);
+      entry.tradeOwners.delete(params.ownerId);
       entry.includeOrderBook = entry.bookOwners.size > 0;
+      entry.includeTrades = entry.tradeOwners.size > 0;
       if (entry.owners.size === 0) {
         this.activeLeases.delete(key);
       }
@@ -1308,7 +1372,7 @@ export class MarketFeedManager {
             ? Math.min(5_000, Math.max(12, Math.ceil(wallClockGapMs / Math.max(1_000, tfMs)) + entry.consecutiveErrors * 2 + 5))
             : 3;
 
-          const shouldPollTrades = !polledInstrumentsForTrades.has(entry.instrumentId);
+          const shouldPollTrades = entry.includeTrades && !polledInstrumentsForTrades.has(entry.instrumentId);
           if (shouldPollTrades) polledInstrumentsForTrades.add(entry.instrumentId);
 
           const shouldPollBook = entry.includeOrderBook && !polledInstrumentsForBook.has(entry.instrumentId);
@@ -1454,7 +1518,7 @@ export class MarketFeedManager {
                     instrumentId: entry.instrumentId,
                     symbol: last.symbol,
                     timeframe: entry.timeframe,
-                    candles,
+                    candles: candles.length > 500 ? candles.slice(-500) : candles,
                   });
                 }
                 this.liveBatcher?.pushCandleUpdate(last, {
@@ -1492,7 +1556,14 @@ export class MarketFeedManager {
               entry.lastError = err instanceof Error ? err.message : String(err);
 
               // Capped exponential backoff with jitter: 1s -> 2s -> 4s -> 8s (+ 0..400ms jitter)
-              const baseDelay = Math.min(8_000, 1_000 * 2 ** Math.min(entry.consecutiveErrors - 1, 3));
+              const isFyersRateLimit =
+                adapter.id === 'FYERS' &&
+                /(?:429|-360|rate limit|daily limit|limit reached|requests\/day|paused until)/i.test(
+                  entry.lastError ?? '',
+                );
+              const baseDelay = isFyersRateLimit
+                ? 60_000
+                : Math.min(8_000, 1_000 * 2 ** Math.min(entry.consecutiveErrors - 1, 3));
               const jitter = Math.floor(Math.random() * 400);
               entry.nextRetryAtMs = nowErrMs + baseDelay + jitter;
 

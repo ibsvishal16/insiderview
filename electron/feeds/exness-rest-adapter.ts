@@ -17,6 +17,7 @@
  */
 
 import type { StoredCandle, TimeSalesTick } from '../storage/types';
+import { parseCanonicalTimeframe, resampleStoredCandles } from './timeframe-utils';
 import type {
   CatalogInstrument,
   FeedCandleRequest,
@@ -119,8 +120,10 @@ const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 interface TimeframeFetchPlan {
-  dukascopyInterval: string;
+  dukascopyInterval: string | null;
   binanceInterval: string;
+  binanceSourceBucketMs?: number;
+  binanceNeedsResample?: boolean;
   maxLookbackMs: number;
   sourceBucketMs: number;
   targetBucketMs: number;
@@ -147,6 +150,61 @@ const TIMEFRAME_PLANS: Record<string, TimeframeFetchPlan> = {
   '1W': { dukascopyInterval: '1WEEK', binanceInterval: '1w', maxLookbackMs: 10 * 365 * 86_400_000, sourceBucketMs: 604_800_000, targetBucketMs: 604_800_000, needsResample: false },
   '1M': { dukascopyInterval: '1MONTH', binanceInterval: '1M', maxLookbackMs: 20 * 365 * 86_400_000, sourceBucketMs: 2_592_000_000, targetBucketMs: 2_592_000_000, needsResample: false },
 };
+
+function resolveExnessPlan(timeframe: string): TimeframeFetchPlan | null {
+  const tf = String(timeframe || '').trim();
+  const direct = TIMEFRAME_PLANS[tf];
+  if (direct) {
+    // Native Binance intervals in TIMEFRAME_PLANS don't need resampling on the crypto fast-path
+    return { ...direct, binanceSourceBucketMs: direct.targetBucketMs, binanceNeedsResample: false };
+  }
+  const norm = tf === '1d' ? '1D' : tf === '3d' ? '3D' : tf === '1w' ? '1W' : tf;
+  const parsed = parseCanonicalTimeframe(norm);
+  if (!parsed || parsed.unit === 'T') return null;
+  const { count, unit, durationMs } = parsed;
+
+  if (unit === 's') {
+    // Dukascopy has no sub-minute klines; Binance Spot crypto fast-path (BTCUSD/ETHUSD) supports 1s -> Ns
+    return {
+      dukascopyInterval: null,
+      binanceInterval: '1s',
+      binanceSourceBucketMs: 1_000,
+      binanceNeedsResample: count > 1,
+      maxLookbackMs: 86_400_000,
+      sourceBucketMs: 1_000,
+      targetBucketMs: durationMs,
+      needsResample: count > 1,
+    };
+  }
+  if (unit === 'm') {
+    if (count % 30 === 0) {
+      return { dukascopyInterval: '30MIN', binanceInterval: '30m', binanceSourceBucketMs: 1_800_000, binanceNeedsResample: count !== 30, maxLookbackMs: 365 * 86_400_000, sourceBucketMs: 1_800_000, targetBucketMs: durationMs, needsResample: count !== 30 };
+    }
+    if (count % 15 === 0) {
+      return { dukascopyInterval: '15MIN', binanceInterval: '15m', binanceSourceBucketMs: 900_000, binanceNeedsResample: count !== 15, maxLookbackMs: 180 * 86_400_000, sourceBucketMs: 900_000, targetBucketMs: durationMs, needsResample: count !== 15 };
+    }
+    if (count % 5 === 0) {
+      return { dukascopyInterval: '5MIN', binanceInterval: '5m', binanceSourceBucketMs: 300_000, binanceNeedsResample: count !== 5, maxLookbackMs: 60 * 86_400_000, sourceBucketMs: 300_000, targetBucketMs: durationMs, needsResample: count !== 5 };
+    }
+    return { dukascopyInterval: '1MIN', binanceInterval: '1m', binanceSourceBucketMs: 60_000, binanceNeedsResample: count !== 1, maxLookbackMs: 30 * 86_400_000, sourceBucketMs: 60_000, targetBucketMs: durationMs, needsResample: count !== 1 };
+  }
+  if (unit === 'h') {
+    if (count % 4 === 0) {
+      return { dukascopyInterval: '4HOUR', binanceInterval: '4h', binanceSourceBucketMs: 14_400_000, binanceNeedsResample: count !== 4, maxLookbackMs: 1000 * 86_400_000, sourceBucketMs: 14_400_000, targetBucketMs: durationMs, needsResample: count !== 4 };
+    }
+    return { dukascopyInterval: '1HOUR', binanceInterval: '1h', binanceSourceBucketMs: 3_600_000, binanceNeedsResample: count !== 1, maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: durationMs, needsResample: count !== 1 };
+  }
+  if (unit === 'D') {
+    return { dukascopyInterval: '1DAY', binanceInterval: '1d', binanceSourceBucketMs: 86_400_000, binanceNeedsResample: count !== 1, maxLookbackMs: 5 * 365 * 86_400_000, sourceBucketMs: 86_400_000, targetBucketMs: durationMs, needsResample: count !== 1 };
+  }
+  if (unit === 'W') {
+    return { dukascopyInterval: '1WEEK', binanceInterval: '1w', binanceSourceBucketMs: 604_800_000, binanceNeedsResample: count !== 1, maxLookbackMs: 10 * 365 * 86_400_000, sourceBucketMs: 604_800_000, targetBucketMs: durationMs, needsResample: count !== 1 };
+  }
+  if (unit === 'M') {
+    return { dukascopyInterval: '1MONTH', binanceInterval: '1M', binanceSourceBucketMs: 2_592_000_000, binanceNeedsResample: count !== 1, maxLookbackMs: 20 * 365 * 86_400_000, sourceBucketMs: 2_592_000_000, targetBucketMs: durationMs, needsResample: count !== 1 };
+  }
+  return null;
+}
 
 export interface ExnessTarget {
   instrumentId: string;
@@ -210,33 +268,7 @@ function resampleCandles(
   bucketMs: number,
   nowMs: number,
 ): StoredCandle[] {
-  if (candles.length === 0) return [];
-  const sorted = [...candles].sort((a, b) => a.openTimeMs - b.openTimeMs);
-  const buckets = new Map<number, StoredCandle>();
-
-  for (const c of sorted) {
-    const bucketOpen = Math.floor(c.openTimeMs / bucketMs) * bucketMs;
-    const existing = buckets.get(bucketOpen);
-    if (!existing) {
-      buckets.set(bucketOpen, {
-        ...c,
-        timeframe: targetTimeframe,
-        openTimeMs: bucketOpen,
-        isComplete: bucketOpen + bucketMs <= nowMs,
-        updatedAtMs: nowMs,
-      });
-    } else {
-      existing.high = Math.max(existing.high, c.high);
-      existing.low = Math.min(existing.low, c.low);
-      existing.close = c.close;
-      existing.volume += c.volume;
-      existing.tradeCount = (existing.tradeCount ?? 0) + (c.tradeCount ?? 0);
-      existing.isComplete = bucketOpen + bucketMs <= nowMs;
-      existing.updatedAtMs = nowMs;
-    }
-  }
-
-  return Array.from(buckets.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+  return resampleStoredCandles(candles, targetTimeframe, bucketMs, nowMs, 0);
 }
 
 interface CachedPollEntry {
@@ -499,7 +531,8 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
             : null;
       if (!rows || rows.length === 0) return null;
 
-      const plan = TIMEFRAME_PLANS[req.timeframe] ?? TIMEFRAME_PLANS['1m'];
+      const plan = resolveExnessPlan(req.timeframe);
+      const targetBucketMs = plan?.targetBucketMs ?? 60_000;
       const nowMs = Date.now();
       const parsed: StoredCandle[] = [];
       for (const item of rows) {
@@ -526,7 +559,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
           close,
           volume: Number.isFinite(volume) && volume >= 0 ? volume : 0,
           tradeCount: 0,
-          isComplete: openTimeMs + plan.targetBucketMs <= nowMs,
+          isComplete: openTimeMs + targetBucketMs <= nowMs,
           source: 'exness_rest_gateway',
           updatedAtMs: nowMs,
         });
@@ -550,10 +583,16 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     limit: number,
   ): Promise<StoredCandle[] | null> {
     if (!def.binanceSpotSymbol) return null;
+    const binanceNeedsResample = plan.binanceNeedsResample ?? false;
+    const binanceSourceMs = plan.binanceSourceBucketMs ?? plan.targetBucketMs;
+    const resampleFactor = binanceNeedsResample
+      ? Math.max(1, Math.ceil(plan.targetBucketMs / Math.max(1, binanceSourceMs)))
+      : 1;
+    const fetchLimit = Math.max(1, Math.min(1000, limit * resampleFactor + resampleFactor));
     const qs = new URLSearchParams({
       symbol: def.binanceSpotSymbol,
       interval: plan.binanceInterval,
-      limit: String(Math.max(1, Math.min(1000, limit))),
+      limit: String(fetchLimit),
     });
     if (req.startTimeMs && req.startTimeMs > 0) qs.set('startTime', String(Math.floor(req.startTimeMs)));
     if (req.endTimeMs && req.endTimeMs > 0) qs.set('endTime', String(Math.floor(req.endTimeMs)));
@@ -586,7 +625,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
           symbol: target.symbol,
           provider: target.provider,
           productType: target.productType,
-          timeframe: req.timeframe,
+          timeframe: binanceNeedsResample ? plan.binanceInterval : req.timeframe,
           openTimeMs,
           open: snap(open),
           high: snap(Math.max(open, high, low, close)),
@@ -594,21 +633,24 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
           close: snap(close),
           volume: Number.isFinite(volume) && volume >= 0 ? volume : 0,
           tradeCount: Number.isFinite(tradeCount) && tradeCount >= 0 ? Math.floor(tradeCount) : 0,
-          isComplete: Number.isFinite(closeTimeMs) ? closeTimeMs < nowMs : openTimeMs + plan.targetBucketMs <= nowMs,
+          isComplete: Number.isFinite(closeTimeMs) ? closeTimeMs < nowMs : openTimeMs + binanceSourceMs <= nowMs,
           source: 'binance_rest',
           updatedAtMs: nowMs,
         });
       }
 
       if (out.length === 0) return null;
-      const last = out[out.length - 1];
+      const finalBars = binanceNeedsResample
+        ? resampleCandles(out, req.timeframe, plan.targetBucketMs, nowMs).slice(-limit)
+        : out.slice(-limit);
+      const last = finalBars[finalBars.length - 1];
       this.lastQuotes.set(target.instrumentId, {
         price: last.close,
         bid: null,
         ask: null,
         updatedAtMs: nowMs,
       });
-      return out.slice(-limit);
+      return finalBars;
     } catch {
       return null;
     }
@@ -621,7 +663,10 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       throw new Error(`Exness script '${target.symbol}' is not in the configured 31-script allowlist.`);
     }
 
-    const plan = TIMEFRAME_PLANS[req.timeframe] ?? TIMEFRAME_PLANS['1m'];
+    const plan = resolveExnessPlan(req.timeframe);
+    if (!plan) {
+      return [];
+    }
     const limit = Math.max(1, Math.min(1000, Math.floor(req.limit ?? 500)));
     const isUnbounded = (!req.startTimeMs || req.startTimeMs <= 0) && (!req.endTimeMs || req.endTimeMs <= 0);
     const isLivePoll = isUnbounded && limit <= 10;
@@ -733,7 +778,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
           source: 'dukascopy_ecn',
           updatedAtMs: nowMs,
         });
-      } else {
+      } else if (!last.isComplete || plan.targetBucketMs <= 86_400_000) {
         last.close = mid;
         last.high = Math.max(last.high, mid);
         last.low = Math.min(last.low, mid);
@@ -792,6 +837,9 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     }
 
     // 3. Dukascopy Bank Swiss ECN institutional OHLCV feed (zero Yahoo Finance, real ECN volume)
+    if (!plan.dukascopyInterval) {
+      return [];
+    }
     const endMs = req.endTimeMs && req.endTimeMs > 0 ? Math.min(req.endTimeMs, nowMs) : nowMs;
     const resampleFactor = plan.needsResample
       ? Math.max(1, Math.ceil(plan.targetBucketMs / Math.max(1, plan.sourceBucketMs)))

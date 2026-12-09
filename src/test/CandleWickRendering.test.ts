@@ -181,7 +181,7 @@ describe('Candle Wick Rendering & Adaptive Width Patch', () => {
       chartType: 'candlestick',
       settings: { ...DEFAULT_CHART_SETTINGS, colorBarsBasedOnPreviousClose: true },
     });
-    expect(candleSeries.candleData[0].wickColor).toBe('#F6465D');
+    expect(candleSeries.candleData[0].wickColor).toBe('#F23645');
 
     const fpSeries = buildChartSeriesForType({
       candles,

@@ -143,6 +143,50 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       if (state.chartTabs.length === 0) {
         state.addChartTab();
       }
+      // Safe-mode crash recovery: if Electron reloaded with ?safeMode=1 after a renderer crash/OOM,
+      // automatically switch derived/custom chart state back to a guaranteed-safe Candlestick 1h view
+      // and clear potentially corrupted Renko ATR locks so the app can never get stuck in a crash loop.
+      try {
+        const searchParams =
+          typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+        if (searchParams?.get('safeMode') === '1') {
+          const cur = useAppStore.getState();
+          if (cur.activeChartType !== 'candlestick') {
+            cur.setActiveChartType('candlestick');
+          }
+          if (cur.multiChartLayout !== '1x') {
+            cur.setMultiChartLayout('1x');
+          }
+          const standardSafeTfs = new Set(['1m', '5m', '15m', '30m', '1h', '4h', '1D', '1W', '1M']);
+          if (!standardSafeTfs.has(cur.activeTimeframe)) {
+            cur.setActiveTimeframe('1h');
+          }
+          const hasRenkoLocks =
+            (cur.chartSettings.renkoLockedAtrBoxes &&
+              Object.keys(cur.chartSettings.renkoLockedAtrBoxes).length > 0) ||
+            (cur.chartSettings.renkoLockedAnchors &&
+              Object.keys(cur.chartSettings.renkoLockedAnchors).length > 0);
+          if (hasRenkoLocks) {
+            cur.updateChartSettings({
+              renkoLockedAtrBoxes: {},
+              renkoLockedAnchors: {},
+            });
+          }
+          // Strip safeMode=1 from URL so a later manual F5 reload does not re-reset user chart state
+          if (typeof window !== 'undefined' && typeof window.history?.replaceState === 'function') {
+            searchParams.delete('safeMode');
+            const remaining = searchParams.toString();
+            const cleanUrl = `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash || ''}`;
+            window.history.replaceState(null, '', cleanUrl);
+          }
+          void backendClient.flushAllWorkspaceState().catch(() => {});
+          console.warn(
+            '[StartupSplash] Safe-Mode crash recovery active: reset active chart to Candlestick / standard timeframe.',
+          );
+        }
+      } catch {
+        // Non-fatal
+      }
       safeUpdate(75, 'Restoring watchlists & scanner...');
 
       // -------------------------------------------------------------

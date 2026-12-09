@@ -1062,7 +1062,7 @@ export class OrderflowEngine {
       typeof effectiveStartMs === 'number' && effectiveStartMs > 0
         ? Math.ceil((effectiveEndMs - effectiveStartMs) / tfMs) + 2
         : 50;
-    const limit = Math.max(1, Math.min(50_000, Math.floor(params.limit ?? spanBasedLimit)));
+    const limit = Math.max(1, Math.min(3_000, Math.floor(params.limit ?? spanBasedLimit)));
 
     // Query captured ticks, stored parent candles, and (for Exness) 1s bars concurrently.
     // Defer 1m/5m DuckDB scans until needed by candle-backed fallback to avoid wasted queries on tick-backed footprints.

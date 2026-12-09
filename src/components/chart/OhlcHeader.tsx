@@ -99,11 +99,10 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
   const storeStreamChannel = useAppStore((s) => s.streamChannel);
   const storeSettings = useAppStore((s) => s.chartSettings);
   const storeSelectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
-  const currentInstrument = useAppStore(
-    React.useCallback(
-      (s) => s.instruments.find((i) => i.id === s.selectedInstrumentId) ?? null,
-      []
-    )
+  const storeInstruments = useAppStore((s) => s.instruments);
+  const currentInstrument = useMemo(
+    () => storeInstruments.find((i) => i.id === storeSelectedInstrumentId) ?? null,
+    [storeInstruments, storeSelectedInstrumentId],
   );
   const storeIsCandleVisible = useAppStore((s) => s.isCandleVisible);
   const storeToggleCandleVisibility = useAppStore((s) => s.toggleCandleVisibility);
@@ -124,8 +123,12 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     chartType === 'volume-bars' ||
     chartType === 'delta-bars';
 
+  // Skip full derived pipeline rebuild when user is hovering crosshair on non-Renko derived charts
+  // (crosshair readout is already supplied directly by the chart controller).
+  const needsDerivedSummary = isDerivedMode && (!crosshairData || chartType === 'renko');
+
   const derivedSummary = useMemo(() => {
-    if (!isDerivedMode) {
+    if (!needsDerivedSummary) {
       return null;
     }
     let effective = candles;
@@ -147,7 +150,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
       settings,
       pipSize,
     });
-  }, [isDerivedMode, candles, latestLiveCandle, chartType, settings, pipSize]);
+  }, [needsDerivedSummary, candles, latestLiveCandle, chartType, settings, pipSize]);
 
   const activeReadout = useMemo<CrosshairLegendData | null>(() => {
     if (crosshairData) {
@@ -163,6 +166,12 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     }
     if (!derivedSummary || derivedSummary.legendsByTimeSec.size === 0) {
       return null;
+    }
+    // O(1) last-bar lookup instead of iterating the entire legend Map
+    if (derivedSummary.candleData.length > 0) {
+      const lastSec = Number(derivedSummary.candleData[derivedSummary.candleData.length - 1].time);
+      const direct = derivedSummary.legendsByTimeSec.get(lastSec);
+      if (direct) return direct;
     }
     let last: CrosshairLegendData | null = null;
     for (const val of derivedSummary.legendsByTimeSec.values()) {

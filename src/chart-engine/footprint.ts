@@ -23,6 +23,7 @@ import type {
   UnfinishedBusinessLevel,
 } from '../types/market';
 import { calculateWilderAtr } from './renko';
+import { isSameTimeframe } from '../utils/timeframe';
 
 export const FOOTPRINT_RENDERING_ENABLED = true;
 
@@ -78,6 +79,8 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   cellOpacity: 0.85,
   showUnclassifiedBadge: true,
   showCellColor: true,
+  showValueArea: true,
+  showClusterBorder: true,
   buyCellColor: '#089981',
   sellCellColor: '#F23645',
   showBarHeaderStats: true,
@@ -257,6 +260,14 @@ export function sanitizeFootprintSettings(
       typeof raw.showCellColor === 'boolean'
         ? raw.showCellColor
         : fallback.showCellColor ?? true,
+    showValueArea:
+      typeof raw.showValueArea === 'boolean'
+        ? raw.showValueArea
+        : fallback.showValueArea ?? true,
+    showClusterBorder:
+      typeof raw.showClusterBorder === 'boolean'
+        ? raw.showClusterBorder
+        : fallback.showClusterBorder ?? true,
     buyCellColor: sanitizeHexColor(raw.buyCellColor, fallback.buyCellColor ?? '#089981'),
     sellCellColor: sanitizeHexColor(raw.sellCellColor, fallback.sellCellColor ?? '#F23645'),
     showBarHeaderStats:
@@ -1188,7 +1199,7 @@ export function mergeLiveFootprintUpdate(
   ) {
     return false;
   }
-  if (options?.expectedTimeframe && event.timeframe !== options.expectedTimeframe) {
+  if (options?.expectedTimeframe && !isSameTimeframe(event.timeframe, options.expectedTimeframe)) {
     return false;
   }
   const incoming = event.candle;

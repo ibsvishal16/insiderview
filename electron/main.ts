@@ -1,4 +1,4 @@
-import { app, BrowserWindow, powerMonitor, screen } from 'electron';
+import { app, BrowserWindow, dialog, powerMonitor, screen } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { BackendSupervisor } from './backend-supervisor';
@@ -246,28 +246,131 @@ if (!gotTheLock) {
       void orchestrator?.requestShutdown({ reason: 'WINDOW_CLOSE' });
     });
 
-    let rendererCrashTimestamps: number[] = [];
+    const crashStatePath = path.join(userDataPath, 'renderer-crash-state.json');
+    const CRASH_WINDOW_MS = 180_000; // 3-minute sliding window catches 10-15s OOM freeze-crash cycles
+    const readCrashTimestamps = (): number[] => {
+      try {
+        if (!fs.existsSync(crashStatePath)) return [];
+        const raw = JSON.parse(fs.readFileSync(crashStatePath, 'utf-8')) as { timestamps?: unknown };
+        if (!Array.isArray(raw?.timestamps)) return [];
+        const now = Date.now();
+        return raw.timestamps.filter(
+          (ts): ts is number => typeof ts === 'number' && Number.isFinite(ts) && now - ts < CRASH_WINDOW_MS,
+        );
+      } catch {
+        return [];
+      }
+    };
+    const writeCrashTimestamps = (timestamps: number[]): void => {
+      try {
+        if (timestamps.length === 0) {
+          if (fs.existsSync(crashStatePath)) fs.unlinkSync(crashStatePath);
+        } else {
+          fs.writeFileSync(crashStatePath, JSON.stringify({ timestamps }), 'utf-8');
+        }
+      } catch {
+        // Non-fatal
+      }
+    };
+
+    const loadRendererWindow = async (safeMode: boolean): Promise<void> => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      const params = new URLSearchParams(urlQueryString);
+      if (safeMode) {
+        params.set('safeMode', '1');
+      }
+      const searchStr = params.toString();
+      if (isDev) {
+        const targetUrl = searchStr ? `http://127.0.0.1:5173/?${searchStr}` : 'http://127.0.0.1:5173';
+        await mainWindow.loadURL(targetUrl);
+      } else {
+        const indexHtml = path.join(projectRoot, 'dist', 'index.html');
+        if (fs.existsSync(indexHtml)) {
+          await mainWindow.loadFile(indexHtml, searchStr ? { search: searchStr } : undefined);
+        }
+      }
+    };
+
+    let healthyRenderTimer: ReturnType<typeof setTimeout> | null = null;
+    let isRecoveryDialogOpen = false;
+    mainWindow.webContents.on('did-finish-load', () => {
+      if (healthyRenderTimer) clearTimeout(healthyRenderTimer);
+      healthyRenderTimer = setTimeout(() => {
+        healthyRenderTimer = null;
+        writeCrashTimestamps([]);
+      }, 30_000);
+      if (typeof (healthyRenderTimer as { unref?: () => void }).unref === 'function') {
+        (healthyRenderTimer as { unref: () => void }).unref();
+      }
+    });
+
     mainWindow.webContents.on('render-process-gone', (_event, details) => {
+      if (healthyRenderTimer) {
+        clearTimeout(healthyRenderTimer);
+        healthyRenderTimer = null;
+      }
       logDesktopEvent('renderer_crash', `Renderer process gone: ${details.reason}`, 'ERROR', {
         reason: details.reason,
         exitCode: details.exitCode,
       });
       void supervisor?.releaseAllRendererLeases().catch(() => {});
-      if (orchestrator?.isShuttingDown()) {
+      if (orchestrator?.isShuttingDown() || isQuitting) {
         return;
       }
       const now = Date.now();
-      rendererCrashTimestamps = rendererCrashTimestamps.filter((ts) => now - ts < 30_000);
-      rendererCrashTimestamps.push(now);
-      if (rendererCrashTimestamps.length > 3) {
-        logDesktopEvent('renderer_reload_suppressed', 'Suppressed repeated renderer crash reload loop', 'ERROR');
+      const recentCrashes = readCrashTimestamps();
+      recentCrashes.push(now);
+      writeCrashTimestamps(recentCrashes);
+
+      if (recentCrashes.length >= 2) {
+        logDesktopEvent(
+          'renderer_reload_suppressed',
+          `Detected repeated renderer crash loop (${recentCrashes.length} crashes in 3m; reason=${details.reason}) — showing recovery prompt`,
+          'ERROR',
+        );
+        if (mainWindow && !mainWindow.isDestroyed() && !isQuitting && !isAuditOrSmokeRun && !isRecoveryDialogOpen) {
+          isRecoveryDialogOpen = true;
+          void dialog
+            .showMessageBox(mainWindow, {
+              type: 'error',
+              title: 'Insiderview Desktop — Safe Mode Recovery',
+              message: 'The chart workspace froze or ran out of memory repeatedly.',
+              detail: `Crash reason: ${details.reason} (code ${details.exitCode}).\n\nStarting in Safe Mode resets the active chart back to Candlestick (1h) without deleting your account, watchlists, or saved drawings.`,
+              buttons: ['Restart in Safe Mode (Recommended)', 'Quit App'],
+              defaultId: 0,
+              cancelId: 1,
+            })
+            .then(({ response }) => {
+              isRecoveryDialogOpen = false;
+              writeCrashTimestamps([]);
+              if (response === 0 && mainWindow && !mainWindow.isDestroyed() && !isQuitting) {
+                void loadRendererWindow(true).catch(() => {});
+              } else {
+                isQuitting = true;
+                void orchestrator?.requestShutdown({ reason: 'RENDERER_CRASH' });
+              }
+            })
+            .catch(() => {
+              isRecoveryDialogOpen = false;
+              writeCrashTimestamps([]);
+            });
+        }
         return;
       }
+
       if (mainWindow && !mainWindow.isDestroyed() && !isQuitting) {
-        logDesktopEvent('renderer_auto_reload', 'Reloading main window after crash', 'WARN');
+        logDesktopEvent(
+          'renderer_auto_reload',
+          'Reloading main window in Safe Mode after renderer crash',
+          'WARN',
+        );
         setTimeout(() => {
           if (mainWindow && !mainWindow.isDestroyed() && !isQuitting) {
-            mainWindow.reload();
+            void loadRendererWindow(true).catch(() => {
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.reload();
+              }
+            });
           }
         }, 400);
       }
@@ -299,18 +402,20 @@ if (!gotTheLock) {
       });
     }
 
+    const priorRecentCrashes = isAuditOrSmokeRun ? [] : readCrashTimestamps();
+    if (priorRecentCrashes.length > 0) {
+      logDesktopEvent(
+        'startup_safe_mode_engaged',
+        `Detected ${priorRecentCrashes.length} recent renderer crash(es) before launch — starting in Safe Mode`,
+        'WARN',
+      );
+    }
     if (isDev) {
-      const targetUrl = urlQueryString
-        ? `http://127.0.0.1:5173/?${urlQueryString}`
-        : 'http://127.0.0.1:5173';
-      await mainWindow.loadURL(targetUrl);
+      await loadRendererWindow(priorRecentCrashes.length > 0);
     } else {
       const indexHtml = path.join(projectRoot, 'dist', 'index.html');
       if (fs.existsSync(indexHtml)) {
-        await mainWindow.loadFile(
-          indexHtml,
-          urlQueryString ? { search: urlQueryString } : undefined,
-        );
+        await loadRendererWindow(priorRecentCrashes.length > 0);
       } else {
         logDesktopEvent('frontend_bundle_missing', `dist/index.html not found at ${indexHtml}`, 'ERROR');
       }
@@ -3611,6 +3716,7 @@ if (!gotTheLock) {
   });
 
   app.on('before-quit', (event) => {
+    isQuitting = true;
     if (orchestrator?.isAppQuitAllowed()) {
       return;
     }

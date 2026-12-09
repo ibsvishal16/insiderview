@@ -258,6 +258,7 @@ const insiderviewBridge = Object.freeze({
       market?: string;
       thresholdPct?: number;
       wallFilter?: string;
+      forceRefresh?: boolean;
     }) => ipcRenderer.invoke('scanner:option-walls', params),
     fiiDii: (params?: {
       days?: number;

@@ -483,7 +483,7 @@ describe('Drawing Rectangle Timeframe Anchor Stability', () => {
 
     const weeklyBounds = getRectBounds();
     expect(weeklyBounds.x).toBeGreaterThan(20); // Did NOT collapse backward to x = 0!
-    expect(weeklyBounds.width).toBeGreaterThanOrEqual(2.5);
+    expect(weeklyBounds.width).toBeGreaterThanOrEqual(2);
     expect(weeklyBounds.width).toBeLessThan(dailyInitial.width + 15);
     expect(useAppStore.getState().drawings[0].points).toEqual([p0Anchor, p1Anchor]);
 

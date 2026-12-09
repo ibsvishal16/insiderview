@@ -11,6 +11,7 @@ import type { CandlestickChartController } from '../../chart-engine/CandlestickC
 import { hexToRgba } from '../../chart-engine/chart-settings';
 import { useAppStore } from '../../store/useAppStore';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
+import { isSameTimeframe } from '../../utils/timeframe';
 import {
   computeCandleOrderFlowMetrics,
   decimalsOfStep,
@@ -660,7 +661,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         isReplayActive && typeof replayMaxTimestampMs === 'number' && Number.isFinite(replayMaxTimestampMs)
           ? replayMaxTimestampMs
           : null;
-      const activeTfNorm = timeframe ? timeframe.toLowerCase() : '';
+      const activeTfTrimmed = timeframe ? timeframe.trim() : '';
 
       const visLogicalRange =
         typeof ctrl.getVisibleLogicalRange === 'function' ? ctrl.getVisibleLogicalRange() : null;
@@ -676,6 +677,24 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         ? Math.min(validCandles.length - 1, Math.ceil(visLogicalRange!.to) + 2)
         : validCandles.length - 1;
 
+      // Fast-path when zoomed out (barSpacing < 16px): skip all footprint map iteration/sorting
+      // and render clean, crisp OHLC candlesticks directly until the user zooms in.
+      if (barSpacing < 16) {
+        for (let idx = visStartIdx; idx <= visEndIdx; idx++) {
+          const c = validCandles[idx];
+          if (replayCutoffMs !== null && c.openTimeMs > replayCutoffMs) continue;
+          const timeSec = Math.floor(c.openTimeMs / 1000);
+          const cx = ctrl.timeToCoordinate(timeSec);
+          if (cx === null || cx + barSpacing < 0 || cx - barSpacing > w) {
+            continue;
+          }
+          const candleW = Math.max(2, Math.min(10, Math.round(barSpacing * 0.65)));
+          const candleLeft = cx - candleW * 0.5;
+          drawCandleOhlcSpine(ctx, mapPriceToY, c, candleLeft, candleW, dpr, candlePalette);
+        }
+        return;
+      }
+
       if (useVisibleSlice && ohlcByOpenMs.size > 0) {
         const seenFpOpenMs = new Set<number>();
         for (let idx = visStartIdx; idx <= visEndIdx; idx++) {
@@ -683,7 +702,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
           if (replayCutoffMs !== null && c.openTimeMs > replayCutoffMs) continue;
           const fp = fpMap.get(c.openTimeMs);
           if (!fp || seenFpOpenMs.has(fp.candleOpenMs)) continue;
-          if (activeTfNorm && fp.timeframe && fp.timeframe.toLowerCase() !== activeTfNorm) continue;
+          if (activeTfTrimmed && fp.timeframe && !isSameTimeframe(fp.timeframe, activeTfTrimmed)) continue;
           const timeSec = Math.floor(fp.candleOpenMs / 1000);
           const cx = ctrl.timeToCoordinate(timeSec);
           if (cx === null || cx + colWidth * 0.5 < 0 || cx - colWidth * 0.5 > w) continue;
@@ -698,7 +717,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         for (const fp of fpMap.values()) {
           if (replayCutoffMs !== null && fp.candleOpenMs > replayCutoffMs) continue;
           // Never paint stale sub-timeframe candles (e.g. 1m buckets) onto a higher-timeframe chart (e.g. 1h)
-          if (activeTfNorm && fp.timeframe && fp.timeframe.toLowerCase() !== activeTfNorm) {
+          if (activeTfTrimmed && fp.timeframe && !isSameTimeframe(fp.timeframe, activeTfTrimmed)) {
             continue;
           }
           const timeSec = Math.floor(fp.candleOpenMs / 1000);
@@ -999,7 +1018,12 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         // Compute 70% Value Area bounds (VAH / VAL) around POC for Allrounder blue left VA rail
         let vaTopPrice: number | null = null;
         let vaBottomPrice: number | null = null;
-        if (metrics.levels.length >= 2 && metrics.pocPriceLevel !== null && metrics.totalVolume > 0) {
+        if (
+          settings.showValueArea !== false &&
+          metrics.levels.length >= 2 &&
+          metrics.pocPriceLevel !== null &&
+          metrics.totalVolume > 0
+        ) {
           const pocIdx = metrics.levels.findIndex((l) => l.isPoc);
           if (pocIdx >= 0) {
             let loIdx = pocIdx;
@@ -1071,27 +1095,29 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
           const boxX = Math.round(colLeft + 1);
           const boxW = Math.max(10, Math.round(colWidth - 2));
           const boxH = Math.max(12, boxBotY - boxTopY);
-          fillRoundRect(
-            ctx,
-            boxX + 0.5,
-            boxTopY + 0.5,
-            boxW - 1,
-            boxH - 1,
-            3,
-            isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(13, 18, 30, 0.78)',
-          );
-          strokeRoundRect(
-            ctx,
-            boxX + 0.5,
-            boxTopY + 0.5,
-            boxW - 1,
-            boxH - 1,
-            3,
-            isLight ? 'rgba(203, 213, 225, 0.95)' : 'rgba(51, 65, 85, 0.65)',
-            1,
-          );
+          if (settings.showClusterBorder !== false) {
+            fillRoundRect(
+              ctx,
+              boxX + 0.5,
+              boxTopY + 0.5,
+              boxW - 1,
+              boxH - 1,
+              3,
+              isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(13, 18, 30, 0.78)',
+            );
+            strokeRoundRect(
+              ctx,
+              boxX + 0.5,
+              boxTopY + 0.5,
+              boxW - 1,
+              boxH - 1,
+              3,
+              isLight ? 'rgba(203, 213, 225, 0.95)' : 'rgba(51, 65, 85, 0.65)',
+              1,
+            );
+          }
 
-          if (vaTopPrice !== null && vaBottomPrice !== null) {
+          if (settings.showValueArea !== false && vaTopPrice !== null && vaBottomPrice !== null) {
             const yVaTop = mapPriceToY(vaTopPrice);
             const yVaBot = mapPriceToY(vaBottomPrice);
             if (yVaTop !== null && yVaBot !== null) {
@@ -1195,7 +1221,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                     innerW,
                     drawH,
                     cellRad,
-                    isLight ? 'rgba(37, 99, 235, 0.16)' : 'rgba(96, 165, 250, 0.22)',
+                    isLight
+                      ? `rgba(37, 99, 235, ${(0.16 * settings.cellOpacity).toFixed(3)})`
+                      : `rgba(96, 165, 250, ${(0.22 * settings.cellOpacity).toFixed(3)})`,
                   );
                 }
               }
@@ -1225,24 +1253,25 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                 drawW,
                 drawH,
                 cellRad,
-                hexToRgba(imbColor, isLight ? 0.18 : 0.26),
+                hexToRgba(imbColor, (isLight ? 0.22 : 0.34) * settings.cellOpacity),
               );
               if (drawH >= 4) {
                 if (bidImb) {
-                  ctx.fillStyle = bidImbColor;
+                  ctx.fillStyle = hexToRgba(bidImbColor, settings.cellOpacity);
                   ctx.fillRect(cellStartX, drawTop, 3, drawH);
                 }
                 if (askImb) {
-                  ctx.fillStyle = askImbColor;
+                  ctx.fillStyle = hexToRgba(askImbColor, settings.cellOpacity);
                   ctx.fillRect(cellStartX + drawW - 3, drawTop, 3, drawH);
                 }
               }
             }
 
-            if (showNumericLabels && rawH >= Math.max(7.5, settings.fontSize)) {
+            if (showNumericLabels && rawH >= Math.max(7, settings.fontSize * 0.72)) {
               const centerY = drawTop + drawH * 0.5;
               const isBold = isPocRow || bidImb || askImb;
-              const cellFontPx = Math.min(settings.fontSize, rawH >= 11 ? 9 : rawH >= 9 ? 8.2 : 7.4);
+              const cellFontPx = Math.max(6.5, Math.min(settings.fontSize, rawH - 1.5));
+              ctx.globalAlpha = Math.max(0.2, Math.min(1, settings.cellOpacity));
               ctx.font = `${bidImb || askImb ? 700 : isBold ? 600 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
               ctx.textAlign = 'center';
               const cellText = isDeltaMode
@@ -1266,6 +1295,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                       ? '#ffffff'
                       : '#f1f5f9';
               ctx.fillText(cellText, Math.round(cellStartX + cellW * 0.5), centerY, cellW - 4);
+              ctx.globalAlpha = 1;
             }
           }
 
@@ -1421,10 +1451,10 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                   sideW,
                   drawH,
                   cellRad,
-                  hexToRgba(bidImbColor, isLight ? 0.16 : 0.24),
+                  hexToRgba(bidImbColor, (isLight ? 0.22 : 0.34) * settings.cellOpacity),
                 );
                 if (drawH >= 4) {
-                  ctx.fillStyle = bidImbColor;
+                  ctx.fillStyle = hexToRgba(bidImbColor, settings.cellOpacity);
                   ctx.fillRect(bidTrackX - 1, drawTop, 3, drawH);
                 }
               }
@@ -1436,19 +1466,20 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                   sideW,
                   drawH,
                   cellRad,
-                  hexToRgba(askImbColor, isLight ? 0.16 : 0.24),
+                  hexToRgba(askImbColor, (isLight ? 0.22 : 0.34) * settings.cellOpacity),
                 );
                 if (drawH >= 4) {
-                  ctx.fillStyle = askImbColor;
+                  ctx.fillStyle = hexToRgba(askImbColor, settings.cellOpacity);
                   ctx.fillRect(askTrackLeft + sideW - 2, drawTop, 3, drawH);
                 }
               }
             }
 
             // Centered Allrounder-style Bid & Ask numeric labels
-            if (showNumericLabels && rawH >= Math.max(7.5, settings.fontSize)) {
+            if (showNumericLabels && rawH >= Math.max(7, settings.fontSize * 0.72)) {
               const centerY = drawTop + drawH * 0.5;
-              const cellFontPx = Math.min(settings.fontSize, rawH >= 11 ? 8.8 : rawH >= 9 ? 8.0 : 7.2);
+              const cellFontPx = Math.max(6.5, Math.min(settings.fontSize, rawH - 1.5));
+              ctx.globalAlpha = Math.max(0.2, Math.min(1, settings.cellOpacity));
               ctx.textAlign = 'center';
               if (lv.bidVolume > 0) {
                 ctx.font = `${bidImb ? 700 : isPocRow ? 600 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
@@ -1482,6 +1513,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                   sideW - 3,
                 );
               }
+              ctx.globalAlpha = 1;
             }
           }
 
@@ -1582,18 +1614,26 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               ? Math.round(yBarHigh - 3)
               : null;
 
+        const metricValPx = Math.max(8, Math.min(16, settings.barStatsFontSize ?? 10));
+        const metricLblPx = Math.max(7, Math.round((metricValPx - 1.5) * 10) / 10);
+        const headerLblOffset = Math.round(metricValPx + 5);
+        const showDeltaCol = settings.showBarDelta !== false || settings.showDelta;
+        const showCumCol = settings.showBarCvd !== false && colWidth >= 56;
+        const cumYOffset =
+          showDeltaCol && showCumCol && isRightSideProfile
+            ? -(headerLblOffset + Math.round(metricLblPx) + 6)
+            : 0;
+        const requiredHeaderTop = headerLblOffset + Math.ceil(metricLblPx) + Math.abs(cumYOffset) + 4;
+
         if (
           (showBarHeader || showFooterDelta) &&
           colWidth >= 40 &&
           headerAnchorTopY !== null &&
-          headerAnchorTopY >= 36
+          headerAnchorTopY >= requiredHeaderTop
         ) {
-          const showDeltaCol = settings.showBarDelta !== false || settings.showDelta;
-          const showCumCol = settings.showBarCvd !== false && colWidth >= 56;
           const bothCols = showDeltaCol && showCumCol && !isRightSideProfile;
           const deltaX = bothCols ? Math.round(centerX - colWidth * 0.25) : Math.round(centerX);
           const cumX = bothCols ? Math.round(centerX + colWidth * 0.25) : Math.round(centerX);
-          const cumYOffset = showDeltaCol && showCumCol && isRightSideProfile ? -20 : 0;
           const mutedLbl = isLight ? '#64748b' : '#94a3b8';
           const bullTxt = isLight ? '#059669' : '#10b981';
           const bearTxt = isLight ? '#dc2626' : '#f43f5e';
@@ -1603,10 +1643,10 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
           ctx.textAlign = 'center';
           ctx.textBaseline = 'alphabetic';
           if (showDeltaCol) {
-            ctx.font = `400 7.5px ${FP_FONT_FAMILY}`;
+            ctx.font = `400 ${metricLblPx}px ${FP_FONT_FAMILY}`;
             ctx.fillStyle = mutedLbl;
-            ctx.fillText('Delta', deltaX, headerBaseY - 13);
-            ctx.font = `500 8.5px ${FP_FONT_FAMILY}`;
+            ctx.fillText('Delta', deltaX, headerBaseY - headerLblOffset);
+            ctx.font = `500 ${metricValPx}px ${FP_FONT_FAMILY}`;
             ctx.fillStyle = candleDelta >= 0 ? bullTxt : bearTxt;
             ctx.fillText(
               `${candleDelta >= 0 ? '+' : ''}${formatFootprintVolume(candleDelta)}`,
@@ -1616,10 +1656,10 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
             );
           }
           if (showCumCol) {
-            ctx.font = `400 7.5px ${FP_FONT_FAMILY}`;
+            ctx.font = `400 ${metricLblPx}px ${FP_FONT_FAMILY}`;
             ctx.fillStyle = mutedLbl;
-            ctx.fillText('Cum Δ', cumX, headerBaseY - 13 + cumYOffset);
-            ctx.font = `500 8.5px ${FP_FONT_FAMILY}`;
+            ctx.fillText('Cum Δ', cumX, headerBaseY - headerLblOffset + cumYOffset);
+            ctx.font = `500 ${metricValPx}px ${FP_FONT_FAMILY}`;
             ctx.fillStyle = cumDelta >= 0 ? bullTxt : bearTxt;
             ctx.fillText(
               `${cumDelta >= 0 ? '+' : ''}${formatFootprintVolume(cumDelta)}`,
@@ -1662,9 +1702,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                 color: mutedLbl,
               });
             }
-            const statFontSize = Math.min(settings.barStatsFontSize ?? 9, 9.5);
-            const lineH = statFontSize + 2.5;
-            const extraTopY = Math.max(28, headerBaseY - 24 - extraLines.length * lineH);
+            const statFontSize = Math.max(8, Math.min(16, settings.barStatsFontSize ?? 10));
+            const lineH = statFontSize + 3;
+            const extraTopY = Math.max(28, headerBaseY - (headerLblOffset + metricLblPx + Math.abs(cumYOffset) + 4) - extraLines.length * lineH);
             ctx.font = `500 ${statFontSize}px ${FP_FONT_FAMILY}`;
             ctx.textBaseline = 'top';
             extraLines.forEach((ln, idx) => {
@@ -1684,12 +1724,16 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               ? Math.round(yBarLow + 3)
               : null;
 
+        const footerValPx = Math.max(8, Math.min(16, settings.barStatsFontSize ?? 10));
+        const footerLblPx = Math.max(7, Math.round((footerValPx - 1.5) * 10) / 10);
+        const requiredFooterH = Math.round(footerLblPx + 3) + Math.round(footerValPx + 2) + 4;
+
         if (
           settings.showBarTotalVolume !== false &&
           showFooterDelta &&
           colWidth >= 42 &&
           footerAnchorBotY !== null &&
-          footerAnchorBotY + 22 < h
+          footerAnchorBotY + requiredFooterH < h
         ) {
           const mutedLbl = isLight ? '#64748b' : '#94a3b8';
           const bullTxt = isLight ? '#059669' : '#10b981';
@@ -1698,29 +1742,32 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
           ctx.textAlign = 'center';
           ctx.textBaseline = 'alphabetic';
 
+          const footerLblY = footerAnchorBotY + Math.round(footerLblPx + 3);
+          const footerValY = footerLblY + Math.round(footerValPx + 2);
+
           if (styleMode === 'volume' && !innerCandle) {
-            ctx.font = `400 7.5px ${FP_FONT_FAMILY}`;
+            ctx.font = `400 ${footerLblPx}px ${FP_FONT_FAMILY}`;
             ctx.fillStyle = mutedLbl;
-            ctx.fillText('Total Vol', centerX, footerAnchorBotY + 10);
-            ctx.font = `500 8.5px ${FP_FONT_FAMILY}`;
+            ctx.fillText('Total Vol', centerX, footerLblY);
+            ctx.font = `500 ${footerValPx}px ${FP_FONT_FAMILY}`;
             ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
-            ctx.fillText(formatFootprintVolume(totalVol), centerX, footerAnchorBotY + 19, Math.max(20, colWidth - 4));
+            ctx.fillText(formatFootprintVolume(totalVol), centerX, footerValY, Math.max(20, colWidth - 4));
           } else {
             const sellX = Math.round(centerX - colWidth * 0.25);
             const buyX = Math.round(centerX + colWidth * 0.25);
-            ctx.font = `400 7.3px ${FP_FONT_FAMILY}`;
+            ctx.font = `400 ${footerLblPx}px ${FP_FONT_FAMILY}`;
             ctx.fillStyle = mutedLbl;
-            ctx.fillText('Total Sell', sellX, footerAnchorBotY + 10, Math.max(20, colWidth * 0.48));
-            ctx.font = `500 8.5px ${FP_FONT_FAMILY}`;
+            ctx.fillText('Total Sell', sellX, footerLblY, Math.max(20, colWidth * 0.48));
+            ctx.font = `500 ${footerValPx}px ${FP_FONT_FAMILY}`;
             ctx.fillStyle = bearTxt;
-            ctx.fillText(formatFootprintVolume(metrics.totalBidVolume), sellX, footerAnchorBotY + 19, Math.max(20, colWidth * 0.48));
+            ctx.fillText(formatFootprintVolume(metrics.totalBidVolume), sellX, footerValY, Math.max(20, colWidth * 0.48));
 
-            ctx.font = `400 7.3px ${FP_FONT_FAMILY}`;
+            ctx.font = `400 ${footerLblPx}px ${FP_FONT_FAMILY}`;
             ctx.fillStyle = mutedLbl;
-            ctx.fillText('Total Buy', buyX, footerAnchorBotY + 10, Math.max(20, colWidth * 0.48));
-            ctx.font = `500 8.5px ${FP_FONT_FAMILY}`;
+            ctx.fillText('Total Buy', buyX, footerLblY, Math.max(20, colWidth * 0.48));
+            ctx.font = `500 ${footerValPx}px ${FP_FONT_FAMILY}`;
             ctx.fillStyle = bullTxt;
-            ctx.fillText(formatFootprintVolume(metrics.totalAskVolume), buyX, footerAnchorBotY + 19, Math.max(20, colWidth * 0.48));
+            ctx.fillText(formatFootprintVolume(metrics.totalAskVolume), buyX, footerValY, Math.max(20, colWidth * 0.48));
           }
           ctx.restore();
         }
@@ -3039,6 +3086,16 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                       />
                       {renderToggle(settings.showCellColor !== false, (v) => onUpdateSettings({ showCellColor: v }), 'footprint-toggle-cell-color')}
                     </div>
+
+                    <label style={{ ...rowStyle, cursor: 'pointer' }}>
+                      <span>Value Area (VA)</span>
+                      {renderToggle(settings.showValueArea !== false, (v) => onUpdateSettings({ showValueArea: v }), 'footprint-toggle-value-area')}
+                    </label>
+
+                    <label style={{ ...rowStyle, cursor: 'pointer' }}>
+                      <span>Cluster Box Border</span>
+                      {renderToggle(settings.showClusterBorder !== false, (v) => onUpdateSettings({ showClusterBorder: v }), 'footprint-toggle-cluster-border')}
+                    </label>
 
                     <label style={{ ...rowStyle, cursor: 'pointer' }}>
                       <span>Bar Header Metrics</span>

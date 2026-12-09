@@ -52,6 +52,7 @@ import type {
 import {
   computeReplayCutoffTimestampMs,
   getNominalTimeframeDurationSec,
+  isSameTimeframe,
   isSecondsTimeframe,
   isTickTimeframe,
   parseTimeframeInput,
@@ -320,9 +321,12 @@ export function formatVerticalLineBadgeText(
     ss = String(d.getUTCSeconds()).padStart(2, '0');
   }
 
-  const tf = (timeframe || '').trim().toLowerCase();
-  const isSeconds = tf.endsWith('s');
-  const isDailyOrHigher = tf === '1d' || tf === '1w' || tf === '1m' || tf === '12m';
+  const rawTf = (timeframe || '').trim();
+  const parsedTf = parseTimeframeInput(rawTf);
+  const isSeconds = parsedTf ? parsedTf.unit === 's' : rawTf.toLowerCase().endsWith('s');
+  const isDailyOrHigher = parsedTf
+    ? parsedTf.unit === 'D' || parsedTf.unit === 'W' || parsedTf.unit === 'M'
+    : false;
 
   const datePart = `${dayName} ${day} ${month} '${yr}`;
   const timePart = isSeconds ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
@@ -1492,12 +1496,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     const isMultiChartActive = useAppStore.getState().multiChartLayout !== '1x';
     const currentChartType = useAppStore.getState().activeChartType;
     const profileBudgets = rendererFrameCapController.getProfileBudgets();
-    const initialLimitOverride = ['1D', '1W', '1M', '12M'].includes(activeTimeframe)
+    const parsedActiveTf = parseTimeframeInput(activeTimeframe);
+    const isHigherCalendarTf =
+      parsedActiveTf?.unit === 'D' ||
+      parsedActiveTf?.unit === 'W' ||
+      parsedActiveTf?.unit === 'M';
+    const initialLimitOverride = isHigherCalendarTf
       ? undefined
       : isFootprintActive
         ? Math.max(profileBudgets.initialCandleLimit, Math.min(3000, computeThirtyDayBarBudget(activeTimeframe)))
         : currentChartType === 'renko' || currentChartType === 'line-break'
-          ? Math.max(profileBudgets.initialCandleLimit, 12_000)
+          ? Math.max(profileBudgets.initialCandleLimit, 3_000)
           : profileBudgets.initialCandleLimit;
 
     const ownerId = `chart-primary:${activeTabId || 'default'}`;
@@ -1676,10 +1685,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     const detachV2Sink = v2Bridge.addCandleSink((rendered) => {
       if (useAppStore.getState().isReplayActive) return;
       for (const candle of rendered) {
-        if (
-          candle.timeframe.toLowerCase() === activeTimeframe.toLowerCase() ||
-          (candle.timeframe === '1H' && activeTimeframe === '1h')
-        ) {
+        if (isSameTimeframe(candle.timeframe, activeTimeframe)) {
           controllerRef.current?.updateCandle(candle);
           chartPricePublisherRef.current();
         }
@@ -1723,7 +1729,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           const normCurSym = curSym.replace(/^(?:NSE|BSE):/i, '').replace(/[-_/]/g, '');
           const symMatch = targetSym === curSym || normTargetSym === normCurSym;
           const isMatch =
-            eventTf.toLowerCase() === activeTimeframe.toLowerCase() &&
+            isSameTimeframe(eventTf, activeTimeframe) &&
             (eventInstId === targetKey ||
               (effectiveInstrumentId && eventInstId === effectiveInstrumentId.toUpperCase()) ||
               symMatch);
@@ -1819,17 +1825,26 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           normTargetSym === normCurSym;
 
         const isActiveMatch =
-          eventTf.toLowerCase() === activeTimeframe.toLowerCase() &&
+          isSameTimeframe(eventTf, activeTimeframe) &&
           (eventInstId === targetKey ||
             (effectiveInstrumentId && eventInstId === effectiveInstrumentId.toUpperCase()) ||
             symMatch);
 
         if (isTickTimeframe(activeTimeframe) && (symMatch || eventInstId === targetKey) && rawCandle && isValidCanonicalCandle(rawCandle)) {
-          const tickRes = tickAggregator.processTick(selectedSymbol, activeTimeframe, {
-            price: rawCandle.close,
-            quantity: rawCandle.volume,
-            timestampMs: rawCandle.openTimeMs,
-          });
+          const tickSeriesIdentity = effectiveInstrumentId || selectedInstrumentId || selectedSymbol;
+          const tickRes = tickAggregator.processTick(
+            tickSeriesIdentity,
+            activeTimeframe,
+            {
+              price: rawCandle.close,
+              quantity: rawCandle.volume,
+              timestampMs: rawCandle.openTimeMs,
+            },
+            {
+              symbol: selectedSymbol,
+              instrumentId: effectiveInstrumentId || selectedInstrumentId || rawCandle.instrumentId,
+            },
+          );
           if (tickRes) {
             if (tickRes.completedCandle) {
               controllerRef.current?.updateCandle(tickRes.completedCandle);
@@ -1881,7 +1896,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               svgViewportHostRef.current?.syncNow(false);
             }
           }
-        } else if (!isActiveMatch && rawCandle && isValidCanonicalCandle(rawCandle) && eventTf.toLowerCase() === activeTimeframe.toLowerCase()) {
+        } else if (!isActiveMatch && rawCandle && isValidCanonicalCandle(rawCandle) && isSameTimeframe(eventTf, activeTimeframe)) {
           const isOption = isOptionSymbolLike(curSym, effectiveInstrumentId);
 
           if (isOption) {
@@ -2058,7 +2073,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         const partialCandle = payload.candle as CanonicalCandle | undefined;
         if (
           eventInstId === targetKey &&
-          eventTf === activeTimeframe &&
+          isSameTimeframe(eventTf, activeTimeframe) &&
           partialCandle &&
           isValidCanonicalCandle(partialCandle)
         ) {
@@ -2079,7 +2094,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           .toUpperCase();
         const eventTf = String(fpEvent?.timeframe || '');
         const isActiveFpMatch =
-          eventTf === activeTimeframe &&
+          isSameTimeframe(eventTf, activeTimeframe) &&
           (eventInstId === targetKey ||
             (!effectiveInstrumentId &&
               String(fpEvent?.symbol || '').toUpperCase() === selectedSymbol.toUpperCase()));
@@ -2447,7 +2462,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         timeframe: activeTimeframe,
         visibleRange: ctrl.getSourceCandleVisibleRange(),
         ...(usesLogicalOrderflowTimeMap(activeChartType)
-          ? { pageSize: 10_000, maxActiveCandles: 120_000 }
+          ? { pageSize: 2_000, maxActiveCandles: 12_000 }
           : {}),
       })
       .then((res) => {
@@ -2522,7 +2537,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
         ? window.requestAnimationFrame(() => {
             chartPricePublisherRef.current();
-            historyCheckRef.current();
+            // Do not auto-chain runaway backfill loops on derived chart types (Renko/Range/Volume/Delta/LineBreak);
+            // those already fetch up to 3,000 initial bars and paginate on user scroll-left.
+            if (!usesLogicalOrderflowTimeMap(activeChartType)) {
+              historyCheckRef.current();
+            }
           })
         : 0;
     return () => {
@@ -2541,20 +2560,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
     controller.setChartType(activeChartType);
     chartPricePublisherRef.current();
-    if (!usesLogicalOrderflowTimeMap(activeChartType)) {
-      return;
-    }
-    const rafId =
-      typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
-        ? window.requestAnimationFrame(() => {
-            historyCheckRef.current();
-          })
-        : 0;
-    return () => {
-      if (rafId && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
-        window.cancelAnimationFrame(rafId);
-      }
-    };
   }, [activeChartType]);
 
   // 5. Imperatively apply chart settings changes

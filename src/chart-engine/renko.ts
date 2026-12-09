@@ -253,7 +253,30 @@ export function resolveEffectiveRenkoBoxSize(options: {
     );
     const locked = lockKey ? options.lockedAtrBoxes?.[lockKey] : undefined;
     if (typeof locked === 'number' && Number.isFinite(locked) && locked > 0) {
-      return locked;
+      // Guard against corrupted/stale locked ATR boxes (e.g. legacy 1m ATR locked under 20m)
+      // that are orders of magnitude smaller/larger than recent candle volatility and would cause brick OOM.
+      let lockSane = true;
+      const sampleLen = Math.min(30, options.candles.length);
+      if (sampleLen >= 5) {
+        let rangeSum = 0;
+        let rangeCount = 0;
+        for (let i = options.candles.length - sampleLen; i < options.candles.length; i += 1) {
+          const r = options.candles[i].high - options.candles[i].low;
+          if (Number.isFinite(r) && r > 0) {
+            rangeSum += r;
+            rangeCount += 1;
+          }
+        }
+        const avgRange = rangeCount > 0 ? rangeSum / rangeCount : 0;
+        // Only reject pathologically tiny locked boxes (< 4% of average candle range) that cause brick OOM;
+        // larger boxes are always safe (e.g. legitimate 1D ATR applied on a 1m chart).
+        if (avgRange > 0 && locked < avgRange * 0.04) {
+          lockSane = false;
+        }
+      }
+      if (lockSane) {
+        return locked;
+      }
     }
 
     const atrCandles = resampleCandlesForAtr(options.candles, options.atrTimeframe);
@@ -276,6 +299,32 @@ export function resolveEffectiveRenkoBoxSize(options: {
   return null;
 }
 
+const MAX_TOTAL_RENKO_BRICKS = 10_000;
+
+function trimCandlesToBrickBudget(
+  candles: readonly CanonicalCandle[],
+  boxSize: number,
+  maxTotalBricks: number,
+): readonly CanonicalCandle[] {
+  if (candles.length <= 1 || !Number.isFinite(boxSize) || boxSize <= 0) {
+    return candles;
+  }
+  let estBricks = 0;
+  let startIdx = candles.length;
+  for (let i = candles.length - 1; i >= 0; i -= 1) {
+    const c = candles[i];
+    const span = Math.max(0, c.high - c.low);
+    const gap = i > 0 ? Math.abs(c.open - candles[i - 1].close) : 0;
+    const approx = Math.min(500, Math.ceil((span * 2 + gap) / boxSize));
+    if (estBricks + approx > maxTotalBricks && startIdx < candles.length) {
+      break;
+    }
+    estBricks += approx;
+    startIdx = i;
+  }
+  return startIdx > 0 ? candles.slice(startIdx) : candles;
+}
+
 function generateRenkoSegment(
   candles: readonly CanonicalCandle[],
   boxSize: number,
@@ -285,18 +334,33 @@ function generateRenkoSegment(
   startIndex: number,
   source: RenkoPriceSource = 'OHLC',
   wicks = false,
+  maxBricksBudget = MAX_TOTAL_RENKO_BRICKS,
 ): RenkoBrick[] {
   const EPSILON = boxSize * 1e-9;
-  const MAX_BRICKS_PER_LEG = 5000;
+  const MAX_BRICKS_PER_LEG = 500;
+
+  const boundedCandles = trimCandlesToBrickBudget(candles, boxSize, maxBricksBudget);
+  const anchorForSegment =
+    boundedCandles !== candles && boundedCandles.length > 0
+      ? cleanRenkoPrice(
+          Math.floor(
+            ((source === 'CLOSE' ? boundedCandles[0].close : boundedCandles[0].open) + EPSILON) /
+              boxSize,
+          ) * boxSize,
+        ) || cleanRenkoPrice(boundedCandles[0].open)
+      : cleanRenkoPrice(initialAnchorPrice);
 
   const bricks: RenkoBrick[] = [];
-  let lastBrickClose = cleanRenkoPrice(initialAnchorPrice);
+  let lastBrickClose = anchorForSegment;
   let pendingHigh = lastBrickClose;
   let pendingLow = lastBrickClose;
   let lastDirection: 1 | -1 | 0 = 0;
-  let nextLogicalSec = initialLogicalSec;
+  let nextLogicalSec =
+    boundedCandles !== candles && boundedCandles.length > 0
+      ? Math.max(initialLogicalSec, Math.floor(boundedCandles[0].openTimeMs / 1000))
+      : initialLogicalSec;
 
-  for (const candle of candles) {
+  for (const candle of boundedCandles) {
     const baseSec = Math.floor(candle.openTimeMs / 1000);
     if (baseSec > nextLogicalSec) {
       nextLogicalSec = baseSec;
@@ -469,10 +533,40 @@ function generateRenkoSegment(
         }
       }
 
+      // If an extraordinary price jump exceeded MAX_BRICKS_PER_LEG, resnap cleanly to the box grid near `price`
+      if (safetyCounter >= MAX_BRICKS_PER_LEG) {
+        const snapped = cleanRenkoPrice(Math.round(price / boxSize) * boxSize);
+        if (Number.isFinite(snapped) && snapped > 0) {
+          lastBrickClose = snapped;
+          pendingHigh = snapped;
+          pendingLow = snapped;
+        }
+      }
+
       if (!emittedOnStep) {
         if (price > pendingHigh) pendingHigh = price;
         if (price < pendingLow) pendingLow = price;
       }
+
+      // Hard memory ceiling: trim oldest excess bricks in chunks so V8 heap can never OOM
+      if (bricks.length > maxBricksBudget + 2_000) {
+        const dropCount = bricks.length - maxBricksBudget;
+        const dropped = bricks.splice(0, dropCount);
+        for (const d of dropped) {
+          logicalTimeMap.delete(d.logicalTimeSec);
+        }
+      }
+    }
+  }
+
+  if (bricks.length > maxBricksBudget) {
+    const dropCount = bricks.length - maxBricksBudget;
+    const dropped = bricks.splice(0, dropCount);
+    for (const d of dropped) {
+      logicalTimeMap.delete(d.logicalTimeSec);
+    }
+    for (let i = 0; i < bricks.length; i += 1) {
+      bricks[i].brickIndex = startIndex + i;
     }
   }
 
@@ -562,8 +656,16 @@ export function calculateRenkoBricks(
         wicks,
       );
 
+      let combined = [...olderBricks, ...forwardBricks];
+      if (combined.length > MAX_TOTAL_RENKO_BRICKS) {
+        const dropCount = combined.length - MAX_TOTAL_RENKO_BRICKS;
+        for (let i = 0; i < dropCount; i += 1) {
+          logicalTimeMap.delete(combined[i].logicalTimeSec);
+        }
+        combined = combined.slice(dropCount).map((b, idx) => ({ ...b, brickIndex: idx }));
+      }
       return {
-        bricks: [...olderBricks, ...forwardBricks],
+        bricks: combined,
         boxSize,
         logicalTimeMap,
         insufficientAtrHistory: false,

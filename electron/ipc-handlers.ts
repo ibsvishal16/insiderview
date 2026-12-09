@@ -100,8 +100,9 @@ export function validateIpcSender(
   }
 }
 
-const TIMEFRAME_PATTERN = /^([1-9][0-9]{0,2})([smhDWM])$/;
+const TIMEFRAME_PATTERN = /^([1-9][0-9]{0,5})([smhDWMT])$/;
 const TIMEFRAME_MAX_BY_UNIT: Record<string, number> = {
+  T: 100_000,
   s: 300,
   m: 1440,
   h: 168,
@@ -507,7 +508,7 @@ export function registerIpcHandlers(
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '1m');
       const safeLimit =
         typeof params?.limit === 'number' && Number.isFinite(params.limit)
-          ? Math.max(1, Math.min(50_000, Math.floor(params.limit)))
+          ? Math.max(1, Math.min(3_000, Math.floor(params.limit)))
           : 50;
       return await supervisor.getFootprint({
         instrumentId: safeInstrumentId,
@@ -860,6 +861,7 @@ export function registerIpcHandlers(
         market?: string;
         thresholdPct?: number;
         wallFilter?: string;
+        forceRefresh?: boolean;
       },
     ) => {
       const safeMarket = (params?.market || 'ALL').replace(/[^A-Za-z_]/g, '').toUpperCase().slice(0, 16) || 'ALL';
@@ -868,10 +870,12 @@ export function registerIpcHandlers(
         typeof params?.thresholdPct === 'number' && Number.isFinite(params.thresholdPct)
           ? Math.max(0.1, Math.min(15.0, params.thresholdPct))
           : 1.0;
+      const safeForceRefresh = Boolean(params?.forceRefresh);
       return await supervisor.getOptionWallScan({
         market: safeMarket,
         thresholdPct: safeThreshold,
         wallFilter: safeFilter,
+        ...(safeForceRefresh ? { forceRefresh: true } : {}),
       });
     },
   );
