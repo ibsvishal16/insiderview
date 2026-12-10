@@ -1183,10 +1183,12 @@ export const RightMarketDock: React.FC = () => {
         !snapshots[inst.symbol],
     );
     if (missing.length > 0) {
-      // Fast initial hydration in small batches of 4 so chart switching is never blocked
+      // Fast initial hydration in small batches (2 for Dukascopy Forex so chart switches are never starved)
+      const hasForexTargets = missing.some((inst) => inst.dataProvider === 'EXNESS_API');
+      const hydrateBatchSize = hasForexTargets ? 2 : 4;
       void (async () => {
-        for (let i = 0; i < missing.length && !isCancelled; i += 4) {
-          await Promise.all(missing.slice(i, i + 4).map((inst) => fetchOneAndApply(inst, false)));
+        for (let i = 0; i < missing.length && !isCancelled; i += hydrateBatchSize) {
+          await Promise.all(missing.slice(i, i + hydrateBatchSize).map((inst) => fetchOneAndApply(inst, false)));
         }
       })();
     }
@@ -1212,7 +1214,7 @@ export const RightMarketDock: React.FC = () => {
           }
           if (inst.dataProvider === 'EXNESS_API') {
             const lastMs = exnessLastForceMs.get(inst.id) ?? 0;
-            if (nowMs - lastMs < 45_000) continue;
+            if (nowMs - lastMs < 90_000) continue;
             exnessLastForceMs.set(inst.id, nowMs);
           } else if (inst.dataProvider === 'FYERS') {
             const lastMs = exnessLastForceMs.get(inst.id) ?? 0;

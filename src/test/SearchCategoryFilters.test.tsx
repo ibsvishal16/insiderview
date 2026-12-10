@@ -225,12 +225,12 @@ describe('Search Category Filter Requirements', () => {
 
       const stockMeta = formatInstrumentFeedMeta(stock);
       expect(stockMeta.product).toBe('Stock');
-      expect(stockMeta.badgeText).toBe('Exness Stock');
+      expect(stockMeta.badgeText).toBe('Dukascopy Stock');
       expect(stockMeta.chipClass).toBe('stock');
 
       const indexMeta = formatInstrumentFeedMeta(index);
       expect(indexMeta.product).toBe('Index');
-      expect(indexMeta.badgeText).toBe('Exness Index');
+      expect(indexMeta.badgeText).toBe('Dukascopy Index');
       expect(indexMeta.chipClass).toBe('index');
     });
 

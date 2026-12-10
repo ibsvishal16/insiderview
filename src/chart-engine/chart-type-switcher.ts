@@ -18,7 +18,7 @@ import type {
   HistogramData,
   LineData,
   UTCTimestamp,
-} from 'lightweight-charts';
+} from '../tv-engine';
 import type {
   CanonicalCandle,
   ChartSettings,
@@ -38,19 +38,38 @@ import {
 } from './renko';
 import {
   buildDeltaBars,
+  buildKagiBars,
+  buildPointAndFigureBars,
   buildRangeBars,
+  buildReversalBars,
+  buildTickBars,
   buildVolumeBars,
+  type DerivedOrderflowBar,
 } from './orderflow-bars';
 import { buildVolumeHistogramData, isValidVolumeValue } from './volume-series';
+
+export function isNonTimeOrderflowBarType(chartType: ChartType): boolean {
+  return (
+    chartType === 'range-bars' ||
+    chartType === 'volume-bars' ||
+    chartType === 'delta-bars' ||
+    chartType === 'tick-bars' ||
+    chartType === 'reversal-bars' ||
+    chartType === 'point-and-figure' ||
+    chartType === 'kagi'
+  );
+}
 
 export function usesLogicalOrderflowTimeMap(chartType: ChartType): boolean {
   return (
     chartType === 'renko' ||
     chartType === 'line-break' ||
-    chartType === 'range-bars' ||
-    chartType === 'volume-bars' ||
-    chartType === 'delta-bars'
+    isNonTimeOrderflowBarType(chartType)
   );
+}
+
+export function supportsOrderflowFootprintOverlay(chartType: ChartType): boolean {
+  return usesLogicalOrderflowTimeMap(chartType);
 }
 
 export interface ChartPipelineOutput {
@@ -59,6 +78,9 @@ export interface ChartPipelineOutput {
   lineData: LineData<UTCTimestamp>[];
   volumeData: HistogramData<UTCTimestamp>[];
   derivedIndicatorCandles?: CanonicalCandle[];
+  derivedOrderflowBars?: DerivedOrderflowBar[];
+  effectiveOrderflowThreshold?: number | null;
+  effectiveOrderflowSecondaryThreshold?: number | null;
   legendsByTimeSec: Map<number, CrosshairLegendData>;
   renkoTimeMap: Map<number, number>;
   effectiveRenkoBoxSize: number | null;
@@ -86,6 +108,9 @@ export function buildChartSeriesForType(params: {
   let lineData: LineData<UTCTimestamp>[] = [];
   let volumeData: HistogramData<UTCTimestamp>[] = [];
   let derivedIndicatorCandles: CanonicalCandle[] | undefined;
+  let derivedOrderflowBars: DerivedOrderflowBar[] | undefined;
+  let effectiveOrderflowThreshold: number | null = null;
+  let effectiveOrderflowSecondaryThreshold: number | null = null;
   const legendsByTimeSec = new Map<number, CrosshairLegendData>();
   let renkoTimeMap = new Map<number, number>();
   let effectiveRenkoBoxSize: number | null = null;
@@ -235,16 +260,18 @@ export function buildChartSeriesForType(params: {
       alreadyValidated: true,
     });
     renkoTimeMap = lbResult.timeMap;
+    const hideBaseForFp = Boolean(settings.orderflowBarFootprintOverlay);
     const baseSym = validCandles[0]?.symbol || 'SYMBOL';
     const baseTf = validCandles[0]?.timeframe || '1m';
     derivedIndicatorCandles = new Array<CanonicalCandle>(lbResult.bars.length);
+    derivedOrderflowBars = new Array<DerivedOrderflowBar>(lbResult.bars.length);
 
     for (let i = 0; i < lbResult.bars.length; i++) {
       const b = lbResult.bars[i];
       const timeSec = b.logicalTimeSec as UTCTimestamp;
       const isBull = b.isBullish;
-      const bodyColor = isBull ? bullBodyColor : bearBodyColor;
-      const borderColor = isBull ? bullBorderColor : bearBorderColor;
+      const bodyColor = hideBaseForFp ? 'rgba(0, 0, 0, 0)' : isBull ? bullBodyColor : bearBodyColor;
+      const borderColor = hideBaseForFp ? 'rgba(0, 0, 0, 0)' : isBull ? bullBorderColor : bearBorderColor;
       candleData.push({
         time: timeSec,
         open: b.open,
@@ -268,8 +295,27 @@ export function buildChartSeriesForType(params: {
         changePercent,
         isBullish: isBull,
       });
-      const buyVol = b.delta >= 0 ? (b.volume + b.delta) * 0.5 : Math.max(0, (b.volume + b.delta) * 0.5);
-      const sellVol = Math.max(0, b.volume - buyVol);
+      const safeVol = Number.isFinite(b.volume) && b.volume > 0 ? b.volume : 0;
+      const safeDelta = Number.isFinite(b.delta) ? b.delta : 0;
+      const buyVol = Math.max(0, Math.min(safeVol, (safeVol + safeDelta) * 0.5));
+      const sellVol = Math.max(0, safeVol - buyVol);
+      const prevTimeMs = i > 0 ? lbResult.bars[i - 1].sourceTimeMs : b.sourceTimeMs;
+      derivedOrderflowBars[i] = {
+        logicalTimeSec: b.logicalTimeSec,
+        sourceTimeMs: b.sourceTimeMs,
+        sourceStartMs: Math.min(prevTimeMs, b.sourceTimeMs),
+        sourceEndMs: b.sourceTimeMs,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: safeVol,
+        buyVolume: buyVol,
+        sellVolume: sellVol,
+        delta: buyVol - sellVol,
+        tradeCount: Math.max(1, Math.round(Math.sqrt(safeVol) * 4)),
+        isBullish: isBull,
+      };
       derivedIndicatorCandles[i] = {
         symbol: baseSym,
         timeframe: baseTf,
@@ -278,7 +324,7 @@ export function buildChartSeriesForType(params: {
         high: b.high,
         low: b.low,
         close: b.close,
-        volume: b.volume,
+        volume: safeVol,
         buyVolume: buyVol,
         sellVolume: sellVol,
         isComplete: i < lbResult.bars.length - 1,
@@ -336,15 +382,17 @@ export function buildChartSeriesForType(params: {
 
     const renkoUpColor = settings.renkoBullishColor || settings.bullishColor;
     const renkoDownColor = settings.renkoBearishColor || settings.bearishColor;
+    const hideRenkoForFp = Boolean(settings.orderflowBarFootprintOverlay);
     const baseSym = validCandles[0]?.symbol || 'SYMBOL';
     const baseTf = validCandles[0]?.timeframe || '1m';
     derivedIndicatorCandles = new Array<CanonicalCandle>(renkoResult.bricks.length);
+    derivedOrderflowBars = new Array<DerivedOrderflowBar>(renkoResult.bricks.length);
 
     for (let i = 0; i < renkoResult.bricks.length; i++) {
       const brick = renkoResult.bricks[i];
       const timeSec = brick.logicalTimeSec as UTCTimestamp;
       const isBull = brick.direction === 1;
-      const brickColor = isBull ? renkoUpColor : renkoDownColor;
+      const brickColor = hideRenkoForFp ? 'rgba(0, 0, 0, 0)' : isBull ? renkoUpColor : renkoDownColor;
       candleData.push({
         time: timeSec,
         open: brick.open,
@@ -368,6 +416,26 @@ export function buildChartSeriesForType(params: {
         changePercent,
         isBullish: isBull,
       });
+      const safeVol = isValidVolumeValue(brick.volume) ? brick.volume : 0;
+      const buyVol = isBull ? safeVol * 0.65 : safeVol * 0.35;
+      const sellVol = Math.max(0, safeVol - buyVol);
+      const prevTimeMs = i > 0 ? renkoResult.bricks[i - 1].sourceTimeMs : brick.sourceTimeMs;
+      derivedOrderflowBars[i] = {
+        logicalTimeSec: brick.logicalTimeSec,
+        sourceTimeMs: brick.sourceTimeMs,
+        sourceStartMs: Math.min(prevTimeMs, brick.sourceTimeMs),
+        sourceEndMs: brick.sourceTimeMs,
+        open: brick.open,
+        high: brick.high,
+        low: brick.low,
+        close: brick.close,
+        volume: safeVol,
+        buyVolume: buyVol,
+        sellVolume: sellVol,
+        delta: buyVol - sellVol,
+        tradeCount: Math.max(1, Math.round(Math.sqrt(safeVol) * 4)),
+        isBullish: isBull,
+      };
       derivedIndicatorCandles[i] = {
         symbol: baseSym,
         timeframe: baseTf,
@@ -376,7 +444,9 @@ export function buildChartSeriesForType(params: {
         high: brick.high,
         low: brick.low,
         close: brick.close,
-        volume: isValidVolumeValue(brick.volume) ? brick.volume : 0,
+        volume: safeVol,
+        buyVolume: buyVol,
+        sellVolume: sellVol,
         isComplete: i < renkoResult.bricks.length - 1,
         source: 'DERIVED_RENKO',
         ingestedAt: '',
@@ -392,12 +462,10 @@ export function buildChartSeriesForType(params: {
       })),
       volOptions,
     ).bars;
-  } else if (
-    params.chartType === 'range-bars' ||
-    params.chartType === 'volume-bars' ||
-    params.chartType === 'delta-bars'
-  ) {
-    const isRangeWickless = settings.rangeBarWickless !== false;
+  } else if (isNonTimeOrderflowBarType(params.chartType)) {
+    const rangeVariant = settings.rangeBarVariant ?? 'grid';
+    const isRangeWickless =
+      rangeVariant === 'grid' ? settings.rangeBarWickless !== false : Boolean(settings.rangeBarWickless && rangeVariant !== 'range-us');
     const configuredRange =
       settings.rangeBarMode === 'fixed' && settings.rangeBarSize && settings.rangeBarSize > 0
         ? settings.rangeBarSize
@@ -406,14 +474,65 @@ export function buildChartSeriesForType(params: {
       settings.volumeBarSize && settings.volumeBarSize > 0 ? settings.volumeBarSize : undefined;
     const configuredDelta =
       settings.deltaBarSize && settings.deltaBarSize > 0 ? settings.deltaBarSize : undefined;
+    const configuredTick =
+      settings.tickBarSize && settings.tickBarSize > 0 ? settings.tickBarSize : undefined;
+    const configuredRevMin =
+      settings.reversalBarMinMove && settings.reversalBarMinMove > 0 ? settings.reversalBarMinMove : undefined;
+    const configuredRevSize =
+      settings.reversalBarReversalSize && settings.reversalBarReversalSize > 0
+        ? settings.reversalBarReversalSize
+        : undefined;
 
     const barRes =
       params.chartType === 'range-bars'
-        ? buildRangeBars(validCandles, configuredRange, params.pipSize, isRangeWickless, true)
+        ? buildRangeBars(
+            validCandles,
+            configuredRange,
+            params.pipSize,
+            isRangeWickless,
+            true,
+            rangeVariant,
+            settings.rangeBarReversalMultiplier ?? 2.0,
+            settings.rangeBarMinVolume && settings.rangeBarMinVolume > 0
+              ? settings.rangeBarMinVolume
+              : undefined,
+          )
         : params.chartType === 'volume-bars'
           ? buildVolumeBars(validCandles, configuredVol)
-          : buildDeltaBars(validCandles, configuredDelta);
+          : params.chartType === 'delta-bars'
+            ? buildDeltaBars(validCandles, configuredDelta)
+            : params.chartType === 'tick-bars'
+              ? buildTickBars(validCandles, configuredTick)
+              : params.chartType === 'point-and-figure'
+                ? buildPointAndFigureBars(validCandles, {
+                    boxMethod: settings.pnfBoxMethod ?? 'ATR',
+                    configuredBoxSize: settings.pnfBoxSize,
+                    reversalBoxes: settings.pnfReversalBoxes ?? 3,
+                    source: settings.pnfSource ?? 'HL',
+                    pipSize: params.pipSize,
+                    alreadyValidated: true,
+                  })
+                : params.chartType === 'kagi'
+                  ? buildKagiBars(validCandles, {
+                      reversalMode: settings.kagiReversalMode ?? 'ATR',
+                      configuredReversalAmount: settings.kagiReversalAmount,
+                      pipSize: params.pipSize,
+                      alreadyValidated: true,
+                    })
+                  : buildReversalBars(validCandles, configuredRevMin, configuredRevSize, params.pipSize, true);
+
     renkoTimeMap = barRes.timeMap;
+    derivedOrderflowBars = barRes.bars;
+    effectiveOrderflowThreshold = barRes.threshold > 0 ? barRes.threshold : null;
+    effectiveOrderflowSecondaryThreshold =
+      typeof barRes.secondaryThreshold === 'number' && barRes.secondaryThreshold > 0
+        ? barRes.secondaryThreshold
+        : null;
+    // Hide base LWC candle bodies when Footprint overlay is ON OR when custom vector overlay (PnF X/O, Kagi Yang/Yin) paints them
+    const hideBaseBarsForOverlay =
+      Boolean(settings.orderflowBarFootprintOverlay) ||
+      params.chartType === 'point-and-figure' ||
+      params.chartType === 'kagi';
     const baseSym = validCandles[0]?.symbol || 'SYMBOL';
     const baseTf = validCandles[0]?.timeframe || '1m';
     derivedIndicatorCandles = new Array<CanonicalCandle>(barRes.bars.length);
@@ -424,15 +543,26 @@ export function buildChartSeriesForType(params: {
       const isBull =
         params.chartType === 'delta-bars'
           ? b.delta >= 0
-          : settings.colorBarsBasedOnPreviousClose
-            ? i === 0
-              ? b.close >= b.open
-              : b.close >= barRes.bars[i - 1].close
-            : b.close >= b.open;
-      const bodyColor = isBull ? bullBodyColor : bearBodyColor;
-      const borderColor = isBull ? bullBorderColor : bearBorderColor;
-      const wickColor =
-        params.chartType === 'range-bars' && isRangeWickless
+          : params.chartType === 'point-and-figure' || params.chartType === 'kagi'
+            ? b.isBullish
+            : settings.colorBarsBasedOnPreviousClose
+              ? i === 0
+                ? b.close >= b.open
+                : b.close >= barRes.bars[i - 1].close
+              : b.close >= b.open;
+      const bodyColor = hideBaseBarsForOverlay
+        ? 'rgba(0, 0, 0, 0)'
+        : isBull
+          ? bullBodyColor
+          : bearBodyColor;
+      const borderColor = hideBaseBarsForOverlay
+        ? 'rgba(0, 0, 0, 0)'
+        : isBull
+          ? bullBorderColor
+          : bearBorderColor;
+      const wickColor = hideBaseBarsForOverlay
+        ? 'rgba(0, 0, 0, 0)'
+        : params.chartType === 'range-bars' && isRangeWickless
           ? 'rgba(0, 0, 0, 0)'
           : isBull
             ? bullWickColor
@@ -460,8 +590,6 @@ export function buildChartSeriesForType(params: {
         changePercent,
         isBullish: isBull,
       });
-      const buyVol = b.delta >= 0 ? Math.max(0, (b.volume + b.delta) * 0.5) : Math.max(0, (b.volume + b.delta) * 0.5);
-      const sellVol = Math.max(0, b.volume - buyVol);
       derivedIndicatorCandles[i] = {
         symbol: baseSym,
         timeframe: baseTf,
@@ -471,8 +599,9 @@ export function buildChartSeriesForType(params: {
         low: b.low,
         close: b.close,
         volume: b.volume,
-        buyVolume: buyVol,
-        sellVolume: sellVol,
+        buyVolume: b.buyVolume,
+        sellVolume: b.sellVolume,
+        tradeCount: b.tradeCount,
         isComplete: i < barRes.bars.length - 1,
         source: `DERIVED_${params.chartType.toUpperCase()}`,
         ingestedAt: '',
@@ -502,6 +631,9 @@ export function buildChartSeriesForType(params: {
     lineData,
     volumeData,
     derivedIndicatorCandles,
+    derivedOrderflowBars,
+    effectiveOrderflowThreshold,
+    effectiveOrderflowSecondaryThreshold,
     legendsByTimeSec,
     renkoTimeMap,
     effectiveRenkoBoxSize,

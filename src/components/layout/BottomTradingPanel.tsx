@@ -531,7 +531,7 @@ export const BottomTradingPanel: React.FC = () => {
       className={`bottom-trading-strip ${isPaperBottomPanelOpen ? 'open' : 'collapsed'}`}
       data-testid={isPaperBottomPanelOpen ? 'bottom-trading-strip-dock' : 'bottom-trading-strip-collapsed'}
       style={{
-        height: '36px',
+        height: '28px',
         width: '100%',
         minWidth: 0,
         boxSizing: 'border-box',
@@ -541,10 +541,10 @@ export const BottomTradingPanel: React.FC = () => {
         alignItems: 'center',
         justifyContent: 'space-between',
         gap: '10px',
-        padding: '0 12px',
+        padding: '0 10px',
         userSelect: 'none',
         zIndex: 25,
-        fontSize: '12px',
+        fontSize: '11.5px',
         fontWeight: 400,
         flexShrink: 0,
         overflow: 'hidden',
@@ -845,9 +845,9 @@ export const BottomTradingPanel: React.FC = () => {
             display: 'inline-flex',
             alignItems: 'center',
             gap: '5px',
-            height: '24px',
-            padding: '0 8px',
-            borderRadius: '6px',
+            height: '20px',
+            padding: '0 7px',
+            borderRadius: '5px',
             border: `1px solid ${colors.borderSubtle}`,
             background: 'transparent',
             color: colors.textSecondary,
@@ -953,8 +953,8 @@ export const BottomTradingPanel: React.FC = () => {
             className="bottom-panel-header"
             data-testid="bottom-panel-header"
             style={{
-              height: '36px',
-              minHeight: '36px',
+              height: '30px',
+              minHeight: '30px',
               width: '100%',
               minWidth: 0,
               boxSizing: 'border-box',
@@ -1426,8 +1426,8 @@ export const BottomTradingPanel: React.FC = () => {
         className="bottom-panel-nav"
         data-testid="bottom-panel-nav"
         style={{
-          height: '30px',
-          minHeight: '30px',
+          height: '26px',
+          minHeight: '26px',
           background: colors.headerBg,
           borderBottom: `1px solid ${colors.border}`,
           display: 'flex',

@@ -13,7 +13,7 @@ import type {
   HistogramData,
   HistogramSeriesPartialOptions,
   UTCTimestamp,
-} from 'lightweight-charts';
+} from '../tv-engine';
 import { DEFAULT_CHART_SETTINGS, hexToRgba } from './chart-settings';
 
 export interface VolumeBarSource {

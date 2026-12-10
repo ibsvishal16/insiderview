@@ -10,6 +10,10 @@
 
 import type {
   CanonicalCandle,
+  ClusterSearchBarDirection,
+  ClusterSearchLocation,
+  ClusterSearchMatch,
+  ClusterSearchMetric,
   FootprintAvailability,
   FootprintAuctionSignal,
   FootprintBlockSizeMode,
@@ -17,6 +21,8 @@ import type {
   FootprintClusterLevel,
   FootprintDisplaySettings,
   FootprintLiveUpdateEvent,
+  FootprintScalingMode,
+  FootprintStyleMode,
   FootprintTickGroupingMode,
   StackedImbalanceZone,
   NakedPocLine,
@@ -42,7 +48,8 @@ export const ALLOWED_TICK_MULTIPLIERS: ReadonlySet<FootprintTickGroupingMode> = 
 ]);
 
 export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Object.freeze({
-  styleMode: 'volume',
+  styleMode: 'bid-ask',
+  clusterAlignment: 'right',
   blockSizeMode: 'auto',
   manualBlockSize: 0,
   atrMultiplier: 1,
@@ -53,7 +60,7 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   pocColor: '#FACC15',
   highlightImbalance: true,
   bidImbalanceColor: '#FF6B78',
-  askImbalanceColor: '#2DD4BF',
+  askImbalanceColor: '#22C55E',
   imbalanceRatio: 3.0,
   imbalanceMinVolume: 0,
   highlightStackedImbalance: true,
@@ -79,8 +86,9 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   cellOpacity: 0.85,
   showUnclassifiedBadge: true,
   showCellColor: true,
-  showValueArea: true,
-  showClusterBorder: true,
+  showVolumeHistogram: false,
+  showValueArea: false,
+  showClusterBorder: false,
   buyCellColor: '#089981',
   sellCellColor: '#F23645',
   showBarHeaderStats: true,
@@ -92,7 +100,21 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   showBarBuySellPct: true,
   showBarTradeCount: false,
   showBarDeltaPct: true,
+  showBarCotHighLow: true,
   barStatsFontSize: 10,
+  barStatsPlacement: 'table',
+  scalingMode: 'per-bar',
+  minClusterVolumeFilter: 0,
+  whaleClusterThreshold: 0,
+  whaleClusterColor: '#F59E0B',
+  clusterSearchEnabled: false,
+  clusterSearchMetric: 'volume',
+  clusterSearchMin: 0,
+  clusterSearchMax: 0,
+  clusterSearchLocation: 'any',
+  clusterSearchBarDirection: 'any',
+  clusterSearchColor: '#38BDF8',
+  showClusterHoverInspector: true,
 });
 
 function sanitizeHexColor(val: unknown, fallback: string): string {
@@ -133,10 +155,15 @@ export function sanitizeFootprintSettings(
     ? Math.max(0.2, Math.min(1, Math.round(opacityRaw * 100) / 100))
     : fallback.cellOpacity;
 
-  const styleMode =
-    raw.styleMode === 'bid-ask' || raw.styleMode === 'volume' || raw.styleMode === 'delta'
+  const styleMode: FootprintStyleMode =
+    raw.styleMode === 'bid-ask' ||
+    raw.styleMode === 'bid-ask-profile' ||
+    raw.styleMode === 'volume' ||
+    raw.styleMode === 'delta' ||
+    raw.styleMode === 'volume-delta' ||
+    raw.styleMode === 'trades'
       ? raw.styleMode
-      : fallback.styleMode ?? 'volume';
+      : fallback.styleMode ?? 'bid-ask';
 
   const blockSizeMode: FootprintBlockSizeMode =
     raw.blockSizeMode === 'auto' || raw.blockSizeMode === 'manual' || raw.blockSizeMode === 'atr'
@@ -160,6 +187,18 @@ export function sanitizeFootprintSettings(
     Number.isFinite(atrPeriodRaw) && atrPeriodRaw >= 2
       ? Math.max(2, Math.min(200, Math.round(atrPeriodRaw)))
       : fallback.atrPeriod ?? 14;
+
+  const parseNonNeg = (val: unknown, fb: number): number => {
+    if (val === null || val === undefined || val === '') return fb;
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? n : fb;
+  };
+  const clusterSearchMin = parseNonNeg(raw.clusterSearchMin, fallback.clusterSearchMin ?? 0);
+  const rawClusterSearchMax = parseNonNeg(raw.clusterSearchMax, fallback.clusterSearchMax ?? 0);
+  const clusterSearchMax =
+    rawClusterSearchMax > 0 && rawClusterSearchMax < clusterSearchMin
+      ? clusterSearchMin
+      : rawClusterSearchMax;
 
   return {
     styleMode,
@@ -263,11 +302,11 @@ export function sanitizeFootprintSettings(
     showValueArea:
       typeof raw.showValueArea === 'boolean'
         ? raw.showValueArea
-        : fallback.showValueArea ?? true,
+        : fallback.showValueArea ?? false,
     showClusterBorder:
       typeof raw.showClusterBorder === 'boolean'
         ? raw.showClusterBorder
-        : fallback.showClusterBorder ?? true,
+        : fallback.showClusterBorder ?? false,
     buyCellColor: sanitizeHexColor(raw.buyCellColor, fallback.buyCellColor ?? '#089981'),
     sellCellColor: sanitizeHexColor(raw.sellCellColor, fallback.sellCellColor ?? '#F23645'),
     showBarHeaderStats:
@@ -310,6 +349,73 @@ export function sanitizeFootprintSettings(
       Number.isFinite(Number(raw.barStatsFontSize))
         ? Math.max(8, Math.min(16, Math.round(Number(raw.barStatsFontSize))))
         : fallback.barStatsFontSize ?? 10,
+    barStatsPlacement:
+      raw.barStatsPlacement === 'candle' || raw.barStatsPlacement === 'table'
+        ? raw.barStatsPlacement
+        : fallback.barStatsPlacement ?? 'table',
+    showVolumeHistogram:
+      typeof raw.showVolumeHistogram === 'boolean'
+        ? raw.showVolumeHistogram
+        : fallback.showVolumeHistogram ?? false,
+    clusterAlignment:
+      raw.clusterAlignment === 'left' ||
+      raw.clusterAlignment === 'center' ||
+      raw.clusterAlignment === 'right'
+        ? raw.clusterAlignment
+        : fallback.clusterAlignment ?? 'right',
+    showBarCotHighLow:
+      typeof raw.showBarCotHighLow === 'boolean'
+        ? raw.showBarCotHighLow
+        : fallback.showBarCotHighLow ?? true,
+    scalingMode:
+      raw.scalingMode === 'per-bar' || raw.scalingMode === 'visible-viewport'
+        ? (raw.scalingMode as FootprintScalingMode)
+        : fallback.scalingMode ?? 'per-bar',
+    minClusterVolumeFilter: parseNonNeg(
+      raw.minClusterVolumeFilter,
+      fallback.minClusterVolumeFilter ?? 0,
+    ),
+    whaleClusterThreshold: parseNonNeg(
+      raw.whaleClusterThreshold,
+      fallback.whaleClusterThreshold ?? 0,
+    ),
+    whaleClusterColor: sanitizeHexColor(raw.whaleClusterColor, fallback.whaleClusterColor ?? '#F59E0B'),
+    clusterSearchEnabled:
+      typeof raw.clusterSearchEnabled === 'boolean'
+        ? raw.clusterSearchEnabled
+        : fallback.clusterSearchEnabled ?? false,
+    clusterSearchMetric:
+      raw.clusterSearchMetric === 'volume' ||
+      raw.clusterSearchMetric === 'delta-abs' ||
+      raw.clusterSearchMetric === 'delta-pos' ||
+      raw.clusterSearchMetric === 'delta-neg' ||
+      raw.clusterSearchMetric === 'bid' ||
+      raw.clusterSearchMetric === 'ask' ||
+      raw.clusterSearchMetric === 'trades' ||
+      raw.clusterSearchMetric === 'imbalance'
+        ? (raw.clusterSearchMetric as ClusterSearchMetric)
+        : fallback.clusterSearchMetric ?? 'volume',
+    clusterSearchMin,
+    clusterSearchMax,
+    clusterSearchLocation:
+      raw.clusterSearchLocation === 'any' ||
+      raw.clusterSearchLocation === 'body' ||
+      raw.clusterSearchLocation === 'upper-wick' ||
+      raw.clusterSearchLocation === 'lower-wick' ||
+      raw.clusterSearchLocation === 'high-low'
+        ? (raw.clusterSearchLocation as ClusterSearchLocation)
+        : fallback.clusterSearchLocation ?? 'any',
+    clusterSearchBarDirection:
+      raw.clusterSearchBarDirection === 'any' ||
+      raw.clusterSearchBarDirection === 'bullish' ||
+      raw.clusterSearchBarDirection === 'bearish'
+        ? (raw.clusterSearchBarDirection as ClusterSearchBarDirection)
+        : fallback.clusterSearchBarDirection ?? 'any',
+    clusterSearchColor: sanitizeHexColor(raw.clusterSearchColor, fallback.clusterSearchColor ?? '#38BDF8'),
+    showClusterHoverInspector:
+      typeof raw.showClusterHoverInspector === 'boolean'
+        ? raw.showClusterHoverInspector
+        : fallback.showClusterHoverInspector ?? true,
   };
 }
 
@@ -1214,14 +1320,58 @@ export function mergeLiveFootprintUpdate(
 
   // Deduplicate price levels cleanly in case upstream payload contains unsorted or repeated keys.
   // If an incremental delta-only event omits `incoming.levels`, preserve existing levels and apply `event.cluster`.
+  // Also protect full intrabar/OHLCV candles from being wiped by tiny partial live trade slices.
   const levelsByPrice = new Map<number, FootprintClusterLevel>();
+  const isLegitimateRebin = Boolean(
+    existing &&
+      existing.tickSize > 0 &&
+      incoming.tickSize > existing.tickSize * 1.45 &&
+      incoming.totalVolume >= existing.totalVolume * 0.8 &&
+      incoming.levels.length >= 3,
+  );
+  const isPartialIncoming = Boolean(
+    existing &&
+      !isLegitimateRebin &&
+      existing.levels.length >= 3 &&
+      incoming.levels &&
+      incoming.levels.length > 0 &&
+      ((incoming.levels.length < existing.levels.length && existing.totalVolume > incoming.totalVolume * 2) ||
+        incoming.levels.length < Math.max(3, Math.floor(existing.levels.length * 0.5)) ||
+        (existing.tickSize > 0 && incoming.tickSize > existing.tickSize * 1.45)),
+  );
   const sourceLevels =
-    incoming.levels && incoming.levels.length > 0 ? incoming.levels : existing?.levels ?? [];
+    incoming.levels && incoming.levels.length > 0 && !isPartialIncoming
+      ? incoming.levels
+      : existing?.levels ?? [];
   for (const lv of sourceLevels) {
     if (!Number.isFinite(lv.priceLevel) || lv.priceLevel <= 0) continue;
     levelsByPrice.set(lv.priceLevel, { ...lv });
   }
-  if (event.cluster && Number.isFinite(event.cluster.priceLevel) && event.cluster.priceLevel > 0) {
+  let mergedAnyPartialLevel = false;
+  if (isPartialIncoming && incoming.levels && existing) {
+    const snapStep = existing.tickSize > 0 ? existing.tickSize : 0;
+    const tickRatio =
+      snapStep > 0 && incoming.tickSize > 0 ? Math.abs(incoming.tickSize - snapStep) / snapStep : 0;
+    const sameGrid = tickRatio <= 0.05;
+    if (sameGrid) {
+      for (const lv of incoming.levels) {
+        if (!Number.isFinite(lv.priceLevel) || lv.priceLevel <= 0) continue;
+        const prevLv = levelsByPrice.get(lv.priceLevel);
+        if (prevLv && prevLv.totalVolume > lv.totalVolume * 2) {
+          // Never overwrite an established full-bar cluster level with a tiny partial tail slice
+          continue;
+        }
+        levelsByPrice.set(lv.priceLevel, { ...lv });
+        mergedAnyPartialLevel = true;
+      }
+    }
+  }
+  if (
+    !isPartialIncoming &&
+    event.cluster &&
+    Number.isFinite(event.cluster.priceLevel) &&
+    event.cluster.priceLevel > 0
+  ) {
     if (!incoming.levels?.length || !levelsByPrice.has(event.cluster.priceLevel)) {
       levelsByPrice.set(event.cluster.priceLevel, { ...event.cluster });
     }
@@ -1230,10 +1380,40 @@ export function mergeLiveFootprintUpdate(
     (a, b) => a.priceLevel - b.priceLevel,
   );
 
-  candleMap.set(openMs, {
-    ...incoming,
-    levels: sortedLevels,
-  });
+  if (isPartialIncoming && existing) {
+    let sumBid = 0;
+    let sumAsk = 0;
+    let sumUncl = 0;
+    let sumTrades = 0;
+    if (mergedAnyPartialLevel) {
+      for (const lv of sortedLevels) {
+        sumBid += lv.bidVolume;
+        sumAsk += lv.askVolume;
+        sumUncl += lv.unclassifiedVolume;
+        sumTrades += lv.tradeCount;
+      }
+    }
+    candleMap.set(openMs, {
+      ...existing,
+      tickSize: existing.tickSize,
+      lastTradeMs: Math.max(existing.lastTradeMs ?? 0, incoming.lastTradeMs ?? 0),
+      updatedAtMs: Math.max(existing.updatedAtMs ?? 0, incoming.updatedAtMs ?? 0),
+      isComplete: existing.isComplete || incoming.isComplete,
+      totalBidVolume: mergedAnyPartialLevel ? sumBid : existing.totalBidVolume,
+      totalAskVolume: mergedAnyPartialLevel ? sumAsk : existing.totalAskVolume,
+      totalUnclassifiedVolume: mergedAnyPartialLevel ? sumUncl : existing.totalUnclassifiedVolume,
+      totalVolume: mergedAnyPartialLevel ? sumBid + sumAsk + sumUncl : existing.totalVolume,
+      candleDelta: mergedAnyPartialLevel ? sumAsk - sumBid : existing.candleDelta,
+      tradeCount: mergedAnyPartialLevel ? Math.max(existing.tradeCount, sumTrades) : existing.tradeCount,
+      levels: sortedLevels,
+    });
+  } else {
+    candleMap.set(openMs, {
+      ...incoming,
+      updatedAtMs: Math.max(existing?.updatedAtMs ?? 0, incoming.updatedAtMs ?? 0),
+      levels: sortedLevels,
+    });
+  }
 
   const maxCandles = options?.maxCandles ?? 500;
   if (candleMap.size > maxCandles) {
@@ -1293,12 +1473,13 @@ export function formatFootprintCellVolume(val: number): string {
   const cached = footprintCellVolumeCache.get(val);
   if (cached !== undefined) return cached;
 
+  const sign = val < 0 ? '-' : '';
   const abs = Math.abs(val);
   let res: string;
   if (abs >= 10 && Math.abs(abs - Math.round(abs)) < 0.05) {
-    if (abs >= 1_000_000) res = `${(abs / 1_000_000).toFixed(1)}M`;
-    else if (abs >= 10_000) res = `${(abs / 1_000).toFixed(1)}K`;
-    else res = String(Math.round(abs));
+    if (abs >= 1_000_000) res = `${sign}${(abs / 1_000_000).toFixed(1)}M`;
+    else if (abs >= 10_000) res = `${sign}${(abs / 1_000).toFixed(1)}K`;
+    else res = `${sign}${Math.round(abs)}`;
   } else {
     res = formatFootprintVolume(val);
   }
@@ -1329,8 +1510,14 @@ export function resolveFootprintAvailabilityState(params: {
         c.provenance === '1M_OHLCV_ESTIMATED' ||
         c.provenance === 'EXNESS_1S_INTRABAR' ||
         c.provenance === 'EXNESS_1S_INTRABAR_LIVE' ||
+        c.provenance === 'EXNESS_REAL_INTRABAR' ||
+        c.provenance === 'SWISS_ECN_TICKS' ||
+        c.provenance === 'LIVE_WS_TRADES' ||
         c.provenance === 'HYBRID_REAL_AND_1S_INTRABAR' ||
-        c.provenance === 'LOCAL_DUCKDB_TRADES',
+        c.provenance === 'HYBRID_SWISS_ECN_INTRABAR' ||
+        c.provenance === 'LOCAL_DUCKDB_TRADES' ||
+        c.provenance === 'DERIVED_ORDERFLOW_BAR_FP' ||
+        c.provenance === 'REAL_TICK_DERIVED_BAR_FP',
     )
   ) {
     return {
@@ -1480,4 +1667,151 @@ export function aggregateMicroWindowTrades(
   }
 
   return aggregated;
+}
+
+/**
+ * Computes ATAS-style Commitment of Traders (COT High / COT Low) per bar:
+ * - `cotHigh`: net delta transacted in the upper half of the bar (`priceLevel >= midPrice`),
+ *   revealing trapped buyers at highs (positive COT High on bearish bar) or breakout conviction.
+ * - `cotLow`: net delta transacted in the lower half of the bar (`priceLevel < midPrice`),
+ *   revealing trapped sellers at lows (negative COT Low on bullish bar) or breakdown conviction.
+ * Always conserves `cotHigh + cotLow === totalBarDelta`.
+ */
+export function computeBarCotHighLow(
+  levels: readonly FootprintClusterLevel[],
+  high: number,
+  low: number,
+): { cotHigh: number; cotLow: number } {
+  if (levels.length === 0) {
+    return { cotHigh: 0, cotLow: 0 };
+  }
+  const midPrice = Number.isFinite(high) && Number.isFinite(low) && high > low
+    ? (high + low) * 0.5
+    : (levels[0].priceLevel + levels[levels.length - 1].priceLevel) * 0.5;
+
+  let cotHigh = 0;
+  let cotLow = 0;
+  for (let i = 0; i < levels.length; i += 1) {
+    const lv = levels[i];
+    const d = lv.askVolume - lv.bidVolume;
+    if (lv.priceLevel >= midPrice) {
+      cotHigh += d;
+    } else {
+      cotLow += d;
+    }
+  }
+  return { cotHigh, cotLow };
+}
+
+/**
+ * ATAS Cluster Search Engine:
+ * Evaluates every grouped price level inside a candle against custom institutional filters
+ * (metric, min/max threshold, candle body/wick/extreme location, and bar direction).
+ */
+export function evaluateClusterSearchMatches(params: {
+  candleOpenMs: number;
+  levels: readonly FootprintClusterLevel[];
+  effectiveTickStep: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  settings: FootprintDisplaySettings;
+  imbalanceIndices?: { buyIndices: ReadonlySet<number>; sellIndices: ReadonlySet<number> };
+  autoMinThreshold?: number;
+}): Map<number, ClusterSearchMatch> {
+  const matches = new Map<number, ClusterSearchMatch>();
+  const { candleOpenMs, levels, effectiveTickStep, open, high, low, close, settings, imbalanceIndices, autoMinThreshold } = params;
+  if (!settings.clusterSearchEnabled || levels.length === 0) {
+    return matches;
+  }
+
+  const barDir = settings.clusterSearchBarDirection ?? 'any';
+  const isBullBar = close >= open;
+  if (barDir === 'bullish' && !isBullBar) return matches;
+  if (barDir === 'bearish' && isBullBar) return matches;
+
+  const metric: ClusterSearchMetric = settings.clusterSearchMetric ?? 'volume';
+  const location: ClusterSearchLocation = settings.clusterSearchLocation ?? 'any';
+  const configuredMin = settings.clusterSearchMin ?? 0;
+  const effectiveMin = configuredMin > 0 ? configuredMin : Math.max(0, autoMinThreshold ?? 0);
+  const effectiveMax = settings.clusterSearchMax && settings.clusterSearchMax > 0 ? settings.clusterSearchMax : Infinity;
+
+  const bodyLow = Math.min(open, close);
+  const bodyHigh = Math.max(open, close);
+  const halfStep = Math.max(1e-9, effectiveTickStep * 0.55);
+
+  // Determine candle min/max level prices for exact high-low location checks
+  let maxLvPrice = -Infinity;
+  let minLvPrice = Infinity;
+  for (let i = 0; i < levels.length; i += 1) {
+    const p = levels[i].priceLevel;
+    if (p > maxLvPrice) maxLvPrice = p;
+    if (p < minLvPrice) minLvPrice = p;
+  }
+
+  for (let i = 0; i < levels.length; i += 1) {
+    const lv = levels[i];
+    const p = lv.priceLevel;
+
+    // 1. Location filter (evaluate against bin center so upper/lower wick edges are symmetric)
+    const binMid = p + effectiveTickStep * 0.5;
+    if (location === 'body') {
+      if (binMid < bodyLow - halfStep * 0.5 || binMid > bodyHigh + halfStep * 0.5) continue;
+    } else if (location === 'upper-wick') {
+      if (binMid <= bodyHigh + 1e-9) continue;
+    } else if (location === 'lower-wick') {
+      if (binMid >= bodyLow - 1e-9) continue;
+    } else if (location === 'high-low') {
+      const atHigh = Math.abs(p - maxLvPrice) <= halfStep || Math.abs(binMid - high) <= halfStep;
+      const atLow = Math.abs(p - minLvPrice) <= halfStep || Math.abs(binMid - low) <= halfStep;
+      if (!atHigh && !atLow) continue;
+    }
+
+    // 2. Metric value & side
+    let val = -Infinity;
+    let side: 'BUY' | 'SELL' | 'NEUTRAL' = lv.delta > 0 ? 'BUY' : lv.delta < 0 ? 'SELL' : 'NEUTRAL';
+
+    if (metric === 'volume') {
+      val = lv.totalVolume;
+    } else if (metric === 'delta-abs') {
+      val = Math.abs(lv.delta);
+    } else if (metric === 'delta-pos') {
+      if (lv.delta <= 0) continue;
+      val = lv.delta;
+      side = 'BUY';
+    } else if (metric === 'delta-neg') {
+      if (lv.delta >= 0) continue;
+      val = Math.abs(lv.delta);
+      side = 'SELL';
+    } else if (metric === 'bid') {
+      val = lv.bidVolume;
+      side = 'SELL';
+    } else if (metric === 'ask') {
+      val = lv.askVolume;
+      side = 'BUY';
+    } else if (metric === 'trades') {
+      val = lv.tradeCount;
+    } else if (metric === 'imbalance') {
+      const isBuyImb = imbalanceIndices?.buyIndices.has(i) ?? false;
+      const isSellImb = imbalanceIndices?.sellIndices.has(i) ?? false;
+      if (!isBuyImb && !isSellImb) continue;
+      val = lv.totalVolume;
+      side = isBuyImb && !isSellImb ? 'BUY' : isSellImb && !isBuyImb ? 'SELL' : side;
+    }
+
+    if (!Number.isFinite(val) || val <= 0) continue;
+    if (effectiveMin > 0 && val < effectiveMin) continue;
+    if (val > effectiveMax) continue;
+
+    matches.set(p, {
+      candleOpenMs,
+      priceLevel: p,
+      metricValue: val,
+      metric,
+      side,
+    });
+  }
+
+  return matches;
 }

@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
+import { computeBarCotHighLow } from '../../chart-engine/footprint';
+import { useAppStore } from '../../store/useAppStore';
 import type { AppThemeId, CanonicalCandle, FootprintCandle } from '../../types/market';
 
 const BAR_STATS_ROW_HEIGHT_STORAGE_KEY = 'insiderview_bar_stats_row_height';
@@ -44,6 +46,8 @@ interface PrecomputedBarStat {
   deltaPct: number;
   maxDelta: number;
   minDelta: number;
+  cotHigh: number;
+  cotLow: number;
   cumDelta: number;
   volume: number;
   trades: number;
@@ -83,8 +87,9 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
   onClose,
 }) => {
   const isDark = appTheme !== 'light';
+  const showBarCotHighLow = useAppStore((s) => s.footprintSettings.showBarCotHighLow !== false);
   const [rowHeight, setRowHeight] = useState<number>(loadInitialRowHeight);
-  const dragResizeRef = useRef<{ startY: number; startRowHeight: number } | null>(null);
+  const dragResizeRef = useRef<{ startY: number; startRowHeight: number; rowCount: number } | null>(null);
 
   const applyRowHeight = (nextHeight: number) => {
     const clamped = Math.max(16, Math.min(48, Math.round(nextHeight)));
@@ -100,8 +105,8 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
     const handleMouseMove = (e: MouseEvent) => {
       if (!dragResizeRef.current) return;
       const dy = dragResizeRef.current.startY - e.clientY;
-      // Distribute vertical drag delta evenly across the 5 metric rows
-      applyRowHeight(dragResizeRef.current.startRowHeight + dy / 5);
+      // Distribute vertical drag delta evenly across the active visible metric rows
+      applyRowHeight(dragResizeRef.current.startRowHeight + dy / Math.max(1, dragResizeRef.current.rowCount));
     };
     const handleMouseUp = () => {
       dragResizeRef.current = null;
@@ -177,6 +182,8 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
       let delta = 0;
       let maxDelta = 0;
       let minDelta = 0;
+      let cotHigh = 0;
+      let cotLow = 0;
       let trades = (c as CanonicalCandle & { tradeCount?: number }).tradeCount ?? 0;
       const cBuy = typeof c.buyVolume === 'number' && Number.isFinite(c.buyVolume) ? c.buyVolume : 0;
       const cSell = typeof c.sellVolume === 'number' && Number.isFinite(c.sellVolume) ? c.sellVolume : 0;
@@ -192,6 +199,9 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
         }
         maxDelta = Math.max(maxDelta, delta, 0);
         minDelta = Math.min(minDelta, delta, 0);
+        const cot = computeBarCotHighLow(fp.levels, c.high, c.low);
+        cotHigh = cot.cotHigh;
+        cotLow = cot.cotLow;
         trades = fp.tradeCount || trades;
       } else if (hasCandleSplit) {
         delta = cBuy - cSell;
@@ -200,6 +210,8 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
         const dnWickFrac = range > 1e-12 ? Math.max(0, Math.min(c.open, c.close) - c.low) / range : 0;
         maxDelta = Math.max(0, delta, delta + vol * upWickFrac * 0.35);
         minDelta = Math.min(0, delta, delta - vol * dnWickFrac * 0.35);
+        cotHigh = delta * 0.55;
+        cotLow = delta - cotHigh;
       } else {
         const range = c.high - c.low;
         const factor =
@@ -211,6 +223,8 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
         delta = vol * factor;
         maxDelta = Math.max(0, delta, (c.high - c.open) > 0 && range > 0 ? vol * 0.45 : 0);
         minDelta = Math.min(0, delta, (c.open - c.low) > 0 && range > 0 ? -vol * 0.45 : 0);
+        cotHigh = delta * 0.55;
+        cotLow = delta - cotHigh;
       }
 
       cumDelta += delta;
@@ -224,6 +238,8 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
         deltaPct,
         maxDelta,
         minDelta,
+        cotHigh,
+        cotLow,
         cumDelta,
         volume: vol,
         trades,
@@ -252,8 +268,12 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
     const raw: BarStatColumn[] = [];
     for (let i = startIdx; i <= endIdx; i++) {
       const st = precomputedStats[i];
-      const x = ctrl.timeToCoordinate(st.timeSec as any);
-      if (x === null || !Number.isFinite(x) || x < plotLeft - 24 || x > plotLeft + plotWidth + 24) {
+      const rawX = ctrl.timeToCoordinate(st.timeSec as any);
+      if (rawX === null || !Number.isFinite(rawX)) {
+        continue;
+      }
+      const x = plotLeft + rawX;
+      if (x < plotLeft - 24 || x > plotLeft + plotWidth + 24) {
         continue;
       }
       raw.push({ ...st, x });
@@ -343,6 +363,19 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
         bg: isDark ? '#1c212e' : '#f1f5f9',
       }),
     },
+    ...(showBarCotHighLow
+      ? [
+          {
+            key: 'cot',
+            label: 'COT Hi/Lo',
+            render: (c: BarStatColumn) => ({
+              text: `${compactNum(c.cotHigh, true)}/${compactNum(c.cotLow, true)}`,
+              color: c.cotHigh >= 0 && c.cotLow >= 0 ? '#089981' : c.cotHigh < 0 && c.cotLow < 0 ? '#F23645' : text,
+              bg: isDark ? 'rgba(99, 102, 241, 0.10)' : 'rgba(99, 102, 241, 0.08)',
+            }),
+          },
+        ]
+      : []),
     {
       key: 'cvd',
       label: 'Cum Δ',
@@ -391,7 +424,7 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
         title="Drag up or down to resize Bar Statistics height"
         onMouseDown={(e) => {
           e.preventDefault();
-          dragResizeRef.current = { startY: e.clientY, startRowHeight: rowHeight };
+          dragResizeRef.current = { startY: e.clientY, startRowHeight: rowHeight, rowCount: rows.length };
         }}
         style={{
           height: 5,
@@ -415,7 +448,7 @@ export const BarStatsMatrixOverlay: React.FC<BarStatsMatrixOverlayProps> = ({
           gap: 8,
         }}
       >
-        <span>BAR STATISTICS MATRIX (Δ / Δ% / MAX-MIN / CVD / PACE)</span>
+        <span>BAR STATISTICS MATRIX (Δ / Δ% / MAX-MIN / COT / CVD / PACE)</span>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
           <span style={{ fontSize: 9.5, opacity: 0.75, marginRight: 2 }}>Height:</span>
           {SIZE_PRESETS.map((preset) => {

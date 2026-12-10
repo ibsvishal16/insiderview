@@ -540,6 +540,7 @@ describe('Phase 2.2 — Advanced Chart Types, Volume & Chart Settings Suite', ()
         count: SAMPLE_CANDLES.length,
         candles: SAMPLE_CANDLES,
         gaps: [],
+        hasMoreBefore: false,
       });
       const setSettingsSpy = vi.fn().mockResolvedValue({
         key: 'chart_settings',

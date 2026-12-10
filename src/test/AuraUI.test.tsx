@@ -125,11 +125,14 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
     fireEvent.click(diagBtn);
     expect(diagPopover).toHaveClass('open');
 
-    // Clock toggles cleanly between UTC and IST
+    // Clock opens TradingView-style timezone picker and syncs chart timezone cleanly
     const clockBtn = screen.getByTestId('statusbar-utc-clock');
     expect(clockBtn).toHaveTextContent('UTC');
     fireEvent.click(clockBtn);
+    expect(screen.getByTestId('statusbar-timezone-popover')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('tz-option-Asia/Kolkata'));
     expect(clockBtn).toHaveTextContent('IST');
+    expect(useAppStore.getState().chartSettings.timezone).toBe('Asia/Kolkata');
   });
 
   it('omits session-cycle-pill and volume-degraded-badge from OhlcHeader', () => {

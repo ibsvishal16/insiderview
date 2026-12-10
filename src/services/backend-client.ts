@@ -306,6 +306,17 @@ export class BackendCommunicationClient {
     return window.insiderview.system.getDiagnostics();
   }
 
+  public async getHealthTelemetry(): Promise<import('../types/market').SystemHealthTelemetry | null> {
+    if (!window.insiderview?.system?.getHealthTelemetry) {
+      return null;
+    }
+    try {
+      return await window.insiderview.system.getHealthTelemetry();
+    } catch {
+      return null;
+    }
+  }
+
   public async fetchInstruments(filter?: {
     category?: string;
     provider?: string;
@@ -2679,6 +2690,32 @@ export class BackendCommunicationClient {
       };
     }
     return window.insiderview.fyers.testConnection(payload);
+  }
+
+  public async startFyersBrowserLogin(
+    payload?: Partial<FyersConfigPayload>,
+  ): Promise<FyersConnectionTestResult> {
+    if (!window.insiderview?.fyers?.browserLogin) {
+      return {
+        success: false,
+        message: 'FYERS Browser Login requires the Desktop app bridge.',
+        error: 'Bridge unavailable',
+      };
+    }
+    return window.insiderview.fyers.browserLogin(payload);
+  }
+
+  public async completeFyersAuthCode(
+    payload: Partial<FyersConfigPayload> & { authCodeOrUrl: string },
+  ): Promise<FyersConnectionTestResult> {
+    if (!window.insiderview?.fyers?.completeAuthCode) {
+      return {
+        success: false,
+        message: 'FYERS auth code exchange requires the Desktop app bridge.',
+        error: 'Bridge unavailable',
+      };
+    }
+    return window.insiderview.fyers.completeAuthCode(payload);
   }
 
   public async disconnectFyers(): Promise<FyersConfigView | null> {

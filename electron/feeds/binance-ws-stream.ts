@@ -1,0 +1,859 @@
+/**
+ * Native Push WebSocket Tick + Kline + L2 Depth Engine (`BinanceWsStreamEngine`).
+ *
+ * Uses Node 22 / Electron 35 built-in `WebSocket` (zero extra npm dependencies) to deliver
+ * sub-50ms push updates for Binance Spot & USD-M Futures:
+ *  - `@aggTrade`  -> exact exchange executed ticks (`m` maker flag -> BUY/SELL aggressor)
+ *  - `@kline_*`   -> live OHLCV updates with taker buy volume (`V`)
+ *  - `@depth@100ms` -> sequence-ID (`U`/`u`/`pu`) validated local L2 order book with auto-resync on gaps
+ *
+ * Designed as a seamless upgrade to `MarketFeedManager`: REST polling automatically yields
+ * to healthy push WS streams and immediately steps in as gap-heal fallback on disconnect.
+ */
+
+import type { StoredCandle, TimeSalesTick } from '../storage/types';
+import type { OrderBookLevelDTO, OrderBookSnapshotDTO } from './types';
+
+export interface WsLike {
+  readonly readyState: number;
+  binaryType?: string;
+  onopen: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+  onclose: ((ev: unknown) => void) | null;
+  close(code?: number, reason?: string): void;
+  send?(data: string): void;
+}
+
+export type WebSocketCtorLike = new (url: string) => WsLike;
+
+export interface WsLeaseSpec {
+  instrumentId: string;
+  symbol: string;
+  productType: 'SPOT' | 'FUTURES';
+  timeframe: string;
+  includeTrades: boolean;
+  includeOrderBook: boolean;
+}
+
+export interface BinanceWsStreamCallbacks {
+  onCandleUpdate: (candle: StoredCandle, isClosed: boolean) => void;
+  onTradeUpdate: (tick: TimeSalesTick) => void;
+  onOrderBookUpdate: (snapshot: OrderBookSnapshotDTO) => void;
+  onOrderBookResyncNeeded: (instrumentId: string, symbol: string) => void;
+  onReconnectGapHeal?: (productType: 'SPOT' | 'FUTURES') => void;
+}
+
+export interface BinanceWsTelemetry {
+  enabled: boolean;
+  spotState: 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING';
+  futuresState: 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING';
+  activeStreams: number;
+  ticksReceived: number;
+  ticksPerSec: number;
+  candlesReceived: number;
+  depthUpdatesReceived: number;
+  sequenceGapsDetected: number;
+  reconnectCount: number;
+  avgLatencyMs: number;
+  lastMessageAtMs: number;
+}
+
+/**
+ * Zero-allocation O(1) rolling 5-second tick/event rate meter for live feed telemetry.
+ */
+export class RollingTickRateMeter {
+  private readonly bucketsSec = new Int32Array(5);
+  private readonly bucketsCount = new Uint32Array(5);
+
+  public record(nowMs = Date.now(), count = 1): void {
+    const sec = Math.floor(nowMs / 1000);
+    const slot = ((sec % 5) + 5) % 5;
+    if (this.bucketsSec[slot] !== sec) {
+      this.bucketsSec[slot] = sec;
+      this.bucketsCount[slot] = count;
+    } else {
+      this.bucketsCount[slot] += count;
+    }
+  }
+
+  public getRatePerSec(nowMs = Date.now()): number {
+    const nowSec = Math.floor(nowMs / 1000);
+    let total = 0;
+    let activeWindow = 0;
+    for (let i = 0; i < 5; i += 1) {
+      const age = nowSec - this.bucketsSec[i];
+      if (this.bucketsSec[i] > 0 && age >= 0 && age < 5) {
+        total += this.bucketsCount[i];
+        if (age + 1 > activeWindow) activeWindow = age + 1;
+      }
+    }
+    if (total === 0) return 0;
+    const denom = Math.max(1, Math.min(5, activeWindow));
+    return Number((total / denom).toFixed(1));
+  }
+
+  public reset(): void {
+    this.bucketsSec.fill(0);
+    this.bucketsCount.fill(0);
+  }
+}
+
+const BINANCE_NATIVE_KLINE_MAP: Record<string, string> = {
+  '1m': '1m',
+  '3m': '3m',
+  '5m': '5m',
+  '15m': '15m',
+  '30m': '30m',
+  '1h': '1h',
+  '2h': '2h',
+  '4h': '4h',
+  '6h': '6h',
+  '8h': '8h',
+  '12h': '12h',
+  '1D': '1d',
+  '1d': '1d',
+  '3D': '3d',
+  '1W': '1w',
+  '1w': '1w',
+  '1M': '1M',
+};
+
+export function isBinanceWsNativeTimeframe(timeframe: string): boolean {
+  return Boolean(BINANCE_NATIVE_KLINE_MAP[timeframe.trim()]);
+}
+
+/**
+ * Sequence-ID validated local L2 OrderBook state machine (Binance Spot & Futures protocol).
+ */
+export class L2SequenceBook {
+  public readonly instrumentId: string;
+  public readonly symbol: string;
+  public readonly productType: 'SPOT' | 'FUTURES';
+  public readonly provider: 'BINANCE_SPOT' | 'BINANCE_FUTURES';
+  private readonly bids = new Map<number, number>();
+  private readonly asks = new Map<number, number>();
+  private lastUpdateId = 0;
+  private lastExchangeTimestampMs: number | null = null;
+  private tickSize = 0.01;
+  private synced = false;
+  private snapshotCount = 0;
+  private updateCount = 0;
+  private gapResyncCount = 0;
+  private staleEventsCount = 0;
+  private bufferedDiffs: Array<{
+    U: number;
+    u: number;
+    pu?: number;
+    b: Array<[string, string]>;
+    a: Array<[string, string]>;
+    E: number;
+  }> = [];
+
+  constructor(instrumentId: string, symbol: string, productType: 'SPOT' | 'FUTURES') {
+    this.instrumentId = instrumentId;
+    this.symbol = symbol;
+    this.productType = productType;
+    this.provider = productType === 'FUTURES' ? 'BINANCE_FUTURES' : 'BINANCE_SPOT';
+  }
+
+  public isSynced(): boolean {
+    return this.synced;
+  }
+
+  public getLastUpdateId(): number {
+    return this.lastUpdateId;
+  }
+
+  /**
+   * Seed local book from an authoritative REST snapshot (`lastUpdateId` from exchange depth API)
+   * and replay any buffered WS diffs that bridge cleanly after `lastUpdateId`.
+   */
+  public seedSnapshot(snapshot: OrderBookSnapshotDTO, lastUpdateId: number): void {
+    this.bids.clear();
+    this.asks.clear();
+    for (const lv of snapshot.bids) {
+      if (lv.price > 0 && lv.quantity > 0) this.bids.set(lv.price, lv.quantity);
+    }
+    for (const lv of snapshot.asks) {
+      if (lv.price > 0 && lv.quantity > 0) this.asks.set(lv.price, lv.quantity);
+    }
+    if (Number.isFinite(snapshot.tickSize) && snapshot.tickSize > 0) {
+      this.tickSize = snapshot.tickSize;
+    }
+    this.lastUpdateId = Math.max(0, Math.floor(lastUpdateId));
+    this.lastExchangeTimestampMs = snapshot.exchangeTimestampMs ?? Date.now();
+    this.synced = this.lastUpdateId > 0;
+    if (this.synced) {
+      this.snapshotCount += 1;
+    }
+
+    if (this.synced && this.bufferedDiffs.length > 0) {
+      const toReplay = this.bufferedDiffs;
+      this.bufferedDiffs = [];
+      for (let i = 0; i < toReplay.length; i += 1) {
+        const diff = toReplay[i];
+        if (diff.u <= this.lastUpdateId) continue;
+        const bridges =
+          this.productType === 'FUTURES'
+            ? diff.U <= this.lastUpdateId && diff.u >= this.lastUpdateId
+            : diff.U <= this.lastUpdateId + 1 && diff.u >= this.lastUpdateId + 1;
+        if (bridges || (diff.pu !== undefined && diff.pu === this.lastUpdateId)) {
+          this.applyLevels(diff.b, diff.a);
+          this.lastUpdateId = diff.u;
+          this.lastExchangeTimestampMs = diff.E;
+          this.updateCount += 1;
+        } else {
+          // Sequence gap encountered during replay: mark unsynced and retain remaining diffs for next resync
+          this.synced = false;
+          this.gapResyncCount += 1;
+          this.bufferedDiffs = toReplay.slice(i);
+          break;
+        }
+      }
+    } else {
+      this.bufferedDiffs = [];
+    }
+  }
+
+  /**
+   * Apply a Binance depth diff event.
+   * Returns `'APPLIED'`, `'STALE_DROPPED'`, `'BUFFERED_AWAITING_SNAPSHOT'`, or `'SEQUENCE_GAP'`.
+   */
+  public applyDiff(diff: {
+    U: number;
+    u: number;
+    pu?: number;
+    b: Array<[string, string]>;
+    a: Array<[string, string]>;
+    E: number;
+  }): 'APPLIED' | 'STALE_DROPPED' | 'BUFFERED_AWAITING_SNAPSHOT' | 'SEQUENCE_GAP' {
+    if (!this.synced) {
+      this.bufferedDiffs.push(diff);
+      if (this.bufferedDiffs.length > 64) {
+        this.bufferedDiffs.shift();
+      }
+      return 'BUFFERED_AWAITING_SNAPSHOT';
+    }
+
+    if (diff.u <= this.lastUpdateId) {
+      this.staleEventsCount += 1;
+      return 'STALE_DROPPED';
+    }
+
+    let validNext = false;
+    if (this.productType === 'FUTURES') {
+      if (typeof diff.pu === 'number' && Number.isFinite(diff.pu)) {
+        validNext =
+          diff.pu === this.lastUpdateId ||
+          (diff.U <= this.lastUpdateId && diff.u >= this.lastUpdateId);
+      } else {
+        validNext = diff.U <= this.lastUpdateId + 1 && diff.u >= this.lastUpdateId + 1;
+      }
+    } else {
+      validNext = diff.U <= this.lastUpdateId + 1 && diff.u >= this.lastUpdateId + 1;
+    }
+
+    if (!validNext) {
+      this.synced = false;
+      this.gapResyncCount += 1;
+      this.bufferedDiffs = [diff];
+      return 'SEQUENCE_GAP';
+    }
+
+    this.applyLevels(diff.b, diff.a);
+    this.lastUpdateId = diff.u;
+    this.lastExchangeTimestampMs = diff.E;
+    this.updateCount += 1;
+    return 'APPLIED';
+  }
+
+  private applyLevels(b: Array<[string, string]>, a: Array<[string, string]>): void {
+    for (const [pStr, qStr] of b) {
+      const p = Number(pStr);
+      const q = Number(qStr);
+      if (!Number.isFinite(p) || p <= 0) continue;
+      if (!Number.isFinite(q) || q <= 0) {
+        this.bids.delete(p);
+      } else {
+        this.bids.set(p, q);
+      }
+    }
+    for (const [pStr, qStr] of a) {
+      const p = Number(pStr);
+      const q = Number(qStr);
+      if (!Number.isFinite(p) || p <= 0) continue;
+      if (!Number.isFinite(q) || q <= 0) {
+        this.asks.delete(p);
+      } else {
+        this.asks.set(p, q);
+      }
+    }
+    // Bound in-memory L2 map to prevent unbounded growth in long sessions
+    if (this.bids.size > 400) {
+      const sorted = Array.from(this.bids.keys()).sort((x, y) => y - x);
+      for (let i = 200; i < sorted.length; i += 1) this.bids.delete(sorted[i]);
+    }
+    if (this.asks.size > 400) {
+      const sorted = Array.from(this.asks.keys()).sort((x, y) => x - y);
+      for (let i = 200; i < sorted.length; i += 1) this.asks.delete(sorted[i]);
+    }
+  }
+
+  public toSnapshotDTO(depth = 50, timestampMs = Date.now()): OrderBookSnapshotDTO {
+    const sortedBids = Array.from(this.bids.entries())
+      .sort((a, b) => b[0] - a[0])
+      .slice(0, depth);
+    const sortedAsks = Array.from(this.asks.entries())
+      .sort((a, b) => a[0] - b[0])
+      .slice(0, depth);
+
+    let cumBid = 0;
+    const bids: OrderBookLevelDTO[] = sortedBids.map(([price, quantity]) => {
+      cumBid += quantity;
+      return { price, quantity, total: cumBid };
+    });
+
+    let cumAsk = 0;
+    const asks: OrderBookLevelDTO[] = sortedAsks.map(([price, quantity]) => {
+      cumAsk += quantity;
+      return { price, quantity, total: cumAsk };
+    });
+
+    const bestBid = bids.length > 0 ? bids[0].price : null;
+    const bestAsk = asks.length > 0 ? asks[0].price : null;
+    const spread = bestBid !== null && bestAsk !== null ? Math.max(0, bestAsk - bestBid) : null;
+    const midpoint = bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) * 0.5 : null;
+    const spreadPct = spread !== null && midpoint && midpoint > 0 ? (spread / midpoint) * 100 : null;
+
+    return {
+      instrumentId: this.instrumentId,
+      symbol: this.symbol,
+      provider: this.provider,
+      productType: this.productType,
+      tickSize: this.tickSize,
+      status: this.synced ? 'SYNCHRONIZED' : 'RESYNCING',
+      statusReason: this.synced ? null : 'Awaiting L2 sequence resync snapshot',
+      sequence: this.lastUpdateId > 0 ? this.lastUpdateId : null,
+      exchangeTimestampMs: this.lastExchangeTimestampMs,
+      updatedAtMs: timestampMs,
+      requestedDepth: depth,
+      supportedMaxDepth: 500,
+      aggregationStep: 0,
+      rawBidCount: this.bids.size,
+      rawAskCount: this.asks.size,
+      bestBid,
+      bestAsk,
+      spread,
+      spreadPct,
+      midpoint,
+      totalBidQty: cumBid,
+      totalAskQty: cumAsk,
+      bids,
+      asks,
+      metrics: {
+        snapshotCount: this.snapshotCount,
+        updateCount: this.updateCount,
+        gapResyncCount: this.gapResyncCount,
+        staleEventsCount: this.staleEventsCount,
+      },
+    };
+  }
+}
+
+interface EndpointConnection {
+  productType: 'SPOT' | 'FUTURES';
+  ws: WsLike | null;
+  state: 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING';
+  streamsKey: string;
+  reconnectAttempts: number;
+  reconnectTimer: NodeJS.Timeout | null;
+  lastMessageAtMs: number;
+  hadPreviousConnection: boolean;
+}
+
+export interface BinanceWsStreamEngineOptions {
+  callbacks: BinanceWsStreamCallbacks;
+  webSocketCtor?: WebSocketCtorLike | null;
+  staleTimeoutMs?: number;
+  spotWsBaseUrl?: string;
+  futuresWsBaseUrl?: string;
+}
+
+export class BinanceWsStreamEngine {
+  private readonly callbacks: BinanceWsStreamCallbacks;
+  private readonly wsCtor: WebSocketCtorLike | null;
+  private readonly staleTimeoutMs: number;
+  private readonly spotWsBaseUrl: string;
+  private readonly futuresWsBaseUrl: string;
+
+  private readonly leases = new Map<string, WsLeaseSpec>();
+  private readonly books = new Map<string, L2SequenceBook>();
+  private readonly resyncCooldownMs = new Map<string, number>();
+  private readonly endpoints: Record<'SPOT' | 'FUTURES', EndpointConnection>;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private stopped = false;
+
+  private ticksReceived = 0;
+  private readonly tickRateMeter = new RollingTickRateMeter();
+  private candlesReceived = 0;
+  private depthUpdatesReceived = 0;
+  private sequenceGapsDetected = 0;
+  private reconnectCount = 0;
+  private emaLatencyMs = 0;
+  private lastMessageAtMs = 0;
+  private readonly lastInstrumentEventMs = new Map<string, number>();
+
+  constructor(options: BinanceWsStreamEngineOptions) {
+    this.callbacks = options.callbacks;
+    this.wsCtor =
+      options.webSocketCtor !== undefined
+        ? options.webSocketCtor
+        : typeof (globalThis as { WebSocket?: unknown }).WebSocket === 'function'
+          ? ((globalThis as unknown as { WebSocket: WebSocketCtorLike }).WebSocket)
+          : null;
+    this.staleTimeoutMs = Math.max(5_000, options.staleTimeoutMs ?? 30_000);
+    this.spotWsBaseUrl = options.spotWsBaseUrl ?? 'wss://stream.binance.com:9443/stream';
+    this.futuresWsBaseUrl = options.futuresWsBaseUrl ?? 'wss://fstream.binance.com/stream';
+
+    this.endpoints = {
+      SPOT: {
+        productType: 'SPOT',
+        ws: null,
+        state: 'IDLE',
+        streamsKey: '',
+        reconnectAttempts: 0,
+        reconnectTimer: null,
+        lastMessageAtMs: 0,
+        hadPreviousConnection: false,
+      },
+      FUTURES: {
+        productType: 'FUTURES',
+        ws: null,
+        state: 'IDLE',
+        streamsKey: '',
+        reconnectAttempts: 0,
+        reconnectTimer: null,
+        lastMessageAtMs: 0,
+        hadPreviousConnection: false,
+      },
+    };
+  }
+
+  public isAvailable(): boolean {
+    return this.wsCtor !== null;
+  }
+
+  public isInstrumentFresh(instrumentId: string, maxAgeMs = 8_000): boolean {
+    const ts = this.lastInstrumentEventMs.get(instrumentId.toUpperCase()) ?? 0;
+    return ts > 0 && Date.now() - ts <= maxAgeMs;
+  }
+
+  public isOrderBookSynced(instrumentId: string): boolean {
+    return this.books.get(instrumentId.toUpperCase())?.isSynced() ?? false;
+  }
+
+  public syncLeases(activeLeases: readonly WsLeaseSpec[]): void {
+    if (this.stopped || !this.wsCtor) return;
+
+    this.leases.clear();
+    const activeInstruments = new Set<string>();
+    const activeBookInstruments = new Set<string>();
+    for (const lease of activeLeases) {
+      const upperId = lease.instrumentId.toUpperCase();
+      activeInstruments.add(upperId);
+      const key = `${upperId}::${lease.timeframe}`;
+      this.leases.set(key, lease);
+      if (lease.includeOrderBook) {
+        activeBookInstruments.add(upperId);
+        if (!this.books.has(upperId)) {
+          this.books.set(upperId, new L2SequenceBook(upperId, lease.symbol, lease.productType));
+        }
+      }
+    }
+    for (const bookId of this.books.keys()) {
+      if (!activeBookInstruments.has(bookId)) {
+        this.books.delete(bookId);
+        this.resyncCooldownMs.delete(bookId);
+      }
+    }
+    for (const instId of this.lastInstrumentEventMs.keys()) {
+      if (!activeInstruments.has(instId)) {
+        this.lastInstrumentEventMs.delete(instId);
+      }
+    }
+
+    this.reconcileEndpoint('SPOT');
+    this.reconcileEndpoint('FUTURES');
+    this.ensureHeartbeat();
+  }
+
+  public seedOrderBookSnapshot(
+    instrumentId: string,
+    snapshot: OrderBookSnapshotDTO,
+    lastUpdateId: number,
+  ): void {
+    const book = this.books.get(instrumentId.toUpperCase());
+    if (!book) return;
+    book.seedSnapshot(snapshot, lastUpdateId);
+  }
+
+  public forceReconnectAll(): void {
+    if (this.stopped) return;
+    for (const pt of ['SPOT', 'FUTURES'] as const) {
+      const ep = this.endpoints[pt];
+      if (ep.reconnectTimer) {
+        clearTimeout(ep.reconnectTimer);
+        ep.reconnectTimer = null;
+      }
+      if (ep.streamsKey) {
+        this.closeSocket(ep);
+        ep.reconnectAttempts = 0;
+        this.connectEndpoint(ep, ep.streamsKey);
+      }
+    }
+  }
+
+  public stop(): void {
+    this.stopped = true;
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    for (const pt of ['SPOT', 'FUTURES'] as const) {
+      const ep = this.endpoints[pt];
+      if (ep.reconnectTimer) {
+        clearTimeout(ep.reconnectTimer);
+        ep.reconnectTimer = null;
+      }
+      this.closeSocket(ep);
+      ep.state = 'IDLE';
+      ep.streamsKey = '';
+    }
+    this.leases.clear();
+    this.books.clear();
+    this.resyncCooldownMs.clear();
+    this.lastInstrumentEventMs.clear();
+  }
+
+  public getTelemetry(): BinanceWsTelemetry {
+    const activeStreams =
+      (this.endpoints.SPOT.streamsKey ? this.endpoints.SPOT.streamsKey.split('/').length : 0) +
+      (this.endpoints.FUTURES.streamsKey ? this.endpoints.FUTURES.streamsKey.split('/').length : 0);
+    return {
+      enabled: this.wsCtor !== null && !this.stopped,
+      spotState: this.endpoints.SPOT.state,
+      futuresState: this.endpoints.FUTURES.state,
+      activeStreams,
+      ticksReceived: this.ticksReceived,
+      ticksPerSec: this.tickRateMeter.getRatePerSec(),
+      candlesReceived: this.candlesReceived,
+      depthUpdatesReceived: this.depthUpdatesReceived,
+      sequenceGapsDetected: this.sequenceGapsDetected,
+      reconnectCount: this.reconnectCount,
+      avgLatencyMs: Math.round(this.emaLatencyMs * 10) / 10,
+      lastMessageAtMs: this.lastMessageAtMs,
+    };
+  }
+
+  private buildStreamsForProduct(productType: 'SPOT' | 'FUTURES'): string[] {
+    const streams = new Set<string>();
+    for (const lease of this.leases.values()) {
+      if (lease.productType !== productType) continue;
+      const symLower = lease.symbol.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+      if (!symLower) continue;
+
+      const binanceIv = BINANCE_NATIVE_KLINE_MAP[lease.timeframe];
+      if (binanceIv) {
+        streams.add(`${symLower}@kline_${binanceIv}`);
+      }
+      if (lease.includeTrades) {
+        streams.add(`${symLower}@aggTrade`);
+      }
+      if (lease.includeOrderBook) {
+        streams.add(`${symLower}@depth@100ms`);
+      }
+    }
+    return Array.from(streams).sort();
+  }
+
+  private reconcileEndpoint(productType: 'SPOT' | 'FUTURES'): void {
+    const ep = this.endpoints[productType];
+    const streams = this.buildStreamsForProduct(productType);
+    const nextKey = streams.join('/');
+
+    if (
+      nextKey === ep.streamsKey &&
+      (ep.state === 'CONNECTED' || ep.state === 'CONNECTING' || ep.state === 'RECONNECTING')
+    ) {
+      return;
+    }
+
+    if (ep.reconnectTimer) {
+      clearTimeout(ep.reconnectTimer);
+      ep.reconnectTimer = null;
+    }
+
+    if (!nextKey) {
+      this.closeSocket(ep);
+      ep.streamsKey = '';
+      ep.state = 'IDLE';
+      return;
+    }
+
+    ep.streamsKey = nextKey;
+    ep.reconnectAttempts = 0;
+    this.closeSocket(ep);
+    this.connectEndpoint(ep, nextKey);
+  }
+
+  private connectEndpoint(ep: EndpointConnection, streamsKey: string): void {
+    if (this.stopped || !this.wsCtor || !streamsKey) return;
+    const base = ep.productType === 'FUTURES' ? this.futuresWsBaseUrl : this.spotWsBaseUrl;
+    const url = `${base}?streams=${streamsKey}`;
+    ep.state = ep.hadPreviousConnection ? 'RECONNECTING' : 'CONNECTING';
+
+    let ws: WsLike;
+    try {
+      ws = new this.wsCtor(url);
+    } catch {
+      this.scheduleReconnect(ep);
+      return;
+    }
+
+    ep.ws = ws;
+    ws.onopen = () => {
+      if (ep.ws !== ws || this.stopped) return;
+      const wasReconnect = ep.hadPreviousConnection;
+      ep.hadPreviousConnection = true;
+      ep.state = 'CONNECTED';
+      ep.reconnectAttempts = 0;
+      ep.lastMessageAtMs = Date.now();
+      if (wasReconnect) {
+        this.callbacks.onReconnectGapHeal?.(ep.productType);
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (ep.ws !== ws || this.stopped) return;
+      const now = Date.now();
+      ep.lastMessageAtMs = now;
+      this.lastMessageAtMs = now;
+      this.handleRawMessage(ep.productType, ev?.data, now);
+    };
+
+    ws.onerror = () => {
+      // Handled cleanly in onclose -> exponential backoff reconnect
+    };
+
+    ws.onclose = () => {
+      if (ep.ws !== ws) return;
+      ep.ws = null;
+      if (this.stopped || !ep.streamsKey) {
+        ep.state = 'IDLE';
+        return;
+      }
+      this.scheduleReconnect(ep);
+    };
+  }
+
+  private scheduleReconnect(ep: EndpointConnection): void {
+    if (this.stopped || !ep.streamsKey) return;
+    if (ep.reconnectTimer) {
+      clearTimeout(ep.reconnectTimer);
+      ep.reconnectTimer = null;
+    }
+    ep.state = 'RECONNECTING';
+    ep.reconnectAttempts += 1;
+    this.reconnectCount += 1;
+    const delayMs = Math.min(15_000, 1_000 * Math.pow(2, Math.min(4, ep.reconnectAttempts - 1)));
+    ep.reconnectTimer = setTimeout(() => {
+      ep.reconnectTimer = null;
+      if (!this.stopped && ep.streamsKey) {
+        this.connectEndpoint(ep, ep.streamsKey);
+      }
+    }, delayMs);
+    if (typeof (ep.reconnectTimer as { unref?: () => void }).unref === 'function') {
+      (ep.reconnectTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private closeSocket(ep: EndpointConnection): void {
+    const ws = ep.ws;
+    ep.ws = null;
+    if (!ws) return;
+    try {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private ensureHeartbeat(): void {
+    const hasActive = Boolean(this.endpoints.SPOT.streamsKey || this.endpoints.FUTURES.streamsKey);
+    if (!hasActive) {
+      if (this.heartbeatTimer) {
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
+      return;
+    }
+    if (this.heartbeatTimer) return;
+    this.heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      for (const pt of ['SPOT', 'FUTURES'] as const) {
+        const ep = this.endpoints[pt];
+        if (
+          ep.state === 'CONNECTED' &&
+          ep.lastMessageAtMs > 0 &&
+          now - ep.lastMessageAtMs > this.staleTimeoutMs
+        ) {
+          this.closeSocket(ep);
+          this.scheduleReconnect(ep);
+        }
+      }
+    }, 5_000);
+    if (typeof (this.heartbeatTimer as { unref?: () => void }).unref === 'function') {
+      (this.heartbeatTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private recordLatency(eventTimeMs: number, nowMs: number): void {
+    if (!Number.isFinite(eventTimeMs) || eventTimeMs <= 0) return;
+    const sample = Math.max(0, Math.min(60_000, nowMs - eventTimeMs));
+    this.emaLatencyMs = this.emaLatencyMs === 0 ? sample : this.emaLatencyMs * 0.85 + sample * 0.15;
+  }
+
+  private handleRawMessage(
+    productType: 'SPOT' | 'FUTURES',
+    rawData: unknown,
+    nowMs: number,
+  ): void {
+    let parsed: Record<string, unknown>;
+    try {
+      const str = typeof rawData === 'string' ? rawData : String(rawData ?? '');
+      if (!str) return;
+      parsed = JSON.parse(str) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const data = (parsed.data && typeof parsed.data === 'object'
+      ? parsed.data
+      : parsed) as Record<string, unknown>;
+    const eventType = String(data.e ?? '');
+    const symUpper = String(data.s ?? '').toUpperCase();
+    if (!eventType || !symUpper) return;
+
+    const provider = productType === 'FUTURES' ? 'BINANCE_FUTURES' : 'BINANCE_SPOT';
+    const instrumentId = `${provider}:${symUpper}`;
+    this.lastInstrumentEventMs.set(instrumentId, nowMs);
+    this.recordLatency(Number(data.E ?? 0), nowMs);
+
+    if (eventType === 'aggTrade') {
+      const price = Number(data.p);
+      const qty = Number(data.q);
+      const rawTs = Number(data.T ?? data.E);
+      const ts = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : nowMs;
+      if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(qty) || qty <= 0) return;
+      const isBuyerMaker = Boolean(data.m);
+      const tick: TimeSalesTick = {
+        instrumentId,
+        symbol: symUpper,
+        provider,
+        tradeId: String(data.a ?? `${ts}`),
+        timestampMs: ts,
+        price,
+        qty,
+        quoteValue: price * qty,
+        side: isBuyerMaker ? 'SELL' : 'BUY',
+        isBuyerMaker,
+      };
+      this.ticksReceived += 1;
+      this.tickRateMeter.record(nowMs);
+      this.callbacks.onTradeUpdate(tick);
+      return;
+    }
+
+    if (eventType === 'kline') {
+      const k = data.k as Record<string, unknown> | undefined;
+      if (!k || typeof k !== 'object') return;
+      const openTimeMs = Number(k.t);
+      const open = Number(k.o);
+      const high = Number(k.h);
+      const low = Number(k.l);
+      const close = Number(k.c);
+      const volume = Number(k.v);
+      const buyVolume = Number(k.V ?? 0);
+      const tradeCount = Number(k.n ?? 0);
+      const isClosed = Boolean(k.x);
+      const rawIv = String(k.i ?? '');
+      const canonicalTf =
+        rawIv === '1d' ? '1D' : rawIv === '3d' ? '3D' : rawIv === '1w' ? '1W' : rawIv;
+
+      if (
+        !Number.isFinite(openTimeMs) ||
+        !Number.isFinite(open) ||
+        !Number.isFinite(high) ||
+        !Number.isFinite(low) ||
+        !Number.isFinite(close)
+      ) {
+        return;
+      }
+
+      const sellVolume = Math.max(0, volume - (Number.isFinite(buyVolume) ? buyVolume : 0));
+      const candle: StoredCandle = {
+        instrumentId,
+        symbol: symUpper,
+        provider,
+        productType,
+        timeframe: canonicalTf,
+        openTimeMs,
+        open,
+        high,
+        low,
+        close,
+        volume: Number.isFinite(volume) ? volume : 0,
+        buyVolume: Number.isFinite(buyVolume) ? buyVolume : 0,
+        sellVolume,
+        tradeCount: Number.isFinite(tradeCount) ? tradeCount : 0,
+        isComplete: isClosed,
+        source: 'binance_ws',
+        updatedAtMs: nowMs,
+      };
+      this.candlesReceived += 1;
+      this.callbacks.onCandleUpdate(candle, isClosed);
+      return;
+    }
+
+    if (eventType === 'depthUpdate') {
+      const book = this.books.get(instrumentId);
+      if (!book) return;
+      const U = Number(data.U);
+      const u = Number(data.u);
+      const pu = data.pu !== undefined ? Number(data.pu) : undefined;
+      const b = Array.isArray(data.b) ? (data.b as Array<[string, string]>) : [];
+      const a = Array.isArray(data.a) ? (data.a as Array<[string, string]>) : [];
+      if (!Number.isFinite(U) || !Number.isFinite(u)) return;
+
+      const status = book.applyDiff({ U, u, pu, b, a, E: Number(data.E ?? nowMs) });
+      if (status === 'APPLIED') {
+        this.depthUpdatesReceived += 1;
+        this.callbacks.onOrderBookUpdate(book.toSnapshotDTO(50, nowMs));
+      } else if (status === 'SEQUENCE_GAP' || status === 'BUFFERED_AWAITING_SNAPSHOT') {
+        if (status === 'SEQUENCE_GAP') {
+          this.sequenceGapsDetected += 1;
+        }
+        const lastReq = this.resyncCooldownMs.get(instrumentId) ?? 0;
+        if (nowMs - lastReq >= 2_500) {
+          this.resyncCooldownMs.set(instrumentId, nowMs);
+          this.callbacks.onOrderBookResyncNeeded(instrumentId, symUpper);
+        }
+      }
+    }
+  }
+}

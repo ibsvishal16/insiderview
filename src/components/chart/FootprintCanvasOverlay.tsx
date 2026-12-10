@@ -3,18 +3,26 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from 'react';
 import { BarChart3, GripHorizontal, Info, RotateCcw, Settings, X, ZoomIn } from 'lucide-react';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
-import { hexToRgba } from '../../chart-engine/chart-settings';
+import { WebGL2RectBatchRenderer } from '../../tv-engine';
+import { orderflowWorkerClient } from '../../workers/orderflowWorkerClient';
+import {
+  FootprintLabelSpriteAtlas,
+  hexToRgbaCached as hexToRgba,
+} from '../../chart-engine/footprint-sprite-atlas';
 import { useAppStore } from '../../store/useAppStore';
+import { resolveFootprintProvenanceBadge } from '../../utils/liveDataSource';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 import { isSameTimeframe } from '../../utils/timeframe';
 import {
   computeCandleOrderFlowMetrics,
   decimalsOfStep,
+  evaluateClusterSearchMatches,
   evaluateMitigationAndNakedPocs,
   formatFootprintCellVolume,
   formatFootprintVolume,
@@ -26,15 +34,40 @@ import {
 import type {
   AppThemeId,
   CanonicalCandle,
+  ClusterSearchBarDirection,
+  ClusterSearchLocation,
+  ClusterSearchMetric,
   FootprintCandle,
   FootprintDisplaySettings,
   FootprintLiveUpdateEvent,
+  FootprintScalingMode,
+  FootprintStyleMode,
   FootprintTickGroupingMode,
   Instrument,
   StackedImbalanceZone,
   Timeframe,
   UnfinishedBusinessLevel,
 } from '../../types/market';
+
+interface HoveredFootprintCellInfo {
+  x0: number;
+  x1: number;
+  y0: number;
+  y1: number;
+  candleOpenMs: number;
+  priceLevel: number;
+  bidVolume: number;
+  askVolume: number;
+  totalVolume: number;
+  delta: number;
+  tradeCount: number;
+  isPoc: boolean;
+  isBidImb: boolean;
+  isAskImb: boolean;
+  isWhale: boolean;
+  isSearchMatch: boolean;
+  imbalanceRatioLabel: string;
+}
 
 export interface FootprintCanvasHandle {
   setCandles: (candles: FootprintCandle[]) => void;
@@ -80,7 +113,7 @@ const TICK_MULTIPLIER_OPTIONS: ReadonlyArray<{ value: FootprintTickGroupingMode;
   { value: 1000, label: '1000x' },
 ];
 
-const IMBALANCE_RATIO_OPTIONS = [2.0, 2.5, 3.0, 4.0, 5.0] as const;
+const IMBALANCE_RATIO_OPTIONS = [1.5, 2.0, 2.5, 3.0, 4.0, 5.0] as const;
 
 const FP_FONT_FAMILY =
   "'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Roboto', system-ui, sans-serif";
@@ -201,6 +234,68 @@ const DEFAULT_CANDLE_PALETTE: CandleVisualPalette = {
 
 function snapEdge(val: number, dpr: number): number {
   return Math.round(val * dpr) / dpr;
+}
+
+/**
+ * Draw a crisp vertical imbalance indicator bar along the outer left/right edge of a footprint block.
+ * Outer-left edge (`side === 'left'`) denotes Bid/Sell imbalance; outer-right edge
+ * (`side === 'right'`) denotes Ask/Buy imbalance so block edges stand out while values remain crisp.
+ */
+function drawImbalanceCornerMarker(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  side: 'left' | 'right',
+  color: string,
+  dpr = 1,
+): void {
+  if (w < 3 || h < 2) return;
+  const rx = snapEdge(x, dpr);
+  const ry = snapEdge(y, dpr);
+  const rw = Math.max(2, snapEdge(x + w, dpr) - rx);
+  const rh = Math.max(2, snapEdge(y + h, dpr) - ry);
+  const barW = Math.max(2.5, Math.min(3.5, Math.floor(rw * 0.16) || 2.5));
+
+  ctx.fillStyle = color;
+  if (side === 'left') {
+    ctx.fillRect(rx, ry, barW, rh);
+  } else {
+    ctx.fillRect(rx + rw - barW, ry, barW, rh);
+  }
+}
+
+/**
+ * Draw the sleek translucent OHLC body shade extending to the right of the left candle spine
+ * (matches institutional Footprint candlestick aesthetic: crisp thin left OHLC spine + soft
+ * translucent open-to-close body fill).
+ */
+function drawFootprintBodyShade(
+  ctx: CanvasRenderingContext2D,
+  priceToY: (price: number) => number | null,
+  candle: CanonicalCandle,
+  shadeLeft: number,
+  shadeW: number,
+  dpr = 1,
+  isLight = false,
+  palette: CandleVisualPalette = DEFAULT_CANDLE_PALETTE,
+  alphaOverride?: number,
+): void {
+  if (shadeW <= 1) return;
+  const yOpen = priceToY(candle.open);
+  const yClose = priceToY(candle.close);
+  if (yOpen === null || yClose === null) return;
+  const isUp = candle.close >= candle.open;
+  const bodyColor = isUp ? palette.bullColor : palette.bearColor;
+  const xL = snapEdge(shadeLeft, dpr);
+  const xR = snapEdge(shadeLeft + shadeW, dpr);
+  const wPx = Math.max(1, xR - xL);
+  const yTop = snapEdge(Math.min(yOpen, yClose), dpr);
+  const yBot = snapEdge(Math.max(yOpen, yClose), dpr);
+  const hPx = Math.max(Math.max(1.5, 1.5 / dpr), yBot - yTop);
+  ctx.fillStyle = hexToRgba(bodyColor, alphaOverride ?? (isLight ? 0.14 : 0.18));
+  ctx.fillRect(xL, yTop, wPx, hPx);
 }
 
 /**
@@ -431,6 +526,30 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
     const metricsCacheRef = useRef<
       Map<number, { updatedAtMs: number; key: string; metrics: FootprintCandleMetrics }>
     >(new Map());
+    const labelAtlasRef = useRef<FootprintLabelSpriteAtlas | null>(null);
+    if (!labelAtlasRef.current) {
+      labelAtlasRef.current = new FootprintLabelSpriteAtlas(2048);
+    }
+    const gpuRendererRef = useRef<WebGL2RectBatchRenderer | null>(null);
+    const workerScanSeqRef = useRef<number>(0);
+    const lastWorkerRevRef = useRef<number>(-1);
+    useEffect(() => {
+      if (typeof document !== 'undefined') {
+        const gpu = new WebGL2RectBatchRenderer();
+        if (gpu.isAvailable()) {
+          gpuRendererRef.current = gpu;
+        } else {
+          gpu.dispose();
+        }
+      }
+      return () => {
+        labelAtlasRef.current?.clear();
+        if (gpuRendererRef.current) {
+          gpuRendererRef.current.dispose();
+          gpuRendererRef.current = null;
+        }
+      };
+    }, []);
     const rafIdRef = useRef<number>(0);
     const popoverRef = useRef<HTMLDivElement | null>(null);
     const controlsBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -444,6 +563,18 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
     const dragStartRef = useRef<{ mouseX: number; mouseY: number; startX: number; startY: number } | null>(null);
     const [atrMultDraft, setAtrMultDraft] = useState(String(settings.atrMultiplier ?? 1));
     const [atrPeriodDraft, setAtrPeriodDraft] = useState(String(settings.atrPeriod ?? 14));
+    const hoveredCellsCacheRef = useRef<HoveredFootprintCellInfo[]>([]);
+    const lastEffectiveTickStepRef = useRef<number>(0.01);
+    const [hoveredCell, setHoveredCell] = useState<{ cell: HoveredFootprintCellInfo; x: number; y: number } | null>(null);
+    const [clusterSearchHitCount, setClusterSearchHitCount] = useState(0);
+    const lastSearchHitCountRef = useRef(0);
+    const controlsOpenRef = useRef(false);
+    controlsOpenRef.current = controlsOpen;
+    useEffect(() => {
+      if (controlsOpen) {
+        setClusterSearchHitCount(lastSearchHitCountRef.current);
+      }
+    }, [controlsOpen]);
     const isPaperBuySellWidgetOpen = useAppStore((s) => s.isPaperBuySellWidgetOpen);
     const chartSettings = useAppStore((s) => s.chartSettings);
     const showBuySellButtons = chartSettings.tradingShowBuySellButtons ?? true;
@@ -533,44 +664,24 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
     const ohlcCacheRef = useRef<{
       candlesRef: readonly CanonicalCandle[];
       length: number;
+      firstOpenMs: number;
       lastOpenMs: number;
+      lastCandleRef: CanonicalCandle | null;
+      prevCandleRef: CanonicalCandle | null;
       ohlcByOpenMs: Map<number, CanonicalCandle>;
       ohlcBySec: Map<number, CanonicalCandle>;
     } | null>(null);
 
-    const drawCanvas = useCallback(() => {
-      rafIdRef.current = 0;
-      const canvas = canvasRef.current;
+    const renderToContext = useCallback((
+      ctx: CanvasRenderingContext2D,
+      w: number,
+      h: number,
+      dpr: number,
+    ) => {
       const ctrl = controllerRef.current;
-      if (!canvas) return;
-      let ctx: CanvasRenderingContext2D | null = null;
-      try {
-        ctx = canvas.getContext('2d');
-      } catch {
-        ctx = null;
-      }
-      if (!ctx) return;
-
-      const w = Math.max(0, Math.floor(plotBounds.width));
-      const h = Math.max(0, Math.floor(plotBounds.height));
       if (!active || w <= 0 || h <= 0 || !ctrl || ctrl.getIsDisposed()) {
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
         return;
       }
-
-      const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
-      const targetW = Math.round(w * dpr);
-      const targetH = Math.round(h * dpr);
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
-
-      // Always wipe full physical backing buffer in identity space so fractional DPR never leaves edge residue
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
       ctx.save();
       if (typeof ctx.beginPath === 'function' && typeof ctx.rect === 'function' && typeof ctx.clip === 'function') {
@@ -582,9 +693,14 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
 
       const barSpacing = ctrl.getBarSpacing();
       const colWidth = Math.max(4, Math.min(180, barSpacing * 0.92));
-      const validCandles: readonly CanonicalCandle[] = ctrl.getValidCandles();
-      const lastOpenMs =
-        validCandles.length > 0 ? validCandles[validCandles.length - 1].openTimeMs : -1;
+      const validCandles: readonly CanonicalCandle[] =
+        typeof ctrl.getActiveSeriesCandles === 'function'
+          ? ctrl.getActiveSeriesCandles()
+          : ctrl.getValidCandles();
+      const firstOpenMs = validCandles.length > 0 ? validCandles[0].openTimeMs : -1;
+      const lastCandle = validCandles.length > 0 ? validCandles[validCandles.length - 1] : null;
+      const prevCandle = validCandles.length > 1 ? validCandles[validCandles.length - 2] : null;
+      const lastOpenMs = lastCandle ? lastCandle.openTimeMs : -1;
       const cachedOhlc = ohlcCacheRef.current;
       let ohlcByOpenMs: Map<number, CanonicalCandle>;
       let ohlcBySec: Map<number, CanonicalCandle>;
@@ -592,10 +708,22 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         cachedOhlc &&
         cachedOhlc.candlesRef === validCandles &&
         cachedOhlc.length === validCandles.length &&
+        cachedOhlc.firstOpenMs === firstOpenMs &&
         cachedOhlc.lastOpenMs === lastOpenMs
       ) {
         ohlcByOpenMs = cachedOhlc.ohlcByOpenMs;
         ohlcBySec = cachedOhlc.ohlcBySec;
+        // Patch in-place live forming candle updates in O(1) so live spine/wick/body/polarity never freeze!
+        if (lastCandle && cachedOhlc.lastCandleRef !== lastCandle) {
+          ohlcByOpenMs.set(lastCandle.openTimeMs, lastCandle);
+          ohlcBySec.set(Math.floor(lastCandle.openTimeMs / 1000), lastCandle);
+          cachedOhlc.lastCandleRef = lastCandle;
+        }
+        if (prevCandle && cachedOhlc.prevCandleRef !== prevCandle) {
+          ohlcByOpenMs.set(prevCandle.openTimeMs, prevCandle);
+          ohlcBySec.set(Math.floor(prevCandle.openTimeMs / 1000), prevCandle);
+          cachedOhlc.prevCandleRef = prevCandle;
+        }
       } else {
         ohlcByOpenMs = new Map<number, CanonicalCandle>();
         ohlcBySec = new Map<number, CanonicalCandle>();
@@ -606,7 +734,10 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         ohlcCacheRef.current = {
           candlesRef: validCandles,
           length: validCandles.length,
+          firstOpenMs,
           lastOpenMs,
+          lastCandleRef: lastCandle,
+          prevCandleRef: prevCandle,
           ohlcByOpenMs,
           ohlcBySec,
         };
@@ -631,6 +762,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         showBorder: chartSettings.candleBorderVisible ?? true,
         showWick: chartSettings.candleWickVisible ?? true,
       };
+
+      // Reset hover cache on every paint so early returns never leave ghost tooltips on screen
+      hoveredCellsCacheRef.current = [];
 
       const fpMap = candleMapRef.current;
       if (fpMap.size === 0) {
@@ -773,18 +907,41 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         renderedFpSecs.add(Math.floor(entry.fp.candleOpenMs / 1000));
       }
 
-      // ALWAYS draw clean candlesticks for any visible candle that does not have footprint cluster data
+      const isLightEarly = appTheme === 'light';
+      const fallbackAlign = innerCandle
+        ? 'center'
+        : settings.clusterAlignment ?? 'right';
+      // ALWAYS draw sleek OHLC spine + translucent body candlesticks for visible candles without footprint clusters
       for (let idx = visStartIdx; idx <= visEndIdx; idx++) {
         const c = validCandles[idx];
+        if (replayCutoffMs !== null && c.openTimeMs > replayCutoffMs) continue;
         const timeSec = Math.floor(c.openTimeMs / 1000);
         if (renderedFpSecs.has(timeSec)) continue;
         const cx = ctrl.timeToCoordinate(timeSec);
         if (cx === null || cx + colWidth * 0.5 < 0 || cx - colWidth * 0.5 > w) {
           continue;
         }
-        const candleW = Math.max(3, Math.min(24, colWidth * 0.72));
-        const candleLeft = cx - candleW * 0.5;
-        drawCandleOhlcSpine(ctx, mapPriceToY, c, candleLeft, candleW, dpr, candlePalette);
+        const isWideSlot = colWidth >= 14;
+        if (isWideSlot) {
+          const slotW = Math.min(colWidth * 0.76, Math.max(12, colWidth - 4));
+          const slotLeft = cx - slotW * 0.5;
+          const spineW = Math.max(2.5, Math.min(3.5, slotW * 0.08));
+          const shadeW = Math.max(2, slotW - spineW);
+          if (fallbackAlign === 'left') {
+            drawFootprintBodyShade(ctx, mapPriceToY, c, slotLeft, shadeW, dpr, isLightEarly, candlePalette);
+            drawCandleOhlcSpine(ctx, mapPriceToY, c, slotLeft + slotW - spineW, spineW, dpr, candlePalette);
+          } else if (fallbackAlign === 'center') {
+            drawFootprintBodyShade(ctx, mapPriceToY, c, slotLeft, slotW, dpr, isLightEarly, candlePalette);
+            drawCandleOhlcSpine(ctx, mapPriceToY, c, cx - spineW * 0.5, spineW, dpr, candlePalette);
+          } else {
+            drawFootprintBodyShade(ctx, mapPriceToY, c, slotLeft + spineW, shadeW, dpr, isLightEarly, candlePalette);
+            drawCandleOhlcSpine(ctx, mapPriceToY, c, slotLeft, spineW, dpr, candlePalette);
+          }
+        } else {
+          const candleW = Math.max(2, Math.min(10, colWidth * 0.65));
+          const candleLeft = cx - candleW * 0.5;
+          drawCandleOhlcSpine(ctx, mapPriceToY, c, candleLeft, candleW, dpr, candlePalette);
+        }
       }
 
       if (visibleEntries.length === 0) {
@@ -862,15 +1019,29 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       });
 
       const isLight = appTheme === 'light';
-      const styleMode = settings.styleMode ?? 'volume';
+      const styleMode: FootprintStyleMode = settings.styleMode ?? 'bid-ask';
       const isRightSideProfile =
-        !innerCandle && (styleMode === 'volume' || styleMode === 'delta');
+        !innerCandle &&
+        (styleMode === 'volume' || styleMode === 'delta' || styleMode === 'trades');
+      const isBidAskProfileMode = !innerCandle && styleMode === 'bid-ask-profile';
+      const isVolumeDeltaSplitMode = !innerCandle && styleMode === 'volume-delta';
+      const isTradesMode = !innerCandle && styleMode === 'trades';
+      const clusterAlignment = innerCandle
+        ? 'center'
+        : settings.clusterAlignment ?? 'right';
       const pocColor = settings.pocColor ?? '#FACC15';
       const bidImbColor = settings.bidImbalanceColor ?? '#FF6B78';
-      const askImbColor = settings.askImbalanceColor ?? '#2DD4BF';
+      const askImbColor = settings.askImbalanceColor ?? '#22C55E';
       const showCellColor = settings.showCellColor !== false;
+      const showHistogramBars = settings.showVolumeHistogram === true || isBidAskProfileMode;
       const buyCellColor = settings.buyCellColor ?? '#089981';
       const sellCellColor = settings.sellCellColor ?? '#F23645';
+      const scalingMode: FootprintScalingMode = settings.scalingMode ?? 'per-bar';
+      const minNoiseVolFilter = Math.max(0, settings.minClusterVolumeFilter ?? 0);
+      const whaleThreshold = Math.max(0, settings.whaleClusterThreshold ?? 0);
+      const whaleColor = settings.whaleClusterColor ?? '#F59E0B';
+      const clusterSearchEnabled = settings.clusterSearchEnabled === true;
+      const clusterSearchColor = settings.clusterSearchColor ?? '#38BDF8';
       const showNumericLabels =
         settings.showBidAskCells && colWidth >= (isRightSideProfile ? 24 : 46);
       const showFooterDelta = settings.showDelta && colWidth >= 26;
@@ -901,6 +1072,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         return computed;
       };
 
+      const needsMitigationEval = Boolean(
+        settings.extendStackedZones || settings.showNakedPoc || settings.extendUnfinishedLines,
+      );
       const lastValidBar = validCandles.length > 0 ? validCandles[validCandles.length - 1] : null;
       const mitigationCacheKey = `${candlesRevisionRef.current}|${fpMap.size}|${validCandles.length}|${lastValidBar ? `${lastValidBar.openTimeMs}:${lastValidBar.high}:${lastValidBar.low}` : '0'}|${replayCutoffMs ?? 'n'}|${metricsKeyBase}`;
 
@@ -908,7 +1082,11 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       let evaluatedNakedPocs: import('../../types/market').NakedPocLine[];
       let evaluatedUnfinished: UnfinishedBusinessLevel[];
 
-      if (mitigationCacheRef.current && mitigationCacheRef.current.cacheKey === mitigationCacheKey) {
+      if (!needsMitigationEval) {
+        evaluatedZones = [];
+        evaluatedNakedPocs = [];
+        evaluatedUnfinished = [];
+      } else if (mitigationCacheRef.current && mitigationCacheRef.current.cacheKey === mitigationCacheKey) {
         evaluatedZones = mitigationCacheRef.current.zones;
         evaluatedNakedPocs = mitigationCacheRef.current.nakedPocs;
         evaluatedUnfinished = mitigationCacheRef.current.unfinishedLevels;
@@ -958,8 +1136,227 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       }
 
       const spineColor = isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(203, 213, 225, 0.22)';
+      const statsPlacement = settings.barStatsPlacement === 'candle' ? 'candle' : 'table';
+      const summaryColumns: Array<{
+        centerX: number;
+        colLeft: number;
+        colWidth: number;
+        bidVol: number;
+        askVol: number;
+        totalVol: number;
+        delta: number;
+        cumDelta: number;
+        deltaChange: number;
+        maxDelta: number;
+        minDelta: number;
+        buyPct: number;
+        sellPct: number;
+        deltaPct: number;
+        tradeCount: number;
+      }> = [];
 
       ctx.textBaseline = 'middle';
+
+      // Trigger off-main-thread Web Worker imbalance/CVD pre-scan whenever candle revision changes (>= 10 bars)
+      if (lastWorkerRevRef.current !== candlesRevisionRef.current && sortedAllFp.length >= 10) {
+        lastWorkerRevRef.current = candlesRevisionRef.current;
+        const seq = ++workerScanSeqRef.current;
+        const workerInput = sortedAllFp.slice(-300).map((c) => ({
+          candleOpenMs: c.candleOpenMs,
+          tickSize: effectiveTickStep,
+          levels: c.levels.map((lv) => ({
+            priceLevel: lv.priceLevel,
+            bidVolume: lv.bidVolume,
+            askVolume: lv.askVolume,
+            totalVolume: lv.totalVolume,
+          })),
+        }));
+        void orderflowWorkerClient
+          .scanFootprintImbalances({
+            candles: workerInput,
+            imbalanceRatioPct: Math.round((settings.imbalanceRatio || 3) * 100),
+            minImbalanceVolume: settings.imbalanceMinVolume || 0,
+            stackedMinCount: settings.stackedImbalanceMinLevels || 3,
+          })
+          .then(() => {
+            if (seq !== workerScanSeqRef.current) return;
+          })
+          .catch(() => {
+            // Non-fatal background worker pre-scan
+          });
+      }
+
+      // Single-draw-call WebGL2 GPU rect batching for all Footprint heat cells, histograms & imbalance bars
+      const fpGpu = gpuRendererRef.current;
+      const gpuPixelW = Math.max(1, Math.round(w * dpr));
+      const gpuPixelH = Math.max(1, Math.round(h * dpr));
+      const useGpuCells = Boolean(fpGpu && fpGpu.isAvailable() && fpGpu.beginFrame(gpuPixelW, gpuPixelH));
+      const deferredPocOutlines: Array<{
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        rad: number;
+        color: string;
+        lw: number;
+      }> = [];
+      const deferredSpines: Array<{
+        candle: CanonicalCandle;
+        left: number;
+        width: number;
+      }> = [];
+      const deferredAuctions: Array<{
+        metrics: FootprintCandleMetrics;
+        colLeft: number;
+        colWidth: number;
+      }> = [];
+      const deferredLabels: Array<{
+        text: string;
+        cx: number;
+        cy: number;
+        maxW: number;
+        font: string;
+        color: string;
+        alpha: number;
+      }> = [];
+
+      const fillCellBatch = (x: number, y: number, rw: number, rh: number, rad: number, color: string) => {
+        if (rw <= 0 || rh <= 0) return;
+        if (useGpuCells && fpGpu) {
+          if (fpGpu.pushRectCss(x * dpr, y * dpr, rw * dpr, rh * dpr, color)) {
+            return;
+          }
+        }
+        fillRoundRect(ctx, x, y, rw, rh, rad, color);
+      };
+
+      const drawImbEdgeBatch = (
+        x: number,
+        y: number,
+        rw: number,
+        rh: number,
+        side: 'left' | 'right',
+        color: string,
+      ) => {
+        if (rw < 3 || rh < 2) return;
+        if (useGpuCells && fpGpu) {
+          const rx = snapEdge(x, dpr);
+          const ry = snapEdge(y, dpr);
+          const barW = Math.max(2, Math.min(3.5, Math.round(rw * 0.14)));
+          const ex = side === 'left' ? rx : rx + rw - barW;
+          if (fpGpu.pushRectCss(ex * dpr, ry * dpr, barW * dpr, rh * dpr, color)) {
+            return;
+          }
+        }
+        drawImbalanceCornerMarker(ctx, x, y, rw, rh, side, color, dpr);
+      };
+
+      const queuePocOutline = (x: number, y: number, rw: number, rh: number, rad: number, color: string, lw: number) => {
+        if (useGpuCells) {
+          deferredPocOutlines.push({ x, y, w: rw, h: rh, rad, color, lw });
+        } else {
+          strokeRoundRect(ctx, x, y, rw, rh, rad, color, lw);
+        }
+      };
+
+      const queueCellLabel = (
+        text: string,
+        cx: number,
+        cy: number,
+        maxW: number,
+        font: string,
+        color: string,
+        alpha: number,
+      ) => {
+        if (useGpuCells) {
+          deferredLabels.push({ text, cx, cy, maxW, font, color, alpha });
+        } else {
+          ctx.globalAlpha = alpha;
+          labelAtlasRef.current!.drawCenteredLabel(ctx, text, cx, cy, maxW, font, color, dpr);
+          ctx.globalAlpha = 1;
+        }
+      };
+
+      // Single fast O(visible levels) pre-pass for ATAS Proportional Viewport Scaling + Auto Cluster Search p92 threshold
+      let globalPeakVol = 1e-9;
+      let globalPeakAbsDelta = 1e-9;
+      let globalPeakSideVol = 1e-9;
+      let globalPeakTrades = 1;
+      const searchSamples: number[] = [];
+      const searchMetric = settings.clusterSearchMetric ?? 'volume';
+      const searchLoc = settings.clusterSearchLocation ?? 'any';
+      const searchBarDir = settings.clusterSearchBarDirection ?? 'any';
+      const needGlobalPrepass =
+        scalingMode === 'visible-viewport' ||
+        (clusterSearchEnabled && (settings.clusterSearchMin ?? 0) <= 0 && searchMetric !== 'imbalance');
+      if (needGlobalPrepass) {
+        for (const { fp: fpCandle } of visibleEntries) {
+          const rawOhlc =
+            ohlcByOpenMs.get(fpCandle.candleOpenMs) ??
+            ohlcBySec.get(Math.floor(fpCandle.candleOpenMs / 1000));
+          const m = getBarMetrics(fpCandle, rawOhlc ? rawOhlc.close < rawOhlc.open : undefined);
+          const barOpen = rawOhlc?.open ?? m.levels[0]?.priceLevel ?? 0;
+          const barClose = rawOhlc?.close ?? m.levels[m.levels.length - 1]?.priceLevel ?? 0;
+          const barBodyLow = Math.min(barOpen, barClose);
+          const barBodyHigh = Math.max(barOpen, barClose);
+          const isBullBar = barClose >= barOpen;
+          const dirOk =
+            searchBarDir === 'any' ||
+            (searchBarDir === 'bullish' && isBullBar) ||
+            (searchBarDir === 'bearish' && !isBullBar);
+          const maxLvP = m.levels.length > 0 ? m.levels[m.levels.length - 1].priceLevel : 0;
+          const minLvP = m.levels.length > 0 ? m.levels[0].priceLevel : 0;
+          const halfStep = Math.max(1e-9, effectiveTickStep * 0.55);
+
+          for (const lv of m.levels) {
+            if (lv.totalVolume > globalPeakVol) globalPeakVol = lv.totalVolume;
+            const ad = Math.abs(lv.delta);
+            if (ad > globalPeakAbsDelta) globalPeakAbsDelta = ad;
+            if (lv.bidVolume > globalPeakSideVol) globalPeakSideVol = lv.bidVolume;
+            if (lv.askVolume > globalPeakSideVol) globalPeakSideVol = lv.askVolume;
+            if (lv.tradeCount > globalPeakTrades) globalPeakTrades = lv.tradeCount;
+            if (clusterSearchEnabled && (settings.clusterSearchMin ?? 0) <= 0 && searchMetric !== 'imbalance' && dirOk) {
+              const binMid = lv.priceLevel + effectiveTickStep * 0.5;
+              const locOk =
+                searchLoc === 'any' ||
+                (searchLoc === 'body' && binMid >= barBodyLow - halfStep * 0.5 && binMid <= barBodyHigh + halfStep * 0.5) ||
+                (searchLoc === 'upper-wick' && binMid > barBodyHigh + 1e-9) ||
+                (searchLoc === 'lower-wick' && binMid < barBodyLow - 1e-9) ||
+                (searchLoc === 'high-low' && (Math.abs(lv.priceLevel - maxLvP) <= halfStep || Math.abs(lv.priceLevel - minLvP) <= halfStep));
+              if (!locOk) continue;
+              const sVal =
+                searchMetric === 'delta-abs'
+                  ? ad
+                  : searchMetric === 'delta-pos'
+                    ? lv.delta > 0
+                      ? lv.delta
+                      : 0
+                    : searchMetric === 'delta-neg'
+                      ? lv.delta < 0
+                        ? -lv.delta
+                        : 0
+                      : searchMetric === 'bid'
+                        ? lv.bidVolume
+                        : searchMetric === 'ask'
+                          ? lv.askVolume
+                          : searchMetric === 'trades'
+                            ? lv.tradeCount
+                            : lv.totalVolume;
+              if (sVal > 0) searchSamples.push(sVal);
+            }
+          }
+        }
+      }
+      let autoClusterSearchMin = 0;
+      if (searchSamples.length > 0 && searchMetric !== 'imbalance') {
+        searchSamples.sort((a, b) => a - b);
+        autoClusterSearchMin = searchSamples[Math.min(searchSamples.length - 1, Math.floor(searchSamples.length * 0.92))];
+      }
+
+      lastEffectiveTickStepRef.current = effectiveTickStep;
+      const hoverCellHits: HoveredFootprintCellInfo[] = [];
+      const captureHoverCells = settings.showClusterHoverInspector !== false && !innerCandle;
+      let totalClusterSearchHits = 0;
 
       for (const { fp: fpCandle, centerX } of visibleEntries) {
         const colLeft = centerX - colWidth * 0.5;
@@ -995,8 +1392,17 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               })()
             : null);
 
-        // Mark candles with reconnect gaps or recent-only backfill honestly
-        if (metrics.hasGapOrIncomplete && fpCandle.levels.length > 0) {
+        // Mark candles ONLY when actual data degradation or reconnect gap exists (never on normal forming live candles)
+        const hasActualGapOrDegraded = Boolean(
+          fpCandle.hasMissingData ||
+            fpCandle.completenessStatus === 'PARTIAL_RECONNECT_GAP' ||
+            fpCandle.completenessStatus === 'RECENT_TRADES_ONLY' ||
+            fpCandle.completenessStatus === 'GAP_DETECTED' ||
+            fpCandle.completenessStatus === 'BACKFILL_UNAVAILABLE' ||
+            fpCandle.completenessStatus === 'DEGRADED_LOCAL_OVERFLOW' ||
+            fpCandle.completenessStatus === 'DEGRADED_UNKNOWN_ATTRIBUTION',
+        );
+        if (hasActualGapOrDegraded && fpCandle.levels.length > 0) {
           const lowPrice = metrics.levels[0].priceLevel;
           const highPrice = metrics.levels[metrics.levels.length - 1].priceLevel + effectiveTickStep;
           const yLow = mapPriceToY(lowPrice);
@@ -1090,12 +1496,36 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         const pocOutlineColor = isLight ? '#d97706' : pocColor;
         const cellRad = showNumericLabels ? 2 : 0;
 
-        // Draw Allrounder-Engine translucent rounded Cluster Box + Blue VA Left Rail
+        // Evaluate ATAS Cluster Search matches on this bar
+        let barSearchMatches: Map<number, import('../../types/market').ClusterSearchMatch> | null = null;
+        if (clusterSearchEnabled && metrics.levels.length > 0) {
+          const buyImbSet = new Set<number>();
+          const sellImbSet = new Set<number>();
+          for (let li = 0; li < metrics.levels.length; li += 1) {
+            if (metrics.levels[li].isAskImbalance) buyImbSet.add(li);
+            if (metrics.levels[li].isBidImbalance) sellImbSet.add(li);
+          }
+          barSearchMatches = evaluateClusterSearchMatches({
+            candleOpenMs: fpCandle.candleOpenMs,
+            levels: metrics.levels,
+            effectiveTickStep,
+            open: ohlcCandle?.open ?? metrics.levels[0].priceLevel,
+            high: ohlcCandle?.high ?? metrics.levels[metrics.levels.length - 1].priceLevel,
+            low: ohlcCandle?.low ?? metrics.levels[0].priceLevel,
+            close: ohlcCandle?.close ?? metrics.levels[metrics.levels.length - 1].priceLevel,
+            settings,
+            imbalanceIndices: { buyIndices: buyImbSet, sellIndices: sellImbSet },
+            autoMinThreshold: autoClusterSearchMin,
+          });
+          totalClusterSearchHits += barSearchMatches.size;
+        }
+
+        // Draw optional Cluster Box + VA Left Rail only when explicitly enabled (borderless sleek mode by default)
         if (showNumericLabels && boxTopY !== null && boxBotY !== null && boxBotY > boxTopY) {
           const boxX = Math.round(colLeft + 1);
           const boxW = Math.max(10, Math.round(colWidth - 2));
           const boxH = Math.max(12, boxBotY - boxTopY);
-          if (settings.showClusterBorder !== false) {
+          if (settings.showClusterBorder === true) {
             fillRoundRect(
               ctx,
               boxX + 0.5,
@@ -1117,7 +1547,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
             );
           }
 
-          if (settings.showValueArea !== false && vaTopPrice !== null && vaBottomPrice !== null) {
+          if (settings.showValueArea === true && vaTopPrice !== null && vaBottomPrice !== null) {
             const yVaTop = mapPriceToY(vaTopPrice);
             const yVaBot = mapPriceToY(vaBottomPrice);
             if (yVaTop !== null && yVaBot !== null) {
@@ -1145,27 +1575,76 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
 
         if (isRightSideProfile) {
           // =========================================================================
-          // Allrounder-Engine ATAS Style (Total Volume & Delta Single-Side Clusters):
-          // Rounded cluster card, crisp OHLC spine on left, full-width heatmap cells
-          // with subtle inner proportional histogram bars, 3px imbalance edge bars,
-          // amber POC outline, and centered Inter typography.
+          // Total Volume & Delta Single-Side Clusters (Left / Middle / Right of Spine):
+          // Rounded cluster cells with Buy(Green)/Sell(Red) heatmap gradient, inner
+          // proportional histogram bars, corner imbalance markers, amber POC outline,
+          // and centered Inter typography.
           // =========================================================================
           const isCompactZoom = colWidth < 24;
           const spineW = ohlcCandle
             ? isCompactZoom
-              ? Math.max(3, Math.min(20, colWidth * 0.65))
-              : Math.max(4, Math.min(5, colWidth * 0.085))
+              ? Math.max(2.5, Math.min(12, colWidth * 0.35))
+              : Math.max(2.5, Math.min(3.5, colWidth * 0.06))
             : 0;
-          const spineLeft = isCompactZoom ? centerX - spineW * 0.5 : colLeft + 5;
-          const cellStartX = isCompactZoom ? colLeft + 1 : ohlcCandle ? spineLeft + spineW + 4 : colLeft + 4;
-          const cellW = Math.max(4, colRight - cellStartX - 3);
+          const padX = isCompactZoom ? 2 : 4;
+          const gapX = isCompactZoom ? 1 : 3;
+          let spineLeft: number;
+          let cellStartX: number;
+          let cellW: number;
+          let shadeLeft: number;
+          let shadeW: number;
+          if (clusterAlignment === 'left') {
+            spineLeft = colRight - padX - spineW;
+            cellStartX = colLeft + 2;
+            const cellEnd = ohlcCandle ? spineLeft - gapX : colRight - 2;
+            cellW = Math.max(4, cellEnd - cellStartX);
+            shadeLeft = colLeft + 2;
+            shadeW = Math.max(2, spineLeft - shadeLeft);
+          } else if (clusterAlignment === 'center') {
+            spineLeft = centerX - spineW * 0.5;
+            cellStartX = colLeft + 2;
+            cellW = Math.max(4, colWidth - 4);
+            shadeLeft = colLeft + 2;
+            shadeW = Math.max(2, colWidth - 4);
+          } else {
+            spineLeft = colLeft + padX;
+            cellStartX = ohlcCandle ? spineLeft + spineW + gapX : colLeft + 3;
+            cellW = Math.max(4, colRight - cellStartX - 2);
+            shadeLeft = spineLeft + spineW;
+            shadeW = Math.max(2, colRight - shadeLeft - 2);
+          }
+          // Translucent OHLC body shade behind cluster; draw spine first when centered so labels remain legible
+          if (ohlcCandle) {
+            drawFootprintBodyShade(
+              ctx,
+              mapPriceToY,
+              ohlcCandle,
+              shadeLeft,
+              shadeW,
+              dpr,
+              isLight,
+              candlePalette,
+            );
+            if (clusterAlignment === 'center') {
+              drawCandleOhlcSpine(ctx, mapPriceToY, ohlcCandle, spineLeft, spineW, dpr, candlePalette);
+            }
+          }
           const isDeltaMode = styleMode === 'delta';
-          const peakMetric = metrics.levels.reduce(
-            (m, lv) => Math.max(m, isDeltaMode ? Math.abs(lv.delta) : lv.totalVolume),
+          const localPeakMetric = metrics.levels.reduce(
+            (m, lv) => Math.max(m, isDeltaMode ? Math.abs(lv.delta) : isTradesMode ? lv.tradeCount : lv.totalVolume),
             1e-9,
           );
+          const peakMetric =
+            scalingMode === 'visible-viewport'
+              ? isDeltaMode
+                ? globalPeakAbsDelta
+                : isTradesMode
+                  ? globalPeakTrades
+                  : globalPeakVol
+              : localPeakMetric;
 
-          for (const lv of metrics.levels) {
+          for (let li = 0; li < metrics.levels.length; li += 1) {
+            const lv = metrics.levels[li];
             const yBottom = mapPriceToY(lv.priceLevel);
             const yTop = mapPriceToY(lv.priceLevel + effectiveTickStep);
             if (yBottom === null || yTop === null) continue;
@@ -1178,157 +1657,272 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
             const rowGap = rawH >= 9 ? 1.8 : 0.8;
             const drawTop = snapEdge(rowTop + rowGap * 0.5, dpr);
             const drawH = Math.max(1.5, snapEdge(rawH - rowGap, dpr));
-            const metricVal = isDeltaMode ? Math.abs(lv.delta) : lv.totalVolume;
+            const metricVal = isDeltaMode ? Math.abs(lv.delta) : isTradesMode ? lv.tradeCount : lv.totalVolume;
             const intensity = Math.max(0, Math.min(1, metricVal / peakMetric));
             const isPocRow = settings.highlightPoc && lv.isPoc;
             const bidImb = settings.highlightImbalance && lv.isBidImbalance;
             const askImb = settings.highlightImbalance && lv.isAskImbalance;
+            const isNoiseDimmed = minNoiseVolFilter > 0 && lv.totalVolume < minNoiseVolFilter;
+            const isWhaleCell = whaleThreshold > 0 && lv.totalVolume >= whaleThreshold;
+            const isSearchHit = Boolean(barSearchMatches?.has(lv.priceLevel));
+            const isBuyDominant = isDeltaMode ? lv.delta >= 0 : lv.askVolume >= lv.bidVolume;
+            const sideColor = isTradesMode
+              ? '#6366F1'
+              : isBuyDominant
+                ? buyCellColor
+                : sellCellColor;
             const drawW = showNumericLabels ? cellW : Math.max(2, Math.round(intensity * cellW));
+            const dimFactor = isNoiseDimmed ? 0.28 : 1;
+
+            if (captureHoverCells) {
+              const diagBelow = li > 0 ? metrics.levels[li - 1] : null;
+              const diagAbove = li + 1 < metrics.levels.length ? metrics.levels[li + 1] : null;
+              const diagBid = diagBelow && diagBelow.bidVolume > 0 ? diagBelow.bidVolume : 0;
+              const diagAsk = diagAbove && diagAbove.askVolume > 0 ? diagAbove.askVolume : 0;
+              const imbRatio =
+                askImb && diagBid > 0
+                  ? `${(lv.askVolume / diagBid).toFixed(1)}x Buy`
+                  : bidImb && diagAsk > 0
+                    ? `${(lv.bidVolume / diagAsk).toFixed(1)}x Sell`
+                    : askImb
+                      ? 'Buy Imb'
+                      : bidImb
+                        ? 'Sell Imb'
+                        : '';
+              hoverCellHits.push({
+                x0: cellStartX,
+                x1: cellStartX + cellW,
+                y0: rowTop,
+                y1: rowBottom,
+                candleOpenMs: fpCandle.candleOpenMs,
+                priceLevel: lv.priceLevel,
+                bidVolume: lv.bidVolume,
+                askVolume: lv.askVolume,
+                totalVolume: lv.totalVolume,
+                delta: lv.delta,
+                tradeCount: lv.tradeCount,
+                isPoc: isPocRow,
+                isBidImb: bidImb,
+                isAskImb: askImb,
+                isWhale: isWhaleCell,
+                isSearchMatch: isSearchHit,
+                imbalanceRatioLabel: imbRatio,
+              });
+            }
 
             if (settings.showBidAskCells && showCellColor) {
-              if (isDeltaMode) {
-                const pos = lv.delta >= 0;
-                const dFill = hexToRgba(
-                  pos ? buyCellColor : sellCellColor,
-                  (isLight ? 0.14 + 0.24 * intensity : 0.22 + 0.42 * intensity) * settings.cellOpacity,
+              const baseAlpha = (isLight ? 0.14 + 0.24 * intensity : 0.20 + 0.38 * intensity) * settings.cellOpacity * dimFactor;
+              const cFill = isWhaleCell
+                ? hexToRgba(whaleColor, Math.min(0.65, 0.28 + 0.3 * intensity) * settings.cellOpacity)
+                : hexToRgba(sideColor, baseAlpha);
+              fillCellBatch(cellStartX, drawTop, drawW, drawH, cellRad, cFill);
+              if (showHistogramBars && showNumericLabels && metricVal > 0 && !isNoiseDimmed) {
+                const innerW = Math.max(2, Math.round(intensity * cellW));
+                const innerX =
+                  clusterAlignment === 'left' ? cellStartX + drawW - innerW : cellStartX;
+                fillCellBatch(
+                  innerX,
+                  drawTop,
+                  innerW,
+                  drawH,
+                  cellRad,
+                  hexToRgba(sideColor, 0.20 * settings.cellOpacity),
                 );
-                fillRoundRect(ctx, cellStartX, drawTop, drawW, drawH, cellRad, dFill);
-                if (showNumericLabels && Math.abs(lv.delta) > 0) {
-                  const innerW = Math.max(2, Math.round(intensity * cellW));
-                  fillRoundRect(
-                    ctx,
-                    cellStartX,
-                    drawTop,
-                    innerW,
-                    drawH,
-                    cellRad,
-                    hexToRgba(pos ? buyCellColor : sellCellColor, 0.22 * settings.cellOpacity),
-                  );
-                }
-              } else {
-                const vFill = isPocRow
-                  ? hexToRgba(pocOutlineColor, (isLight ? 0.22 : 0.40) * settings.cellOpacity)
-                  : isLight
-                    ? `rgba(59, 130, 246, ${((0.10 + 0.22 * intensity) * settings.cellOpacity).toFixed(2)})`
-                    : `rgba(59, 130, 246, ${((0.18 + 0.42 * intensity) * settings.cellOpacity).toFixed(2)})`;
-                fillRoundRect(ctx, cellStartX, drawTop, drawW, drawH, cellRad, vFill);
-                if (showNumericLabels && lv.totalVolume > 0) {
-                  const innerW = Math.max(2, Math.round(intensity * cellW));
-                  fillRoundRect(
-                    ctx,
-                    cellStartX,
-                    drawTop,
-                    innerW,
-                    drawH,
-                    cellRad,
-                    isLight
-                      ? `rgba(37, 99, 235, ${(0.16 * settings.cellOpacity).toFixed(3)})`
-                      : `rgba(96, 165, 250, ${(0.22 * settings.cellOpacity).toFixed(3)})`,
-                  );
-                }
-              }
-
-              // Crisp 3px Imbalance edge accent bars (Allrounder ATAS style)
-              if (bidImb && drawH >= 4) {
-                ctx.fillStyle = bidImbColor;
-                ctx.fillRect(cellStartX, drawTop, 3, drawH);
-              }
-              if (askImb && drawH >= 4) {
-                ctx.fillStyle = askImbColor;
-                ctx.fillRect(cellStartX + drawW - 3, drawTop, 3, drawH);
               }
 
               if (isPocRow) {
-                strokeRoundRect(ctx, cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, pocOutlineColor, 1.2);
-              } else if (askImb || bidImb) {
-                strokeRoundRect(ctx, cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, askImb ? askImbColor : bidImbColor, 1.1);
+                queuePocOutline(cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, pocOutlineColor, 1.3);
               }
-            } else if (settings.highlightImbalance && (bidImb || askImb)) {
-              // Text / Minimal cell mode in Volume/Delta: still draw vivid imbalance pill + independent 3px bid/ask accent bars
-              const imbColor = askImb ? askImbColor : bidImbColor;
-              fillRoundRect(
-                ctx,
-                cellStartX,
-                drawTop,
-                drawW,
-                drawH,
-                cellRad,
-                hexToRgba(imbColor, (isLight ? 0.22 : 0.34) * settings.cellOpacity),
-              );
-              if (drawH >= 4) {
-                if (bidImb) {
-                  ctx.fillStyle = hexToRgba(bidImbColor, settings.cellOpacity);
-                  ctx.fillRect(cellStartX, drawTop, 3, drawH);
-                }
-                if (askImb) {
-                  ctx.fillStyle = hexToRgba(askImbColor, settings.cellOpacity);
-                  ctx.fillRect(cellStartX + drawW - 3, drawTop, 3, drawH);
-                }
+              if (isWhaleCell) {
+                queuePocOutline(cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, whaleColor, 1.5);
+              }
+              if (isSearchHit) {
+                fillCellBatch(cellStartX, drawTop, drawW, drawH, cellRad, hexToRgba(clusterSearchColor, 0.24));
+                queuePocOutline(cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, clusterSearchColor, 1.8);
+              }
+              if (bidImb) {
+                drawImbEdgeBatch(cellStartX, drawTop, drawW, drawH, 'left', bidImbColor);
+              }
+              if (askImb) {
+                drawImbEdgeBatch(cellStartX, drawTop, drawW, drawH, 'right', askImbColor);
+              }
+            } else {
+              if (settings.showBidAskCells && showHistogramBars && showNumericLabels && metricVal > 0 && !isNoiseDimmed) {
+                const innerW = Math.max(2, Math.round(intensity * cellW));
+                const innerX =
+                  clusterAlignment === 'left' ? cellStartX + drawW - innerW : cellStartX;
+                fillCellBatch(
+                  innerX,
+                  drawTop,
+                  innerW,
+                  drawH,
+                  cellRad,
+                  hexToRgba(sideColor, (isLight ? 0.16 : 0.24) * settings.cellOpacity),
+                );
+              }
+              if (isPocRow) {
+                queuePocOutline(cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, pocOutlineColor, 1.2);
+              }
+              if (isWhaleCell) {
+                queuePocOutline(cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, whaleColor, 1.5);
+              }
+              if (isSearchHit) {
+                fillCellBatch(cellStartX, drawTop, drawW, drawH, cellRad, hexToRgba(clusterSearchColor, 0.24));
+                queuePocOutline(cellStartX + 0.5, drawTop + 0.5, Math.max(2, drawW - 1), Math.max(2, drawH - 1), cellRad, clusterSearchColor, 1.8);
+              }
+              if (bidImb) {
+                drawImbEdgeBatch(cellStartX, drawTop, drawW, drawH, 'left', bidImbColor);
+              }
+              if (askImb) {
+                drawImbEdgeBatch(cellStartX, drawTop, drawW, drawH, 'right', askImbColor);
               }
             }
 
             if (showNumericLabels && rawH >= Math.max(7, settings.fontSize * 0.72)) {
               const centerY = drawTop + drawH * 0.5;
-              const isBold = isPocRow || bidImb || askImb;
-              const cellFontPx = Math.max(6.5, Math.min(settings.fontSize, rawH - 1.5));
-              ctx.globalAlpha = Math.max(0.2, Math.min(1, settings.cellOpacity));
-              ctx.font = `${bidImb || askImb ? 700 : isBold ? 600 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
-              ctx.textAlign = 'center';
+              const isBold = isPocRow || bidImb || askImb || isWhaleCell || isSearchHit;
+              const cellFontPx = Math.round(Math.max(6.5, Math.min(settings.fontSize, rawH - 1.5)) * 2) / 2;
+              const labelFont = `${bidImb || askImb || isSearchHit ? 700 : isBold ? 600 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
+              const labelColor = isSearchHit
+                ? isLight
+                  ? '#0369a1'
+                  : '#7dd3fc'
+                : isWhaleCell
+                  ? isLight
+                    ? '#b45309'
+                    : '#fde68a'
+                  : isTradesMode
+                    ? isLight
+                      ? '#3730a3'
+                      : '#c7d2fe'
+                    : askImb
+                      ? isLight
+                        ? '#047857'
+                        : askImbColor
+                      : bidImb
+                        ? isLight
+                          ? '#be123c'
+                          : bidImbColor
+                        : isLight
+                          ? isBuyDominant
+                            ? '#065f46'
+                            : '#881337'
+                          : isBuyDominant
+                            ? '#a7f3d0'
+                            : '#fecdd3';
               const cellText = isDeltaMode
                 ? `${lv.delta >= 0 ? '+' : '-'}${formatFootprintCellVolume(Math.abs(lv.delta))}`
-                : formatFootprintCellVolume(lv.totalVolume);
-              ctx.fillStyle = askImb
-                ? isLight
-                  ? '#0f766e'
-                  : askImbColor
-                : bidImb
-                  ? isLight
-                    ? '#be123c'
-                    : bidImbColor
-                  : isLight
-                    ? isDeltaMode
-                      ? lv.delta >= 0
-                        ? '#064e3b'
-                        : '#881337'
-                      : '#0f172a'
-                    : isBold
-                      ? '#ffffff'
-                      : '#f1f5f9';
-              ctx.fillText(cellText, Math.round(cellStartX + cellW * 0.5), centerY, cellW - 4);
-              ctx.globalAlpha = 1;
+                : isTradesMode
+                  ? `${Math.max(0, Math.round(lv.tradeCount))}`
+                  : formatFootprintCellVolume(lv.totalVolume);
+              queueCellLabel(
+                cellText,
+                Math.round(cellStartX + cellW * 0.5),
+                centerY,
+                cellW - 4,
+                labelFont,
+                labelColor,
+                Math.max(0.2, Math.min(1, settings.cellOpacity)) * dimFactor,
+              );
             }
           }
 
-          if (ohlcCandle) {
-            drawCandleOhlcSpine(ctx, mapPriceToY, ohlcCandle, spineLeft, spineW, dpr, candlePalette);
+          if (ohlcCandle && clusterAlignment !== 'center') {
+            if (useGpuCells) {
+              deferredSpines.push({ candle: ohlcCandle, left: spineLeft, width: spineW });
+            } else {
+              drawCandleOhlcSpine(ctx, mapPriceToY, ohlcCandle, spineLeft, spineW, dpr, candlePalette);
+            }
           }
         } else {
           // =========================================================================
-          // Allrounder-Engine ATAS Style (Bid × Ask & Inner Footprint):
-          // Rounded cluster card, thin center OHLC spine, full-width crimson/emerald
-          // heatmap cells with inner proportional histogram, 3px outer imbalance edge
-          // accents, full-row amber POC border, and centered Inter typography.
+          // Dual-Side Bid × Ask Footprint (Left / Middle / Right of OHLC Spine):
+          // Rounded cluster cards, Buy(Green)/Sell(Red) heatmap cells with inner
+          // proportional histogram, corner imbalance markers inside block edges,
+          // full-row amber POC border, and centered Inter typography.
           // =========================================================================
           const isCompactZoom = colWidth < 24;
           const spineW = ohlcCandle
             ? isCompactZoom
-              ? Math.max(3, Math.min(20, colWidth * 0.65))
-              : Math.max(4, Math.min(5, colWidth * 0.08))
+              ? Math.max(2.5, Math.min(12, colWidth * 0.35))
+              : Math.max(2.5, Math.min(3.5, colWidth * 0.06))
             : 1;
           const cellGap = showNumericLabels ? 4 : 2;
-          const spineLeft = centerX - spineW * 0.5;
-          const bidTrackRight = Math.round(centerX - cellGap);
-          const askTrackLeft = Math.round(centerX + cellGap);
-          const sideW = Math.max(4, Math.round((colWidth - 6) * 0.5 - cellGap));
-          const bidTrackX = Math.round(bidTrackRight - sideW);
-
-          let maxSideVol = 1e-9;
-          for (const lv of metrics.levels) {
-            if (lv.bidVolume > maxSideVol) maxSideVol = lv.bidVolume;
-            if (lv.askVolume > maxSideVol) maxSideVol = lv.askVolume;
+          const padX = isCompactZoom ? 2 : 4;
+          let spineLeft: number;
+          let bidTrackX: number;
+          let bidTrackRight: number;
+          let askTrackLeft: number;
+          let sideW: number;
+          let shadeLeft: number;
+          let shadeW: number;
+          if (clusterAlignment === 'right') {
+            spineLeft = colLeft + padX;
+            const clusterLeft = Math.round(ohlcCandle ? spineLeft + spineW + (isCompactZoom ? 2 : 3) : colLeft + 3);
+            const clusterRight = Math.round(colRight - 2);
+            const innerGap = showNumericLabels ? 3 : 2;
+            const availW = Math.max(10, clusterRight - clusterLeft - innerGap);
+            sideW = Math.max(4, Math.floor(availW * 0.5));
+            bidTrackX = clusterLeft;
+            bidTrackRight = bidTrackX + sideW;
+            askTrackLeft = bidTrackRight + innerGap;
+            shadeLeft = spineLeft + spineW;
+            shadeW = Math.max(2, clusterRight - shadeLeft);
+          } else if (clusterAlignment === 'left') {
+            spineLeft = colRight - padX - spineW;
+            const clusterLeft = Math.round(colLeft + 2);
+            const clusterRight = Math.round(ohlcCandle ? spineLeft - (isCompactZoom ? 2 : 3) : colRight - 3);
+            const innerGap = showNumericLabels ? 3 : 2;
+            const availW = Math.max(10, clusterRight - clusterLeft - innerGap);
+            sideW = Math.max(4, Math.floor(availW * 0.5));
+            bidTrackX = clusterLeft;
+            bidTrackRight = bidTrackX + sideW;
+            askTrackLeft = bidTrackRight + innerGap;
+            shadeLeft = clusterLeft;
+            shadeW = Math.max(2, spineLeft - shadeLeft);
+          } else {
+            spineLeft = centerX - spineW * 0.5;
+            bidTrackRight = Math.round(centerX - cellGap);
+            askTrackLeft = Math.round(centerX + cellGap);
+            sideW = Math.max(4, Math.round((colWidth - 6) * 0.5 - cellGap));
+            bidTrackX = Math.round(bidTrackRight - sideW);
+            shadeLeft = bidTrackX;
+            shadeW = Math.max(2, sideW * 2 + cellGap * 2);
+          }
+          const fullRowW = Math.max(8, askTrackLeft + sideW - bidTrackX);
+          if (ohlcCandle && !isCompactZoom) {
+            drawFootprintBodyShade(
+              ctx,
+              mapPriceToY,
+              ohlcCandle,
+              shadeLeft,
+              shadeW,
+              dpr,
+              isLight,
+              candlePalette,
+              showNumericLabels ? (isLight ? 0.06 : 0.08) : (isLight ? 0.14 : 0.18),
+            );
           }
 
+          let localMaxSideVol = 1e-9;
+          let localMaxTotVol = 1e-9;
+          let localMaxAbsDelta = 1e-9;
           for (const lv of metrics.levels) {
+            if (lv.bidVolume > localMaxSideVol) localMaxSideVol = lv.bidVolume;
+            if (lv.askVolume > localMaxSideVol) localMaxSideVol = lv.askVolume;
+            if (lv.totalVolume > localMaxTotVol) localMaxTotVol = lv.totalVolume;
+            const ad = Math.abs(lv.delta);
+            if (ad > localMaxAbsDelta) localMaxAbsDelta = ad;
+          }
+          const maxSideVol =
+            scalingMode === 'visible-viewport' ? globalPeakSideVol : localMaxSideVol;
+          const maxVolSplit =
+            scalingMode === 'visible-viewport' ? globalPeakVol : localMaxTotVol;
+          const maxDeltaSplit =
+            scalingMode === 'visible-viewport' ? globalPeakAbsDelta : localMaxAbsDelta;
+
+          for (let li = 0; li < metrics.levels.length; li += 1) {
+            const lv = metrics.levels[li];
             const yBottom = mapPriceToY(lv.priceLevel);
             const yTop = mapPriceToY(lv.priceLevel + effectiveTickStep);
             if (yBottom === null || yTop === null) continue;
@@ -1344,190 +1938,395 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
             const isPocRow = settings.highlightPoc && lv.isPoc;
             const bidImb = settings.highlightImbalance && lv.isBidImbalance;
             const askImb = settings.highlightImbalance && lv.isAskImbalance;
-            const bidIntensity = Math.max(0, Math.min(1, lv.bidVolume / maxSideVol));
-            const askIntensity = Math.max(0, Math.min(1, lv.askVolume / maxSideVol));
+            const isNoiseDimmed = minNoiseVolFilter > 0 && lv.totalVolume < minNoiseVolFilter;
+            const isWhaleCell = whaleThreshold > 0 && lv.totalVolume >= whaleThreshold;
+            const isSearchHit = Boolean(barSearchMatches?.has(lv.priceLevel));
+            const dimFactor = isNoiseDimmed ? 0.28 : 1;
+
+            const bidIntensity = isVolumeDeltaSplitMode
+              ? Math.max(0, Math.min(1, lv.totalVolume / maxVolSplit))
+              : Math.max(0, Math.min(1, lv.bidVolume / maxSideVol));
+            const askIntensity = isVolumeDeltaSplitMode
+              ? Math.max(0, Math.min(1, Math.abs(lv.delta) / maxDeltaSplit))
+              : Math.max(0, Math.min(1, lv.askVolume / maxSideVol));
+
+            if (captureHoverCells) {
+              const diagBelow = li > 0 ? metrics.levels[li - 1] : null;
+              const diagAbove = li + 1 < metrics.levels.length ? metrics.levels[li + 1] : null;
+              const diagBid = diagBelow && diagBelow.bidVolume > 0 ? diagBelow.bidVolume : 0;
+              const diagAsk = diagAbove && diagAbove.askVolume > 0 ? diagAbove.askVolume : 0;
+              const imbRatio =
+                askImb && diagBid > 0
+                  ? `${(lv.askVolume / diagBid).toFixed(1)}x Buy`
+                  : bidImb && diagAsk > 0
+                    ? `${(lv.bidVolume / diagAsk).toFixed(1)}x Sell`
+                    : askImb
+                      ? 'Buy Imb'
+                      : bidImb
+                        ? 'Sell Imb'
+                        : '';
+              hoverCellHits.push({
+                x0: bidTrackX,
+                x1: bidTrackX + fullRowW,
+                y0: rowTop,
+                y1: rowBottom,
+                candleOpenMs: fpCandle.candleOpenMs,
+                priceLevel: lv.priceLevel,
+                bidVolume: lv.bidVolume,
+                askVolume: lv.askVolume,
+                totalVolume: lv.totalVolume,
+                delta: lv.delta,
+                tradeCount: lv.tradeCount,
+                isPoc: isPocRow,
+                isBidImb: bidImb,
+                isAskImb: askImb,
+                isWhale: isWhaleCell,
+                isSearchMatch: isSearchHit,
+                imbalanceRatioLabel: imbRatio,
+              });
+            }
+
+            const leftColor = isVolumeDeltaSplitMode ? '#64748B' : sellCellColor;
+            const rightColor = isVolumeDeltaSplitMode
+              ? lv.delta >= 0
+                ? buyCellColor
+                : sellCellColor
+              : buyCellColor;
 
             if (settings.showBidAskCells && showCellColor) {
-              const bidFill = bidImb
-                ? hexToRgba(
-                    bidImbColor,
-                    (isLight ? 0.19 + 0.15 * bidIntensity : 0.34 + 0.24 * bidIntensity) * settings.cellOpacity,
-                  )
-                : lv.bidVolume > 0
-                  ? isLight
-                    ? `rgba(244, 63, 94, ${((0.09 + 0.16 * bidIntensity) * settings.cellOpacity).toFixed(2)})`
-                    : `rgba(190, 18, 60, ${((0.18 + 0.26 * bidIntensity) * settings.cellOpacity).toFixed(2)})`
-                  : isLight
-                    ? 'rgba(244,63,94,0.04)'
-                    : 'rgba(190,18,60,0.08)';
-              const askFill = askImb
-                ? hexToRgba(
-                    askImbColor,
-                    (isLight ? 0.19 + 0.15 * askIntensity : 0.34 + 0.24 * askIntensity) * settings.cellOpacity,
-                  )
-                : lv.askVolume > 0
-                  ? isLight
-                    ? `rgba(16, 185, 129, ${((0.09 + 0.16 * askIntensity) * settings.cellOpacity).toFixed(2)})`
-                    : `rgba(5, 150, 105, ${((0.18 + 0.26 * askIntensity) * settings.cellOpacity).toFixed(2)})`
-                  : isLight
-                    ? 'rgba(16,185,129,0.04)'
-                    : 'rgba(5,150,105,0.08)';
+              const bidFill = isWhaleCell
+                ? hexToRgba(whaleColor, Math.min(0.55, 0.22 + 0.24 * bidIntensity) * settings.cellOpacity)
+                : (isVolumeDeltaSplitMode ? lv.totalVolume > 0 : lv.bidVolume > 0)
+                  ? hexToRgba(
+                      leftColor,
+                      (isLight ? 0.08 + 0.16 * bidIntensity : 0.12 + 0.24 * bidIntensity) * settings.cellOpacity * dimFactor,
+                    )
+                  : hexToRgba(leftColor, isLight ? 0.03 : 0.05);
+              const askFill = isWhaleCell
+                ? hexToRgba(whaleColor, Math.min(0.55, 0.22 + 0.24 * askIntensity) * settings.cellOpacity)
+                : (isVolumeDeltaSplitMode ? Math.abs(lv.delta) > 0 : lv.askVolume > 0)
+                  ? hexToRgba(
+                      rightColor,
+                      (isLight ? 0.08 + 0.16 * askIntensity : 0.12 + 0.24 * askIntensity) * settings.cellOpacity * dimFactor,
+                    )
+                  : hexToRgba(rightColor, isLight ? 0.03 : 0.05);
 
-              const bidBarW = showNumericLabels ? sideW : Math.max(2, Math.round(bidIntensity * sideW));
-              const askBarW = showNumericLabels ? sideW : Math.max(2, Math.round(askIntensity * sideW));
+              const bidBarW =
+                showNumericLabels && !isBidAskProfileMode
+                  ? sideW
+                  : bidImb
+                    ? Math.max(8, Math.round(Math.max(0.55, bidIntensity) * sideW))
+                    : Math.max(2, Math.round(bidIntensity * sideW));
+              const askBarW =
+                showNumericLabels && !isBidAskProfileMode
+                  ? sideW
+                  : askImb
+                    ? Math.max(8, Math.round(Math.max(0.55, askIntensity) * sideW))
+                    : Math.max(2, Math.round(askIntensity * sideW));
               const bidCellX = Math.round(bidTrackRight - bidBarW);
 
-              // Bid cell + inner proportional histogram bar
-              fillRoundRect(ctx, bidCellX, drawTop, bidBarW, drawH, cellRad, bidFill);
-              if (showNumericLabels && lv.bidVolume > 0) {
-                const innerBidW = Math.max(2, Math.round(bidIntensity * sideW));
-                fillRoundRect(
-                  ctx,
-                  Math.round(bidTrackRight - innerBidW),
-                  drawTop,
-                  innerBidW,
-                  drawH,
-                  cellRad,
-                  hexToRgba(sellCellColor, (isLight ? 0.16 : 0.24) * settings.cellOpacity),
-                );
+              // Left cell (Bid or Volume) + optional proportional histogram bar
+              if (isBidAskProfileMode && showNumericLabels) {
+                const profLeftColor = isWhaleCell ? whaleColor : leftColor;
+                fillCellBatch(bidTrackX, drawTop, sideW, drawH, cellRad, hexToRgba(profLeftColor, (isLight ? 0.04 : 0.06) * dimFactor));
+                if (lv.bidVolume > 0) {
+                  fillCellBatch(
+                    bidCellX,
+                    drawTop,
+                    bidBarW,
+                    drawH,
+                    cellRad,
+                    hexToRgba(profLeftColor, (isLight ? 0.26 + 0.3 * bidIntensity : 0.34 + 0.36 * bidIntensity) * settings.cellOpacity * dimFactor),
+                  );
+                }
+              } else {
+                fillCellBatch(bidCellX, drawTop, bidBarW, drawH, cellRad, bidFill);
+                if (showHistogramBars && showNumericLabels && (isVolumeDeltaSplitMode ? lv.totalVolume > 0 : lv.bidVolume > 0) && !isNoiseDimmed) {
+                  const innerBidW = Math.max(2, Math.round(bidIntensity * sideW));
+                  fillCellBatch(
+                    Math.round(bidTrackRight - innerBidW),
+                    drawTop,
+                    innerBidW,
+                    drawH,
+                    cellRad,
+                    hexToRgba(leftColor, (isLight ? 0.14 : 0.20) * settings.cellOpacity),
+                  );
+                }
               }
-              if (bidImb && !isPocRow) {
-                strokeRoundRect(ctx, bidCellX, drawTop, bidBarW, drawH, cellRad, hexToRgba(bidImbColor, 0.85), 0.9);
-              }
-              if (bidImb && drawH >= 4) {
-                ctx.fillStyle = bidImbColor;
-                ctx.fillRect(bidTrackX - 1, drawTop, 3, drawH);
-              }
-
-              // Ask cell + inner proportional histogram bar
-              fillRoundRect(ctx, askTrackLeft, drawTop, askBarW, drawH, cellRad, askFill);
-              if (showNumericLabels && lv.askVolume > 0) {
-                const innerAskW = Math.max(2, Math.round(askIntensity * sideW));
-                fillRoundRect(
-                  ctx,
-                  askTrackLeft,
-                  drawTop,
-                  innerAskW,
-                  drawH,
-                  cellRad,
-                  hexToRgba(buyCellColor, (isLight ? 0.16 : 0.24) * settings.cellOpacity),
-                );
-              }
-              if (askImb && !isPocRow) {
-                strokeRoundRect(ctx, askTrackLeft, drawTop, askBarW, drawH, cellRad, hexToRgba(askImbColor, 0.85), 0.9);
-              }
-              if (askImb && drawH >= 4) {
-                ctx.fillStyle = askImbColor;
-                ctx.fillRect(askTrackLeft + sideW - 2, drawTop, 3, drawH);
+              if (bidImb) {
+                drawImbEdgeBatch(bidTrackX, drawTop, sideW, drawH, 'left', bidImbColor);
               }
 
-              // Full-row amber/gold POC outline (keeps heatmap tint & numbers crisp)
+              // Right cell (Ask or Signed Delta) + optional proportional histogram bar
+              if (isBidAskProfileMode && showNumericLabels) {
+                const profRightColor = isWhaleCell ? whaleColor : rightColor;
+                fillCellBatch(askTrackLeft, drawTop, sideW, drawH, cellRad, hexToRgba(profRightColor, (isLight ? 0.04 : 0.06) * dimFactor));
+                if (lv.askVolume > 0) {
+                  fillCellBatch(
+                    askTrackLeft,
+                    drawTop,
+                    askBarW,
+                    drawH,
+                    cellRad,
+                    hexToRgba(profRightColor, (isLight ? 0.26 + 0.3 * askIntensity : 0.34 + 0.36 * askIntensity) * settings.cellOpacity * dimFactor),
+                  );
+                }
+              } else {
+                fillCellBatch(askTrackLeft, drawTop, askBarW, drawH, cellRad, askFill);
+                if (showHistogramBars && showNumericLabels && (isVolumeDeltaSplitMode ? Math.abs(lv.delta) > 0 : lv.askVolume > 0) && !isNoiseDimmed) {
+                  const innerAskW = Math.max(2, Math.round(askIntensity * sideW));
+                  fillCellBatch(
+                    askTrackLeft,
+                    drawTop,
+                    innerAskW,
+                    drawH,
+                    cellRad,
+                    hexToRgba(rightColor, (isLight ? 0.14 : 0.20) * settings.cellOpacity),
+                  );
+                }
+              }
+              if (askImb) {
+                drawImbEdgeBatch(askTrackLeft, drawTop, sideW, drawH, 'right', askImbColor);
+              }
+
+              // Full-row amber/gold POC outline
               if (isPocRow) {
-                strokeRoundRect(
-                  ctx,
+                queuePocOutline(
                   bidTrackX + 0.5,
                   drawTop + 0.5,
-                  Math.round(sideW * 2 + cellGap * 2) - 1,
+                  fullRowW - 1,
                   Math.max(2, drawH - 1),
                   cellRad,
                   pocOutlineColor,
-                  1.2,
+                  1.3,
+                );
+              }
+              if (isWhaleCell) {
+                queuePocOutline(
+                  bidTrackX + 0.5,
+                  drawTop + 0.5,
+                  fullRowW - 1,
+                  Math.max(2, drawH - 1),
+                  cellRad,
+                  whaleColor,
+                  1.5,
+                );
+              }
+              if (isSearchHit) {
+                fillCellBatch(bidTrackX, drawTop, fullRowW, drawH, cellRad, hexToRgba(clusterSearchColor, 0.22));
+                queuePocOutline(
+                  bidTrackX + 0.5,
+                  drawTop + 0.5,
+                  fullRowW - 1,
+                  Math.max(2, drawH - 1),
+                  cellRad,
+                  clusterSearchColor,
+                  1.8,
                 );
               }
 
               // Unclassified volume indicator
               if (lv.unclassifiedVolume > 0) {
                 const unclW = Math.max(2, colWidth * 0.35 * lv.unclassifiedShare);
-                ctx.fillStyle = `rgba(148, 163, 184, ${(0.55 * settings.cellOpacity).toFixed(3)})`;
-                ctx.fillRect(centerX - unclW * 0.5, drawTop + drawH - 2, unclW, 2);
-              }
-            } else if (settings.highlightImbalance && (bidImb || askImb)) {
-              // Text / Minimal cell mode: still draw crisp institutional imbalance pill + 3px accent bar
-              if (bidImb) {
-                fillRoundRect(
-                  ctx,
-                  bidTrackX,
-                  drawTop,
-                  sideW,
-                  drawH,
-                  cellRad,
-                  hexToRgba(bidImbColor, (isLight ? 0.22 : 0.34) * settings.cellOpacity),
+                const unclCenter = (bidTrackX + askTrackLeft + sideW) * 0.5;
+                fillCellBatch(
+                  unclCenter - unclW * 0.5,
+                  drawTop + drawH - 2,
+                  unclW,
+                  2,
+                  0,
+                  `rgba(148, 163, 184, ${(0.55 * settings.cellOpacity).toFixed(3)})`,
                 );
-                if (drawH >= 4) {
-                  ctx.fillStyle = hexToRgba(bidImbColor, settings.cellOpacity);
-                  ctx.fillRect(bidTrackX - 1, drawTop, 3, drawH);
+              }
+            } else {
+              if (settings.showBidAskCells && showHistogramBars && showNumericLabels && !isNoiseDimmed) {
+                if (isVolumeDeltaSplitMode ? lv.totalVolume > 0 : lv.bidVolume > 0) {
+                  const innerBidW = Math.max(2, Math.round(bidIntensity * sideW));
+                  fillCellBatch(
+                    Math.round(bidTrackRight - innerBidW),
+                    drawTop,
+                    innerBidW,
+                    drawH,
+                    cellRad,
+                    hexToRgba(leftColor, (isLight ? 0.16 : 0.24) * settings.cellOpacity),
+                  );
+                }
+                if (isVolumeDeltaSplitMode ? Math.abs(lv.delta) > 0 : lv.askVolume > 0) {
+                  const innerAskW = Math.max(2, Math.round(askIntensity * sideW));
+                  fillCellBatch(
+                    askTrackLeft,
+                    drawTop,
+                    innerAskW,
+                    drawH,
+                    cellRad,
+                    hexToRgba(rightColor, (isLight ? 0.16 : 0.24) * settings.cellOpacity),
+                  );
                 }
               }
-              if (askImb) {
-                fillRoundRect(
-                  ctx,
-                  askTrackLeft,
-                  drawTop,
-                  sideW,
-                  drawH,
-                  cellRad,
-                  hexToRgba(askImbColor, (isLight ? 0.22 : 0.34) * settings.cellOpacity),
-                );
-                if (drawH >= 4) {
-                  ctx.fillStyle = hexToRgba(askImbColor, settings.cellOpacity);
-                  ctx.fillRect(askTrackLeft + sideW - 2, drawTop, 3, drawH);
+              if (settings.highlightImbalance) {
+                if (bidImb) {
+                  drawImbEdgeBatch(bidTrackX, drawTop, sideW, drawH, 'left', bidImbColor);
                 }
+                if (askImb) {
+                  drawImbEdgeBatch(askTrackLeft, drawTop, sideW, drawH, 'right', askImbColor);
+                }
+              }
+              if (isPocRow) {
+                queuePocOutline(
+                  bidTrackX + 0.5,
+                  drawTop + 0.5,
+                  fullRowW - 1,
+                  Math.max(2, drawH - 1),
+                  cellRad,
+                  pocOutlineColor,
+                  1.2,
+                );
+              }
+              if (isWhaleCell) {
+                queuePocOutline(
+                  bidTrackX + 0.5,
+                  drawTop + 0.5,
+                  fullRowW - 1,
+                  Math.max(2, drawH - 1),
+                  cellRad,
+                  whaleColor,
+                  1.5,
+                );
+              }
+              if (isSearchHit) {
+                fillCellBatch(bidTrackX, drawTop, fullRowW, drawH, cellRad, hexToRgba(clusterSearchColor, 0.22));
+                queuePocOutline(
+                  bidTrackX + 0.5,
+                  drawTop + 0.5,
+                  fullRowW - 1,
+                  Math.max(2, drawH - 1),
+                  cellRad,
+                  clusterSearchColor,
+                  1.8,
+                );
               }
             }
 
-            // Centered Allrounder-style Bid & Ask numeric labels
+            // Dual numeric labels: Bid×Ask / Bid×Ask Profile OR Volume + Signed Delta Split
             if (showNumericLabels && rawH >= Math.max(7, settings.fontSize * 0.72)) {
               const centerY = drawTop + drawH * 0.5;
-              const cellFontPx = Math.max(6.5, Math.min(settings.fontSize, rawH - 1.5));
-              ctx.globalAlpha = Math.max(0.2, Math.min(1, settings.cellOpacity));
-              ctx.textAlign = 'center';
-              if (lv.bidVolume > 0) {
-                ctx.font = `${bidImb ? 700 : isPocRow ? 600 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
-                ctx.fillStyle = bidImb
-                  ? isLight
-                    ? '#be123c'
-                    : bidImbColor
-                  : isLight
-                    ? '#9f1239'
-                    : '#fecdd3';
-                ctx.fillText(
-                  formatFootprintVolume(lv.bidVolume),
-                  Math.round(bidTrackX + sideW * 0.5),
-                  centerY,
-                  sideW - 3,
-                );
-              }
-              if (lv.askVolume > 0) {
-                ctx.font = `${askImb ? 700 : isPocRow ? 600 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
-                ctx.fillStyle = askImb
-                  ? isLight
-                    ? '#047857'
-                    : askImbColor
-                  : isLight
-                    ? '#065f46'
-                    : '#a7f3d0';
-                ctx.fillText(
-                  formatFootprintVolume(lv.askVolume),
+              const cellFontPx = Math.round(Math.max(6.5, Math.min(settings.fontSize, rawH - 1.5)) * 2) / 2;
+              const labelAlpha = Math.max(0.2, Math.min(1, settings.cellOpacity)) * dimFactor;
+              if (isVolumeDeltaSplitMode) {
+                if (lv.totalVolume > 0) {
+                  const vFont = `${isPocRow || isWhaleCell || isSearchHit ? 700 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
+                  queueCellLabel(
+                    formatFootprintVolume(lv.totalVolume),
+                    Math.round(bidTrackX + sideW * 0.5),
+                    centerY,
+                    sideW - 3,
+                    vFont,
+                    isSearchHit
+                      ? isLight
+                        ? '#0369a1'
+                        : '#7dd3fc'
+                      : isWhaleCell
+                        ? isLight
+                          ? '#b45309'
+                          : '#fde68a'
+                        : isLight
+                          ? '#1e293b'
+                          : '#cbd5e1',
+                    labelAlpha,
+                  );
+                }
+                const dFont = `${isPocRow || isSearchHit ? 700 : 500} ${cellFontPx}px ${FP_FONT_FAMILY}`;
+                const dColor =
+                  lv.delta >= 0
+                    ? isLight
+                      ? '#047857'
+                      : '#6ee7b7'
+                    : isLight
+                      ? '#be123c'
+                      : '#fca5a5';
+                queueCellLabel(
+                  `${lv.delta >= 0 ? '+' : '-'}${formatFootprintCellVolume(Math.abs(lv.delta))}`,
                   Math.round(askTrackLeft + sideW * 0.5),
                   centerY,
                   sideW - 3,
+                  dFont,
+                  dColor,
+                  labelAlpha,
                 );
+              } else {
+                if (lv.bidVolume > 0) {
+                  const bidFont = `${bidImb || isSearchHit ? 700 : isPocRow || isWhaleCell ? 600 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
+                  const bidColor = isSearchHit
+                    ? isLight
+                      ? '#0369a1'
+                      : '#7dd3fc'
+                    : bidImb
+                      ? isLight
+                        ? '#be123c'
+                        : bidImbColor
+                      : isLight
+                        ? '#9f1239'
+                        : '#fca5a5';
+                  queueCellLabel(
+                    formatFootprintVolume(lv.bidVolume),
+                    Math.round(bidTrackX + sideW * 0.5),
+                    centerY,
+                    sideW - 3,
+                    bidFont,
+                    bidColor,
+                    labelAlpha,
+                  );
+                }
+                if (lv.askVolume > 0) {
+                  const askFont = `${askImb || isSearchHit ? 700 : isPocRow || isWhaleCell ? 600 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
+                  const askColor = isSearchHit
+                    ? isLight
+                      ? '#0369a1'
+                      : '#7dd3fc'
+                    : askImb
+                      ? isLight
+                        ? '#047857'
+                        : askImbColor
+                      : isLight
+                        ? '#065f46'
+                        : '#6ee7b7';
+                  queueCellLabel(
+                    formatFootprintVolume(lv.askVolume),
+                    Math.round(askTrackLeft + sideW * 0.5),
+                    centerY,
+                    sideW - 3,
+                    askFont,
+                    askColor,
+                    labelAlpha,
+                  );
+                }
               }
-              ctx.globalAlpha = 1;
             }
           }
 
           // Crisp thin center OHLC candlestick spine drawn cleanly above cells
           if (ohlcCandle && (!innerCandle || isCompactZoom)) {
-            drawCandleOhlcSpine(ctx, mapPriceToY, ohlcCandle, spineLeft, spineW, dpr, candlePalette);
+            if (useGpuCells) {
+              deferredSpines.push({ candle: ohlcCandle, left: spineLeft, width: spineW });
+            } else {
+              drawCandleOhlcSpine(ctx, mapPriceToY, ohlcCandle, spineLeft, spineW, dpr, candlePalette);
+            }
           } else if (ohlcCandle && innerCandle && !isCompactZoom) {
-            drawCandleOhlcSpine(ctx, mapPriceToY, ohlcCandle, spineLeft, spineW, dpr, candlePalette);
+            if (useGpuCells) {
+              deferredSpines.push({ candle: ohlcCandle, left: spineLeft, width: spineW });
+            } else {
+              drawCandleOhlcSpine(ctx, mapPriceToY, ohlcCandle, spineLeft, spineW, dpr, candlePalette);
+            }
           } else if (showNumericLabels && !ohlcCandle) {
+            const spineLineX = Math.round(spineLeft + spineW * 0.5) + 0.5;
             ctx.strokeStyle = spineColor;
             ctx.lineWidth = 1;
             ctx.beginPath();
-            ctx.moveTo(Math.round(centerX) + 0.5, 0);
-            ctx.lineTo(Math.round(centerX) + 0.5, showFooterDelta ? h - 24 : h);
+            ctx.moveTo(spineLineX, 0);
+            ctx.lineTo(
+              spineLineX,
+              showFooterDelta || settings.showBarTotalVolume !== false ? h - 24 : h,
+            );
             ctx.stroke();
           }
 
@@ -1586,20 +2385,23 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         }
 
         // Draw Absorption (ABS), Exhaustion (EXH), LVN Single Prints, and Unfinished Business brackets
-        drawCandleAuctionOverlays({
-          ctx,
-          mapPriceToY,
-          metrics,
-          effectiveTickStep,
-          colLeft,
-          colWidth,
-          plotHeight: h,
-          isLight,
-          settings,
-        });
+        if (useGpuCells) {
+          deferredAuctions.push({ metrics, colLeft, colWidth });
+        } else {
+          drawCandleAuctionOverlays({
+            ctx,
+            mapPriceToY,
+            metrics,
+            effectiveTickStep,
+            colLeft,
+            colWidth,
+            plotHeight: h,
+            isLight,
+            settings,
+          });
+        }
 
-        // Allrounder-Engine Clean 2-Column Header above each Cluster Card (`Delta` | `Cum Δ`)
-        // Plus optional Pro metrics stack when user explicitly enables Trade Count / expanded Pro view
+        // Collect bar metrics cleanly for MotiveWave Summary Table or Above/Below Bar labels
         const showBarHeader = settings.showBarHeaderStats !== false;
         const stats = barStatsMap.get(fpCandle.candleOpenMs);
         const candleDelta = stats ? stats.delta : metrics.candleDelta;
@@ -1607,169 +2409,243 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         const cumDelta = stats ? stats.cumDelta : candleDelta;
         const deltaChange = stats ? stats.deltaChange : candleDelta;
 
-        const headerAnchorTopY =
-          boxTopY !== null
-            ? boxTopY
-            : yBarHigh !== null
-              ? Math.round(yBarHigh - 3)
-              : null;
+        summaryColumns.push({
+          centerX,
+          colLeft,
+          colWidth,
+          bidVol: metrics.totalBidVolume,
+          askVol: metrics.totalAskVolume,
+          totalVol,
+          delta: candleDelta,
+          cumDelta,
+          deltaChange,
+          maxDelta: metrics.maxDelta,
+          minDelta: metrics.minDelta,
+          buyPct: metrics.buyPct,
+          sellPct: metrics.sellPct,
+          deltaPct: metrics.deltaPct,
+          tradeCount: metrics.tradeCount,
+        });
 
-        const metricValPx = Math.max(8, Math.min(16, settings.barStatsFontSize ?? 10));
-        const metricLblPx = Math.max(7, Math.round((metricValPx - 1.5) * 10) / 10);
-        const headerLblOffset = Math.round(metricValPx + 5);
-        const showDeltaCol = settings.showBarDelta !== false || settings.showDelta;
-        const showCumCol = settings.showBarCvd !== false && colWidth >= 56;
-        const cumYOffset =
-          showDeltaCol && showCumCol && isRightSideProfile
-            ? -(headerLblOffset + Math.round(metricLblPx) + 6)
-            : 0;
-        const requiredHeaderTop = headerLblOffset + Math.ceil(metricLblPx) + Math.abs(cumYOffset) + 4;
+        const showDeltaCol = settings.showDelta && settings.showBarDelta !== false;
+        const showCumCol = settings.showBarCvd !== false;
+        const showFooterVolCol = settings.showBarTotalVolume !== false;
 
-        if (
-          (showBarHeader || showFooterDelta) &&
-          colWidth >= 40 &&
-          headerAnchorTopY !== null &&
-          headerAnchorTopY >= requiredHeaderTop
-        ) {
-          const bothCols = showDeltaCol && showCumCol && !isRightSideProfile;
-          const deltaX = bothCols ? Math.round(centerX - colWidth * 0.25) : Math.round(centerX);
-          const cumX = bothCols ? Math.round(centerX + colWidth * 0.25) : Math.round(centerX);
-          const mutedLbl = isLight ? '#64748b' : '#94a3b8';
-          const bullTxt = isLight ? '#059669' : '#10b981';
-          const bearTxt = isLight ? '#dc2626' : '#f43f5e';
-          const headerBaseY = headerAnchorTopY + 1;
+        if (statsPlacement === 'candle') {
+          const headerAnchorTopY =
+            boxTopY !== null
+              ? boxTopY
+              : yBarHigh !== null
+                ? Math.round(yBarHigh - 3)
+                : null;
 
+          const metricValPx = Math.max(8, Math.min(16, settings.barStatsFontSize ?? 10));
+          const metricLblPx = Math.max(7, Math.round((metricValPx - 1.5) * 10) / 10);
+          const headerLblOffset = Math.round(metricValPx + 5);
+          const cumColVisible = showCumCol && colWidth >= 38;
+          const deltaColVisible = showDeltaCol && (showBarHeader || settings.showDelta);
+          const cumYOffset =
+            deltaColVisible && cumColVisible && isRightSideProfile
+              ? -(headerLblOffset + Math.round(metricLblPx) + 6)
+              : 0;
+          const requiredHeaderTop = headerLblOffset + Math.ceil(metricLblPx) + Math.abs(cumYOffset) + 4;
+
+          if (
+            (deltaColVisible || cumColVisible || (showBarHeader && settings.showBarTradeCount === true)) &&
+            colWidth >= 36 &&
+            headerAnchorTopY !== null
+          ) {
+            const clampedTopY = Math.max(requiredHeaderTop, headerAnchorTopY);
+            const bothCols = deltaColVisible && cumColVisible && !isRightSideProfile;
+            const deltaX = bothCols ? Math.round(centerX - colWidth * 0.25) : Math.round(centerX);
+            const cumX = bothCols ? Math.round(centerX + colWidth * 0.25) : Math.round(centerX);
+            const mutedLbl = isLight ? '#64748b' : '#94a3b8';
+            const bullTxt = isLight ? '#059669' : '#10b981';
+            const bearTxt = isLight ? '#dc2626' : '#f43f5e';
+            const headerBaseY = clampedTopY + 1;
+
+            ctx.save();
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'alphabetic';
+            if (deltaColVisible) {
+              ctx.font = `400 ${metricLblPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = mutedLbl;
+              ctx.fillText('Delta', deltaX, headerBaseY - headerLblOffset);
+              ctx.font = `500 ${metricValPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = candleDelta >= 0 ? bullTxt : bearTxt;
+              ctx.fillText(
+                `${candleDelta >= 0 ? '+' : ''}${formatFootprintVolume(candleDelta)}`,
+                deltaX,
+                headerBaseY - 4,
+                Math.max(20, bothCols ? colWidth * 0.48 : colWidth - 4),
+              );
+            }
+            if (cumColVisible) {
+              ctx.font = `400 ${metricLblPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = mutedLbl;
+              ctx.fillText('Cum Δ', cumX, headerBaseY - headerLblOffset + cumYOffset);
+              ctx.font = `500 ${metricValPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = cumDelta >= 0 ? bullTxt : bearTxt;
+              ctx.fillText(
+                `${cumDelta >= 0 ? '+' : ''}${formatFootprintVolume(cumDelta)}`,
+                cumX,
+                headerBaseY - 4 + cumYOffset,
+                Math.max(20, bothCols ? colWidth * 0.48 : colWidth - 4),
+              );
+            }
+
+            if (showBarHeader && settings.showBarTradeCount === true && colWidth >= 60) {
+              const extraLines: Array<{ text: string; color: string }> = [];
+              if (settings.showBarDeltaChange !== false) {
+                extraLines.push({
+                  text: `Δ Ch: ${deltaChange > 0 ? '+' : ''}${formatFootprintVolume(deltaChange)}`,
+                  color: deltaChange >= 0 ? bullTxt : bearTxt,
+                });
+              }
+              if (settings.showBarMaxMinDelta !== false) {
+                extraLines.push({
+                  text: `MΔ: +${formatFootprintVolume(metrics.maxDelta)}/${formatFootprintVolume(metrics.minDelta)}`,
+                  color: isLight ? '#475569' : '#CBD5E1',
+                });
+              }
+              if (settings.showBarBuySellPct !== false) {
+                extraLines.push({
+                  text: `B/S: ${metrics.buyPct}%/${metrics.sellPct}%`,
+                  color: metrics.buyPct >= metrics.sellPct ? bullTxt : bearTxt,
+                });
+              }
+              if (settings.showBarDeltaPct !== false) {
+                extraLines.push({
+                  text: `Δ%: ${metrics.deltaPct > 0 ? '+' : ''}${metrics.deltaPct}%`,
+                  color: metrics.deltaPct >= 0 ? bullTxt : bearTxt,
+                });
+              }
+              if (metrics.tradeCount > 0) {
+                extraLines.push({
+                  text: `T: ${metrics.tradeCount}`,
+                  color: mutedLbl,
+                });
+              }
+              const statFontSize = Math.max(8, Math.min(16, settings.barStatsFontSize ?? 10));
+              const lineH = statFontSize + 3;
+              const extraTopY = Math.max(28, headerBaseY - (headerLblOffset + metricLblPx + Math.abs(cumYOffset) + 4) - extraLines.length * lineH);
+              ctx.font = `500 ${statFontSize}px ${FP_FONT_FAMILY}`;
+              ctx.textBaseline = 'top';
+              extraLines.forEach((ln, idx) => {
+                ctx.fillStyle = ln.color;
+                ctx.fillText(ln.text, centerX, extraTopY + idx * lineH, Math.max(18, colWidth - 4));
+              });
+            }
+            ctx.restore();
+          }
+
+          const footerAnchorBotY =
+            boxBotY !== null
+              ? boxBotY
+              : yBarLow !== null
+                ? Math.round(yBarLow + 3)
+                : null;
+
+          const footerValPx = Math.max(8, Math.min(16, settings.barStatsFontSize ?? 10));
+          const footerLblPx = Math.max(7, Math.round((footerValPx - 1.5) * 10) / 10);
+          const requiredFooterH = Math.round(footerLblPx + 3) + Math.round(footerValPx + 2) + 4;
+
+          if (
+            showFooterVolCol &&
+            colWidth >= 32 &&
+            footerAnchorBotY !== null &&
+            footerAnchorBotY + requiredFooterH < h
+          ) {
+            const mutedLbl = isLight ? '#64748b' : '#94a3b8';
+            const bullTxt = isLight ? '#059669' : '#10b981';
+            const bearTxt = isLight ? '#dc2626' : '#f43f5e';
+            ctx.save();
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'alphabetic';
+
+            const footerLblY = footerAnchorBotY + Math.round(footerLblPx + 3);
+            const footerValY = footerLblY + Math.round(footerValPx + 2);
+
+            if (styleMode === 'trades' && !innerCandle) {
+              ctx.font = `400 ${footerLblPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = mutedLbl;
+              ctx.fillText('Trades', centerX, footerLblY, Math.max(20, colWidth - 4));
+              ctx.font = `500 ${footerValPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = isLight ? '#3730a3' : '#c7d2fe';
+              ctx.fillText(`${Math.max(0, Math.round(metrics.tradeCount))}`, centerX, footerValY, Math.max(20, colWidth - 4));
+            } else if ((styleMode === 'volume' || styleMode === 'delta') && !innerCandle) {
+              ctx.font = `400 ${footerLblPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = mutedLbl;
+              ctx.fillText(colWidth >= 42 ? 'Total Vol' : 'Vol', centerX, footerLblY, Math.max(20, colWidth - 4));
+              ctx.font = `500 ${footerValPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
+              ctx.fillText(formatFootprintVolume(totalVol), centerX, footerValY, Math.max(20, colWidth - 4));
+            } else if (colWidth >= 36) {
+              const sellX = Math.round(centerX - colWidth * 0.25);
+              const buyX = Math.round(centerX + colWidth * 0.25);
+              const compactLabels = colWidth < 52;
+              ctx.font = `400 ${footerLblPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = mutedLbl;
+              ctx.fillText(compactLabels ? 'Sell' : 'Total Sell', sellX, footerLblY, Math.max(16, colWidth * 0.48));
+              ctx.font = `500 ${footerValPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = bearTxt;
+              ctx.fillText(formatFootprintVolume(metrics.totalBidVolume), sellX, footerValY, Math.max(16, colWidth * 0.48));
+
+              ctx.font = `400 ${footerLblPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = mutedLbl;
+              ctx.fillText(compactLabels ? 'Buy' : 'Total Buy', buyX, footerLblY, Math.max(16, colWidth * 0.48));
+              ctx.font = `500 ${footerValPx}px ${FP_FONT_FAMILY}`;
+              ctx.fillStyle = bullTxt;
+              ctx.fillText(formatFootprintVolume(metrics.totalAskVolume), buyX, footerValY, Math.max(16, colWidth * 0.48));
+            }
+            ctx.restore();
+          }
+        }
+      }
+
+      // Composite single-draw-call WebGL2 GPU Footprint cell layer + replay crisp POC outlines, spines & text labels on top
+      if (useGpuCells && fpGpu) {
+        const drawnRects = fpGpu.endFrame();
+        if (drawnRects > 0) {
           ctx.save();
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'alphabetic';
-          if (showDeltaCol) {
-            ctx.font = `400 ${metricLblPx}px ${FP_FONT_FAMILY}`;
-            ctx.fillStyle = mutedLbl;
-            ctx.fillText('Delta', deltaX, headerBaseY - headerLblOffset);
-            ctx.font = `500 ${metricValPx}px ${FP_FONT_FAMILY}`;
-            ctx.fillStyle = candleDelta >= 0 ? bullTxt : bearTxt;
-            ctx.fillText(
-              `${candleDelta >= 0 ? '+' : ''}${formatFootprintVolume(candleDelta)}`,
-              deltaX,
-              headerBaseY - 4,
-              Math.max(20, bothCols ? colWidth * 0.48 : colWidth - 4),
-            );
-          }
-          if (showCumCol) {
-            ctx.font = `400 ${metricLblPx}px ${FP_FONT_FAMILY}`;
-            ctx.fillStyle = mutedLbl;
-            ctx.fillText('Cum Δ', cumX, headerBaseY - headerLblOffset + cumYOffset);
-            ctx.font = `500 ${metricValPx}px ${FP_FONT_FAMILY}`;
-            ctx.fillStyle = cumDelta >= 0 ? bullTxt : bearTxt;
-            ctx.fillText(
-              `${cumDelta >= 0 ? '+' : ''}${formatFootprintVolume(cumDelta)}`,
-              cumX,
-              headerBaseY - 4 + cumYOffset,
-              Math.max(20, bothCols ? colWidth * 0.48 : colWidth - 4),
-            );
-          }
-
-          // Optional Pro telemetry lines above Delta/Cum Δ when Trade Count Pro stack is enabled
-          if (showBarHeader && settings.showBarTradeCount === true && colWidth >= 60) {
-            const extraLines: Array<{ text: string; color: string }> = [];
-            if (settings.showBarDeltaChange !== false) {
-              extraLines.push({
-                text: `Δ Ch: ${deltaChange > 0 ? '+' : ''}${formatFootprintVolume(deltaChange)}`,
-                color: deltaChange >= 0 ? bullTxt : bearTxt,
-              });
-            }
-            if (settings.showBarMaxMinDelta !== false) {
-              extraLines.push({
-                text: `MΔ: +${formatFootprintVolume(metrics.maxDelta)}/${formatFootprintVolume(metrics.minDelta)}`,
-                color: isLight ? '#475569' : '#CBD5E1',
-              });
-            }
-            if (settings.showBarBuySellPct !== false) {
-              extraLines.push({
-                text: `B/S: ${metrics.buyPct}%/${metrics.sellPct}%`,
-                color: metrics.buyPct >= metrics.sellPct ? bullTxt : bearTxt,
-              });
-            }
-            if (settings.showBarDeltaPct !== false) {
-              extraLines.push({
-                text: `Δ%: ${metrics.deltaPct > 0 ? '+' : ''}${metrics.deltaPct}%`,
-                color: metrics.deltaPct >= 0 ? bullTxt : bearTxt,
-              });
-            }
-            if (metrics.tradeCount > 0) {
-              extraLines.push({
-                text: `T: ${metrics.tradeCount}`,
-                color: mutedLbl,
-              });
-            }
-            const statFontSize = Math.max(8, Math.min(16, settings.barStatsFontSize ?? 10));
-            const lineH = statFontSize + 3;
-            const extraTopY = Math.max(28, headerBaseY - (headerLblOffset + metricLblPx + Math.abs(cumYOffset) + 4) - extraLines.length * lineH);
-            ctx.font = `500 ${statFontSize}px ${FP_FONT_FAMILY}`;
-            ctx.textBaseline = 'top';
-            extraLines.forEach((ln, idx) => {
-              ctx.fillStyle = ln.color;
-              ctx.fillText(ln.text, centerX, extraTopY + idx * lineH, Math.max(18, colWidth - 4));
-            });
-          }
+          // Preserve active plotLeft/plotTop canvas translation when blitting plot-sized GPU canvas
+          const curTransform = typeof ctx.getTransform === 'function' ? ctx.getTransform() : null;
+          const blitX = curTransform ? Math.round(curTransform.e) : 0;
+          const blitY = curTransform ? Math.round(curTransform.f) : 0;
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(fpGpu.canvas, blitX, blitY);
           ctx.restore();
         }
-
-        // Allrounder-Engine Clean Inline Bar Footer directly underneath each Cluster Card
-        // (`Total Sell` | `Total Buy` in Bid×Ask/Delta, or `Total Vol` in Volume mode)
-        const footerAnchorBotY =
-          boxBotY !== null
-            ? boxBotY
-            : yBarLow !== null
-              ? Math.round(yBarLow + 3)
-              : null;
-
-        const footerValPx = Math.max(8, Math.min(16, settings.barStatsFontSize ?? 10));
-        const footerLblPx = Math.max(7, Math.round((footerValPx - 1.5) * 10) / 10);
-        const requiredFooterH = Math.round(footerLblPx + 3) + Math.round(footerValPx + 2) + 4;
-
-        if (
-          settings.showBarTotalVolume !== false &&
-          showFooterDelta &&
-          colWidth >= 42 &&
-          footerAnchorBotY !== null &&
-          footerAnchorBotY + requiredFooterH < h
-        ) {
-          const mutedLbl = isLight ? '#64748b' : '#94a3b8';
-          const bullTxt = isLight ? '#059669' : '#10b981';
-          const bearTxt = isLight ? '#dc2626' : '#f43f5e';
-          ctx.save();
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'alphabetic';
-
-          const footerLblY = footerAnchorBotY + Math.round(footerLblPx + 3);
-          const footerValY = footerLblY + Math.round(footerValPx + 2);
-
-          if (styleMode === 'volume' && !innerCandle) {
-            ctx.font = `400 ${footerLblPx}px ${FP_FONT_FAMILY}`;
-            ctx.fillStyle = mutedLbl;
-            ctx.fillText('Total Vol', centerX, footerLblY);
-            ctx.font = `500 ${footerValPx}px ${FP_FONT_FAMILY}`;
-            ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
-            ctx.fillText(formatFootprintVolume(totalVol), centerX, footerValY, Math.max(20, colWidth - 4));
-          } else {
-            const sellX = Math.round(centerX - colWidth * 0.25);
-            const buyX = Math.round(centerX + colWidth * 0.25);
-            ctx.font = `400 ${footerLblPx}px ${FP_FONT_FAMILY}`;
-            ctx.fillStyle = mutedLbl;
-            ctx.fillText('Total Sell', sellX, footerLblY, Math.max(20, colWidth * 0.48));
-            ctx.font = `500 ${footerValPx}px ${FP_FONT_FAMILY}`;
-            ctx.fillStyle = bearTxt;
-            ctx.fillText(formatFootprintVolume(metrics.totalBidVolume), sellX, footerValY, Math.max(20, colWidth * 0.48));
-
-            ctx.font = `400 ${footerLblPx}px ${FP_FONT_FAMILY}`;
-            ctx.fillStyle = mutedLbl;
-            ctx.fillText('Total Buy', buyX, footerLblY, Math.max(20, colWidth * 0.48));
-            ctx.font = `500 ${footerValPx}px ${FP_FONT_FAMILY}`;
-            ctx.fillStyle = bullTxt;
-            ctx.fillText(formatFootprintVolume(metrics.totalAskVolume), buyX, footerValY, Math.max(20, colWidth * 0.48));
+        for (let i = 0; i < deferredPocOutlines.length; i += 1) {
+          const p = deferredPocOutlines[i];
+          strokeRoundRect(ctx, p.x, p.y, p.w, p.h, p.rad, p.color, p.lw);
+        }
+        for (let i = 0; i < deferredSpines.length; i += 1) {
+          const sp = deferredSpines[i];
+          drawCandleOhlcSpine(ctx, mapPriceToY, sp.candle, sp.left, sp.width, dpr, candlePalette);
+        }
+        for (let i = 0; i < deferredAuctions.length; i += 1) {
+          const au = deferredAuctions[i];
+          drawCandleAuctionOverlays({
+            ctx,
+            mapPriceToY,
+            metrics: au.metrics,
+            effectiveTickStep,
+            colLeft: au.colLeft,
+            colWidth: au.colWidth,
+            plotHeight: h,
+            isLight,
+            settings,
+          });
+        }
+        if (deferredLabels.length > 0) {
+          const atlas = labelAtlasRef.current!;
+          for (let i = 0; i < deferredLabels.length; i += 1) {
+            const lb = deferredLabels[i];
+            ctx.globalAlpha = lb.alpha;
+            atlas.drawCenteredLabel(ctx, lb.text, lb.cx, lb.cy, lb.maxW, lb.font, lb.color, dpr);
           }
-          ctx.restore();
+          ctx.globalAlpha = 1;
         }
       }
 
@@ -1980,14 +2856,424 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
           }
         }
       }
+
+      // =========================================================================
+      // MotiveWave Bottom Summary Table (`barStatsPlacement === 'table'`, default)
+      // Renders aligned per-bar Total Vol / Sell|Buy, Delta, Cum Δ & Pro stats
+      // cleanly above the time axis so tall candles or narrow tops never clip stats.
+      // =========================================================================
+      if (statsPlacement === 'table' && summaryColumns.length > 0 && colWidth >= 28) {
+        type SummaryRowDef = {
+          key: string;
+          label: string;
+          getCell: (col: (typeof summaryColumns)[number]) => {
+            text?: string;
+            leftText?: string;
+            rightText?: string;
+            color: string;
+            leftColor?: string;
+            rightColor?: string;
+            bgTint?: string;
+          };
+        };
+
+        const mutedLbl = isLight ? '#475569' : '#94a3b8';
+        const valText = isLight ? '#0f172a' : '#e2e8f0';
+        const bullTxt = isLight ? '#059669' : '#10b981';
+        const bearTxt = isLight ? '#dc2626' : '#f43f5e';
+        const bullTint = isLight ? 'rgba(16, 185, 129, 0.10)' : 'rgba(16, 185, 129, 0.13)';
+        const bearTint = isLight ? 'rgba(244, 63, 94, 0.10)' : 'rgba(244, 63, 94, 0.13)';
+
+        const summaryRows: SummaryRowDef[] = [];
+        if (styleMode === 'trades' && !innerCandle) {
+          summaryRows.push({
+            key: 'trades-primary',
+            label: 'Trades',
+            getCell: (col) => ({
+              text: `${Math.max(0, Math.round(col.tradeCount))}`,
+              color: isLight ? '#3730a3' : '#c7d2fe',
+            }),
+          });
+        }
+        if (settings.showBarTotalVolume !== false) {
+          const isVolSingle = (styleMode === 'volume' || styleMode === 'delta' || styleMode === 'volume-delta' || styleMode === 'trades') && !innerCandle;
+          summaryRows.push({
+            key: 'vol',
+            label: isVolSingle ? 'Total Vol' : colWidth >= 42 ? 'Sell | Buy' : 'Vol',
+            getCell: (col) => {
+              if (!isVolSingle && col.colWidth >= 42) {
+                return {
+                  leftText: formatFootprintVolume(col.bidVol),
+                  rightText: formatFootprintVolume(col.askVol),
+                  leftColor: bearTxt,
+                  rightColor: bullTxt,
+                  color: valText,
+                };
+              }
+              return {
+                text: formatFootprintVolume(col.totalVol),
+                color: valText,
+              };
+            },
+          });
+        }
+        if (settings.showDelta && settings.showBarDelta !== false) {
+          summaryRows.push({
+            key: 'delta',
+            label: 'Delta',
+            getCell: (col) => ({
+              text: `${col.delta >= 0 ? '+' : ''}${formatFootprintVolume(col.delta)}`,
+              color: col.delta >= 0 ? bullTxt : bearTxt,
+              bgTint: col.delta >= 0 ? bullTint : bearTint,
+            }),
+          });
+        }
+        if (settings.showBarCvd !== false) {
+          summaryRows.push({
+            key: 'cvd',
+            label: 'Cum Δ',
+            getCell: (col) => ({
+              text: `${col.cumDelta >= 0 ? '+' : ''}${formatFootprintVolume(col.cumDelta)}`,
+              color: col.cumDelta >= 0 ? bullTxt : bearTxt,
+              bgTint: col.cumDelta >= 0 ? bullTint : bearTint,
+            }),
+          });
+        }
+        if (settings.showBarHeaderStats !== false && settings.showBarTradeCount === true) {
+          if (settings.showBarDeltaChange !== false) {
+            summaryRows.push({
+              key: 'dchg',
+              label: 'Δ Ch',
+              getCell: (col) => ({
+                text: `Δ Ch: ${col.deltaChange >= 0 ? '+' : ''}${formatFootprintVolume(col.deltaChange)}`,
+                color: col.deltaChange >= 0 ? bullTxt : bearTxt,
+              }),
+            });
+          }
+          if (settings.showBarMaxMinDelta !== false) {
+            summaryRows.push({
+              key: 'mmd',
+              label: 'Max/Min Δ',
+              getCell: (col) => ({
+                text: `MΔ: +${formatFootprintVolume(col.maxDelta)}/${formatFootprintVolume(col.minDelta)}`,
+                color: isLight ? '#475569' : '#cbd5e1',
+              }),
+            });
+          }
+          if (settings.showBarBuySellPct !== false) {
+            summaryRows.push({
+              key: 'bs',
+              label: 'B/S %',
+              getCell: (col) => ({
+                text: `B/S: ${col.buyPct}%/${col.sellPct}%`,
+                color: col.buyPct >= col.sellPct ? bullTxt : bearTxt,
+              }),
+            });
+          }
+          if (settings.showBarDeltaPct !== false) {
+            summaryRows.push({
+              key: 'dpct',
+              label: 'Δ %',
+              getCell: (col) => ({
+                text: `Δ%: ${col.deltaPct >= 0 ? '+' : ''}${col.deltaPct}%`,
+                color: col.deltaPct >= 0 ? bullTxt : bearTxt,
+              }),
+            });
+          }
+          summaryRows.push({
+            key: 'trades',
+            label: 'Trades',
+            getCell: (col) => ({
+              text: `T: ${col.tradeCount > 0 ? col.tradeCount : 0}`,
+              color: mutedLbl,
+            }),
+          });
+        }
+
+        const fontPx = Math.max(8, Math.min(14, settings.barStatsFontSize ?? 10));
+        const rowH = Math.max(16, fontPx + 6);
+        const tableH = summaryRows.length * rowH;
+
+        if (summaryRows.length > 0 && h > tableH + 40) {
+          const tableTopY = snapEdge(h - tableH, dpr);
+          const stickyW = 58;
+          const borderCol = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(148, 163, 184, 0.20)';
+          const rowDivCol = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(148, 163, 184, 0.11)';
+
+          ctx.save();
+          // Docked backdrop strip across entire bottom of plot
+          ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.94)' : 'rgba(11, 15, 24, 0.92)';
+          ctx.fillRect(0, tableTopY, w, tableH);
+
+          // Render bar cells row by row
+          ctx.textBaseline = 'middle';
+          for (let rIdx = 0; rIdx < summaryRows.length; rIdx += 1) {
+            const rowDef = summaryRows[rIdx];
+            const rowTop = tableTopY + rIdx * rowH;
+            const rowMidY = rowTop + rowH * 0.5;
+
+            for (const col of summaryColumns) {
+              if (col.colLeft + col.colWidth < stickyW) continue;
+              const cellX = Math.max(stickyW, col.colLeft);
+              const cellRight = Math.min(w, col.colLeft + col.colWidth);
+              const cellW = cellRight - cellX;
+              if (cellW < 10) continue;
+
+              const cell = rowDef.getCell(col);
+              if (cell.bgTint) {
+                ctx.fillStyle = cell.bgTint;
+                ctx.fillRect(cellX + 1, rowTop + 1, Math.max(1, cellW - 2), rowH - 2);
+              }
+
+              // Subtle vertical cell divider
+              ctx.strokeStyle = rowDivCol;
+              ctx.lineWidth = 1 / dpr;
+              ctx.beginPath();
+              ctx.moveTo(snapEdge(cellRight, dpr), rowTop);
+              ctx.lineTo(snapEdge(cellRight, dpr), rowTop + rowH);
+              ctx.stroke();
+
+              ctx.font = `600 ${fontPx}px ${FP_FONT_FAMILY}`;
+              if (cell.leftText !== undefined && cell.rightText !== undefined) {
+                const halfW = cellW * 0.5;
+                ctx.textAlign = 'center';
+                ctx.fillStyle = cell.leftColor ?? bearTxt;
+                ctx.fillText(cell.leftText, cellX + halfW * 0.5, rowMidY, Math.max(12, halfW - 3));
+                ctx.fillStyle = cell.rightColor ?? bullTxt;
+                ctx.fillText(cell.rightText, cellX + halfW + halfW * 0.5, rowMidY, Math.max(12, halfW - 3));
+              } else if (cell.text !== undefined) {
+                ctx.textAlign = 'center';
+                ctx.fillStyle = cell.color;
+                ctx.fillText(cell.text, cellX + cellW * 0.5, rowMidY, Math.max(14, cellW - 4));
+              }
+            }
+
+            // Horizontal row separator
+            ctx.strokeStyle = rIdx === 0 ? borderCol : rowDivCol;
+            ctx.lineWidth = 1 / dpr;
+            ctx.beginPath();
+            ctx.moveTo(0, snapEdge(rowTop, dpr));
+            ctx.lineTo(w, snapEdge(rowTop, dpr));
+            ctx.stroke();
+          }
+
+          // Pinned left sticky header labels (`Sell | Buy`, `Total Vol`, `Delta`, `Cum Δ`, ...)
+          ctx.fillStyle = isLight ? 'rgba(241, 245, 249, 0.97)' : 'rgba(15, 21, 34, 0.96)';
+          ctx.fillRect(0, tableTopY + 1 / dpr, stickyW, Math.max(1, tableH - 1 / dpr));
+          ctx.strokeStyle = borderCol;
+          ctx.lineWidth = 1 / dpr;
+          ctx.beginPath();
+          ctx.moveTo(snapEdge(stickyW, dpr), tableTopY);
+          ctx.lineTo(snapEdge(stickyW, dpr), tableTopY + tableH);
+          ctx.stroke();
+
+          ctx.font = `600 ${Math.max(8, fontPx - 0.5)}px ${FP_FONT_FAMILY}`;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          for (let rIdx = 0; rIdx < summaryRows.length; rIdx += 1) {
+            const rowTop = tableTopY + rIdx * rowH;
+            ctx.fillStyle = mutedLbl;
+            ctx.fillText(summaryRows[rIdx].label, 6, rowTop + rowH * 0.5, stickyW - 10);
+          }
+
+          ctx.restore();
+        }
+      }
+      // Filter out cells obscured behind the bottom summary table so hovering the table never shows ghost cell tooltips
+      const tableMaxY =
+        statsPlacement === 'table' && summaryColumns.length > 0 && colWidth >= 28
+          ? h - Math.max(16, Math.round((settings.barStatsFontSize ?? 10) + 6)) * 4
+          : h;
+      hoveredCellsCacheRef.current =
+        tableMaxY < h ? hoverCellHits.filter((c) => c.y0 < tableMaxY) : hoverCellHits;
+      if (lastSearchHitCountRef.current !== totalClusterSearchHits) {
+        lastSearchHitCountRef.current = totalClusterSearchHits;
+        if (controlsOpenRef.current) {
+          queueMicrotask(() => setClusterSearchHitCount(lastSearchHitCountRef.current));
+        }
+      }
       } finally {
         (ctx as unknown as { _fpRightTagYs?: number[] })._fpRightTagYs = undefined;
         ctx.restore();
       }
-    }, [active, appTheme, chartSettings, controllerRef, innerCandle, instrument?.pipSize, isReplayActive, plotBounds.height, plotBounds.width, replayMaxTimestampMs, settings, timeframe]);
+    }, [active, appTheme, chartSettings, controllerRef, innerCandle, instrument?.id, instrument?.pipSize, isReplayActive, replayMaxTimestampMs, selectedSymbol, settings, timeframe]);
+
+    // Zero-lag Live Cell Hover Inspector listener (hit-tests cached rendered cell rects via rAF without canvas redraws)
+    useEffect(() => {
+      if (!active || innerCandle || settings.showClusterHoverInspector === false) {
+        setHoveredCell(null);
+        return;
+      }
+      const chartEl = controllerRef.current?.getChartContainerElement();
+      if (!chartEl) return;
+      let hoverRaf = 0;
+      let lastClientX = 0;
+      let lastClientY = 0;
+
+      const evaluateHover = () => {
+        hoverRaf = 0;
+        const rect = chartEl.getBoundingClientRect();
+        const plotX = lastClientX - rect.left - (plotBounds.left || 0);
+        const plotY = lastClientY - rect.top - (plotBounds.top || 0);
+        const cells = hoveredCellsCacheRef.current;
+        if (plotX < 0 || plotY < 0 || plotX > (plotBounds.width || rect.width) || plotY > (plotBounds.height || rect.height)) {
+          setHoveredCell((prev) => (prev ? null : prev));
+          return;
+        }
+        let hit: HoveredFootprintCellInfo | null = null;
+        for (let i = cells.length - 1; i >= 0; i -= 1) {
+          const c = cells[i];
+          if (plotX >= c.x0 && plotX <= c.x1 && plotY >= c.y0 && plotY <= c.y1) {
+            hit = c;
+            break;
+          }
+        }
+        if (!hit) {
+          setHoveredCell((prev) => (prev ? null : prev));
+          return;
+        }
+        setHoveredCell((prev) => {
+          if (
+            prev &&
+            prev.cell.candleOpenMs === hit!.candleOpenMs &&
+            prev.cell.priceLevel === hit!.priceLevel &&
+            Math.abs(prev.x - plotX) < 3 &&
+            Math.abs(prev.y - plotY) < 3
+          ) {
+            return prev;
+          }
+          return { cell: hit!, x: plotX, y: plotY };
+        });
+      };
+
+      const onMove = (e: MouseEvent) => {
+        lastClientX = e.clientX;
+        lastClientY = e.clientY;
+        if (!hoverRaf) {
+          hoverRaf = window.requestAnimationFrame(evaluateHover);
+        }
+      };
+      const onLeave = () => {
+        if (hoverRaf) {
+          window.cancelAnimationFrame(hoverRaf);
+          hoverRaf = 0;
+        }
+        setHoveredCell(null);
+      };
+
+      chartEl.addEventListener('mousemove', onMove, { passive: true });
+      chartEl.addEventListener('mouseleave', onLeave, { passive: true });
+      return () => {
+        chartEl.removeEventListener('mousemove', onMove);
+        chartEl.removeEventListener('mouseleave', onLeave);
+        if (hoverRaf) window.cancelAnimationFrame(hoverRaf);
+      };
+    }, [active, innerCandle, settings.showClusterHoverInspector, controllerRef, plotBounds.left, plotBounds.top, plotBounds.width, plotBounds.height]);
+
+    const renderToContextRef = useRef(renderToContext);
+    renderToContextRef.current = renderToContext;
+    const singlePassActiveRef = useRef<boolean>(false);
+
+    const clearLocalCanvas = useCallback(() => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      try {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+      } catch {
+        // ignore
+      }
+    }, []);
+
+    // Single-pass native tv-engine render hook: draws footprint in the exact same 2x frame as candles (0 frame lag)
+    useEffect(() => {
+      const ctrl = controllerRef.current;
+      if (!active || !ctrl || ctrl.getIsDisposed() || typeof ctrl.registerRenderHook !== 'function') {
+        singlePassActiveRef.current = false;
+        return;
+      }
+      singlePassActiveRef.current = true;
+      clearLocalCanvas();
+      const unsub = ctrl.registerRenderHook({
+        id: innerCandle ? 'footprint-inner' : 'footprint-primary',
+        paneIndex: 0,
+        afterCandles: (rc) => {
+          rc.ctx.translate(rc.plotLeft * rc.dpr, rc.plotTop * rc.dpr);
+          rc.ctx.scale(rc.dpr, rc.dpr);
+          renderToContextRef.current(rc.ctx, rc.plotWidth, rc.plotHeight, rc.dpr);
+        },
+      });
+      return () => {
+        singlePassActiveRef.current = false;
+        unsub();
+      };
+    }, [active, clearLocalCanvas, controllerRef, innerCandle, svgTick]);
+
+    const drawCanvas = useCallback(() => {
+      rafIdRef.current = 0;
+      const ctrl = controllerRef.current;
+      const hasSinglePass = Boolean(
+        active &&
+          ctrl &&
+          !ctrl.getIsDisposed() &&
+          typeof ctrl.registerRenderHook === 'function',
+      );
+      if (hasSinglePass) {
+        clearLocalCanvas();
+        if (typeof ctrl?.requestRepaint === 'function') {
+          ctrl.requestRepaint(true, false);
+        }
+        return;
+      }
+
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      let ctx: CanvasRenderingContext2D | null = null;
+      try {
+        ctx = canvas.getContext('2d');
+      } catch {
+        ctx = null;
+      }
+      if (!ctx) return;
+
+      const w = Math.max(0, Math.floor(plotBounds.width));
+      const h = Math.max(0, Math.floor(plotBounds.height));
+      if (!active || w <= 0 || h <= 0 || !ctrl || ctrl.getIsDisposed()) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        return;
+      }
+
+      const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+      const targetW = Math.round(w * dpr);
+      const targetH = Math.round(h * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+
+      // Always wipe full physical backing buffer in identity space so fractional DPR never leaves edge residue
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      renderToContext(ctx, w, h, dpr);
+    }, [active, clearLocalCanvas, controllerRef, plotBounds.height, plotBounds.width, renderToContext]);
 
     const scheduleDraw = useCallback(() => {
       if (!active) return;
+      const ctrl = controllerRef.current;
+      if (
+        singlePassActiveRef.current &&
+        ctrl &&
+        !ctrl.getIsDisposed() &&
+        typeof ctrl.requestRepaint === 'function'
+      ) {
+        ctrl.requestRepaint(true, false);
+        return;
+      }
       const chartId = instrument?.id || 'default';
       const handle = rendererFrameCapController.scheduleChartOverlay(chartId, 'footprint', () => {
         rafIdRef.current = 0;
@@ -2000,7 +3286,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
           drawCanvas();
         });
       }
-    }, [active, drawCanvas, instrument?.id]);
+    }, [active, controllerRef, drawCanvas, instrument?.id]);
 
     useEffect(() => {
       scheduleDraw();
@@ -2012,10 +3298,17 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       };
     }, [scheduleDraw]);
 
-    // Re-draw immediately whenever user pans, zooms, or drags the chart canvas
+    // Fallback pan/zoom listener only when controller does not support single-pass tv-engine hooks
     useEffect(() => {
       const controller = controllerRef.current;
-      if (!controller || !active || typeof controller.subscribeVisibleRangeChange !== 'function') return;
+      if (
+        !controller ||
+        !active ||
+        typeof controller.registerRenderHook === 'function' ||
+        typeof controller.subscribeVisibleRangeChange !== 'function'
+      ) {
+        return;
+      }
       const unsub = controller.subscribeVisibleRangeChange(() => {
         scheduleDraw();
       });
@@ -2076,44 +3369,62 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       }
     }, [active, drawCanvas, svgTick]);
 
-    if (!active) return null;
-
-    const ctrlForHud = controllerRef.current;
-    const hudCandles = ctrlForHud ? ctrlForHud.getValidCandles() : [];
+    const hudOverlayOpen = controlsOpen || infoOpen;
     const baseTickHud = instrument?.pipSize && instrument.pipSize > 0 ? instrument.pipSize : summaryCandle?.tickSize ?? 0.01;
     const blockSizeMode = settings.blockSizeMode ?? 'auto';
     const atrPeriodVal = settings.atrPeriod ?? 14;
+    const ctrlForHud = hudOverlayOpen ? controllerRef.current : null;
+    const hudCandles = ctrlForHud
+      ? typeof ctrlForHud.getActiveSeriesCandles === 'function'
+        ? ctrlForHud.getActiveSeriesCandles()
+        : ctrlForHud.getValidCandles()
+      : [];
     const hasEnoughAtrBars = hudCandles.length >= atrPeriodVal;
-    const resolvedStepForUi = resolveEffectiveTickStep({
-      baseTickSize: summaryCandle && summaryCandle.tickSize > 0 ? summaryCandle.tickSize : baseTickHud,
-      tickMultiplier: settings.tickMultiplier,
-      blockSizeMode: settings.blockSizeMode,
-      manualBlockSize: settings.manualBlockSize,
-      atrMultiplier: settings.atrMultiplier,
-      atrPeriod: settings.atrPeriod,
-      candles: hudCandles,
-      priceToCoordinate: ctrlForHud ? (p) => ctrlForHud.priceToCoordinate(p) : null,
-      referencePrice:
-        hudCandles.length > 0
-          ? hudCandles[hudCandles.length - 1].close
-          : summaryCandle?.levels[0]?.priceLevel ?? null,
-      minRowHeightPx: settings.fontSize + 4,
-    });
+    const resolvedStepForUi = hudOverlayOpen
+      ? resolveEffectiveTickStep({
+          baseTickSize: summaryCandle && summaryCandle.tickSize > 0 ? summaryCandle.tickSize : baseTickHud,
+          tickMultiplier: settings.tickMultiplier,
+          blockSizeMode: settings.blockSizeMode,
+          manualBlockSize: settings.manualBlockSize,
+          atrMultiplier: settings.atrMultiplier,
+          atrPeriod: settings.atrPeriod,
+          candles: hudCandles,
+          priceToCoordinate: ctrlForHud ? (p) => ctrlForHud.priceToCoordinate(p) : null,
+          referencePrice:
+            hudCandles.length > 0
+              ? hudCandles[hudCandles.length - 1].close
+              : summaryCandle?.levels[0]?.priceLevel ?? null,
+          minRowHeightPx: settings.fontSize + 4,
+        })
+      : baseTickHud;
     const hudTickStep = summaryCandle
       ? blockSizeMode === 'auto' && settings.tickMultiplier === 'auto'
         ? summaryCandle.tickSize
         : resolvedStepForUi
       : baseTickHud;
 
-    const latestMetrics = summaryCandle
-      ? computeCandleOrderFlowMetrics(summaryCandle, {
-          tickStep: hudTickStep,
-          imbalanceRatio: settings.imbalanceRatio,
-          imbalanceMinVolume: settings.imbalanceMinVolume,
-          highlightStackedImbalance: settings.highlightStackedImbalance,
-          stackedImbalanceMinLevels: settings.stackedImbalanceMinLevels,
-        })
-      : null;
+    const latestMetrics = useMemo(
+      () =>
+        summaryCandle
+          ? computeCandleOrderFlowMetrics(summaryCandle, {
+              tickStep: hudTickStep,
+              imbalanceRatio: settings.imbalanceRatio,
+              imbalanceMinVolume: settings.imbalanceMinVolume,
+              highlightStackedImbalance: settings.highlightStackedImbalance,
+              stackedImbalanceMinLevels: settings.stackedImbalanceMinLevels,
+            })
+          : null,
+      [
+        summaryCandle,
+        hudTickStep,
+        settings.imbalanceRatio,
+        settings.imbalanceMinVolume,
+        settings.highlightStackedImbalance,
+        settings.stackedImbalanceMinLevels,
+      ],
+    );
+
+    if (!active) return null;
 
     const manualStepDisplay =
       settings.manualBlockSize && settings.manualBlockSize > 0
@@ -2147,13 +3458,16 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               ? 'DEGRADED · OVERFLOW'
               : summaryCandle?.completenessStatus === 'DEGRADED_UNKNOWN_ATTRIBUTION'
                 ? 'DEGRADED · UNKNOWN'
-                : summaryCandle?.provenance === 'EXNESS_1S_INTRABAR_LIVE'
-                  ? 'EXNESS · 1S LIVE'
-                  : summaryCandle?.provenance === 'EXNESS_REAL_INTRABAR'
-                    ? 'EXNESS · REAL INTRABAR'
-                    : summaryCandle?.provenance === 'EXNESS_1S_INTRABAR'
-                      ? 'EXNESS · 1S INTRABAR (30D)'
-                      : 'FOOTPRINT LIVE';
+                : summaryCandle?.provenance === 'SWISS_ECN_TICKS' ||
+                    summaryCandle?.provenance === 'HYBRID_SWISS_ECN_INTRABAR' ||
+                    summaryCandle?.provenance === 'EXNESS_1S_INTRABAR_LIVE' ||
+                    summaryCandle?.provenance === 'EXNESS_REAL_INTRABAR' ||
+                    summaryCandle?.provenance === 'EXNESS_1S_INTRABAR'
+                  ? resolveFootprintProvenanceBadge({
+                      provenance: summaryCandle?.provenance,
+                      symbol: selectedSymbol,
+                    })
+                  : 'FOOTPRINT LIVE';
 
     const hasNoticeWarning = Boolean(
       error ||
@@ -2299,7 +3613,13 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
             </span>
           )}
 
-          {barSpacingNow < (innerCandle || (settings.styleMode ?? 'volume') === 'bid-ask' ? 50 : 28) && availabilityState.hasData && (
+          {barSpacingNow <
+            (innerCandle ||
+            (settings.styleMode ?? 'bid-ask') === 'bid-ask' ||
+            settings.styleMode === 'bid-ask-profile' ||
+            settings.styleMode === 'volume-delta'
+              ? 50
+              : 28) && availabilityState.hasData && (
             <button
               type="button"
               data-testid="footprint-zoom-cells-btn"
@@ -2555,7 +3875,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
           const bodyText = isLightTheme ? '#0F172A' : '#E2E8F0';
           const inputBg = isLightTheme ? '#FFFFFF' : '#1E222D';
           const inputBorder = isLightTheme ? '1px solid #CBD5E1' : '1px solid #363A45';
-          const activeMode = settings.styleMode ?? 'volume';
+          const activeMode = settings.styleMode ?? 'bid-ask';
 
           const renderToggle = (
             checked: boolean,
@@ -2807,14 +4127,17 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                   {/* Layout & Mode Card */}
                   <div style={cardStyle}>
                     <div style={sectionTitleStyle}>Layout &amp; Mode</div>
-                    <div style={rowStyle}>
-                      <span style={{ fontWeight: 600, fontSize: 12.5 }}>Footprint</span>
-                      <div style={{ display: 'inline-flex', gap: 4, padding: 3, borderRadius: 6, background: inputBg, border: inputBorder }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <span style={{ fontWeight: 600, fontSize: 12.5 }}>Footprint Mode (6 ATAS Styles)</span>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 4, padding: 3, borderRadius: 6, background: inputBg, border: inputBorder }}>
                         {(
                           [
-                            { id: 'bid-ask', label: 'Bid / Ask', testId: 'footprint-style-bidask-btn' },
+                            { id: 'bid-ask', label: 'Bid × Ask', testId: 'footprint-style-bidask-btn' },
+                            { id: 'bid-ask-profile', label: 'B×A Profile', testId: 'footprint-style-bidask-profile-btn' },
+                            { id: 'volume-delta', label: 'Vol | Δ', testId: 'footprint-style-vol-delta-btn' },
                             { id: 'volume', label: 'Total Vol', testId: 'footprint-style-volume-btn' },
                             { id: 'delta', label: 'Delta', testId: 'footprint-style-delta-btn' },
+                            { id: 'trades', label: 'Trades', testId: 'footprint-style-trades-btn' },
                           ] as const
                         ).map((opt) => {
                           const isActive = innerCandle ? opt.id === 'bid-ask' : activeMode === opt.id;
@@ -2825,12 +4148,116 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                               data-testid={opt.testId}
                               onClick={() => onUpdateSettings({ styleMode: opt.id })}
                               style={{
+                                padding: '4px 6px',
+                                borderRadius: 5,
+                                border: 'none',
+                                background: isActive ? '#2962FF' : 'transparent',
+                                color: isActive ? '#FFFFFF' : mutedText,
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div style={rowStyle}>
+                      <span style={{ fontWeight: 600, fontSize: 12 }}>Heatmap Scaling</span>
+                      <div style={{ display: 'inline-flex', gap: 4, padding: 3, borderRadius: 6, background: inputBg, border: inputBorder }}>
+                        {(
+                          [
+                            { id: 'per-bar', label: 'Per Bar', testId: 'footprint-scale-perbar-btn' },
+                            { id: 'visible-viewport', label: 'Visible Chart', testId: 'footprint-scale-viewport-btn' },
+                          ] as const
+                        ).map((opt) => {
+                          const isActive = (settings.scalingMode ?? 'per-bar') === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              data-testid={opt.testId}
+                              onClick={() => onUpdateSettings({ scalingMode: opt.id })}
+                              style={{
+                                padding: '3px 8px',
+                                borderRadius: 5,
+                                border: 'none',
+                                background: isActive ? '#2962FF' : 'transparent',
+                                color: isActive ? '#FFFFFF' : mutedText,
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div style={rowStyle}>
+                      <span style={{ fontWeight: 600, fontSize: 12 }}>Cluster Position</span>
+                      <div style={{ display: 'inline-flex', gap: 4, padding: 3, borderRadius: 6, background: inputBg, border: inputBorder }}>
+                        {(
+                          [
+                            { id: 'left', label: 'Left', testId: 'footprint-align-left-btn' },
+                            { id: 'center', label: 'Middle', testId: 'footprint-align-center-btn' },
+                            { id: 'right', label: 'Right', testId: 'footprint-align-right-btn' },
+                          ] as const
+                        ).map((opt) => {
+                          const effectiveAlign = innerCandle
+                            ? 'center'
+                            : settings.clusterAlignment ?? 'right';
+                          const isActive = effectiveAlign === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              data-testid={opt.testId}
+                              onClick={() => onUpdateSettings({ clusterAlignment: opt.id })}
+                              style={{
                                 padding: '4px 9px',
                                 borderRadius: 5,
                                 border: 'none',
                                 background: isActive ? '#2962FF' : 'transparent',
                                 color: isActive ? '#FFFFFF' : mutedText,
-                                fontSize: 11.5,
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div style={rowStyle}>
+                      <span style={{ fontWeight: 600, fontSize: 12 }}>Stats Layout</span>
+                      <div style={{ display: 'inline-flex', gap: 4, padding: 3, borderRadius: 6, background: inputBg, border: inputBorder }}>
+                        {(
+                          [
+                            { id: 'table', label: 'Summary Table', testId: 'footprint-stats-table-btn' },
+                            { id: 'candle', label: 'Above / Below', testId: 'footprint-stats-candle-btn' },
+                          ] as const
+                        ).map((opt) => {
+                          const isActive = (settings.barStatsPlacement ?? 'table') === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              data-testid={opt.testId}
+                              onClick={() => onUpdateSettings({ barStatsPlacement: opt.id })}
+                              style={{
+                                padding: '4px 8px',
+                                borderRadius: 5,
+                                border: 'none',
+                                background: isActive ? '#2962FF' : 'transparent',
+                                color: isActive ? '#FFFFFF' : mutedText,
+                                fontSize: 11,
                                 fontWeight: 600,
                                 cursor: 'pointer',
                               }}
@@ -3088,14 +4515,202 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                     </div>
 
                     <label style={{ ...rowStyle, cursor: 'pointer' }}>
+                      <span>Volume Histogram Bars</span>
+                      {renderToggle(settings.showVolumeHistogram === true, (v) => onUpdateSettings({ showVolumeHistogram: v }), 'footprint-toggle-volume-histogram')}
+                    </label>
+
+                    <div style={rowStyle}>
+                      <span style={{ flex: 1 }}>Imbalance Colors (Buy / Sell)</span>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, color: mutedText, cursor: 'pointer' }}>
+                        <span>Buy</span>
+                        <input
+                          type="color"
+                          data-testid="footprint-quick-ask-imb-color-input"
+                          aria-label="Quick Buy Imbalance Color"
+                          title="Buy (Ask) Imbalance Color"
+                          value={settings.askImbalanceColor ?? '#22C55E'}
+                          onChange={(e) => onUpdateSettings({ askImbalanceColor: e.target.value })}
+                          style={colorSwatchStyle}
+                        />
+                      </label>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, color: mutedText, cursor: 'pointer' }}>
+                        <span>Sell</span>
+                        <input
+                          type="color"
+                          data-testid="footprint-quick-bid-imb-color-input"
+                          aria-label="Quick Sell Imbalance Color"
+                          title="Sell (Bid) Imbalance Color"
+                          value={settings.bidImbalanceColor ?? '#FF6B78'}
+                          onChange={(e) => onUpdateSettings({ bidImbalanceColor: e.target.value })}
+                          style={colorSwatchStyle}
+                        />
+                      </label>
+                      {renderToggle(settings.highlightImbalance, (v) => onUpdateSettings({ highlightImbalance: v }), 'footprint-quick-toggle-imbalance')}
+                    </div>
+
+                    <label style={{ ...rowStyle, cursor: 'pointer' }}>
                       <span>Value Area (VA)</span>
-                      {renderToggle(settings.showValueArea !== false, (v) => onUpdateSettings({ showValueArea: v }), 'footprint-toggle-value-area')}
+                      {renderToggle(settings.showValueArea === true, (v) => onUpdateSettings({ showValueArea: v }), 'footprint-toggle-value-area')}
                     </label>
 
                     <label style={{ ...rowStyle, cursor: 'pointer' }}>
                       <span>Cluster Box Border</span>
-                      {renderToggle(settings.showClusterBorder !== false, (v) => onUpdateSettings({ showClusterBorder: v }), 'footprint-toggle-cluster-border')}
+                      {renderToggle(settings.showClusterBorder === true, (v) => onUpdateSettings({ showClusterBorder: v }), 'footprint-toggle-cluster-border')}
                     </label>
+
+                    <label style={{ ...rowStyle, cursor: 'pointer' }}>
+                      <span>Cluster Hover Inspector</span>
+                      {renderToggle(
+                        settings.showClusterHoverInspector !== false,
+                        (v) => onUpdateSettings({ showClusterHoverInspector: v }),
+                        'footprint-toggle-hover-inspector',
+                      )}
+                    </label>
+
+                    <label style={{ ...rowStyle, cursor: 'pointer' }}>
+                      <span>COT High / Low (Bar Matrix)</span>
+                      {renderToggle(
+                        settings.showBarCotHighLow !== false,
+                        (v) => onUpdateSettings({ showBarCotHighLow: v }),
+                        'footprint-toggle-bar-cot',
+                      )}
+                    </label>
+
+                    {/* Noise Filter & Whale Cluster Highlight */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 6, borderTop: cardBorder }}>
+                      <div style={{ fontSize: 11, fontWeight: 700, color: mutedText, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                        Volume Cutoff &amp; Whale Highlight
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: mutedText }}>
+                          <span>Min Noise Filter</span>
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            data-testid="footprint-min-noise-filter-input"
+                            value={settings.minClusterVolumeFilter ?? 0}
+                            onChange={(e) => {
+                              const n = Number(e.target.value);
+                              if (Number.isFinite(n) && n >= 0) onUpdateSettings({ minClusterVolumeFilter: n });
+                            }}
+                            style={{ height: 26, padding: '0 7px', borderRadius: 5, background: inputBg, border: inputBorder, color: bodyText, fontSize: 11.5 }}
+                          />
+                        </label>
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: mutedText }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                            <span>Whale Highlight ≥</span>
+                            <input
+                              type="color"
+                              data-testid="footprint-whale-color-input"
+                              value={settings.whaleClusterColor ?? '#F59E0B'}
+                              onChange={(e) => onUpdateSettings({ whaleClusterColor: e.target.value })}
+                              style={{ ...colorSwatchStyle, width: 16, height: 14 }}
+                            />
+                          </span>
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            data-testid="footprint-whale-threshold-input"
+                            value={settings.whaleClusterThreshold ?? 0}
+                            onChange={(e) => {
+                              const n = Number(e.target.value);
+                              if (Number.isFinite(n) && n >= 0) onUpdateSettings({ whaleClusterThreshold: n });
+                            }}
+                            style={{ height: 26, padding: '0 7px', borderRadius: 5, background: inputBg, border: inputBorder, color: bodyText, fontSize: 11.5 }}
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    {/* ATAS Cluster Search Engine */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingTop: 6, borderTop: cardBorder }}>
+                      <div style={rowStyle}>
+                        <span style={{ fontSize: 11, fontWeight: 700, color: '#38BDF8', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                          ATAS Cluster Search {settings.clusterSearchEnabled ? `(${clusterSearchHitCount} hits)` : ''}
+                        </span>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <input
+                            type="color"
+                            data-testid="footprint-cluster-search-color"
+                            value={settings.clusterSearchColor ?? '#38BDF8'}
+                            onChange={(e) => onUpdateSettings({ clusterSearchColor: e.target.value })}
+                            style={colorSwatchStyle}
+                          />
+                          {renderToggle(
+                            settings.clusterSearchEnabled === true,
+                            (v) => onUpdateSettings({ clusterSearchEnabled: v }),
+                            'footprint-toggle-cluster-search',
+                          )}
+                        </div>
+                      </div>
+                      {settings.clusterSearchEnabled && (
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10.5, color: mutedText }}>
+                            <span>Metric</span>
+                            <select
+                              data-testid="footprint-cluster-search-metric"
+                              value={settings.clusterSearchMetric ?? 'volume'}
+                              onChange={(e) => onUpdateSettings({ clusterSearchMetric: e.target.value as ClusterSearchMetric })}
+                              style={{ height: 26, padding: '0 6px', borderRadius: 5, background: inputBg, border: inputBorder, color: bodyText, fontSize: 11 }}
+                            >
+                              <option value="volume">Total Volume</option>
+                              <option value="delta-abs">|Delta| (Abs)</option>
+                              <option value="delta-pos">Positive Delta (+)</option>
+                              <option value="delta-neg">Negative Delta (-)</option>
+                              <option value="ask">Ask (Buy Vol)</option>
+                              <option value="bid">Bid (Sell Vol)</option>
+                              <option value="trades">Trades Count</option>
+                              <option value="imbalance">Imbalance Only</option>
+                            </select>
+                          </label>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10.5, color: mutedText }}>
+                            <span>Location</span>
+                            <select
+                              data-testid="footprint-cluster-search-location"
+                              value={settings.clusterSearchLocation ?? 'any'}
+                              onChange={(e) => onUpdateSettings({ clusterSearchLocation: e.target.value as ClusterSearchLocation })}
+                              style={{ height: 26, padding: '0 6px', borderRadius: 5, background: inputBg, border: inputBorder, color: bodyText, fontSize: 11 }}
+                            >
+                              <option value="any">Any Level</option>
+                              <option value="body">Candle Body</option>
+                              <option value="upper-wick">Upper Wick</option>
+                              <option value="lower-wick">Lower Wick</option>
+                              <option value="high-low">High / Low Extreme</option>
+                            </select>
+                          </label>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10.5, color: mutedText }}>
+                            <span>Min (0 = Auto p92)</span>
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              data-testid="footprint-cluster-search-min"
+                              value={settings.clusterSearchMin ?? 0}
+                              onChange={(e) => {
+                                const n = Number(e.target.value);
+                                if (Number.isFinite(n) && n >= 0) onUpdateSettings({ clusterSearchMin: n });
+                              }}
+                              style={{ height: 26, padding: '0 6px', borderRadius: 5, background: inputBg, border: inputBorder, color: bodyText, fontSize: 11 }}
+                            />
+                          </label>
+                          <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10.5, color: mutedText }}>
+                            <span>Bar Direction</span>
+                            <select
+                              data-testid="footprint-cluster-search-dir"
+                              value={settings.clusterSearchBarDirection ?? 'any'}
+                              onChange={(e) => onUpdateSettings({ clusterSearchBarDirection: e.target.value as ClusterSearchBarDirection })}
+                              style={{ height: 26, padding: '0 6px', borderRadius: 5, background: inputBg, border: inputBorder, color: bodyText, fontSize: 11 }}
+                            >
+                              <option value="any">Any Bar</option>
+                              <option value="bullish">Bullish Only</option>
+                              <option value="bearish">Bearish Only</option>
+                            </select>
+                          </label>
+                        </div>
+                      )}
+                    </div>
 
                     <label style={{ ...rowStyle, cursor: 'pointer' }}>
                       <span>Bar Header Metrics</span>
@@ -3228,11 +4843,11 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                       <span style={{ color: mutedText }}>Imbalance Edge Colors</span>
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
                         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, color: mutedText, cursor: 'pointer' }}>
-                          <span>Bid</span>
+                          <span>Sell (Bid)</span>
                           <input
                             type="color"
                             data-testid="footprint-bid-imb-color-input"
-                            title="Bid (Sell) Imbalance Color"
+                            title="Sell (Bid) Imbalance Color"
                             aria-label="Bid Imbalance Color"
                             value={settings.bidImbalanceColor ?? '#FF6B78'}
                             onChange={(e) => onUpdateSettings({ bidImbalanceColor: e.target.value })}
@@ -3240,13 +4855,13 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                           />
                         </label>
                         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, color: mutedText, cursor: 'pointer' }}>
-                          <span>Ask</span>
+                          <span>Buy (Ask)</span>
                           <input
                             type="color"
                             data-testid="footprint-ask-imb-color-input"
-                            title="Ask (Buy) Imbalance Color"
+                            title="Buy (Ask) Imbalance Color"
                             aria-label="Ask Imbalance Color"
-                            value={settings.askImbalanceColor ?? '#2DD4BF'}
+                            value={settings.askImbalanceColor ?? '#22C55E'}
                             onChange={(e) => onUpdateSettings({ askImbalanceColor: e.target.value })}
                             style={colorSwatchStyle}
                           />
@@ -3471,6 +5086,93 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                 >
                   Done
                 </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Zero-lag Live Footprint Cluster Hover Inspector */}
+        {active && !innerCandle && settings.showClusterHoverInspector !== false && hoveredCell && (() => {
+          const c = hoveredCell.cell;
+          const isLight = appTheme === 'light';
+          const deltaPct = c.totalVolume > 0 ? (c.delta / c.totalVolume) * 100 : 0;
+          const prec = Math.max(instrument?.pricePrecision ?? 2, decimalsOfStep(lastEffectiveTickStepRef.current));
+          const tipW = 192;
+          const tipH = 92;
+          const pLeft = plotBounds.left || 0;
+          const pTop = plotBounds.top || 0;
+          const pW = plotBounds.width || 600;
+          const pH = plotBounds.height || 400;
+          const leftPx =
+            hoveredCell.x + 18 + tipW <= pW
+              ? pLeft + hoveredCell.x + 16
+              : Math.max(pLeft + 6, pLeft + hoveredCell.x - tipW - 14);
+          const topPx = Math.max(
+            pTop + 8,
+            Math.min(pTop + pH - tipH - 8, pTop + hoveredCell.y - tipH * 0.5),
+          );
+          return (
+            <div
+              data-testid="footprint-cell-hover-inspector"
+              style={{
+                position: 'absolute',
+                left: Math.round(leftPx),
+                top: Math.round(topPx),
+                width: tipW,
+                pointerEvents: 'none',
+                zIndex: 24,
+                padding: '7px 9px',
+                borderRadius: 7,
+                background: isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(13, 18, 30, 0.92)',
+                border: isLight ? '1px solid rgba(15, 23, 42, 0.14)' : '1px solid rgba(148, 163, 184, 0.24)',
+                boxShadow: '0 8px 22px rgba(0, 0, 0, 0.35)',
+                backdropFilter: 'blur(8px)',
+                fontFamily: 'var(--font-ui)',
+                fontVariantNumeric: 'tabular-nums',
+                fontSize: 10.5,
+                color: isLight ? '#0F172A' : '#E2E8F0',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                <strong style={{ fontSize: 11 }}>{c.priceLevel.toFixed(prec)}</strong>
+                <div style={{ display: 'inline-flex', gap: 3 }}>
+                  {c.isPoc && (
+                    <span style={{ padding: '0 4px', borderRadius: 3, fontSize: 9, fontWeight: 700, background: 'rgba(250, 204, 21, 0.2)', color: '#FACC15' }}>
+                      POC
+                    </span>
+                  )}
+                  {c.isWhale && (
+                    <span style={{ padding: '0 4px', borderRadius: 3, fontSize: 9, fontWeight: 700, background: 'rgba(245, 158, 11, 0.22)', color: '#F59E0B' }}>
+                      WHALE
+                    </span>
+                  )}
+                  {c.isSearchMatch && (
+                    <span style={{ padding: '0 4px', borderRadius: 3, fontSize: 9, fontWeight: 700, background: 'rgba(56, 189, 248, 0.22)', color: '#38BDF8' }}>
+                      HIT
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={{ color: '#F23645' }}>Bid: <strong>{formatFootprintVolume(c.bidVolume)}</strong></span>
+                <span style={{ color: '#089981' }}>Ask: <strong>{formatFootprintVolume(c.askVolume)}</strong></span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10 }}>
+                <span>Vol: <strong>{formatFootprintVolume(c.totalVolume)}</strong></span>
+                <span style={{ color: c.delta >= 0 ? '#089981' : '#F23645' }}>
+                  Δ: <strong>{c.delta >= 0 ? '+' : ''}{formatFootprintVolume(c.delta)}</strong> ({deltaPct >= 0 ? '+' : ''}{deltaPct.toFixed(0)}%)
+                </span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, opacity: 0.78 }}>
+                <span>Trades: {Math.max(0, Math.round(c.tradeCount))}</span>
+                {c.imbalanceRatioLabel && (
+                  <span style={{ color: c.isAskImb ? '#22C55E' : '#FF6B78', fontWeight: 700 }}>
+                    {c.imbalanceRatioLabel}
+                  </span>
+                )}
               </div>
             </div>
           );

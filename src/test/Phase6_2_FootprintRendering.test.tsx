@@ -15,7 +15,7 @@ import {
   sanitizeFootprintSettings,
   snapPriceToTickStep,
 } from '../chart-engine';
-import { FootprintCanvasOverlay } from '../components/chart/FootprintCanvasOverlay';
+import { FootprintCanvasOverlay, type FootprintCanvasHandle } from '../components/chart/FootprintCanvasOverlay';
 import { backendClient } from '../services/backend-client';
 import {
   DEFAULT_INDICATORS,
@@ -755,13 +755,14 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     expect(screen.queryByTestId('footprint-delta-value')).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId('footprint-toggle-delta'));
     expect(screen.getByTestId('footprint-delta-value')).toBeInTheDocument();
-    expect(useAppStore.getState().footprintSettings.styleMode).toBe('volume');
-    fireEvent.click(screen.getByTestId('footprint-style-bidask-btn'));
     expect(useAppStore.getState().footprintSettings.styleMode).toBe('bid-ask');
-    fireEvent.click(screen.getByTestId('footprint-style-delta-btn'));
-    expect(useAppStore.getState().footprintSettings.styleMode).toBe('delta');
+    expect(useAppStore.getState().footprintSettings.clusterAlignment).toBe('right');
     fireEvent.click(screen.getByTestId('footprint-style-volume-btn'));
     expect(useAppStore.getState().footprintSettings.styleMode).toBe('volume');
+    fireEvent.click(screen.getByTestId('footprint-style-delta-btn'));
+    expect(useAppStore.getState().footprintSettings.styleMode).toBe('delta');
+    fireEvent.click(screen.getByTestId('footprint-style-bidask-btn'));
+    expect(useAppStore.getState().footprintSettings.styleMode).toBe('bid-ask');
     fireEvent.change(screen.getByTestId('footprint-poc-color-input'), { target: { value: '#38bdf8' } });
     fireEvent.change(screen.getByTestId('footprint-bid-imb-color-input'), { target: { value: '#e11d48' } });
     fireEvent.change(screen.getByTestId('footprint-ask-imb-color-input'), { target: { value: '#22c55e' } });
@@ -916,7 +917,8 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     expect(DEFAULT_FOOTPRINT_SETTINGS.blockSizeMode).toBe('auto');
     expect(DEFAULT_FOOTPRINT_SETTINGS.atrMultiplier).toBe(1);
     expect(DEFAULT_FOOTPRINT_SETTINGS.atrPeriod).toBe(14);
-    expect(DEFAULT_FOOTPRINT_SETTINGS.styleMode).toBe('volume');
+    expect(DEFAULT_FOOTPRINT_SETTINGS.styleMode).toBe('bid-ask');
+    expect(DEFAULT_FOOTPRINT_SETTINGS.clusterAlignment).toBe('right');
     expect(formatFootprintCellVolume(150)).toBe('150');
     expect(formatFootprintCellVolume(25)).toBe('25');
 
@@ -1167,6 +1169,455 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     } finally {
       HTMLCanvasElement.prototype.getContext = getCtxOrig;
       Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: prevDpr });
+    }
+  });
+
+  it('toggles Total Volume (Buy / Sell) footer independently of showDelta and showClusterBorder across volume and bid-ask modes', () => {
+    const getCtxOrig = HTMLCanvasElement.prototype.getContext;
+    const drawnTexts: string[] = [];
+
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, contextId: string) {
+      const base = (getCtxOrig.call(this, contextId as any) || {}) as Record<string, any>;
+      return {
+        ...base,
+        canvas: this,
+        save: vi.fn(),
+        restore: vi.fn(),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        arc: vi.fn(),
+        arcTo: vi.fn(),
+        closePath: vi.fn(),
+        rect: vi.fn(),
+        clip: vi.fn(),
+        fill: vi.fn(),
+        stroke: vi.fn(),
+        setLineDash: vi.fn(),
+        setTransform: vi.fn(),
+        clearRect: vi.fn(),
+        fillRect: vi.fn(),
+        strokeRect: vi.fn(),
+        measureText: (txt: string) => ({ width: txt.length * 6 }),
+        fillText: (txt: string) => {
+          drawnTexts.push(String(txt));
+        },
+      } as any;
+    };
+
+    try {
+      const openTimeMs = Date.UTC(2026, 11, 9, 12, 0, 0);
+      const ohlc: CanonicalCandle[] = [
+        {
+          symbol: 'BTCUSDT',
+          timeframe: '1h',
+          openTimeMs,
+          open: 47500,
+          high: 47600,
+          low: 47400,
+          close: 47550,
+          volume: 1200,
+          isComplete: true,
+          source: 'test',
+          ingestedAt: new Date(openTimeMs).toISOString(),
+        },
+      ];
+      const fpCandles: FootprintCandle[] = [
+        {
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE',
+          productType: 'SPOT',
+          timeframe: '1h',
+          candleOpenMs: openTimeMs,
+          tickSize: 10,
+          captureStartMs: openTimeMs,
+          lastTradeMs: openTimeMs + 3_500_000,
+          totalBidVolume: 480,
+          totalAskVolume: 720,
+          totalUnclassifiedVolume: 0,
+          candleDelta: 240,
+          totalVolume: 1200,
+          tradeCount: 150,
+          unclassifiedTradeCount: 0,
+          provenance: 'BINANCE_SPOT_LIVE_WS',
+          aggressorClassification: 'EXCHANGE_MAKER_FLAG',
+          completenessStatus: 'COMPLETE_SESSION',
+          isComplete: true,
+          hasMissingData: false,
+          updatedAtMs: openTimeMs + 3_500_000,
+          levels: [
+            { priceLevel: 47450, bidVolume: 180, askVolume: 120, unclassifiedVolume: 0, delta: -60, totalVolume: 300, tradeCount: 40, unclassifiedTradeCount: 0 },
+            { priceLevel: 47500, bidVolume: 200, askVolume: 400, unclassifiedVolume: 0, delta: 200, totalVolume: 600, tradeCount: 70, unclassifiedTradeCount: 0 },
+            { priceLevel: 47550, bidVolume: 100, askVolume: 200, unclassifiedVolume: 0, delta: 100, totalVolume: 300, tradeCount: 40, unclassifiedTradeCount: 0 },
+          ],
+        },
+      ];
+
+      const overlayRef = { current: null as FootprintCanvasHandle | null };
+      const mockCtrlRef = {
+        current: {
+          getIsDisposed: () => false,
+          getBarSpacing: () => 84,
+          getValidCandles: () => ohlc,
+          getPriceCoordinateMapper: () => null,
+          priceToCoordinate: (price: number) => 400 - (price - 47400) * 0.5,
+          timeToCoordinate: () => 250,
+          getVisibleLogicalRange: () => ({ from: 0, to: 10 }),
+          subscribeVisibleRangeChange: () => () => {},
+        } as any,
+      };
+
+      const renderWith = (settingsOverride: Partial<typeof DEFAULT_FOOTPRINT_SETTINGS>) => (
+        <FootprintCanvasOverlay
+          ref={overlayRef}
+          controllerRef={mockCtrlRef}
+          plotBounds={{ left: 0, top: 0, width: 960, height: 600 }}
+          active
+          innerCandle={false}
+          instrument={CATALOG[0]}
+          selectedSymbol="BTCUSDT"
+          timeframe="1h"
+          settings={{
+            ...DEFAULT_FOOTPRINT_SETTINGS,
+            showDelta: false,
+            showClusterBorder: false,
+            ...settingsOverride,
+          }}
+          appTheme="dark"
+          availabilityState={{
+            kind: 'READY',
+            hasData: true,
+            historicalAvailable: true,
+            message: 'ok',
+          }}
+          loading={false}
+          error={null}
+          summaryCandle={fpCandles[0]}
+          onUpdateSettings={vi.fn()}
+          onResetSettings={vi.fn()}
+          onToggleFootprintOff={vi.fn()}
+        />
+      );
+
+      // 1. MotiveWave Summary Table (default): Bid/Ask with showDelta: false, showBarHeaderStats: false, showBarCvd: true, showBarTotalVolume: true
+      const { rerender, unmount } = render(
+        renderWith({ styleMode: 'bid-ask', showBarHeaderStats: false, showBarTotalVolume: true, showBarCvd: true }),
+      );
+      act(() => {
+        overlayRef.current?.setCandles(fpCandles);
+        overlayRef.current?.requestDraw();
+      });
+      expect(drawnTexts).toContain('Sell | Buy');
+      expect(drawnTexts).toContain('Cum Δ');
+
+      // 2. Toggle showBarTotalVolume: false & showBarCvd: false in MotiveWave Table mode
+      drawnTexts.length = 0;
+      rerender(renderWith({ styleMode: 'bid-ask', showBarHeaderStats: false, showBarTotalVolume: false, showBarCvd: false }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      expect(drawnTexts).not.toContain('Sell | Buy');
+      expect(drawnTexts).not.toContain('Cum Δ');
+
+      // 3. Volume mode in MotiveWave Table mode -> renders Total Vol and hides when OFF
+      drawnTexts.length = 0;
+      rerender(renderWith({ styleMode: 'volume', showBarTotalVolume: true, showBarCvd: false }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      expect(drawnTexts).toContain('Total Vol');
+
+      drawnTexts.length = 0;
+      rerender(renderWith({ styleMode: 'volume', showBarTotalVolume: false, showBarCvd: false }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      expect(drawnTexts).not.toContain('Total Vol');
+
+      // 4. Classic Above/Below placement ('candle') -> Total Sell & Total Buy + independent Cum Δ
+      drawnTexts.length = 0;
+      rerender(renderWith({ styleMode: 'bid-ask', barStatsPlacement: 'candle', showBarTotalVolume: true, showBarCvd: true }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      expect(drawnTexts).toContain('Total Sell');
+      expect(drawnTexts).toContain('Total Buy');
+      expect(drawnTexts).toContain('Cum Δ');
+
+      drawnTexts.length = 0;
+      rerender(renderWith({ styleMode: 'bid-ask', barStatsPlacement: 'candle', showBarTotalVolume: false, showBarCvd: false }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      expect(drawnTexts).not.toContain('Total Sell');
+      expect(drawnTexts).not.toContain('Total Buy');
+      expect(drawnTexts).not.toContain('Cum Δ');
+
+      unmount();
+    } finally {
+      HTMLCanvasElement.prototype.getContext = getCtxOrig;
+    }
+  });
+
+  it('supports Left / Middle / Right cluster alignment across Bid×Ask, Total Vol, and Delta plus green/red defaults and imbalance corner markers', () => {
+    const getCtxOrig = HTMLCanvasElement.prototype.getContext;
+    const textCalls: Array<{ text: string; x: number; fillStyle: string }> = [];
+    const fillRectCalls: Array<{ x: number; y: number; w: number; h: number; fillStyle: string }> = [];
+    const fillCalls: string[] = [];
+    let currentFillStyle = '#000000';
+
+    HTMLCanvasElement.prototype.getContext = (() => ({
+      setTransform: () => {},
+      clearRect: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      rect: () => {},
+      arcTo: () => {},
+      closePath: () => {},
+      fill: () => {
+        fillCalls.push(currentFillStyle);
+      },
+      stroke: () => {},
+      strokeRect: () => {},
+      setLineDash: () => {},
+      save: () => {},
+      restore: () => {},
+      clip: () => {},
+      measureText: (t: string) => ({ width: String(t).length * 6 }),
+      set fillStyle(v: string) {
+        currentFillStyle = v;
+      },
+      get fillStyle() {
+        return currentFillStyle;
+      },
+      fillRect: (x: number, y: number, w: number, h: number) => {
+        fillRectCalls.push({ x, y, w, h, fillStyle: currentFillStyle });
+      },
+      fillText: (t: unknown, x: number) => {
+        textCalls.push({ text: String(t), x, fillStyle: currentFillStyle });
+      },
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+    try {
+      expect(DEFAULT_FOOTPRINT_SETTINGS.styleMode).toBe('bid-ask');
+      expect(DEFAULT_FOOTPRINT_SETTINGS.clusterAlignment).toBe('right');
+      expect(DEFAULT_FOOTPRINT_SETTINGS.showVolumeHistogram).toBe(false);
+      expect(DEFAULT_FOOTPRINT_SETTINGS.buyCellColor).toBe('#089981');
+      expect(DEFAULT_FOOTPRINT_SETTINGS.sellCellColor).toBe('#F23645');
+      expect(DEFAULT_FOOTPRINT_SETTINGS.askImbalanceColor).toBe('#22C55E');
+      expect(DEFAULT_FOOTPRINT_SETTINGS.bidImbalanceColor).toBe('#FF6B78');
+
+      const onUpdateSettings = vi.fn();
+      const baseTime = 1_760_000_000_000;
+      const ohlc: CanonicalCandle[] = [
+        {
+          symbol: 'BTCUSDT',
+          timeframe: '1h',
+          openTimeMs: baseTime,
+          open: 47500,
+          high: 47600,
+          low: 47400,
+          close: 47550,
+          volume: 900,
+          isComplete: true,
+          source: 'test',
+          ingestedAt: new Date(baseTime).toISOString(),
+        },
+      ];
+      // Diagonal bid/ask ratios > 3x to trigger both Bid & Ask imbalances cleanly
+      const fpCandles: FootprintCandle[] = [
+        {
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE',
+          productType: 'SPOT',
+          timeframe: '1h',
+          candleOpenMs: baseTime,
+          tickSize: 50,
+          captureStartMs: baseTime,
+          lastTradeMs: baseTime + 3_500_000,
+          totalBidVolume: 250,
+          totalAskVolume: 650,
+          totalUnclassifiedVolume: 0,
+          candleDelta: 400,
+          totalVolume: 900,
+          tradeCount: 85,
+          unclassifiedTradeCount: 0,
+          provenance: 'BINANCE_SPOT_LIVE_WS',
+          aggressorClassification: 'EXCHANGE_MAKER_FLAG',
+          completenessStatus: 'COMPLETE_SESSION',
+          isComplete: true,
+          hasMissingData: false,
+          updatedAtMs: baseTime + 3_500_000,
+          levels: [
+            { priceLevel: 47450, bidVolume: 1500, askVolume: 20, unclassifiedVolume: 0, delta: -1480, totalVolume: 1520, tradeCount: 20, unclassifiedTradeCount: 0 },
+            { priceLevel: 47500, bidVolume: 30, askVolume: 400, unclassifiedVolume: 0, delta: 370, totalVolume: 430, tradeCount: 40, unclassifiedTradeCount: 0 },
+            { priceLevel: 47550, bidVolume: 20, askVolume: 230, unclassifiedVolume: 0, delta: 210, totalVolume: 250, tradeCount: 25, unclassifiedTradeCount: 0 },
+          ],
+        },
+      ];
+
+      const overlayRef = { current: null as FootprintCanvasHandle | null };
+      const mockCtrlRef = {
+        current: {
+          getIsDisposed: () => false,
+          getBarSpacing: () => 84,
+          getValidCandles: () => ohlc,
+          getPriceCoordinateMapper: () => null,
+          priceToCoordinate: (price: number) => 400 - (price - 47400) * 0.5,
+          timeToCoordinate: () => 250,
+          getVisibleLogicalRange: () => ({ from: 0, to: 10 }),
+          subscribeVisibleRangeChange: () => () => {},
+        } as any,
+      };
+
+      const renderOverlay = (settingsOverride: Partial<typeof DEFAULT_FOOTPRINT_SETTINGS>) => (
+        <FootprintCanvasOverlay
+          ref={overlayRef}
+          controllerRef={mockCtrlRef}
+          plotBounds={{ left: 0, top: 0, width: 960, height: 600 }}
+          active
+          innerCandle={false}
+          instrument={CATALOG[0]}
+          selectedSymbol="BTCUSDT"
+          timeframe="1h"
+          settings={{
+            ...DEFAULT_FOOTPRINT_SETTINGS,
+            imbalanceRatio: 3.0,
+            imbalanceMinVolume: 0,
+            ...settingsOverride,
+          }}
+          appTheme="dark"
+          availabilityState={{
+            kind: 'READY',
+            hasData: true,
+            historicalAvailable: true,
+            message: 'ok',
+          }}
+          loading={false}
+          error={null}
+          summaryCandle={fpCandles[0]}
+          onUpdateSettings={onUpdateSettings}
+          onResetSettings={vi.fn()}
+          onToggleFootprintOff={vi.fn()}
+        />
+      );
+
+      // 1. UI cluster alignment buttons & quick buy/sell imbalance color pickers
+      const { rerender, unmount } = render(renderOverlay({ styleMode: 'bid-ask', clusterAlignment: 'center' }));
+      fireEvent.click(screen.getByTestId('footprint-controls-btn'));
+      fireEvent.click(screen.getByTestId('footprint-align-left-btn'));
+      expect(onUpdateSettings).toHaveBeenCalledWith({ clusterAlignment: 'left' });
+      fireEvent.click(screen.getByTestId('footprint-align-right-btn'));
+      expect(onUpdateSettings).toHaveBeenCalledWith({ clusterAlignment: 'right' });
+      fireEvent.click(screen.getByTestId('footprint-align-center-btn'));
+      expect(onUpdateSettings).toHaveBeenCalledWith({ clusterAlignment: 'center' });
+
+      fireEvent.change(screen.getByTestId('footprint-quick-ask-imb-color-input'), {
+        target: { value: '#16A34A' },
+      });
+      expect(onUpdateSettings).toHaveBeenCalledWith({ askImbalanceColor: '#16a34a' });
+      fireEvent.change(screen.getByTestId('footprint-quick-bid-imb-color-input'), {
+        target: { value: '#DC2626' },
+      });
+      expect(onUpdateSettings).toHaveBeenCalledWith({ bidImbalanceColor: '#dc2626' });
+      fireEvent.click(screen.getByTestId('footprint-toggle-volume-histogram'));
+      expect(onUpdateSettings).toHaveBeenCalledWith({ showVolumeHistogram: true });
+
+      // 2. Bid x Ask alignment check relative to centerX = 250
+      act(() => {
+        overlayRef.current?.setCandles(fpCandles);
+      });
+
+      const getLabelXs = () =>
+        textCalls
+          .filter((c) => ['400', '430', '+370', '200'].includes(c.text))
+          .map((c) => c.x);
+
+      // 'left' -> all Bid/Ask labels strictly left of candle spine near colRight (286..290)
+      textCalls.length = 0;
+      fillRectCalls.length = 0;
+      fillCalls.length = 0;
+      rerender(renderOverlay({ styleMode: 'bid-ask', clusterAlignment: 'left' }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      const leftModeXs = getLabelXs();
+      expect(leftModeXs.length).toBeGreaterThan(0);
+      expect(Math.max(...leftModeXs)).toBeLessThan(282);
+      // Vertical edge imbalance bars drawn along outer block edges in Ask (Green #22C55E) & Bid (Red #FF6B78)
+      // WITHOUT bright imbalance background fill boxes behind the numbers
+      expect(fillRectCalls.some((r) => r.fillStyle === '#22C55E' && r.w >= 2 && r.w <= 4 && r.h >= 10)).toBe(true);
+      expect(fillRectCalls.some((r) => r.fillStyle === '#FF6B78' && r.w >= 2 && r.w <= 4 && r.h >= 10)).toBe(true);
+      expect(fillCalls.some((f) => f.includes('34, 197, 94') || f.includes('255, 107, 120'))).toBe(false);
+
+      // Minimal / text mode (showCellColor: false, showVolumeHistogram: false) -> vertical edge bars with zero box/histogram fills
+      fillRectCalls.length = 0;
+      fillCalls.length = 0;
+      rerender(renderOverlay({ styleMode: 'bid-ask', clusterAlignment: 'right', showCellColor: false, showVolumeHistogram: false }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      expect(fillRectCalls.some((r) => r.fillStyle === '#22C55E' && r.w >= 2 && r.w <= 4 && r.h >= 10)).toBe(true);
+      expect(fillRectCalls.some((r) => r.fillStyle === '#FF6B78' && r.w >= 2 && r.w <= 4 && r.h >= 10)).toBe(true);
+      expect(fillCalls.some((f) => f.includes('34, 197, 94') || f.includes('255, 107, 120'))).toBe(false);
+      expect(fillCalls.length).toBe(0);
+
+      // Volume Histogram Bars toggled ON even when showCellColor is OFF -> draws proportional histogram fills
+      fillCalls.length = 0;
+      rerender(renderOverlay({ styleMode: 'bid-ask', clusterAlignment: 'right', showCellColor: false, showVolumeHistogram: true }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      expect(fillCalls.some((f) => f.includes('8, 153, 129'))).toBe(true);
+      expect(fillCalls.some((f) => f.includes('242, 54, 69'))).toBe(true);
+
+      // 'right' -> all Bid/Ask labels strictly right of candle spine near colLeft (212..216)
+      textCalls.length = 0;
+      rerender(renderOverlay({ styleMode: 'bid-ask', clusterAlignment: 'right' }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      const rightModeXs = getLabelXs();
+      expect(rightModeXs.length).toBeGreaterThan(0);
+      expect(Math.min(...rightModeXs)).toBeGreaterThan(218);
+
+      // 3. Total Volume mode uses green/red (NOT blue) and shifts cleanly across left / center / right
+      textCalls.length = 0;
+      fillRectCalls.length = 0;
+      fillCalls.length = 0;
+      rerender(renderOverlay({ styleMode: 'volume', clusterAlignment: 'center' }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      const volCenterXs = textCalls.filter((c) => c.text === '430').map((c) => c.x);
+      expect(volCenterXs[0]).toBe(250);
+      const allFills = [...fillCalls, ...fillRectCalls.map((r) => r.fillStyle)];
+      expect(allFills.some((f) => f.includes('59, 130, 246'))).toBe(false);
+      expect(allFills.some((f) => f.includes('8, 153, 129'))).toBe(true);
+      expect(allFills.some((f) => f.includes('242, 54, 69'))).toBe(true);
+
+      textCalls.length = 0;
+      rerender(renderOverlay({ styleMode: 'delta', clusterAlignment: 'left' }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      const deltaLeftXs = textCalls.filter((c) => c.text === '+370').map((c) => c.x);
+      expect(deltaLeftXs[0]).toBeLessThan(250);
+
+      textCalls.length = 0;
+      rerender(renderOverlay({ styleMode: 'delta', clusterAlignment: 'right' }));
+      act(() => {
+        overlayRef.current?.requestDraw();
+      });
+      const deltaRightXs = textCalls.filter((c) => c.text === '+370').map((c) => c.x);
+      expect(deltaRightXs[0]).toBeGreaterThan(250);
+
+      unmount();
+    } finally {
+      HTMLCanvasElement.prototype.getContext = getCtxOrig;
     }
   });
 });

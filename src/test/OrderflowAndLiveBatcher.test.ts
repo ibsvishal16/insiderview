@@ -782,7 +782,7 @@ describe('Step 2: Batched Live IPC Emitter & DuckDB Orderflow Compute Engine', (
         },
       ]);
 
-      // Tier 1 live 1s bars for bar2
+      // Tier 1 live 1s bars for bar2 (covering bar2's active price range & volume)
       storage.ingestCandles([
         {
           instrumentId: 'EXNESS:FOREX:EURUSD',
@@ -791,11 +791,11 @@ describe('Step 2: Batched Live IPC Emitter & DuckDB Orderflow Compute Engine', (
           productType: 'FOREX',
           timeframe: '1s',
           openTimeMs: bar2Open,
-          open: 1.0868,
-          high: 1.0871,
-          low: 1.0867,
-          close: 1.087,
-          volume: 1,
+          open: 1.0865,
+          high: 1.0873,
+          low: 1.0865,
+          close: 1.0872,
+          volume: 60,
           isComplete: true,
           source: 'exness_live_1s',
           updatedAtMs: bar2Open + 1_000,
@@ -807,11 +807,11 @@ describe('Step 2: Batched Live IPC Emitter & DuckDB Orderflow Compute Engine', (
           productType: 'FOREX',
           timeframe: '1s',
           openTimeMs: bar2Open + 1_000,
-          open: 1.087,
-          high: 1.0871,
+          open: 1.0872,
+          high: 1.0873,
           low: 1.0866,
-          close: 1.0867,
-          volume: 1,
+          close: 1.0869,
+          volume: 60,
           isComplete: true,
           source: 'exness_live_1s',
           updatedAtMs: bar2Open + 2_000,
@@ -843,6 +843,104 @@ describe('Step 2: Batched Live IPC Emitter & DuckDB Orderflow Compute Engine', (
       // Bar 2 uses Tier 1 real live 1s bars
       expect(candles[1].provenance).toBe('EXNESS_1S_INTRABAR_LIVE');
       expect(candles[1].aggressorClassification).toBe('INTRABAR_1S_TICK_POLARITY');
+    } finally {
+      await storage.stop();
+    }
+  });
+
+  it('preserves full forming 1D candle Footprint levels when only partial live trades exist in Time & Sales', async () => {
+    const tmpDir = makeTempDir('iv-fp-forming-1d-');
+    const storage = new StorageEngine({ baseDir: tmpDir, flushIntervalMs: 50 });
+    await storage.start();
+    try {
+      const todayOpen = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+      await storage.marketStore.upsertCandlesBatch([
+        {
+          instrumentId: 'COINDCX_FUTURES:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'COINDCX_FUTURES',
+          productType: 'FUTURES',
+          timeframe: '1D',
+          openTimeMs: todayOpen - 86_400_000,
+          open: 47_800,
+          high: 48_900,
+          low: 47_100,
+          close: 47_300,
+          volume: 90_000,
+          buyVolume: 0,
+          sellVolume: 0,
+          tradeCount: 0,
+          isComplete: true,
+          source: 'coindcx_rest',
+          updatedAtMs: Date.now(),
+        },
+        {
+          instrumentId: 'COINDCX_FUTURES:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'COINDCX_FUTURES',
+          productType: 'FUTURES',
+          timeframe: '1D',
+          openTimeMs: todayOpen,
+          open: 47_306.6,
+          high: 49_217.0,
+          low: 46_815.1,
+          close: 48_570.1,
+          volume: 128_535.44,
+          buyVolume: 0,
+          sellVolume: 0,
+          tradeCount: 0,
+          isComplete: false,
+          source: 'coindcx_rest',
+          updatedAtMs: Date.now(),
+        },
+      ]);
+
+      storage.ingestTimeSales([
+        {
+          tradeId: 'tail-1',
+          instrumentId: 'COINDCX_FUTURES:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'COINDCX_FUTURES',
+          timestampMs: todayOpen + 3_600_000,
+          price: 48_900,
+          qty: 162,
+          quoteValue: 48_900 * 162,
+          side: 'BUY',
+        },
+        {
+          tradeId: 'tail-2',
+          instrumentId: 'COINDCX_FUTURES:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'COINDCX_FUTURES',
+          timestampMs: todayOpen + 3_600_500,
+          price: 48_900,
+          qty: 151,
+          quoteValue: 48_900 * 151,
+          side: 'SELL',
+        },
+      ]);
+      await storage.flushWriteBuffer();
+
+      const engine = new OrderflowEngine(storage);
+      const fp = await engine.computeFootprint({
+        instrumentId: 'COINDCX_FUTURES:BTCUSDT',
+        symbol: 'BTCUSDT',
+        timeframe: '1D',
+        limit: 10,
+      });
+
+      const bars = fp.candles as Array<{
+        candleOpenMs: number;
+        totalVolume: number;
+        hasMissingData: boolean;
+        levels: Array<{ priceLevel: number }>;
+      }>;
+      expect(bars).toHaveLength(2);
+      const currentDayBar = bars[1];
+      expect(currentDayBar.candleOpenMs).toBe(todayOpen);
+      expect(currentDayBar.levels.length).toBeGreaterThanOrEqual(4);
+      expect(currentDayBar.totalVolume).toBeGreaterThan(100_000);
+      expect(currentDayBar.hasMissingData).toBe(false);
     } finally {
       await storage.stop();
     }

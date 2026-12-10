@@ -5,13 +5,16 @@ import {
   BaselineSeries,
   CandlestickSeries,
   LineSeries,
+  TickMarkType,
   createChart,
   type IChartApi,
   type ISeriesApi,
   type Time,
-} from 'lightweight-charts';
+} from '../../tv-engine';
 import { Maximize2 } from 'lucide-react';
+import { formatBottomAxisTick, formatCrosshairAxisTime } from '../../chart-engine/CandlestickChartController';
 import { buildChartSeriesForType, usesLogicalOrderflowTimeMap } from '../../chart-engine/chart-type-switcher';
+import { resolveExchangeIanaTimezone } from '../../utils/timezones';
 import { backendClient } from '../../services/backend-client';
 import { historicalDataManager } from '../../services/historical-data-manager';
 import { useAppStore } from '../../store/useAppStore';
@@ -48,8 +51,21 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
   const appTheme = useAppStore((s) => s.appTheme);
   const chartSettings = useAppStore((s) => s.chartSettings);
   const connectionState = useAppStore((s) => s.connectionState);
+  const slotExchangeIana = useAppStore((s) => {
+    const inst =
+      s.instruments.find((i) => i.id === tab.instrumentId) ??
+      s.instruments.find((i) => i.symbol === tab.symbol);
+    return resolveExchangeIanaTimezone(inst);
+  });
   const isDark = appTheme !== 'light';
   const [lastPrice, setLastPrice] = useState<number | null>(null);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const loadingOlderRef = useRef(false);
+  const renderedCountRef = useRef(0);
+  const renderedTimeSecsRef = useRef<number[]>([]);
+  const renkoTimeMapRef = useRef<Map<number, number>>(new Map());
+  const chartTypeRef = useRef(tab.chartType || 'candlestick');
+  chartTypeRef.current = tab.chartType || 'candlestick';
 
   const renderSlotData = useCallback(
     (rawList: readonly CanonicalCandle[], fitViewport = false) => {
@@ -63,10 +79,11 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         return;
       }
       const secondaryLimit = rendererFrameCapController.getProfileBudgets().secondarySlotLimit;
-      const sliced = rawList.length > secondaryLimit ? rawList.slice(-secondaryLimit) : rawList;
+      const maxRetainedBars = Math.max(secondaryLimit, 35_000);
+      const sliced = rawList.length > maxRetainedBars ? rawList.slice(-maxRetainedBars) : rawList;
       candlesCacheRef.current = sliced.slice();
 
-      const ct = tab.chartType || 'candlestick';
+      const ct = chartTypeRef.current;
       const settings = useAppStore.getState().chartSettings;
       const pipe = buildChartSeriesForType({
         candles: sliced,
@@ -79,6 +96,15 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       const isBase = ct === 'baseline';
       const isBar = ct === 'bar';
       const isCandle = !isLine && !isArea && !isBase && !isBar;
+
+      const prevRange = !fitViewport ? chart.timeScale().getVisibleLogicalRange() : null;
+      const prevTimeSecs = renderedTimeSecsRef.current;
+      const prevRenkoTimeMap = renkoTimeMapRef.current;
+      const prevAnchorIdx =
+        prevRange && prevTimeSecs.length > 0
+          ? Math.max(0, Math.min(prevTimeSecs.length - 1, Math.round(prevRange.from)))
+          : -1;
+      const prevAnchorTime = prevAnchorIdx >= 0 ? prevTimeSecs[prevAnchorIdx] : undefined;
 
       candleS.applyOptions({ visible: isCandle });
       barS.applyOptions({ visible: isBar });
@@ -126,19 +152,84 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         areaS.setData([]);
         baseS.setData([]);
       } else {
-        candleS.setData(pipe.candleData);
+        const visibleCandles =
+          ct === 'point-and-figure' || ct === 'kagi' || ct === 'footprint' || settings.orderflowBarFootprintOverlay
+            ? pipe.candleData.map((bar) => {
+                const up = bar.close >= bar.open;
+                const col = up ? settings.bullishColor : settings.bearishColor;
+                return { ...bar, color: col, borderColor: col, wickColor: col };
+              })
+            : pipe.candleData;
+        candleS.setData(visibleCandles);
         barS.setData([]);
         lineS.setData([]);
         areaS.setData([]);
         baseS.setData([]);
       }
 
+      const nextTimeSecs = (isLine || isArea || isBase ? pipe.lineData : pipe.candleData).map((d) =>
+        Number(d.time),
+      );
+      renderedTimeSecsRef.current = nextTimeSecs;
+      renkoTimeMapRef.current = pipe.renkoTimeMap;
+      renderedCountRef.current = nextTimeSecs.length;
+
       if (fitViewport) {
         chart.timeScale().fitContent();
+      } else if (
+        prevRange &&
+        prevAnchorTime !== undefined &&
+        prevAnchorIdx >= 0 &&
+        nextTimeSecs.length > 0
+      ) {
+        // Preserve exact anchor bar index via binary search so right-edge live appends do not jump
+        // while left-edge older history prepends keep the user's exact candles locked in place.
+        let nextAnchorIdx = prevAnchorIdx;
+        if (usesLogicalOrderflowTimeMap(ct)) {
+          const prevSourceMs = prevRenkoTimeMap.get(prevAnchorTime);
+          if (typeof prevSourceMs === 'number' && Number.isFinite(prevSourceMs)) {
+            let lo = 0;
+            let hi = nextTimeSecs.length - 1;
+            let found = nextTimeSecs.length - 1;
+            while (lo <= hi) {
+              const mid = (lo + hi) >> 1;
+              const tSec = nextTimeSecs[mid];
+              const srcMs = pipe.renkoTimeMap.get(tSec) ?? tSec * 1000;
+              if (srcMs >= prevSourceMs) {
+                found = mid;
+                hi = mid - 1;
+              } else {
+                lo = mid + 1;
+              }
+            }
+            nextAnchorIdx = found;
+          }
+        } else {
+          let lo = 0;
+          let hi = nextTimeSecs.length - 1;
+          let found = nextTimeSecs.length - 1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (nextTimeSecs[mid] >= prevAnchorTime) {
+              found = mid;
+              hi = mid - 1;
+            } else {
+              lo = mid + 1;
+            }
+          }
+          nextAnchorIdx = found;
+        }
+        const delta = nextAnchorIdx - prevAnchorIdx;
+        if (delta !== 0) {
+          chart.timeScale().setVisibleLogicalRange({
+            from: prevRange.from + delta,
+            to: prevRange.to + delta,
+          });
+        }
       }
       setLastPrice(sliced[sliced.length - 1].close);
     },
-    [tab.chartType],
+    [],
   );
 
   // Initialize and mount LightweightCharts
@@ -158,10 +249,43 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         vertLines: { color: isDark ? 'rgba(42, 46, 57, 0.4)' : 'rgba(235, 238, 244, 0.7)' },
         horzLines: { color: isDark ? 'rgba(42, 46, 57, 0.4)' : 'rgba(235, 238, 244, 0.7)' },
       },
+      localization: {
+        timeFormatter: (time: Time): string => {
+          const st = useAppStore.getState();
+          const inst =
+            st.instruments.find((i) => i.id === tab.instrumentId) ??
+            st.instruments.find((i) => i.symbol === tab.symbol);
+          const logicalMap = usesLogicalOrderflowTimeMap(chartTypeRef.current)
+            ? renkoTimeMapRef.current
+            : undefined;
+          return formatCrosshairAxisTime(
+            time,
+            logicalMap,
+            st.chartSettings.timezone,
+            false,
+            resolveExchangeIanaTimezone(inst),
+          );
+        },
+      },
       timeScale: {
         borderColor: isDark ? 'rgba(42, 46, 57, 0.6)' : 'rgba(224, 227, 235, 0.8)',
         timeVisible: true,
         secondsVisible: false,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
+          const st = useAppStore.getState();
+          const inst =
+            st.instruments.find((i) => i.id === tab.instrumentId) ??
+            st.instruments.find((i) => i.symbol === tab.symbol);
+          const logicalMap = usesLogicalOrderflowTimeMap(chartTypeRef.current)
+            ? renkoTimeMapRef.current
+            : undefined;
+          return formatBottomAxisTick(time, tickMarkType, logicalMap, {
+            timezone: st.chartSettings.timezone,
+            exchangeTimezone: resolveExchangeIanaTimezone(inst),
+            showDateLabels: st.chartSettings.showDateLabels,
+            showTimeLabels: st.chartSettings.showTimeLabels,
+          });
+        },
       },
       rightPriceScale: {
         borderColor: isDark ? 'rgba(42, 46, 57, 0.6)' : 'rgba(224, 227, 235, 0.8)',
@@ -247,6 +371,47 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         });
     }
 
+    // Load older history automatically on zoom-out or scroll-left in secondary multi-chart panes
+    const onSecondaryRangeChange = (logicalRange: { from: number; to: number } | null) => {
+      if (!isMounted || !logicalRange || loadingOlderRef.current || !window.insiderview?.candles) {
+        return;
+      }
+      const identity = tab.instrumentId || tab.symbol;
+      if (!historicalDataManager.shouldPrefetchOlder(identity, tab.timeframe, logicalRange)) {
+        return;
+      }
+      const isDerived = usesLogicalOrderflowTimeMap(chartTypeRef.current);
+      const upperId = identity.trim().toUpperCase();
+      const upperSym = tab.symbol.trim().toUpperCase();
+      const isDuka = upperId.startsWith('EXNESS:') && upperSym !== 'BTCUSD' && upperSym !== 'ETHUSD';
+      const pageSize = historicalDataManager.computeRecommendedOlderPageSize(logicalRange, {
+        isDukascopy: isDuka,
+        isDerived,
+      });
+
+      loadingOlderRef.current = true;
+      setIsLoadingOlder(true);
+      void historicalDataManager
+        .loadOlderPage({
+          instrumentId: tab.instrumentId,
+          symbol: tab.symbol,
+          timeframe: tab.timeframe,
+          visibleRange: logicalRange,
+          pageSize,
+          ...(isDerived ? { maxActiveCandles: 35_000 } : {}),
+        })
+        .then((res) => {
+          if (!isMounted || !res || (res.addedCount === 0 && res.evictedCount === 0)) return;
+          renderSlotData(res.candles, false);
+        })
+        .catch(() => {})
+        .finally(() => {
+          loadingOlderRef.current = false;
+          if (isMounted) setIsLoadingOlder(false);
+        });
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onSecondaryRangeChange);
+
     // Resize observer with rAF coalescing
     let ro: ResizeObserver | null = null;
     let resizeRaf = 0;
@@ -268,9 +433,15 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
 
     return () => {
       isMounted = false;
+      loadingOlderRef.current = false;
+      renderedCountRef.current = 0;
+      renderedTimeSecsRef.current = [];
+      renkoTimeMapRef.current = new Map();
+      candlesCacheRef.current = [];
       rendererFrameCapController.unregisterChartPanel(panelKey);
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       if (ro) ro.disconnect();
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onSecondaryRangeChange);
       chart.remove();
       chartRef.current = null;
       seriesRef.current = null;
@@ -279,14 +450,41 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       areaSeriesRef.current = null;
       baselineSeriesRef.current = null;
     };
-  }, [tab.instrumentId, tab.symbol, tab.timeframe, tab.id, renderSlotData]);
+  }, [tab.instrumentId, tab.symbol, tab.timeframe, tab.id]);
 
-  // Re-render secondary slot series cleanly when chartSettings or tab.chartType updates
+  // Re-render secondary slot series cleanly when chartSettings, resolved exchange timezone, or tab.chartType updates
   useEffect(() => {
+    const chart = chartRef.current;
+    if (chart) {
+      const exchangeTz = slotExchangeIana;
+      chart.applyOptions({
+        localization: {
+          timeFormatter: (time: Time): string => {
+            const logicalMap = usesLogicalOrderflowTimeMap(chartTypeRef.current)
+              ? renkoTimeMapRef.current
+              : undefined;
+            return formatCrosshairAxisTime(time, logicalMap, chartSettings.timezone, false, exchangeTz);
+          },
+        },
+        timeScale: {
+          tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
+            const logicalMap = usesLogicalOrderflowTimeMap(chartTypeRef.current)
+              ? renkoTimeMapRef.current
+              : undefined;
+            return formatBottomAxisTick(time, tickMarkType, logicalMap, {
+              timezone: chartSettings.timezone,
+              exchangeTimezone: exchangeTz,
+              showDateLabels: chartSettings.showDateLabels,
+              showTimeLabels: chartSettings.showTimeLabels,
+            });
+          },
+        },
+      });
+    }
     if (candlesCacheRef.current.length > 0) {
       renderSlotData(candlesCacheRef.current, false);
     }
-  }, [chartSettings, tab.chartType, renderSlotData]);
+  }, [chartSettings, slotExchangeIana, tab.chartType, tab.instrumentId, tab.symbol, renderSlotData]);
 
   // Separate non-exclusive stream lease so backend reconnects re-subscribe without destroying the chart canvas
   useEffect(() => {
@@ -517,6 +715,19 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
               ${lastPrice.toFixed(2)}
             </span>
           )}
+          {isLoadingOlder && (
+            <span
+              data-testid={`slot-loading-older-${slotIndex}`}
+              style={{
+                color: isDark ? '#93C5FD' : '#2563EB',
+                fontSize: '10px',
+                fontWeight: 600,
+                marginLeft: 4,
+              }}
+            >
+              Loading history…
+            </span>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
@@ -596,7 +807,11 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
             ct === 'line-break' ||
             ct === 'range-bars' ||
             ct === 'volume-bars' ||
-            ct === 'delta-bars'
+            ct === 'delta-bars' ||
+            ct === 'tick-bars' ||
+            ct === 'reversal-bars' ||
+            ct === 'point-and-figure' ||
+            ct === 'kagi'
           ) {
             store.setSettingsModalOpen(true, ct);
           } else {

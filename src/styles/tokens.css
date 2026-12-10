@@ -45,8 +45,8 @@
   --shadow-hud: 0 8px 22px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.04);
 
   /* Layout Dimensions */
-  --titlebar-height: 34px;
-  --top-toolbar-height: 42px;
+  --titlebar-height: 32px;
+  --top-toolbar-height: 34px;
   --left-toolbar-width: 50px;
   --right-rail-width: 46px;
   --right-watchlist-width: 290px;

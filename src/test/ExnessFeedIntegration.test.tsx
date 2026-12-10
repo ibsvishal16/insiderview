@@ -47,6 +47,7 @@ const EXPECTED_31_SYMBOLS = [
   'USDJPY',
   'CADJPY',
   'CHFJPY',
+  'AUDJPY',
   'EURCHF',
   'CADCHF',
   'GBPCHF',
@@ -83,9 +84,9 @@ afterEach(() => {
   }
 });
 
-describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
-  it('exposes ONLY the exact 31 user-approved scripts with accurate broker precisions', () => {
-    expect(EXNESS_ALLOWED_SCRIPTS).toHaveLength(31);
+describe('Exness Pure TypeScript HTTP REST Feed — Exact 32 Scripts', () => {
+  it('exposes ONLY the exact 32 user-approved scripts with accurate broker precisions', () => {
+    expect(EXNESS_ALLOWED_SCRIPTS).toHaveLength(32);
     expect(EXNESS_ALLOWED_SCRIPTS.map((s) => s.symbol)).toEqual([...EXPECTED_31_SYMBOLS]);
 
     const bySym = new Map(EXNESS_ALLOWED_SCRIPTS.map((s) => [s.symbol, s]));
@@ -96,6 +97,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
     expect(bySym.get('EURUSD')).toMatchObject({ dukascopySymbol: 'EUR/USD', pipSize: 0.0001, pricePrecision: 5 });
     expect(bySym.get('NZDUSD')).toMatchObject({ dukascopySymbol: 'NZD/USD', pipSize: 0.0001, pricePrecision: 5 });
     expect(bySym.get('USDJPY')).toMatchObject({ dukascopySymbol: 'USD/JPY', pipSize: 0.01, pricePrecision: 3 });
+    expect(bySym.get('AUDJPY')).toMatchObject({ dukascopySymbol: 'AUD/JPY', swissquotePair: 'AUD/JPY', pipSize: 0.01, pricePrecision: 3 });
     expect(bySym.get('GBPNZD')).toMatchObject({ dukascopySymbol: 'GBP/NZD', pipSize: 0.0001, pricePrecision: 5 });
 
     // Verify 10-pip moves compute exact pips (never 10x inflated pipette counts)
@@ -126,7 +128,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
     });
   });
 
-  it('seeds exactly 31 Exness scripts into SQLite and prunes any extraneous pre-existing Exness symbols', async () => {
+  it('seeds exactly 32 Exness scripts into SQLite and prunes any extraneous pre-existing Exness symbols', async () => {
     const dir = makeTempDir('iv-exness-prune-');
     const storage = new StorageEngine({ baseDir: dir, flushIntervalMs: 50 });
     await storage.start();
@@ -183,14 +185,14 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
 
     try {
       const listed = manager.listInstruments({ provider: 'EXNESS_API' });
-      expect(listed.count).toBe(31);
+      expect(listed.count).toBe(32);
       expect(listed.instruments.map((i) => i.symbol).sort()).toEqual([...EXPECTED_31_SYMBOLS].sort());
       expect(listed.instruments.some((i) => i.symbol === 'AAPL')).toBe(false);
       expect(listed.instruments.some((i) => i.symbol === 'USDTRY')).toBe(false);
 
       const refreshed = await manager.refreshInstruments();
       expect(refreshed.refreshed).toBe(true);
-      expect(refreshed.count).toBe(31);
+      expect(refreshed.count).toBe(32);
     } finally {
       manager.stop();
       await storage.stop();
@@ -267,7 +269,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
         symbol: 'USDTRY',
         timeframe: '1m',
       }),
-    ).rejects.toThrow(/31-script allowlist/i);
+    ).rejects.toThrow(/32-script allowlist/i);
 
     // Authenticated Exness REST gateway mode takes precedence when configured
     const authedAdapter = new ExnessRestAdapter({
@@ -409,7 +411,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
   });
 
   it('integrates with UI discovery ordering and Paper Trading Exness contract specs', () => {
-    expect(EXCHANGE_PILLS.some((p) => p.id === 'EXNESS_API' && p.label === 'Exness')).toBe(true);
+    expect(EXCHANGE_PILLS.some((p) => p.id === 'EXNESS_API' && p.label === 'Swissquote · Dukascopy')).toBe(true);
     expect(getCategoryTabsForExchange('EXNESS_API').map((t) => t.id)).toEqual(['ALL', 'FOREX']);
 
     const adapter = new ExnessRestAdapter();
@@ -421,11 +423,15 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 31 Scripts', () => {
       category: 'ALL',
       limit: 80,
     });
-    expect(discovery.totalMatches).toBe(31);
+    expect(discovery.totalMatches).toBe(32);
     expect(discovery.items.map((i) => i.symbol)).toEqual([...EXPECTED_31_SYMBOLS]);
 
     const goldMeta = formatInstrumentFeedMeta(discovery.items.find((i) => i.symbol === 'XAUUSD'));
-    expect(goldMeta).toMatchObject({ provider: 'Exness', product: 'Forex', isLiveSupported: true });
+    expect(goldMeta).toMatchObject({ provider: 'Swissquote · Dukascopy', product: 'Forex', isLiveSupported: true });
+    const btcMeta = formatInstrumentFeedMeta(discovery.items.find((i) => i.symbol === 'BTCUSD'));
+    expect(btcMeta).toMatchObject({ provider: 'Binance Spot', product: 'Forex', isLiveSupported: true });
+    const oilMeta = formatInstrumentFeedMeta(discovery.items.find((i) => i.symbol === 'USOIL'));
+    expect(oilMeta).toMatchObject({ provider: 'Dukascopy', product: 'Forex', isLiveSupported: true });
 
     expect(getExchangeSpecification(discovery.items.find((i) => i.symbol === 'XAUUSD'))).toMatchObject({
       exchangeType: 'EXNESS',

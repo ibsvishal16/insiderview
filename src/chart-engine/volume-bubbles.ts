@@ -11,6 +11,9 @@
  */
 
 import type {
+  BigTradeLabelMode,
+  BigTradeSideFilter,
+  BigTradeSizeMode,
   CanonicalCandle,
   FootprintCandle,
   Instrument,
@@ -55,10 +58,13 @@ export interface BubbleCandidate {
   side: 'BUY' | 'SELL';
   qty: number;
   price: number;
+  notional?: number;
+  fillCount?: number;
   timestampMs: number;
   tooltip: string;
   label?: string;
   isLivePrint?: boolean;
+  isWhale?: boolean;
   source?: 'LIVE_TRADE' | 'WHALE_ALERT' | 'FOOTPRINT_CLUSTER' | 'OHLC_SPIKE';
 }
 
@@ -67,6 +73,8 @@ export interface PositionedBubble {
   side: 'BUY' | 'SELL';
   qty: number;
   price: number;
+  notional: number;
+  fillCount: number;
   timestampMs: number;
   x: number;
   y: number;
@@ -74,6 +82,8 @@ export interface PositionedBubble {
   label: string;
   tooltip: string;
   isLivePrint: boolean;
+  isWhale: boolean;
+  source: 'LIVE_TRADE' | 'WHALE_ALERT' | 'FOOTPRINT_CLUSTER' | 'OHLC_SPIKE';
 }
 
 export interface VolumeBubbleEngineStats {
@@ -100,7 +110,11 @@ export interface VolumeBubbleEngineInput {
   base1mFpMap?: ReadonlyMap<number, FootprintCandle>;
   chartFpMap?: ReadonlyMap<number, FootprintCandle>;
   minQty: number;
+  maxQty?: number;
   minNotional: number;
+  sideFilter?: BigTradeSideFilter;
+  labelMode?: BigTradeLabelMode;
+  whaleHighlight?: boolean;
   lookbackDays: number;
   aggregationMs: number;
   replayCutoffMs: number | null;
@@ -308,7 +322,12 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
 
   const nowMs = input.nowMs ?? Date.now();
   const minQty = Math.max(0, Number(input.minQty) || 0);
+  const maxQty = Math.max(0, Number(input.maxQty) || 0);
   const minNotional = Math.max(0, Number(input.minNotional) || 0);
+  const sideFilter: BigTradeSideFilter =
+    input.sideFilter === 'BUY' || input.sideFilter === 'SELL' ? input.sideFilter : 'ALL';
+  const labelMode: BigTradeLabelMode = input.labelMode ?? 'qty';
+  const whaleHighlight = input.whaleHighlight !== false;
   const lookbackDays = Math.max(VOLUME_BUBBLES_MIN_LOOKBACK_DAYS, Number(input.lookbackDays) || VOLUME_BUBBLES_MIN_LOOKBACK_DAYS);
   const aggMs = Math.max(0, Number(input.aggregationMs) || 0);
 
@@ -344,6 +363,7 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
     side: 'BUY' | 'SELL';
     qty: number;
     price: number;
+    fillCount: number;
     timestampMs: number;
     source: 'LIVE_TRADE';
   }> = [];
@@ -354,7 +374,7 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
   if (effectiveAggMs > 0) {
     const buckets = new Map<
       string,
-      { key: string; side: 'BUY' | 'SELL'; qty: number; priceSum: number; ts: number }
+      { key: string; side: 'BUY' | 'SELL'; qty: number; priceSum: number; fillCount: number; ts: number }
     >();
     for (const item of visibleLiveTrades) {
       const t = item.trade;
@@ -383,11 +403,13 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
           side,
           qty: t.quantity,
           priceSum: t.price * t.quantity,
+          fillCount: 1,
           ts: bucketTs,
         });
       } else {
         cur.qty += t.quantity;
         cur.priceSum += t.price * t.quantity;
+        cur.fillCount += 1;
       }
     }
     for (const b of buckets.values()) {
@@ -396,6 +418,7 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
         side: b.side,
         qty: b.qty,
         price: b.priceSum / Math.max(1e-9, b.qty),
+        fillCount: b.fillCount,
         timestampMs: b.ts,
         source: 'LIVE_TRADE',
       });
@@ -408,6 +431,7 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
         side: t.aggressorSide === 'SELL' ? 'SELL' : 'BUY',
         qty: t.quantity,
         price: t.price,
+        fillCount: 1,
         timestampMs: t.timestampMs,
         source: 'LIVE_TRADE',
       });
@@ -417,8 +441,14 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
   if (minQty > 0) {
     aggregatedLive = aggregatedLive.filter((b) => b.qty >= minQty);
   }
+  if (maxQty > 0) {
+    aggregatedLive = aggregatedLive.filter((b) => b.qty <= maxQty);
+  }
   if (minNotional > 0) {
     aggregatedLive = aggregatedLive.filter((b) => b.qty * b.price >= minNotional);
+  }
+  if (sideFilter !== 'ALL') {
+    aggregatedLive = aggregatedLive.filter((b) => b.side === sideFilter);
   }
   if (minQty === 0 && minNotional === 0 && candles.length >= 2) {
     if (aggregatedLive.length > 3) {
@@ -452,7 +482,9 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
 
   for (const w of persistedLargeOrders) {
     if (w.timestampMs < minChartMs || w.timestampMs > maxChartMs) continue;
+    if (sideFilter !== 'ALL' && w.side !== sideFilter) continue;
     if (minQty > 0 && w.qty < minQty) continue;
+    if (maxQty > 0 && w.qty > maxQty) continue;
     const notional = w.notionalValue > 0 ? w.notionalValue : w.qty * w.price;
     if (minNotional > 0 && notional < minNotional) continue;
     if (minQty === 0 && minNotional === 0 && notional < autoLiveNotionalFloor) continue;
@@ -597,7 +629,9 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
 
       const sortedFiltered = fpSamples
         .filter((s) => {
+          if (sideFilter !== 'ALL' && s.side !== sideFilter) return false;
           if (s.mag < effQtyThr) return false;
+          if (maxQty > 0 && s.mag > maxQty) return false;
           const notional = s.mag * s.price;
           if (minNotional > 0 && notional < minNotional) return false;
           if (minQty === 0 && minNotional === 0 && notional < autoBarNotionalFloor) return false;
@@ -644,9 +678,20 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
         .filter((c) => {
           const vol = Number(c.volume || 0);
           if (vol < effVolThr) return false;
+          if (maxQty > 0 && vol > maxQty) return false;
           const notional = vol * c.close;
           if (minNotional > 0 && notional < minNotional) return false;
           if (minQty === 0 && minNotional === 0 && notional < autoBarNotionalFloor) return false;
+          if (sideFilter !== 'ALL') {
+            const hasTaker =
+              typeof c.buyVolume === 'number' &&
+              typeof c.sellVolume === 'number' &&
+              Number.isFinite(c.buyVolume) &&
+              Number.isFinite(c.sellVolume) &&
+              c.buyVolume + c.sellVolume > 0;
+            const cSide: 'BUY' | 'SELL' = (hasTaker ? c.buyVolume! >= c.sellVolume! : c.close >= c.open) ? 'BUY' : 'SELL';
+            if (cSide !== sideFilter) return false;
+          }
           return true;
         })
         .sort((a, b) => Number(b.volume || 0) - Number(a.volume || 0));
@@ -677,9 +722,19 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
     }
   }
 
-  // 6. Combine, format tooltips, and compute quantitative telemetry
+  // 6. Combine, format tooltips, identify institutional whales (P90 / 5x floor), and compute quantitative telemetry
   const combinedLive = [...aggregatedLive, ...persistedWhaleBubbles];
   const allRaw = [...combinedLive, ...historicalRaw];
+
+  const allNotionals: number[] = [];
+  for (let i = 0; i < allRaw.length; i += 1) {
+    const it = allRaw[i];
+    if (it && Number.isFinite(it.qty) && it.qty > 0 && Number.isFinite(it.price) && it.price > 0) {
+      allNotionals.push(it.qty * it.price);
+    }
+  }
+  const p90Notional = allNotionals.length >= 4 ? computeBubblePercentile(allNotionals, 0.9) : 0;
+  const whaleNotionalGate = Math.max(autoLiveNotionalFloor * 5, p90Notional);
 
   const candidates: BubbleCandidate[] = [];
   let totalBuyQty = 0;
@@ -701,6 +756,8 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
       continue;
     }
     const notional = item.qty * item.price;
+    const fillCount = 'fillCount' in item && typeof item.fillCount === 'number' ? item.fillCount : 1;
+    const isWhale = whaleHighlight && (notional >= whaleNotionalGate || item.source === 'WHALE_ALERT');
     const timeStr = formatBubbleTimestamp(item.timestampMs, showDateInTooltip);
     const sideLabel = item.side === 'BUY' ? '🟢 LARGE BUY' : '🔴 LARGE SELL';
     const notionalStr = formatCompactNotional(notional, currencySymbol);
@@ -712,6 +769,17 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
           : item.qty >= 0.01
             ? item.qty.toFixed(3)
             : item.qty.toFixed(4);
+    const compactQty = formatCompactBubbleValue(item.qty);
+    const resolvedLabel =
+      labelMode === 'none'
+        ? ''
+        : labelMode === 'notional'
+          ? notionalStr || compactQty
+          : labelMode === 'both'
+            ? notionalStr
+              ? `${compactQty}·${notionalStr}`
+              : compactQty
+            : compactQty;
     const tooltip = `${sideLabel} • Qty: ${qtyStr}${notionalStr ? ` (${notionalStr})` : ''} • Price: ${formatBubblePrice(item.price)} • ${timeStr}`;
 
     const candidate: BubbleCandidate = {
@@ -719,9 +787,13 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
       side: item.side,
       qty: item.qty,
       price: item.price,
+      notional,
+      fillCount,
       timestampMs: item.timestampMs,
       tooltip,
+      label: resolvedLabel,
       isLivePrint: idx < combinedLive.length,
+      isWhale,
       source: item.source,
     };
     candidates.push(candidate);
@@ -833,11 +905,18 @@ export function declutterAndPositionBubbles(
     controller: BubbleCoordinateProjector | null;
     plotBounds: { width: number; height: number };
     minQty: number;
+    sizeMode?: BigTradeSizeMode;
+    minRadius?: number;
+    maxRadius?: number;
   },
 ): PositionedBubble[] {
   if (candidates.length === 0) return [];
 
   const { candles, controller, plotBounds } = options;
+  const sizeMode: BigTradeSizeMode = options.sizeMode === 'fixed' ? 'fixed' : 'proportional';
+  const minR = Math.max(6, Math.min(20, Math.round(options.minRadius ?? 10)));
+  const maxR = Math.max(minR, Math.min(36, Math.round(options.maxRadius ?? 15)));
+  const fixedR = Math.round((minR + maxR) * 0.5);
   let maxQty = 1e-9;
   let minObservedQty = Number.POSITIVE_INFINITY;
   for (let i = 0; i < candidates.length; i += 1) {
@@ -879,7 +958,7 @@ export function declutterAndPositionBubbles(
         : logSpan > 1e-9
           ? Math.log1p(Math.max(0, item.qty - minObservedQty)) / logSpan
           : 0.5;
-    const radius = Math.round(10 + norm * 5);
+    const radius = sizeMode === 'fixed' ? fixedR : Math.round(minR + norm * (maxR - minR));
 
     let drawX = basePos.x;
     let drawY = basePos.y;
@@ -906,13 +985,17 @@ export function declutterAndPositionBubbles(
       side: item.side,
       qty: item.qty,
       price: item.price,
+      notional: item.notional ?? item.qty * item.price,
+      fillCount: item.fillCount ?? 1,
       timestampMs: item.timestampMs,
       x: drawX,
       y: drawY,
       radius,
-      label: item.label ?? formatCompactBubbleValue(item.qty),
+      label: item.label !== undefined ? item.label : formatCompactBubbleValue(item.qty),
       tooltip: item.tooltip,
       isLivePrint: Boolean(item.isLivePrint),
+      isWhale: Boolean(item.isWhale),
+      source: item.source ?? (item.isLivePrint ? 'LIVE_TRADE' : 'OHLC_SPIKE'),
     });
   }
 

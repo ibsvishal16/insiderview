@@ -233,6 +233,52 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
       </svg>
     );
   }
+  if (type === 'tick-bars') {
+    return (
+      <svg {...common}>
+        <line x1="5" y1="17" x2="5" y2="9" />
+        <circle cx="5" cy="7" r="1.3" fill="currentColor" stroke="none" />
+        <line x1="12" y1="19" x2="12" y2="7" />
+        <circle cx="12" cy="5" r="1.3" fill="currentColor" stroke="none" />
+        <line x1="19" y1="16" x2="19" y2="10" />
+        <circle cx="19" cy="8" r="1.3" fill="currentColor" stroke="none" />
+      </svg>
+    );
+  }
+  if (type === 'reversal-bars') {
+    return (
+      <svg {...common}>
+        <rect x="4.5" y="10" width="5" height="9" rx="0.5" />
+        <line x1="7" y1="6.5" x2="7" y2="10" />
+        <rect x="14.5" y="6.5" width="5" height="9.5" rx="0.5" />
+        <polyline points="12.5,5 17,5 17,6.5" />
+        <line x1="17" y1="16" x2="17" y2="19.5" />
+      </svg>
+    );
+  }
+  if (type === 'point-and-figure') {
+    return (
+      <svg {...common}>
+        {/* X column */}
+        <line x1="5" y1="5.5" x2="8.5" y2="9" />
+        <line x1="8.5" y1="5.5" x2="5" y2="9" />
+        <line x1="5" y1="10.5" x2="8.5" y2="14" />
+        <line x1="8.5" y1="10.5" x2="5" y2="14" />
+        <line x1="5" y1="15.5" x2="8.5" y2="19" />
+        <line x1="8.5" y1="15.5" x2="5" y2="19" />
+        {/* O column */}
+        <circle cx="15.8" cy="12.2" r="2.1" />
+        <circle cx="15.8" cy="17.2" r="2.1" />
+      </svg>
+    );
+  }
+  if (type === 'kagi') {
+    return (
+      <svg {...common}>
+        <polyline points="4,18.5 4,10 9.5,10 9.5,15.5 14.5,15.5 14.5,5.5 20,5.5 20,11.5" />
+      </svg>
+    );
+  }
   return (
     <svg {...common}>
       <polyline points="3.5,16.5 8.5,10 13.5,13.5 20.5,6" />
@@ -248,13 +294,17 @@ const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string; short: string; 
   { id: 'line', label: 'Line', short: 'Line', group: 'line' },
   { id: 'area', label: 'Area', short: 'Area', group: 'area' },
   { id: 'baseline', label: 'Baseline', short: 'Baseline', group: 'area' },
-  { id: 'footprint', label: 'Volume footprint', short: 'Footprint', group: 'orderflow' },
+  { id: 'footprint', label: 'Footprint', short: 'Footprint', group: 'orderflow' },
   { id: 'volume-bars', label: 'Volume bars', short: 'Vol Bars', group: 'orderflow' },
   { id: 'delta-bars', label: 'Delta bars', short: 'Delta Bars', group: 'orderflow' },
+  { id: 'tick-bars', label: 'Tick bars', short: 'Tick Bars', group: 'orderflow' },
   { id: 'heikin-ashi', label: 'Heikin Ashi', short: 'HA', group: 'price' },
   { id: 'renko', label: 'Renko', short: 'Renko', group: 'price' },
   { id: 'line-break', label: 'Line break', short: 'Line break', group: 'price' },
-  { id: 'range-bars', label: 'Range', short: 'Range', group: 'price' },
+  { id: 'range-bars', label: 'Range (US/X/Z/XV)', short: 'Range', group: 'price' },
+  { id: 'reversal-bars', label: 'Reversal bars', short: 'Reversal', group: 'price' },
+  { id: 'point-and-figure', label: 'Point & Figure', short: 'PnF', group: 'price' },
+  { id: 'kagi', label: 'Kagi', short: 'Kagi', group: 'price' },
 ];
 
 type OpenMenu = null | 'chartType' | 'timeframe' | 'layout';
@@ -262,6 +312,7 @@ type OpenMenu = null | 'chartType' | 'timeframe' | 'layout';
 export const TopToolbar: React.FC = () => {
   const headerRef = useRef<HTMLElement | null>(null);
   const symbolSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const resultsListRef = useRef<HTMLDivElement | null>(null);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [symbolQuery, setSymbolQuery] = useState('');
   const [refreshStatus, setRefreshStatus] = useState<string | null>(null);
@@ -412,7 +463,10 @@ export const TopToolbar: React.FC = () => {
         /\b(?:CE|PE)\b/i.test(symbolQuery)));
 
   useEffect(() => {
-    setResultsLimit(100);
+    setResultsLimit(selectedExchange === 'EXNESS_API' ? 500 : 100);
+    if (resultsListRef.current) {
+      resultsListRef.current.scrollTop = 0;
+    }
   }, [symbolQuery, selectedExchange, categoryFilter, isHeaderSearchOpen]);
 
   useEffect(() => {
@@ -452,11 +506,13 @@ export const TopToolbar: React.FC = () => {
   }, [shouldQueryFyersOptions, symbolQuery, resultsLimit]);
 
   const discoveryResults = useMemo(() => {
+    const effectiveLimit =
+      selectedExchange === 'EXNESS_API' ? Math.max(resultsLimit, 500) : resultsLimit;
     const base = filterDiscoveryInstruments(instruments, {
       query: symbolQuery,
       exchange: selectedExchange,
       category: categoryFilter,
-      limit: resultsLimit,
+      limit: effectiveLimit,
     });
 
     if (selectedExchange === 'FYERS' && categoryFilter === 'OPTIONS') {
@@ -795,7 +851,7 @@ export const TopToolbar: React.FC = () => {
                   }}
                 >
                   <span style={{ color: 'var(--text-primary)' }}>
-                    Exness Official API market data connection (Backend Managed)
+                    Swissquote Live BBO &amp; Dukascopy Swiss ECN (Forex, Metals &amp; Oil) · Binance Spot (BTCUSD, ETHUSD)
                   </span>
                 </div>
               )}
@@ -838,11 +894,12 @@ export const TopToolbar: React.FC = () => {
 
               {/* Symbol Results List */}
               <div
+                ref={resultsListRef}
                 className="symbol-results-list"
                 onScroll={(e) => {
                   const target = e.currentTarget;
                   if (
-                    target.scrollTop + target.clientHeight >= target.scrollHeight - 60 &&
+                    target.scrollTop + target.clientHeight >= target.scrollHeight - 120 &&
                     discoveryResults.items.length < discoveryResults.totalMatches
                   ) {
                     setResultsLimit((prev) => prev + 100);

@@ -3,6 +3,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { BackendSupervisor } from './backend-supervisor';
 import { ShutdownOrchestrator } from './shutdown-orchestrator';
+import { RuntimeHealthWatchdog } from './watchdog';
 import { registerIpcHandlers } from './ipc-handlers';
 import { getTradingBrokerManager } from './brokers/broker-execution-manager';
 import { applySecurityPolicy } from './security';
@@ -15,6 +16,7 @@ import {
 let mainWindow: BrowserWindow | null = null;
 let supervisor: BackendSupervisor | null = null;
 let orchestrator: ShutdownOrchestrator | null = null;
+let healthWatchdog: RuntimeHealthWatchdog | null = null;
 let isQuitting = false;
 
 const isSmokeTestMode = process.argv.includes('--smoke-test');
@@ -144,6 +146,11 @@ if (!gotTheLock) {
           mainWindow.webContents.send('stream:event', streamEvent);
         }
       },
+      (streamBatch) => {
+        if (mainWindow && !mainWindow.isDestroyed() && streamBatch.length > 0) {
+          mainWindow.webContents.send('stream:batch', streamBatch);
+        }
+      },
     );
 
     const isAuditOrSmokeRun =
@@ -201,7 +208,18 @@ if (!gotTheLock) {
       () => mainWindow,
       () => supervisor,
     );
-    registerIpcHandlers(mainWindow, supervisor, orchestrator);
+    healthWatchdog = new RuntimeHealthWatchdog({
+      getAppMetrics: () =>
+        typeof app.getAppMetrics === 'function' ? app.getAppMetrics() : [],
+      onMemoryPressure: async () => {
+        await supervisor?.handleMemoryPressure();
+      },
+      onLog: (event, message, level, meta) => {
+        logDesktopEvent(event, message, level, meta);
+      },
+    });
+    healthWatchdog.start();
+    registerIpcHandlers(mainWindow, supervisor, orchestrator, healthWatchdog);
 
     if (typeof powerMonitor?.on === 'function') {
       powerMonitor.on('resume', () => {
@@ -232,6 +250,11 @@ if (!gotTheLock) {
 
     mainWindow.on('unresponsive', () => {
       logDesktopEvent('window_unresponsive', 'Main window became unresponsive', 'WARN');
+      healthWatchdog?.recordWindowUnresponsive();
+    });
+
+    mainWindow.on('responsive', () => {
+      healthWatchdog?.recordWindowResponsive();
     });
 
     mainWindow.on('close', (event) => {
@@ -3529,7 +3552,7 @@ if (!gotTheLock) {
                   const wl = document.querySelector('[data-testid="right-watchlist"]');
                   const chartWs = document.querySelector('[data-testid="chart-workspace"]');
                   const chartCont = document.querySelector('[data-testid="lightweight-chart-container"]');
-                  const tvChart = chartCont ? chartCont.querySelector('.tv-lightweight-charts') : null;
+                  const tvChart = chartCont ? chartCont.querySelector('.iv-tv-chart-root, .tv-lightweight-charts') : null;
                   const canvas = chartCont ? chartCont.querySelector('canvas') : null;
                   const leftPanel = document.querySelector('[data-testid="left-market-panel"]');
                   const obStatus = document.querySelector('[data-testid="order-book-status"]')?.textContent ?? null;
@@ -3717,6 +3740,7 @@ if (!gotTheLock) {
 
   app.on('before-quit', (event) => {
     isQuitting = true;
+    void healthWatchdog?.stop().catch(() => {});
     if (orchestrator?.isAppQuitAllowed()) {
       return;
     }

@@ -370,4 +370,24 @@ describe('Price Scale Wheel Vertical Zoom & Price/Time Separation', () => {
     expect(pane1Scale.options().autoScale).toBe(true);
     expect(controller.isPriceLocked()).toBe(true);
   });
+
+  it('keeps autoScale unlocked on horizontal zoomByFactor unless price is already manually locked', () => {
+    const bounds = controller.getPlotAreaBounds();
+    const anchorX = bounds.left + bounds.width * 0.5;
+
+    controller.resetPriceScale();
+    expect(controller.isPriceLocked()).toBe(false);
+
+    controller.zoomByFactor(1.2, anchorX);
+    expect(controller.isPriceLocked()).toBe(false);
+
+    controller.setVisiblePriceRange(64000, 68000);
+    expect(controller.isPriceLocked()).toBe(true);
+
+    controller.zoomByFactor(1.2, anchorX);
+    expect(controller.isPriceLocked()).toBe(true);
+    const rangeAfter = controller.getVisiblePriceRange()!;
+    expect(rangeAfter.minPrice).toBeCloseTo(64000, 0);
+    expect(rangeAfter.maxPrice).toBeCloseTo(68000, 0);
+  });
 });

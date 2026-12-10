@@ -115,6 +115,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
   const lastVisibleKeyRef = useRef<string>('');
   const cachedVisibleProfileRef = useRef<DeltaProfileResult | null>(null);
   const cachedGroupProfilesRef = useRef<Map<string, DeltaProfileResult>>(new Map());
+  const lastHudResultRef = useRef<DeltaProfileResult | null>(null);
 
   // Automatically hydrate real Footprint trade clusters in the background when enabled on supported exchanges
   useEffect(() => {
@@ -481,31 +482,22 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     [instrument?.pricePrecision, isDark, settings],
   );
 
-  const drawOverlay = useCallback(() => {
-    const canvas = canvasRef.current;
+  const renderOverlayToContext = useCallback((
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+  ) => {
     const controller = controllerRef.current;
-    if (!canvas || !controller || !isEnabled || plotBounds.width <= 0 || plotBounds.height <= 0) {
+    const isDisposed = typeof controller?.getIsDisposed === 'function' && controller.getIsDisposed();
+    if (!controller || isDisposed || !isEnabled || w <= 0 || h <= 0) {
       return;
     }
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const w = plotBounds.width;
-    const h = plotBounds.height;
-    const targetW = Math.floor(w * dpr);
-    const targetH = Math.floor(h * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
     if (!candles || candles.length === 0) {
-      setHudResult(null);
+      if (lastHudResultRef.current !== null) {
+        lastHudResultRef.current = null;
+        setHudResult(null);
+      }
       return;
     }
 
@@ -567,10 +559,13 @@ export const DeltaProfileCanvasOverlay = forwardRef<
         });
         cachedVisibleProfileRef.current = res;
         lastVisibleKeyRef.current = visKey;
-        setHudResult(res);
+        if (lastHudResultRef.current !== res) {
+          lastHudResultRef.current = res;
+          setHudResult(res);
+        }
       }
 
-      if (res && res.hasData) {
+      if (!settings.hidden && res && res.hasData) {
         renderSingleProfile(ctx, controller, res, 0, w, h, anchorRight, w);
       }
       return;
@@ -580,7 +575,10 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     const currentTfMin = getTimeframeDurationMinutes(timeframe);
     const reqMin = scopeMode === 'session' ? 1440 : getPeriodDurationMinutes(periodicInterval);
     if (currentTfMin >= reqMin) {
-      setHudResult(null);
+      if (lastHudResultRef.current !== null) {
+        lastHudResultRef.current = null;
+        setHudResult(null);
+      }
       return;
     }
 
@@ -619,21 +617,26 @@ export const DeltaProfileCanvasOverlay = forwardRef<
 
       if (res && res.hasData) {
         latestVisibleRes = res;
-        if (settings.showBox) {
-          ctx.save();
-          ctx.fillStyle = settings.boxColor || 'rgba(34, 197, 94, 0.04)';
-          ctx.fillRect(startX, 0, boxW, h);
-          if (settings.showBorder) {
-            ctx.strokeStyle = settings.borderColor || 'rgba(34, 197, 94, 0.25)';
-            ctx.lineWidth = 1;
-            ctx.strokeRect(startX, 0, boxW, h);
+        if (!settings.hidden) {
+          if (settings.showBox) {
+            ctx.save();
+            ctx.fillStyle = settings.boxColor || 'rgba(34, 197, 94, 0.04)';
+            ctx.fillRect(startX, 0, boxW, h);
+            if (settings.showBorder) {
+              ctx.strokeStyle = settings.borderColor || 'rgba(34, 197, 94, 0.25)';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(startX, 0, boxW, h);
+            }
+            ctx.restore();
           }
-          ctx.restore();
+          renderSingleProfile(ctx, controller, res, startX, boxW, h, false, w);
         }
-        renderSingleProfile(ctx, controller, res, startX, boxW, h, false, w);
       }
     }
-    setHudResult(latestVisibleRes);
+    if (lastHudResultRef.current !== latestVisibleRes) {
+      lastHudResultRef.current = latestVisibleRes;
+      setHudResult(latestVisibleRes);
+    }
   }, [
     candles,
     collectFootprintSlice,
@@ -644,12 +647,102 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     instrument,
     isEnabled,
     periodicInterval,
-    plotBounds.height,
-    plotBounds.width,
     renderSingleProfile,
     scopeMode,
     settings,
     timeframe,
+  ]);
+
+  const renderOverlayToContextRef = useRef(renderOverlayToContext);
+  renderOverlayToContextRef.current = renderOverlayToContext;
+
+  const clearLocalCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Single-pass native tv-engine beforeCandles hook: Delta Profile renders behind candles in the exact same 2x frame
+  useEffect(() => {
+    const controller = controllerRef.current;
+    const isDisposed = typeof controller?.getIsDisposed === 'function' && controller.getIsDisposed();
+    if (
+      !isEnabled ||
+      !controller ||
+      isDisposed ||
+      typeof controller.registerRenderHook !== 'function'
+    ) {
+      return;
+    }
+    clearLocalCanvas();
+    const unsub = controller.registerRenderHook({
+      id: 'delta-profile-vdp',
+      paneIndex: 0,
+      beforeCandles: (rc) => {
+        rc.ctx.translate(rc.plotLeft * rc.dpr, rc.plotTop * rc.dpr);
+        rc.ctx.scale(rc.dpr, rc.dpr);
+        renderOverlayToContextRef.current(rc.ctx, rc.plotWidth, rc.plotHeight);
+      },
+    });
+    return () => {
+      unsub();
+    };
+  }, [clearLocalCanvas, controllerRef, isEnabled, svgTick]);
+
+  const drawOverlay = useCallback(() => {
+    const controller = controllerRef.current;
+    const isDisposed = typeof controller?.getIsDisposed === 'function' && controller.getIsDisposed();
+    const hasSinglePass = Boolean(
+      isEnabled &&
+        controller &&
+        !isDisposed &&
+        typeof controller.registerRenderHook === 'function',
+    );
+    if (hasSinglePass) {
+      clearLocalCanvas();
+      if (typeof controller?.requestRepaint === 'function') {
+        controller.requestRepaint(true, false);
+      }
+      return;
+    }
+
+    const canvas = canvasRef.current;
+    if (!canvas || !controller || !isEnabled || plotBounds.width <= 0 || plotBounds.height <= 0) {
+      return;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const w = plotBounds.width;
+    const h = plotBounds.height;
+    const targetW = Math.floor(w * dpr);
+    const targetH = Math.floor(h * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    renderOverlayToContext(ctx, w, h);
+  }, [
+    clearLocalCanvas,
+    controllerRef,
+    isEnabled,
+    plotBounds.height,
+    plotBounds.width,
+    renderOverlayToContext,
   ]);
 
   useImperativeHandle(
@@ -666,9 +759,17 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     drawOverlay();
   }, [drawOverlay, svgTick, frameTick]);
 
+  // Fallback pan/zoom listener only when controller does not support single-pass tv-engine hooks
   useEffect(() => {
     const controller = controllerRef.current;
-    if (!controller || !isEnabled) return;
+    if (
+      !controller ||
+      !isEnabled ||
+      typeof controller.registerRenderHook === 'function' ||
+      typeof controller.subscribeVisibleRangeChange !== 'function'
+    ) {
+      return;
+    }
     let rafId = 0;
     const unsub = controller.subscribeVisibleRangeChange(() => {
       if (rafId !== 0) return;

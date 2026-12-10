@@ -1,0 +1,1070 @@
+/**
+ * Native Multi-Broker Push WebSocket Engines for CoinDCX (Spot/Futures) & FYERS (NSE/BSE).
+ *
+ * Uses Node 22 / Electron 35 built-in `globalThis.WebSocket` (zero npm dependencies):
+ *  - `CoinDcxWsStreamEngine`: Connects to CoinDCX public Socket.IO WebSocket
+ *    (`wss://stream.coindcx.com/socket.io/?EIO=3&transport=websocket`), handles Socket.IO
+ *    ping/pong (`2`/`3`), joins per-pair `candlestick`, `new-trade`, and `depth-update` channels,
+ *    and emits normalized `StoredCandle`, `TimeSalesTick`, and `OrderBookSnapshotDTO`.
+ *  - `FyersWsStreamEngine`: Connects to authenticated FYERS Data Socket v3 when user
+ *    `appId` + `accessToken` are active, parses live quote/trade tick frames into
+ *    `TimeSalesTick` & quote updates, with automatic exponential backoff and REST fallback.
+ */
+
+import type { StoredCandle, TimeSalesTick } from '../storage/types';
+import { RollingTickRateMeter, type WebSocketCtorLike, type WsLike } from './binance-ws-stream';
+import type { OrderBookLevelDTO, OrderBookSnapshotDTO } from './types';
+
+export interface CoinDcxWsLease {
+  instrumentId: string;
+  symbol: string;
+  productType: 'SPOT' | 'FUTURES';
+  providerPair: string;
+  timeframe: string;
+  includeTrades: boolean;
+  includeOrderBook: boolean;
+}
+
+export interface CoinDcxWsCallbacks {
+  onCandleUpdate: (candle: StoredCandle, isClosed: boolean) => void;
+  onTradeUpdate: (tick: TimeSalesTick) => void;
+  onOrderBookUpdate: (snapshot: OrderBookSnapshotDTO) => void;
+  onReconnectGapHeal?: () => void;
+}
+
+export interface MultiBrokerWsTelemetry {
+  coindcx: {
+    enabled: boolean;
+    state: 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING';
+    activeChannels: number;
+    ticksReceived: number;
+    ticksPerSec: number;
+    candlesReceived: number;
+    depthUpdatesReceived: number;
+    reconnectCount: number;
+    avgLatencyMs: number;
+    lastMessageAtMs: number;
+  };
+  fyers: {
+    enabled: boolean;
+    state: 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING';
+    activeSymbols: number;
+    ticksReceived: number;
+    ticksPerSec: number;
+    reconnectCount: number;
+    avgLatencyMs: number;
+    lastMessageAtMs: number;
+  };
+}
+
+const COINDCX_WS_TF_MAP: Record<string, string> = {
+  '1m': '1m',
+  '5m': '5m',
+  '15m': '15m',
+  '30m': '30m',
+  '1h': '1h',
+  '4h': '4h',
+  '8h': '8h',
+  '1D': '1d',
+  '1d': '1d',
+  '1W': '1w',
+  '1w': '1w',
+  '1M': '1M',
+};
+
+export function isCoinDcxWsNativeTimeframe(timeframe: string): boolean {
+  return Boolean(COINDCX_WS_TF_MAP[timeframe.trim()]);
+}
+
+export class CoinDcxWsStreamEngine {
+  private readonly callbacks: CoinDcxWsCallbacks;
+  private readonly wsCtor: WebSocketCtorLike | null;
+  private readonly wsUrl: string;
+  private readonly leases = new Map<string, CoinDcxWsLease>();
+  private readonly pairToLease = new Map<string, CoinDcxWsLease>();
+  private readonly depthBooks = new Map<
+    string,
+    { bids: Map<number, number>; asks: Map<number, number> }
+  >();
+  private readonly lastInstrumentEventMs = new Map<string, number>();
+
+  private ws: WsLike | null = null;
+  private state: 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' = 'IDLE';
+  private joinedChannels = new Set<string>();
+  private pingTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
+  private hadPreviousConnection = false;
+  private stopped = false;
+
+  private ticksReceived = 0;
+  private readonly tickRateMeter = new RollingTickRateMeter();
+  private candlesReceived = 0;
+  private depthUpdatesReceived = 0;
+  private reconnectCount = 0;
+  private emaLatencyMs = 0;
+  private lastPingSentMs = 0;
+  private lastMessageAtMs = 0;
+
+  constructor(options: {
+    callbacks: CoinDcxWsCallbacks;
+    webSocketCtor?: WebSocketCtorLike | null;
+    wsUrl?: string;
+  }) {
+    this.callbacks = options.callbacks;
+    this.wsCtor =
+      options.webSocketCtor !== undefined
+        ? options.webSocketCtor
+        : typeof (globalThis as { WebSocket?: unknown }).WebSocket === 'function'
+          ? ((globalThis as unknown as { WebSocket: WebSocketCtorLike }).WebSocket)
+          : null;
+    this.wsUrl = options.wsUrl ?? 'wss://stream.coindcx.com/socket.io/?EIO=3&transport=websocket';
+  }
+
+  public isInstrumentFresh(instrumentId: string, maxAgeMs = 8_000): boolean {
+    const ts = this.lastInstrumentEventMs.get(instrumentId.toUpperCase()) ?? 0;
+    return ts > 0 && Date.now() - ts <= maxAgeMs;
+  }
+
+  public syncLeases(activeLeases: readonly CoinDcxWsLease[]): void {
+    if (this.stopped || !this.wsCtor) return;
+    this.leases.clear();
+    this.pairToLease.clear();
+    const activeInsts = new Set<string>();
+    const desiredChannels = new Set<string>();
+
+    for (const lease of activeLeases) {
+      const upperId = lease.instrumentId.toUpperCase();
+      activeInsts.add(upperId);
+      this.leases.set(`${upperId}::${lease.timeframe}`, lease);
+      const pair = lease.providerPair;
+      const scope = lease.productType === 'FUTURES' ? 'F' : 'S';
+      // Index both providerPair ('B-BTC_USDT') and stripped symbol ('BTCUSDT') scoped by Spot vs Futures
+      this.pairToLease.set(`${scope}:${pair.toUpperCase()}`, lease);
+      this.pairToLease.set(`${scope}:${lease.symbol.toUpperCase()}`, lease);
+      const suffix = lease.productType === 'FUTURES' ? '-futures' : '';
+
+      const wsTf = COINDCX_WS_TF_MAP[lease.timeframe];
+      if (wsTf) {
+        desiredChannels.add(`${pair}_${wsTf}${suffix}`);
+      }
+      if (lease.includeTrades) {
+        desiredChannels.add(`${pair}${suffix}`);
+      }
+      if (lease.includeOrderBook) {
+        desiredChannels.add(`${pair}@orderbook@20${suffix}`);
+      }
+    }
+
+    for (const id of this.lastInstrumentEventMs.keys()) {
+      if (!activeInsts.has(id)) {
+        this.lastInstrumentEventMs.delete(id);
+        this.depthBooks.delete(id);
+      }
+    }
+
+    if (desiredChannels.size === 0) {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.closeSocket();
+      this.joinedChannels.clear();
+      this.depthBooks.clear();
+      this.state = 'IDLE';
+      return;
+    }
+
+    if (!this.ws && this.state !== 'CONNECTING' && this.state !== 'RECONNECTING') {
+      this.joinedChannels = desiredChannels;
+      this.connect();
+      return;
+    }
+
+    if (this.state === 'CONNECTED' && this.ws?.send) {
+      for (const ch of desiredChannels) {
+        if (!this.joinedChannels.has(ch)) {
+          this.sendJoin(ch);
+        }
+      }
+      for (const oldCh of this.joinedChannels) {
+        if (!desiredChannels.has(oldCh)) {
+          this.sendLeave(oldCh);
+        }
+      }
+    }
+    this.joinedChannels = desiredChannels;
+  }
+
+  public forceReconnect(): void {
+    if (this.stopped || this.joinedChannels.size === 0) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.closeSocket();
+    this.reconnectAttempts = 0;
+    this.connect();
+  }
+
+  public stop(): void {
+    this.stopped = true;
+    this.closeSocket();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.leases.clear();
+    this.pairToLease.clear();
+    this.depthBooks.clear();
+    this.joinedChannels.clear();
+    this.lastInstrumentEventMs.clear();
+    this.state = 'IDLE';
+  }
+
+  public getTelemetry(): MultiBrokerWsTelemetry['coindcx'] {
+    return {
+      enabled: this.wsCtor !== null && !this.stopped,
+      state: this.state,
+      activeChannels: this.joinedChannels.size,
+      ticksReceived: this.ticksReceived,
+      ticksPerSec: this.tickRateMeter.getRatePerSec(),
+      candlesReceived: this.candlesReceived,
+      depthUpdatesReceived: this.depthUpdatesReceived,
+      reconnectCount: this.reconnectCount,
+      avgLatencyMs: Math.round(this.emaLatencyMs),
+      lastMessageAtMs: this.lastMessageAtMs,
+    };
+  }
+
+  private connect(): void {
+    if (this.stopped || !this.wsCtor || this.joinedChannels.size === 0) return;
+    this.state = this.hadPreviousConnection ? 'RECONNECTING' : 'CONNECTING';
+    let ws: WsLike;
+    try {
+      ws = new this.wsCtor(this.wsUrl);
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.ws !== ws || this.stopped) return;
+      const wasReconnect = this.hadPreviousConnection;
+      this.hadPreviousConnection = true;
+      this.state = 'CONNECTED';
+      this.reconnectAttempts = 0;
+      this.lastMessageAtMs = Date.now();
+      for (const ch of this.joinedChannels) {
+        this.sendJoin(ch);
+      }
+      this.startPingLoop();
+      if (wasReconnect) {
+        this.callbacks.onReconnectGapHeal?.();
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (this.ws !== ws || this.stopped) return;
+      const now = Date.now();
+      this.lastMessageAtMs = now;
+      this.handleFrame(typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? ''), now);
+    };
+
+    ws.onerror = () => {
+      // Handled via onclose backoff reconnect
+    };
+
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.closeSocket();
+      if (this.stopped || this.joinedChannels.size === 0) {
+        this.state = 'IDLE';
+        return;
+      }
+      this.scheduleReconnect();
+    };
+  }
+
+  private sendJoin(channelName: string): void {
+    try {
+      this.ws?.send?.(`42${JSON.stringify(['join', { channelName }])}`);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private sendLeave(channelName: string): void {
+    try {
+      this.ws?.send?.(`42${JSON.stringify(['leave', { channelName }])}`);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private startPingLoop(): void {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = setInterval(() => {
+      if (this.state === 'CONNECTED' && this.lastMessageAtMs > 0 && Date.now() - this.lastMessageAtMs > 45_000) {
+        this.closeSocket();
+        this.scheduleReconnect();
+        return;
+      }
+      try {
+        this.lastPingSentMs = Date.now();
+        this.ws?.send?.('2'); // Socket.IO EIO3 ping
+      } catch {
+        // Ignore
+      }
+    }, 20_000);
+    if (typeof (this.pingTimer as { unref?: () => void }).unref === 'function') {
+      (this.pingTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private closeSocket(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    const ws = this.ws;
+    this.ws = null;
+    if (!ws) return;
+    try {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+    } catch {
+      // Ignore
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.joinedChannels.size === 0) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.state = 'RECONNECTING';
+    this.reconnectAttempts += 1;
+    this.reconnectCount += 1;
+    const delayMs = Math.min(15_000, 1_000 * Math.pow(2, Math.min(4, this.reconnectAttempts - 1)));
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.stopped && this.joinedChannels.size > 0) {
+        this.connect();
+      }
+    }, delayMs);
+    if (typeof (this.reconnectTimer as { unref?: () => void }).unref === 'function') {
+      (this.reconnectTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private recordLatency(sampleMs: number): void {
+    if (!Number.isFinite(sampleMs) || sampleMs < 0 || sampleMs > 60_000) return;
+    this.emaLatencyMs = this.emaLatencyMs === 0 ? sampleMs : this.emaLatencyMs * 0.85 + sampleMs * 0.15;
+  }
+
+  private handleFrame(raw: string, nowMs: number): void {
+    if (!raw) return;
+    if (raw === '3') {
+      if (this.lastPingSentMs > 0) {
+        this.recordLatency(nowMs - this.lastPingSentMs);
+        this.lastPingSentMs = 0;
+      }
+      return;
+    }
+    if (raw === '2') {
+      try {
+        this.ws?.send?.('3');
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+    if (raw.startsWith('0{')) {
+      // Socket.IO open packet: acknowledge default namespace and re-join active channels
+      try {
+        this.ws?.send?.('40');
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+    if (raw === '40') {
+      for (const ch of this.joinedChannels) {
+        this.sendJoin(ch);
+      }
+      return;
+    }
+    if (!raw.startsWith('42')) return;
+
+    let tuple: unknown;
+    try {
+      tuple = JSON.parse(raw.slice(2));
+    } catch {
+      return;
+    }
+    if (!Array.isArray(tuple) || tuple.length < 2) return;
+    const eventName = String(tuple[0] ?? '');
+    const rawBody = tuple[1];
+    let body: Record<string, unknown>;
+    try {
+      body =
+        typeof rawBody === 'string'
+          ? (JSON.parse(rawBody) as Record<string, unknown>)
+          : ((rawBody ?? {}) as Record<string, unknown>);
+    } catch {
+      return;
+    }
+    const data =
+      typeof body.data === 'string'
+        ? (() => {
+            try {
+              return JSON.parse(body.data) as Record<string, unknown>;
+            } catch {
+              return body;
+            }
+          })()
+        : ((body.data && typeof body.data === 'object' ? body.data : body) as Record<string, unknown>);
+
+    const pair = String(data.s ?? data.pair ?? body.pair ?? '').toUpperCase();
+    const channelHint = String(body.channel ?? data.channel ?? body.channelName ?? '').toLowerCase();
+    const isFuturesHint = channelHint.includes('-futures') || String(data.pcode ?? '').toLowerCase() === 'f';
+    const lease =
+      (isFuturesHint ? this.pairToLease.get(`F:${pair}`) : undefined) ??
+      this.pairToLease.get(`S:${pair}`) ??
+      this.pairToLease.get(`F:${pair}`);
+    if (!lease) return;
+
+    const provider = lease.productType === 'FUTURES' ? 'COINDCX_FUTURES' : 'COINDCX_SPOT';
+    this.lastInstrumentEventMs.set(lease.instrumentId.toUpperCase(), nowMs);
+
+    if (eventName === 'new-trade') {
+      const price = Number(data.p ?? data.price);
+      const qty = Number(data.q ?? data.quantity);
+      const rawTs = Number(data.T ?? data.timestamp);
+      const hasExchTs = Number.isFinite(rawTs) && rawTs > 0;
+      const tsMs = hasExchTs ? (rawTs < 1e12 ? rawTs * 1000 : rawTs) : nowMs;
+      if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(qty) || qty <= 0) return;
+      const isBuyerMaker = Boolean(data.m);
+      const tick: TimeSalesTick = {
+        tradeId: String(data.t ?? data.id ?? `${tsMs}`),
+        instrumentId: lease.instrumentId,
+        symbol: lease.symbol,
+        provider,
+        timestampMs: tsMs,
+        price,
+        qty,
+        quoteValue: price * qty,
+        side: isBuyerMaker ? 'SELL' : 'BUY',
+        isBuyerMaker,
+      };
+      this.ticksReceived += 1;
+      this.tickRateMeter.record(nowMs);
+      if (hasExchTs) {
+        this.recordLatency(nowMs - tsMs);
+      }
+      this.callbacks.onTradeUpdate(tick);
+      return;
+    }
+
+    if (eventName === 'candlestick') {
+      const openTimeMs = Number(data.t ?? data.time);
+      const open = Number(data.o ?? data.open);
+      const high = Number(data.h ?? data.high);
+      const low = Number(data.l ?? data.low);
+      const close = Number(data.c ?? data.close);
+      const volume = Number(data.v ?? data.volume ?? 0);
+      if (
+        !Number.isFinite(openTimeMs) ||
+        !Number.isFinite(open) ||
+        !Number.isFinite(high) ||
+        !Number.isFinite(low) ||
+        !Number.isFinite(close)
+      ) {
+        return;
+      }
+      const rawIv = String(data.i ?? lease.timeframe);
+      const canonicalTf = rawIv === '1d' ? '1D' : rawIv === '1w' ? '1W' : rawIv;
+      const isClosed = Boolean(data.x ?? false);
+      const candle: StoredCandle = {
+        instrumentId: lease.instrumentId,
+        symbol: lease.symbol,
+        provider,
+        productType: lease.productType,
+        timeframe: canonicalTf,
+        openTimeMs: openTimeMs < 1e12 ? openTimeMs * 1000 : openTimeMs,
+        open,
+        high,
+        low,
+        close,
+        volume: Number.isFinite(volume) ? volume : 0,
+        isComplete: isClosed,
+        source: 'coindcx_ws',
+        updatedAtMs: nowMs,
+      };
+      this.candlesReceived += 1;
+      this.callbacks.onCandleUpdate(candle, isClosed);
+      return;
+    }
+
+    if (eventName === 'depth-update' || eventName === 'depth-snapshot') {
+      const rawBids = data.bids as Record<string, string> | undefined;
+      const rawAsks = data.asks as Record<string, string> | undefined;
+      if (!rawBids && !rawAsks) return;
+
+      const bookKey = lease.instrumentId.toUpperCase();
+      let localBook = this.depthBooks.get(bookKey);
+      if (!localBook || eventName === 'depth-snapshot') {
+        localBook = { bids: new Map<number, number>(), asks: new Map<number, number>() };
+        this.depthBooks.set(bookKey, localBook);
+      }
+      const applySide = (target: Map<number, number>, rawMap: Record<string, string> | undefined) => {
+        if (!rawMap || typeof rawMap !== 'object') return;
+        for (const [pStr, qStr] of Object.entries(rawMap)) {
+          const p = Number(pStr);
+          const q = Number(qStr);
+          if (!Number.isFinite(p) || p <= 0) continue;
+          if (!Number.isFinite(q) || q <= 0) {
+            target.delete(p);
+          } else {
+            target.set(p, q);
+          }
+        }
+      };
+      applySide(localBook.bids, rawBids);
+      applySide(localBook.asks, rawAsks);
+
+      // Bound local map size
+      if (localBook.bids.size > 300) {
+        const keys = Array.from(localBook.bids.keys()).sort((a, b) => b - a);
+        for (let i = 150; i < keys.length; i += 1) localBook.bids.delete(keys[i]);
+      }
+      if (localBook.asks.size > 300) {
+        const keys = Array.from(localBook.asks.keys()).sort((a, b) => a - b);
+        for (let i = 150; i < keys.length; i += 1) localBook.asks.delete(keys[i]);
+      }
+
+      const toLevels = (map: Map<number, number>, desc: boolean): OrderBookLevelDTO[] => {
+        const entries = Array.from(map.entries())
+          .sort((a, b) => (desc ? b[0] - a[0] : a[0] - b[0]))
+          .slice(0, 50);
+        let cum = 0;
+        return entries.map(([price, quantity]) => {
+          cum += quantity;
+          return { price, quantity, total: cum };
+        });
+      };
+
+      const bids = toLevels(localBook.bids, true);
+      const asks = toLevels(localBook.asks, false);
+      if (bids.length === 0 && asks.length === 0) return;
+
+      const bestBid = bids.length > 0 ? bids[0].price : null;
+      const bestAsk = asks.length > 0 ? asks[0].price : null;
+      const spread = bestBid !== null && bestAsk !== null ? Math.max(0, bestAsk - bestBid) : null;
+      const midpoint = bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) * 0.5 : null;
+      const spreadPct = spread !== null && midpoint && midpoint > 0 ? (spread / midpoint) * 100 : null;
+      const seq = Number(data.vs ?? data.ts ?? nowMs);
+
+      this.depthUpdatesReceived += 1;
+      this.callbacks.onOrderBookUpdate({
+        instrumentId: lease.instrumentId,
+        symbol: lease.symbol,
+        provider,
+        productType: lease.productType,
+        tickSize: 0.01,
+        status: 'SYNCHRONIZED',
+        statusReason: null,
+        sequence: Number.isFinite(seq) ? seq : null,
+        exchangeTimestampMs: nowMs,
+        updatedAtMs: nowMs,
+        requestedDepth: 50,
+        supportedMaxDepth: 500,
+        aggregationStep: 0,
+        rawBidCount: bids.length,
+        rawAskCount: asks.length,
+        bestBid,
+        bestAsk,
+        spread,
+        spreadPct,
+        midpoint,
+        totalBidQty: bids.length > 0 ? bids[bids.length - 1].total : 0,
+        totalAskQty: asks.length > 0 ? asks[asks.length - 1].total : 0,
+        bids,
+        asks,
+        metrics: {
+          snapshotCount: 1,
+          updateCount: this.depthUpdatesReceived,
+          gapResyncCount: 0,
+          staleEventsCount: 0,
+        },
+      });
+    }
+  }
+}
+
+// ============================================================================
+// FYERS Authenticated Live Quote/Trade WebSocket Stream Engine
+// ============================================================================
+
+export interface FyersWsLease {
+  instrumentId: string;
+  symbol: string;
+  fyersSymbol: string;
+}
+
+export interface FyersWsCallbacks {
+  onTradeTick: (tick: TimeSalesTick, bid?: number, ask?: number) => void;
+  onReconnectGapHeal?: () => void;
+}
+
+export class FyersWsStreamEngine {
+  private readonly callbacks: FyersWsCallbacks;
+  private readonly wsCtor: WebSocketCtorLike | null;
+  private readonly getAuthToken?: () => string | null;
+  private readonly wsBaseUrl: string;
+
+  private readonly fyersSymToLease = new Map<string, FyersWsLease>();
+  private readonly topicIdToFyersSymbol = new Map<number, string>();
+  private readonly lastPriceByInst = new Map<string, number>();
+  private readonly lastInstrumentEventMs = new Map<string, number>();
+  private ws: WsLike | null = null;
+  private activeToken: string | null = null;
+  private state: 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' = 'IDLE';
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
+  private hadPreviousConnection = false;
+  private stopped = false;
+
+  private ticksReceived = 0;
+  private readonly tickRateMeter = new RollingTickRateMeter();
+  private reconnectCount = 0;
+  private emaLatencyMs = 0;
+  private lastMessageAtMs = 0;
+
+  constructor(options: {
+    callbacks: FyersWsCallbacks;
+    getAuthToken?: () => string | null;
+    webSocketCtor?: WebSocketCtorLike | null;
+    wsBaseUrl?: string;
+  }) {
+    this.callbacks = options.callbacks;
+    this.getAuthToken = options.getAuthToken;
+    this.wsCtor =
+      options.webSocketCtor !== undefined
+        ? options.webSocketCtor
+        : typeof (globalThis as { WebSocket?: unknown }).WebSocket === 'function'
+          ? ((globalThis as unknown as { WebSocket: WebSocketCtorLike }).WebSocket)
+          : null;
+    this.wsBaseUrl = options.wsBaseUrl ?? 'wss://socket.fyers.in/hsm/v1-5/prod';
+  }
+
+  public isInstrumentFresh(instrumentId: string, maxAgeMs = 8_000): boolean {
+    const ts = this.lastInstrumentEventMs.get(instrumentId.toUpperCase()) ?? 0;
+    return ts > 0 && Date.now() - ts <= maxAgeMs;
+  }
+
+  public syncLeases(activeLeases: readonly FyersWsLease[]): void {
+    if (this.stopped || !this.wsCtor) return;
+    const token = this.getAuthToken?.() ?? null;
+    if (!token) {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.closeSocket();
+      this.activeToken = null;
+      this.fyersSymToLease.clear();
+      this.lastPriceByInst.clear();
+      this.state = 'IDLE';
+      return;
+    }
+
+    const prevSymbols = new Set(this.fyersSymToLease.keys());
+    this.fyersSymToLease.clear();
+    const activeInsts = new Set<string>();
+    for (const lease of activeLeases) {
+      this.fyersSymToLease.set(lease.fyersSymbol.toUpperCase(), lease);
+      activeInsts.add(lease.instrumentId.toUpperCase());
+    }
+    for (const id of this.lastInstrumentEventMs.keys()) {
+      if (!activeInsts.has(id)) this.lastInstrumentEventMs.delete(id);
+    }
+    for (const id of this.lastPriceByInst.keys()) {
+      if (!activeInsts.has(id.toUpperCase())) this.lastPriceByInst.delete(id);
+    }
+
+    if (this.fyersSymToLease.size === 0) {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.closeSocket();
+      this.activeToken = null;
+      this.state = 'IDLE';
+      return;
+    }
+
+    // Reconnect immediately if TOTP/OAuth rotated the FYERS access token
+    if (this.activeToken && this.activeToken !== token) {
+      this.forceReconnect();
+      return;
+    }
+
+    if (!this.ws && this.state !== 'CONNECTING' && this.state !== 'RECONNECTING') {
+      this.connect(token);
+      return;
+    }
+
+    if (this.state === 'CONNECTED' && this.ws?.send) {
+      const removed = Array.from(prevSymbols).filter((s) => !this.fyersSymToLease.has(s));
+      if (removed.length > 0) {
+        try {
+          this.ws.send(JSON.stringify({ T: 'UNSUB_L2', SLIST: removed, SUB_T: 1 }));
+        } catch {
+          // Non-fatal
+        }
+      }
+      this.sendSubscribe();
+    }
+  }
+
+  public forceReconnect(): void {
+    if (this.stopped || this.fyersSymToLease.size === 0) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const token = this.getAuthToken?.();
+    if (!token) {
+      this.closeSocket();
+      this.activeToken = null;
+      this.state = 'IDLE';
+      return;
+    }
+    this.closeSocket();
+    this.reconnectAttempts = 0;
+    this.connect(token);
+  }
+
+  public stop(): void {
+    this.stopped = true;
+    this.closeSocket();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.fyersSymToLease.clear();
+    this.lastInstrumentEventMs.clear();
+    this.lastPriceByInst.clear();
+    this.state = 'IDLE';
+  }
+
+  public getTelemetry(): MultiBrokerWsTelemetry['fyers'] {
+    return {
+      enabled: this.wsCtor !== null && !this.stopped && Boolean(this.getAuthToken?.()),
+      state: this.state,
+      activeSymbols: this.fyersSymToLease.size,
+      ticksReceived: this.ticksReceived,
+      ticksPerSec: this.tickRateMeter.getRatePerSec(),
+      reconnectCount: this.reconnectCount,
+      avgLatencyMs: Math.round(this.emaLatencyMs),
+      lastMessageAtMs: this.lastMessageAtMs,
+    };
+  }
+
+  private connect(token: string): void {
+    if (this.stopped || !this.wsCtor) return;
+    this.activeToken = token;
+    this.state = this.hadPreviousConnection ? 'RECONNECTING' : 'CONNECTING';
+    const sep = this.wsBaseUrl.includes('?') ? '&' : '?';
+    const url = `${this.wsBaseUrl}${sep}access_token=${encodeURIComponent(token)}`;
+    let ws: WsLike;
+    try {
+      ws = new this.wsCtor(url);
+      // Force ArrayBuffer binary delivery on Node 22 / Electron 35 WebSocket (defaults to 'blob')
+      ws.binaryType = 'arraybuffer';
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    this.topicIdToFyersSymbol.clear();
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.ws !== ws || this.stopped) return;
+      const wasReconnect = this.hadPreviousConnection;
+      this.hadPreviousConnection = true;
+      this.state = 'CONNECTED';
+      this.reconnectAttempts = 0;
+      this.lastMessageAtMs = Date.now();
+      this.sendSubscribe();
+      this.startHeartbeat();
+      if (wasReconnect) {
+        this.callbacks.onReconnectGapHeal?.();
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (this.ws !== ws || this.stopped) return;
+      const now = Date.now();
+      this.lastMessageAtMs = now;
+      this.handleMessage(ev?.data, now);
+    };
+
+    ws.onerror = () => {
+      // Handled in onclose
+    };
+
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.closeSocket();
+      if (this.stopped || this.fyersSymToLease.size === 0) {
+        this.state = 'IDLE';
+        return;
+      }
+      this.scheduleReconnect();
+    };
+  }
+
+  private sendSubscribe(): void {
+    const symbols = Array.from(this.fyersSymToLease.keys());
+    if (symbols.length === 0) return;
+    try {
+      this.ws?.send?.(
+        JSON.stringify({
+          T: 'SUB_L2',
+          SLIST: symbols,
+          SUB_T: 1,
+        }),
+      );
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+    }
+    this.heartbeatTimer = setInterval(() => {
+      if (this.stopped || this.state !== 'CONNECTED') return;
+      const now = Date.now();
+      if (this.lastMessageAtMs > 0 && now - this.lastMessageAtMs > 45_000) {
+        this.closeSocket();
+        this.scheduleReconnect();
+        return;
+      }
+      try {
+        this.ws?.send?.(JSON.stringify({ T: 'PING' }));
+      } catch {
+        // Non-fatal
+      }
+    }, 15_000);
+    if (typeof (this.heartbeatTimer as { unref?: () => void }).unref === 'function') {
+      (this.heartbeatTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private closeSocket(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    const ws = this.ws;
+    this.ws = null;
+    if (!ws) return;
+    try {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+    } catch {
+      // Ignore
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.fyersSymToLease.size === 0) return;
+    const token = this.getAuthToken?.();
+    if (!token) {
+      this.state = 'IDLE';
+      return;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.state = 'RECONNECTING';
+    this.reconnectAttempts += 1;
+    this.reconnectCount += 1;
+    const delayMs = Math.min(15_000, 1_500 * Math.pow(2, Math.min(4, this.reconnectAttempts - 1)));
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      const freshToken = this.getAuthToken?.();
+      if (!this.stopped && freshToken && this.fyersSymToLease.size > 0) {
+        this.connect(freshToken);
+      } else {
+        // Avoid permanent RECONNECTING deadlock when token expired or leases cleared mid-backoff
+        this.activeToken = null;
+        this.state = 'IDLE';
+      }
+    }, delayMs);
+    if (typeof (this.reconnectTimer as { unref?: () => void }).unref === 'function') {
+      (this.reconnectTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private recordLatency(sampleMs: number): void {
+    if (!Number.isFinite(sampleMs) || sampleMs < 0 || sampleMs > 60_000) return;
+    this.emaLatencyMs = this.emaLatencyMs === 0 ? sampleMs : this.emaLatencyMs * 0.85 + sampleMs * 0.15;
+  }
+
+  private handleMessage(rawData: unknown, nowMs: number): void {
+    // Handle Blob binary frames if runtime/mock ignores binaryType='arraybuffer'
+    if (
+      rawData &&
+      typeof rawData === 'object' &&
+      typeof (rawData as { arrayBuffer?: unknown }).arrayBuffer === 'function'
+    ) {
+      void (rawData as Blob)
+        .arrayBuffer()
+        .then((buf) => {
+          if (!this.stopped) this.handleMessage(buf, Date.now());
+        })
+        .catch(() => {});
+      return;
+    }
+    let textPayload: string | null = null;
+    if (typeof rawData === 'string') {
+      textPayload = rawData;
+    } else if (rawData instanceof ArrayBuffer) {
+      const view = new Uint8Array(rawData);
+      if (view.byteLength > 0 && view[0] === 0x7b) {
+        textPayload = new TextDecoder('utf-8').decode(view);
+      } else {
+        this.handleBinaryHsmFrame(view, nowMs);
+        return;
+      }
+    } else if (ArrayBuffer.isView(rawData)) {
+      const view = new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+      if (view.byteLength > 0 && view[0] === 0x7b) {
+        textPayload = new TextDecoder('utf-8').decode(view);
+      } else {
+        this.handleBinaryHsmFrame(view, nowMs);
+        return;
+      }
+    }
+    if (!textPayload || !textPayload.startsWith('{')) return;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(textPayload) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    // Register explicit topicId -> fyersSymbol mappings when FYERS HSM acks subscriptions
+    if (typeof msg.topic_id === 'number' && typeof (msg.symbol ?? msg.n) === 'string') {
+      this.topicIdToFyersSymbol.set(msg.topic_id, String(msg.symbol ?? msg.n).toUpperCase());
+    }
+    const sym = String(msg.symbol ?? msg.n ?? '').toUpperCase();
+    const lease = this.fyersSymToLease.get(sym);
+    if (!lease) return;
+
+    const ltp = Number(msg.ltp ?? msg.lp);
+    const ltq = Number(msg.last_traded_qty ?? msg.ltq ?? 1);
+    const bid = Number(msg.bid_price ?? msg.bp ?? 0);
+    const ask = Number(msg.ask_price ?? msg.ap ?? 0);
+    const rawTs = Number(msg.last_traded_time ?? msg.exch_feed_time);
+    const hasExchTs = Number.isFinite(rawTs) && rawTs > 0;
+    if (!Number.isFinite(ltp) || ltp <= 0) return;
+
+    const tsMs = hasExchTs ? (rawTs < 1e12 ? rawTs * 1000 : rawTs) : nowMs;
+    if (hasExchTs) {
+      this.recordLatency(nowMs - tsMs);
+    }
+    this.emitNormalizedTick(lease, ltp, ltq, bid, ask, tsMs, nowMs);
+  }
+
+  /**
+   * Safely decodes verified FYERS DataSocket HSM binary snapshot frames (`respType === 6`, `dataType === 83`)
+   * ONLY when `topicId` is explicitly mapped to a subscribed symbol (never modulo-routes across symbols).
+   */
+  private handleBinaryHsmFrame(bytes: Uint8Array, nowMs: number): void {
+    if (bytes.byteLength < 12) return;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const respType = dv.getUint8(2);
+    if (respType !== 6 || bytes.byteLength < 24) return;
+    const scripCount = dv.getUint16(3, false);
+    if (scripCount === 0 || scripCount > 50) return;
+    let offset = 5;
+    for (let i = 0; i < scripCount && offset + 4 <= bytes.byteLength; i += 1) {
+      const dataType = dv.getUint8(offset);
+      offset += 1;
+      // Only decode full scrip snapshots ('S' = 83); variable-length delta frames ('U' = 85) use 5-byte field tuples
+      if (dataType !== 83) break;
+      const topicId = dv.getUint16(offset, false);
+      offset += 2;
+      const fieldCount = dv.getUint8(offset);
+      offset += 1;
+      if (fieldCount === 0 || offset + fieldCount * 4 > bytes.byteLength) break;
+      const ltpRaw = dv.getInt32(offset, false);
+      const ltqRaw = fieldCount >= 2 ? dv.getInt32(offset + 4, false) : 1;
+      const bidRaw = fieldCount >= 4 ? dv.getInt32(offset + 12, false) : 0;
+      const askRaw = fieldCount >= 5 ? dv.getInt32(offset + 16, false) : 0;
+      offset += fieldCount * 4;
+      const mappedSym = this.topicIdToFyersSymbol.get(topicId);
+      if (!mappedSym) continue;
+      const lease = this.fyersSymToLease.get(mappedSym);
+      if (!lease || ltpRaw <= 0) continue;
+      const ltp = ltpRaw / 100;
+      const bid = bidRaw > 0 ? bidRaw / 100 : 0;
+      const ask = askRaw > 0 ? askRaw / 100 : 0;
+      this.emitNormalizedTick(lease, ltp, Math.max(1, ltqRaw), bid, ask, nowMs, nowMs);
+    }
+  }
+
+  private emitNormalizedTick(
+    lease: FyersWsLease,
+    ltp: number,
+    ltq: number,
+    bid: number,
+    ask: number,
+    tsMs: number,
+    nowMs: number,
+  ): void {
+    const prevLtp = this.lastPriceByInst.get(lease.instrumentId) ?? ltp;
+    this.lastPriceByInst.set(lease.instrumentId, ltp);
+    this.lastInstrumentEventMs.set(lease.instrumentId.toUpperCase(), nowMs);
+
+    let side: 'BUY' | 'SELL' = 'BUY';
+    if (ask > 0 && ltp >= ask) side = 'BUY';
+    else if (bid > 0 && ltp <= bid) side = 'SELL';
+    else if (ltp < prevLtp) side = 'SELL';
+
+    const qty = Number.isFinite(ltq) && ltq > 0 ? ltq : 1;
+    this.ticksReceived += 1;
+    this.tickRateMeter.record(nowMs);
+    this.callbacks.onTradeTick(
+      {
+        tradeId: `fyers:${tsMs}:${this.ticksReceived}`,
+        instrumentId: lease.instrumentId,
+        symbol: lease.symbol,
+        provider: 'FYERS',
+        timestampMs: tsMs,
+        price: ltp,
+        qty,
+        quoteValue: ltp * qty,
+        side,
+      },
+      bid > 0 ? bid : undefined,
+      ask > 0 ? ask : undefined,
+    );
+  }
+}

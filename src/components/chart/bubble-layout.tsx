@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import {
   declutterAndPositionBubbles,
   findContainingCandle,
@@ -10,6 +10,7 @@ import {
   type BubbleCandidate,
   type PositionedBubble,
 } from '../../chart-engine/volume-bubbles';
+import type { BigTradeShape } from '../../types/market';
 
 export {
   declutterAndPositionBubbles,
@@ -23,6 +24,24 @@ export {
   type PositionedBubble,
 };
 
+function darkenHex(hex: string, factor: number): string {
+  const clean = hex.replace('#', '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return hex;
+  const r = Math.max(0, Math.min(255, Math.round(parseInt(clean.slice(0, 2), 16) * factor)));
+  const g = Math.max(0, Math.min(255, Math.round(parseInt(clean.slice(2, 4), 16) * factor)));
+  const b = Math.max(0, Math.min(255, Math.round(parseInt(clean.slice(4, 6), 16) * factor)));
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+}
+
+function lightenHex(hex: string, mixWhite: number): string {
+  const clean = hex.replace('#', '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return hex;
+  const r = Math.min(255, Math.round(parseInt(clean.slice(0, 2), 16) + (255 - parseInt(clean.slice(0, 2), 16)) * mixWhite));
+  const g = Math.min(255, Math.round(parseInt(clean.slice(2, 4), 16) + (255 - parseInt(clean.slice(2, 4), 16)) * mixWhite));
+  const b = Math.min(255, Math.round(parseInt(clean.slice(4, 6), 16) + (255 - parseInt(clean.slice(4, 6), 16)) * mixWhite));
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+}
+
 interface SvgBubbleLayerProps {
   testId: string;
   scopeId: string;
@@ -31,8 +50,13 @@ interface SvgBubbleLayerProps {
   bubbles: readonly PositionedBubble[];
   getItemTestId: (bubble: PositionedBubble) => string;
   opacity?: number;
+  shape?: BigTradeShape;
+  whaleHighlight?: boolean;
+  buyColor?: string;
+  sellColor?: string;
   buyGradientStops?: [string, string, string];
   sellGradientStops?: [string, string, string];
+  onHoverBubble?: (bubble: PositionedBubble | null) => void;
 }
 
 export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
@@ -43,8 +67,13 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
   bubbles,
   getItemTestId,
   opacity = 1,
-  buyGradientStops = ['#22c55e', '#15803d', '#14532d'],
-  sellGradientStops = ['#ef4444', '#b91c1c', '#7f1d1d'],
+  shape = 'circle',
+  whaleHighlight = true,
+  buyColor,
+  sellColor,
+  buyGradientStops,
+  sellGradientStops,
+  onHoverBubble,
 }) => {
   const greenGradId = `ball-3d-green-${scopeId}`;
   const redGradId = `ball-3d-red-${scopeId}`;
@@ -52,6 +81,25 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
     typeof opacity === 'number' && Number.isFinite(opacity)
       ? Math.max(0.1, Math.min(1, opacity))
       : 1;
+
+  const resolvedBuyStops = useMemo<[string, string, string]>(() => {
+    if (buyGradientStops) return buyGradientStops;
+    if (buyColor && /^#[0-9a-fA-F]{6}$/.test(buyColor)) {
+      return [buyColor, darkenHex(buyColor, 0.68), darkenHex(buyColor, 0.42)];
+    }
+    return ['#22c55e', '#15803d', '#14532d'];
+  }, [buyColor, buyGradientStops]);
+
+  const resolvedSellStops = useMemo<[string, string, string]>(() => {
+    if (sellGradientStops) return sellGradientStops;
+    if (sellColor && /^#[0-9a-fA-F]{6}$/.test(sellColor)) {
+      return [sellColor, darkenHex(sellColor, 0.68), darkenHex(sellColor, 0.42)];
+    }
+    return ['#ef4444', '#b91c1c', '#7f1d1d'];
+  }, [sellColor, sellGradientStops]);
+
+  const buyStroke = useMemo(() => lightenHex(resolvedBuyStops[0], 0.48), [resolvedBuyStops]);
+  const sellStroke = useMemo(() => lightenHex(resolvedSellStops[0], 0.48), [resolvedSellStops]);
 
   return (
     <svg
@@ -71,53 +119,183 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
     >
       <defs>
         <radialGradient id={greenGradId} cx="35%" cy="35%" r="75%">
-          <stop offset="0%" stopColor={buyGradientStops[0]} />
-          <stop offset="70%" stopColor={buyGradientStops[1]} />
-          <stop offset="100%" stopColor={buyGradientStops[2]} />
+          <stop offset="0%" stopColor={resolvedBuyStops[0]} />
+          <stop offset="70%" stopColor={resolvedBuyStops[1]} />
+          <stop offset="100%" stopColor={resolvedBuyStops[2]} />
         </radialGradient>
         <radialGradient id={redGradId} cx="35%" cy="35%" r="75%">
-          <stop offset="0%" stopColor={sellGradientStops[0]} />
-          <stop offset="70%" stopColor={sellGradientStops[1]} />
-          <stop offset="100%" stopColor={sellGradientStops[2]} />
+          <stop offset="0%" stopColor={resolvedSellStops[0]} />
+          <stop offset="70%" stopColor={resolvedSellStops[1]} />
+          <stop offset="100%" stopColor={resolvedSellStops[2]} />
         </radialGradient>
       </defs>
 
       {enabled &&
         bubbles.map((b) => {
           const isBuy = b.side === 'BUY';
-          const baseFontSize = b.radius >= 14 ? 9.5 : b.radius >= 12 ? 9 : 8.5;
-          const fontSize = b.label.length >= 5 ? Math.max(7.2, baseFontSize - 1.2) : baseFontSize;
+          const fillUrl = `url(#${isBuy ? greenGradId : redGradId})`;
+          const showWhaleHalo = whaleHighlight && b.isWhale;
+          const strokeCol = showWhaleHalo ? '#FBBF24' : isBuy ? buyStroke : sellStroke;
+          const strokeWidth = showWhaleHalo ? 1.8 : 1;
+          const strokeOpacity = showWhaleHalo ? 0.92 : 0.62;
+          const baseFontSize = b.radius >= 16 ? 10 : b.radius >= 14 ? 9.5 : b.radius >= 12 ? 9 : 8.5;
+          const fontSize = b.label.length >= 6 ? Math.max(7, baseFontSize - 1.6) : b.label.length >= 5 ? Math.max(7.2, baseFontSize - 1.1) : baseFontSize;
+
+          const renderGlyph = () => {
+            if (shape === 'square') {
+              const sideLen = b.radius * 1.85;
+              const rx = Math.max(2.5, b.radius * 0.28);
+              return (
+                <>
+                  {showWhaleHalo && (
+                    <rect
+                      x={b.x - sideLen * 0.5 - 3}
+                      y={b.y - sideLen * 0.5 - 3}
+                      width={sideLen + 6}
+                      height={sideLen + 6}
+                      rx={rx + 2}
+                      fill="none"
+                      stroke="#FBBF24"
+                      strokeOpacity={0.45}
+                      strokeWidth={1.6}
+                    />
+                  )}
+                  <rect
+                    x={b.x - sideLen * 0.5}
+                    y={b.y - sideLen * 0.5}
+                    width={sideLen}
+                    height={sideLen}
+                    rx={rx}
+                    fill={fillUrl}
+                    stroke={strokeCol}
+                    strokeOpacity={strokeOpacity}
+                    strokeWidth={strokeWidth}
+                  >
+                    <title>{b.tooltip}</title>
+                  </rect>
+                </>
+              );
+            }
+
+            if (shape === 'diamond') {
+              const d = b.radius * 1.24;
+              const pts = `${b.x},${b.y - d} ${b.x + d},${b.y} ${b.x},${b.y + d} ${b.x - d},${b.y}`;
+              const hd = d + 3.2;
+              const hPts = `${b.x},${b.y - hd} ${b.x + hd},${b.y} ${b.x},${b.y + hd} ${b.x - hd},${b.y}`;
+              return (
+                <>
+                  {showWhaleHalo && (
+                    <polygon
+                      points={hPts}
+                      fill="none"
+                      stroke="#FBBF24"
+                      strokeOpacity={0.45}
+                      strokeWidth={1.6}
+                    />
+                  )}
+                  <polygon
+                    points={pts}
+                    fill={fillUrl}
+                    stroke={strokeCol}
+                    strokeOpacity={strokeOpacity}
+                    strokeWidth={strokeWidth}
+                  >
+                    <title>{b.tooltip}</title>
+                  </polygon>
+                </>
+              );
+            }
+
+            if (shape === 'triangle') {
+              const r = b.radius * 1.28;
+              const pts = isBuy
+                ? `${b.x},${b.y - r} ${b.x + r * 0.95},${b.y + r * 0.78} ${b.x - r * 0.95},${b.y + r * 0.78}`
+                : `${b.x - r * 0.95},${b.y - r * 0.78} ${b.x + r * 0.95},${b.y - r * 0.78} ${b.x},${b.y + r}`;
+              const hr = r + 3.2;
+              const hPts = isBuy
+                ? `${b.x},${b.y - hr} ${b.x + hr * 0.95},${b.y + hr * 0.78} ${b.x - hr * 0.95},${b.y + hr * 0.78}`
+                : `${b.x - hr * 0.95},${b.y - hr * 0.78} ${b.x + hr * 0.95},${b.y - hr * 0.78} ${b.x},${b.y + hr}`;
+              return (
+                <>
+                  {showWhaleHalo && (
+                    <polygon
+                      points={hPts}
+                      fill="none"
+                      stroke="#FBBF24"
+                      strokeOpacity={0.45}
+                      strokeWidth={1.6}
+                    />
+                  )}
+                  <polygon
+                    points={pts}
+                    fill={fillUrl}
+                    stroke={strokeCol}
+                    strokeOpacity={strokeOpacity}
+                    strokeWidth={strokeWidth}
+                  >
+                    <title>{b.tooltip}</title>
+                  </polygon>
+                </>
+              );
+            }
+
+            // Default: ATAS 3D Sphere / Circle
+            return (
+              <>
+                {showWhaleHalo && (
+                  <circle
+                    cx={b.x}
+                    cy={b.y}
+                    r={b.radius + 3.2}
+                    fill="none"
+                    stroke="#FBBF24"
+                    strokeOpacity={0.45}
+                    strokeWidth={1.6}
+                  />
+                )}
+                <circle
+                  cx={b.x}
+                  cy={b.y}
+                  r={b.radius}
+                  fill={fillUrl}
+                  stroke={strokeCol}
+                  strokeOpacity={strokeOpacity}
+                  strokeWidth={strokeWidth}
+                >
+                  <title>{b.tooltip}</title>
+                </circle>
+              </>
+            );
+          };
+
+          const textY = shape === 'triangle' ? (isBuy ? b.y + b.radius * 0.16 : b.y - b.radius * 0.16) : b.y;
 
           return (
             <g
               key={b.key}
               data-testid={getItemTestId(b)}
-              style={{ pointerEvents: 'auto', cursor: 'default' }}
+              data-bigtrade-shape={shape}
+              data-bigtrade-whale={showWhaleHalo ? 'true' : 'false'}
+              style={{ pointerEvents: 'auto', cursor: 'pointer' }}
+              onMouseEnter={() => onHoverBubble?.(b)}
+              onMouseLeave={() => onHoverBubble?.(null)}
             >
-              <circle
-                cx={b.x}
-                cy={b.y}
-                r={b.radius}
-                fill={`url(#${isBuy ? greenGradId : redGradId})`}
-                stroke={isBuy ? '#86efac' : '#fca5a5'}
-                strokeOpacity={0.62}
-                strokeWidth={1}
-              >
-                <title>{b.tooltip}</title>
-              </circle>
-              <text
-                x={b.x}
-                y={b.y}
-                textAnchor="middle"
-                dominantBaseline="central"
-                fill="#FFFFFF"
-                fontSize={fontSize}
-                fontWeight={600}
-                fontFamily="var(--font-ui)"
-                style={{ pointerEvents: 'none' }}
-              >
-                {b.label}
-              </text>
+              {renderGlyph()}
+              {b.label && (
+                <text
+                  x={b.x}
+                  y={textY}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fill="#FFFFFF"
+                  fontSize={fontSize}
+                  fontWeight={600}
+                  fontFamily="var(--font-ui)"
+                  style={{ pointerEvents: 'none' }}
+                >
+                  {b.label}
+                </text>
+              )}
             </g>
           );
         })}

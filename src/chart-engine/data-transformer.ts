@@ -8,7 +8,7 @@
  * - Never fabricates or interpolates missing candles.
  */
 
-import type { CandlestickData, UTCTimestamp } from 'lightweight-charts';
+import type { CandlestickData, UTCTimestamp } from '../tv-engine';
 import type { CanonicalCandle, CrosshairLegendData } from '../types/market';
 
 export interface TransformedCandleResult {

@@ -1,0 +1,546 @@
+/**
+ * TradingView-Style Time Scale & Logical Coordinate Engine.
+ *
+ * Manages:
+ * - Master sorted timestamp axis (`Float64Array`) across all series
+ * - Exact bar-center coordinate projection (`logicalToCoordinate`, `coordinateToLogical`, `timeToCoordinate`, `coordinateToTime`)
+ * - Smooth `barSpacing` / `rightOffset` / `setVisibleLogicalRange` / `fitContent`
+ * - Calendar-aware adaptive bottom axis ticks (`Year`, `Month`, `DayOfMonth`, `Time`, `TimeWithSeconds`)
+ */
+
+import {
+  TickMarkType,
+  type IRange,
+  type ITimeScaleApi,
+  type LogicalRange,
+  type Time,
+  type TimeScaleOptions,
+} from './types';
+import { normalizeTimeToSec } from './columnar-store';
+
+export interface TimeTickMark {
+  index: number;
+  timeSec: number;
+  x: number;
+  label: string;
+  weight: TickMarkType;
+}
+
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function defaultFormatTickMark(timeSec: number, type: TickMarkType): string {
+  const d = new Date(timeSec * 1000);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  if (type === TickMarkType.Year) return String(d.getUTCFullYear());
+  if (type === TickMarkType.Month) return MONTH_NAMES[d.getUTCMonth()] ?? '';
+  if (type === TickMarkType.DayOfMonth) return `${d.getUTCDate()}`;
+  if (type === TickMarkType.TimeWithSeconds) {
+    return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+  }
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+}
+
+export class TimeScaleModel implements ITimeScaleApi<Time> {
+  private opts: Required<
+    Pick<
+      TimeScaleOptions,
+      | 'visible'
+      | 'rightOffset'
+      | 'barSpacing'
+      | 'minBarSpacing'
+      | 'maxBarSpacing'
+      | 'fixLeftEdge'
+      | 'fixRightEdge'
+      | 'borderVisible'
+      | 'borderColor'
+      | 'timeVisible'
+      | 'secondsVisible'
+      | 'shiftVisibleRangeOnNewBar'
+    >
+  > & {
+    tickMarkFormatter?: TimeScaleOptions['tickMarkFormatter'];
+  };
+
+  private plotWidth = 800;
+  private axisHeight = 28;
+  private masterTimes: Float64Array = new Float64Array(0);
+  private logicalListeners = new Set<(range: LogicalRange | null) => void>();
+  private timeListeners = new Set<(range: IRange<Time> | null) => void>();
+  private lastNotifiedFrom = NaN;
+  private lastNotifiedTo = NaN;
+  private rangeNotifyPending = false;
+  private readonly onChange: () => void;
+
+  constructor(initial: Partial<TimeScaleOptions>, onChange: () => void) {
+    this.onChange = onChange;
+    this.opts = {
+      visible: initial.visible ?? true,
+      rightOffset: initial.rightOffset ?? 12,
+      barSpacing: initial.barSpacing ?? 5.5,
+      minBarSpacing: initial.minBarSpacing ?? 0.05,
+      maxBarSpacing: initial.maxBarSpacing ?? 150,
+      fixLeftEdge: initial.fixLeftEdge ?? false,
+      fixRightEdge: initial.fixRightEdge ?? false,
+      borderVisible: initial.borderVisible ?? true,
+      borderColor: initial.borderColor ?? '#1C2230',
+      timeVisible: initial.timeVisible ?? true,
+      secondsVisible: initial.secondsVisible ?? false,
+      shiftVisibleRangeOnNewBar: initial.shiftVisibleRangeOnNewBar ?? false,
+      tickMarkFormatter: initial.tickMarkFormatter,
+    };
+  }
+
+  public applyOptions(options: Partial<TimeScaleOptions>): void {
+    if (!options) return;
+    if (typeof options.visible === 'boolean') this.opts.visible = options.visible;
+    if (typeof options.rightOffset === 'number' && Number.isFinite(options.rightOffset)) {
+      this.opts.rightOffset = options.rightOffset;
+    }
+    if (typeof options.minBarSpacing === 'number' && Number.isFinite(options.minBarSpacing)) {
+      this.opts.minBarSpacing = Math.max(0.01, options.minBarSpacing);
+    }
+    if (typeof options.maxBarSpacing === 'number' && Number.isFinite(options.maxBarSpacing)) {
+      this.opts.maxBarSpacing = Math.max(this.opts.minBarSpacing, options.maxBarSpacing);
+    }
+    if (typeof options.barSpacing === 'number' && Number.isFinite(options.barSpacing)) {
+      this.opts.barSpacing = Math.max(
+        this.opts.minBarSpacing,
+        Math.min(this.opts.maxBarSpacing, options.barSpacing),
+      );
+    }
+    if (typeof options.fixLeftEdge === 'boolean') this.opts.fixLeftEdge = options.fixLeftEdge;
+    if (typeof options.fixRightEdge === 'boolean') this.opts.fixRightEdge = options.fixRightEdge;
+    if (typeof options.borderVisible === 'boolean') this.opts.borderVisible = options.borderVisible;
+    if (typeof options.borderColor === 'string') this.opts.borderColor = options.borderColor;
+    if (typeof options.timeVisible === 'boolean') this.opts.timeVisible = options.timeVisible;
+    if (typeof options.secondsVisible === 'boolean') this.opts.secondsVisible = options.secondsVisible;
+    if (typeof options.shiftVisibleRangeOnNewBar === 'boolean') {
+      this.opts.shiftVisibleRangeOnNewBar = options.shiftVisibleRangeOnNewBar;
+    }
+    if (options.tickMarkFormatter !== undefined) {
+      this.opts.tickMarkFormatter = options.tickMarkFormatter;
+    }
+    this.clampScroll();
+    this.notifyRangeChange();
+    this.onChange();
+  }
+
+  public options(): Readonly<import('./types').ResolvedTimeScaleOptions> {
+    return { ...this.opts };
+  }
+
+  public setPlotWidth(width: number): void {
+    const safeW = Math.max(1, width);
+    if (safeW !== this.plotWidth) {
+      this.plotWidth = safeW;
+      this.notifyRangeChange();
+    }
+  }
+
+  public width(): number {
+    return this.plotWidth;
+  }
+
+  public height(): number {
+    return this.opts.visible ? this.axisHeight : 0;
+  }
+
+  public barCount(): number {
+    return this.masterTimes.length;
+  }
+
+  public getMasterTimes(): Float64Array {
+    return this.masterTimes;
+  }
+
+  public getTimeAt(index: number): number | null {
+    if (index < 0 || index >= this.masterTimes.length) return null;
+    return this.masterTimes[index];
+  }
+
+  /**
+   * Rebuild the master sorted timestamp axis from active series stores.
+   * Preserves `rightOffset` semantics cleanly on live bar append.
+   */
+  public setMasterTimes(times: Float64Array, wasLiveAppend = false): void {
+    const prevLen = this.masterTimes.length;
+    this.masterTimes = times;
+    if (wasLiveAppend && prevLen > 0 && times.length > prevLen && !this.opts.shiftVisibleRangeOnNewBar) {
+      // Preserve exact visible logical range [from, to] when shiftVisibleRangeOnNewBar is false
+      this.opts.rightOffset -= times.length - prevLen;
+    }
+    this.clampScroll();
+    this.notifyRangeChange();
+  }
+
+  public indexOfTime(timeSec: number): number {
+    const arr = this.masterTimes;
+    let lo = 0;
+    let hi = arr.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const mt = arr[mid];
+      if (mt === timeSec) return mid;
+      if (mt < timeSec) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return -1;
+  }
+
+  private clampScroll(): void {
+    if (this.opts.fixRightEdge && this.opts.rightOffset > 0) {
+      this.opts.rightOffset = 0;
+    }
+    if (this.opts.fixLeftEdge && this.masterTimes.length > 0) {
+      const barsVisible = this.plotWidth / Math.max(0.05, this.opts.barSpacing);
+      const maxRight = Math.max(0, barsVisible - this.masterTimes.length);
+      if (this.opts.rightOffset > maxRight) {
+        this.opts.rightOffset = maxRight;
+      }
+    }
+  }
+
+  public logicalToCoordinate(logical: number): number | null {
+    if (!Number.isFinite(logical) || this.masterTimes.length === 0) return null;
+    const lastIdx = this.masterTimes.length - 1;
+    const rightEdgeLogical = lastIdx + this.opts.rightOffset;
+    // Right edge of bar `rightEdgeLogical` aligns to `plotWidth - 1`; bar center is -0.5 * barSpacing
+    const x = this.plotWidth - 1 - (rightEdgeLogical - logical + 0.5) * this.opts.barSpacing;
+    return Number.isFinite(x) ? x : null;
+  }
+
+  public coordinateToLogical(x: number): number | null {
+    if (!Number.isFinite(x) || this.masterTimes.length === 0) return null;
+    const lastIdx = this.masterTimes.length - 1;
+    const rightEdgeLogical = lastIdx + this.opts.rightOffset;
+    const logical = rightEdgeLogical + 0.5 - (this.plotWidth - 1 - x) / this.opts.barSpacing;
+    return Number.isFinite(logical) ? logical : null;
+  }
+
+  public timeToCoordinate(time: Time): number | null {
+    const tSec = normalizeTimeToSec(time);
+    if (!Number.isFinite(tSec) || this.masterTimes.length === 0) return null;
+    const idx = this.indexOfTime(tSec);
+    if (idx >= 0) {
+      return this.logicalToCoordinate(idx);
+    }
+    return null;
+  }
+
+  private getTypicalBarIntervalSec(): number {
+    const arr = this.masterTimes;
+    const n = arr.length;
+    if (n < 2) return 60;
+    const sampleCount = Math.min(16, n - 1);
+    const diffs: number[] = [];
+    for (let i = n - sampleCount; i < n; i += 1) {
+      const d = arr[i] - arr[i - 1];
+      if (d > 0 && Number.isFinite(d)) {
+        diffs.push(d);
+      }
+    }
+    if (diffs.length === 0) return 60;
+    diffs.sort((a, b) => a - b);
+    return diffs[diffs.length >> 1];
+  }
+
+  /**
+   * O(log N) timestamp -> X coordinate mapping with smooth intra-bar interpolation
+   * and left/right extrapolation beyond the dataset boundaries (for anchored tools,
+   * future projections, and session profiles).
+   */
+  public timeToCoordinateExtrapolated(time: Time): number | null {
+    const tSec = normalizeTimeToSec(time);
+    const arr = this.masterTimes;
+    const n = arr.length;
+    if (!Number.isFinite(tSec) || n === 0) return null;
+    if (n === 1) {
+      return tSec === arr[0] ? this.logicalToCoordinate(0) : null;
+    }
+
+    if (tSec <= arr[0]) {
+      if (tSec === arr[0]) return this.logicalToCoordinate(0);
+      const step = this.getTypicalBarIntervalSec();
+      return this.logicalToCoordinate((tSec - arr[0]) / step);
+    }
+    if (tSec >= arr[n - 1]) {
+      if (tSec === arr[n - 1]) return this.logicalToCoordinate(n - 1);
+      const step = this.getTypicalBarIntervalSec();
+      return this.logicalToCoordinate(n - 1 + (tSec - arr[n - 1]) / step);
+    }
+
+    let lo = 0;
+    let hi = n - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const mt = arr[mid];
+      if (mt === tSec) return this.logicalToCoordinate(mid);
+      if (mt < tSec) lo = mid + 1;
+      else hi = mid - 1;
+    }
+
+    // Now hi < lo and arr[hi] < tSec < arr[lo]
+    const leftT = arr[hi];
+    const rightT = arr[lo];
+    const frac = (tSec - leftT) / Math.max(1e-9, rightT - leftT);
+    return this.logicalToCoordinate(hi + frac);
+  }
+
+  public coordinateToTime(x: number): Time | null {
+    const logical = this.coordinateToLogical(x);
+    if (logical === null) return null;
+    const idx = Math.round(logical);
+    if (idx < 0 || idx >= this.masterTimes.length) return null;
+    return this.masterTimes[idx];
+  }
+
+  public getVisibleLogicalRange(): LogicalRange | null {
+    if (this.masterTimes.length === 0 || this.plotWidth <= 0) return null;
+    const lastIdx = this.masterTimes.length - 1;
+    const to = lastIdx + this.opts.rightOffset;
+    const barsVisible = this.plotWidth / Math.max(0.01, this.opts.barSpacing);
+    const from = to - barsVisible;
+    return { from, to };
+  }
+
+  public setVisibleLogicalRange(range: LogicalRange): void {
+    if (!range || !Number.isFinite(range.from) || !Number.isFinite(range.to)) return;
+    if (this.masterTimes.length === 0) return;
+    const span = Math.max(1, range.to - range.from);
+    const rawSpacing = this.plotWidth / span;
+    const nextSpacing = Math.max(this.opts.minBarSpacing, Math.min(this.opts.maxBarSpacing, rawSpacing));
+    const lastIdx = this.masterTimes.length - 1;
+    this.opts.barSpacing = nextSpacing;
+    this.opts.rightOffset = range.to - lastIdx;
+    this.clampScroll();
+    this.notifyRangeChange();
+    this.onChange();
+  }
+
+  public getVisibleRange(): IRange<Time> | null {
+    const lr = this.getVisibleLogicalRange();
+    if (!lr || this.masterTimes.length === 0) return null;
+    const lo = Math.max(0, Math.min(this.masterTimes.length - 1, Math.floor(lr.from)));
+    const hi = Math.max(0, Math.min(this.masterTimes.length - 1, Math.ceil(lr.to)));
+    return {
+      from: this.masterTimes[lo],
+      to: this.masterTimes[hi],
+    };
+  }
+
+  public setVisibleRange(range: IRange<Time>): void {
+    if (!range || this.masterTimes.length === 0) return;
+    const fromSec = normalizeTimeToSec(range.from);
+    const toSec = normalizeTimeToSec(range.to);
+    if (!Number.isFinite(fromSec) || !Number.isFinite(toSec)) return;
+
+    const arr = this.masterTimes;
+    let lo = 0;
+    let hi = arr.length - 1;
+    while (lo < arr.length && arr[lo] < fromSec) lo += 1;
+    while (hi > 0 && arr[hi] > toSec) hi -= 1;
+    if (lo <= hi) {
+      this.setVisibleLogicalRange({ from: lo - 0.5, to: hi + 0.5 });
+    }
+  }
+
+  public fitContent(): void {
+    if (this.masterTimes.length === 0) return;
+    const n = this.masterTimes.length;
+    const padRight = Math.min(12, Math.max(2, Math.round(n * 0.04)));
+    this.setVisibleLogicalRange({ from: -0.5, to: n - 1 + padRight });
+  }
+
+  public scrollToPosition(position: number): void {
+    if (!Number.isFinite(position)) return;
+    this.opts.rightOffset = position;
+    this.clampScroll();
+    this.notifyRangeChange();
+    this.onChange();
+  }
+
+  public scrollToRealTime(): void {
+    this.scrollToPosition(0);
+  }
+
+  public scrollPosition(): number {
+    return this.opts.rightOffset;
+  }
+
+  public panByPixels(deltaX: number): void {
+    if (!Number.isFinite(deltaX) || deltaX === 0) return;
+    const deltaBars = deltaX / Math.max(0.05, this.opts.barSpacing);
+    // Dragging right (deltaX > 0) moves bars right => decreases rightOffset;
+    // Dragging left (deltaX < 0) moves bars left => increases rightOffset.
+    this.opts.rightOffset -= deltaBars;
+    this.clampScroll();
+    this.notifyRangeChange();
+    this.onChange();
+  }
+
+  public zoomAroundCoordinate(factor: number, anchorX: number): void {
+    if (!Number.isFinite(factor) || factor <= 0 || this.masterTimes.length === 0) return;
+    const oldSpacing = this.opts.barSpacing;
+    const nextSpacing = Math.max(
+      this.opts.minBarSpacing,
+      Math.min(this.opts.maxBarSpacing, oldSpacing * factor),
+    );
+    if (Math.abs(nextSpacing - oldSpacing) < 1e-5) return;
+
+    const clampedX = Math.max(0, Math.min(this.plotWidth, anchorX));
+    const deltaFromRightBefore = (this.plotWidth - 1 - clampedX) / oldSpacing;
+    const deltaFromRightAfter = (this.plotWidth - 1 - clampedX) / nextSpacing;
+    this.opts.barSpacing = nextSpacing;
+    this.opts.rightOffset += deltaFromRightAfter - deltaFromRightBefore;
+    this.clampScroll();
+    this.notifyRangeChange();
+    this.onChange();
+  }
+
+  public subscribeVisibleLogicalRangeChange(handler: (range: LogicalRange | null) => void): void {
+    this.logicalListeners.add(handler);
+  }
+
+  public unsubscribeVisibleLogicalRangeChange(handler: (range: LogicalRange | null) => void): void {
+    this.logicalListeners.delete(handler);
+  }
+
+  public subscribeVisibleTimeRangeChange(handler: (range: IRange<Time> | null) => void): void {
+    this.timeListeners.add(handler);
+  }
+
+  public unsubscribeVisibleTimeRangeChange(handler: (range: IRange<Time> | null) => void): void {
+    this.timeListeners.delete(handler);
+  }
+
+  private notifyRangeChange(): void {
+    // Coalesce logical/time range notifications into a single frame-level emission
+    // (matches TradingView lightweight-charts InvalidateMask semantics and avoids
+    // intermediate subscriber storms during batched setData + setVisibleLogicalRange).
+    this.rangeNotifyPending = true;
+  }
+
+  /**
+   * Emit coalesced visible logical/time range notifications if the settled range changed.
+   * Called once per animation frame inside InsiderviewChart.flushPaint().
+   */
+  public flushRangeNotifications(): void {
+    if (!this.rangeNotifyPending) return;
+    this.rangeNotifyPending = false;
+    if (this.logicalListeners.size === 0 && this.timeListeners.size === 0) return;
+    const lr = this.getVisibleLogicalRange();
+    const nextFrom = lr ? lr.from : NaN;
+    const nextTo = lr ? lr.to : NaN;
+    if (
+      (Number.isNaN(nextFrom) && Number.isNaN(this.lastNotifiedFrom)) ||
+      (Math.abs(nextFrom - this.lastNotifiedFrom) < 1e-6 && Math.abs(nextTo - this.lastNotifiedTo) < 1e-6)
+    ) {
+      return;
+    }
+    this.lastNotifiedFrom = nextFrom;
+    this.lastNotifiedTo = nextTo;
+
+    for (const fn of this.logicalListeners) {
+      try {
+        fn(lr);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+    if (this.timeListeners.size > 0) {
+      const tr = this.getVisibleRange();
+      for (const fn of this.timeListeners) {
+        try {
+          fn(tr);
+        } catch {
+          // Isolate subscriber errors
+        }
+      }
+    }
+  }
+
+  /**
+   * Compute non-overlapping TradingView-style calendar/time axis ticks for the visible window.
+   */
+  public computeTickMarks(locale = 'en-US'): TimeTickMark[] {
+    const n = this.masterTimes.length;
+    if (!this.opts.visible || n === 0 || this.plotWidth < 40) return [];
+    const lr = this.getVisibleLogicalRange();
+    if (!lr) return [];
+
+    const startIdx = Math.max(0, Math.floor(lr.from) - 1);
+    const endIdx = Math.min(n - 1, Math.ceil(lr.to) + 1);
+    if (startIdx > endIdx) return [];
+
+    const minLabelGapPx = 76;
+    const candidates: TimeTickMark[] = [];
+
+    let prevYear = -1;
+    let prevMonth = -1;
+    let prevDay = -1;
+
+    // Seed previous bar's calendar values if startIdx > 0
+    if (startIdx > 0) {
+      const pd = new Date(this.masterTimes[startIdx - 1] * 1000);
+      prevYear = pd.getUTCFullYear();
+      prevMonth = pd.getUTCMonth();
+      prevDay = pd.getUTCDate();
+    }
+
+    const step = Math.max(1, Math.floor((endIdx - startIdx) / Math.max(1, this.plotWidth * 2)));
+
+    for (let i = startIdx; i <= endIdx; i += step) {
+      const t = this.masterTimes[i];
+      const x = this.logicalToCoordinate(i);
+      if (x === null || x < 18 || x > this.plotWidth - 18) continue;
+
+      const d = new Date(t * 1000);
+      const yr = d.getUTCFullYear();
+      const mo = d.getUTCMonth();
+      const dy = d.getUTCDate();
+
+      let weight: TickMarkType;
+      if (prevYear !== -1 && yr !== prevYear) {
+        weight = TickMarkType.Year;
+      } else if (prevMonth !== -1 && mo !== prevMonth) {
+        weight = TickMarkType.Month;
+      } else if (prevDay !== -1 && dy !== prevDay) {
+        weight = TickMarkType.DayOfMonth;
+      } else if (this.opts.secondsVisible) {
+        weight = TickMarkType.TimeWithSeconds;
+      } else {
+        weight = TickMarkType.Time;
+      }
+
+      prevYear = yr;
+      prevMonth = mo;
+      prevDay = dy;
+
+      const formatted = this.opts.tickMarkFormatter
+        ? this.opts.tickMarkFormatter(t, weight, locale)
+        : defaultFormatTickMark(t, weight);
+      const label = formatted ?? defaultFormatTickMark(t, weight);
+      if (!label) continue;
+
+      candidates.push({ index: i, timeSec: t, x, label, weight });
+    }
+
+    // Greedy priority-ordered placement: higher calendar weight (Year < Month < Day < Time) wins spacing
+    const placed: TimeTickMark[] = [];
+    const byPriority = [...candidates].sort((a, b) => a.weight - b.weight || a.x - b.x);
+    for (const cand of byPriority) {
+      let overlaps = false;
+      for (const p of placed) {
+        if (Math.abs(p.x - cand.x) < minLabelGapPx) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps) {
+        placed.push(cand);
+      }
+    }
+    placed.sort((a, b) => a.x - b.x);
+    return placed;
+  }
+}

@@ -10,6 +10,7 @@ files:
   - package.json
 asarUnpack:
   - "**/node_modules/@duckdb/**/*"
+  - "dist-electron/workers/**/*"
 extraResources:
   - from: build/team-seed
     to: team-seed

@@ -3,13 +3,14 @@ import type {
   ExchangeFilter,
   Instrument,
 } from '../types/market';
+import { resolveStatusBarFeedLabel } from './liveDataSource';
 
 export const EXCHANGE_PILLS: ReadonlyArray<{ id: ExchangeFilter; label: string }> = [
   { id: 'ALL', label: 'All Feeds' },
   { id: 'FYERS', label: 'FYERS (NSE & BSE)' },
   { id: 'BINANCE', label: 'Binance' },
   { id: 'COINDCX', label: 'CoinDCX' },
-  { id: 'EXNESS_API', label: 'Exness' },
+  { id: 'EXNESS_API', label: 'Swissquote · Dukascopy' },
 ];
 
 export const FYERS_CATEGORY_TABS: ReadonlyArray<{ id: CategoryFilter; label: string }> = [
@@ -120,7 +121,10 @@ export function formatInstrumentFeedMeta(
     };
   }
   if (inst.assetCategory === 'STOCK' || (inst.productType as string) === 'STOCK') {
-    const provider = inst.dataProvider === 'EXNESS_API' ? 'Exness' : inst.dataProvider || 'Exness';
+    const provider =
+      inst.dataProvider === 'EXNESS_API' || inst.dataProvider === 'EXNESS'
+        ? 'Dukascopy'
+        : inst.dataProvider || 'Dukascopy';
     return {
       provider,
       product: 'Stock',
@@ -130,7 +134,10 @@ export function formatInstrumentFeedMeta(
     };
   }
   if (inst.assetCategory === 'INDEX' || (inst.productType as string) === 'INDEX') {
-    const provider = inst.dataProvider === 'EXNESS_API' ? 'Exness' : inst.dataProvider || 'Exness';
+    const provider =
+      inst.dataProvider === 'EXNESS_API' || inst.dataProvider === 'EXNESS'
+        ? 'Dukascopy'
+        : inst.dataProvider || 'Dukascopy';
     return {
       provider,
       product: 'Index',
@@ -141,13 +148,18 @@ export function formatInstrumentFeedMeta(
   }
   if (
     inst.dataProvider === 'EXNESS_API' ||
+    inst.dataProvider === 'EXNESS' ||
     inst.productType === 'FOREX' ||
     inst.assetCategory === 'FOREX'
   ) {
+    const liveFeedLabel = resolveStatusBarFeedLabel({
+      dataProvider: 'EXNESS_API',
+      symbol: inst.symbol,
+    });
     return {
-      provider: 'Exness',
+      provider: liveFeedLabel,
       product: 'Forex',
-      badgeText: 'Exness Forex',
+      badgeText: liveFeedLabel,
       chipClass: 'forex',
       isLiveSupported: true,
     };
@@ -309,7 +321,7 @@ const FYERS_PRIORITY_SYMBOLS: Readonly<Record<string, number>> = {
 };
 
 /**
- * Exact 31-script display order for Exness discovery when query is empty.
+ * Exact 32-script display order for Exness discovery when query is empty.
  */
 const EXNESS_PRIORITY_SYMBOLS: Readonly<Record<string, number>> = {
   BTCUSD: 0,
@@ -335,14 +347,15 @@ const EXNESS_PRIORITY_SYMBOLS: Readonly<Record<string, number>> = {
   USDJPY: 20,
   CADJPY: 21,
   CHFJPY: 22,
-  EURCHF: 23,
-  CADCHF: 24,
-  GBPCHF: 25,
-  AUDCHF: 26,
-  NZDCHF: 27,
-  GBPNZD: 28,
-  EURNZD: 29,
-  AUDNZD: 30,
+  AUDJPY: 23,
+  EURCHF: 24,
+  CADCHF: 25,
+  GBPCHF: 26,
+  AUDCHF: 27,
+  NZDCHF: 28,
+  GBPNZD: 29,
+  EURNZD: 30,
+  AUDNZD: 31,
 };
 
 /**
@@ -385,7 +398,7 @@ export function filterDiscoveryInstruments(
     if (!matchesInstrumentExchange(inst, options.exchange)) return false;
     if (!qTokens.length) return true;
     const feedMeta = formatInstrumentFeedMeta(inst);
-    const haystack = `${inst.symbol} ${inst.displayName} ${inst.dataProvider} ${inst.productType || ''} ${feedMeta.badgeText} ${inst.providerSymbol || ''}`.toLowerCase();
+    const haystack = `${inst.symbol} ${inst.displayName} ${inst.dataProvider} ${inst.productType || ''} ${feedMeta.provider} ${feedMeta.badgeText} ${inst.providerSymbol || ''}`.toLowerCase();
     return qTokens.every((tok) => haystack.includes(tok));
   });
 
@@ -434,7 +447,7 @@ export function filterDiscoveryInstruments(
       if (aIdx !== bIdx) return aIdx - bIdx;
       return aSym.localeCompare(bSym);
     });
-  } else if (options.exchange === 'EXNESS_API') {
+  } else if (options.exchange === 'EXNESS_API' || options.category === 'FOREX') {
     filtered.sort((a, b) => {
       const aSym = a.symbol.toUpperCase();
       const bSym = b.symbol.toUpperCase();

@@ -19,19 +19,58 @@ export interface RendererStreamEvent {
 }
 
 export type StreamEventSink = (event: RendererStreamEvent) => void;
+export type StreamBatchSink = (events: RendererStreamEvent[]) => void;
 
 export interface LiveEventBatcherOptions {
-  sink: StreamEventSink;
+  sink?: StreamEventSink;
+  /** Optional single-frame batch sink (reduces N per-frame Electron Mojo IPC sends to 1). */
+  batchSink?: StreamBatchSink;
+  /** Pack L2 OrderBook bids/asks into compact Float64Array buffers for fast memcpy IPC transfer. */
+  packOrderBookBinary?: boolean;
   flushIntervalMs?: number;
   maxTradesPerFlush?: number;
 }
 
+export function packOrderBookLevels(
+  levels: ReadonlyArray<{ price: number; quantity: number; total: number }>,
+): Float64Array {
+  const out = new Float64Array(levels.length * 3);
+  for (let i = 0; i < levels.length; i += 1) {
+    const lv = levels[i];
+    const base = i * 3;
+    out[base] = lv.price;
+    out[base + 1] = lv.quantity;
+    out[base + 2] = lv.total;
+  }
+  return out;
+}
+
+export function unpackOrderBookLevels(
+  packed: Float64Array | ArrayLike<number> | null | undefined,
+): Array<{ price: number; quantity: number; total: number }> {
+  if (!packed || typeof packed.length !== 'number' || packed.length < 3) return [];
+  const count = Math.floor(packed.length / 3);
+  const out = new Array<{ price: number; quantity: number; total: number }>(count);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * 3;
+    out[i] = {
+      price: Number(packed[base] ?? 0),
+      quantity: Number(packed[base + 1] ?? 0),
+      total: Number(packed[base + 2] ?? 0),
+    };
+  }
+  return out;
+}
+
 export class LiveEventBatcher {
-  private readonly sink: StreamEventSink;
+  private readonly sink: StreamEventSink | null;
+  private readonly batchSink: StreamBatchSink | null;
+  private readonly packOrderBookBinary: boolean;
   private readonly flushIntervalMs: number;
   private readonly maxTradesPerFlush: number;
 
   private readonly pendingCandles = new Map<string, Record<string, unknown>>();
+  private readonly pendingFootprints = new Map<string, Record<string, unknown>>();
   private readonly pendingReconciliations = new Map<string, Record<string, unknown>>();
   private readonly pendingOrderBooks = new Map<string, OrderBookSnapshotDTO>();
   private readonly pendingQuotes = new Map<string, Record<string, unknown>>();
@@ -40,15 +79,28 @@ export class LiveEventBatcher {
   private readonly pendingLargeOrders: LargeOrderEvent[] = [];
 
   private flushTimer: NodeJS.Timeout | null = null;
+  private beforeFlushHook: (() => void) | null = null;
+  private isFlushing = false;
   private seq = 0;
   private totalEventsEmitted = 0;
+  private totalBatchesEmitted = 0;
   private totalCoalescedDrops = 0;
   private stopped = false;
 
   constructor(options: LiveEventBatcherOptions) {
-    this.sink = options.sink;
+    this.sink = options.sink ?? null;
+    this.batchSink = options.batchSink ?? null;
+    this.packOrderBookBinary = options.packOrderBookBinary ?? Boolean(options.batchSink);
     this.flushIntervalMs = Math.max(16, options.flushIntervalMs ?? 33);
     this.maxTradesPerFlush = Math.max(5, options.maxTradesPerFlush ?? 40);
+  }
+
+  public setBeforeFlushHook(hook: (() => void) | null): void {
+    this.beforeFlushHook = hook;
+  }
+
+  public scheduleDeferredFlush(): void {
+    this.scheduleFlush();
   }
 
   public pushCandleUpdate(
@@ -57,7 +109,8 @@ export class LiveEventBatcher {
   ): void {
     if (this.stopped) return;
     const key = `${candle.instrumentId}::${candle.timeframe}::${candle.openTimeMs}`;
-    if (this.pendingCandles.has(key)) {
+    const prevPending = this.pendingCandles.get(key);
+    if (prevPending) {
       this.totalCoalescedDrops += 1;
     }
 
@@ -115,8 +168,8 @@ export class LiveEventBatcher {
       productType: candle.productType,
       timeframe: candle.timeframe,
       candle: mappedCandle,
-      completedCandle: mappedCompleted,
-      wasRollover: Boolean(options?.wasRollover),
+      completedCandle: mappedCompleted ?? prevPending?.completedCandle ?? null,
+      wasRollover: Boolean(options?.wasRollover || prevPending?.wasRollover),
     });
     this.scheduleFlush();
   }
@@ -225,6 +278,21 @@ export class LiveEventBatcher {
     this.scheduleFlush();
   }
 
+  public pushFootprintUpdate(payload: Record<string, unknown>): void {
+    if (this.stopped) return;
+    const inst = String(payload.instrumentId || payload.symbol || '').trim().toUpperCase();
+    const tf = String(payload.timeframe || '').trim();
+    const candle = payload.candle as Record<string, unknown> | undefined;
+    const openMs = candle ? String(candle.candleOpenMs ?? 0) : '0';
+    if (!inst || !tf || !candle) return;
+    const key = `${inst}::${tf}::${openMs}`;
+    if (this.pendingFootprints.has(key)) {
+      this.totalCoalescedDrops += 1;
+    }
+    this.pendingFootprints.set(key, payload);
+    this.scheduleFlush();
+  }
+
   public pushStreamStatusChanged(payload: Record<string, unknown>): void {
     if (this.stopped) return;
     if (this.pendingStatusEvents.length >= 20) {
@@ -236,7 +304,7 @@ export class LiveEventBatcher {
   }
 
   private scheduleFlush(): void {
-    if (this.flushTimer || this.stopped) return;
+    if (this.flushTimer || this.stopped || this.isFlushing) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       this.flushNow();
@@ -254,82 +322,139 @@ export class LiveEventBatcher {
     }
     if (this.stopped) return 0;
 
-    let emitted = 0;
-    const nowMs = Date.now();
-
-    if (this.pendingStatusEvents.length > 0) {
-      const statuses = this.pendingStatusEvents.splice(0, this.pendingStatusEvents.length);
-      for (const st of statuses) {
-        this.emit('stream_status_changed', st, nowMs);
-        emitted += 1;
+    this.isFlushing = true;
+    try {
+      if (this.beforeFlushHook) {
+        try {
+          this.beforeFlushHook();
+        } catch {
+          // Isolate producer hook errors
+        }
       }
-    }
 
-    if (this.pendingReconciliations.size > 0) {
-      const recs = Array.from(this.pendingReconciliations.values());
-      this.pendingReconciliations.clear();
-      for (const rec of recs) {
-        this.emit('candles_reconciled', rec, nowMs);
-        emitted += 1;
+      let emitted = 0;
+      const nowMs = Date.now();
+      const frameBatch: RendererStreamEvent[] | null = this.batchSink ? [] : null;
+
+      if (this.pendingStatusEvents.length > 0) {
+        const statuses = this.pendingStatusEvents.splice(0, this.pendingStatusEvents.length);
+        for (const st of statuses) {
+          this.emit('stream_status_changed', st, nowMs, frameBatch);
+          emitted += 1;
+        }
       }
-    }
 
-    if (this.pendingCandles.size > 0) {
-      const candles = Array.from(this.pendingCandles.values());
-      this.pendingCandles.clear();
-      for (const payload of candles) {
-        this.emit('live_candle_update', payload, nowMs);
-        emitted += 1;
+      if (this.pendingReconciliations.size > 0) {
+        const recs = Array.from(this.pendingReconciliations.values());
+        this.pendingReconciliations.clear();
+        for (const rec of recs) {
+          this.emit('candles_reconciled', rec, nowMs, frameBatch);
+          emitted += 1;
+        }
       }
-    }
 
-    if (this.pendingQuotes.size > 0) {
-      const quotes = Array.from(this.pendingQuotes.values());
-      this.pendingQuotes.clear();
-      for (const quote of quotes) {
-        this.emit('live_quote_update', quote, nowMs);
-        emitted += 1;
+      if (this.pendingCandles.size > 0) {
+        const candles = Array.from(this.pendingCandles.values());
+        this.pendingCandles.clear();
+        for (const payload of candles) {
+          this.emit('live_candle_update', payload, nowMs, frameBatch);
+          emitted += 1;
+        }
       }
-    }
 
-    if (this.pendingOrderBooks.size > 0) {
-      const books = Array.from(this.pendingOrderBooks.values());
-      this.pendingOrderBooks.clear();
-      for (const book of books) {
-        this.emit('live_orderbook_update', book as unknown as Record<string, unknown>, nowMs);
-        emitted += 1;
+      if (this.pendingFootprints.size > 0) {
+        const footprints = Array.from(this.pendingFootprints.values());
+        this.pendingFootprints.clear();
+        for (const fp of footprints) {
+          this.emit('live_footprint_update', fp, nowMs, frameBatch);
+          emitted += 1;
+        }
       }
-    }
 
-    if (this.pendingTrades.length > 0) {
-      const trades = this.pendingTrades.splice(0, this.pendingTrades.length);
-      for (const trade of trades) {
-        this.emit('live_trade_update', trade, nowMs);
-        emitted += 1;
+      if (this.pendingQuotes.size > 0) {
+        const quotes = Array.from(this.pendingQuotes.values());
+        this.pendingQuotes.clear();
+        for (const quote of quotes) {
+          this.emit('live_quote_update', quote, nowMs, frameBatch);
+          emitted += 1;
+        }
       }
-    }
 
-    if (this.pendingLargeOrders.length > 0) {
-      const whales = this.pendingLargeOrders.splice(0, this.pendingLargeOrders.length);
-      for (const whale of whales) {
-        this.emit('live_large_order_alert', whale as unknown as Record<string, unknown>, nowMs);
-        emitted += 1;
+      if (this.pendingOrderBooks.size > 0) {
+        const books = Array.from(this.pendingOrderBooks.values());
+        this.pendingOrderBooks.clear();
+        for (const book of books) {
+          if (this.packOrderBookBinary) {
+            const { bids, asks, ...rest } = book;
+            this.emit(
+              'live_orderbook_update',
+              {
+                ...rest,
+                bidsPacked: packOrderBookLevels(bids),
+                asksPacked: packOrderBookLevels(asks),
+              },
+              nowMs,
+              frameBatch,
+            );
+          } else {
+            this.emit('live_orderbook_update', book as unknown as Record<string, unknown>, nowMs, frameBatch);
+          }
+          emitted += 1;
+        }
       }
-    }
 
-    return emitted;
+      if (this.pendingTrades.length > 0) {
+        const trades = this.pendingTrades.splice(0, this.pendingTrades.length);
+        for (const trade of trades) {
+          this.emit('live_trade_update', trade, nowMs, frameBatch);
+          emitted += 1;
+        }
+      }
+
+      if (this.pendingLargeOrders.length > 0) {
+        const whales = this.pendingLargeOrders.splice(0, this.pendingLargeOrders.length);
+        for (const whale of whales) {
+          this.emit('live_large_order_alert', whale as unknown as Record<string, unknown>, nowMs, frameBatch);
+          emitted += 1;
+        }
+      }
+
+      if (frameBatch && frameBatch.length > 0 && this.batchSink) {
+        this.totalBatchesEmitted += 1;
+        try {
+          this.batchSink(frameBatch);
+        } catch {
+          // Ignore closed/destroyed renderer sink safely
+        }
+      }
+
+      return emitted;
+    } finally {
+      this.isFlushing = false;
+    }
   }
 
-  private emit(type: string, payload: Record<string, unknown>, timestampMs: number): void {
+  private emit(
+    type: string,
+    payload: Record<string, unknown>,
+    timestampMs: number,
+    frameBatch: RendererStreamEvent[] | null,
+  ): void {
     this.seq += 1;
     this.totalEventsEmitted += 1;
+    const evt: RendererStreamEvent = {
+      type,
+      seq: this.seq,
+      timestampMs,
+      payload,
+    };
+    if (frameBatch) {
+      frameBatch.push(evt);
+      return;
+    }
+    if (!this.sink) return;
     try {
-      this.sink({
-        type,
-        seq: this.seq,
-        timestampMs,
-        payload,
-      });
+      this.sink(evt);
     } catch {
       // Ignore closed/destroyed renderer sink safely
     }
@@ -341,6 +466,12 @@ export class LiveEventBatcher {
       maxTradesPerFlush: this.maxTradesPerFlush,
       seq: this.seq,
       totalEventsEmitted: this.totalEventsEmitted,
+      totalBatchesEmitted: this.totalBatchesEmitted,
+      avgEventsPerBatch:
+        this.totalBatchesEmitted > 0
+          ? Number((this.totalEventsEmitted / this.totalBatchesEmitted).toFixed(1))
+          : 0,
+      binaryOrderBookPacking: this.packOrderBookBinary,
       totalCoalescedDrops: this.totalCoalescedDrops,
       pendingCandles: this.pendingCandles.size,
       pendingOrderBooks: this.pendingOrderBooks.size,
@@ -356,6 +487,7 @@ export class LiveEventBatcher {
       this.flushTimer = null;
     }
     this.pendingCandles.clear();
+    this.pendingFootprints.clear();
     this.pendingReconciliations.clear();
     this.pendingOrderBooks.clear();
     this.pendingQuotes.clear();

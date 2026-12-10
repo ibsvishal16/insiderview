@@ -77,29 +77,16 @@ export const VolumeProfileCanvasOverlay = forwardRef<
   const lastNakedPocKeyRef = useRef<string>('');
   const cachedNakedPocsRef = useRef<ReturnType<typeof computeNakedPocLevels>>([]);
 
-  const drawProfile = useCallback(() => {
-    const canvas = canvasRef.current;
+  const renderProfileToContext = useCallback((
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+  ) => {
     const controller = controllerRef.current;
-    if (!canvas || !controller || !isEnabled || plotBounds.width <= 0 || plotBounds.height <= 0) {
+    const isDisposed = typeof controller?.getIsDisposed === 'function' && controller.getIsDisposed();
+    if (!controller || isDisposed || !isEnabled || w <= 0 || h <= 0) {
       return;
     }
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const w = plotBounds.width;
-    const h = plotBounds.height;
-
-    const targetW = Math.floor(w * dpr);
-    const targetH = Math.floor(h * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     if (!candles || candles.length === 0) {
       setProfileResult(null);
@@ -155,6 +142,10 @@ export const VolumeProfileCanvasOverlay = forwardRef<
       cachedProfileRef.current = res;
       lastProfileKeyRef.current = profileKey;
       setProfileResult(res);
+    }
+
+    if (settings.hidden) {
+      return;
     }
     const sampleCandles = lastSampleCandlesRef.current.length > 0 ? lastSampleCandlesRef.current : candles;
 
@@ -539,22 +530,128 @@ export const VolumeProfileCanvasOverlay = forwardRef<
     controllerRef,
     footprintCandlesMapRef,
     isEnabled,
-    plotBounds.width,
-    plotBounds.height,
     candles,
     instrument,
     settings,
   ]);
 
+  const renderProfileToContextRef = useRef(renderProfileToContext);
+  renderProfileToContextRef.current = renderProfileToContext;
+  const singlePassActiveRef = useRef<boolean>(false);
+
+  const clearLocalCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Single-pass native tv-engine beforeCandles hook: Volume Profile renders behind candles in the exact same 2x frame
+  useEffect(() => {
+    const controller = controllerRef.current;
+    const isDisposed = typeof controller?.getIsDisposed === 'function' && controller.getIsDisposed();
+    if (
+      !isEnabled ||
+      !controller ||
+      isDisposed ||
+      typeof controller.registerRenderHook !== 'function'
+    ) {
+      singlePassActiveRef.current = false;
+      return;
+    }
+    singlePassActiveRef.current = true;
+    clearLocalCanvas();
+    const unsub = controller.registerRenderHook({
+      id: 'volume-profile-vrvp',
+      paneIndex: 0,
+      beforeCandles: (rc) => {
+        rc.ctx.translate(rc.plotLeft * rc.dpr, rc.plotTop * rc.dpr);
+        rc.ctx.scale(rc.dpr, rc.dpr);
+        renderProfileToContextRef.current(rc.ctx, rc.plotWidth, rc.plotHeight);
+      },
+    });
+    return () => {
+      singlePassActiveRef.current = false;
+      unsub();
+    };
+  }, [clearLocalCanvas, controllerRef, isEnabled, svgTick]);
+
+  const drawProfile = useCallback(() => {
+    const controller = controllerRef.current;
+    const isDisposed = typeof controller?.getIsDisposed === 'function' && controller.getIsDisposed();
+    const hasSinglePass = Boolean(
+      isEnabled &&
+        controller &&
+        !isDisposed &&
+        typeof controller.registerRenderHook === 'function',
+    );
+    if (hasSinglePass) {
+      clearLocalCanvas();
+      if (typeof controller?.requestRepaint === 'function') {
+        controller.requestRepaint(true, false);
+      }
+      return;
+    }
+
+    const canvas = canvasRef.current;
+    if (!canvas || !controller || !isEnabled || plotBounds.width <= 0 || plotBounds.height <= 0) {
+      return;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const w = plotBounds.width;
+    const h = plotBounds.height;
+
+    const targetW = Math.floor(w * dpr);
+    const targetH = Math.floor(h * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    renderProfileToContext(ctx, w, h);
+  }, [
+    clearLocalCanvas,
+    controllerRef,
+    isEnabled,
+    plotBounds.width,
+    plotBounds.height,
+    renderProfileToContext,
+  ]);
+
   const rafIdRef = useRef<number>(0);
 
   const scheduleDraw = useCallback(() => {
+    const controller = controllerRef.current;
+    const isDisposed = typeof controller?.getIsDisposed === 'function' && controller.getIsDisposed();
+    if (
+      singlePassActiveRef.current &&
+      controller &&
+      !isDisposed &&
+      typeof controller.requestRepaint === 'function'
+    ) {
+      controller.requestRepaint(true, false);
+      return;
+    }
     const chartId = instrument?.id || 'default';
     rafIdRef.current = rendererFrameCapController.scheduleChartOverlay(chartId, 'volume-profile', () => {
       rafIdRef.current = 0;
       drawProfile();
     });
-  }, [drawProfile, instrument?.id]);
+  }, [controllerRef, drawProfile, instrument?.id]);
 
   useImperativeHandle(
     ref,
@@ -570,9 +667,17 @@ export const VolumeProfileCanvasOverlay = forwardRef<
     drawProfile();
   }, [drawProfile, svgTick]);
 
+  // Fallback pan/zoom listener only when controller does not support single-pass tv-engine hooks
   useEffect(() => {
     const controller = controllerRef.current;
-    if (!controller || !isEnabled) return;
+    if (
+      !controller ||
+      !isEnabled ||
+      typeof controller.registerRenderHook === 'function' ||
+      typeof controller.subscribeVisibleRangeChange !== 'function'
+    ) {
+      return;
+    }
     const unsub = controller.subscribeVisibleRangeChange(() => {
       scheduleDraw();
     });

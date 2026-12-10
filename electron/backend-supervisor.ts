@@ -4,7 +4,8 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
 import fs from 'node:fs';
-import { app, safeStorage } from 'electron';
+import { app, safeStorage, shell } from 'electron';
+import { runBrowserOAuthFlow } from './brokers/oauth-loopback';
 import { logDesktopEvent } from './logger';
 import {
   LargeOrderEvent,
@@ -27,6 +28,10 @@ import {
   normalizeFyersAppId,
 } from './feeds';
 import { OrderflowEngine } from './orderflow';
+import {
+  ForexBootstrapSyncService,
+  type ForexBootstrapSyncStatus,
+} from './feeds/forex-bootstrap-sync';
 
 export type BackendConnectionState = 'STARTING' | 'CONNECTED' | 'DISCONNECTED' | 'ERROR';
 
@@ -162,6 +167,7 @@ export class BackendSupervisor {
   private storage: StorageEngine | null = null;
   private liveBatcher: LiveEventBatcher | null = null;
   private feedManager: MarketFeedManager | null = null;
+  private forexBootstrapSync: ForexBootstrapSyncService | null = null;
   private orderflowEngine: OrderflowEngine | null = null;
   private optionChainService: OptionChainService | null = null;
   private liveQuotesService: LiveQuotesService | null = null;
@@ -172,6 +178,7 @@ export class BackendSupervisor {
   private exnessSyncRetryCount = 0;
   private readonly maxExnessSyncRetries = 3;
   private fyersSyncState: 'IDLE' | 'PENDING' | 'SUCCESS' | 'FAILED' = 'IDLE';
+  private pendingFyersOAuthState: string | null = null;
   private fyersSyncPromise: Promise<void> | null = null;
   private fyersSyncRetryCount = 0;
   private readonly maxFyersSyncRetries = 3;
@@ -184,6 +191,14 @@ export class BackendSupervisor {
     timestampMs: number;
     payload: Record<string, unknown>;
   }) => void;
+  private readonly onStreamBatch?: (
+    events: Array<{
+      type: string;
+      seq: number;
+      timestampMs: number;
+      payload: Record<string, unknown>;
+    }>,
+  ) => void;
 
   constructor(
     projectRoot: string,
@@ -194,12 +209,21 @@ export class BackendSupervisor {
       timestampMs: number;
       payload: Record<string, unknown>;
     }) => void,
+    onStreamBatch?: (
+      events: Array<{
+        type: string;
+        seq: number;
+        timestampMs: number;
+        payload: Record<string, unknown>;
+      }>,
+    ) => void,
   ) {
     this.projectRoot = projectRoot;
     this.usePlatformV2 = resolveUsePlatformV2FromEnv(projectRoot);
     this.sessionToken = crypto.randomBytes(32).toString('hex');
     this.onStateChange = onStateChange;
     this.onStreamEvent = onStreamEvent;
+    this.onStreamBatch = onStreamBatch;
   }
 
   public isPlatformV2Enabled(): boolean {
@@ -419,9 +443,18 @@ export class BackendSupervisor {
       this.liveBatcher.stop();
     }
     this.liveBatcher = new LiveEventBatcher({
-      sink: (evt) => {
-        this.onStreamEvent?.(evt);
-      },
+      ...(this.onStreamBatch
+        ? {
+            batchSink: (events) => {
+              this.onStreamBatch?.(events);
+            },
+            packOrderBookBinary: true,
+          }
+        : {
+            sink: (evt) => {
+              this.onStreamEvent?.(evt);
+            },
+          }),
       flushIntervalMs: 33,
       maxTradesPerFlush: 40,
     });
@@ -474,6 +507,25 @@ export class BackendSupervisor {
               redirectUri: typeof saved?.redirectUri === 'string' ? saved.redirectUri.trim() : undefined,
             };
           },
+          getTotpCooldownUntilMs: () => {
+            const saved = this.storage?.isStarted()
+              ? (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null)
+              : null;
+            const until = typeof saved?.totpCooldownUntilMs === 'number' ? saved.totpCooldownUntilMs : 0;
+            return Number.isFinite(until) ? until : 0;
+          },
+          onTotpRateLimit: (untilMs, message) => {
+            if (this.storage?.isStarted()) {
+              const prev =
+                (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null) ?? {};
+              this.storage.appStore.saveSetting(
+                'provider_fyers_config',
+                { ...prev, totpCooldownUntilMs: untilMs, lastError: message },
+                'providers',
+              );
+            }
+            logDesktopEvent('fyers_totp_rate_limited', message, 'WARN');
+          },
           onTokenRefreshed: (newToken, expiresAtIso) => {
             const existing = this.readFyersSecureCredentials();
             if (safeStorage.isEncryptionAvailable()) {
@@ -489,7 +541,7 @@ export class BackendSupervisor {
                 (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null) ?? {};
               this.storage.appStore.saveSetting(
                 'provider_fyers_config',
-                { ...prev, tokenExpiresAt: expiresAtIso, lastError: null },
+                { ...prev, tokenExpiresAt: expiresAtIso, totpCooldownUntilMs: null, lastError: null },
                 'providers',
               );
             }
@@ -498,6 +550,19 @@ export class BackendSupervisor {
       ],
     });
     this.feedManager.start();
+    const exnessAdapterForSync = this.feedManager.getExnessAdapter();
+    if (exnessAdapterForSync && this.storage) {
+      this.forexBootstrapSync?.stop();
+      this.forexBootstrapSync = new ForexBootstrapSyncService({
+        storage: this.storage,
+        exnessAdapter: exnessAdapterForSync,
+        ohlcLookbackDays: 730,
+        bidAskLookbackDays: 30,
+      });
+      if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
+        this.forexBootstrapSync.start();
+      }
+    }
     // Non-blocking startup FYERS token refresh if TOTP credentials exist and token is missing or expired
     void (async () => {
       try {
@@ -509,10 +574,33 @@ export class BackendSupervisor {
         const appId = normalizeFyersAppId(typeof saved?.appId === 'string' ? saved.appId : '');
         const fyersId = typeof saved?.fyersId === 'string' ? saved.fyersId.trim() : '';
         const expMs = typeof saved?.tokenExpiresAt === 'string' ? Date.parse(saved.tokenExpiresAt) : Number.NaN;
-        const tokenExpired = !creds?.accessToken || (Number.isFinite(expMs) && Date.now() >= expMs - 60_000);
+        let tokenExpired = !creds?.accessToken || (Number.isFinite(expMs) && Date.now() >= expMs - 60_000);
+        const fyersAdapter = this.feedManager?.getFyersAdapter();
+        if (!tokenExpired && !Number.isFinite(expMs) && appId && creds?.accessToken && fyersAdapter) {
+          const check = await fyersAdapter.verifyCredentials({ appId, accessToken: creds.accessToken });
+          if (!check.success) {
+            tokenExpired = true;
+          } else if (this.storage?.isStarted()) {
+            this.storage.appStore.saveSetting(
+              'provider_fyers_config',
+              { ...(saved || {}), appId, tokenExpiresAt: computeNextFyersTokenExpiryIso(), lastError: null },
+              'providers',
+            );
+          }
+        }
+        const savedCooldownMs =
+          typeof saved?.totpCooldownUntilMs === 'number' && Number.isFinite(saved.totpCooldownUntilMs)
+            ? saved.totpCooldownUntilMs
+            : 0;
         if (appId && fyersId && creds?.secretKey && creds?.pin && creds?.totpKey && tokenExpired) {
-          const fyersAdapter = this.feedManager?.getFyersAdapter();
-          if (fyersAdapter) {
+          if (savedCooldownMs > Date.now()) {
+            const minsLeft = Math.max(1, Math.ceil((savedCooldownMs - Date.now()) / 60_000));
+            logDesktopEvent(
+              'fyers_startup_totp_skipped_cooldown',
+              `Skipped startup FYERS TOTP auto-refresh (${minsLeft}m cooldown remaining to prevent extending FYERS 429 block)`,
+              'INFO',
+            );
+          } else if (fyersAdapter) {
             const res = await fyersAdapter.generateAccessTokenWithTotp({
               appId,
               secretKey: creds.secretKey,
@@ -520,17 +608,30 @@ export class BackendSupervisor {
               pin: creds.pin,
               totpKey: creds.totpKey,
               redirectUri: typeof saved?.redirectUri === 'string' ? saved.redirectUri : undefined,
+              source: 'auto',
             });
             if (res.success && res.accessToken && safeStorage.isEncryptionAvailable()) {
               this.saveFyersSecureCredentials({ ...creds, accessToken: res.accessToken });
               if (this.storage?.isStarted()) {
                 this.storage.appStore.saveSetting(
                   'provider_fyers_config',
-                  { ...(saved || {}), appId, tokenExpiresAt: computeNextFyersTokenExpiryIso(), lastError: null },
+                  { ...(saved || {}), appId, tokenExpiresAt: computeNextFyersTokenExpiryIso(), totpCooldownUntilMs: null, lastError: null },
                   'providers',
                 );
               }
               logDesktopEvent('fyers_startup_totp_refreshed', 'Auto-refreshed FYERS v3 daily token on startup', 'INFO');
+            } else if (!res.success && this.storage?.isStarted()) {
+              this.storage.appStore.saveSetting(
+                'provider_fyers_config',
+                {
+                  ...(saved || {}),
+                  appId,
+                  ...(res.rateLimitedUntilMs ? { totpCooldownUntilMs: res.rateLimitedUntilMs } : {}),
+                  lastError: res.message || 'FYERS startup auto-refresh failed',
+                },
+                'providers',
+              );
+              logDesktopEvent('fyers_startup_totp_failed', res.message || 'FYERS startup TOTP refresh failed', 'WARN');
             }
           }
         }
@@ -551,6 +652,20 @@ export class BackendSupervisor {
           autoBackfill: true,
         });
         return res.candles;
+      },
+      fetchSwissEcnTicks: async (req) => {
+        const exness = this.feedManager?.getExnessAdapter();
+        if (!exness) return [];
+        return exness.fetchSwissEcnHistoricalTicks({
+          instrumentId: req.instrumentId,
+          symbol: req.symbol,
+          startTimeMs: req.startTimeMs,
+          endTimeMs: req.endTimeMs,
+          maxHours: req.maxHours,
+        });
+      },
+      onFootprintTickSizeResolved: (instrumentId, timeframe, tickSize) => {
+        this.feedManager?.setFootprintSeriesTickSize(instrumentId, timeframe, tickSize);
       },
     });
 
@@ -1833,6 +1948,16 @@ export class BackendSupervisor {
       v.length > 6 ? `${v.slice(0, 3)}****${v.slice(-3)}` : v ? '****' : '';
 
     const lastErr = typeof saved?.lastError === 'string' && saved.lastError.trim() ? saved.lastError.trim() : null;
+    const savedCooldownMs =
+      typeof saved?.totpCooldownUntilMs === 'number' && Number.isFinite(saved.totpCooldownUntilMs)
+        ? saved.totpCooldownUntilMs
+        : 0;
+    const adapterCooldown = this.feedManager?.getFyersAdapter()?.getTotpCooldownState(fyersId);
+    const effectiveCooldownUntilMs = Math.max(savedCooldownMs, adapterCooldown?.untilMs ?? 0);
+    const cooldownRemainingSec =
+      effectiveCooldownUntilMs > Date.now()
+        ? Math.max(1, Math.ceil((effectiveCooldownUntilMs - Date.now()) / 1000))
+        : 0;
     return {
       enabled: Boolean(saved?.enabled ?? (appId || accessToken)),
       configured: Boolean(appId && (creds?.secretKey || accessToken)),
@@ -1848,6 +1973,7 @@ export class BackendSupervisor {
       redirectUri: typeof saved?.redirectUri === 'string' ? saved.redirectUri : 'https://trade.fyers.in/api-login/redirect-uri/index.html',
       lastError: lastErr,
       hasAccessToken: Boolean(accessToken),
+      cooldownRemainingSec,
     };
   }
 
@@ -1942,6 +2068,10 @@ export class BackendSupervisor {
             : undefined;
       let tokenExpiresAt: string | null =
         typeof prevSaved.tokenExpiresAt === 'string' ? prevSaved.tokenExpiresAt : null;
+      let totpCooldownUntilMs: number | null =
+        typeof prevSaved.totpCooldownUntilMs === 'number' && prevSaved.totpCooldownUntilMs > Date.now()
+          ? prevSaved.totpCooldownUntilMs
+          : null;
 
       // Verify existing access token or generate a fresh v3 token automatically via TOTP
       const fyersAdapter = this.feedManager?.getFyersAdapter();
@@ -1957,8 +2087,12 @@ export class BackendSupervisor {
             accessToken: credentials.accessToken,
           });
           tokenValid = check.success;
-          if (tokenValid && userProvidedManualToken) {
-            tokenExpiresAt = computeNextFyersTokenExpiryIso();
+          if (tokenValid) {
+            totpCooldownUntilMs = null;
+            fyersAdapter.clearTotpCooldown();
+            if (userProvidedManualToken) {
+              tokenExpiresAt = computeNextFyersTokenExpiryIso();
+            }
           } else if (!tokenValid && !hasFullTotp) {
             lastError = check.message;
           }
@@ -1971,16 +2105,21 @@ export class BackendSupervisor {
             pin: credentials.pin,
             totpKey: credentials.totpKey,
             redirectUri: redirectUriVal,
+            source: 'manual',
           });
           if (totpRes.success && totpRes.accessToken) {
             credentials.accessToken = totpRes.accessToken;
             tokenExpiresAt = computeNextFyersTokenExpiryIso();
+            totpCooldownUntilMs = null;
             if (safeStorage.isEncryptionAvailable()) {
               this.saveFyersSecureCredentials(credentials);
             }
             lastError = null;
           } else {
             lastError = totpRes.message;
+            if (totpRes.rateLimitedUntilMs) {
+              totpCooldownUntilMs = totpRes.rateLimitedUntilMs;
+            }
           }
         }
       }
@@ -1995,6 +2134,7 @@ export class BackendSupervisor {
             fyersId: fyersIdVal,
             ...(redirectUriVal ? { redirectUri: redirectUriVal } : {}),
             tokenExpiresAt,
+            totpCooldownUntilMs,
             lastError,
             enabled: true,
           },
@@ -2055,8 +2195,22 @@ export class BackendSupervisor {
           pin,
           totpKey,
           redirectUri: redirectUri || undefined,
+          source: 'manual',
         });
         if (!totpRes.success || !totpRes.accessToken) {
+          if (totpRes.rateLimitedUntilMs && this.storage?.isStarted()) {
+            this.storage.appStore.saveSetting(
+              'provider_fyers_config',
+              {
+                ...(saved || {}),
+                appId,
+                fyersId,
+                totpCooldownUntilMs: totpRes.rateLimitedUntilMs,
+                lastError: totpRes.message,
+              },
+              'providers',
+            );
+          }
           return {
             success: false,
             authenticated: false,
@@ -2084,6 +2238,7 @@ export class BackendSupervisor {
               fyersId,
               ...(redirectUri ? { redirectUri } : {}),
               tokenExpiresAt: computeNextFyersTokenExpiryIso(),
+              totpCooldownUntilMs: null,
               lastError: null,
               enabled: true,
             },
@@ -2094,7 +2249,30 @@ export class BackendSupervisor {
 
       if (appId && accessToken) {
         const verified = await fyersAdapter.verifyCredentials({ appId, accessToken });
-        if (verified.success || !fyersId || !secretKey || !pin || !totpKey) {
+        if (verified.success) {
+          fyersAdapter.clearTotpCooldown();
+          if (this.storage?.isStarted()) {
+            this.storage.appStore.saveSetting(
+              'provider_fyers_config',
+              {
+                ...(saved || {}),
+                appId,
+                ...(fyersId ? { fyersId } : {}),
+                ...(redirectUri ? { redirectUri } : {}),
+                tokenExpiresAt: computeNextFyersTokenExpiryIso(),
+                totpCooldownUntilMs: null,
+                lastError: null,
+                enabled: true,
+              },
+              'providers',
+            );
+          }
+          return {
+            ...verified,
+            mode: 'fyers_rest_v3',
+          };
+        }
+        if (!fyersId || !secretKey || !pin || !totpKey) {
           return {
             ...verified,
             mode: 'fyers_rest_v3',
@@ -2108,6 +2286,7 @@ export class BackendSupervisor {
           pin,
           totpKey,
           redirectUri: redirectUri || undefined,
+          source: 'manual',
         });
         if (refreshed.success && refreshed.accessToken) {
           accessToken = refreshed.accessToken;
@@ -2123,6 +2302,7 @@ export class BackendSupervisor {
                 fyersId,
                 ...(redirectUri ? { redirectUri } : {}),
                 tokenExpiresAt: computeNextFyersTokenExpiryIso(),
+                totpCooldownUntilMs: null,
                 lastError: null,
                 enabled: true,
               },
@@ -2131,6 +2311,19 @@ export class BackendSupervisor {
           }
           const reVerified = await fyersAdapter.verifyCredentials({ appId, accessToken });
           return { ...reVerified, mode: 'fyers_rest_v3' };
+        }
+        if (refreshed.rateLimitedUntilMs && this.storage?.isStarted()) {
+          this.storage.appStore.saveSetting(
+            'provider_fyers_config',
+            {
+              ...(saved || {}),
+              appId,
+              fyersId,
+              totpCooldownUntilMs: refreshed.rateLimitedUntilMs,
+              lastError: refreshed.message,
+            },
+            'providers',
+          );
         }
         return {
           success: false,
@@ -2188,10 +2381,348 @@ export class BackendSupervisor {
     );
   }
 
+  private async exchangeFyersAuthCode(params: {
+    authCode: string;
+    appId: string;
+    secretKey: string;
+    fyersId: string;
+    pin: string;
+    totpKey: string;
+    redirectUri: string;
+    saved: Record<string, unknown> | null;
+  }): Promise<Record<string, unknown>> {
+    const { authCode, appId, secretKey, fyersId, pin, totpKey, redirectUri, saved } = params;
+    try {
+      const appIdHash = crypto
+        .createHash('sha256')
+        .update(`${appId}:${secretKey}`, 'utf8')
+        .digest('hex');
+      const resp = await fetch('https://api-t1.fyers.in/api/v3/validate-authcode', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(12_000),
+        body: JSON.stringify({
+          grant_type: 'authorization_code',
+          appIdHash,
+          code: authCode,
+        }),
+      });
+      const json = (await resp.json().catch(() => ({}))) as {
+        s?: string;
+        access_token?: string;
+        message?: string;
+      };
+      const accessToken = typeof json.access_token === 'string' ? json.access_token.trim() : '';
+      if (!resp.ok || !accessToken) {
+        const msg =
+          json.message ||
+          `FYERS token exchange failed (HTTP ${resp.status}). Verify App Secret Key & make sure auth_code is fresh (codes expire in ~2 min).`;
+        return {
+          success: false,
+          authenticated: false,
+          mode: 'fyers_browser_oauth_v3',
+          message: msg,
+          error: msg,
+        };
+      }
+
+      if (safeStorage.isEncryptionAvailable()) {
+        this.saveFyersSecureCredentials({
+          secretKey,
+          pin,
+          totpKey,
+          accessToken,
+        });
+      }
+      const fyersAdapter = this.feedManager?.getFyersAdapter();
+      fyersAdapter?.clearTotpCooldown();
+      this.pendingFyersOAuthState = null;
+
+      const tokenExpiresAt = computeNextFyersTokenExpiryIso();
+      if (this.storage?.isStarted()) {
+        this.storage.appStore.saveSetting(
+          'provider_fyers_config',
+          {
+            ...(saved || {}),
+            appId,
+            ...(fyersId ? { fyersId } : {}),
+            redirectUri,
+            tokenExpiresAt,
+            totpCooldownUntilMs: null,
+            lastError: null,
+            enabled: true,
+          },
+          'providers',
+        );
+      }
+
+      if (fyersAdapter) {
+        const verified = await fyersAdapter.verifyCredentials({ appId, accessToken });
+        logDesktopEvent('fyers_browser_oauth_connected', verified.message, 'INFO');
+        return {
+          ...verified,
+          tokenExpiresAt,
+          mode: 'fyers_browser_oauth_v3',
+        };
+      }
+
+      return {
+        success: true,
+        authenticated: true,
+        tokenExpiresAt,
+        mode: 'fyers_browser_oauth_v3',
+        message: 'FYERS API v3 connected via official Browser Login.',
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        success: false,
+        authenticated: false,
+        mode: 'fyers_browser_oauth_v3',
+        message: `FYERS token exchange failed: ${msg}`,
+        error: msg,
+      };
+    }
+  }
+
+  public async startFyersBrowserLogin(payload?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const creds = this.readFyersSecureCredentials();
+    const saved = this.storage?.isStarted()
+      ? (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null)
+      : null;
+    const pickStr = (payloadKeys: string[], fallback?: string | null): string => {
+      for (const k of payloadKeys) {
+        const v = payload?.[k];
+        if (typeof v === 'string' && v.trim() && !v.trim().startsWith('*')) return v.trim();
+      }
+      return (fallback ?? '').trim();
+    };
+    const appId = normalizeFyersAppId(
+      pickStr(['appId', 'app_id'], typeof saved?.appId === 'string' ? saved.appId : ''),
+    );
+    const fyersId = pickStr(['fyersId', 'fyers_id'], typeof saved?.fyersId === 'string' ? saved.fyersId : '').toUpperCase();
+    const secretKey = pickStr(['secretKey', 'secret_key'], creds?.secretKey);
+    const pin = pickStr(['pin'], creds?.pin);
+    const totpKey = pickStr(['totpKey', 'totp_key'], creds?.totpKey);
+    const redirectUri =
+      pickStr(['redirectUri', 'redirect_uri'], typeof saved?.redirectUri === 'string' ? saved.redirectUri : '') ||
+      'https://trade.fyers.in/api-login/redirect-uri/index.html';
+
+    if (!appId || !secretKey) {
+      return {
+        success: false,
+        authenticated: false,
+        message: 'App ID and App Secret Key are required for FYERS Browser Login.',
+        error: 'MISSING_APP_CREDENTIALS',
+      };
+    }
+
+    // RFC 8252 Native App OAuth: always use the user's real external browser (Chrome/Edge)
+    // so Cloudflare Turnstile & FYERS SSO run natively without embedded WebView blocks.
+    let isLoopbackRedirect = false;
+    try {
+      const parsedRedirect = new URL(redirectUri);
+      isLoopbackRedirect =
+        parsedRedirect.protocol === 'http:' &&
+        (parsedRedirect.hostname === '127.0.0.1' || parsedRedirect.hostname === 'localhost');
+    } catch {
+      isLoopbackRedirect = false;
+    }
+
+    if (isLoopbackRedirect) {
+      try {
+        const callbackPayload = await runBrowserOAuthFlow({
+          broker: 'FYERS',
+          preferredRedirectUri: redirectUri,
+          buildAuthUrl: (resolvedRedirect, state) => {
+            const u = new URL('https://api-t1.fyers.in/api/v3/generate-authcode');
+            u.searchParams.set('client_id', appId);
+            u.searchParams.set('redirect_uri', resolvedRedirect);
+            u.searchParams.set('response_type', 'code');
+            u.searchParams.set('state', state);
+            return u.toString();
+          },
+        });
+        if (callbackPayload.error) {
+          return {
+            success: false,
+            authenticated: false,
+            mode: 'fyers_browser_oauth_v3',
+            message: `FYERS Browser Login failed: ${callbackPayload.error}`,
+            error: callbackPayload.error,
+          };
+        }
+        if (!callbackPayload.authCode) {
+          return {
+            success: false,
+            authenticated: false,
+            mode: 'fyers_browser_oauth_v3',
+            message: 'FYERS callback did not include an auth_code.',
+            error: 'MISSING_AUTH_CODE',
+          };
+        }
+        return await this.exchangeFyersAuthCode({
+          authCode: callbackPayload.authCode,
+          appId,
+          secretKey,
+          fyersId,
+          pin,
+          totpKey,
+          redirectUri,
+          saved,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          success: false,
+          authenticated: false,
+          mode: 'fyers_browser_oauth_v3',
+          message: msg,
+          error: msg,
+        };
+      }
+    }
+
+    // External Redirect URI (e.g. https://trade.fyers.in/api-login/redirect-uri/index.html):
+    // Open official FYERS login page in Chrome/Edge and let the user paste the redirected URL or auth_code.
+    const stateNonce = crypto.randomBytes(16).toString('hex');
+    this.pendingFyersOAuthState = stateNonce;
+    const authUrl = new URL('https://api-t1.fyers.in/api/v3/generate-authcode');
+    authUrl.searchParams.set('client_id', appId);
+    authUrl.searchParams.set('redirect_uri', redirectUri);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('state', stateNonce);
+
+    try {
+      await shell.openExternal(authUrl.toString(), { activate: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        success: false,
+        authenticated: false,
+        mode: 'fyers_browser_oauth_v3',
+        message: `Could not open system browser: ${msg}`,
+        error: msg,
+      };
+    }
+
+    return {
+      success: true,
+      authenticated: false,
+      pendingAuthCode: true,
+      authUrl: authUrl.toString(),
+      mode: 'fyers_browser_oauth_v3',
+      message:
+        'Official FYERS login aapke system browser (Chrome/Edge) me open ho gaya hai. Login complete hone ke baad browser address bar ka Redirect URL (ya auth_code) copy karke niche paste karein.',
+    };
+  }
+
+  public async completeFyersAuthCode(payload?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const creds = this.readFyersSecureCredentials();
+    const saved = this.storage?.isStarted()
+      ? (this.storage.appStore.getSetting('provider_fyers_config').value as Record<string, unknown> | null)
+      : null;
+    const pickStr = (payloadKeys: string[], fallback?: string | null): string => {
+      for (const k of payloadKeys) {
+        const v = payload?.[k];
+        if (typeof v === 'string' && v.trim() && !v.trim().startsWith('*')) return v.trim();
+      }
+      return (fallback ?? '').trim();
+    };
+    const rawInput = pickStr(['authCodeOrUrl', 'authCode', 'auth_code', 'redirectUrl', 'url']);
+    const appId = normalizeFyersAppId(
+      pickStr(['appId', 'app_id'], typeof saved?.appId === 'string' ? saved.appId : ''),
+    );
+    const fyersId = pickStr(['fyersId', 'fyers_id'], typeof saved?.fyersId === 'string' ? saved.fyersId : '').toUpperCase();
+    const secretKey = pickStr(['secretKey', 'secret_key'], creds?.secretKey);
+    const pin = pickStr(['pin'], creds?.pin);
+    const totpKey = pickStr(['totpKey', 'totp_key'], creds?.totpKey);
+    const redirectUri =
+      pickStr(['redirectUri', 'redirect_uri'], typeof saved?.redirectUri === 'string' ? saved.redirectUri : '') ||
+      'https://trade.fyers.in/api-login/redirect-uri/index.html';
+
+    if (!appId || !secretKey) {
+      return {
+        success: false,
+        authenticated: false,
+        message: 'App ID and App Secret Key are required to complete FYERS login.',
+        error: 'MISSING_APP_CREDENTIALS',
+      };
+    }
+    if (!rawInput) {
+      return {
+        success: false,
+        authenticated: false,
+        message: 'Browser Redirect URL ya auth_code paste karein.',
+        error: 'MISSING_AUTH_CODE',
+      };
+    }
+
+    if (rawInput.includes('/generate-authcode') && !rawInput.includes('auth_code=')) {
+      return {
+        success: false,
+        authenticated: false,
+        message:
+          'Yeh FYERS Login URL hai (auth_code nahi). Is URL ko pehle browser (ya Mobile Hotspot/4G) me open karke login karein — login ke baad redirect hone par address bar me jo naya URL aayega (jisme auth_code=... hoga) woh yahan paste karein.',
+        error: 'LOGIN_URL_PASTED_INSTEAD_OF_REDIRECT',
+      };
+    }
+
+    let authCode = rawInput.trim();
+    if (authCode.includes('://') || authCode.includes('auth_code=')) {
+      try {
+        const candidateUrl = authCode.includes('://') ? authCode : `https://redirect.local/?${authCode.replace(/^\?/, '')}`;
+        const parsed = new URL(candidateUrl);
+        const extracted = parsed.searchParams.get('auth_code')?.trim();
+        const returnedState = parsed.searchParams.get('state')?.trim();
+        if (this.pendingFyersOAuthState && returnedState && returnedState !== this.pendingFyersOAuthState) {
+          return {
+            success: false,
+            authenticated: false,
+            message: 'OAuth state mismatch — please click "Login via FYERS Browser" again and paste the fresh redirect URL.',
+            error: 'OAUTH_STATE_MISMATCH',
+          };
+        }
+        if (extracted) {
+          authCode = extracted;
+        }
+      } catch {
+        const match = rawInput.match(/[?&]auth_code=([^&#\s]+)/i);
+        if (match?.[1]) {
+          authCode = decodeURIComponent(match[1]);
+        }
+      }
+    }
+
+    if (!authCode || authCode.length < 16 || authCode.startsWith('http')) {
+      return {
+        success: false,
+        authenticated: false,
+        message: 'Valid auth_code nahi mila. Login complete hone ke baad browser address bar se pura Redirect URL (jisme auth_code=... ho) copy karke paste karein.',
+        error: 'INVALID_AUTH_CODE',
+      };
+    }
+
+    return await this.exchangeFyersAuthCode({
+      authCode,
+      appId,
+      secretKey,
+      fyersId,
+      pin,
+      totpKey,
+      redirectUri,
+      saved,
+    });
+  }
+
   public async disconnectFyers(): Promise<Record<string, unknown>> {
     if (!this.port) {
       const deleted = this.clearFyersSecureCredentials();
       if (!deleted.success) throw new Error(`Encrypted credentials could not be removed: ${deleted.error}`);
+      this.feedManager?.getFyersAdapter()?.clearTotpCooldown();
       this.feedManager?.getFyersAdapter()?.clearRuntimeCaches();
       this.optionChainService?.clearCache();
       if (this.storage?.isStarted()) {
@@ -2250,6 +2781,7 @@ export class BackendSupervisor {
       resolved: boolean;
       notes: string | null;
     }>;
+    hasMoreBefore?: boolean;
     coverage?: Record<string, unknown>;
     error?: string;
   }> {
@@ -2281,6 +2813,7 @@ export class BackendSupervisor {
             ingestedAt: new Date(c.updatedAtMs).toISOString(),
           })),
           gaps: [],
+          hasMoreBefore: res.hasMoreBefore,
           ...(res.error ? { error: res.error } : {}),
         };
       }
@@ -2380,7 +2913,8 @@ export class BackendSupervisor {
         resolved: boolean;
         notes: string | null;
       }>;
-      coverage?: Record<string, unknown>;
+      hasMoreBefore?: boolean;
+    coverage?: Record<string, unknown>;
     }>(`/api/v1/candles?${query.toString()}`);
     if (
       (params.instrumentId?.startsWith('FYERS:') || resp?.provider === 'FYERS') &&
@@ -2606,6 +3140,92 @@ export class BackendSupervisor {
     return this.authenticatedGet(`/api/v1/volume-profile?${query.toString()}`);
   }
 
+  public getLiveBatcherStats(): Record<string, unknown> | null {
+    return this.liveBatcher ? this.liveBatcher.stats() : null;
+  }
+
+  public async compactAndArchiveStorage(options?: { pruneOlderThanDays?: number }): Promise<{
+    exportedFiles: number;
+    prunedRows: number;
+    evictedQuotaFiles?: number;
+    totalBytesAfter: number;
+  }> {
+    if (!this.storage?.isStarted()) {
+      return { exportedFiles: 0, prunedRows: 0, evictedQuotaFiles: 0, totalBytesAfter: 0 };
+    }
+    return this.storage.compactAndArchiveStorage(options);
+  }
+
+  public async getStorageInventory(limit = 200) {
+    if (!this.storage?.isStarted()) return null;
+    return this.storage.getStorageInventoryReport(limit);
+  }
+
+  public async setStorageQuotaGb(quotaGb: number) {
+    if (!this.storage?.isStarted()) {
+      const fixedBytes = 30 * 1024 * 1024 * 1024;
+      return {
+        quotaGb: 30,
+        quotaBytes: fixedBytes,
+        enforcement: {
+          enforced: false,
+          quotaBytes: fixedBytes,
+          evictedFiles: 0,
+          bytesFreed: 0,
+          totalBytesBefore: 0,
+          totalBytesAfter: 0,
+        },
+      };
+    }
+    return this.storage.setStorageQuotaGb(quotaGb);
+  }
+
+  public async purgeInstrumentCache(instrumentId: string) {
+    if (!this.storage?.isStarted()) {
+      return {
+        instrumentId: instrumentId.trim().toUpperCase(),
+        deletedCandleRows: 0,
+        deletedTickRows: 0,
+        deletedLargeOrderRows: 0,
+        deletedFootprintRows: 0,
+        deletedParquetFiles: 0,
+        bytesFreed: 0,
+      };
+    }
+    const res = await this.storage.purgeInstrumentCache(instrumentId);
+    this.orderflowEngine?.clearPersistedClusterKeys(res.instrumentId);
+    return res;
+  }
+
+  public createVerifiedWorkspaceBackup() {
+    if (!this.storage?.isStarted()) {
+      return {
+        success: false,
+        backupPath: null,
+        sizeBytes: 0,
+        backupCount: 0,
+        createdAtMs: Date.now(),
+        error: 'Storage engine not started',
+      };
+    }
+    return this.storage.createVerifiedWorkspaceBackup(5);
+  }
+
+  public async clearFootprintClusters(instrumentId?: string): Promise<{ deletedRows: number }> {
+    if (!this.storage?.isStarted()) {
+      return { deletedRows: 0 };
+    }
+    const deletedRows = await this.storage.clearFootprintClusters(instrumentId);
+    this.orderflowEngine?.clearPersistedClusterKeys(instrumentId);
+    return { deletedRows };
+  }
+
+  public async forceReconnectFeeds(): Promise<{ polledCount: number }> {
+    if (!this.feedManager) return { polledCount: 0 };
+    const polledCount = await this.feedManager.handleNetworkResume('manual_ws_reconnect');
+    return { polledCount };
+  }
+
   public async getDiagnostics(): Promise<Record<string, unknown>> {
     if (!this.port) {
       if (this.storage?.isStarted()) {
@@ -2734,9 +3354,34 @@ export class BackendSupervisor {
   ): Promise<{ ok: boolean; polledLeases: number }> {
     if (this.feedManager && this.storage?.isStarted()) {
       const polledLeases = await this.feedManager.handleNetworkResume(reason);
+      this.forexBootstrapSync?.triggerDeltaCatchUp();
       return { ok: true, polledLeases };
     }
     return { ok: false, polledLeases: 0 };
+  }
+
+  /**
+   * Soft memory-pressure mitigation triggered by RuntimeHealthWatchdog before OOM:
+   * flushes pending buffers, runs passive WAL checkpoints, and trims hot caches cleanly.
+   */
+  public async handleMemoryPressure(): Promise<void> {
+    if (!this.storage?.isStarted()) return;
+    try {
+      await this.storage.flushWriteBuffer();
+    } catch {
+      // Non-fatal
+    }
+    try {
+      this.storage.appStore.checkpointPassive();
+      await this.storage.marketStore.checkpoint();
+    } catch {
+      // Non-fatal
+    }
+    try {
+      this.storage.resetHotCache();
+    } catch {
+      // Non-fatal
+    }
   }
 
   public async getOrderBook(params: {
@@ -3974,9 +4619,28 @@ export class BackendSupervisor {
     return this.stopPromise;
   }
 
+  public getForexSyncStatus(): ForexBootstrapSyncStatus | null {
+    return this.forexBootstrapSync ? this.forexBootstrapSync.getStatus() : null;
+  }
+
+  public pauseForexSync(): ForexBootstrapSyncStatus | null {
+    return this.forexBootstrapSync ? this.forexBootstrapSync.pause() : null;
+  }
+
+  public resumeForexSync(): ForexBootstrapSyncStatus | null {
+    return this.forexBootstrapSync ? this.forexBootstrapSync.resume() : null;
+  }
+
+  public prioritizeForexSync(symbol: string): ForexBootstrapSyncStatus | null {
+    if (!this.forexBootstrapSync) return null;
+    this.forexBootstrapSync.prioritizeSymbol(symbol);
+    return this.forexBootstrapSync.getStatus();
+  }
+
   private async performStop(): Promise<void> {
     this.isShuttingDown = true;
     this.stopMainHealthMonitor();
+    this.forexBootstrapSync?.stop();
     this.exnessSyncState = 'IDLE';
     this.exnessSyncPromise = null;
     this.exnessSyncRetryCount = 0;

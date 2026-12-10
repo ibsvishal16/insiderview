@@ -1,6 +1,6 @@
 {
   "name": "insiderview-desktop",
-  "version": "0.2.0-beta.3",
+  "version": "0.2.0-beta.4",
   "private": true,
   "description": "Insiderview Desktop — Professional Windows Charting & Market Analysis Platform",
   "author": "Insiderview Technologies <contact@insiderview.com>",
@@ -17,14 +17,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.node.json --noEmit",
     "test:frontend": "vitest run",
     "test:dpapi": "npm.cmd run build:electron && powershell -Command \"$env:ELECTRON_RUN_AS_NODE = $null; .\\node_modules\\.bin\\electron.cmd . --dpapi-test\"",
-    "test": "npm.cmd run test:frontend",
-    "predev": "node scripts/patch-lightweight-charts.cjs",
-    "prebuild": "node scripts/patch-lightweight-charts.cjs",
-    "postinstall": "node scripts/patch-lightweight-charts.cjs"
+    "test": "npm.cmd run test:frontend"
   },
   "dependencies": {
     "@duckdb/node-api": "2.0.1-r.1",
-    "lightweight-charts": "^5.0.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

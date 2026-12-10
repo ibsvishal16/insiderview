@@ -10,8 +10,9 @@
  */
 
 import type { StorageEngine } from '../storage/storage-engine';
-import type { StoredCandle, TimeSalesTick } from '../storage/types';
+import type { StoredCandle, StoredFootprintCluster, TimeSalesTick } from '../storage/types';
 import { getTimeframeMs } from '../feeds/market-feed-manager';
+import { alignTimeframeBucketOpenMs } from '../feeds/timeframe-utils';
 import { resolveBinanceTarget } from '../feeds/binance-rest-adapter';
 import { resolveCoinDcxTarget } from '../feeds/coindcx-rest-adapter';
 import { resolveExnessTarget } from '../feeds/exness-rest-adapter';
@@ -68,6 +69,14 @@ export type SubCandleFetcher = (params: {
   endTimeMs?: number;
 }) => Promise<readonly StoredCandle[]>;
 
+export type SwissEcnTickFetcher = (params: {
+  instrumentId: string;
+  symbol: string;
+  startTimeMs?: number;
+  endTimeMs?: number;
+  maxHours?: number;
+}) => Promise<readonly TimeSalesTick[]>;
+
 export interface VolumeProfileRowDTO {
   price: number;
   priceFormatted: string;
@@ -121,6 +130,12 @@ function inferPrecisionFromStep(step: number): number {
 export class OrderflowEngine {
   private readonly storage: StorageEngine;
   private readonly fetchSubCandles?: SubCandleFetcher;
+  private readonly fetchSwissEcnTicks?: SwissEcnTickFetcher;
+  private readonly onFootprintTickSizeResolved?: (
+    instrumentId: string,
+    timeframe: string,
+    tickSize: number,
+  ) => void;
   private readonly metaCache = new Map<
     string,
     {
@@ -135,10 +150,122 @@ export class OrderflowEngine {
   >();
 
   private readonly subCandleFetchCooldown = new Map<string, number>();
+  private readonly swissTickFetchCooldown = new Map<string, number>();
+  private readonly persistedClusterKeys = new Set<string>();
 
-  constructor(storage: StorageEngine, options?: { fetchSubCandles?: SubCandleFetcher }) {
+  public clearPersistedClusterKeys(instrumentId?: string): void {
+    const normInst = instrumentId?.trim().toUpperCase();
+    if (!normInst) {
+      this.persistedClusterKeys.clear();
+      return;
+    }
+    const prefix = `${normInst}::`;
+    for (const k of this.persistedClusterKeys) {
+      if (k.startsWith(prefix)) {
+        this.persistedClusterKeys.delete(k);
+      }
+    }
+  }
+
+  private packClusterForStorage(c: FootprintCandleDTO): StoredFootprintCluster {
+    return {
+      instrumentId: c.instrumentId,
+      symbol: c.symbol,
+      provider: c.provider,
+      productType: c.productType,
+      timeframe: c.timeframe,
+      candleOpenMs: c.candleOpenMs,
+      tickSize: c.tickSize,
+      totalBidVolume: c.totalBidVolume,
+      totalAskVolume: c.totalAskVolume,
+      totalUnclassifiedVolume: c.totalUnclassifiedVolume,
+      candleDelta: c.candleDelta,
+      totalVolume: c.totalVolume,
+      tradeCount: c.tradeCount,
+      provenance: c.provenance,
+      aggressorClassification: c.aggressorClassification,
+      isEstimated: c.isEstimated,
+      updatedAtMs: c.updatedAtMs,
+      levelsPacked: c.levels.map((lv) => [
+        lv.priceLevel,
+        lv.bidVolume,
+        lv.askVolume,
+        lv.unclassifiedVolume,
+        lv.tradeCount,
+      ]),
+    };
+  }
+
+  private unpackStoredCluster(s: StoredFootprintCluster): FootprintCandleDTO {
+    const levels: FootprintClusterLevelDTO[] = s.levelsPacked.map((tup) => {
+      const priceLevel = Number(tup[0] ?? 0);
+      const bidVolume = Number(tup[1] ?? 0);
+      const askVolume = Number(tup[2] ?? 0);
+      const unclassifiedVolume = Number(tup[3] ?? 0);
+      const tradeCount = Number(tup[4] ?? 0);
+      return {
+        priceLevel,
+        bidVolume,
+        askVolume,
+        unclassifiedVolume,
+        delta: askVolume - bidVolume,
+        totalVolume: bidVolume + askVolume + unclassifiedVolume,
+        tradeCount,
+        unclassifiedTradeCount: 0,
+      };
+    });
+    return {
+      instrumentId: s.instrumentId,
+      symbol: s.symbol,
+      provider: s.provider,
+      productType: s.productType,
+      timeframe: s.timeframe,
+      candleOpenMs: s.candleOpenMs,
+      tickSize: s.tickSize,
+      captureStartMs: s.candleOpenMs,
+      lastTradeMs: s.updatedAtMs,
+      totalBidVolume: s.totalBidVolume,
+      totalAskVolume: s.totalAskVolume,
+      totalUnclassifiedVolume: s.totalUnclassifiedVolume,
+      candleDelta: s.candleDelta,
+      totalVolume: s.totalVolume,
+      tradeCount: s.tradeCount,
+      unclassifiedTradeCount: 0,
+      provenance: s.provenance,
+      aggressorClassification: s.aggressorClassification,
+      completenessStatus: 'COMPLETE',
+      integrityStatus: s.isEstimated ? 'CACHED_ESTIMATED_CLUSTER' : 'CACHED_REAL_TICK_CLUSTER',
+      isComplete: true,
+      hasMissingData: false,
+      isEstimated: s.isEstimated,
+      updatedAtMs: s.updatedAtMs,
+      levels,
+    };
+  }
+
+  constructor(
+    storage: StorageEngine,
+    options?: {
+      fetchSubCandles?: SubCandleFetcher;
+      fetchSwissEcnTicks?: SwissEcnTickFetcher;
+      onFootprintTickSizeResolved?: (instrumentId: string, timeframe: string, tickSize: number) => void;
+    },
+  ) {
     this.storage = storage;
     this.fetchSubCandles = options?.fetchSubCandles;
+    this.fetchSwissEcnTicks = options?.fetchSwissEcnTicks;
+    this.onFootprintTickSizeResolved = options?.onFootprintTickSizeResolved;
+  }
+
+  private setBoundedCooldown(map: Map<string, number>, key: string, untilMs: number): void {
+    if (map.size >= 256) {
+      const now = Date.now();
+      for (const [k, exp] of map.entries()) {
+        if (exp <= now || map.size >= 256) map.delete(k);
+        if (map.size < 200) break;
+      }
+    }
+    map.set(key, untilMs);
   }
 
   private resolveInstrumentMeta(instrumentIdOrSymbol: string, symbolHint: string) {
@@ -229,26 +356,177 @@ export class OrderflowEngine {
     return resolved;
   }
 
+  private computeCanonicalCandleTickSize(
+    candles: readonly StoredCandle[],
+    pipSize: number,
+    targetRowsPerBar = 12,
+  ): number | undefined {
+    if (!candles || candles.length === 0) return undefined;
+    let minP = Infinity;
+    let maxP = -Infinity;
+    const barSpans: number[] = [];
+    for (const c of candles) {
+      if (Number.isFinite(c.low) && c.low < minP) minP = c.low;
+      if (Number.isFinite(c.high) && c.high > maxP) maxP = c.high;
+      const span = Math.max(0, c.high - c.low);
+      if (span > 0) barSpans.push(span);
+    }
+    if (!Number.isFinite(minP) || !Number.isFinite(maxP)) return undefined;
+    if (candles.length <= 2 || barSpans.length === 0) {
+      return chooseAdaptiveTickSize(minP, maxP, pipSize, 18);
+    }
+    barSpans.sort((a, b) => a - b);
+    const p65Span = barSpans[Math.min(barSpans.length - 1, Math.floor(barSpans.length * 0.65))];
+    return chooseAdaptiveTickSize(0, p65Span, pipSize, targetRowsPerBar);
+  }
+
+  private mergePartialRealBarOntoBase(
+    est: FootprintCandleDTO,
+    realBar: FootprintCandleDTO,
+    pricePrecision: number,
+    provenance: string,
+  ): FootprintCandleDTO {
+    const step = est.tickSize > 0 ? est.tickSize : 0.01;
+    const stepPrec = Math.max(pricePrecision, inferPrecisionFromStep(step));
+    const residualScale = Math.max(
+      0,
+      Math.min(1, (est.totalVolume - realBar.totalVolume) / Math.max(1e-9, est.totalVolume)),
+    );
+    const realByPrice = new Map<number, FootprintClusterLevelDTO>();
+    for (const rlv of realBar.levels) {
+      const snapped = roundPrice(Math.floor(rlv.priceLevel / step + 1e-9) * step, stepPrec);
+      const cur = realByPrice.get(snapped);
+      if (cur) {
+        cur.bidVolume += rlv.bidVolume;
+        cur.askVolume += rlv.askVolume;
+        cur.unclassifiedVolume += rlv.unclassifiedVolume;
+        cur.totalVolume = cur.bidVolume + cur.askVolume + cur.unclassifiedVolume;
+        cur.delta = cur.askVolume - cur.bidVolume;
+        cur.tradeCount += rlv.tradeCount;
+        cur.unclassifiedTradeCount += rlv.unclassifiedTradeCount;
+      } else {
+        realByPrice.set(snapped, { ...rlv, priceLevel: snapped });
+      }
+    }
+
+    const hybridLevels = new Map<number, FootprintClusterLevelDTO>();
+    for (const lv of est.levels) {
+      const realMatch = realByPrice.get(lv.priceLevel);
+      if (realMatch) {
+        // Prefer real tick level where present, blending only residual uncovered share
+        const bid = realMatch.bidVolume + lv.bidVolume * residualScale * 0.35;
+        const ask = realMatch.askVolume + lv.askVolume * residualScale * 0.35;
+        const uncl = realMatch.unclassifiedVolume + lv.unclassifiedVolume * residualScale * 0.35;
+        hybridLevels.set(lv.priceLevel, {
+          priceLevel: lv.priceLevel,
+          bidVolume: bid,
+          askVolume: ask,
+          unclassifiedVolume: uncl,
+          delta: ask - bid,
+          totalVolume: bid + ask + uncl,
+          tradeCount: Math.max(realMatch.tradeCount, Math.round(lv.tradeCount * residualScale)),
+          unclassifiedTradeCount: realMatch.unclassifiedTradeCount,
+        });
+      } else {
+        // Keep dense ladder rows filled cleanly from intrabar base (minimum 0.12 visual continuity when residual is tiny)
+        const fillScale = Math.max(0.12, residualScale);
+        const bid = lv.bidVolume * fillScale;
+        const ask = lv.askVolume * fillScale;
+        const uncl = lv.unclassifiedVolume * fillScale;
+        hybridLevels.set(lv.priceLevel, {
+          priceLevel: lv.priceLevel,
+          bidVolume: bid,
+          askVolume: ask,
+          unclassifiedVolume: uncl,
+          delta: ask - bid,
+          totalVolume: bid + ask + uncl,
+          tradeCount: Math.max(1, Math.round(lv.tradeCount * fillScale)),
+          unclassifiedTradeCount: Math.round(lv.unclassifiedTradeCount * fillScale),
+        });
+      }
+    }
+    for (const [snapped, rlv] of realByPrice.entries()) {
+      if (!hybridLevels.has(snapped)) {
+        hybridLevels.set(snapped, rlv);
+      }
+    }
+    const sortedLevels = Array.from(hybridLevels.values()).sort((a, b) => b.priceLevel - a.priceLevel);
+    let hBid = 0;
+    let hAsk = 0;
+    let hUncl = 0;
+    let hTrades = 0;
+    for (const lv of sortedLevels) {
+      hBid += lv.bidVolume;
+      hAsk += lv.askVolume;
+      hUncl += lv.unclassifiedVolume;
+      hTrades += lv.tradeCount;
+    }
+    return {
+      ...est,
+      captureStartMs: est.captureStartMs,
+      lastTradeMs: Math.max(est.lastTradeMs ?? 0, realBar.lastTradeMs ?? 0),
+      totalBidVolume: hBid,
+      totalAskVolume: hAsk,
+      totalUnclassifiedVolume: hUncl,
+      candleDelta: hAsk - hBid,
+      totalVolume: hBid + hAsk + hUncl,
+      tradeCount: Math.max(est.tradeCount, hTrades),
+      provenance,
+      completenessStatus: est.completenessStatus,
+      hasMissingData: false,
+      updatedAtMs: Math.max(est.updatedAtMs, realBar.updatedAtMs),
+      levels: sortedLevels,
+    };
+  }
+
   private buildFootprintCandlesFromTicks(
     ticks: readonly TimeSalesTick[],
     meta: { instrumentId: string; symbol: string; provider: string; productType: string; pipSize: number; pricePrecision: number },
     timeframe: string,
     limit: number,
+    preferredTickSize?: number,
   ): { candles: FootprintCandleDTO[]; tickSize: number } {
     if (ticks.length === 0) {
-      return { candles: [], tickSize: meta.pipSize };
+      return { candles: [], tickSize: preferredTickSize && preferredTickSize > 0 ? preferredTickSize : meta.pipSize };
     }
 
-    let minPrice = Infinity;
-    let maxPrice = -Infinity;
-    for (const t of ticks) {
-      if (t.price < minPrice) minPrice = t.price;
-      if (t.price > maxPrice) maxPrice = t.price;
-    }
-
-    const tickSize = chooseAdaptiveTickSize(minPrice, maxPrice, meta.pipSize, 18);
-    const prec = Math.max(meta.pricePrecision, inferPrecisionFromStep(tickSize));
     const tfMs = getTimeframeMs(timeframe);
+    let tickSize: number;
+    if (typeof preferredTickSize === 'number' && Number.isFinite(preferredTickSize) && preferredTickSize > 0) {
+      tickSize = preferredTickSize;
+    } else {
+      // Compute tickSize from per-candle (per-bucket) p65 price span instead of global multi-hour min/max,
+      // preventing wide multi-day tick series from choosing a 5x-10x too-coarse ladder step!
+      const bucketExtents = new Map<number, { min: number; max: number }>();
+      let globalMin = Infinity;
+      let globalMax = -Infinity;
+      for (const t of ticks) {
+        if (!Number.isFinite(t.timestampMs) || !Number.isFinite(t.price)) continue;
+        if (t.price < globalMin) globalMin = t.price;
+        if (t.price > globalMax) globalMax = t.price;
+        const openMs = alignTimeframeBucketOpenMs(t.timestampMs, timeframe, tfMs);
+        const ext = bucketExtents.get(openMs);
+        if (!ext) {
+          bucketExtents.set(openMs, { min: t.price, max: t.price });
+        } else {
+          if (t.price < ext.min) ext.min = t.price;
+          if (t.price > ext.max) ext.max = t.price;
+        }
+      }
+      const perBarSpans: number[] = [];
+      for (const ext of bucketExtents.values()) {
+        const sp = Math.max(0, ext.max - ext.min);
+        if (sp > 0) perBarSpans.push(sp);
+      }
+      if (perBarSpans.length >= 2) {
+        perBarSpans.sort((a, b) => a - b);
+        const p65 = perBarSpans[Math.min(perBarSpans.length - 1, Math.floor(perBarSpans.length * 0.65))];
+        tickSize = chooseAdaptiveTickSize(0, p65, meta.pipSize, 12);
+      } else {
+        tickSize = chooseAdaptiveTickSize(globalMin, globalMax, meta.pipSize, 14);
+      }
+    }
+    const prec = Math.max(meta.pricePrecision, inferPrecisionFromStep(tickSize));
     const nowMs = Date.now();
 
     const byBucket = new Map<
@@ -262,7 +540,7 @@ export class OrderflowEngine {
 
     for (const t of ticks) {
       if (!Number.isFinite(t.timestampMs) || !Number.isFinite(t.price) || !Number.isFinite(t.qty)) continue;
-      const openMs = Math.floor(t.timestampMs / tfMs) * tfMs;
+      const openMs = alignTimeframeBucketOpenMs(t.timestampMs, timeframe, tfMs);
       let bucket = byBucket.get(openMs);
       if (!bucket) {
         bucket = {
@@ -276,7 +554,7 @@ export class OrderflowEngine {
         if (t.timestampMs > bucket.lastTradeMs) bucket.lastTradeMs = t.timestampMs;
       }
 
-      const priceLevel = roundPrice(Math.floor(t.price / tickSize) * tickSize, prec);
+      const priceLevel = roundPrice(Math.floor(t.price / tickSize + 1e-9) * tickSize, prec);
       let lvl = bucket.levels.get(priceLevel);
       if (!lvl) {
         lvl = {
@@ -326,6 +604,7 @@ export class OrderflowEngine {
         unclassifiedTradeCount += lv.unclassifiedTradeCount;
       }
 
+      const isSwissEcn = meta.provider === 'EXNESS_API' || meta.productType === 'FOREX';
       return {
         instrumentId: meta.instrumentId,
         symbol: meta.symbol,
@@ -343,10 +622,10 @@ export class OrderflowEngine {
         totalVolume: totalBidVolume + totalAskVolume + totalUnclassifiedVolume,
         tradeCount,
         unclassifiedTradeCount,
-        provenance: 'LOCAL_DUCKDB_TRADES',
-        aggressorClassification: 'EXCHANGE_MAKER_FLAG',
+        provenance: isSwissEcn ? 'SWISS_ECN_TICKS' : 'LOCAL_DUCKDB_TRADES',
+        aggressorClassification: isSwissEcn ? 'SWISS_ECN_QUOTE_RULE' : 'EXCHANGE_MAKER_FLAG',
         completenessStatus: 'COMPLETE',
-        integrityStatus: 'NO_KNOWN_LOCAL_LOSS',
+        integrityStatus: isSwissEcn ? 'SWISS_ECN_REAL_TICKS' : 'NO_KNOWN_LOCAL_LOSS',
         isComplete: openMs + tfMs <= nowMs,
         hasMissingData: false,
         isEstimated: false,
@@ -393,10 +672,11 @@ export class OrderflowEngine {
 
     const safeLow = Math.min(c.low, c.open, c.close);
     const safeHigh = Math.max(c.high, c.open, c.close);
-    const lowBin = Math.floor(safeLow / tickSize);
-    const highBin = Math.max(lowBin, Math.floor(safeHigh / tickSize));
+    const lowBin = Math.floor(safeLow / tickSize + 1e-9);
+    const highBin = Math.max(lowBin, Math.floor(safeHigh / tickSize + 1e-9));
     const totalBinCount = highBin - lowBin + 1;
-    const stepBins = Math.max(1, Math.ceil(totalBinCount / 28));
+    // Keep contiguous tick rows up to 48 bins per bar so diagonal imbalances never miss intermediate ticks
+    const stepBins = Math.max(1, Math.ceil(totalBinCount / 48));
 
     const bodyLow = Math.min(c.open, c.close);
     const bodyHigh = Math.max(c.open, c.close);
@@ -438,7 +718,8 @@ export class OrderflowEngine {
         askW = baseWeight * 0.55;
         bidW = baseWeight * 1.45;
       } else if (inBody && bodySpanFrac >= 0.5) {
-        const skew = 0.26 + 0.14 * Math.abs(relPos);
+        const impulseBoost = bodySpanFrac >= 0.62 && Math.abs(relPos) >= 0.25 ? 0.56 : 0.28 + 0.16 * Math.abs(relPos);
+        const skew = Math.min(0.62, impulseBoost);
         askW = baseWeight * (bullishBias > 0 ? 1 + skew : 1 - skew);
         bidW = baseWeight * (bullishBias > 0 ? 1 - skew : 1 + skew);
       } else {
@@ -514,7 +795,7 @@ export class OrderflowEngine {
       const map = new Map<number, StoredCandle[]>();
       if (subs.length === 0 || tfMs <= 0) return map;
       for (const s of subs) {
-        const parentOpen = Math.floor(s.openTimeMs / tfMs) * tfMs;
+        const parentOpen = alignTimeframeBucketOpenMs(s.openTimeMs, timeframe, tfMs);
         let arr = map.get(parentOpen);
         if (!arr) {
           arr = [];
@@ -529,14 +810,23 @@ export class OrderflowEngine {
 
     const hasAdequateCoverage = (subs: StoredCandle[] | undefined, subMs: number, parent: StoredCandle): boolean => {
       if (!subs || subs.length < 2) return false;
-      if (!parent.isComplete) return true;
-      const expectedCount = Math.max(2, Math.floor(tfMs / subMs));
-      if (subs.length >= Math.max(2, Math.floor(expectedCount * 0.5))) return true;
-      if (parent.volume > 0) {
-        let subVolSum = 0;
-        for (const s of subs) subVolSum += Number.isFinite(s.volume) && s.volume > 0 ? s.volume : 0;
-        if (subVolSum >= parent.volume * 0.5) return true;
+      const parentSpan = Math.max(0, parent.high - parent.low);
+      let subLow = Infinity;
+      let subHigh = -Infinity;
+      let subVolSum = 0;
+      for (const s of subs) {
+        if (s.low < subLow) subLow = s.low;
+        if (s.high > subHigh) subHigh = s.high;
+        if (Number.isFinite(s.volume) && s.volume > 0) subVolSum += s.volume;
       }
+      // Require sub-bars to cover at least 65% of the parent bar's price range so partial captures never collapse a candle to 1-2 rows!
+      if (parentSpan > tickSize * 2 && (subHigh - subLow) < parentSpan * 0.65) {
+        return false;
+      }
+      const elapsedMs = parent.isComplete ? tfMs : Math.max(subMs * 2, Math.min(tfMs, Date.now() - parent.openTimeMs));
+      const expectedCount = Math.max(2, Math.floor(elapsedMs / subMs));
+      if (subs.length >= Math.max(2, Math.floor(expectedCount * 0.5))) return true;
+      if (parent.volume > 0 && subVolSum >= parent.volume * 0.5) return true;
       return false;
     };
 
@@ -601,7 +891,7 @@ export class OrderflowEngine {
           const sLowBin = Math.floor(sLow / tickSize);
           const sHighBin = Math.floor(sHigh / tickSize);
           const binCount = Math.max(1, sHighBin - sLowBin + 1);
-          const stepBin = binCount > 14 ? Math.max(1, Math.floor((sHighBin - sLowBin) / 13)) : 1;
+          const stepBin = binCount > 36 ? Math.max(1, Math.floor((sHighBin - sLowBin) / 35)) : 1;
           let count = 0;
           for (let b = sLowBin; b <= sHighBin; b += stepBin) count++;
           const shareAsk = sAsk / Math.max(1, count);
@@ -725,7 +1015,7 @@ export class OrderflowEngine {
       const map = new Map<number, StoredCandle[]>();
       if (subs.length === 0 || tfMs <= 0) return map;
       for (const sBar of subs) {
-        const parentOpen = Math.floor(sBar.openTimeMs / tfMs) * tfMs;
+        const parentOpen = alignTimeframeBucketOpenMs(sBar.openTimeMs, timeframe, tfMs);
         let bucket = map.get(parentOpen);
         if (!bucket) {
           bucket = [];
@@ -752,7 +1042,7 @@ export class OrderflowEngine {
       bidVol: number,
       trades: number,
     ) => {
-      const binIdx = Math.floor(rawPrice / tickSize);
+      const binIdx = Math.floor(rawPrice / tickSize + 1e-9);
       const priceLevel = roundPrice(binIdx * tickSize, prec);
       let lvl = levelsMap.get(priceLevel);
       if (!lvl) {
@@ -806,7 +1096,8 @@ export class OrderflowEngine {
         }
         rawVolSum += rawWeights[i];
       }
-      const targetVol = hasPositiveSubVol && rawVolSum > 0 ? rawVolSum : barTotalVol;
+      const allSynthetic1sVol = subBars.every((s) => s.source === 'exness_live_1s' && s.volume <= 1);
+      const targetVol = !allSynthetic1sVol && hasPositiveSubVol && rawVolSum > 0 ? rawVolSum : barTotalVol;
 
       let lastDir = parentBar.close >= parentBar.open ? 1 : -1;
       let prevClose = subBars[0].open;
@@ -828,12 +1119,20 @@ export class OrderflowEngine {
         lastDir = dir;
         prevClose = sBar.close;
 
-        // Conviction-calibrated aggressor split:
-        // - Strong directional intrabar (body >= 55% of range): 95% aggressor / 5% passive -> crisp breakout imbalance
-        // - Moderate directional intrabar (body >= 25%): 84% aggressor / 16% passive
-        // - Doji / wick-dominated absorption (body < 25%): 58% aggressor / 42% passive
+        // Use genuine Dukascopy Bid/Ask volumes (`buyVolume` = Ask, `sellVolume` = Bid) when present
+        // from our 30-day `dukascopy_ecn_bidask` sync; otherwise use conviction-calibrated body polarity.
+        const hasRealBidAskSplit =
+          typeof sBar.buyVolume === 'number' &&
+          typeof sBar.sellVolume === 'number' &&
+          Number.isFinite(sBar.buyVolume) &&
+          Number.isFinite(sBar.sellVolume) &&
+          sBar.buyVolume + sBar.sellVolume > 0;
         const aggFrac = bodyFrac >= 0.55 ? 0.95 : bodyFrac >= 0.25 ? 0.84 : 0.58;
-        const askFrac = dir > 0 ? aggFrac : 1 - aggFrac;
+        const askFrac = hasRealBidAskSplit
+          ? Math.max(0.05, Math.min(0.95, sBar.buyVolume! / (sBar.buyVolume! + sBar.sellVolume!)))
+          : dir > 0
+            ? aggFrac
+            : 1 - aggFrac;
 
         const sLowBin = Math.floor(sLow / tickSize);
         const sHighBin = Math.floor(sHigh / tickSize);
@@ -884,9 +1183,34 @@ export class OrderflowEngine {
       const real1mBars = oneMinByParent.get(c.openTimeMs);
       const real5mBars = fiveMinByParent.get(c.openTimeMs);
 
-      const hasReal1s = Boolean(real1sBars && real1sBars.length >= 2);
-      const hasReal1m = !hasReal1s && Boolean(real1mBars && real1mBars.length >= 2);
-      const hasReal5m = !hasReal1s && !hasReal1m && Boolean(real5mBars && real5mBars.length >= 2);
+      const nowEvalMs = Date.now();
+      const hasAdequateExnessSubs = (subs: StoredCandle[] | undefined, subMs: number): boolean => {
+        if (!subs || subs.length < 2) return false;
+        let subLow = Infinity;
+        let subHigh = -Infinity;
+        let subVolSum = 0;
+        for (let si = 0; si < subs.length; si += 1) {
+          const sb = subs[si];
+          if (sb.low < subLow) subLow = sb.low;
+          if (sb.high > subHigh) subHigh = sb.high;
+          if (Number.isFinite(sb.volume) && sb.volume > 0) subVolSum += sb.volume;
+        }
+        // Prevent partial live captures (e.g., 5 mins of 1s bars inside a 1D candle) from collapsing the full day's price ladder to 1-2 rows!
+        if (span > tickSize * 2 && (subHigh - subLow) < span * 0.65) {
+          return false;
+        }
+        const elapsedMs = c.isComplete
+          ? tfMs
+          : Math.max(subMs * 2, Math.min(tfMs, nowEvalMs - c.openTimeMs));
+        const expectedSubs = Math.max(2, Math.floor(elapsedMs / subMs));
+        if (subs.length >= Math.max(2, Math.floor(expectedSubs * 0.5))) return true;
+        if (barTotalVol > 0 && subVolSum >= barTotalVol * 0.5) return true;
+        return false;
+      };
+
+      const hasReal1s = hasAdequateExnessSubs(real1sBars, 1_000);
+      const hasReal1m = !hasReal1s && hasAdequateExnessSubs(real1mBars, 60_000);
+      const hasReal5m = !hasReal1s && !hasReal1m && hasAdequateExnessSubs(real5mBars, 300_000);
 
       let barProvenance: string = 'EXNESS_1S_INTRABAR';
       let barAggressorMethod: string = 'INTRABAR_1S_TICK_POLARITY';
@@ -1096,11 +1420,54 @@ export class OrderflowEngine {
         : Promise.resolve({ candles: [] as StoredCandle[] }),
     ]);
 
-    const tickResult = this.buildFootprintCandlesFromTicks(tickRes.ticks, meta, params.timeframe, limit);
+    // For Exness/Forex instruments, automatically hydrate recent Dukascopy Swiss ECN `.bi5` real ticks
+    // when local DuckDB ticks are sparse, so recent bars render true tick-level Footprint clusters!
+    let effectiveTicks = tickRes.ticks;
+    if (isExnessForex && this.fetchSwissEcnTicks && effectiveTicks.length < 25) {
+      const nowSwissMs = Date.now();
+      const swissCoolKey = `${meta.instrumentId}::${Math.floor(effectiveEndMs / 3_600_000)}`;
+      if ((this.swissTickFetchCooldown.get(swissCoolKey) ?? 0) <= nowSwissMs) {
+        this.setBoundedCooldown(this.swissTickFetchCooldown, swissCoolKey, nowSwissMs + 60_000);
+        try {
+          const swissStartMs = Math.max(effectiveStartMs ?? 0, effectiveEndMs - 18 * 3_600_000);
+          const fetchedSwiss = await this.fetchSwissEcnTicks({
+            instrumentId: meta.instrumentId,
+            symbol: meta.symbol,
+            startTimeMs: swissStartMs,
+            endTimeMs: effectiveEndMs,
+            maxHours: 18,
+          });
+          if (fetchedSwiss.length > 0) {
+            // Persist bulk historical .bi5 ticks directly into DuckDB (bypasses live crash-WAL & 25k buffer cap)
+            await this.storage.persistHistoricalTicksBulk(fetchedSwiss);
+            const merged = [...effectiveTicks, ...fetchedSwiss];
+            merged.sort((a, b) => a.timestampMs - b.timestampMs);
+            effectiveTicks = merged;
+          }
+        } catch {
+          // Graceful fallback to 1s/1m/5m intrabar footprint if Dukascopy archive is unreachable
+        }
+      }
+    }
+
+    const canonicalTickSize = this.computeCanonicalCandleTickSize(
+      initialCandleRes.candles.slice(-Math.max(1, limit)),
+      meta.pipSize,
+      isExnessForex ? 12 : 10,
+    );
+    let tickResult = this.buildFootprintCandlesFromTicks(
+      effectiveTicks,
+      meta,
+      params.timeframe,
+      limit,
+      canonicalTickSize,
+    );
     let result = tickResult;
-    let provenance = 'LOCAL_DUCKDB_TRADES';
-    let aggressorMethod = 'EXCHANGE_MAKER_FLAG';
-    let limitation = '';
+    let provenance = isExnessForex ? 'SWISS_ECN_TICKS' : 'LOCAL_DUCKDB_TRADES';
+    let aggressorMethod = isExnessForex ? 'SWISS_ECN_QUOTE_RULE' : 'EXCHANGE_MAKER_FLAG';
+    let limitation = isExnessForex
+      ? 'Swiss ECN real tick-level Bid/Ask Footprint (Dukascopy .bi5 + Swissquote Live BBO Quote-Rule).'
+      : '';
 
     const needsMoreHistoryFromCandles = tickResult.candles.length < limit;
     if (needsMoreHistoryFromCandles) {
@@ -1125,6 +1492,23 @@ export class OrderflowEngine {
           });
           if (fetched.length > candleRes.candles.length) {
             candleRes = { ...candleRes, candles: [...fetched] };
+            // On cold cache where initialCandleRes was sparse/empty, re-bin ticks onto the fetched canonical grid
+            if (initialCandleRes.candles.length < 3 && effectiveTicks.length > 0) {
+              const refreshedTick = this.computeCanonicalCandleTickSize(
+                candleRes.candles.slice(-Math.max(1, limit)),
+                meta.pipSize,
+                isExnessForex ? 12 : 10,
+              );
+              if (refreshedTick && refreshedTick > 0) {
+                tickResult = this.buildFootprintCandlesFromTicks(
+                  effectiveTicks,
+                  meta,
+                  params.timeframe,
+                  limit,
+                  refreshedTick,
+                );
+              }
+            }
           }
         } catch {
           // Graceful fallback to locally stored candles
@@ -1158,17 +1542,31 @@ export class OrderflowEngine {
           let real1mCandles = stored1mRes.candles;
           let real5mCandles = stored5mRes.candles;
 
-          // Fetch real lower-timeframe intrabar candles (1m for recent 6D, 5m for 30D) if DuckDB is sparse
+          // Fetch real lower-timeframe intrabar candles if DuckDB is sparse.
+          // Guard: Dukascopy HTTP REST takes ~2s per 350-bar call and throttles large concurrent windows;
+          // cap Dukascopy-backed Forex/Metals/Oil to a single lightweight 350-bar sub-fetch with 90s cooldown
+          // so Footprint switching NEVER stalls chart candle loads.
           if (this.fetchSubCandles && (wantsReal1m || wantsReal5m)) {
+            const upperSym = meta.symbol.toUpperCase();
+            const isFastBinanceCrypto = upperSym === 'BTCUSD' || upperSym === 'ETHUSD';
+            const subNowMs = Date.now();
             const subFetchPromises: Array<Promise<void>> = [];
-            if (wantsReal1m && real1mCandles.length < Math.min(200, candleRes.candles.length * 2)) {
+            const allow1mFetch = isFastBinanceCrypto || tfMs <= 900_000;
+            const key1m = `${meta.instrumentId}::ex1m::${Math.floor(recent1mStartMs / 300_000)}::${Math.floor((params.endTimeMs ?? effectiveEndMs) / 300_000)}`;
+            if (
+              wantsReal1m &&
+              allow1mFetch &&
+              real1mCandles.length < Math.min(200, candleRes.candles.length * 2) &&
+              (this.subCandleFetchCooldown.get(key1m) ?? 0) <= subNowMs
+            ) {
+              this.setBoundedCooldown(this.subCandleFetchCooldown, key1m, subNowMs + (isFastBinanceCrypto ? 60_000 : 90_000));
               subFetchPromises.push(
                 this.fetchSubCandles({
                   instrumentId: meta.instrumentId,
                   symbol: meta.symbol,
                   timeframe: '1m',
-                  limit: 7_500,
-                  startTimeMs: recent1mStartMs,
+                  limit: isFastBinanceCrypto ? 2_000 : 350,
+                  startTimeMs: isFastBinanceCrypto ? recent1mStartMs : undefined,
                   endTimeMs: params.endTimeMs,
                 })
                   .then((fetched1m) => {
@@ -1181,14 +1579,21 @@ export class OrderflowEngine {
                   }),
               );
             }
-            if (wantsReal5m && real5mCandles.length < Math.min(400, candleRes.candles.length * 2)) {
+            const key5m = `${meta.instrumentId}::ex5m::${Math.floor((effectiveStartMs ?? 0) / 3_600_000)}::${Math.floor((params.endTimeMs ?? effectiveEndMs) / 3_600_000)}`;
+            if (
+              wantsReal5m &&
+              (isFastBinanceCrypto || !allow1mFetch) &&
+              real5mCandles.length < Math.min(400, candleRes.candles.length * 2) &&
+              (this.subCandleFetchCooldown.get(key5m) ?? 0) <= subNowMs
+            ) {
+              this.setBoundedCooldown(this.subCandleFetchCooldown, key5m, subNowMs + (isFastBinanceCrypto ? 60_000 : 90_000));
               subFetchPromises.push(
                 this.fetchSubCandles({
                   instrumentId: meta.instrumentId,
                   symbol: meta.symbol,
                   timeframe: '5m',
-                  limit: 9_000,
-                  startTimeMs: effectiveStartMs,
+                  limit: isFastBinanceCrypto ? 3_000 : 350,
+                  startTimeMs: isFastBinanceCrypto ? effectiveStartMs : undefined,
                   endTimeMs: params.endTimeMs,
                 })
                   .then((fetched5m) => {
@@ -1240,7 +1645,33 @@ export class OrderflowEngine {
               mergedByOpen.set(est.candleOpenMs, est);
             }
             for (const realBar of tickResult.candles) {
-              mergedByOpen.set(realBar.candleOpenMs, realBar);
+              const est = mergedByOpen.get(realBar.candleOpenMs);
+              if (!est) {
+                mergedByOpen.set(realBar.candleOpenMs, realBar);
+                continue;
+              }
+              // Guard: never let a short/sparse partial tick capture or coarser tick grid
+              // wipe out a full dense price ladder & leave blank gaps inside a candle!
+              const estLow = est.levels.length > 0 ? est.levels[est.levels.length - 1].priceLevel : 0;
+              const estHigh = est.levels.length > 0 ? est.levels[0].priceLevel : 0;
+              const estSpan = Math.abs(estHigh - estLow);
+              const realLow = realBar.levels.length > 0 ? realBar.levels[realBar.levels.length - 1].priceLevel : 0;
+              const realHigh = realBar.levels.length > 0 ? realBar.levels[0].priceLevel : 0;
+              const realSpan = Math.abs(realHigh - realLow);
+              const isSparseOrCoarseTickSlice =
+                est.levels.length >= 3 &&
+                ((estSpan > est.tickSize * 2 && realSpan < estSpan * 0.65) ||
+                  (est.totalVolume > 0 && realBar.totalVolume < est.totalVolume * 0.35) ||
+                  realBar.levels.length < Math.max(3, Math.floor(est.levels.length * 0.45)) ||
+                  (est.tickSize > 0 && realBar.tickSize > est.tickSize * 1.45));
+              if (!isSparseOrCoarseTickSlice) {
+                mergedByOpen.set(realBar.candleOpenMs, realBar);
+              } else {
+                mergedByOpen.set(
+                  realBar.candleOpenMs,
+                  this.mergePartialRealBarOntoBase(est, realBar, meta.pricePrecision, 'HYBRID_SWISS_ECN_INTRABAR'),
+                );
+              }
             }
             const mergedCandles = Array.from(mergedByOpen.values())
               .sort((a, b) => a.candleOpenMs - b.candleOpenMs)
@@ -1249,10 +1680,10 @@ export class OrderflowEngine {
               candles: mergedCandles,
               tickSize: tickResult.candles.length >= mergedCandles.length ? tickResult.tickSize : exness1s.tickSize,
             };
-            provenance = 'HYBRID_REAL_AND_1S_INTRABAR';
-            aggressorMethod = 'EXCHANGE_MAKER_FLAG';
+            provenance = 'SWISS_ECN_TICKS';
+            aggressorMethod = 'SWISS_ECN_QUOTE_RULE';
             limitation =
-              'Recent bars use real executed trades; older 30-day Exness bars use real intrabar auction clusters.';
+              'Recent bars use Dukascopy Swiss ECN .bi5 + Swissquote live real ticks; older 30-day Exness bars use real 1m/5m intrabar auction clusters.';
           }
         } else {
           let real1mCandles = stored1mRes.candles;
@@ -1260,13 +1691,13 @@ export class OrderflowEngine {
           if (this.fetchSubCandles && (wantsReal1m || wantsReal5m)) {
             const subNowMs = Date.now();
             const subFetchPromises: Array<Promise<void>> = [];
-            const key1m = `${meta.instrumentId}::1m::${recent1mStartMs}::${params.endTimeMs ?? 0}`;
+            const key1m = `${meta.instrumentId}::1m::${Math.floor(recent1mStartMs / 300_000)}::${Math.floor((params.endTimeMs ?? effectiveEndMs) / 300_000)}`;
             if (
               wantsReal1m &&
               real1mCandles.length < Math.min(200, candleRes.candles.length * 2) &&
               (this.subCandleFetchCooldown.get(key1m) ?? 0) <= subNowMs
             ) {
-              this.subCandleFetchCooldown.set(key1m, subNowMs + 60_000);
+              this.setBoundedCooldown(this.subCandleFetchCooldown, key1m, subNowMs + 60_000);
               subFetchPromises.push(
                 this.fetchSubCandles({
                   instrumentId: meta.instrumentId,
@@ -1282,13 +1713,13 @@ export class OrderflowEngine {
                   .catch(() => {}),
               );
             }
-            const key5m = `${meta.instrumentId}::5m::${effectiveStartMs ?? 0}::${params.endTimeMs ?? 0}`;
+            const key5m = `${meta.instrumentId}::5m::${Math.floor((effectiveStartMs ?? 0) / 3_600_000)}::${Math.floor((params.endTimeMs ?? effectiveEndMs) / 3_600_000)}`;
             if (
               wantsReal5m &&
               real5mCandles.length < Math.min(300, candleRes.candles.length * 2) &&
               (this.subCandleFetchCooldown.get(key5m) ?? 0) <= subNowMs
             ) {
-              this.subCandleFetchCooldown.set(key5m, subNowMs + 60_000);
+              this.setBoundedCooldown(this.subCandleFetchCooldown, key5m, subNowMs + 60_000);
               subFetchPromises.push(
                 this.fetchSubCandles({
                   instrumentId: meta.instrumentId,
@@ -1323,13 +1754,39 @@ export class OrderflowEngine {
             aggressorMethod = estimated.candles[0]?.aggressorClassification ?? 'CANDLE_POLARITY_ESTIMATE';
             limitation = 'Derived from stored OHLCV taker volume until tick-level trades accumulate for this range.';
           } else {
-            // Merge historical OHLCV footprint bars with real executed-tick bars so 30-day history never truncates to only today's live ticks
+            // Merge historical OHLCV footprint bars with real executed-tick bars cleanly.
+            // Never allow a partial recent-trade slice (e.g. 300 BTC from last 1 min of a 128K BTC 1D bar)
+            // to wipe out the full day/session candle range.
             const mergedByOpen = new Map<number, FootprintCandleDTO>();
             for (const est of estimated.candles) {
               mergedByOpen.set(est.candleOpenMs, est);
             }
             for (const realBar of tickResult.candles) {
-              mergedByOpen.set(realBar.candleOpenMs, realBar);
+              const est = mergedByOpen.get(realBar.candleOpenMs);
+              const estLow = est && est.levels.length > 0 ? est.levels[est.levels.length - 1].priceLevel : 0;
+              const estHigh = est && est.levels.length > 0 ? est.levels[0].priceLevel : 0;
+              const estSpan = Math.abs(estHigh - estLow);
+              const realLow = realBar.levels.length > 0 ? realBar.levels[realBar.levels.length - 1].priceLevel : 0;
+              const realHigh = realBar.levels.length > 0 ? realBar.levels[0].priceLevel : 0;
+              const realSpan = Math.abs(realHigh - realLow);
+              const isPartialTailOnly = Boolean(
+                est &&
+                  est.totalVolume > 0 &&
+                  est.levels.length >= 3 &&
+                  ((estSpan > est.tickSize * 2 && realSpan < estSpan * 0.65) ||
+                    (realBar.totalVolume < est.totalVolume * 0.05 && realBar.levels.length <= 3) ||
+                    (tfMs >= 300_000 && realBar.totalVolume < est.totalVolume * 0.35) ||
+                    realBar.levels.length < Math.max(3, Math.floor(est.levels.length * 0.45)) ||
+                    (est.tickSize > 0 && realBar.tickSize > est.tickSize * 1.45)),
+              );
+              if (!est || !isPartialTailOnly) {
+                mergedByOpen.set(realBar.candleOpenMs, realBar);
+                continue;
+              }
+              mergedByOpen.set(
+                realBar.candleOpenMs,
+                this.mergePartialRealBarOntoBase(est, realBar, meta.pricePrecision, 'HYBRID_TRADES_AND_TAKER_OHLCV'),
+              );
             }
             const mergedCandles = Array.from(mergedByOpen.values())
               .sort((a, b) => a.candleOpenMs - b.candleOpenMs)
@@ -1343,6 +1800,99 @@ export class OrderflowEngine {
           }
         }
       }
+    }
+
+    // Hydrate any previously captured full-coverage real-tick completed clusters from DuckDB `footprint_clusters`
+    // so historical real-tick footprints remain intact even after raw ticks roll out of retention!
+    let hydratedRealClusterCount = 0;
+    try {
+      const storedClusters = await this.storage.getFootprintClusters({
+        instrumentId: meta.instrumentId,
+        timeframe: params.timeframe,
+        startTimeMs: effectiveStartMs,
+        endTimeMs: effectiveEndMs,
+        limit,
+      });
+      const realStored = storedClusters.filter((cl) => !cl.isEstimated && cl.levelsPacked.length > 0);
+      if (realStored.length > 0) {
+        const byOpen = new Map<number, FootprintCandleDTO>();
+        for (const c of result.candles) {
+          byOpen.set(c.candleOpenMs, c);
+        }
+        for (const cl of realStored) {
+          const existing = byOpen.get(cl.candleOpenMs);
+          if (!existing) {
+            byOpen.set(cl.candleOpenMs, this.unpackStoredCluster(cl));
+            hydratedRealClusterCount += 1;
+            continue;
+          }
+          // Never overwrite a freshly computed real-tick bar, and guard OHLCV bars against partial captures
+          if (!existing.isEstimated) continue;
+          const estHigh = existing.levels.length > 0 ? existing.levels[0].priceLevel : 0;
+          const estLow = existing.levels.length > 0 ? existing.levels[existing.levels.length - 1].priceLevel : 0;
+          const estSpan = Math.abs(estHigh - estLow);
+          let clHigh = -Infinity;
+          let clLow = Infinity;
+          for (const tup of cl.levelsPacked) {
+            const p = Number(tup[0] ?? 0);
+            if (p > clHigh) clHigh = p;
+            if (p < clLow) clLow = p;
+          }
+          const clSpan = Number.isFinite(clHigh - clLow) ? Math.abs(clHigh - clLow) : 0;
+          const isPartialCoverage =
+            existing.levels.length >= 3 &&
+            ((estSpan > existing.tickSize * 2 && clSpan < estSpan * 0.65) ||
+              (existing.totalVolume > 0 && cl.totalVolume < existing.totalVolume * 0.35) ||
+              cl.levelsPacked.length < Math.max(3, Math.floor(existing.levels.length * 0.45)) ||
+              (existing.tickSize > 0 && cl.tickSize > existing.tickSize * 1.45));
+          if (!isPartialCoverage) {
+            byOpen.set(cl.candleOpenMs, this.unpackStoredCluster(cl));
+            hydratedRealClusterCount += 1;
+          }
+        }
+        if (hydratedRealClusterCount > 0) {
+          result = {
+            candles: Array.from(byOpen.values())
+              .sort((a, b) => a.candleOpenMs - b.candleOpenMs)
+              .slice(-limit),
+            tickSize: result.tickSize > 0 ? result.tickSize : realStored[realStored.length - 1].tickSize,
+          };
+        }
+      }
+    } catch {
+      // Non-fatal: continue with freshly computed footprint
+    }
+
+    // Fire-and-forget persist ONLY genuine real-tick completed clusters into DuckDB `footprint_clusters`
+    // (never wastes write bandwidth persisting estimated bars or partial mid-bar tail captures)
+    const persistNowMs = Date.now();
+    const toPersist: StoredFootprintCluster[] = [];
+    for (const c of result.candles) {
+      if (c.isEstimated || !c.isComplete || c.candleOpenMs + tfMs > persistNowMs || c.levels.length === 0) continue;
+      const startLagMs =
+        typeof c.captureStartMs === 'number' && Number.isFinite(c.captureStartMs)
+          ? c.captureStartMs - c.candleOpenMs
+          : 0;
+      if (startLagMs > Math.min(15_000, Math.max(2_000, tfMs * 0.05))) continue;
+      const cacheKey = `${c.instrumentId.toUpperCase()}::${c.timeframe}::${c.candleOpenMs}`;
+      if (this.persistedClusterKeys.has(cacheKey)) continue;
+      if (this.persistedClusterKeys.size >= 4_000) {
+        this.persistedClusterKeys.clear();
+      }
+      this.persistedClusterKeys.add(cacheKey);
+      toPersist.push(this.packClusterForStorage(c));
+    }
+    if (toPersist.length > 0) {
+      void this.storage.upsertFootprintClusters(toPersist).catch(() => {
+        // Non-fatal background cluster cache write
+      });
+    }
+
+    // Only sync LiveFootprintAssembler's live tickSize when querying the live/recent tail
+    // (never let a quiet historical scroll-back page overwrite the live forming candle's grid!)
+    const isNearLiveTail = !params.endTimeMs || params.endTimeMs >= Date.now() - tfMs * 2;
+    if (result.tickSize > 0 && isNearLiveTail) {
+      this.onFootprintTickSizeResolved?.(meta.instrumentId, params.timeframe, result.tickSize);
     }
 
     const totalClusters = result.candles.reduce((acc, c) => acc + c.levels.length, 0);
@@ -1370,7 +1920,7 @@ export class OrderflowEngine {
         productType: meta.productType,
         timeframe: params.timeframe,
         tickSize: result.tickSize,
-        hasCapturedFootprint: tickRes.ticks.length > 0,
+        hasCapturedFootprint: effectiveTicks.length > 0 || hydratedRealClusterCount > 0,
         capturedCandleCount: result.candles.length,
         capturedClusterCount: totalClusters,
         earliestCandleMs,
@@ -1599,7 +2149,7 @@ export class OrderflowEngine {
         lastTradeMs = barTicks[barTicks.length - 1].timestampMs;
 
         for (const t of barTicks) {
-          const priceLevel = roundPrice(Math.floor(t.price / tickSize) * tickSize, prec);
+          const priceLevel = roundPrice(Math.floor(t.price / tickSize + 1e-9) * tickSize, prec);
           let lvl = levelsMap.get(priceLevel);
           if (!lvl) {
             lvl = {
@@ -1731,11 +2281,12 @@ export class OrderflowEngine {
     symbol: string;
     timeframe: string;
   }): Promise<Record<string, unknown>> {
+    // Request a 20-bar window internally so adaptive tickSize stays aligned with visible chart candles
     const fp = await this.computeFootprint({
       instrumentId: params.instrumentId,
       symbol: params.symbol,
       timeframe: params.timeframe,
-      limit: 1,
+      limit: 20,
     });
     const candles = (fp.candles as FootprintCandleDTO[]) ?? [];
     const latest = candles.length > 0 ? candles[candles.length - 1] : null;

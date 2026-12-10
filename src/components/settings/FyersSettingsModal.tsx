@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   Globe,
@@ -25,6 +27,12 @@ export const FyersSettingsModal: React.FC = () => {
 
   const [isLoading, setIsLoading] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
+  const [isBrowserLoggingIn, setIsBrowserLoggingIn] = useState(false);
+  const [isCompletingAuthCode, setIsCompletingAuthCode] = useState(false);
+  const [showAuthCodePaste, setShowAuthCodePaste] = useState(false);
+  const [authCodeInput, setAuthCodeInput] = useState('');
+  const [browserAuthUrl, setBrowserAuthUrl] = useState<string | null>(null);
+  const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [testResult, setTestResult] = useState<FyersConnectionTestResult | null>(null);
 
@@ -48,6 +56,10 @@ export const FyersSettingsModal: React.FC = () => {
   useEffect(() => {
     if (!isOpen) {
       setTestResult(null);
+      setShowAuthCodePaste(false);
+      setAuthCodeInput('');
+      setBrowserAuthUrl(null);
+      setCopiedAuthUrl(false);
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -108,6 +120,46 @@ export const FyersSettingsModal: React.FC = () => {
       setTestResult(res);
       if (res.success) {
         bumpProviderConfigVersion();
+      }
+      try {
+        const cfg = await backendClient.getFyersConfig();
+        if (cfg) setConfigView(cfg);
+      } catch {
+        // ignore
+      }
+    } catch (err) {
+      setTestResult({
+        success: false,
+        message: err instanceof Error ? err.message : 'FYERS test connection failed',
+        error: String(err),
+      });
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  const handleBrowserLogin = async () => {
+    setIsBrowserLoggingIn(true);
+    setTestResult(null);
+    try {
+      const payload: Partial<FyersConfigPayload> = {
+        appId: appId.trim(),
+        secretKey: secretKey.trim() || undefined,
+        fyersId: fyersId.trim() || undefined,
+        pin: pin.trim() || undefined,
+        totpKey: totpKey.trim() || undefined,
+        redirectUri: redirectUri.trim() || undefined,
+      };
+      const res = await backendClient.startFyersBrowserLogin(payload);
+      setTestResult(res);
+      if (res.pendingAuthCode) {
+        setShowAuthCodePaste(true);
+        setBrowserAuthUrl(res.authUrl || null);
+      } else if (res.success && res.authenticated !== false) {
+        setShowAuthCodePaste(false);
+        setAuthCodeInput('');
+        setBrowserAuthUrl(null);
+        bumpProviderConfigVersion();
         try {
           const cfg = await backendClient.getFyersConfig();
           if (cfg) setConfigView(cfg);
@@ -118,11 +170,48 @@ export const FyersSettingsModal: React.FC = () => {
     } catch (err) {
       setTestResult({
         success: false,
-        message: err instanceof Error ? err.message : 'FYERS test connection failed',
+        message: err instanceof Error ? err.message : 'FYERS Browser Login failed',
         error: String(err),
       });
     } finally {
-      setIsTesting(false);
+      setIsBrowserLoggingIn(false);
+    }
+  };
+
+  const handleCompleteAuthCode = async () => {
+    if (!authCodeInput.trim()) return;
+    setIsCompletingAuthCode(true);
+    setTestResult(null);
+    try {
+      const res = await backendClient.completeFyersAuthCode({
+        authCodeOrUrl: authCodeInput.trim(),
+        appId: appId.trim(),
+        secretKey: secretKey.trim() || undefined,
+        fyersId: fyersId.trim() || undefined,
+        pin: pin.trim() || undefined,
+        totpKey: totpKey.trim() || undefined,
+        redirectUri: redirectUri.trim() || undefined,
+      });
+      setTestResult(res);
+      if (res.success) {
+        setAuthCodeInput('');
+        setShowAuthCodePaste(false);
+        bumpProviderConfigVersion();
+        try {
+          const cfg = await backendClient.getFyersConfig();
+          if (cfg) setConfigView(cfg);
+        } catch {
+          // ignore
+        }
+      }
+    } catch (err) {
+      setTestResult({
+        success: false,
+        message: err instanceof Error ? err.message : 'Failed to exchange FYERS auth code',
+        error: String(err),
+      });
+    } finally {
+      setIsCompletingAuthCode(false);
     }
   };
 
@@ -197,9 +286,15 @@ export const FyersSettingsModal: React.FC = () => {
   const hasPinVal = Boolean(pin.trim() || configView?.hasPin);
   const hasTotpVal = Boolean(totpKey.trim() || configView?.hasTotpKey);
   const isConnected = Boolean(configView?.hasSession);
+  const cooldownMins =
+    configView?.cooldownRemainingSec && configView.cooldownRemainingSec > 0
+      ? Math.max(1, Math.ceil(configView.cooldownRemainingSec / 60))
+      : 0;
+  const canBrowserLogin = Boolean(!isSaving && !isTesting && !isBrowserLoggingIn && appId.trim() && hasSecret);
   const isSaveEnabled = Boolean(
     !isSaving &&
       !isTesting &&
+      !isBrowserLoggingIn &&
       appId.trim() &&
       ((hasSecret && fyersId.trim() && hasPinVal && hasTotpVal) || accessToken.trim() || configView?.configured),
   );
@@ -335,6 +430,169 @@ export const FyersSettingsModal: React.FC = () => {
                   )}
                 </div>
               </div>
+
+              {/* Official Browser OAuth v3 Quick Connect (Opens real Chrome/Edge — RFC 8252) */}
+              {!isConnected && (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                    padding: '10px 12px',
+                    borderRadius: 6,
+                    background: cooldownMins > 0 ? 'rgba(245, 158, 11, 0.1)' : 'rgba(16, 185, 129, 0.08)',
+                    border: `1px solid ${cooldownMins > 0 ? 'rgba(245, 158, 11, 0.35)' : 'rgba(16, 185, 129, 0.25)'}`,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                    <div style={{ fontSize: 11.5, color: '#d1d4dc', lineHeight: 1.4 }}>
+                      <strong style={{ color: cooldownMins > 0 ? '#F59E0B' : '#10B981' }}>
+                        {cooldownMins > 0
+                          ? `Auto-TOTP paused (${cooldownMins}m cooldown) — Connect via Chrome/Edge:`
+                          : 'Official System Browser Login (Chrome / Edge):'}
+                      </strong>
+                      <div style={{ fontSize: 11, color: '#9ca3af', marginTop: 2 }}>
+                        Real browser me FYERS login khulega (Cloudflare/SSO 100% compatible). Login ke baad Redirect URL paste karein.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleBrowserLogin}
+                      disabled={!canBrowserLogin}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        padding: '0 12px',
+                        height: 32,
+                        borderRadius: 4,
+                        background: canBrowserLogin ? '#10B981' : '#2A2E39',
+                        border: `1px solid ${canBrowserLogin ? '#10B981' : '#363A45'}`,
+                        color: '#fff',
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: canBrowserLogin ? 'pointer' : 'not-allowed',
+                        opacity: canBrowserLogin ? 1 : 0.55,
+                        whiteSpace: 'nowrap',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {isBrowserLoggingIn ? (
+                        <>
+                          <Loader2 size={13} className="spin-icon" />
+                          Opening Browser...
+                        </>
+                      ) : (
+                        <>
+                          <ExternalLink size={13} />
+                          Open FYERS in Browser
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {showAuthCodePaste ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 6, borderTop: '1px solid rgba(255,255,255,0.08)' }}>
+                      {browserAuthUrl && (
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11, color: '#10B981' }}>
+                          <span>Browser (Edge/Chrome) me FYERS login tab open ho gaya hai — taskbar check karein ya URL copy karein:</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(browserAuthUrl).then(() => {
+                                setCopiedAuthUrl(true);
+                                setTimeout(() => setCopiedAuthUrl(false), 2000);
+                              });
+                            }}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '3px 8px',
+                              borderRadius: 4,
+                              background: 'rgba(59, 130, 246, 0.16)',
+                              border: '1px solid rgba(59, 130, 246, 0.35)',
+                              color: '#93C5FD',
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                              whiteSpace: 'nowrap',
+                              flexShrink: 0,
+                            }}
+                          >
+                            <Copy size={11} />
+                            {copiedAuthUrl ? 'Copied!' : 'Copy Login URL'}
+                          </button>
+                        </div>
+                      )}
+                      <label style={{ fontSize: 11, fontWeight: 600, color: '#d1d4dc' }}>
+                        Step 2: Browser me login hone ke baad address bar ka Redirect URL (ya auth_code) paste karein:
+                      </label>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <input
+                          type="text"
+                          value={authCodeInput}
+                          onChange={(e) => setAuthCodeInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && authCodeInput.trim() && !isCompletingAuthCode) {
+                              void handleCompleteAuthCode();
+                            }
+                          }}
+                          placeholder="https://trade.fyers.in/api-login/redirect-uri/index.html?s=ok&code=200&auth_code=eyJ..."
+                          className="tv-setting-input"
+                          style={{ flex: 1, height: 32, fontSize: 11.5 }}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleCompleteAuthCode}
+                          disabled={!authCodeInput.trim() || isCompletingAuthCode}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            padding: '0 12px',
+                            height: 32,
+                            borderRadius: 4,
+                            background: authCodeInput.trim() ? '#3B82F6' : '#2A2E39',
+                            border: 'none',
+                            color: '#fff',
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            cursor: authCodeInput.trim() && !isCompletingAuthCode ? 'pointer' : 'not-allowed',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {isCompletingAuthCode ? (
+                            <>
+                              <Loader2 size={13} className="spin-icon" />
+                              Connecting...
+                            </>
+                          ) : (
+                            'Complete Login'
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setShowAuthCodePaste(true)}
+                      style={{
+                        alignSelf: 'flex-start',
+                        background: 'none',
+                        border: 'none',
+                        padding: 0,
+                        color: '#60A5FA',
+                        fontSize: 11,
+                        cursor: 'pointer',
+                        textDecoration: 'underline',
+                      }}
+                    >
+                      Already have Redirect URL / auth_code? Paste here
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* Form Grid */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -515,33 +773,35 @@ export const FyersSettingsModal: React.FC = () => {
                   />
                 </div>
               </div>
-
-              {/* Test Result Message */}
-              {testResult && (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    gap: 8,
-                    padding: '8px 12px',
-                    borderRadius: 6,
-                    fontSize: 11.5,
-                    background: testResult.success ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)',
-                    border: `1px solid ${testResult.success ? 'rgba(16, 185, 129, 0.3)' : 'rgba(239, 68, 68, 0.3)'}`,
-                    color: testResult.success ? '#10B981' : '#EF4444',
-                  }}
-                >
-                  {testResult.success ? (
-                    <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: 1 }} />
-                  ) : (
-                    <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
-                  )}
-                  <div>{testResult.message}</div>
-                </div>
-              )}
             </>
           )}
         </div>
+
+        {/* Pinned Result Banner (always visible above footer, never hidden below scroll fold) */}
+        {testResult && (
+          <div style={{ padding: '0 20px 10px' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+                padding: '8px 12px',
+                borderRadius: 6,
+                fontSize: 11.5,
+                background: testResult.success ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)',
+                border: `1px solid ${testResult.success ? 'rgba(16, 185, 129, 0.3)' : 'rgba(239, 68, 68, 0.3)'}`,
+                color: testResult.success ? '#10B981' : '#EF4444',
+              }}
+            >
+              {testResult.success ? (
+                <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+              ) : (
+                <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+              )}
+              <div>{testResult.message}</div>
+            </div>
+          </div>
+        )}
 
         {/* Footer */}
         <div
@@ -603,7 +863,7 @@ export const FyersSettingsModal: React.FC = () => {
                 cursor: 'pointer',
               }}
               onClick={handleTestConnection}
-              disabled={isTesting || isSaving}
+              disabled={isTesting || isSaving || isBrowserLoggingIn}
             >
               {isTesting ? (
                 <>

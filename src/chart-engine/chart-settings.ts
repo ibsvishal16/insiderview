@@ -2,6 +2,7 @@
  * Chart Settings Validation, Sanitization, Migration, and Color Utilities.
  */
 
+import { VALID_CHART_TIMEZONES } from '../utils/timezones';
 import type {
   ChartButtonsVisibility,
   ChartLineStyleId,
@@ -40,10 +41,23 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   renkoLockedAtrBoxes: {},
   renkoLockedAnchors: {},
   rangeBarMode: 'auto',
+  rangeBarVariant: 'grid',
   rangeBarSize: 0,
+  rangeBarMinVolume: 0,
+  rangeBarReversalMultiplier: 2.0,
   rangeBarWickless: true,
   volumeBarSize: 0,
   deltaBarSize: 0,
+  tickBarSize: 0,
+  reversalBarMinMove: 0,
+  reversalBarReversalSize: 0,
+  pnfBoxMethod: 'ATR',
+  pnfBoxSize: 0,
+  pnfReversalBoxes: 3,
+  pnfSource: 'HL',
+  kagiReversalMode: 'ATR',
+  kagiReversalAmount: 0,
+  orderflowBarFootprintOverlay: false,
   lineColor: '#2962FF',
   lineWidth: 2,
   areaLineColor: '#2962FF',
@@ -94,8 +108,8 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   lockPriceScale: false,
   invertPriceScale: false,
   priceScaleMode: 'regular',
-  scaleMarginTop: 0.1,
-  scaleMarginBottom: 0.08,
+  scaleMarginTop: 0.16,
+  scaleMarginBottom: 0.18,
   timeScaleVisible: true,
   showDateLabels: true,
   showTimeLabels: true,
@@ -106,9 +120,19 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   showGexLevels: false,
   showLargeOrderBubbles: false,
   bigTradesMinQty: 0,
+  bigTradesMaxQty: 0,
   bigTradesMinNotional: 0,
   bigTradesLookbackDays: 30,
   bigTradesAggregationMs: 0,
+  bigTradesSideFilter: 'ALL',
+  bigTradesShape: 'circle',
+  bigTradesSizeMode: 'proportional',
+  bigTradesLabelMode: 'qty',
+  bigTradesMinRadius: 10,
+  bigTradesMaxRadius: 20,
+  bigTradesWhaleHighlight: true,
+  bigTradesBuyColor: '#22C55E',
+  bigTradesSellColor: '#EF4444',
   bigTradesAudioAlert: false,
   bigTradesOpacity: 1,
   showMonthVertical: true,
@@ -238,15 +262,7 @@ const VALID_PRECISIONS = new Set<ChartPrecisionSetting>([
   '6',
   '8',
 ]);
-const VALID_TIMEZONES = new Set<ChartTimezoneId>([
-  'UTC',
-  'EXCHANGE',
-  'LOCAL',
-  'Asia/Kolkata',
-  'America/New_York',
-  'Europe/London',
-  'Asia/Tokyo',
-]);
+const VALID_TIMEZONES = VALID_CHART_TIMEZONES;
 
 const BOOLEAN_KEYS: ReadonlyArray<keyof ChartSettings> = [
   'showGrid',
@@ -556,15 +572,16 @@ export function sanitizeChartSettings(
   if (typeof partial.scaleMarginBottom === 'number' && Number.isFinite(partial.scaleMarginBottom)) {
     next.scaleMarginBottom = Math.max(0.01, Math.min(0.35, Number(partial.scaleMarginBottom.toFixed(2))));
   }
-  // Auto-upgrade untouched legacy default margins (0.06/0.04 or 0.20/0.20) to exact TradingView proportions (0.10 / 0.08)
+  // Auto-upgrade untouched legacy default margins to balanced TradingView reset proportions (0.16 / 0.18)
   if (
     ((partial.scaleMarginTop === 0.06 && partial.scaleMarginBottom === 0.04) ||
+      (partial.scaleMarginTop === 0.1 && partial.scaleMarginBottom === 0.08) ||
       (partial.scaleMarginTop === 0.2 && partial.scaleMarginBottom === 0.2)) &&
-    base.scaleMarginTop === 0.1 &&
-    base.scaleMarginBottom === 0.08
+    base.scaleMarginTop === 0.16 &&
+    base.scaleMarginBottom === 0.18
   ) {
-    next.scaleMarginTop = 0.1;
-    next.scaleMarginBottom = 0.08;
+    next.scaleMarginTop = 0.16;
+    next.scaleMarginBottom = 0.18;
   }
   if (typeof partial.scaleTextSize === 'number' && Number.isFinite(partial.scaleTextSize)) {
     next.scaleTextSize = Math.max(9, Math.min(18, Math.round(partial.scaleTextSize)));
@@ -700,8 +717,32 @@ export function sanitizeChartSettings(
   if (partial.rangeBarMode === 'auto' || partial.rangeBarMode === 'fixed') {
     next.rangeBarMode = partial.rangeBarMode;
   }
+  if (
+    partial.rangeBarVariant === 'grid' ||
+    partial.rangeBarVariant === 'range-us' ||
+    partial.rangeBarVariant === 'range-x' ||
+    partial.rangeBarVariant === 'range-z' ||
+    partial.rangeBarVariant === 'range-xv'
+  ) {
+    next.rangeBarVariant = partial.rangeBarVariant;
+  }
   if (typeof partial.rangeBarSize === 'number' && Number.isFinite(partial.rangeBarSize) && partial.rangeBarSize >= 0) {
     next.rangeBarSize = partial.rangeBarSize;
+  }
+  if (
+    typeof partial.rangeBarMinVolume === 'number' &&
+    Number.isFinite(partial.rangeBarMinVolume) &&
+    partial.rangeBarMinVolume >= 0
+  ) {
+    next.rangeBarMinVolume = partial.rangeBarMinVolume;
+  }
+  if (
+    typeof partial.rangeBarReversalMultiplier === 'number' &&
+    Number.isFinite(partial.rangeBarReversalMultiplier) &&
+    partial.rangeBarReversalMultiplier >= 1.2 &&
+    partial.rangeBarReversalMultiplier <= 5
+  ) {
+    next.rangeBarReversalMultiplier = partial.rangeBarReversalMultiplier;
   }
   if (typeof partial.rangeBarWickless === 'boolean') {
     next.rangeBarWickless = partial.rangeBarWickless;
@@ -711,6 +752,56 @@ export function sanitizeChartSettings(
   }
   if (typeof partial.deltaBarSize === 'number' && Number.isFinite(partial.deltaBarSize) && partial.deltaBarSize >= 0) {
     next.deltaBarSize = partial.deltaBarSize;
+  }
+  if (typeof partial.tickBarSize === 'number' && Number.isFinite(partial.tickBarSize) && partial.tickBarSize >= 0) {
+    next.tickBarSize = Math.round(partial.tickBarSize);
+  }
+  if (
+    typeof partial.reversalBarMinMove === 'number' &&
+    Number.isFinite(partial.reversalBarMinMove) &&
+    partial.reversalBarMinMove >= 0
+  ) {
+    next.reversalBarMinMove = partial.reversalBarMinMove;
+  }
+  if (
+    typeof partial.reversalBarReversalSize === 'number' &&
+    Number.isFinite(partial.reversalBarReversalSize) &&
+    partial.reversalBarReversalSize >= 0
+  ) {
+    next.reversalBarReversalSize = partial.reversalBarReversalSize;
+  }
+  if (partial.pnfBoxMethod === 'ATR' || partial.pnfBoxMethod === 'FIXED') {
+    next.pnfBoxMethod = partial.pnfBoxMethod;
+  }
+  if (typeof partial.pnfBoxSize === 'number' && Number.isFinite(partial.pnfBoxSize) && partial.pnfBoxSize >= 0) {
+    next.pnfBoxSize = partial.pnfBoxSize;
+  }
+  if (
+    typeof partial.pnfReversalBoxes === 'number' &&
+    Number.isFinite(partial.pnfReversalBoxes) &&
+    partial.pnfReversalBoxes >= 1
+  ) {
+    next.pnfReversalBoxes = Math.max(1, Math.min(10, Math.round(partial.pnfReversalBoxes)));
+  }
+  if (partial.pnfSource === 'HL' || partial.pnfSource === 'CLOSE') {
+    next.pnfSource = partial.pnfSource;
+  }
+  if (
+    partial.kagiReversalMode === 'ATR' ||
+    partial.kagiReversalMode === 'FIXED' ||
+    partial.kagiReversalMode === 'PERCENT'
+  ) {
+    next.kagiReversalMode = partial.kagiReversalMode;
+  }
+  if (
+    typeof partial.kagiReversalAmount === 'number' &&
+    Number.isFinite(partial.kagiReversalAmount) &&
+    partial.kagiReversalAmount >= 0
+  ) {
+    next.kagiReversalAmount = partial.kagiReversalAmount;
+  }
+  if (typeof partial.orderflowBarFootprintOverlay === 'boolean') {
+    next.orderflowBarFootprintOverlay = partial.orderflowBarFootprintOverlay;
   }
   if (partial.renkoSource === 'CLOSE' || partial.renkoSource === 'OHLC') {
     next.renkoSource = partial.renkoSource;
@@ -781,12 +872,58 @@ export function sanitizeChartSettings(
       : cleanAnchors;
   }
 
-  // Big Trades (Iceberg micro-aggregation & threshold filters)
+  // Big Trades (ATAS Institutional Big Trades filters, shapes, scaling, colors & audio alerts)
   if (typeof partial.bigTradesMinQty === 'number' && Number.isFinite(partial.bigTradesMinQty)) {
-    next.bigTradesMinQty = Math.max(0, Math.min(1000000, partial.bigTradesMinQty));
+    next.bigTradesMinQty = Math.max(0, Math.min(1_000_000_000, partial.bigTradesMinQty));
+  }
+  if (typeof partial.bigTradesMaxQty === 'number' && Number.isFinite(partial.bigTradesMaxQty)) {
+    next.bigTradesMaxQty = Math.max(0, Math.min(1_000_000_000, partial.bigTradesMaxQty));
+  }
+  if ((next.bigTradesMaxQty ?? 0) > 0 && (next.bigTradesMaxQty ?? 0) < (next.bigTradesMinQty ?? 0)) {
+    next.bigTradesMaxQty = next.bigTradesMinQty;
   }
   if (typeof partial.bigTradesAggregationMs === 'number' && Number.isFinite(partial.bigTradesAggregationMs)) {
     next.bigTradesAggregationMs = Math.max(0, Math.min(15_000, Math.round(partial.bigTradesAggregationMs)));
+  }
+  if (partial.bigTradesSideFilter === 'ALL' || partial.bigTradesSideFilter === 'BUY' || partial.bigTradesSideFilter === 'SELL') {
+    next.bigTradesSideFilter = partial.bigTradesSideFilter;
+  }
+  if (
+    partial.bigTradesShape === 'circle' ||
+    partial.bigTradesShape === 'square' ||
+    partial.bigTradesShape === 'diamond' ||
+    partial.bigTradesShape === 'triangle'
+  ) {
+    next.bigTradesShape = partial.bigTradesShape;
+  }
+  if (partial.bigTradesSizeMode === 'proportional' || partial.bigTradesSizeMode === 'fixed') {
+    next.bigTradesSizeMode = partial.bigTradesSizeMode;
+  }
+  if (
+    partial.bigTradesLabelMode === 'qty' ||
+    partial.bigTradesLabelMode === 'notional' ||
+    partial.bigTradesLabelMode === 'both' ||
+    partial.bigTradesLabelMode === 'none'
+  ) {
+    next.bigTradesLabelMode = partial.bigTradesLabelMode;
+  }
+  if (typeof partial.bigTradesMinRadius === 'number' && Number.isFinite(partial.bigTradesMinRadius)) {
+    next.bigTradesMinRadius = Math.max(6, Math.min(20, Math.round(partial.bigTradesMinRadius)));
+  }
+  if (typeof partial.bigTradesMaxRadius === 'number' && Number.isFinite(partial.bigTradesMaxRadius)) {
+    next.bigTradesMaxRadius = Math.max(10, Math.min(36, Math.round(partial.bigTradesMaxRadius)));
+  }
+  if ((next.bigTradesMaxRadius ?? 20) < (next.bigTradesMinRadius ?? 10)) {
+    next.bigTradesMaxRadius = next.bigTradesMinRadius;
+  }
+  if (typeof partial.bigTradesWhaleHighlight === 'boolean') {
+    next.bigTradesWhaleHighlight = partial.bigTradesWhaleHighlight;
+  }
+  if (typeof partial.bigTradesBuyColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(partial.bigTradesBuyColor.trim())) {
+    next.bigTradesBuyColor = partial.bigTradesBuyColor.trim().toUpperCase();
+  }
+  if (typeof partial.bigTradesSellColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(partial.bigTradesSellColor.trim())) {
+    next.bigTradesSellColor = partial.bigTradesSellColor.trim().toUpperCase();
   }
   if (typeof partial.bigTradesAudioAlert === 'boolean') {
     next.bigTradesAudioAlert = partial.bigTradesAudioAlert;

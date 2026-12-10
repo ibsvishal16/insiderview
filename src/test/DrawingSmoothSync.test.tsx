@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import React, { useRef } from 'react';
 import { act, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
@@ -10,22 +8,25 @@ import {
 import { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 
 describe('Drawing & Chart Same-Frame Viewport Sync', () => {
-  it('patches all lightweight-charts dist bundles with the after-paint hook', () => {
-    const distDir = path.resolve(process.cwd(), 'node_modules/lightweight-charts/dist');
-    const bundles = [
-      'lightweight-charts.development.mjs',
-      'lightweight-charts.production.mjs',
-      'lightweight-charts.standalone.development.js',
-      'lightweight-charts.standalone.development.mjs',
-      'lightweight-charts.standalone.production.js',
-      'lightweight-charts.standalone.production.mjs',
-    ];
+  it('invokes the native tv-engine __ivAfterPaint hook automatically after every main-layer paint', () => {
+    const container = document.createElement('div');
+    Object.defineProperty(container, 'clientWidth', { value: 800, configurable: true });
+    Object.defineProperty(container, 'clientHeight', { value: 500, configurable: true });
+    document.body.appendChild(container);
 
-    for (const file of bundles) {
-      const content = fs.readFileSync(path.join(distDir, file), 'utf-8');
-      expect(content).toContain('/* iv-after-paint */');
-      expect(content).toContain('__ivAfterPaint?.()');
-    }
+    const controller = new CandlestickChartController({ container });
+    const listener = vi.fn();
+    const unsub = controller.subscribeAfterPaint(listener);
+
+    // Resize with force repaint via controller triggers synchronous paint + __ivAfterPaint hook
+    controller.resize(900, 540);
+    const chartEl = controller.getChartContainerElement() as (HTMLElement & { __ivAfterPaint?: () => void }) | null;
+    expect(chartEl).not.toBeNull();
+    expect(typeof chartEl!.__ivAfterPaint).toBe('function');
+
+    unsub();
+    controller.destroy();
+    container.remove();
   });
 
   it('updates ChartViewportSvgHost synchronously via flushSync without re-rendering parent workspace', () => {

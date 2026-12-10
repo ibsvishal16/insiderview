@@ -15,19 +15,48 @@ export interface TradedPriceBucket {
 export interface ReconstructedTapeRow {
   rowKey: string;
   price: number;
+  minPrice: number;
+  maxPrice: number;
+  priceLevelsSwept: number;
   quantity: number;
   notional: number;
   timestampMs: number;
   aggressorSide: 'BUY' | 'SELL' | 'UNCLASSIFIED';
   fillCount: number;
   isSweep: boolean;
+  isIceberg: boolean;
   isBlockOrder: boolean;
+  isWhale: boolean;
+}
+
+export interface TapeAggregationOptions {
+  /** Merge only consecutive fills at the exact same price level (ATAS split-order reconstruction) */
+  groupByPrice?: boolean;
+  /** Minimum quantity to flag as institutional block print (default 1.0) */
+  blockMinQty?: number;
+  /** Minimum notional value to flag as block print (default 25,000) */
+  blockMinNotional?: number;
+  /** Minimum notional value to flag as Whale print (default 100,000) */
+  whaleMinNotional?: number;
 }
 
 export interface TapeVelocityMetrics {
   tradesPerSec: number;
   volumePerSec: number;
+  notionalPerSec: number;
   recentCount: number;
+  buyVelocityRatio: number;
+}
+
+export interface SmartTapeAnalytics {
+  velocity: TapeVelocityMetrics;
+  whaleCount: number;
+  icebergCount: number;
+  sweepCount: number;
+  largestPrint: ReconstructedTapeRow | null;
+  totalBuyNotional: number;
+  totalSellNotional: number;
+  netNotionalDelta: number;
 }
 
 export interface IcebergLevelState {
@@ -182,15 +211,25 @@ export function aggregateOrderBookSnapshot(
 }
 
 /**
- * Reconstruct consecutive same-side fills within `windowMs` into aggregated sweep prints.
+ * Reconstruct consecutive same-side fills within `windowMs` into ATAS Smart Tape prints:
+ * - Sweep mode (`groupByPrice = false`): merges aggressive market sweeps eating across price levels,
+ *   recording VWAP, `minPrice..maxPrice`, `priceLevelsSwept`, and `fillCount`.
+ * - Split-Order / Same-Price mode (`groupByPrice = true`): merges fragmented algo child orders at the
+ *   exact same price level, flagging hidden Iceberg absorption (`isIceberg`) when >= 3 fills stack at one price.
  * Input `trades` is sorted newest-first (`timestampMs` descending).
  */
 export function aggregateTapeSweeps(
   trades: readonly TimeSalesTradeRecord[],
   enabled: boolean,
   windowMs = 75,
+  options?: TapeAggregationOptions,
 ): ReconstructedTapeRow[] {
   if (trades.length === 0) return [];
+
+  const groupByPrice = Boolean(options?.groupByPrice);
+  const blockMinQty = options?.blockMinQty && options.blockMinQty > 0 ? options.blockMinQty : 1.0;
+  const blockMinNotional = options?.blockMinNotional && options.blockMinNotional > 0 ? options.blockMinNotional : 25_000;
+  const whaleMinNotional = options?.whaleMinNotional && options.whaleMinNotional > 0 ? options.whaleMinNotional : 100_000;
 
   if (!enabled) {
     return trades.map((t, idx) => {
@@ -198,16 +237,23 @@ export function aggregateTapeSweeps(
       const rawQty = (t as unknown as { quantity?: number; qty?: number }).quantity ?? (t as unknown as { qty?: number }).qty;
       const quantity = Number.isFinite(Number(rawQty)) ? Number(rawQty) : 0;
       const notional = quantity * price;
+      const isWhale = notional >= whaleMinNotional;
+      const isBlockOrder = isWhale || quantity >= blockMinQty || notional >= blockMinNotional;
       return {
         rowKey: `trade-${t.tradeId || t.timestampMs}-${idx}`,
         price,
+        minPrice: price,
+        maxPrice: price,
+        priceLevelsSwept: 1,
         quantity,
         notional,
         timestampMs: Number.isFinite(Number(t.timestampMs)) ? Number(t.timestampMs) : 0,
         aggressorSide: t.aggressorSide,
         fillCount: 1,
         isSweep: false,
-        isBlockOrder: quantity >= 1.0 || notional >= 25000,
+        isIceberg: false,
+        isBlockOrder,
+        isWhale,
       };
     });
   }
@@ -222,6 +268,9 @@ export function aggregateTapeSweeps(
     let totalQty = Number.isFinite(Number(headRawQty)) ? Number(headRawQty) : 0;
     let totalNotional = totalQty * headPrice;
     let fillCount = 1;
+    let minPrice = headPrice;
+    let maxPrice = headPrice;
+    const distinctPrices = new Set<number>([headPrice]);
     let minTs = Number.isFinite(Number(head.timestampMs)) ? Number(head.timestampMs) : 0;
 
     if (side === 'BUY' || side === 'SELL') {
@@ -232,11 +281,15 @@ export function aggregateTapeSweeps(
         const nextTs = Number.isFinite(Number(next.timestampMs)) ? Number(next.timestampMs) : 0;
         if (Math.abs(minTs - nextTs) > windowMs) break;
         const nextPrice = Number.isFinite(Number(next.price)) ? Number(next.price) : 0;
+        if (groupByPrice && Math.abs(nextPrice - headPrice) > 1e-9) break;
         const nextRawQty = (next as unknown as { quantity?: number; qty?: number }).quantity ?? (next as unknown as { qty?: number }).qty;
         const nextQty = Number.isFinite(Number(nextRawQty)) ? Number(nextRawQty) : 0;
         totalQty += nextQty;
         totalNotional += nextQty * nextPrice;
         fillCount += 1;
+        if (nextPrice < minPrice) minPrice = nextPrice;
+        if (nextPrice > maxPrice) maxPrice = nextPrice;
+        distinctPrices.add(nextPrice);
         minTs = Math.min(minTs, nextTs);
         j += 1;
       }
@@ -246,16 +299,26 @@ export function aggregateTapeSweeps(
     }
 
     const vwapPrice = totalQty > 0 ? totalNotional / totalQty : headPrice;
+    const priceLevelsSwept = distinctPrices.size;
+    // Hidden Iceberg / Reload signature: >= 3 fills stacked at the exact same resting price level
+    const isIceberg = fillCount >= 3 && priceLevelsSwept === 1;
+    const isWhale = totalNotional >= whaleMinNotional;
+    const isBlockOrder = isWhale || totalQty >= blockMinQty || totalNotional >= blockMinNotional;
     rows.push({
       rowKey: `sweep-${head.tradeId || head.timestampMs}-${i}`,
       price: vwapPrice,
+      minPrice,
+      maxPrice,
+      priceLevelsSwept,
       quantity: totalQty,
       notional: totalNotional,
       timestampMs: head.timestampMs,
       aggressorSide: side,
       fillCount,
       isSweep: fillCount >= 2,
-      isBlockOrder: totalQty >= 1.0 || totalNotional >= 25000,
+      isIceberg,
+      isBlockOrder,
+      isWhale,
     });
   }
 
@@ -263,7 +326,7 @@ export function aggregateTapeSweeps(
 }
 
 /**
- * Compute Speed-of-Tape velocity (trades/sec and volume/sec) across a rolling window.
+ * Compute Speed-of-Tape velocity (trades/sec, volume/sec, notional/sec, and directional ratio) across a rolling window.
  */
 export function computeTapeVelocity(
   trades: readonly TimeSalesTradeRecord[],
@@ -271,7 +334,7 @@ export function computeTapeVelocity(
   windowMs = 5000,
 ): TapeVelocityMetrics {
   if (trades.length === 0) {
-    return { tradesPerSec: 0, volumePerSec: 0, recentCount: 0 };
+    return { tradesPerSec: 0, volumePerSec: 0, notionalPerSec: 0, recentCount: 0, buyVelocityRatio: 0.5 };
   }
   const latestTradeTs = trades[0]?.timestampMs ?? 0;
   const refMs =
@@ -282,21 +345,72 @@ export function computeTapeVelocity(
 
   let count = 0;
   let vol = 0;
+  let notional = 0;
+  let buyVol = 0;
+  let sellVol = 0;
   for (const t of trades) {
     if (t.timestampMs >= cutoffMs) {
       count += 1;
       const rawQty = (t as unknown as { quantity?: number; qty?: number }).quantity ?? (t as unknown as { qty?: number }).qty;
       const q = Number(rawQty);
-      if (Number.isFinite(q) && q > 0) vol += q;
+      const p = Number(t.price);
+      if (Number.isFinite(q) && q > 0) {
+        vol += q;
+        if (Number.isFinite(p) && p > 0) notional += q * p;
+        if (t.aggressorSide === 'BUY') buyVol += q;
+        else if (t.aggressorSide === 'SELL') sellVol += q;
+      }
     } else if (t.timestampMs < cutoffMs - windowMs) {
       break;
     }
   }
   const windowSec = Math.max(1, windowMs / 1000);
+  const dirTotal = buyVol + sellVol;
   return {
     tradesPerSec: count / windowSec,
     volumePerSec: vol / windowSec,
+    notionalPerSec: notional / windowSec,
     recentCount: count,
+    buyVelocityRatio: dirTotal > 0 ? buyVol / dirTotal : 0.5,
+  };
+}
+
+/**
+ * Aggregate institutional Smart Tape analytics from reconstructed tape rows & raw trades.
+ */
+export function computeSmartTapeAnalytics(
+  rawTrades: readonly TimeSalesTradeRecord[],
+  reconstructedRows: readonly ReconstructedTapeRow[],
+  nowMs?: number,
+): SmartTapeAnalytics {
+  const velocity = computeTapeVelocity(rawTrades, nowMs, 5000);
+  let whaleCount = 0;
+  let icebergCount = 0;
+  let sweepCount = 0;
+  let totalBuyNotional = 0;
+  let totalSellNotional = 0;
+  let largestPrint: ReconstructedTapeRow | null = null;
+
+  for (const r of reconstructedRows) {
+    if (r.isWhale) whaleCount += 1;
+    if (r.isIceberg) icebergCount += 1;
+    if (r.isSweep) sweepCount += 1;
+    if (r.aggressorSide === 'BUY') totalBuyNotional += r.notional;
+    else if (r.aggressorSide === 'SELL') totalSellNotional += r.notional;
+    if (!largestPrint || r.notional > largestPrint.notional) {
+      largestPrint = r;
+    }
+  }
+
+  return {
+    velocity,
+    whaleCount,
+    icebergCount,
+    sweepCount,
+    largestPrint,
+    totalBuyNotional,
+    totalSellNotional,
+    netNotionalDelta: totalBuyNotional - totalSellNotional,
   };
 }
 

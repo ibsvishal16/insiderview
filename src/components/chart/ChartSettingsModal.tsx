@@ -16,13 +16,21 @@ import {
   SlidersHorizontal,
   Trash2,
   TrendingUp,
+  Volume2,
   Wallet,
   X,
+  Zap,
 } from 'lucide-react';
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../../chart-engine/chart-settings';
+import { playBigTradeChime } from '../../utils/bigTradesAudio';
+import { getChartSettingsTimezoneOptions } from '../../utils/timezones';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
 import type {
+  BigTradeLabelMode,
+  BigTradeShape,
+  BigTradeSideFilter,
+  BigTradeSizeMode,
   CanvasBackgroundType,
   ChartButtonsVisibility,
   ChartLineStyleId,
@@ -46,6 +54,11 @@ type SettingsSectionId =
   | 'range-bars'
   | 'volume-bars'
   | 'delta-bars'
+  | 'tick-bars'
+  | 'reversal-bars'
+  | 'point-and-figure'
+  | 'kagi'
+  | 'big-trades'
   | 'status-line'
   | 'scales'
   | 'canvas'
@@ -67,6 +80,11 @@ const NAV_SECTIONS: ReadonlyArray<NavSectionMeta> = [
   { id: 'range-bars', label: 'Range Bars', testId: 'settings-nav-range-bars', icon: <SlidersHorizontal size={15} /> },
   { id: 'volume-bars', label: 'Volume Bars', testId: 'settings-nav-volume-bars', icon: <SlidersHorizontal size={15} /> },
   { id: 'delta-bars', label: 'Delta Bars', testId: 'settings-nav-delta-bars', icon: <SlidersHorizontal size={15} /> },
+  { id: 'tick-bars', label: 'Tick Bars', testId: 'settings-nav-tick-bars', icon: <SlidersHorizontal size={15} /> },
+  { id: 'reversal-bars', label: 'Reversal Bars', testId: 'settings-nav-reversal-bars', icon: <SlidersHorizontal size={15} /> },
+  { id: 'point-and-figure', label: 'Point & Figure', testId: 'settings-nav-point-and-figure', icon: <SlidersHorizontal size={15} /> },
+  { id: 'kagi', label: 'Kagi', testId: 'settings-nav-kagi', icon: <SlidersHorizontal size={15} /> },
+  { id: 'big-trades', label: 'Big Trades', testId: 'settings-nav-big-trades', icon: <Zap size={15} /> },
   { id: 'status-line', label: 'Status line', testId: 'settings-nav-status-line', icon: <Activity size={15} /> },
   { id: 'scales', label: 'Scales and lines', testId: 'settings-nav-scales', icon: <SlidersHorizontal size={15} /> },
   { id: 'canvas', label: 'Canvas', testId: 'settings-nav-canvas', icon: <Layers size={15} /> },
@@ -87,15 +105,8 @@ const PRECISION_OPTIONS: ReadonlyArray<{ value: ChartPrecisionSetting; label: st
   { value: '8', label: '1/100000000 (8 decimals)' },
 ];
 
-const TIMEZONE_OPTIONS: ReadonlyArray<{ value: ChartTimezoneId; label: string }> = [
-  { value: 'UTC', label: '(UTC+0) UTC' },
-  { value: 'EXCHANGE', label: 'Exchange (UTC)' },
-  { value: 'LOCAL', label: 'System Local Time' },
-  { value: 'Asia/Kolkata', label: '(UTC+5:30) Kolkata' },
-  { value: 'America/New_York', label: '(UTC-5/-4) New York' },
-  { value: 'Europe/London', label: '(UTC+0/+1) London' },
-  { value: 'Asia/Tokyo', label: '(UTC+9) Tokyo' },
-];
+const TIMEZONE_OPTIONS: ReadonlyArray<{ value: ChartTimezoneId; label: string }> =
+  getChartSettingsTimezoneOptions();
 
 const LINE_STYLE_OPTIONS: ReadonlyArray<{ value: ChartLineStyleId; label: string }> = [
   { value: 'solid', label: 'Solid' },
@@ -136,6 +147,10 @@ const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string }> = [
   { id: 'range-bars', label: 'Range Bars' },
   { id: 'volume-bars', label: 'Volume Bars' },
   { id: 'delta-bars', label: 'Delta Bars' },
+  { id: 'tick-bars', label: 'Tick Bars' },
+  { id: 'reversal-bars', label: 'Reversal Bars' },
+  { id: 'point-and-figure', label: 'Point & Figure' },
+  { id: 'kagi', label: 'Kagi' },
   { id: 'footprint', label: 'Footprint' },
 ];
 
@@ -192,9 +207,62 @@ const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartS
     'renkoLockedAnchors',
   ],
   'line-break': ['lineBreakCount', 'bullishColor', 'bearishColor', 'bullishBorderColor', 'bearishBorderColor'],
-  'range-bars': ['rangeBarMode', 'rangeBarSize', 'rangeBarWickless', 'bullishColor', 'bearishColor'],
-  'volume-bars': ['volumeBarSize', 'bullishColor', 'bearishColor'],
-  'delta-bars': ['deltaBarSize', 'bullishColor', 'bearishColor'],
+  'range-bars': [
+    'rangeBarMode',
+    'rangeBarVariant',
+    'rangeBarSize',
+    'rangeBarMinVolume',
+    'rangeBarReversalMultiplier',
+    'rangeBarWickless',
+    'orderflowBarFootprintOverlay',
+    'bullishColor',
+    'bearishColor',
+  ],
+  'volume-bars': ['volumeBarSize', 'orderflowBarFootprintOverlay', 'bullishColor', 'bearishColor'],
+  'delta-bars': ['deltaBarSize', 'orderflowBarFootprintOverlay', 'bullishColor', 'bearishColor'],
+  'tick-bars': ['tickBarSize', 'orderflowBarFootprintOverlay', 'bullishColor', 'bearishColor'],
+  'reversal-bars': [
+    'reversalBarMinMove',
+    'reversalBarReversalSize',
+    'orderflowBarFootprintOverlay',
+    'bullishColor',
+    'bearishColor',
+  ],
+  'point-and-figure': [
+    'pnfBoxMethod',
+    'pnfBoxSize',
+    'pnfReversalBoxes',
+    'pnfSource',
+    'orderflowBarFootprintOverlay',
+    'bullishColor',
+    'bearishColor',
+  ],
+  kagi: [
+    'kagiReversalMode',
+    'kagiReversalAmount',
+    'orderflowBarFootprintOverlay',
+    'bullishColor',
+    'bearishColor',
+  ],
+  'big-trades': [
+    'showLargeOrderBubbles',
+    'bigTradesSideFilter',
+    'bigTradesMinQty',
+    'bigTradesMaxQty',
+    'bigTradesMinNotional',
+    'bigTradesAggregationMs',
+    'bigTradesLookbackDays',
+    'bigTradesShape',
+    'bigTradesSizeMode',
+    'bigTradesLabelMode',
+    'bigTradesMinRadius',
+    'bigTradesMaxRadius',
+    'bigTradesWhaleHighlight',
+    'bigTradesBuyColor',
+    'bigTradesSellColor',
+    'bigTradesOpacity',
+    'bigTradesAudioAlert',
+  ],
   'status-line': [
     'statusShowSymbol',
     'statusShowExchange',
@@ -644,17 +712,22 @@ export const ChartSettingsModal: React.FC = () => {
       setPendingOverwriteConfirm(null);
       setRenamingId(null);
       setDragOffset({ x: 0, y: 0 });
+      const normalizedSection = settingsModalSection === 'orderflow' ? 'big-trades' : settingsModalSection;
       if (
-        settingsModalSection &&
-        NAV_SECTIONS.some((sec) => sec.id === settingsModalSection)
+        normalizedSection &&
+        NAV_SECTIONS.some((sec) => sec.id === normalizedSection)
       ) {
-        setActiveSection(settingsModalSection as SettingsSectionId);
+        setActiveSection(normalizedSection as SettingsSectionId);
       } else if (
         activeChartType === 'renko' ||
         activeChartType === 'line-break' ||
         activeChartType === 'range-bars' ||
         activeChartType === 'volume-bars' ||
-        activeChartType === 'delta-bars'
+        activeChartType === 'delta-bars' ||
+        activeChartType === 'tick-bars' ||
+        activeChartType === 'reversal-bars' ||
+        activeChartType === 'point-and-figure' ||
+        activeChartType === 'kagi'
       ) {
         setActiveSection(activeChartType);
       } else {
@@ -1323,6 +1396,12 @@ export const ChartSettingsModal: React.FC = () => {
                 <div className="tv-settings-group">
                   <div className="tv-settings-group-label">Renko Bricks &amp; ATR</div>
                   {renderRenkoControls()}
+                  <SettingToggleRow
+                    label="Footprint Cluster Overlay (Renko Footprint)"
+                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
+                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
+                    testId="setting-renko-footprint-overlay"
+                  />
                 </div>
               </div>
             )}
@@ -1331,7 +1410,24 @@ export const ChartSettingsModal: React.FC = () => {
             {activeSection === 'range-bars' && (
               <div data-testid="settings-section-range-bars" className="tv-settings-group">
                 <div className="tv-settings-group">
-                  <div className="tv-settings-group-label">Range Bars (GoCharting Style)</div>
+                  <div className="tv-settings-group-label">Range Bars (ATAS US / X / Z / XV &amp; Grid)</div>
+                  <SettingSelectRow
+                    label="Range Algorithm"
+                    value={chartSettings.rangeBarVariant ?? 'grid'}
+                    testId="setting-range-bar-variant"
+                    options={[
+                      { value: 'grid', label: 'Grid Bricks (1x Standard)' },
+                      { value: 'range-us', label: 'Range US (ATAS Floating Wicks)' },
+                      { value: 'range-x', label: 'Range X (ATAS Directional)' },
+                      { value: 'range-z', label: 'Range Z (ATAS 2x Reversal Filter)' },
+                      { value: 'range-xv', label: 'Range XV (ATAS Range + Volume Hybrid)' },
+                    ]}
+                    onChange={(val) =>
+                      applyAndPersist({
+                        rangeBarVariant: val as 'grid' | 'range-us' | 'range-x' | 'range-z' | 'range-xv',
+                      })
+                    }
+                  />
                   <SettingSelectRow
                     label="Range Sizing Mode"
                     value={chartSettings.rangeBarMode ?? 'auto'}
@@ -1340,14 +1436,18 @@ export const ChartSettingsModal: React.FC = () => {
                       { value: 'auto', label: 'Auto ATR Dynamic' },
                       { value: 'fixed', label: 'Fixed Price Range' },
                     ]}
-                    onChange={(val) =>
+                    onChange={(val) => {
+                      const defaultFixedRange =
+                        chartSettings.rangeBarSize && chartSettings.rangeBarSize > 0
+                          ? chartSettings.rangeBarSize
+                          : Number(((activeInstrument?.pipSize && activeInstrument.pipSize > 0 ? activeInstrument.pipSize : 0.01) * 20).toFixed(6));
                       applyAndPersist({
                         rangeBarMode: val as 'auto' | 'fixed',
                         ...(val === 'fixed' && !(chartSettings.rangeBarSize && chartSettings.rangeBarSize > 0)
-                          ? { rangeBarSize: 50 }
+                          ? { rangeBarSize: defaultFixedRange }
                           : {}),
-                      })
-                    }
+                      });
+                    }}
                   />
                   {(chartSettings.rangeBarMode ?? 'auto') === 'fixed' && (
                     <div className="tv-setting-row">
@@ -1362,11 +1462,46 @@ export const ChartSettingsModal: React.FC = () => {
                       />
                     </div>
                   )}
+                  {(chartSettings.rangeBarVariant ?? 'grid') === 'range-z' && (
+                    <div className="tv-setting-row">
+                      <span>Range Z Reversal Multiplier</span>
+                      <RenkoNumericInput
+                        value={chartSettings.rangeBarReversalMultiplier ?? 2.0}
+                        testId="setting-range-z-mult"
+                        ariaLabel="Range Z Reversal Multiplier"
+                        allowDecimal
+                        min={1.2}
+                        max={5}
+                        onCommit={(v) => applyAndPersist({ rangeBarReversalMultiplier: v })}
+                      />
+                    </div>
+                  )}
+                  {(chartSettings.rangeBarVariant ?? 'grid') === 'range-xv' && (
+                    <div className="tv-setting-row">
+                      <span>Range XV Min Volume (0 = Auto)</span>
+                      <RenkoNumericInput
+                        value={chartSettings.rangeBarMinVolume ?? 0}
+                        testId="setting-range-xv-min-vol"
+                        ariaLabel="Range XV Min Volume"
+                        allowDecimal
+                        min={0}
+                        onCommit={(v) => applyAndPersist({ rangeBarMinVolume: v })}
+                      />
+                    </div>
+                  )}
+                  {(chartSettings.rangeBarVariant ?? 'grid') !== 'range-us' && (
+                    <SettingToggleRow
+                      label="Wickless Solid Bricks"
+                      checked={chartSettings.rangeBarWickless !== false}
+                      onChange={(v) => applyAndPersist({ rangeBarWickless: v })}
+                      testId="setting-range-bar-wickless"
+                    />
+                  )}
                   <SettingToggleRow
-                    label="Wickless Solid Bricks (GoCharting)"
-                    checked={chartSettings.rangeBarWickless !== false}
-                    onChange={(v) => applyAndPersist({ rangeBarWickless: v })}
-                    testId="setting-range-bar-wickless"
+                    label="Footprint Cluster Overlay (Range Footprint)"
+                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
+                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
+                    testId="setting-range-bar-footprint-overlay"
                   />
                   <div className="tv-setting-row">
                     <span>Bar Colors (Up / Down)</span>
@@ -1395,7 +1530,7 @@ export const ChartSettingsModal: React.FC = () => {
             {activeSection === 'volume-bars' && (
               <div data-testid="settings-section-volume-bars" className="tv-settings-group">
                 <div className="tv-settings-group">
-                  <div className="tv-settings-group-label">Volume Bars</div>
+                  <div className="tv-settings-group-label">Volume Bars (ATAS Carryover Split)</div>
                   <div className="tv-setting-row">
                     <span>Volume Threshold (0 = Auto)</span>
                     <RenkoNumericInput
@@ -1407,6 +1542,12 @@ export const ChartSettingsModal: React.FC = () => {
                       onCommit={(v) => applyAndPersist({ volumeBarSize: v })}
                     />
                   </div>
+                  <SettingToggleRow
+                    label="Footprint Cluster Overlay (Volume Footprint)"
+                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
+                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
+                    testId="setting-volume-bar-footprint-overlay"
+                  />
                   <div className="tv-setting-row">
                     <span>Bar Colors (Up / Down)</span>
                     <div className="tv-setting-controls">
@@ -1434,7 +1575,7 @@ export const ChartSettingsModal: React.FC = () => {
             {activeSection === 'delta-bars' && (
               <div data-testid="settings-section-delta-bars" className="tv-settings-group">
                 <div className="tv-settings-group">
-                  <div className="tv-settings-group-label">Delta Bars</div>
+                  <div className="tv-settings-group-label">Delta Bars (ATAS Orderflow Exhaustion)</div>
                   <div className="tv-setting-row">
                     <span>Net Delta Threshold (0 = Auto)</span>
                     <RenkoNumericInput
@@ -1446,6 +1587,12 @@ export const ChartSettingsModal: React.FC = () => {
                       onCommit={(v) => applyAndPersist({ deltaBarSize: v })}
                     />
                   </div>
+                  <SettingToggleRow
+                    label="Footprint Cluster Overlay (Delta Footprint)"
+                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
+                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
+                    testId="setting-delta-bar-footprint-overlay"
+                  />
                   <div className="tv-setting-row">
                     <span>Delta Polarity Colors (+Δ / −Δ)</span>
                     <div className="tv-setting-controls">
@@ -1461,6 +1608,260 @@ export const ChartSettingsModal: React.FC = () => {
                         showOpacity={false}
                         testId="setting-deltabar-bear-color"
                         ariaLabel="Negative delta bar color"
+                        onApply={(hex) => applyAndPersist({ bearishColor: hex })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 1E2. TICK BARS */}
+            {activeSection === 'tick-bars' && (
+              <div data-testid="settings-section-tick-bars" className="tv-settings-group">
+                <div className="tv-settings-group">
+                  <div className="tv-settings-group-label">Tick Bars (ATAS Trade-Count Bars)</div>
+                  <div className="tv-setting-row">
+                    <span>Trades / Ticks Per Bar (0 = Auto)</span>
+                    <RenkoNumericInput
+                      value={chartSettings.tickBarSize ?? 0}
+                      testId="setting-tick-bar-size"
+                      ariaLabel="Ticks Per Bar"
+                      min={0}
+                      onCommit={(v) => applyAndPersist({ tickBarSize: Math.round(v) })}
+                    />
+                  </div>
+                  <SettingToggleRow
+                    label="Footprint Cluster Overlay (Tick Footprint)"
+                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
+                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
+                    testId="setting-tick-bar-footprint-overlay"
+                  />
+                  <div className="tv-setting-row">
+                    <span>Bar Colors (Up / Down)</span>
+                    <div className="tv-setting-controls">
+                      <TradingViewColorPicker
+                        color={chartSettings.bullishColor}
+                        showOpacity={false}
+                        testId="setting-tickbar-bull-color"
+                        ariaLabel="Tick bar up color"
+                        onApply={(hex) => applyAndPersist({ bullishColor: hex })}
+                      />
+                      <TradingViewColorPicker
+                        color={chartSettings.bearishColor}
+                        showOpacity={false}
+                        testId="setting-tickbar-bear-color"
+                        ariaLabel="Tick bar down color"
+                        onApply={(hex) => applyAndPersist({ bearishColor: hex })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 1E3. REVERSAL BARS */}
+            {activeSection === 'reversal-bars' && (
+              <div data-testid="settings-section-reversal-bars" className="tv-settings-group">
+                <div className="tv-settings-group">
+                  <div className="tv-settings-group-label">Reversal Bars (ATAS Signature)</div>
+                  <div className="tv-setting-row">
+                    <span>Min Trend Extension (0 = Auto ATR)</span>
+                    <RenkoNumericInput
+                      value={chartSettings.reversalBarMinMove ?? 0}
+                      testId="setting-reversal-min-move"
+                      ariaLabel="Reversal Min Trend Extension"
+                      allowDecimal
+                      min={0}
+                      onCommit={(v) => applyAndPersist({ reversalBarMinMove: v })}
+                    />
+                  </div>
+                  <div className="tv-setting-row">
+                    <span>Reversal Retrace Size (0 = Auto ATR)</span>
+                    <RenkoNumericInput
+                      value={chartSettings.reversalBarReversalSize ?? 0}
+                      testId="setting-reversal-retrace-size"
+                      ariaLabel="Reversal Retrace Size"
+                      allowDecimal
+                      min={0}
+                      onCommit={(v) => applyAndPersist({ reversalBarReversalSize: v })}
+                    />
+                  </div>
+                  <SettingToggleRow
+                    label="Footprint Cluster Overlay (Reversal Footprint)"
+                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
+                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
+                    testId="setting-reversal-bar-footprint-overlay"
+                  />
+                  <div className="tv-setting-row">
+                    <span>Bar Colors (Up / Down)</span>
+                    <div className="tv-setting-controls">
+                      <TradingViewColorPicker
+                        color={chartSettings.bullishColor}
+                        showOpacity={false}
+                        testId="setting-revbar-bull-color"
+                        ariaLabel="Reversal bar up color"
+                        onApply={(hex) => applyAndPersist({ bullishColor: hex })}
+                      />
+                      <TradingViewColorPicker
+                        color={chartSettings.bearishColor}
+                        showOpacity={false}
+                        testId="setting-revbar-bear-color"
+                        ariaLabel="Reversal bar down color"
+                        onApply={(hex) => applyAndPersist({ bearishColor: hex })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 1E4. POINT & FIGURE (PnF) */}
+            {activeSection === 'point-and-figure' && (
+              <div data-testid="settings-section-point-and-figure" className="tv-settings-group">
+                <div className="tv-settings-group">
+                  <div className="tv-settings-group-label">Point &amp; Figure (X / O Institutional)</div>
+                  <SettingSelectRow
+                    label="Box Sizing Method"
+                    value={chartSettings.pnfBoxMethod ?? 'ATR'}
+                    testId="setting-pnf-box-method"
+                    options={[
+                      { value: 'ATR', label: 'ATR Dynamic (Auto)' },
+                      { value: 'FIXED', label: 'Fixed Box Size' },
+                    ]}
+                    onChange={(val) =>
+                      applyAndPersist({ pnfBoxMethod: val as 'ATR' | 'FIXED' })
+                    }
+                  />
+                  {(chartSettings.pnfBoxMethod ?? 'ATR') === 'FIXED' && (
+                    <div className="tv-setting-row">
+                      <span>Box Size</span>
+                      <RenkoNumericInput
+                        value={chartSettings.pnfBoxSize && chartSettings.pnfBoxSize > 0 ? chartSettings.pnfBoxSize : 50}
+                        testId="setting-pnf-box-size"
+                        ariaLabel="Point and Figure Box Size"
+                        allowDecimal
+                        min={0.0001}
+                        onCommit={(v) => applyAndPersist({ pnfBoxSize: v })}
+                      />
+                    </div>
+                  )}
+                  <div className="tv-setting-row">
+                    <span>Reversal Amount (Boxes)</span>
+                    <RenkoNumericInput
+                      value={chartSettings.pnfReversalBoxes ?? 3}
+                      testId="setting-pnf-reversal-boxes"
+                      ariaLabel="Point and Figure Reversal Boxes"
+                      min={1}
+                      max={10}
+                      onCommit={(v) => applyAndPersist({ pnfReversalBoxes: Math.max(1, Math.min(10, Math.round(v))) })}
+                    />
+                  </div>
+                  <SettingSelectRow
+                    label="Price Source"
+                    value={chartSettings.pnfSource ?? 'HL'}
+                    testId="setting-pnf-source"
+                    options={[
+                      { value: 'HL', label: 'High / Low (Classic)' },
+                      { value: 'CLOSE', label: 'Close' },
+                    ]}
+                    onChange={(val) =>
+                      applyAndPersist({ pnfSource: val as 'HL' | 'CLOSE' })
+                    }
+                  />
+                  <SettingToggleRow
+                    label="Footprint Cluster Overlay (PnF Footprint)"
+                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
+                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
+                    testId="setting-pnf-footprint-overlay"
+                  />
+                  <div className="tv-setting-row">
+                    <span>Column Colors (X / O)</span>
+                    <div className="tv-setting-controls">
+                      <TradingViewColorPicker
+                        color={chartSettings.bullishColor}
+                        showOpacity={false}
+                        testId="setting-pnf-bull-color"
+                        ariaLabel="PnF X column color"
+                        onApply={(hex) => applyAndPersist({ bullishColor: hex })}
+                      />
+                      <TradingViewColorPicker
+                        color={chartSettings.bearishColor}
+                        showOpacity={false}
+                        testId="setting-pnf-bear-color"
+                        ariaLabel="PnF O column color"
+                        onApply={(hex) => applyAndPersist({ bearishColor: hex })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 1E5. KAGI */}
+            {activeSection === 'kagi' && (
+              <div data-testid="settings-section-kagi" className="tv-settings-group">
+                <div className="tv-settings-group">
+                  <div className="tv-settings-group-label">Kagi Reversal (Yang / Yin)</div>
+                  <SettingSelectRow
+                    label="Reversal Mode"
+                    value={chartSettings.kagiReversalMode ?? 'ATR'}
+                    testId="setting-kagi-reversal-mode"
+                    options={[
+                      { value: 'ATR', label: 'ATR Dynamic (Auto)' },
+                      { value: 'FIXED', label: 'Fixed Price Reversal' },
+                      { value: 'PERCENT', label: 'Percentage (%)' },
+                    ]}
+                    onChange={(val) =>
+                      applyAndPersist({
+                        kagiReversalMode: val as 'ATR' | 'FIXED' | 'PERCENT',
+                      })
+                    }
+                  />
+                  {(chartSettings.kagiReversalMode ?? 'ATR') !== 'ATR' && (
+                    <div className="tv-setting-row">
+                      <span>
+                        {(chartSettings.kagiReversalMode ?? 'ATR') === 'PERCENT'
+                          ? 'Reversal (%)'
+                          : 'Reversal Amount'}
+                      </span>
+                      <RenkoNumericInput
+                        value={
+                          chartSettings.kagiReversalAmount && chartSettings.kagiReversalAmount > 0
+                            ? chartSettings.kagiReversalAmount
+                            : (chartSettings.kagiReversalMode ?? 'ATR') === 'PERCENT'
+                              ? 1.0
+                              : 50
+                        }
+                        testId="setting-kagi-reversal-amount"
+                        ariaLabel="Kagi Reversal Amount"
+                        allowDecimal
+                        min={0.0001}
+                        onCommit={(v) => applyAndPersist({ kagiReversalAmount: v })}
+                      />
+                    </div>
+                  )}
+                  <SettingToggleRow
+                    label="Footprint Cluster Overlay (Kagi Footprint)"
+                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
+                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
+                    testId="setting-kagi-footprint-overlay"
+                  />
+                  <div className="tv-setting-row">
+                    <span>Line Colors (Yang / Yin)</span>
+                    <div className="tv-setting-controls">
+                      <TradingViewColorPicker
+                        color={chartSettings.bullishColor}
+                        showOpacity={false}
+                        testId="setting-kagi-bull-color"
+                        ariaLabel="Kagi Yang color"
+                        onApply={(hex) => applyAndPersist({ bullishColor: hex })}
+                      />
+                      <TradingViewColorPicker
+                        color={chartSettings.bearishColor}
+                        showOpacity={false}
+                        testId="setting-kagi-bear-color"
+                        ariaLabel="Kagi Yin color"
                         onApply={(hex) => applyAndPersist({ bearishColor: hex })}
                       />
                     </div>
@@ -1485,6 +1886,12 @@ export const ChartSettingsModal: React.FC = () => {
                       onCommit={(v) => applyAndPersist({ lineBreakCount: Math.max(1, Math.min(20, Math.round(v))) })}
                     />
                   </div>
+                  <SettingToggleRow
+                    label="Footprint Cluster Overlay (Line Break Footprint)"
+                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
+                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
+                    testId="setting-linebreak-footprint-overlay"
+                  />
                   <div className="tv-setting-row">
                     <span>Line Colors (Up / Down)</span>
                     <div className="tv-setting-controls">
@@ -1504,6 +1911,219 @@ export const ChartSettingsModal: React.FC = () => {
                       />
                     </div>
                   </div>
+                </div>
+              </div>
+            )}
+
+            {/* 1F. BIG TRADES (ATAS Institutional Big Trades & Whale Prints) */}
+            {activeSection === 'big-trades' && (
+              <div data-testid="settings-section-big-trades" className="tv-settings-group">
+                <div className="tv-settings-group">
+                  <div className="tv-settings-group-label">Big Trades &amp; Whale Filter (ATAS)</div>
+                  <SettingToggleRow
+                    label="Show Big Trades on Chart"
+                    checked={Boolean(chartSettings.showLargeOrderBubbles)}
+                    onChange={(v) => applyAndPersist({ showLargeOrderBubbles: v })}
+                    testId="setting-bigtrades-enabled"
+                  />
+                  <SettingSelectRow
+                    label="Trade Side Filter"
+                    value={chartSettings.bigTradesSideFilter ?? 'ALL'}
+                    testId="setting-bigtrades-side-filter"
+                    options={[
+                      { value: 'ALL', label: 'Both (Buy & Sell)' },
+                      { value: 'BUY', label: 'Aggressive Buys Only' },
+                      { value: 'SELL', label: 'Aggressive Sells Only' },
+                    ]}
+                    onChange={(val) =>
+                      applyAndPersist({ bigTradesSideFilter: val as BigTradeSideFilter })
+                    }
+                  />
+                  <div className="tv-setting-row">
+                    <span>Min Quantity (0 = Auto Adaptive)</span>
+                    <RenkoNumericInput
+                      value={chartSettings.bigTradesMinQty ?? 0}
+                      testId="setting-bigtrades-min-qty"
+                      ariaLabel="Big Trades Min Quantity"
+                      allowDecimal
+                      min={0}
+                      onCommit={(v) => applyAndPersist({ bigTradesMinQty: Math.max(0, v) })}
+                    />
+                  </div>
+                  <div className="tv-setting-row">
+                    <span>Max Quantity (0 = Unlimited)</span>
+                    <RenkoNumericInput
+                      value={chartSettings.bigTradesMaxQty ?? 0}
+                      testId="setting-bigtrades-max-qty"
+                      ariaLabel="Big Trades Max Quantity"
+                      allowDecimal
+                      min={0}
+                      onCommit={(v) => applyAndPersist({ bigTradesMaxQty: Math.max(0, v) })}
+                    />
+                  </div>
+                  <div className="tv-setting-row">
+                    <span>Min Notional Value (0 = Auto)</span>
+                    <RenkoNumericInput
+                      value={chartSettings.bigTradesMinNotional ?? 0}
+                      testId="setting-bigtrades-min-notional"
+                      ariaLabel="Big Trades Min Notional"
+                      min={0}
+                      onCommit={(v) => applyAndPersist({ bigTradesMinNotional: Math.max(0, Math.round(v)) })}
+                    />
+                  </div>
+                  <SettingSelectRow
+                    label="Split-Order Aggregation Window"
+                    value={String(chartSettings.bigTradesAggregationMs ?? 0)}
+                    testId="setting-bigtrades-agg-ms"
+                    options={[
+                      { value: '0', label: 'Auto (15s on Auto / Off on Manual)' },
+                      { value: '150', label: '150 ms (HFT Sweep)' },
+                      { value: '500', label: '500 ms (Algo Split)' },
+                      { value: '1000', label: '1 Second' },
+                      { value: '5000', label: '5 Seconds' },
+                      { value: '15000', label: '15 Seconds' },
+                    ]}
+                    onChange={(val) => applyAndPersist({ bigTradesAggregationMs: Number(val) })}
+                  />
+                  <SettingSelectRow
+                    label="Historical Lookback"
+                    value={String(chartSettings.bigTradesLookbackDays ?? 30)}
+                    testId="setting-bigtrades-lookback-days"
+                    options={[
+                      { value: '30', label: '30 Days' },
+                      { value: '60', label: '60 Days' },
+                      { value: '90', label: '90 Days' },
+                      { value: '180', label: '180 Days' },
+                    ]}
+                    onChange={(val) => applyAndPersist({ bigTradesLookbackDays: Number(val) })}
+                  />
+                </div>
+
+                <div className="tv-settings-group">
+                  <div className="tv-settings-group-label">Visual Style &amp; Alerts</div>
+                  <SettingSelectRow
+                    label="Marker Shape"
+                    value={chartSettings.bigTradesShape ?? 'circle'}
+                    testId="setting-bigtrades-shape"
+                    options={[
+                      { value: 'circle', label: 'Circle / 3D Sphere' },
+                      { value: 'square', label: 'Square / Box (ATAS)' },
+                      { value: 'diamond', label: 'Diamond (Whale)' },
+                      { value: 'triangle', label: 'Directional Triangle (▲ / ▼)' },
+                    ]}
+                    onChange={(val) => applyAndPersist({ bigTradesShape: val as BigTradeShape })}
+                  />
+                  <SettingSelectRow
+                    label="Bubble Scaling Mode"
+                    value={chartSettings.bigTradesSizeMode ?? 'proportional'}
+                    testId="setting-bigtrades-size-mode"
+                    options={[
+                      { value: 'proportional', label: 'Proportional to Size' },
+                      { value: 'fixed', label: 'Fixed Uniform Size' },
+                    ]}
+                    onChange={(val) => applyAndPersist({ bigTradesSizeMode: val as BigTradeSizeMode })}
+                  />
+                  <div className="tv-setting-row">
+                    <span>Radius Range (Min / Max px)</span>
+                    <div className="tv-setting-controls" style={{ gap: 6 }}>
+                      <RenkoNumericInput
+                        value={chartSettings.bigTradesMinRadius ?? 10}
+                        testId="setting-bigtrades-min-radius"
+                        ariaLabel="Big Trades Min Radius"
+                        min={6}
+                        max={20}
+                        onCommit={(v) => applyAndPersist({ bigTradesMinRadius: Math.round(v) })}
+                      />
+                      <span style={{ opacity: 0.6 }}>–</span>
+                      <RenkoNumericInput
+                        value={chartSettings.bigTradesMaxRadius ?? 20}
+                        testId="setting-bigtrades-max-radius"
+                        ariaLabel="Big Trades Max Radius"
+                        min={10}
+                        max={36}
+                        onCommit={(v) => applyAndPersist({ bigTradesMaxRadius: Math.round(v) })}
+                      />
+                    </div>
+                  </div>
+                  <SettingSelectRow
+                    label="Text Label Inside Marker"
+                    value={chartSettings.bigTradesLabelMode ?? 'qty'}
+                    testId="setting-bigtrades-label-mode"
+                    options={[
+                      { value: 'qty', label: 'Quantity (e.g. 2.5K)' },
+                      { value: 'notional', label: 'Notional Value (e.g. $120K)' },
+                      { value: 'both', label: 'Qty · Notional' },
+                      { value: 'none', label: 'Hidden (Clean Glyph)' },
+                    ]}
+                    onChange={(val) => applyAndPersist({ bigTradesLabelMode: val as BigTradeLabelMode })}
+                  />
+                  <div className="tv-setting-row">
+                    <span>Buy / Sell Colors</span>
+                    <div className="tv-setting-controls">
+                      <TradingViewColorPicker
+                        color={chartSettings.bigTradesBuyColor ?? '#22C55E'}
+                        showOpacity={false}
+                        testId="setting-bigtrades-buy-color"
+                        ariaLabel="Big Trades Buy Color"
+                        onApply={(hex) => applyAndPersist({ bigTradesBuyColor: hex })}
+                      />
+                      <TradingViewColorPicker
+                        color={chartSettings.bigTradesSellColor ?? '#EF4444'}
+                        showOpacity={false}
+                        testId="setting-bigtrades-sell-color"
+                        ariaLabel="Big Trades Sell Color"
+                        onApply={(hex) => applyAndPersist({ bigTradesSellColor: hex })}
+                      />
+                    </div>
+                  </div>
+                  <div className="tv-setting-row">
+                    <span>Opacity ({Math.round((chartSettings.bigTradesOpacity ?? 1) * 100)}%)</span>
+                    <input
+                      type="range"
+                      data-testid="setting-bigtrades-opacity"
+                      min={0.15}
+                      max={1}
+                      step={0.05}
+                      value={chartSettings.bigTradesOpacity ?? 1}
+                      onChange={(e) => applyAndPersist({ bigTradesOpacity: Number(e.target.value) })}
+                      style={{ width: 130 }}
+                    />
+                  </div>
+                  <SettingToggleRow
+                    label="Highlight Ultra-Whale Prints (Gold Halo)"
+                    checked={chartSettings.bigTradesWhaleHighlight !== false}
+                    onChange={(v) => applyAndPersist({ bigTradesWhaleHighlight: v })}
+                    testId="setting-bigtrades-whale-highlight"
+                  />
+                  <SettingToggleRow
+                    label="Live Audio Alert Chime"
+                    checked={Boolean(chartSettings.bigTradesAudioAlert)}
+                    onChange={(v) => applyAndPersist({ bigTradesAudioAlert: v })}
+                    testId="setting-bigtrades-audio-alert"
+                  >
+                    <button
+                      type="button"
+                      className="tv-setting-btn"
+                      data-testid="setting-bigtrades-test-chime"
+                      title="Test Big Trade Alert Sound"
+                      onClick={() => playBigTradeChime('BUY', true, { force: true })}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        padding: '3px 8px',
+                        fontSize: 11,
+                        borderRadius: 4,
+                        border: '1px solid var(--color-border, #363c4e)',
+                        background: 'var(--color-bg-secondary, #1e222d)',
+                        color: 'var(--color-text-primary, #d1d4dc)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <Volume2 size={12} />
+                      <span>Test</span>
+                    </button>
+                  </SettingToggleRow>
                 </div>
               </div>
             )}

@@ -14,9 +14,14 @@ import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { getTimeframeDurationMs, parseCanonicalTimeframe } from '../feeds/timeframe-utils';
 import type {
   CandleQueryFilter,
+  FootprintClusterQueryFilter,
+  InstrumentPurgeResult,
   LargeOrderEvent,
   LargeOrderQueryFilter,
+  StorageQuotaEnforcementResult,
   StoredCandle,
+  StoredFootprintCluster,
+  SymbolStorageInventoryItem,
   TimeSalesQueryFilter,
   TimeSalesTick,
 } from './types';
@@ -48,7 +53,62 @@ const TIMEFRAME_BUCKET_MS: Record<string, number> = {
 };
 
 function sanitizePathSegment(raw: string): string {
-  return raw.trim().toUpperCase().replace(/[^A-Z0-9._-]/g, '_');
+  const cleaned = raw
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^\.+|\.+$/g, '');
+  return cleaned.length > 0 ? cleaned : '_';
+}
+
+/**
+ * Resolves `path.join(rootDir, segment)` and guarantees the resolved path is strictly
+ * contained inside `rootDir` (blocks `.`, `..`, symlink/drive escape). Returns `null` if unsafe.
+ */
+function resolveContainedSegmentDir(rootDir: string, segment: string): string | null {
+  if (!segment || segment === '.' || segment === '..' || segment === '_') return null;
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(resolvedRoot, segment);
+  const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+  if (!resolvedTarget.startsWith(prefix) || resolvedTarget === resolvedRoot) {
+    return null;
+  }
+  return resolvedTarget;
+}
+
+/** Recursively removes empty subdirectories under `rootDir` (never removes `rootDir` itself). */
+function pruneEmptySubdirs(rootDir: string): void {
+  if (!fs.existsSync(rootDir)) return;
+  const resolvedRoot = path.resolve(rootDir);
+  const walk = (dir: string): boolean => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    let hasRemaining = false;
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const subEmpty = walk(full);
+        if (subEmpty) {
+          try {
+            fs.rmdirSync(full);
+          } catch {
+            hasRemaining = true;
+          }
+        } else {
+          hasRemaining = true;
+        }
+      } else {
+        hasRemaining = true;
+      }
+    }
+    return !hasRemaining && path.resolve(dir) !== resolvedRoot;
+  };
+  walk(resolvedRoot);
 }
 
 /**
@@ -80,6 +140,65 @@ function safeFinite(val: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+const PARQUET_DAY_REGEX = /^day-(\d{4})-(\d{2})-(\d{2})(?:-|\.parquet$)/i;
+
+/**
+ * Parses a daily UTC partition filename (`day-YYYY-MM-DD-*.parquet`) into its inclusive
+ * UTC day range `[startMs, endMs]`. Returns `null` for legacy `part-*.parquet` files.
+ */
+export function parseParquetDayRangeMs(filePath: string): { startMs: number; endMs: number } | null {
+  const base = path.basename(filePath);
+  const match = PARQUET_DAY_REGEX.exec(base);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const startMs = Date.UTC(year, month - 1, day, 0, 0, 0, 0);
+  if (!Number.isFinite(startMs)) return null;
+  // Reject calendar rollovers such as 2024-02-31 -> 2024-03-02
+  const check = new Date(startMs);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { startMs, endMs: startMs + 86_400_000 - 1 };
+}
+
+/**
+ * Date-prunes a list of Parquet files against `[startTimeMs, endTimeMs]`.
+ * Legacy non-`day-` files (e.g. `part-*.parquet`) are always retained for backward compatibility.
+ */
+export function selectDatePrunedParquetFiles(
+  files: readonly string[],
+  startTimeMs?: number,
+  endTimeMs?: number,
+): string[] {
+  const hasStart = typeof startTimeMs === 'number' && Number.isFinite(startTimeMs) && startTimeMs > 0;
+  const hasEnd = typeof endTimeMs === 'number' && Number.isFinite(endTimeMs) && endTimeMs > 0;
+  if (!hasStart && !hasEnd) {
+    return [...files];
+  }
+  const minMs = hasStart ? Math.trunc(startTimeMs!) : -Infinity;
+  const maxMs = hasEnd ? Math.trunc(endTimeMs!) : Infinity;
+  const selected: string[] = [];
+  for (const f of files) {
+    const dayRange = parseParquetDayRangeMs(f);
+    if (!dayRange) {
+      selected.push(f);
+      continue;
+    }
+    if (dayRange.endMs >= minMs && dayRange.startMs <= maxMs) {
+      selected.push(f);
+    }
+  }
+  return selected;
+}
+
 function listParquetFilesRecursive(dirPath: string): { count: number; totalBytes: number; files: string[] } {
   if (!fs.existsSync(dirPath)) {
     return { count: 0, totalBytes: 0, files: [] };
@@ -88,7 +207,12 @@ function listParquetFilesRecursive(dirPath: string): { count: number; totalBytes
   let totalBytes = 0;
 
   const walk = (current: string) => {
-    const entries = fs.readdirSync(current, { withFileTypes: true });
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
     for (const entry of entries) {
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
@@ -147,7 +271,7 @@ export class DuckDbMarketStore {
     );
     this.rollingTickRetentionMs = Math.max(
       60_000,
-      Math.trunc(options.rollingTickRetentionMs ?? DEFAULT_ROLLING_INTRADAY_RETENTION_MS),
+      Math.trunc(options.rollingTickRetentionMs ?? DEFAULT_ROLLING_TICK_RETENTION_MS),
     );
     this.rollingDailyPlusRetentionMs = Math.max(
       this.rollingIntradayRetentionMs,
@@ -271,6 +395,28 @@ export class DuckDbMarketStore {
         event_type VARCHAR NOT NULL,
         threshold_used DOUBLE NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS footprint_clusters (
+        instrument_id VARCHAR NOT NULL,
+        symbol VARCHAR NOT NULL,
+        provider VARCHAR NOT NULL,
+        product_type VARCHAR NOT NULL,
+        timeframe VARCHAR NOT NULL,
+        candle_open_ms BIGINT NOT NULL,
+        tick_size DOUBLE NOT NULL,
+        total_bid_volume DOUBLE NOT NULL,
+        total_ask_volume DOUBLE NOT NULL,
+        total_unclassified_volume DOUBLE NOT NULL DEFAULT 0,
+        candle_delta DOUBLE NOT NULL,
+        total_volume DOUBLE NOT NULL,
+        trade_count BIGINT NOT NULL DEFAULT 0,
+        provenance VARCHAR NOT NULL,
+        aggressor_classification VARCHAR NOT NULL,
+        is_estimated BOOLEAN NOT NULL DEFAULT FALSE,
+        levels_json VARCHAR NOT NULL,
+        updated_at_ms BIGINT NOT NULL,
+        PRIMARY KEY (instrument_id, timeframe, candle_open_ms)
+      );
     `);
 
     this.conn = conn;
@@ -302,13 +448,14 @@ export class DuckDbMarketStore {
     this.parquetGlobCache.clear();
   }
 
-  public async checkpoint(): Promise<void> {
-    if (!this.conn || this.dbPath === ':memory:') return;
-    await this.withLock(async (conn) => {
+  public async checkpoint(): Promise<boolean> {
+    if (!this.conn || this.dbPath === ':memory:') return true;
+    return this.withLock(async (conn) => {
       try {
         await conn.run('CHECKPOINT;');
+        return true;
       } catch {
-        // Ignore non-fatal background checkpoint failure
+        return false;
       } finally {
         this.cachedDiskUsage = null;
       }
@@ -448,12 +595,21 @@ export class DuckDbMarketStore {
           appender.endRow();
 
           const bKey = `${cleanInst}::${cleanTf}`;
+          const isForexInst = cleanInst.startsWith('EXNESS:') || (c.provider || '').toUpperCase() === 'EXNESS_API';
           const isDailyPlus =
             cleanTf === '1D' || cleanTf === '1d' || cleanTf === '2D' || cleanTf === '3D' ||
             cleanTf === '1W' || cleanTf === '1w' || cleanTf === '1wk' ||
             cleanTf === '1M' || cleanTf === '1mo' || cleanTf === '3M' || cleanTf === '6M' || cleanTf === '12M' ||
             cleanTf === 'D' || cleanTf === 'W' || cleanTf === 'M';
-          const retMs = isDailyPlus ? this.rollingDailyPlusRetentionMs : this.rollingIntradayRetentionMs;
+          const isForexHourly =
+            isForexInst &&
+            (cleanTf === '1h' || cleanTf === '2h' || cleanTf === '4h' || cleanTf === '6h' || cleanTf === '8h' || cleanTf === '12h');
+          const forexTwoYearMs = Math.max(this.rollingIntradayRetentionMs, 730 * 86_400_000);
+          const retMs = isForexInst && (cleanTf === '1D' || cleanTf === '1d' || isForexHourly)
+            ? forexTwoYearMs
+            : isDailyPlus
+              ? this.rollingDailyPlusRetentionMs
+              : this.rollingIntradayRetentionMs;
           const prev = touchedBounds.get(bKey);
           if (!prev) {
             touchedBounds.set(bKey, { minMs: openMs, maxMs: openMs, retentionMs: retMs });
@@ -506,6 +662,9 @@ export class DuckDbMarketStore {
         WHERE candles.instrument_id = bounds.instrument_id
           AND candles.timeframe = bounds.timeframe
           AND candles.open_time_ms <= bounds.max_open_ms - CASE
+            WHEN (candles.provider = 'EXNESS_API' OR candles.instrument_id LIKE 'EXNESS:%')
+              AND candles.timeframe IN ('1D', '1d', '1h', '2h', '4h', '6h', '8h', '12h')
+              THEN ${Math.max(this.rollingIntradayRetentionMs, 730 * 86_400_000)}
             WHEN candles.timeframe IN ('1D', '1d', '2D', '3D', '1W', '1w', '1wk', '1M', '1mo', '3M', '6M', '12M', 'D', 'W', 'M')
               THEN ${this.rollingDailyPlusRetentionMs}
             ELSE ${this.rollingIntradayRetentionMs}
@@ -749,6 +908,98 @@ export class DuckDbMarketStore {
     });
   }
 
+  /**
+   * Vectorized DuckDB resampling from locally stored `1h` bars for multi-hour timeframes
+   * (`2h`, `4h`, `6h`, `8h`, `12h`) so a 2-year `1h` archive serves all higher intraday timeframes in <5ms.
+   */
+  public async resampleCandlesFrom1h(filter: CandleQueryFilter): Promise<StoredCandle[]> {
+    const tf = filter.timeframe.trim();
+    const bucketMs = TIMEFRAME_BUCKET_MS[tf] ?? getTimeframeDurationMs(tf);
+    if (!bucketMs || bucketMs <= 3_600_000 || bucketMs > 43_200_000 || bucketMs % 3_600_000 !== 0) {
+      return [];
+    }
+
+    const cleanInst = filter.instrumentId.trim().toUpperCase();
+    const limit = Math.max(1, Math.min(50_000, filter.limit ?? 500));
+    const instLit = escapeSqlLiteral(cleanInst);
+    const targetTfLit = escapeSqlLiteral(tf);
+
+    return this.withLock(async (conn) => {
+      const globSql = this.getCandleParquetGlobSql(cleanInst, '1h');
+      const predicates: string[] = [`instrument_id = '${instLit}'`, `timeframe = '1h'`];
+      if (typeof filter.startTimeMs === 'number' && filter.startTimeMs > 0) {
+        predicates.push(`open_time_ms >= ${Math.trunc(filter.startTimeMs)}`);
+      }
+      if (typeof filter.endTimeMs === 'number' && filter.endTimeMs > 0) {
+        predicates.push(`open_time_ms <= ${Math.trunc(filter.endTimeMs)}`);
+      }
+      const whereClause = predicates.join(' AND ');
+
+      let raw1hSql = `SELECT * FROM candles WHERE ${whereClause}`;
+      if (globSql) {
+        raw1hSql = `
+          SELECT * EXCLUDE (rn) FROM (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY open_time_ms ORDER BY updated_at_ms DESC) AS rn
+            FROM (
+              SELECT * FROM candles WHERE ${whereClause}
+              UNION ALL BY NAME
+              SELECT * FROM read_parquet(${globSql}) WHERE ${whereClause}
+            )
+          ) WHERE rn = 1
+        `;
+      }
+
+      const sql = `
+        SELECT * FROM (
+          SELECT
+            instrument_id,
+            ANY_VALUE(symbol) AS symbol,
+            ANY_VALUE(provider) AS provider,
+            ANY_VALUE(product_type) AS product_type,
+            '${targetTfLit}' AS timeframe,
+            ((open_time_ms // ${bucketMs}) * ${bucketMs})::BIGINT AS bucket_open_ms,
+            arg_min(open, open_time_ms) AS open,
+            MAX(high) AS high,
+            MIN(low) AS low,
+            arg_max(close, open_time_ms) AS close,
+            SUM(volume) AS volume,
+            SUM(buy_volume) AS buy_volume,
+            SUM(sell_volume) AS sell_volume,
+            SUM(trade_count)::BIGINT AS trade_count,
+            BOOL_AND(is_complete) AS is_complete,
+            'duckdb_resampled' AS source,
+            MAX(updated_at_ms) AS updated_at_ms
+          FROM (${raw1hSql})
+          GROUP BY instrument_id, bucket_open_ms
+          ORDER BY bucket_open_ms DESC
+          LIMIT ${limit}
+        )
+        ORDER BY bucket_open_ms ASC;
+      `;
+
+      const reader = await conn.runAndReadAll(sql);
+      return reader.getRowObjects().map((r) => ({
+        instrumentId: String(r.instrument_id),
+        symbol: String(r.symbol),
+        provider: String(r.provider),
+        productType: String(r.product_type),
+        timeframe: String(r.timeframe),
+        openTimeMs: Number(r.bucket_open_ms),
+        open: Number(r.open),
+        high: Number(r.high),
+        low: Number(r.low),
+        close: Number(r.close),
+        volume: Number(r.volume),
+        buyVolume: Number(r.buy_volume ?? 0),
+        sellVolume: Number(r.sell_volume ?? 0),
+        tradeCount: Number(r.trade_count ?? 0),
+        isComplete: Boolean(r.is_complete),
+        source: String(r.source),
+        updatedAtMs: Number(r.updated_at_ms),
+      }));
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // 2. Time & Sales Tape: C++ Appender Batch Ingestion & Filtered Queries
   // ---------------------------------------------------------------------------
@@ -805,11 +1056,12 @@ export class DuckDbMarketStore {
       }
 
       let needsTickPrune = false;
+      const nextBounds = new Map<string, { minMs: number; maxMs: number }>();
       for (const [instKey, batch] of touchedTickInsts.entries()) {
         const cached = this.tickBoundsCache.get(instKey);
         if (!cached) {
           needsTickPrune = true;
-          this.tickBoundsCache.set(instKey, {
+          nextBounds.set(instKey, {
             minMs: Math.max(batch.minMs, batch.maxMs - this.rollingTickRetentionMs + 1),
             maxMs: batch.maxMs,
           });
@@ -818,36 +1070,91 @@ export class DuckDbMarketStore {
           const mergedMax = Math.max(cached.maxMs, batch.maxMs);
           if (mergedMax - mergedMin >= this.rollingTickRetentionMs) {
             needsTickPrune = true;
-            cached.minMs = Math.max(mergedMin, mergedMax - this.rollingTickRetentionMs + 1);
+            nextBounds.set(instKey, {
+              minMs: Math.max(mergedMin, mergedMax - this.rollingTickRetentionMs + 1),
+              maxMs: mergedMax,
+            });
           } else {
-            cached.minMs = mergedMin;
+            nextBounds.set(instKey, { minMs: mergedMin, maxMs: mergedMax });
           }
-          cached.maxMs = mergedMax;
         }
       }
 
-      const tickPruneSql = needsTickPrune
-        ? `
-        DELETE FROM time_sales
-        USING (
-          SELECT
-            t.instrument_id,
-            MAX(t.timestamp_ms) AS max_ts_ms
-          FROM time_sales t
-          INNER JOIN (SELECT DISTINCT instrument_id FROM stage_time_sales) s
-            ON t.instrument_id = s.instrument_id
-          GROUP BY t.instrument_id
-        ) bounds
-        WHERE time_sales.instrument_id = bounds.instrument_id
-          AND time_sales.timestamp_ms <= bounds.max_ts_ms - ${this.rollingTickRetentionMs};`
-        : '';
+      let archivedAny = false;
+      try {
+        await conn.run(`
+          INSERT OR IGNORE INTO time_sales
+          SELECT * FROM stage_time_sales;
+        `);
 
-      await conn.run(`
-        INSERT OR IGNORE INTO time_sales
-        SELECT * FROM stage_time_sales;
-        ${tickPruneSql}
-        DELETE FROM stage_time_sales;
-      `);
+        if (needsTickPrune) {
+          // Archive expiring hot ticks to daily UTC ZSTD Parquet BEFORE pruning from hot DuckDB
+          // (using naive UTC `epoch_ms(timestamp_ms)` so non-UTC OS timezones never shift day keys!)
+          const expiringGroups = (
+            await conn.runAndReadAll(`
+              SELECT
+                t.instrument_id,
+                strftime(epoch_ms(t.timestamp_ms), '%Y-%m-%d') AS utc_day,
+                MAX(bounds.cutoff_ms) AS cutoff_ms
+              FROM time_sales t
+              INNER JOIN (
+                SELECT
+                  t2.instrument_id,
+                  MAX(t2.timestamp_ms) - ${this.rollingTickRetentionMs} AS cutoff_ms
+                FROM time_sales t2
+                INNER JOIN (SELECT DISTINCT instrument_id FROM stage_time_sales) s
+                  ON t2.instrument_id = s.instrument_id
+                GROUP BY t2.instrument_id
+              ) bounds
+                ON t.instrument_id = bounds.instrument_id
+              WHERE t.timestamp_ms <= bounds.cutoff_ms
+              GROUP BY t.instrument_id, utc_day;
+            `)
+          ).getRowObjects();
+
+          if (expiringGroups.length > 0) {
+            const stamp = `${Date.now()}`;
+            for (const g of expiringGroups) {
+              const inst = String(g.instrument_id);
+              const utcDay = String(g.utc_day);
+              const cutoffMs = Math.trunc(Number(g.cutoff_ms));
+              if (!inst || !/^\d{4}-\d{2}-\d{2}$/.test(utcDay) || !Number.isFinite(cutoffMs)) {
+                continue;
+              }
+              const targetDir = path.join(this.parquetRootDir, 'time_sales', sanitizePathSegment(inst));
+              fs.mkdirSync(targetDir, { recursive: true });
+              const outFile = path.join(targetDir, `day-${utcDay}-${stamp}-${++this.parquetSeq}.parquet`);
+              const instLit = escapeSqlLiteral(inst);
+              const groupWhere = `instrument_id = '${instLit}' AND timestamp_ms <= ${cutoffMs} AND strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') = '${utcDay}'`;
+              await conn.run(
+                `COPY (
+                   SELECT * FROM time_sales
+                   WHERE ${groupWhere}
+                   ORDER BY timestamp_ms ASC
+                 ) TO '${toDuckSqlPath(outFile)}' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+              );
+              archivedAny = true;
+              // Delete ONLY this archived group immediately after COPY succeeds (never deletes unarchived rows)
+              await conn.run(`DELETE FROM time_sales WHERE ${groupWhere};`);
+            }
+          }
+        }
+
+        // Advance tickBoundsCache only after INSERT and any archive/prune succeed
+        for (const [instKey, bounds] of nextBounds.entries()) {
+          this.tickBoundsCache.set(instKey, bounds);
+        }
+      } finally {
+        if (archivedAny) {
+          this.cachedDiskUsage = null;
+          this.parquetGlobCache.clear();
+        }
+        try {
+          await conn.run(`DELETE FROM stage_time_sales;`);
+        } catch {
+          // Best-effort staging cleanup
+        }
+      }
 
       return ticks.length;
     });
@@ -860,35 +1167,46 @@ export class DuckDbMarketStore {
     return this.withLock(async (conn) => {
       const instLit = escapeSqlLiteral(cleanInst);
       const clauses: string[] = [`instrument_id = '${instLit}'`];
-      if (typeof filter.startTimeMs === 'number' && filter.startTimeMs > 0) {
+      if (typeof filter.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs) && filter.startTimeMs > 0) {
         clauses.push(`timestamp_ms >= ${Math.trunc(filter.startTimeMs)}`);
       }
-      if (typeof filter.endTimeMs === 'number' && filter.endTimeMs > 0) {
+      if (typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) && filter.endTimeMs > 0) {
         clauses.push(`timestamp_ms <= ${Math.trunc(filter.endTimeMs)}`);
       }
       if (filter.side === 'BUY' || filter.side === 'SELL') {
         clauses.push(`side = '${filter.side}'`);
       }
-      if (typeof filter.minQty === 'number' && filter.minQty > 0) {
+      if (typeof filter.minQty === 'number' && Number.isFinite(filter.minQty) && filter.minQty > 0) {
         clauses.push(`qty >= ${Number(filter.minQty)}`);
       }
-      if (typeof filter.minQuoteValue === 'number' && filter.minQuoteValue > 0) {
+      if (typeof filter.minQuoteValue === 'number' && Number.isFinite(filter.minQuoteValue) && filter.minQuoteValue > 0) {
         clauses.push(`quote_value >= ${Number(filter.minQuoteValue)}`);
       }
       const whereSql = clauses.join(' AND ');
 
       const parquetDir = path.join(this.parquetRootDir, 'time_sales', sanitizePathSegment(cleanInst));
       const pqInfo = listParquetFilesRecursive(parquetDir);
+      const matchedParquetFiles =
+        pqInfo.count > 0
+          ? selectDatePrunedParquetFiles(pqInfo.files, filter.startTimeMs, filter.endTimeMs)
+          : [];
 
       let sourceSql = `SELECT * FROM time_sales WHERE ${whereSql}`;
-      if (pqInfo.count > 0) {
-        const globPattern = toDuckSqlPath(path.join(parquetDir, '*.parquet'));
+      if (matchedParquetFiles.length > 0) {
+        const parquetReadExpr =
+          matchedParquetFiles.length === pqInfo.count
+            ? `read_parquet('${toDuckSqlPath(path.join(parquetDir, '*.parquet'))}', union_by_name=true)`
+            : `read_parquet([${matchedParquetFiles.map((fp) => `'${toDuckSqlPath(fp)}'`).join(', ')}], union_by_name=true)`;
         sourceSql = `
-          SELECT DISTINCT * FROM (
+          SELECT * FROM (
             SELECT * FROM time_sales WHERE ${whereSql}
-            UNION ALL
-            SELECT * FROM read_parquet('${globPattern}') WHERE ${whereSql}
+            UNION ALL BY NAME
+            SELECT * FROM ${parquetReadExpr} WHERE ${whereSql}
           )
+          QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY instrument_id, timestamp_ms, trade_id
+            ORDER BY timestamp_ms DESC
+          ) = 1
         `;
       }
 
@@ -1144,24 +1462,29 @@ export class DuckDbMarketStore {
         }
       }
 
-      // 2. Archive Time & Sales partitioned by instrument_id
+      // 2. Archive Time & Sales partitioned by (instrument_id, UTC YYYY-MM-DD) using naive UTC `epoch_ms`
       const tsGroups = (
         await conn.runAndReadAll(
           cutoffClause !== null
-            ? `SELECT DISTINCT instrument_id FROM time_sales WHERE timestamp_ms < ${cutoffClause}`
-            : `SELECT DISTINCT instrument_id FROM time_sales`,
+            ? `SELECT DISTINCT instrument_id, strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') AS utc_day FROM time_sales WHERE timestamp_ms < ${cutoffClause}`
+            : `SELECT DISTINCT instrument_id, strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') AS utc_day FROM time_sales`,
         )
       ).getRowObjects();
 
       for (const g of tsGroups) {
         const inst = String(g.instrument_id);
+        const utcDay = String(g.utc_day);
+        if (!inst || !/^\d{4}-\d{2}-\d{2}$/.test(utcDay)) continue;
         const targetDir = path.join(this.parquetRootDir, 'time_sales', sanitizePathSegment(inst));
         fs.mkdirSync(targetDir, { recursive: true });
-        const outFile = path.join(targetDir, `part-${stamp}-${++this.parquetSeq}.parquet`);
+        const outFile =
+          cutoffClause !== null
+            ? path.join(targetDir, `day-${utcDay}-${stamp}-${++this.parquetSeq}.parquet`)
+            : path.join(targetDir, `day-${utcDay}-snapshot.parquet`);
         const cond =
           cutoffClause !== null
-            ? `instrument_id = '${escapeSqlLiteral(inst)}' AND timestamp_ms < ${cutoffClause}`
-            : `instrument_id = '${escapeSqlLiteral(inst)}'`;
+            ? `instrument_id = '${escapeSqlLiteral(inst)}' AND timestamp_ms < ${cutoffClause} AND strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') = '${utcDay}'`
+            : `instrument_id = '${escapeSqlLiteral(inst)}' AND strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') = '${utcDay}'`;
 
         await conn.run(
           `COPY (SELECT * FROM time_sales WHERE ${cond} ORDER BY timestamp_ms ASC)
@@ -1192,6 +1515,18 @@ export class DuckDbMarketStore {
         if (cutoffClause !== null) {
           prunedRows += Number(loCountRow?.c ?? 0);
           await conn.run(`DELETE FROM large_orders WHERE ${loCond}`);
+        }
+      }
+
+      // 4. Prune old pre-indexed Footprint Clusters beyond retention cutoff so DuckDB stays bounded
+      if (cutoffClause !== null) {
+        const fpCountRow = (
+          await conn.runAndReadAll(`SELECT COUNT(*) AS c FROM footprint_clusters WHERE candle_open_ms < ${cutoffClause}`)
+        ).getRowObjects()[0];
+        const oldFpCount = Number(fpCountRow?.c ?? 0);
+        if (oldFpCount > 0) {
+          prunedRows += oldFpCount;
+          await conn.run(`DELETE FROM footprint_clusters WHERE candle_open_ms < ${cutoffClause}`);
         }
       }
 
@@ -1302,6 +1637,833 @@ export class DuckDbMarketStore {
     });
   }
 
+  /**
+   * Persist pre-indexed Footprint price-level clusters via high-speed C++ DuckDBAppender +
+   * single set-based upsert (zero row-by-row SQL lock contention). Never lets an estimated
+   * cluster overwrite a real-tick cluster.
+   */
+  public async upsertFootprintClustersBatch(clusters: readonly StoredFootprintCluster[]): Promise<number> {
+    if (clusters.length === 0) return 0;
+    return this.withLock(async (conn) => {
+      await conn.run(`
+        CREATE TEMP TABLE IF NOT EXISTS stage_footprint_clusters (
+          instrument_id VARCHAR NOT NULL,
+          symbol VARCHAR NOT NULL,
+          provider VARCHAR NOT NULL,
+          product_type VARCHAR NOT NULL,
+          timeframe VARCHAR NOT NULL,
+          candle_open_ms BIGINT NOT NULL,
+          tick_size DOUBLE NOT NULL,
+          total_bid_volume DOUBLE NOT NULL,
+          total_ask_volume DOUBLE NOT NULL,
+          total_unclassified_volume DOUBLE NOT NULL,
+          candle_delta DOUBLE NOT NULL,
+          total_volume DOUBLE NOT NULL,
+          trade_count BIGINT NOT NULL,
+          provenance VARCHAR NOT NULL,
+          aggressor_classification VARCHAR NOT NULL,
+          is_estimated BOOLEAN NOT NULL,
+          levels_json VARCHAR NOT NULL,
+          updated_at_ms BIGINT NOT NULL
+        );
+      `);
+      await conn.run('BEGIN TRANSACTION;');
+      let written = 0;
+      try {
+        await conn.run('DELETE FROM stage_footprint_clusters;');
+        const appender = await conn.createAppender('stage_footprint_clusters');
+        try {
+          for (const cl of clusters) {
+            const normInst = cl.instrumentId?.trim().toUpperCase();
+            const normTf = cl.timeframe?.trim();
+            if (!normInst || !normTf || !Number.isFinite(cl.candleOpenMs) || cl.levelsPacked.length === 0) {
+              continue;
+            }
+            appender.appendVarchar(normInst);
+            appender.appendVarchar(cl.symbol.trim().toUpperCase());
+            appender.appendVarchar(cl.provider);
+            appender.appendVarchar(cl.productType);
+            appender.appendVarchar(normTf);
+            appender.appendBigInt(BigInt(Math.trunc(cl.candleOpenMs)));
+            appender.appendDouble(safeFinite(cl.tickSize, 0.01));
+            appender.appendDouble(safeFinite(cl.totalBidVolume, 0));
+            appender.appendDouble(safeFinite(cl.totalAskVolume, 0));
+            appender.appendDouble(safeFinite(cl.totalUnclassifiedVolume, 0));
+            appender.appendDouble(safeFinite(cl.candleDelta, 0));
+            appender.appendDouble(safeFinite(cl.totalVolume, 0));
+            appender.appendBigInt(BigInt(Math.max(0, Math.trunc(safeFinite(cl.tradeCount, 0)))));
+            appender.appendVarchar(cl.provenance);
+            appender.appendVarchar(cl.aggressorClassification);
+            appender.appendBoolean(Boolean(cl.isEstimated));
+            appender.appendVarchar(JSON.stringify(cl.levelsPacked));
+            appender.appendBigInt(BigInt(Math.trunc(safeFinite(cl.updatedAtMs, Date.now()))));
+            appender.endRow();
+            written += 1;
+          }
+          appender.flushSync();
+        } finally {
+          appender.closeSync();
+        }
+
+        if (written > 0) {
+          await conn.run(`
+            INSERT INTO footprint_clusters (
+              instrument_id, symbol, provider, product_type, timeframe,
+              candle_open_ms, tick_size, total_bid_volume, total_ask_volume,
+              total_unclassified_volume, candle_delta, total_volume, trade_count,
+              provenance, aggressor_classification, is_estimated, levels_json, updated_at_ms
+            )
+            SELECT
+              instrument_id, symbol, provider, product_type, timeframe,
+              candle_open_ms, tick_size, total_bid_volume, total_ask_volume,
+              total_unclassified_volume, candle_delta, total_volume, trade_count,
+              provenance, aggressor_classification, is_estimated, levels_json, updated_at_ms
+            FROM (
+              SELECT *,
+                ROW_NUMBER() OVER (
+                  PARTITION BY instrument_id, timeframe, candle_open_ms
+                  ORDER BY is_estimated ASC, updated_at_ms DESC
+                ) AS rn
+              FROM stage_footprint_clusters
+            ) dedup
+            WHERE rn = 1
+            ON CONFLICT (instrument_id, timeframe, candle_open_ms) DO UPDATE SET
+              tick_size = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.tick_size ELSE excluded.tick_size END,
+              total_bid_volume = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.total_bid_volume ELSE excluded.total_bid_volume END,
+              total_ask_volume = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.total_ask_volume ELSE excluded.total_ask_volume END,
+              total_unclassified_volume = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.total_unclassified_volume ELSE excluded.total_unclassified_volume END,
+              candle_delta = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.candle_delta ELSE excluded.candle_delta END,
+              total_volume = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.total_volume ELSE excluded.total_volume END,
+              trade_count = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.trade_count ELSE excluded.trade_count END,
+              provenance = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.provenance ELSE excluded.provenance END,
+              aggressor_classification = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.aggressor_classification ELSE excluded.aggressor_classification END,
+              is_estimated = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN FALSE ELSE excluded.is_estimated END,
+              levels_json = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.levels_json ELSE excluded.levels_json END,
+              updated_at_ms = CASE WHEN footprint_clusters.is_estimated = FALSE AND excluded.is_estimated = TRUE THEN footprint_clusters.updated_at_ms ELSE excluded.updated_at_ms END;
+          `);
+        }
+        await conn.run('COMMIT;');
+        this.cachedDiskUsage = null;
+        return written;
+      } catch (err) {
+        try {
+          await conn.run('ROLLBACK;');
+        } catch {
+          // Ignore rollback failure
+        }
+        throw err;
+      }
+    });
+  }
+
+  public async queryFootprintClusters(filter: FootprintClusterQueryFilter): Promise<StoredFootprintCluster[]> {
+    const normInst = filter.instrumentId.trim().toUpperCase();
+    const normTf = filter.timeframe.trim();
+    const limit = Math.max(1, Math.min(5_000, Math.floor(filter.limit ?? 500)));
+    return this.withLock(async (conn) => {
+      const whereParts = ['instrument_id = $inst', 'timeframe = $tf'];
+      const bindings: Record<string, string | number> = { inst: normInst, tf: normTf, lim: limit };
+      if (typeof filter.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs)) {
+        whereParts.push('candle_open_ms >= $startMs');
+        bindings.startMs = Math.trunc(filter.startTimeMs);
+      }
+      if (typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs)) {
+        whereParts.push('candle_open_ms <= $endMs');
+        bindings.endMs = Math.trunc(filter.endTimeMs);
+      }
+      const reader = await conn.runAndReadAll(
+        `SELECT * FROM (
+          SELECT
+            instrument_id, symbol, provider, product_type, timeframe,
+            candle_open_ms, tick_size, total_bid_volume, total_ask_volume,
+            total_unclassified_volume, candle_delta, total_volume, trade_count,
+            provenance, aggressor_classification, is_estimated, levels_json, updated_at_ms
+          FROM footprint_clusters
+          WHERE ${whereParts.join(' AND ')}
+          ORDER BY candle_open_ms DESC
+          LIMIT $lim
+        ) sub
+        ORDER BY candle_open_ms ASC`,
+        bindings,
+      );
+      const rows = reader.getRowObjects();
+      const out: StoredFootprintCluster[] = [];
+      for (const r of rows) {
+        let levelsPacked: Array<[number, number, number, number, number]> = [];
+        try {
+          const parsed = JSON.parse(String(r.levels_json ?? '[]'));
+          if (Array.isArray(parsed)) {
+            levelsPacked = parsed as Array<[number, number, number, number, number]>;
+          }
+        } catch {
+          continue;
+        }
+        out.push({
+          instrumentId: String(r.instrument_id ?? ''),
+          symbol: String(r.symbol ?? ''),
+          provider: String(r.provider ?? ''),
+          productType: String(r.product_type ?? ''),
+          timeframe: String(r.timeframe ?? ''),
+          candleOpenMs: Number(r.candle_open_ms ?? 0),
+          tickSize: Number(r.tick_size ?? 0.01),
+          totalBidVolume: Number(r.total_bid_volume ?? 0),
+          totalAskVolume: Number(r.total_ask_volume ?? 0),
+          totalUnclassifiedVolume: Number(r.total_unclassified_volume ?? 0),
+          candleDelta: Number(r.candle_delta ?? 0),
+          totalVolume: Number(r.total_volume ?? 0),
+          tradeCount: Number(r.trade_count ?? 0),
+          provenance: String(r.provenance ?? 'DUCKDB_FOOTPRINT_CLUSTER'),
+          aggressorClassification: String(r.aggressor_classification ?? 'EXCHANGE_MAKER_FLAG'),
+          isEstimated: Boolean(r.is_estimated),
+          updatedAtMs: Number(r.updated_at_ms ?? 0),
+          levelsPacked,
+        });
+      }
+      return out;
+    });
+  }
+
+  public async clearFootprintClusters(instrumentId?: string): Promise<number> {
+    if (!this.conn) return 0;
+    const normInst = instrumentId?.trim().toUpperCase();
+    return this.withLock(async (conn) => {
+      const countRow = normInst
+        ? (
+            await conn.runAndReadAll(`SELECT COUNT(*) AS c FROM footprint_clusters WHERE instrument_id = $inst`, {
+              inst: normInst,
+            })
+          ).getRowObjects()[0]
+        : (await conn.runAndReadAll(`SELECT COUNT(*) AS c FROM footprint_clusters`)).getRowObjects()[0];
+      const deleted = Number(countRow?.c ?? 0);
+      if (deleted > 0) {
+        if (normInst) {
+          await conn.run(`DELETE FROM footprint_clusters WHERE instrument_id = $inst`, { inst: normInst });
+        } else {
+          await conn.run(`DELETE FROM footprint_clusters`);
+        }
+        try {
+          await conn.run('CHECKPOINT;');
+        } catch {
+          // Non-fatal
+        }
+        this.cachedDiskUsage = null;
+      }
+      return deleted;
+    });
+  }
+
+  /**
+   * Archive hot Time & Sales ticks into date-partitioned ZSTD Apache Parquet files
+   * (`parquet/time_sales/<INST>/day-YYYY-MM-DD-<stamp>-<seq>.parquet`).
+   * When `pruneFromHot` is true, archived rows matching `beforeMs` are deleted from hot `time_sales`.
+   */
+  public async archiveTicksToDailyParquet(options?: {
+    beforeMs?: number;
+    pruneFromHot?: boolean;
+  }): Promise<{ exportedFiles: string[]; prunedRows: number }> {
+    if (!this.conn) return { exportedFiles: [], prunedRows: 0 };
+    const beforeMs =
+      typeof options?.beforeMs === 'number' && Number.isFinite(options.beforeMs) && options.beforeMs > 0
+        ? Math.trunc(options.beforeMs)
+        : null;
+    const pruneFromHot = Boolean(options?.pruneFromHot);
+
+    return this.withLock(async (conn) => {
+      const exportedFiles: string[] = [];
+      let prunedRows = 0;
+      const stamp = `${Date.now()}`;
+
+      const groups = (
+        await conn.runAndReadAll(
+          beforeMs !== null
+            ? `SELECT DISTINCT instrument_id, strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') AS utc_day FROM time_sales WHERE timestamp_ms < ${beforeMs}`
+            : `SELECT DISTINCT instrument_id, strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') AS utc_day FROM time_sales`,
+        )
+      ).getRowObjects();
+
+      for (const g of groups) {
+        const inst = String(g.instrument_id);
+        const utcDay = String(g.utc_day);
+        if (!inst || !/^\d{4}-\d{2}-\d{2}$/.test(utcDay)) continue;
+
+        const targetDir = path.join(this.parquetRootDir, 'time_sales', sanitizePathSegment(inst));
+        fs.mkdirSync(targetDir, { recursive: true });
+        const outFile = pruneFromHot
+          ? path.join(targetDir, `day-${utcDay}-${stamp}-${++this.parquetSeq}.parquet`)
+          : path.join(targetDir, `day-${utcDay}-snapshot.parquet`);
+        const cond =
+          beforeMs !== null
+            ? `instrument_id = '${escapeSqlLiteral(inst)}' AND timestamp_ms < ${beforeMs} AND strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') = '${utcDay}'`
+            : `instrument_id = '${escapeSqlLiteral(inst)}' AND strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') = '${utcDay}'`;
+
+        await conn.run(
+          `COPY (SELECT * FROM time_sales WHERE ${cond} ORDER BY timestamp_ms ASC)
+           TO '${toDuckSqlPath(outFile)}' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+        );
+        exportedFiles.push(outFile);
+
+        if (pruneFromHot) {
+          const cntRes = await conn.runAndReadAll(`SELECT COUNT(*) AS c FROM time_sales WHERE ${cond}`);
+          prunedRows += Number(cntRes.getRowObjects()[0]?.c ?? 0);
+          await conn.run(`DELETE FROM time_sales WHERE ${cond}`);
+        }
+      }
+
+      if (exportedFiles.length > 0 || prunedRows > 0) {
+        this.cachedDiskUsage = null;
+        this.parquetGlobCache.clear();
+        if (pruneFromHot) {
+          this.tickBoundsCache.clear();
+        }
+      }
+      return { exportedFiles, prunedRows };
+    });
+  }
+
+  /**
+   * Smart LRU Disk Quota Enforcer:
+   * If `externalBytes + duckdbBytes + parquetBytes` exceeds `maxTotalBytes`, evicts the oldest
+   * cold ZSTD Parquet archive partitions first (prioritizing embedded `day-YYYY-MM-DD` date, then `mtimeMs`)
+   * until total usage drops to `<= 90%` of the quota ceiling.
+   * Executes inside `withLock` so no concurrent `read_parquet` query races against unlinked files.
+   */
+  public async enforceDiskQuota(
+    maxTotalBytes: number,
+    externalBytes = 0,
+  ): Promise<StorageQuotaEnforcementResult> {
+    const safeQuota = Math.max(1024, Math.trunc(maxTotalBytes));
+    const safeExternal = Math.max(0, Math.trunc(externalBytes));
+
+    return this.withLock(async () => {
+      const diskBefore = this.getDiskUsage(0);
+      const totalBytesBefore = safeExternal + diskBefore.dbSizeBytes + diskBefore.walSizeBytes + diskBefore.parquetTotalBytes;
+
+      if (totalBytesBefore <= safeQuota) {
+        return {
+          enforced: false,
+          quotaBytes: safeQuota,
+          evictedFiles: 0,
+          bytesFreed: 0,
+          totalBytesBefore,
+          totalBytesAfter: totalBytesBefore,
+        };
+      }
+
+      const targetBytes = Math.floor(safeQuota * 0.9);
+      const pq = listParquetFilesRecursive(this.parquetRootDir);
+      const candidates: Array<{ filePath: string; size: number; sortKeyMs: number }> = [];
+
+      for (const filePath of pq.files) {
+        try {
+          const st = fs.statSync(filePath);
+          const dayRange = parseParquetDayRangeMs(filePath);
+          candidates.push({
+            filePath,
+            size: st.size,
+            sortKeyMs: dayRange ? dayRange.startMs : st.mtimeMs,
+          });
+        } catch {
+          // Ignore transient stat race
+        }
+      }
+
+      // Oldest cold archive partitions first
+      candidates.sort((a, b) => a.sortKeyMs - b.sortKeyMs);
+
+      let currentTotal = totalBytesBefore;
+      let evictedFiles = 0;
+      let bytesFreed = 0;
+
+      for (const item of candidates) {
+        if (currentTotal <= targetBytes) break;
+        try {
+          fs.unlinkSync(item.filePath);
+          evictedFiles += 1;
+          bytesFreed += item.size;
+          currentTotal = Math.max(0, currentTotal - item.size);
+        } catch {
+          // Windows EPERM/EBUSY safety — skip locked file and continue
+        }
+      }
+
+      if (evictedFiles > 0) {
+        pruneEmptySubdirs(this.parquetRootDir);
+        this.cachedDiskUsage = null;
+        this.parquetGlobCache.clear();
+      }
+
+      const diskAfter = this.getDiskUsage(0);
+      const totalBytesAfter = safeExternal + diskAfter.dbSizeBytes + diskAfter.walSizeBytes + diskAfter.parquetTotalBytes;
+
+      return {
+        enforced: evictedFiles > 0,
+        quotaBytes: safeQuota,
+        evictedFiles,
+        bytesFreed,
+        totalBytesBefore,
+        totalBytesAfter,
+      };
+    });
+  }
+
+  /**
+   * FIFO Rolling Window Rollover:
+   * Automatically deletes expired historical data as new data arrives so local storage stays bounded:
+   *  - Intraday `1m`–`30m` (incl. Forex 1m Real Bid/Ask): rolling 30 days
+   *  - Forex `1h`–`12h` & `1D` OHLC: rolling 2 years (730 days)
+   *  - Other daily+ candles: rolling 5 years (1825 days)
+   *  - Pre-indexed Footprint Clusters & Large Orders: rolling 30 days
+   *  - Cold `time_sales` daily ZSTD Parquet archives: rolling 90 days (subject to 30 GB hard LRU cap)
+   */
+  public async enforceRollingWindowRollover(options?: {
+    nowMs?: number;
+    forexOhlcDays?: number;
+    intradayDays?: number;
+    footprintDays?: number;
+    largeOrderDays?: number;
+    coldTickParquetDays?: number;
+  }): Promise<{
+    prunedCandles: number;
+    prunedFootprintClusters: number;
+    prunedLargeOrders: number;
+    prunedParquetFiles: number;
+    bytesFreed: number;
+  }> {
+    if (!this.conn) {
+      return {
+        prunedCandles: 0,
+        prunedFootprintClusters: 0,
+        prunedLargeOrders: 0,
+        prunedParquetFiles: 0,
+        bytesFreed: 0,
+      };
+    }
+
+    const nowMs =
+      typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs) && options.nowMs > 0
+        ? Math.trunc(options.nowMs)
+        : Date.now();
+    const intradayMs =
+      typeof options?.intradayDays === 'number' && Number.isFinite(options.intradayDays) && options.intradayDays > 0
+        ? Math.trunc(options.intradayDays * 86_400_000)
+        : this.rollingIntradayRetentionMs;
+    const forexTwoYearMs =
+      typeof options?.forexOhlcDays === 'number' && Number.isFinite(options.forexOhlcDays) && options.forexOhlcDays > 0
+        ? Math.trunc(options.forexOhlcDays * 86_400_000)
+        : Math.max(intradayMs, 730 * 86_400_000);
+    const footprintCutoffMs =
+      nowMs -
+      Math.trunc(
+        (typeof options?.footprintDays === 'number' && Number.isFinite(options.footprintDays) && options.footprintDays > 0
+          ? options.footprintDays
+          : 30) * 86_400_000,
+      );
+    const largeOrderCutoffMs =
+      nowMs -
+      Math.trunc(
+        (typeof options?.largeOrderDays === 'number' && Number.isFinite(options.largeOrderDays) && options.largeOrderDays > 0
+          ? options.largeOrderDays
+          : 30) * 86_400_000,
+      );
+    const coldTickCutoffMs =
+      nowMs -
+      Math.trunc(
+        (typeof options?.coldTickParquetDays === 'number' &&
+        Number.isFinite(options.coldTickParquetDays) &&
+        options.coldTickParquetDays > 0
+          ? options.coldTickParquetDays
+          : 90) * 86_400_000,
+      );
+
+    return this.withLock(async (conn) => {
+      // 1. Candles FIFO rollover anchored to each series' newest bar
+      const candleCountRow = (
+        await conn.runAndReadAll(`
+          SELECT COUNT(*) AS c
+          FROM candles
+          INNER JOIN (
+            SELECT instrument_id, timeframe, MAX(open_time_ms) AS max_open_ms
+            FROM candles
+            GROUP BY instrument_id, timeframe
+          ) bounds
+            ON candles.instrument_id = bounds.instrument_id
+           AND candles.timeframe = bounds.timeframe
+          WHERE candles.open_time_ms <= bounds.max_open_ms - CASE
+            WHEN (candles.provider = 'EXNESS_API' OR candles.instrument_id LIKE 'EXNESS:%')
+              AND candles.timeframe IN ('1D', '1d', '1h', '2h', '4h', '6h', '8h', '12h')
+              THEN ${forexTwoYearMs}
+            WHEN candles.timeframe IN ('1D', '1d', '2D', '3D', '1W', '1w', '1wk', '1M', '1mo', '3M', '6M', '12M', 'D', 'W', 'M')
+              THEN ${this.rollingDailyPlusRetentionMs}
+            ELSE ${intradayMs}
+          END
+        `)
+      ).getRowObjects()[0];
+      const prunedCandles = Number(candleCountRow?.c ?? 0);
+      if (prunedCandles > 0) {
+        await conn.run(`
+          DELETE FROM candles
+          USING (
+            SELECT instrument_id, timeframe, MAX(open_time_ms) AS max_open_ms
+            FROM candles
+            GROUP BY instrument_id, timeframe
+          ) bounds
+          WHERE candles.instrument_id = bounds.instrument_id
+            AND candles.timeframe = bounds.timeframe
+            AND candles.open_time_ms <= bounds.max_open_ms - CASE
+              WHEN (candles.provider = 'EXNESS_API' OR candles.instrument_id LIKE 'EXNESS:%')
+                AND candles.timeframe IN ('1D', '1d', '1h', '2h', '4h', '6h', '8h', '12h')
+                THEN ${forexTwoYearMs}
+              WHEN candles.timeframe IN ('1D', '1d', '2D', '3D', '1W', '1w', '1wk', '1M', '1mo', '3M', '6M', '12M', 'D', 'W', 'M')
+                THEN ${this.rollingDailyPlusRetentionMs}
+              ELSE ${intradayMs}
+            END
+        `);
+        this.candleBoundsCache.clear();
+      }
+
+      // 2. Footprint clusters FIFO rollover (default 30 days)
+      const fpRow = (
+        await conn.runAndReadAll(`SELECT COUNT(*) AS c FROM footprint_clusters WHERE candle_open_ms < ${footprintCutoffMs}`)
+      ).getRowObjects()[0];
+      const prunedFootprintClusters = Number(fpRow?.c ?? 0);
+      if (prunedFootprintClusters > 0) {
+        await conn.run(`DELETE FROM footprint_clusters WHERE candle_open_ms < ${footprintCutoffMs}`);
+      }
+
+      // 3. Large orders FIFO rollover (default 30 days)
+      const loRow = (
+        await conn.runAndReadAll(`SELECT COUNT(*) AS c FROM large_orders WHERE timestamp_ms < ${largeOrderCutoffMs}`)
+      ).getRowObjects()[0];
+      const prunedLargeOrders = Number(loRow?.c ?? 0);
+      if (prunedLargeOrders > 0) {
+        await conn.run(`DELETE FROM large_orders WHERE timestamp_ms < ${largeOrderCutoffMs}`);
+        this.largeOrderBoundsCache.clear();
+      }
+
+      // 4. Cold daily UTC tick Parquet FIFO rollover (default 90 days)
+      let prunedParquetFiles = 0;
+      let bytesFreed = 0;
+      const tsParquetRoot = path.join(this.parquetRootDir, 'time_sales');
+      const pq = listParquetFilesRecursive(tsParquetRoot);
+      for (const filePath of pq.files) {
+        const dayRange = parseParquetDayRangeMs(filePath);
+        if (!dayRange || dayRange.endMs >= coldTickCutoffMs) continue;
+        try {
+          const sz = fs.statSync(filePath).size;
+          fs.unlinkSync(filePath);
+          prunedParquetFiles += 1;
+          bytesFreed += sz;
+        } catch {
+          // Windows EPERM/EBUSY safety
+        }
+      }
+      if (prunedParquetFiles > 0) {
+        pruneEmptySubdirs(tsParquetRoot);
+        this.parquetGlobCache.clear();
+      }
+
+      if (prunedCandles + prunedFootprintClusters + prunedLargeOrders > 0) {
+        try {
+          await conn.run('CHECKPOINT;');
+        } catch {
+          // Non-fatal
+        }
+      }
+      if (prunedCandles + prunedFootprintClusters + prunedLargeOrders + prunedParquetFiles > 0) {
+        this.cachedDiskUsage = null;
+      }
+
+      return {
+        prunedCandles,
+        prunedFootprintClusters,
+        prunedLargeOrders,
+        prunedParquetFiles,
+        bytesFreed,
+      };
+    });
+  }
+
+  /**
+   * Per-symbol local storage inventory across DuckDB hot tables (candles, ticks, footprint clusters)
+   * and cold ZSTD Parquet archive directories.
+   */
+  public async getSymbolStorageInventory(limit = 200): Promise<SymbolStorageInventoryItem[]> {
+    if (!this.conn) return [];
+    const safeLimit = Math.max(1, Math.min(1000, Math.floor(limit)));
+
+    return this.withLock(async (conn) => {
+      const candleRows = await conn.runAndReadAll(`
+        SELECT
+          instrument_id,
+          ANY_VALUE(symbol) AS symbol,
+          ANY_VALUE(provider) AS provider,
+          COUNT(*) AS candle_count,
+          LIST(DISTINCT timeframe) AS timeframes,
+          MIN(open_time_ms) AS min_open_ms,
+          MAX(open_time_ms) AS max_open_ms
+        FROM candles
+        GROUP BY instrument_id
+      `);
+      const tickRows = await conn.runAndReadAll(`
+        SELECT
+          instrument_id,
+          ANY_VALUE(symbol) AS symbol,
+          ANY_VALUE(provider) AS provider,
+          COUNT(*) AS tick_count,
+          MIN(timestamp_ms) AS min_ts_ms,
+          MAX(timestamp_ms) AS max_ts_ms
+        FROM time_sales
+        GROUP BY instrument_id
+      `);
+      const fpRows = await conn.runAndReadAll(`
+        SELECT
+          instrument_id,
+          ANY_VALUE(symbol) AS symbol,
+          ANY_VALUE(provider) AS provider,
+          COUNT(*) AS fp_count
+        FROM footprint_clusters
+        GROUP BY instrument_id
+      `);
+      const loRows = await conn.runAndReadAll(`
+        SELECT
+          instrument_id,
+          ANY_VALUE(symbol) AS symbol,
+          ANY_VALUE(provider) AS provider
+        FROM large_orders
+        GROUP BY instrument_id
+      `);
+
+      const byInst = new Map<string, SymbolStorageInventoryItem>();
+      const ensureItem = (instrumentId: string, symbol?: string, provider?: string): SymbolStorageInventoryItem => {
+        const norm = instrumentId.trim().toUpperCase();
+        let existing = byInst.get(norm);
+        if (!existing) {
+          const parts = norm.split(':');
+          existing = {
+            instrumentId: norm,
+            symbol: (symbol && symbol.trim()) || parts[parts.length - 1] || norm,
+            provider: (provider && provider.trim()) || (parts.length > 1 ? parts[0] : 'LOCAL'),
+            candleRows: 0,
+            candleTimeframes: [],
+            earliestCandleMs: null,
+            latestCandleMs: null,
+            tickRows: 0,
+            earliestTickMs: null,
+            latestTickMs: null,
+            footprintClusterRows: 0,
+            parquetFilesCount: 0,
+            parquetBytes: 0,
+            estimatedTotalBytes: 0,
+          };
+          byInst.set(norm, existing);
+        }
+        return existing;
+      };
+
+      for (const r of candleRows.getRowObjects()) {
+        const item = ensureItem(String(r.instrument_id ?? ''), String(r.symbol ?? ''), String(r.provider ?? ''));
+        item.candleRows = Number(r.candle_count ?? 0);
+        const rawTfs = r.timeframes as { items?: unknown[] } | unknown[] | null;
+        const tfArray = Array.isArray(rawTfs)
+          ? rawTfs
+          : rawTfs && Array.isArray(rawTfs.items)
+            ? rawTfs.items
+            : [];
+        item.candleTimeframes = tfArray.map((tf) => String(tf)).filter(Boolean).sort();
+        const minMs = Number(r.min_open_ms);
+        const maxMs = Number(r.max_open_ms);
+        item.earliestCandleMs = Number.isFinite(minMs) && minMs > 0 ? minMs : null;
+        item.latestCandleMs = Number.isFinite(maxMs) && maxMs > 0 ? maxMs : null;
+      }
+
+      for (const r of tickRows.getRowObjects()) {
+        const item = ensureItem(String(r.instrument_id ?? ''), String(r.symbol ?? ''), String(r.provider ?? ''));
+        item.tickRows = Number(r.tick_count ?? 0);
+        const minMs = Number(r.min_ts_ms);
+        const maxMs = Number(r.max_ts_ms);
+        item.earliestTickMs = Number.isFinite(minMs) && minMs > 0 ? minMs : null;
+        item.latestTickMs = Number.isFinite(maxMs) && maxMs > 0 ? maxMs : null;
+      }
+
+      for (const r of fpRows.getRowObjects()) {
+        const item = ensureItem(String(r.instrument_id ?? ''), String(r.symbol ?? ''), String(r.provider ?? ''));
+        item.footprintClusterRows = Number(r.fp_count ?? 0);
+      }
+
+      for (const r of loRows.getRowObjects()) {
+        ensureItem(String(r.instrument_id ?? ''), String(r.symbol ?? ''), String(r.provider ?? ''));
+      }
+
+      // Map sanitized Parquet folders back to matching instruments (and recover canonical metadata for cold-only folders)
+      const sanitizedToInst = new Map<string, string>();
+      for (const inst of byInst.keys()) {
+        sanitizedToInst.set(sanitizePathSegment(inst), inst);
+      }
+
+      const scanParquetSubtree = async (kind: 'candles' | 'time_sales') => {
+        const root = path.join(this.parquetRootDir, kind);
+        if (!fs.existsSync(root)) return;
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(root, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const folderKey = entry.name.toUpperCase();
+          const info = listParquetFilesRecursive(path.join(root, entry.name));
+          if (info.count === 0) continue;
+          let matchedInst = sanitizedToInst.get(folderKey);
+          let recoveredSymbol: string | undefined;
+          let recoveredProvider: string | undefined;
+          if (!matchedInst && info.files[0]) {
+            // Peek 1 row from the Parquet file to recover canonical `instrument_id`, `symbol`, `provider`
+            try {
+              const peek = (
+                await conn.runAndReadAll(
+                  `SELECT instrument_id, symbol, provider FROM read_parquet('${toDuckSqlPath(info.files[0])}') LIMIT 1`,
+                )
+              ).getRowObjects()[0];
+              if (peek?.instrument_id) {
+                matchedInst = String(peek.instrument_id).trim().toUpperCase();
+                recoveredSymbol = peek.symbol ? String(peek.symbol) : undefined;
+                recoveredProvider = peek.provider ? String(peek.provider) : undefined;
+                sanitizedToInst.set(folderKey, matchedInst);
+              }
+            } catch {
+              // Fall back to folder name
+            }
+          }
+          const item = ensureItem(matchedInst ?? entry.name, recoveredSymbol, recoveredProvider);
+          item.parquetFilesCount += info.count;
+          item.parquetBytes += info.totalBytes;
+        }
+      };
+      await scanParquetSubtree('candles');
+      await scanParquetSubtree('time_sales');
+
+      const items = Array.from(byInst.values());
+      for (const item of items) {
+        // Approximate uncompressed hot row footprint + exact on-disk ZSTD Parquet bytes
+        const hotBytes =
+          item.candleRows * 112 + item.tickRows * 96 + item.footprintClusterRows * 1400;
+        item.estimatedTotalBytes = item.parquetBytes + hotBytes;
+      }
+
+      items.sort((a, b) => b.estimatedTotalBytes - a.estimatedTotalBytes || a.symbol.localeCompare(b.symbol));
+      return items.slice(0, safeLimit);
+    });
+  }
+
+  /**
+   * Purges all local hot DuckDB rows (candles, time_sales, large_orders, footprint_clusters)
+   * AND cold ZSTD Parquet archive files for a single instrumentId.
+   */
+  public async purgeInstrumentCache(instrumentId: string): Promise<InstrumentPurgeResult> {
+    const normInst = instrumentId.trim().toUpperCase();
+    if (!this.conn || !normInst) {
+      return {
+        instrumentId: normInst,
+        deletedCandleRows: 0,
+        deletedTickRows: 0,
+        deletedLargeOrderRows: 0,
+        deletedFootprintRows: 0,
+        deletedParquetFiles: 0,
+        bytesFreed: 0,
+      };
+    }
+
+    return this.withLock(async (conn) => {
+      const counts = (
+        await conn.runAndReadAll(
+          `SELECT
+            (SELECT COUNT(*) FROM candles WHERE instrument_id = $inst) AS c_cnt,
+            (SELECT COUNT(*) FROM time_sales WHERE instrument_id = $inst) AS t_cnt,
+            (SELECT COUNT(*) FROM large_orders WHERE instrument_id = $inst) AS l_cnt,
+            (SELECT COUNT(*) FROM footprint_clusters WHERE instrument_id = $inst) AS f_cnt`,
+          { inst: normInst },
+        )
+      ).getRowObjects()[0];
+
+      const deletedCandleRows = Number(counts?.c_cnt ?? 0);
+      const deletedTickRows = Number(counts?.t_cnt ?? 0);
+      const deletedLargeOrderRows = Number(counts?.l_cnt ?? 0);
+      const deletedFootprintRows = Number(counts?.f_cnt ?? 0);
+
+      if (deletedCandleRows > 0) {
+        await conn.run(`DELETE FROM candles WHERE instrument_id = $inst`, { inst: normInst });
+      }
+      if (deletedTickRows > 0) {
+        await conn.run(`DELETE FROM time_sales WHERE instrument_id = $inst`, { inst: normInst });
+      }
+      if (deletedLargeOrderRows > 0) {
+        await conn.run(`DELETE FROM large_orders WHERE instrument_id = $inst`, { inst: normInst });
+      }
+      if (deletedFootprintRows > 0) {
+        await conn.run(`DELETE FROM footprint_clusters WHERE instrument_id = $inst`, { inst: normInst });
+      }
+
+      // Remove cold Parquet partitions for this instrument (strict path containment check against traversal)
+      const seg = sanitizePathSegment(normInst);
+      let deletedParquetFiles = 0;
+      let bytesFreed = 0;
+      for (const kind of ['candles', 'time_sales'] as const) {
+        const kindRoot = path.join(this.parquetRootDir, kind);
+        const dir = resolveContainedSegmentDir(kindRoot, seg);
+        if (!dir) continue;
+        const pq = listParquetFilesRecursive(dir);
+        for (const fp of pq.files) {
+          try {
+            const sz = fs.statSync(fp).size;
+            fs.unlinkSync(fp);
+            deletedParquetFiles += 1;
+            bytesFreed += sz;
+          } catch {
+            // Windows EPERM/EBUSY safety
+          }
+        }
+        try {
+          if (fs.existsSync(dir)) {
+            fs.rmSync(dir, { recursive: true, force: true });
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      // Clear per-instrument caches
+      const candlePrefix = `${normInst}::`;
+      for (const k of Array.from(this.candleBoundsCache.keys())) {
+        if (k.startsWith(candlePrefix)) {
+          this.candleBoundsCache.delete(k);
+        }
+      }
+      this.tickBoundsCache.delete(normInst);
+      this.largeOrderBoundsCache.delete(normInst);
+      this.parquetGlobCache.clear();
+      this.cachedDiskUsage = null;
+
+      if (deletedCandleRows + deletedTickRows + deletedLargeOrderRows + deletedFootprintRows > 0) {
+        try {
+          await conn.run('CHECKPOINT;');
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      return {
+        instrumentId: normInst,
+        deletedCandleRows,
+        deletedTickRows,
+        deletedLargeOrderRows,
+        deletedFootprintRows,
+        deletedParquetFiles,
+        bytesFreed,
+      };
+    });
+  }
+
   public async stats() {
     if (!this.conn) {
       const disk = this.getDiskUsage(0);
@@ -1314,6 +2476,7 @@ export class DuckDbMarketStore {
         candleRows: 0,
         timeSalesRows: 0,
         largeOrderRows: 0,
+        footprintClusterRows: 0,
         parquetFilesCount: disk.parquetFilesCount,
         parquetTotalBytes: disk.parquetTotalBytes,
       };
@@ -1325,7 +2488,8 @@ export class DuckDbMarketStore {
           SELECT
             (SELECT COUNT(*) FROM candles) AS candle_rows,
             (SELECT COUNT(*) FROM time_sales) AS ts_rows,
-            (SELECT COUNT(*) FROM large_orders) AS lo_rows
+            (SELECT COUNT(*) FROM large_orders) AS lo_rows,
+            (SELECT COUNT(*) FROM footprint_clusters) AS fp_rows
         `)
       ).getRowObjects()[0];
 
@@ -1339,6 +2503,7 @@ export class DuckDbMarketStore {
         candleRows: Number(counts?.candle_rows ?? 0),
         timeSalesRows: Number(counts?.ts_rows ?? 0),
         largeOrderRows: Number(counts?.lo_rows ?? 0),
+        footprintClusterRows: Number(counts?.fp_rows ?? 0),
         parquetFilesCount: disk.parquetFilesCount,
         parquetTotalBytes: disk.parquetTotalBytes,
       };

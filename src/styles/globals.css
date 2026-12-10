@@ -3139,13 +3139,20 @@ body.iv-reordering-watchlist {
 }
 
 /* Results List */
+.symbol-search-modal > *:not(.symbol-results-list) {
+  flex-shrink: 0;
+}
+
 .symbol-search-modal .symbol-results-list {
-  max-height: 380px;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding-right: 4px;
+  padding: 0 4px 10px 0;
 }
 
 .symbol-search-modal .symbol-results-list::-webkit-scrollbar {
@@ -3728,6 +3735,7 @@ body.iv-reordering-watchlist {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .symbol-result-row {
@@ -3737,6 +3745,7 @@ body.iv-reordering-watchlist {
   gap: 6px;
   padding: 2px 4px 2px 2px;
   background: transparent;
+  flex-shrink: 0;
 }
 
 .symbol-result-row:hover,
@@ -6586,8 +6595,11 @@ body.iv-reordering-watchlist {
 /* Floating Favorite Drawing Tools Bar (inside Chart Workspace) */
 .chart-favorites-floating-bar {
   position: absolute;
-  top: 10px;
-  right: 78px;
+  top: auto;
+  right: auto;
+  bottom: 34px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 24;
   display: inline-flex;
   align-items: center;

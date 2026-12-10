@@ -1,5 +1,73 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
+type PreloadStreamEvent = {
+  type: string;
+  seq: number;
+  timestampMs: number;
+  payload: Record<string, unknown>;
+};
+
+const streamSubscribers = new Set<(event: PreloadStreamEvent) => void>();
+let streamIpcBound = false;
+
+function unpackStreamLevels(packed: unknown): Array<{ price: number; quantity: number; total: number }> {
+  if (!packed || typeof (packed as ArrayLike<number>).length !== 'number') return [];
+  const arr = packed as ArrayLike<number>;
+  const count = Math.floor(arr.length / 3);
+  const out = new Array<{ price: number; quantity: number; total: number }>(count);
+  for (let i = 0; i < count; i += 1) {
+    const base = i * 3;
+    out[i] = {
+      price: Number(arr[base] ?? 0),
+      quantity: Number(arr[base + 1] ?? 0),
+      total: Number(arr[base + 2] ?? 0),
+    };
+  }
+  return out;
+}
+
+function unpackStreamPayloadOnce(evt: PreloadStreamEvent): PreloadStreamEvent {
+  if (
+    evt.type === 'live_orderbook_update' &&
+    evt.payload &&
+    (evt.payload.bidsPacked || evt.payload.asksPacked)
+  ) {
+    const { bidsPacked, asksPacked, ...rest } = evt.payload;
+    return {
+      ...evt,
+      payload: {
+        ...rest,
+        bids: unpackStreamLevels(bidsPacked),
+        asks: unpackStreamLevels(asksPacked),
+      },
+    };
+  }
+  return evt;
+}
+
+function fanOutStreamEvent(evt: PreloadStreamEvent): void {
+  if (streamSubscribers.size === 0) return;
+  const unpacked = unpackStreamPayloadOnce(evt);
+  for (const sub of streamSubscribers) {
+    try {
+      sub(unpacked);
+    } catch {
+      // Isolate individual renderer listener exceptions
+    }
+  }
+}
+
+const sharedStreamEventListener = (_event: Electron.IpcRendererEvent, payload: PreloadStreamEvent) => {
+  fanOutStreamEvent(payload);
+};
+
+const sharedStreamBatchListener = (_event: Electron.IpcRendererEvent, batch: PreloadStreamEvent[]) => {
+  if (!Array.isArray(batch) || streamSubscribers.size === 0) return;
+  for (let i = 0; i < batch.length; i += 1) {
+    fanOutStreamEvent(batch[i]);
+  }
+};
+
 export interface BackendStatusDTO {
   state: 'STARTING' | 'CONNECTED' | 'DISCONNECTED' | 'ERROR';
   port: number | null;
@@ -51,6 +119,14 @@ const insiderviewBridge = Object.freeze({
   system: Object.freeze({
     getStatus: (): Promise<BackendStatusDTO> => ipcRenderer.invoke('system:get-status'),
     getDiagnostics: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('system:get-diagnostics'),
+    getHealthTelemetry: (): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('system:health-telemetry'),
+    compactAndArchive: (options?: { pruneOlderThanDays?: number }): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('storage:compact-and-archive', options),
+    clearFootprintClusters: (instrumentId?: string): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('storage:clear-footprint-clusters', instrumentId),
+    forceReconnectFeeds: (): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('feeds:force-reconnect'),
     getV2Endpoints: (): Promise<{
       enabled: boolean;
       apiBaseUrl: string | null;
@@ -93,6 +169,10 @@ const insiderviewBridge = Object.freeze({
       ipcRenderer.invoke('fyers:save-config', payload),
     testConnection: (payload?: Record<string, unknown>): Promise<Record<string, unknown>> =>
       ipcRenderer.invoke('fyers:test-connection', payload),
+    browserLogin: (payload?: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('fyers:browser-login', payload),
+    completeAuthCode: (payload?: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('fyers:complete-auth-code', payload),
     disconnect: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('fyers:disconnect'),
     searchOptions: (params?: {
       search?: string;
@@ -348,20 +428,19 @@ const insiderviewBridge = Object.freeze({
         payload: Record<string, unknown>;
       }) => void,
     ): (() => void) => {
-      const listener = (
-        _event: Electron.IpcRendererEvent,
-        payload: {
-          type: string;
-          seq: number;
-          timestampMs: number;
-          payload: Record<string, unknown>;
-        },
-      ) => {
-        callback(payload);
-      };
-      ipcRenderer.on('stream:event', listener);
+      streamSubscribers.add(callback);
+      if (!streamIpcBound) {
+        ipcRenderer.on('stream:event', sharedStreamEventListener);
+        ipcRenderer.on('stream:batch', sharedStreamBatchListener);
+        streamIpcBound = true;
+      }
       return () => {
-        ipcRenderer.removeListener('stream:event', listener);
+        streamSubscribers.delete(callback);
+        if (streamSubscribers.size === 0 && streamIpcBound) {
+          ipcRenderer.removeListener('stream:event', sharedStreamEventListener);
+          ipcRenderer.removeListener('stream:batch', sharedStreamBatchListener);
+          streamIpcBound = false;
+        }
       };
     },
     dispatchStreamEvent: (event: {
@@ -442,6 +521,16 @@ const insiderviewBridge = Object.freeze({
   storage: Object.freeze({
     getTelemetry: (): Promise<Record<string, unknown> | null> =>
       ipcRenderer.invoke('storage:telemetry'),
+    getInventory: (params?: { limit?: number }): Promise<Record<string, unknown> | null> =>
+      ipcRenderer.invoke('storage:get-inventory', params),
+    setQuota: (params: { quotaGb: number }): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('storage:set-quota', params),
+    purgeSymbol: (params: { instrumentId: string }): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('storage:purge-symbol', params),
+    backupWorkspace: (): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('storage:backup-workspace'),
+    compactAndArchive: (options?: { pruneOlderThanDays?: number }): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('storage:compact-and-archive', options),
     getLargeOrders: (filter?: {
       instrumentId?: string;
       limit?: number;
@@ -462,6 +551,16 @@ const insiderviewBridge = Object.freeze({
       largeOrderThreshold?: number;
     }): Promise<{ ingested: number }> =>
       ipcRenderer.invoke('storage:ingest-timesales', params),
+  }),
+  forexSync: Object.freeze({
+    getStatus: (): Promise<Record<string, unknown> | null> =>
+      ipcRenderer.invoke('forex-sync:status'),
+    pause: (): Promise<Record<string, unknown> | null> =>
+      ipcRenderer.invoke('forex-sync:pause'),
+    resume: (): Promise<Record<string, unknown> | null> =>
+      ipcRenderer.invoke('forex-sync:resume'),
+    prioritize: (symbol: string): Promise<Record<string, unknown> | null> =>
+      ipcRenderer.invoke('forex-sync:prioritize', { symbol }),
   }),
 });
 

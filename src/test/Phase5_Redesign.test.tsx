@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { TickMarkType, type UTCTimestamp } from 'lightweight-charts';
+import { TickMarkType, type UTCTimestamp } from '../tv-engine';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import {

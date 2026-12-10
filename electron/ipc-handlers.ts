@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, IpcMainInvokeEvent, ipcMain, shell } from '
 import path from 'node:path';
 import { BackendSupervisor } from './backend-supervisor';
 import { ShutdownOrchestrator } from './shutdown-orchestrator';
+import type { RuntimeHealthWatchdog } from './watchdog';
 import { OfflineUpdaterService } from './updater';
 import { getTradingBrokerManager } from './brokers/broker-execution-manager';
 import type { TradingBrokerId } from './brokers/trading-vault';
@@ -132,6 +133,7 @@ export function registerIpcHandlers(
   mainWindow: BrowserWindow,
   supervisor: BackendSupervisor,
   orchestrator?: ShutdownOrchestrator,
+  watchdog?: RuntimeHealthWatchdog,
 ): void {
   const appWindows = new Set<BrowserWindow>([mainWindow]);
 
@@ -293,6 +295,14 @@ export function registerIpcHandlers(
 
   handleSecure('fyers:test-connection', async (_event, payload?: Record<string, unknown>) => {
     return await supervisor.testFyersConnection(payload);
+  });
+
+  handleSecure('fyers:browser-login', async (_event, payload?: Record<string, unknown>) => {
+    return await supervisor.startFyersBrowserLogin(payload);
+  });
+
+  handleSecure('fyers:complete-auth-code', async (_event, payload?: Record<string, unknown>) => {
+    return await supervisor.completeFyersAuthCode(payload);
   });
 
   handleSecure('fyers:disconnect', async () => {
@@ -620,6 +630,26 @@ export function registerIpcHandlers(
       });
     },
   );
+
+  handleSecure('forex-sync:status', async () => {
+    return supervisor.getForexSyncStatus();
+  });
+
+  handleSecure('forex-sync:pause', async () => {
+    return supervisor.pauseForexSync();
+  });
+
+  handleSecure('forex-sync:resume', async () => {
+    return supervisor.resumeForexSync();
+  });
+
+  handleSecure('forex-sync:prioritize', async (_event, params: { symbol?: string }) => {
+    const safeSym =
+      typeof params?.symbol === 'string'
+        ? params.symbol.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
+        : '';
+    return supervisor.prioritizeForexSync(safeSym);
+  });
 
   handleSecure(
     'footprint:availability',
@@ -1466,6 +1496,73 @@ export function registerIpcHandlers(
     return await engine.getTelemetry();
   });
 
+  handleSecure('system:health-telemetry', async () => {
+    const runtime = watchdog ? watchdog.getSnapshot() : null;
+    const engine = supervisor.getStorageEngine();
+    const storage = engine ? await engine.getTelemetry().catch(() => null) : null;
+    return {
+      watchdog: runtime,
+      runtime,
+      storage,
+      liveBatcher: supervisor.getLiveBatcherStats(),
+      timestampMs: Date.now(),
+    };
+  });
+
+  handleSecure('storage:compact-and-archive', async (_event, options?: { pruneOlderThanDays?: number }) => {
+    const days =
+      typeof options?.pruneOlderThanDays === 'number' && Number.isFinite(options.pruneOlderThanDays)
+        ? Math.max(1, Math.min(365, Math.floor(options.pruneOlderThanDays)))
+        : 14;
+    return await supervisor.compactAndArchiveStorage({ pruneOlderThanDays: days });
+  });
+
+  handleSecure('storage:get-inventory', async (_event, params?: { limit?: number }) => {
+    const safeLimit =
+      typeof params?.limit === 'number' && Number.isFinite(params.limit)
+        ? Math.max(1, Math.min(500, Math.floor(params.limit)))
+        : 200;
+    return await supervisor.getStorageInventory(safeLimit);
+  });
+
+  handleSecure('storage:set-quota', async (_event, params: { quotaGb: number }) => {
+    if (typeof params?.quotaGb !== 'number' || !Number.isFinite(params.quotaGb) || params.quotaGb <= 0) {
+      throw new Error('Valid positive numeric quotaGb is required');
+    }
+    return await supervisor.setStorageQuotaGb(30);
+  });
+
+  handleSecure('storage:purge-symbol', async (_event, params: { instrumentId: string }) => {
+    const rawInst = typeof params?.instrumentId === 'string' ? params.instrumentId.trim() : '';
+    const safeInst = rawInst.replace(/[^A-Za-z0-9:_.&-]/g, '').slice(0, 120).toUpperCase();
+    if (
+      !safeInst ||
+      safeInst === '.' ||
+      safeInst === '..' ||
+      safeInst.includes('..') ||
+      !/[A-Z0-9]/.test(safeInst)
+    ) {
+      throw new Error('Valid instrumentId is required to purge symbol cache');
+    }
+    return await supervisor.purgeInstrumentCache(safeInst);
+  });
+
+  handleSecure('storage:backup-workspace', async () => {
+    return supervisor.createVerifiedWorkspaceBackup();
+  });
+
+  handleSecure('storage:clear-footprint-clusters', async (_event, instrumentId?: string) => {
+    const safeInst =
+      typeof instrumentId === 'string' && instrumentId.trim()
+        ? instrumentId.trim().replace(/[^A-Za-z0-9:_.&-]/g, '').slice(0, 120).toUpperCase() || undefined
+        : undefined;
+    return await supervisor.clearFootprintClusters(safeInst);
+  });
+
+  handleSecure('feeds:force-reconnect', async () => {
+    return await supervisor.forceReconnectFeeds();
+  });
+
   handleSecure(
     'storage:large-orders',
     async (
@@ -1488,7 +1585,13 @@ export function registerIpcHandlers(
     async (_event, options?: { pruneBeforeMs?: number }) => {
       const engine = supervisor.getStorageEngine();
       if (!engine) return { exportedFiles: [], prunedRows: 0 };
-      return await engine.archiveToParquet(options);
+      const safeBeforeMs =
+        typeof options?.pruneBeforeMs === 'number' &&
+        Number.isFinite(options.pruneBeforeMs) &&
+        options.pruneBeforeMs > 0
+          ? Math.trunc(options.pruneBeforeMs)
+          : undefined;
+      return await engine.archiveToParquet(safeBeforeMs ? { pruneBeforeMs: safeBeforeMs } : undefined);
     },
   );
 

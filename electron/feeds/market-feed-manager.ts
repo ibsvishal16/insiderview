@@ -11,6 +11,24 @@
 import type { StorageEngine } from '../storage/storage-engine';
 import type { LargeOrderEvent, StoredCandle, TimeSalesTick } from '../storage/types';
 import { BinanceRestAdapter, resolveBinanceTarget } from './binance-rest-adapter';
+import {
+  BinanceWsStreamEngine,
+  isBinanceWsNativeTimeframe,
+  type WebSocketCtorLike,
+  type WsLeaseSpec,
+} from './binance-ws-stream';
+import {
+  CoinDcxWsStreamEngine,
+  FyersWsStreamEngine,
+  isCoinDcxWsNativeTimeframe,
+  type CoinDcxWsLease,
+  type FyersWsLease,
+} from './multi-broker-ws-stream';
+import {
+  chooseAdaptiveLiveTickSize,
+  LiveFootprintAssembler,
+  type ActiveFootprintSpec,
+} from '../orderflow/live-footprint-assembler';
 import { CoinDcxRestAdapter, resolveCoinDcxTarget } from './coindcx-rest-adapter';
 import {
   EXNESS_ALLOWED_INSTRUMENT_IDS,
@@ -36,6 +54,10 @@ export interface MarketFeedManagerOptions {
   largeOrderThresholdUsd?: number;
   orderBookTtlMs?: number;
   enableAutoPoll?: boolean;
+  /** Enable native push WebSocket streams for Binance Spot/Futures (default: true outside Vitest). */
+  enableWebSocket?: boolean;
+  /** Optional injectable WebSocket constructor (useful for deterministic unit tests). */
+  webSocketCtor?: WebSocketCtorLike | null;
 }
 
 interface ActiveLeaseEntry {
@@ -76,7 +98,10 @@ export class MarketFeedManager {
   private readonly orderBookTtlMs: number;
   private readonly enableAutoPoll: boolean;
 
-  private readonly inFlightCandleBackfills = new Map<string, Promise<StoredCandle[]>>();
+  private readonly inFlightCandleBackfills = new Map<
+    string,
+    { promise: Promise<StoredCandle[]>; targetBars: number }
+  >();
   private readonly inFlightTradeBackfills = new Map<string, Promise<TimeSalesTick[]>>();
   private readonly backfilledRangeWatermark = new Map<
     string,
@@ -93,6 +118,12 @@ export class MarketFeedManager {
   private readonly maxTradeWatermarkEntries = 256;
 
   private readonly inFlightLeases = new Set<string>();
+  private readonly leasesByInstrument = new Map<string, ActiveLeaseEntry[]>();
+  private readonly instrumentMetaCache = new Map<string, { pipSize: number; pricePrecision: number }>();
+  private readonly wsEngine: BinanceWsStreamEngine | null;
+  private readonly coinDcxWsEngine: CoinDcxWsStreamEngine | null;
+  private readonly fyersWsEngine: FyersWsStreamEngine | null;
+  private readonly footprintAssembler = new LiveFootprintAssembler();
   private pollTimer: NodeJS.Timeout | null = null;
   private totalPollsCompleted = 0;
   private totalGapHeals = 0;
@@ -116,6 +147,262 @@ export class MarketFeedManager {
     this.largeOrderThresholdUsd = Math.max(1_000, options.largeOrderThresholdUsd ?? 50_000);
     this.orderBookTtlMs = Math.max(250, options.orderBookTtlMs ?? 1_000);
     this.enableAutoPoll = options.enableAutoPoll ?? true;
+
+    const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+    const shouldEnableWs =
+      options.enableWebSocket !== undefined
+        ? options.enableWebSocket
+        : options.webSocketCtor !== undefined
+          ? options.webSocketCtor !== null
+          : !isTestEnv && this.enableAutoPoll;
+
+    this.wsEngine = shouldEnableWs
+      ? new BinanceWsStreamEngine({
+          webSocketCtor: options.webSocketCtor,
+          callbacks: {
+            onCandleUpdate: (candle, isClosed) => {
+              if (!this.storage.isStarted()) return;
+              this.storage.ingestCandles([candle]);
+              const leaseKey = `${candle.instrumentId}::${candle.timeframe}`;
+              const lease = this.activeLeases.get(leaseKey);
+              if (lease) {
+                lease.lastCandleOpenMs = Math.max(lease.lastCandleOpenMs, candle.openTimeMs);
+                lease.lastPolledAtMs = Date.now();
+                lease.consecutiveErrors = 0;
+                lease.lastError = null;
+              }
+              this.upsertHotQuote({
+                instrumentId: candle.instrumentId,
+                symbol: candle.symbol,
+                lastPrice: candle.close,
+              });
+              this.liveBatcher?.pushCandleUpdate(candle, {
+                completedCandle: isClosed ? candle : null,
+                wasRollover: isClosed,
+              });
+            },
+            onTradeUpdate: (tick) => {
+              if (!this.storage.isStarted()) return;
+              const fresh = this.filterNewTicks(tick.instrumentId, [tick]);
+              if (fresh.length === 0) return;
+              this.storage.ingestTimeSales(fresh, {
+                autoDetectLargeOrderThreshold: this.largeOrderThresholdUsd,
+              });
+              this.upsertHotQuote({
+                instrumentId: tick.instrumentId,
+                symbol: tick.symbol,
+                lastPrice: tick.price,
+              });
+              this.emitTicksToBatcher(fresh, 'binance_ws');
+            },
+            onOrderBookUpdate: (snapshot) => {
+              this.putOrderBookCache(`${snapshot.instrumentId}::50::0`, {
+                snapshot,
+                fetchedAtMs: Date.now(),
+              });
+              if (snapshot.bestBid !== null || snapshot.bestAsk !== null) {
+                this.upsertHotQuote({
+                  instrumentId: snapshot.instrumentId,
+                  symbol: snapshot.symbol,
+                  lastPrice: snapshot.midpoint ?? snapshot.bestBid ?? snapshot.bestAsk ?? 0,
+                  bid: snapshot.bestBid ?? undefined,
+                  ask: snapshot.bestAsk ?? undefined,
+                });
+              }
+              this.liveBatcher?.pushOrderBookUpdate(snapshot);
+            },
+            onOrderBookResyncNeeded: (instrumentId, symbol) => {
+              void this.getOrderBook({
+                instrumentId,
+                symbol,
+                depth: 50,
+                forceRefresh: true,
+              }).catch(() => {});
+            },
+            onReconnectGapHeal: (productType) => {
+              const prefix = productType === 'FUTURES' ? 'BINANCE_FUTURES:' : 'BINANCE_SPOT:';
+              let touched = false;
+              for (const entry of this.activeLeases.values()) {
+                if (entry.instrumentId.startsWith(prefix)) {
+                  entry.forceGapHeal = true;
+                  entry.nextRetryAtMs = 0;
+                  touched = true;
+                }
+              }
+              if (touched) {
+                void this.pollActiveSubscriptions({ force: true }).catch(() => {});
+              }
+            },
+          },
+        })
+      : null;
+
+    this.coinDcxWsEngine = shouldEnableWs
+      ? new CoinDcxWsStreamEngine({
+          webSocketCtor: options.webSocketCtor,
+          callbacks: {
+            onCandleUpdate: (candle, isClosed) => {
+              if (!this.storage.isStarted()) return;
+              this.storage.ingestCandles([candle]);
+              const lease = this.activeLeases.get(`${candle.instrumentId}::${candle.timeframe}`);
+              if (lease) {
+                lease.lastCandleOpenMs = Math.max(lease.lastCandleOpenMs, candle.openTimeMs);
+                lease.lastPolledAtMs = Date.now();
+                lease.consecutiveErrors = 0;
+                lease.lastError = null;
+              }
+              this.upsertHotQuote({
+                instrumentId: candle.instrumentId,
+                symbol: candle.symbol,
+                lastPrice: candle.close,
+              });
+              this.liveBatcher?.pushCandleUpdate(candle, {
+                completedCandle: isClosed ? candle : null,
+                wasRollover: isClosed,
+              });
+            },
+            onTradeUpdate: (tick) => {
+              if (!this.storage.isStarted()) return;
+              const fresh = this.filterNewTicks(tick.instrumentId, [tick]);
+              if (fresh.length === 0) return;
+              this.storage.ingestTimeSales(fresh, {
+                autoDetectLargeOrderThreshold: this.largeOrderThresholdUsd,
+              });
+              this.upsertHotQuote({
+                instrumentId: tick.instrumentId,
+                symbol: tick.symbol,
+                lastPrice: tick.price,
+              });
+              this.emitTicksToBatcher(fresh, 'coindcx_ws');
+            },
+            onOrderBookUpdate: (snapshot) => {
+              this.putOrderBookCache(`${snapshot.instrumentId}::50::0`, {
+                snapshot,
+                fetchedAtMs: Date.now(),
+              });
+              if (snapshot.bestBid !== null || snapshot.bestAsk !== null) {
+                this.upsertHotQuote({
+                  instrumentId: snapshot.instrumentId,
+                  symbol: snapshot.symbol,
+                  lastPrice: snapshot.midpoint ?? snapshot.bestBid ?? snapshot.bestAsk ?? 0,
+                  bid: snapshot.bestBid ?? undefined,
+                  ask: snapshot.bestAsk ?? undefined,
+                });
+              }
+              this.liveBatcher?.pushOrderBookUpdate(snapshot);
+            },
+            onReconnectGapHeal: () => {
+              let touched = false;
+              for (const entry of this.activeLeases.values()) {
+                if (entry.instrumentId.startsWith('COINDCX')) {
+                  entry.forceGapHeal = true;
+                  entry.nextRetryAtMs = 0;
+                  touched = true;
+                }
+              }
+              if (touched) {
+                void this.pollActiveSubscriptions({ force: true }).catch(() => {});
+              }
+            },
+          },
+        })
+      : null;
+
+    this.fyersWsEngine = shouldEnableWs
+      ? new FyersWsStreamEngine({
+          webSocketCtor: options.webSocketCtor,
+          getAuthToken: () => this.getFyersAdapter()?.getWsAccessToken() ?? null,
+          callbacks: {
+            onTradeTick: (tick, bid, ask) => {
+              if (!this.storage.isStarted()) return;
+              const fresh = this.filterNewTicks(tick.instrumentId, [tick]);
+              if (fresh.length === 0) return;
+              this.storage.ingestTimeSales(fresh, {
+                autoDetectLargeOrderThreshold: this.largeOrderThresholdUsd,
+              });
+              this.upsertHotQuote({
+                instrumentId: tick.instrumentId,
+                symbol: tick.symbol,
+                lastPrice: tick.price,
+                bid,
+                ask,
+              });
+              this.emitTicksToBatcher(fresh, 'fyers_ws');
+            },
+            onReconnectGapHeal: () => {
+              let touched = false;
+              for (const entry of this.activeLeases.values()) {
+                if (entry.instrumentId.startsWith('FYERS:')) {
+                  entry.forceGapHeal = true;
+                  entry.nextRetryAtMs = 0;
+                  touched = true;
+                }
+              }
+              if (touched) {
+                void this.pollActiveSubscriptions({ force: true }).catch(() => {});
+              }
+            },
+          },
+        })
+      : null;
+
+    // Persist rolled-over live real-tick Footprint clusters straight into DuckDB `footprint_clusters`
+    // so captured tick-by-tick price ladders survive restarts & raw tick retention expiry!
+    this.footprintAssembler.setOnBarCompleted((completedCandle) => {
+      if (!this.storage.isStarted() || completedCandle.levels.length === 0) return;
+      void this.storage
+        .upsertFootprintClusters([
+          {
+            instrumentId: completedCandle.instrumentId,
+            symbol: completedCandle.symbol,
+            provider: completedCandle.provider,
+            productType: completedCandle.productType,
+            timeframe: completedCandle.timeframe,
+            candleOpenMs: completedCandle.candleOpenMs,
+            tickSize: completedCandle.tickSize,
+            totalBidVolume: completedCandle.totalBidVolume,
+            totalAskVolume: completedCandle.totalAskVolume,
+            totalUnclassifiedVolume: completedCandle.totalUnclassifiedVolume,
+            candleDelta: completedCandle.candleDelta,
+            totalVolume: completedCandle.totalVolume,
+            tradeCount: completedCandle.tradeCount,
+            provenance: completedCandle.provenance,
+            aggressorClassification: completedCandle.aggressorClassification,
+            isEstimated: false,
+            updatedAtMs: completedCandle.updatedAtMs,
+            levelsPacked: completedCandle.levels.map((lv) => [
+              lv.priceLevel,
+              lv.bidVolume,
+              lv.askVolume,
+              lv.unclassifiedVolume,
+              lv.tradeCount,
+            ]),
+          },
+        ])
+        .catch(() => {
+          // Non-fatal background cluster cache write
+        });
+    });
+
+    // Register 30Hz deferred footprint drain on LiveEventBatcher so incoming ticks NEVER clone/sort on every tick
+    this.liveBatcher?.setBeforeFlushHook(() => {
+      const dirtyPayloads = this.footprintAssembler.drainDirtyPayloads();
+      for (const upd of dirtyPayloads) {
+        this.liveBatcher?.pushFootprintUpdate(upd as unknown as Record<string, unknown>);
+      }
+    });
+
+    // Hook Swissquote live BBO Quote-Rule ticks from ExnessRestAdapter into tick storage + live Footprint assembler
+    const exnessAdapter = this.getExnessAdapter();
+    exnessAdapter?.setLiveSwissTickSink((tick) => {
+      if (!this.storage.isStarted()) return;
+      this.storage.ingestTimeSales([tick]);
+      this.emitLiveFootprintForTick(tick);
+    });
+  }
+
+  public setFootprintSeriesTickSize(instrumentId: string, timeframe: string, tickSize: number): void {
+    this.footprintAssembler.setSeriesTickSize(instrumentId, timeframe, tickSize);
   }
 
   public start(): void {
@@ -138,7 +425,15 @@ export class MarketFeedManager {
 
   public stop(): void {
     this.stopPoller();
+    this.wsEngine?.stop();
+    this.coinDcxWsEngine?.stop();
+    this.fyersWsEngine?.stop();
+    this.getExnessAdapter()?.setLiveSwissTickSink(undefined);
+    this.liveBatcher?.setBeforeFlushHook(null);
+    this.footprintAssembler.clear();
     this.activeLeases.clear();
+    this.leasesByInstrument.clear();
+    this.instrumentMetaCache.clear();
     this.inFlightLeases.clear();
     this.inFlightCandleBackfills.clear();
     this.inFlightTradeBackfills.clear();
@@ -146,6 +441,118 @@ export class MarketFeedManager {
     this.orderBookCache.clear();
     this.lastTradeWatermark.clear();
     this.lastExness1sBar.clear();
+  }
+
+  private getCachedInstrumentMeta(
+    upperId: string,
+    symbol: string,
+    samplePrice: number,
+  ): { pipSize: number; pricePrecision: number } {
+    const cached = this.instrumentMetaCache.get(upperId);
+    if (cached) return cached;
+    let pipSize = samplePrice >= 1000 ? 0.5 : samplePrice >= 10 ? 0.05 : 0.0001;
+    let pricePrecision = pipSize < 0.01 ? 5 : 2;
+    if (this.storage.isStarted()) {
+      const row = this.storage.appStore.getFastLookupInstrument(upperId, symbol);
+      if (row) {
+        if (row.pipSize > 0) pipSize = row.pipSize;
+        if (row.pricePrecision >= 0) pricePrecision = row.pricePrecision;
+      }
+    }
+    if (this.instrumentMetaCache.size >= 512) {
+      const oldest = this.instrumentMetaCache.keys().next().value;
+      if (oldest !== undefined) this.instrumentMetaCache.delete(oldest);
+    }
+    const meta = { pipSize, pricePrecision };
+    this.instrumentMetaCache.set(upperId, meta);
+    return meta;
+  }
+
+  private emitLiveFootprintForTick(tick: TimeSalesTick): void {
+    if (!this.liveBatcher) return;
+    const upperId = tick.instrumentId.trim().toUpperCase();
+    const leases = this.leasesByInstrument.get(upperId);
+    if (!leases || leases.length === 0) return;
+
+    const meta = this.getCachedInstrumentMeta(upperId, tick.symbol, tick.price);
+    const isSwissEcn = tick.provider === 'EXNESS_API' || upperId.startsWith('EXNESS:');
+    const specs: ActiveFootprintSpec[] = [];
+    for (let i = 0; i < leases.length; i += 1) {
+      const entry = leases[i];
+      const tfMs = getTimeframeMs(entry.timeframe);
+      specs.push({
+        timeframe: entry.timeframe,
+        tickSize: chooseAdaptiveLiveTickSize(tick.price, meta.pipSize, tfMs),
+        pricePrecision: meta.pricePrecision,
+        provenance: isSwissEcn ? 'SWISS_ECN_TICKS' : 'LIVE_WS_TRADES',
+        aggressorClassification: isSwissEcn ? 'SWISS_ECN_QUOTE_RULE' : 'EXCHANGE_MAKER_FLAG',
+      });
+    }
+    // O(1) dirty mutation; drained once per 33ms frame via LiveEventBatcher beforeFlushHook!
+    if (this.footprintAssembler.ingestTickFast(tick, specs)) {
+      this.liveBatcher.scheduleDeferredFlush();
+    }
+  }
+
+  private syncWsLeases(): void {
+    const activeKeys = new Set<string>();
+    const binanceSpecs: WsLeaseSpec[] = [];
+    const coinDcxSpecs: CoinDcxWsLease[] = [];
+    const fyersSpecs: FyersWsLease[] = [];
+    this.leasesByInstrument.clear();
+
+    for (const entry of this.activeLeases.values()) {
+      const upperId = entry.instrumentId.toUpperCase();
+      activeKeys.add(`${upperId}::${entry.timeframe}`);
+      let instList = this.leasesByInstrument.get(upperId);
+      if (!instList) {
+        instList = [];
+        this.leasesByInstrument.set(upperId, instList);
+      }
+      instList.push(entry);
+
+      if (entry.instrumentId.startsWith('BINANCE_SPOT:')) {
+        binanceSpecs.push({
+          instrumentId: entry.instrumentId,
+          symbol: entry.symbol,
+          productType: 'SPOT',
+          timeframe: entry.timeframe,
+          includeTrades: entry.includeTrades,
+          includeOrderBook: entry.includeOrderBook,
+        });
+      } else if (entry.instrumentId.startsWith('BINANCE_FUTURES:')) {
+        binanceSpecs.push({
+          instrumentId: entry.instrumentId,
+          symbol: entry.symbol,
+          productType: 'FUTURES',
+          timeframe: entry.timeframe,
+          includeTrades: entry.includeTrades,
+          includeOrderBook: entry.includeOrderBook,
+        });
+      } else if (entry.instrumentId.startsWith('COINDCX_SPOT:') || entry.instrumentId.startsWith('COINDCX_FUTURES:')) {
+        const target = resolveCoinDcxTarget(entry.instrumentId);
+        coinDcxSpecs.push({
+          instrumentId: entry.instrumentId,
+          symbol: entry.symbol,
+          productType: target.productType,
+          providerPair: target.pair,
+          timeframe: entry.timeframe,
+          includeTrades: entry.includeTrades,
+          includeOrderBook: entry.includeOrderBook,
+        });
+      } else if (entry.instrumentId.startsWith('FYERS:')) {
+        const target = resolveFyersTarget(entry.instrumentId);
+        fyersSpecs.push({
+          instrumentId: entry.instrumentId,
+          symbol: entry.symbol,
+          fyersSymbol: target.fyersSymbol,
+        });
+      }
+    }
+    this.footprintAssembler.pruneInactive(activeKeys);
+    this.wsEngine?.syncLeases(binanceSpecs);
+    this.coinDcxWsEngine?.syncLeases(coinDcxSpecs);
+    this.fyersWsEngine?.syncLeases(fyersSpecs);
   }
 
   private putOrderBookCache(key: string, entry: CachedOrderBookEntry): void {
@@ -243,15 +650,18 @@ export class MarketFeedManager {
     }
   }
 
-  private emitTicksToBatcher(freshTicks: readonly TimeSalesTick[]): void {
+  private emitTicksToBatcher(freshTicks: readonly TimeSalesTick[], sourceOverride?: string): void {
     if (!this.liveBatcher || freshTicks.length === 0) return;
     for (const tick of freshTicks) {
-      const src = tick.provider.startsWith('COINDCX')
-        ? 'coindcx_rest'
-        : tick.provider === 'FYERS'
-          ? 'fyers_rest'
-          : 'binance_rest';
+      const src =
+        sourceOverride ??
+        (tick.provider.startsWith('COINDCX')
+          ? 'coindcx_rest'
+          : tick.provider === 'FYERS'
+            ? 'fyers_rest'
+            : 'binance_rest');
       this.liveBatcher.pushTradeUpdate(tick, src);
+      this.emitLiveFootprintForTick(tick);
       if (tick.quoteValue >= this.largeOrderThresholdUsd) {
         const whale: LargeOrderEvent = {
           eventId: `whale:${tick.instrumentId}:${tick.timestampMs}:${tick.tradeId}`,
@@ -389,14 +799,59 @@ export class MarketFeedManager {
     this.ensureDefaultCatalogSeeded();
     const providers = this.adapters.flatMap((a) => a.getStatus());
     const instrumentCount = this.storage.isStarted() ? this.storage.appStore.countInstruments() : 0;
+    const wsTel = this.wsEngine?.getTelemetry() ?? null;
+    const coinDcxWsTel = this.coinDcxWsEngine?.getTelemetry() ?? null;
+    const fyersWsTel = this.fyersWsEngine?.getTelemetry() ?? null;
+    const wsConnected =
+      (wsTel !== null && (wsTel.spotState === 'CONNECTED' || wsTel.futuresState === 'CONNECTED')) ||
+      coinDcxWsTel?.state === 'CONNECTED' ||
+      fyersWsTel?.state === 'CONNECTED';
+    const combinedActiveStreams =
+      (wsTel?.activeStreams ?? 0) +
+      (coinDcxWsTel?.activeChannels ?? 0) +
+      (fyersWsTel?.activeSymbols ?? 0);
+    const combinedTicksPerSec = Number(
+      (
+        (wsTel?.ticksPerSec ?? 0) +
+        (coinDcxWsTel?.ticksPerSec ?? 0) +
+        (fyersWsTel?.ticksPerSec ?? 0)
+      ).toFixed(1),
+    );
+    const latencySamples = [
+      wsTel && wsTel.avgLatencyMs > 0 ? wsTel.avgLatencyMs : 0,
+      coinDcxWsTel && coinDcxWsTel.avgLatencyMs > 0 ? coinDcxWsTel.avgLatencyMs : 0,
+      fyersWsTel && fyersWsTel.avgLatencyMs > 0 ? fyersWsTel.avgLatencyMs : 0,
+    ].filter((v) => v > 0);
+    const combinedAvgLatencyMs =
+      latencySamples.length > 0
+        ? Math.round(latencySamples.reduce((a, b) => a + b, 0) / latencySamples.length)
+        : 0;
+    const combinedReconnects =
+      (wsTel?.reconnectCount ?? 0) +
+      (coinDcxWsTel?.reconnectCount ?? 0) +
+      (fyersWsTel?.reconnectCount ?? 0);
     return {
-      mode: 'local_http_rest_3tier',
-      transport: 'HTTP_REST',
+      mode: wsConnected ? 'hybrid_ws_rest_3tier' : 'local_http_rest_3tier',
+      transport: wsConnected ? 'HYBRID_WS_REST' : 'HTTP_REST',
       catalogSyncedFromRemote: this.catalogSyncedFromRemote,
       instrumentCount,
       activeSubscriptions: this.activeLeases.size,
       totalPollsCompleted: this.totalPollsCompleted,
       largeOrderThresholdUsd: this.largeOrderThresholdUsd,
+      ws: wsTel
+        ? {
+            ...wsTel,
+            activeStreams: combinedActiveStreams,
+            ticksPerSec: combinedTicksPerSec,
+            avgLatencyMs: combinedAvgLatencyMs,
+            reconnectCount: combinedReconnects,
+          }
+        : null,
+      multiBrokerWs: {
+        binance: wsTel,
+        coindcx: coinDcxWsTel,
+        fyers: fyersWsTel,
+      },
       providers,
       ...(extra ?? {}),
     };
@@ -422,13 +877,16 @@ export class MarketFeedManager {
   }): Promise<StoredCandle[]> {
     const { adapter, instrumentId, symbol, timeframe, tfMs, targetBars, startTimeMs, endTimeMs } = params;
     const isFyers = instrumentId.startsWith('FYERS:');
-    // FyersRestAdapter natively performs 90d/355d multi-window chunking and merges raw daily bars
-    // before resampling (1W/1M/12M) so chunk boundaries never split weekly/monthly candles.
+    const isExness = instrumentId.startsWith('EXNESS:');
+    // FyersRestAdapter natively performs 90d/355d multi-window chunking; ExnessRestAdapter
+    // natively steps backward in fast 350-bar Dukascopy cursor chunks without weekend gaps.
     const singleRequestMax = instrumentId.startsWith('COINDCX_FUTURES:')
       ? 15_000
       : isFyers
         ? 5_000
-        : 1000;
+        : isExness
+          ? 1_400
+          : 1000;
 
     if (targetBars <= singleRequestMax || tfMs <= 0) {
       return adapter.fetchCandles({
@@ -468,7 +926,7 @@ export class MarketFeedManager {
     }
 
     const byOpenMs = new Map<number, StoredCandle>();
-    const BATCH_SIZE = isFyers ? 2 : 8;
+    const BATCH_SIZE = isFyers || isExness ? 2 : 8;
     let firstFetchError: unknown = null;
     let failedWindows = 0;
     for (let offset = 0; offset < windows.length; offset += BATCH_SIZE) {
@@ -664,7 +1122,9 @@ export class MarketFeedManager {
       ? Math.min(limit, Math.max(20, Math.floor(limit * 0.6)))
       : isFyersSeries && !fyersAlreadyBackfilledRecently
         ? Math.min(limit, Math.max(20, Math.floor(limit * 0.6)))
-        : Math.min(limit, 20);
+        : isExnessSeries
+          ? Math.min(limit, Math.max(20, Math.min(80, Math.floor(limit * 0.5))))
+          : Math.min(limit, 20);
     const isInsufficient = local.candles.length < minLocalForPage || missingDeepHistory;
     const needsBackfill =
       params.autoBackfill !== false &&
@@ -675,18 +1135,31 @@ export class MarketFeedManager {
     let backfillError: string | undefined;
 
     if (needsBackfill && adapter) {
-      const targetBarsNeeded = Math.max(limit, expectedTargetBars);
-      const flightKey = `${instrumentId}::${params.timeframe}::${params.startTimeMs ?? 0}::${params.endTimeMs ?? 0}::${limit}`;
+      // Fast revisit tail refresh: when DuckDB already holds deep history (>= 100 bars) and only
+      // the live tail is stale, fetch a compact 50-bar tail instead of re-downloading 1,000+ bars.
+      const isTailOnlyRefresh =
+        isExnessSeries &&
+        !isOlderPagination &&
+        !params.forceRefresh &&
+        !isInsufficient &&
+        !initialClean.hadOffGrid &&
+        isStale &&
+        local.candles.length >= 100;
+      const targetBarsNeeded = isTailOnlyRefresh
+        ? Math.min(Math.max(limit, expectedTargetBars), 50)
+        : Math.max(limit, expectedTargetBars);
+      const flightKey = `${instrumentId}::${params.timeframe}::${params.startTimeMs ?? 0}::${params.endTimeMs ?? 0}::${targetBarsNeeded}`;
       const coarseKey = `${instrumentId}::${params.timeframe}::tail`;
-      let inflight = this.inFlightCandleBackfills.get(flightKey);
-      if (!inflight && !params.forceRefresh && (!params.endTimeMs || params.endTimeMs <= 0)) {
+      let inflightEntry = this.inFlightCandleBackfills.get(flightKey);
+      // Never coalesce a large chart load (e.g. limit=350) onto a tiny watchlist poll (limit=2)!
+      if (!inflightEntry && !params.forceRefresh && (!params.endTimeMs || params.endTimeMs <= 0)) {
         const coarseInflight = this.inFlightCandleBackfills.get(coarseKey);
-        if (coarseInflight) {
-          inflight = coarseInflight;
+        if (coarseInflight && coarseInflight.targetBars >= targetBarsNeeded) {
+          inflightEntry = coarseInflight;
         }
       }
-      if (!inflight) {
-        inflight = this.fetchPagedCandles({
+      if (!inflightEntry) {
+        const createdPromise = this.fetchPagedCandles({
           adapter,
           instrumentId,
           symbol,
@@ -697,15 +1170,17 @@ export class MarketFeedManager {
           endTimeMs: params.endTimeMs,
         }).finally(() => {
           this.inFlightCandleBackfills.delete(flightKey);
-          if (this.inFlightCandleBackfills.get(coarseKey) === inflight) {
+          if (this.inFlightCandleBackfills.get(coarseKey)?.promise === createdPromise) {
             this.inFlightCandleBackfills.delete(coarseKey);
           }
         });
-        this.inFlightCandleBackfills.set(flightKey, inflight);
-        if (!params.endTimeMs || params.endTimeMs <= 0) {
-          this.inFlightCandleBackfills.set(coarseKey, inflight);
+        inflightEntry = { promise: createdPromise, targetBars: targetBarsNeeded };
+        this.inFlightCandleBackfills.set(flightKey, inflightEntry);
+        if ((!params.endTimeMs || params.endTimeMs <= 0) && targetBarsNeeded >= 100) {
+          this.inFlightCandleBackfills.set(coarseKey, inflightEntry);
         }
       }
+      const inflight = inflightEntry.promise;
       const watermarkStartMs =
         effectiveTargetStartMs > 0
           ? effectiveTargetStartMs
@@ -731,7 +1206,8 @@ export class MarketFeedManager {
         }
         if (fetched.length > 0) {
           const isDailyPlusTf = tfMs >= 86_400_000;
-          const retentionMs = (isDailyPlusTf ? 1825 : 30) * 86_400_000;
+          const isForexHourlyTf = isExnessSeries && tfMs >= 3_600_000 && tfMs < 86_400_000;
+          const retentionMs = (isDailyPlusTf ? 1825 : isForexHourlyTf ? 740 : 35) * 86_400_000;
           const hotLatest = this.storage.hotCache.getRecentCandles(instrumentId, params.timeframe, 1)?.[0];
           const referenceLatestMs = hotLatest?.openTimeMs ?? 0;
           const persistableCandles =
@@ -804,8 +1280,8 @@ export class MarketFeedManager {
       count: local.candles.length,
       source,
       candles: local.candles,
-      hasMoreBefore: isOlderPagination ? local.candles.length > 0 : true,
-      ...(backfillError && local.candles.length === 0 ? { error: backfillError } : {}),
+      hasMoreBefore: isOlderPagination ? Boolean(backfillError) || local.candles.length > 0 : true,
+      ...(backfillError && (local.candles.length === 0 || isOlderPagination) ? { error: backfillError } : {}),
     };
   }
 
@@ -921,8 +1397,37 @@ export class MarketFeedManager {
 
   private filterNewTicks(instrumentId: string, ticks: TimeSalesTick[]): TimeSalesTick[] {
     if (ticks.length === 0) return [];
-    const sorted = [...ticks].sort((a, b) => a.timestampMs - b.timestampMs);
     const wm = this.lastTradeWatermark.get(instrumentId);
+
+    // Zero-alloc hot-path for single live WebSocket ticks (avoids array copy + sort + Set clone)
+    if (ticks.length === 1) {
+      const t = ticks[0];
+      const tid = String(t.tradeId);
+      if (!wm) {
+        if (this.lastTradeWatermark.size >= this.maxTradeWatermarkEntries) {
+          const oldest = this.lastTradeWatermark.keys().next().value;
+          if (oldest !== undefined) this.lastTradeWatermark.delete(oldest);
+        }
+        this.lastTradeWatermark.set(instrumentId, {
+          maxMs: t.timestampMs,
+          seenIdsAtMaxMs: new Set([tid]),
+        });
+        return ticks;
+      }
+      if (t.timestampMs > wm.maxMs) {
+        wm.maxMs = t.timestampMs;
+        wm.seenIdsAtMaxMs.clear();
+        wm.seenIdsAtMaxMs.add(tid);
+        return ticks;
+      }
+      if (t.timestampMs === wm.maxMs && !wm.seenIdsAtMaxMs.has(tid)) {
+        wm.seenIdsAtMaxMs.add(tid);
+        return ticks;
+      }
+      return [];
+    }
+
+    const sorted = [...ticks].sort((a, b) => a.timestampMs - b.timestampMs);
     const lastMs = wm?.maxMs ?? 0;
     const seenAtMax = wm?.seenIdsAtMaxMs ?? new Set<string>();
 
@@ -936,22 +1441,25 @@ export class MarketFeedManager {
     }
 
     const maxTs = Math.max(lastMs, sorted[sorted.length - 1].timestampMs);
-    const nextSeen = maxTs === lastMs ? new Set<string>(seenAtMax) : new Set<string>();
+    const nextSeen = maxTs === lastMs ? seenAtMax : new Set<string>();
     for (const t of sorted) {
       if (t.timestampMs === maxTs) {
         nextSeen.add(String(t.tradeId));
       }
     }
 
-    if (this.lastTradeWatermark.has(instrumentId)) {
-      this.lastTradeWatermark.delete(instrumentId);
-    } else if (this.lastTradeWatermark.size >= this.maxTradeWatermarkEntries) {
-      const oldest = this.lastTradeWatermark.keys().next().value;
-      if (oldest !== undefined) {
-        this.lastTradeWatermark.delete(oldest);
+    if (wm) {
+      wm.maxMs = maxTs;
+      wm.seenIdsAtMaxMs = nextSeen;
+    } else {
+      if (this.lastTradeWatermark.size >= this.maxTradeWatermarkEntries) {
+        const oldest = this.lastTradeWatermark.keys().next().value;
+        if (oldest !== undefined) {
+          this.lastTradeWatermark.delete(oldest);
+        }
       }
+      this.lastTradeWatermark.set(instrumentId, { maxMs: maxTs, seenIdsAtMaxMs: nextSeen });
     }
-    this.lastTradeWatermark.set(instrumentId, { maxMs: maxTs, seenIdsAtMaxMs: nextSeen });
     return fresh;
   }
 
@@ -987,6 +1495,14 @@ export class MarketFeedManager {
           aggregationStep,
         });
         this.putOrderBookCache(cacheKey, { snapshot, fetchedAtMs: Date.now() });
+        if (
+          this.wsEngine &&
+          (instrumentId.startsWith('BINANCE_SPOT:') || instrumentId.startsWith('BINANCE_FUTURES:')) &&
+          typeof snapshot.sequence === 'number' &&
+          snapshot.sequence > 0
+        ) {
+          this.wsEngine.seedOrderBookSnapshot(instrumentId, snapshot, snapshot.sequence);
+        }
         if (snapshot.bestBid !== null || snapshot.bestAsk !== null) {
           this.upsertHotQuote({
             instrumentId,
@@ -1127,6 +1643,8 @@ export class MarketFeedManager {
     entry.includeOrderBook = entry.bookOwners.size > 0;
     entry.includeTrades = entry.tradeOwners.size > 0;
 
+    this.syncWsLeases();
+
     if (this.enableAutoPoll && adapter) {
       this.ensurePollerRunning();
       // Trigger an immediate initial poll so live candles & trades start streaming right away
@@ -1189,6 +1707,7 @@ export class MarketFeedManager {
     if (this.activeLeases.size === 0) {
       this.stopPoller();
     }
+    this.syncWsLeases();
     return { status: 'OK', instrumentId: normId, activeLeases: this.activeLeases.size };
   }
 
@@ -1213,12 +1732,14 @@ export class MarketFeedManager {
     if (this.activeLeases.size === 0) {
       this.stopPoller();
     }
+    this.syncWsLeases();
     return { status: 'OK', ownerId: params.ownerId, activeLeases: this.activeLeases.size };
   }
 
   public releaseAllLeases(): void {
     this.activeLeases.clear();
     this.stopPoller();
+    this.syncWsLeases();
   }
 
   public getStreamStatus(): Record<string, unknown> {
@@ -1239,25 +1760,34 @@ export class MarketFeedManager {
       activeViewTimeframes[entry.instrumentId] = list;
     }
 
+    const wsTel = this.wsEngine?.getTelemetry() ?? null;
+    const coinDcxWsTel = this.coinDcxWsEngine?.getTelemetry() ?? null;
+    const fyersWsTel = this.fyersWsEngine?.getTelemetry() ?? null;
+    const wsConnected =
+      (wsTel !== null && (wsTel.spotState === 'CONNECTED' || wsTel.futuresState === 'CONNECTED')) ||
+      coinDcxWsTel?.state === 'CONNECTED' ||
+      fyersWsTel?.state === 'CONNECTED';
+
     return {
       state: allReconnecting ? 'RECONNECTING' : 'CONNECTED',
-      transport: 'HTTP_REST_POLLER',
+      transport: wsConnected ? 'HYBRID_WS_REST' : 'HTTP_REST_POLLER',
       connected: !allReconnecting,
       subscriptions: this.activeLeases.size,
       totalPollsCompleted: this.totalPollsCompleted,
       totalGapHeals: this.totalGapHeals,
       lastRecoveredAtMs: this.lastRecoveredAtMs,
       activeViewTimeframes,
+      ws: wsTel,
       spot: {
         product_type: 'SPOT',
         state: allReconnecting ? 'RECONNECTING' : 'CONNECTED',
-        endpoint: 'https://api.binance.com',
+        endpoint: wsTel?.spotState === 'CONNECTED' ? 'wss://stream.binance.com:9443' : 'https://api.binance.com',
         active_subscriptions: spotSubs,
       },
       futures: {
         product_type: 'FUTURES',
         state: allReconnecting ? 'RECONNECTING' : 'CONNECTED',
-        endpoint: 'https://fapi.binance.com',
+        endpoint: wsTel?.futuresState === 'CONNECTED' ? 'wss://fstream.binance.com' : 'https://fapi.binance.com',
         active_subscriptions: futSubs,
       },
     };
@@ -1302,6 +1832,9 @@ export class MarketFeedManager {
       adapter.resetCircuitBreakers?.();
     }
     this.backfilledRangeWatermark.clear();
+    this.wsEngine?.forceReconnectAll();
+    this.coinDcxWsEngine?.forceReconnect();
+    this.fyersWsEngine?.forceReconnect();
     for (const entry of this.activeLeases.values()) {
       entry.nextRetryAtMs = 0;
       entry.forceGapHeal = true;
@@ -1372,33 +1905,132 @@ export class MarketFeedManager {
             ? Math.min(5_000, Math.max(12, Math.ceil(wallClockGapMs / Math.max(1_000, tfMs)) + entry.consecutiveErrors * 2 + 5))
             : 3;
 
-          const shouldPollTrades = entry.includeTrades && !polledInstrumentsForTrades.has(entry.instrumentId);
+          // Hybrid WS/REST Yield: When native push WS is actively delivering fresh ticks/klines/depth,
+          // skip redundant 1s REST polls while preserving REST as automatic gap-heal & outage fallback.
+          const isBinanceLease =
+            entry.instrumentId.startsWith('BINANCE_SPOT:') ||
+            entry.instrumentId.startsWith('BINANCE_FUTURES:');
+          const isCoinDcxLease =
+            entry.instrumentId.startsWith('COINDCX_SPOT:') ||
+            entry.instrumentId.startsWith('COINDCX_FUTURES:');
+          const isFyersLease = entry.instrumentId.startsWith('FYERS:');
+          const binanceWsFresh =
+            isBinanceLease &&
+            !force &&
+            !hadOutage &&
+            Boolean(this.wsEngine?.isInstrumentFresh(entry.instrumentId, 8_000));
+          const coinDcxWsFresh =
+            isCoinDcxLease &&
+            !force &&
+            !hadOutage &&
+            Boolean(this.coinDcxWsEngine?.isInstrumentFresh(entry.instrumentId, 8_000));
+          const fyersWsFresh =
+            isFyersLease &&
+            !force &&
+            !hadOutage &&
+            Boolean(this.fyersWsEngine?.isInstrumentFresh(entry.instrumentId, 8_000));
+
+          const skipRestCandles =
+            (binanceWsFresh && isBinanceWsNativeTimeframe(entry.timeframe)) ||
+            (coinDcxWsFresh && isCoinDcxWsNativeTimeframe(entry.timeframe));
+          const skipRestTrades = binanceWsFresh || coinDcxWsFresh || fyersWsFresh;
+          const skipRestBook =
+            (binanceWsFresh && Boolean(this.wsEngine?.isOrderBookSynced(entry.instrumentId))) ||
+            coinDcxWsFresh;
+
+          const shouldPollTrades =
+            !skipRestTrades && entry.includeTrades && !polledInstrumentsForTrades.has(entry.instrumentId);
           if (shouldPollTrades) polledInstrumentsForTrades.add(entry.instrumentId);
 
-          const shouldPollBook = entry.includeOrderBook && !polledInstrumentsForBook.has(entry.instrumentId);
+          const shouldPollBook =
+            !skipRestBook && entry.includeOrderBook && !polledInstrumentsForBook.has(entry.instrumentId);
           if (shouldPollBook) polledInstrumentsForBook.add(entry.instrumentId);
 
           const candleTask = async (): Promise<void> => {
+            if (skipRestCandles) return;
             try {
               const prevKnownOpenMs = entry.lastCandleOpenMs;
               const boundedHealStartMs = prevKnownOpenMs > 0 ? prevKnownOpenMs : undefined;
-              let candles =
-                initialLimit > 1000
-                  ? await this.fetchPagedCandles({
-                      adapter,
-                      instrumentId: entry.instrumentId,
-                      symbol: entry.symbol,
-                      timeframe: entry.timeframe,
-                      tfMs,
-                      targetBars: initialLimit,
-                      startTimeMs: boundedHealStartMs,
+              const exnessAdapterRef =
+                provider === 'EXNESS_API'
+                  ? (adapter as {
+                      getDukascopyRateLimitRemainingMs?: () => number;
+                      tickCandleWithSwissquote?: (
+                        inst: string,
+                        tf: string,
+                        seedCandles: StoredCandle[],
+                      ) => Promise<StoredCandle[] | null>;
                     })
-                  : await adapter.fetchCandles({
+                  : null;
+              let candles: StoredCandle[] = [];
+              // If Dukascopy freeserv is cooling down from HTTP 429, keep the Forex chart 100% LIVE
+              // using Swissquote zero-delay BBO overlaid on local DuckDB/HotCache candles!
+              const dukaRateLimitedNow =
+                Boolean(exnessAdapterRef?.getDukascopyRateLimitRemainingMs) &&
+                (exnessAdapterRef!.getDukascopyRateLimitRemainingMs!() > 0);
+              if (dukaRateLimitedNow && exnessAdapterRef?.tickCandleWithSwissquote) {
+                const seedRes = await this.storage.getCandles({
+                  instrumentId: entry.instrumentId,
+                  symbol: entry.symbol,
+                  timeframe: entry.timeframe,
+                  limit: 3,
+                });
+                const swissTicked = await exnessAdapterRef.tickCandleWithSwissquote(
+                  entry.instrumentId,
+                  entry.timeframe,
+                  seedRes.candles,
+                );
+                if (swissTicked && swissTicked.length > 0) {
+                  candles = swissTicked;
+                }
+              }
+
+              if (candles.length === 0) {
+                try {
+                  candles =
+                    initialLimit > 1000
+                      ? await this.fetchPagedCandles({
+                          adapter,
+                          instrumentId: entry.instrumentId,
+                          symbol: entry.symbol,
+                          timeframe: entry.timeframe,
+                          tfMs,
+                          targetBars: initialLimit,
+                          startTimeMs: boundedHealStartMs,
+                        })
+                      : await adapter.fetchCandles({
+                          instrumentId: entry.instrumentId,
+                          symbol: entry.symbol,
+                          timeframe: entry.timeframe,
+                          limit: initialLimit,
+                        });
+                } catch (fetchErr) {
+                  const errMsg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+                  if (
+                    exnessAdapterRef?.tickCandleWithSwissquote &&
+                    /\b429\b|too many requests|rate limited/i.test(errMsg)
+                  ) {
+                    const seedRes = await this.storage.getCandles({
                       instrumentId: entry.instrumentId,
                       symbol: entry.symbol,
                       timeframe: entry.timeframe,
-                      limit: initialLimit,
+                      limit: 3,
                     });
+                    const swissTicked = await exnessAdapterRef.tickCandleWithSwissquote(
+                      entry.instrumentId,
+                      entry.timeframe,
+                      seedRes.candles,
+                    );
+                    if (swissTicked && swissTicked.length > 0) {
+                      candles = swissTicked;
+                    } else {
+                      throw fetchErr;
+                    }
+                  } else {
+                    throw fetchErr;
+                  }
+                }
+              }
 
               // Auto-Gap Self-Heal: if `limit: 3` jumped forward over missed bars, immediately fetch the bridge bars (up to 5,000)!
               if (
@@ -1439,7 +2071,7 @@ export class MarketFeedManager {
               const isStaleCacheHit =
                 entry.lastPolledAtMs > 0 &&
                 maxCandleUpdatedMs > 0 &&
-                maxCandleUpdatedMs <= entry.lastPolledAtMs;
+                maxCandleUpdatedMs < entry.lastPolledAtMs;
 
               if (isStaleCacheHit) {
                 // Adapter served cached grace data during a transient drop: keep lastPolledAtMs & forceGapHeal untouched
@@ -1556,14 +2188,23 @@ export class MarketFeedManager {
               entry.lastError = err instanceof Error ? err.message : String(err);
 
               // Capped exponential backoff with jitter: 1s -> 2s -> 4s -> 8s (+ 0..400ms jitter)
-              const isFyersRateLimit =
-                adapter.id === 'FYERS' &&
-                /(?:429|-360|rate limit|daily limit|limit reached|requests\/day|paused until)/i.test(
+              const isRateLimitErr =
+                /(?:429|-360|rate limit|too many requests|daily limit|limit reached|requests\/day|paused until)/i.test(
                   entry.lastError ?? '',
                 );
+              const isFyersRateLimit = adapter.id === 'FYERS' && isRateLimitErr;
+              const isDukaRateLimit = adapter.id === 'EXNESS_API' && isRateLimitErr;
+              const dukaCooldownMs =
+                isDukaRateLimit &&
+                typeof (adapter as unknown as { getDukascopyRateLimitRemainingMs?: () => number })
+                  .getDukascopyRateLimitRemainingMs === 'function'
+                  ? (adapter as unknown as { getDukascopyRateLimitRemainingMs: () => number }).getDukascopyRateLimitRemainingMs()
+                  : 0;
               const baseDelay = isFyersRateLimit
                 ? 60_000
-                : Math.min(8_000, 1_000 * 2 ** Math.min(entry.consecutiveErrors - 1, 3));
+                : isDukaRateLimit
+                  ? Math.max(15_000, Math.min(60_000, dukaCooldownMs || 30_000))
+                  : Math.min(8_000, 1_000 * 2 ** Math.min(entry.consecutiveErrors - 1, 3));
               const jitter = Math.floor(Math.random() * 400);
               entry.nextRetryAtMs = nowErrMs + baseDelay + jitter;
 
@@ -1628,6 +2269,14 @@ export class MarketFeedManager {
                 snapshot: book,
                 fetchedAtMs: Date.now(),
               });
+              if (
+                this.wsEngine &&
+                isBinanceLease &&
+                typeof book.sequence === 'number' &&
+                book.sequence > 0
+              ) {
+                this.wsEngine.seedOrderBookSnapshot(entry.instrumentId, book, book.sequence);
+              }
               this.liveBatcher?.pushOrderBookUpdate(book);
             } catch {
               // Isolated: keep chart CONNECTED even if L2 depth endpoint blips

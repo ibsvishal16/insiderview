@@ -704,4 +704,91 @@ describe('FYERS (NSE & BSE) Pure TypeScript HTTP REST Feed', () => {
     expect(bars100T).toEqual([]);
     expect(requestedResolutions.length).toBe(beforeCalls);
   });
+
+  it('deduplicates concurrent TOTP logins and enforces persistent 20-minute cooldown on Too many requests (429)', async () => {
+    let step1Calls = 0;
+    let lastUserAgent = '';
+    let persistedCooldownUntilMs = 0;
+
+    const mockFetch: FeedFetchFn = async (url, init) => {
+      if (url.includes('send_login_otp_v2')) {
+        step1Calls += 1;
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        lastUserAgent = headers['User-Agent'] || '';
+        await new Promise((r) => setTimeout(r, 25));
+        return jsonResponse(
+          { s: 'error', code: -429, message: 'Too many requests. Please try again later.' },
+          429,
+        );
+      }
+      return jsonResponse({ s: 'error', message: 'unexpected' }, 404);
+    };
+
+    const totpCreds = {
+      appId: 'TESTAPP-100',
+      secretKey: 'TESTSECRET',
+      fyersId: 'AB12345',
+      pin: '1234',
+      totpKey: 'JBSWY3DPEHPK3PXP',
+    };
+
+    const adapter = new FyersRestAdapter({
+      fetchFn: mockFetch,
+      getCredentials: () => totpCreds,
+      getTotpCooldownUntilMs: () => persistedCooldownUntilMs,
+      onTotpRateLimit: (untilMs) => {
+        persistedCooldownUntilMs = untilMs;
+      },
+    });
+
+    // 1. Concurrent startup + chart + Save TOTP requests must deduplicate to ONE network call
+    const [r1, r2, r3] = await Promise.all([
+      adapter.generateAccessTokenWithTotp({ ...totpCreds, source: 'auto' }),
+      adapter.generateAccessTokenWithTotp({ ...totpCreds, source: 'auto' }),
+      adapter.generateAccessTokenWithTotp({ ...totpCreds, source: 'manual' }),
+    ]);
+
+    expect(step1Calls).toBe(1);
+    expect(lastUserAgent).toMatch(/Mozilla\/5\.0/i);
+    expect(r1.success).toBe(false);
+    expect(r1.error).toBe('TOTP_RATE_LIMITED');
+    expect(r2.error).toBe('TOTP_RATE_LIMITED');
+    expect(r3.error).toBe('TOTP_RATE_LIMITED');
+    expect(persistedCooldownUntilMs).toBeGreaterThan(Date.now() + 15 * 60_000);
+
+    // 2. resetCircuitBreakers & clearRuntimeCaches MUST NOT wipe active TOTP 429 cooldown
+    adapter.resetCircuitBreakers();
+    adapter.clearRuntimeCaches();
+    expect(adapter.getTotpCooldownState('AB12345').blocked).toBe(true);
+
+    // 3. Subsequent manual TOTP call & background fetchCandles auto-refresh must make ZERO network calls
+    const r4 = await adapter.generateAccessTokenWithTotp({ ...totpCreds, source: 'manual' });
+    expect(r4.success).toBe(false);
+    expect(r4.error).toBe('TOTP_RATE_LIMITED');
+    await expect(
+      adapter.fetchCandles({
+        instrumentId: 'FYERS:INDEX:NIFTY50',
+        symbol: 'NIFTY 50',
+        timeframe: '5m',
+      }),
+    ).rejects.toThrow(/paused|Too many requests|Browser/i);
+    expect(step1Calls).toBe(1);
+
+    // 4. A fresh adapter instance after app restart MUST honor persisted cooldown
+    const restartedAdapter = new FyersRestAdapter({
+      fetchFn: mockFetch,
+      getCredentials: () => totpCreds,
+      getTotpCooldownUntilMs: () => persistedCooldownUntilMs,
+    });
+    expect(restartedAdapter.getTotpCooldownState('AB12345').blocked).toBe(true);
+    const r5 = await restartedAdapter.generateAccessTokenWithTotp({ ...totpCreds, source: 'auto' });
+    expect(r5.success).toBe(false);
+    expect(r5.error).toBe('TOTP_RATE_LIMITED');
+    expect(step1Calls).toBe(1);
+
+    // 5. Explicit clearTotpCooldown (after Browser Login or Disconnect) unblocks cleanly
+    persistedCooldownUntilMs = 0;
+    restartedAdapter.clearTotpCooldown();
+    expect(restartedAdapter.getTotpCooldownState('AB12345').blocked).toBe(false);
+  });
 });

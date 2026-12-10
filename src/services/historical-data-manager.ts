@@ -39,8 +39,8 @@ export function computeThirtyDayBarBudget(timeframe: string, maxBars = 45_000): 
 
 export const DEFAULT_HISTORICAL_DATA_CONFIG: Readonly<HistoricalDataManagerConfig> = {
   initialLimit: 350,
-  pageSize: 300,
-  prefetchThresholdBars: 60,
+  pageSize: 350,
+  prefetchThresholdBars: 120,
   maxActiveCandles: 50000,
   maxCachedSeries: 16,
   footprintInitialLimit: 750,
@@ -60,6 +60,7 @@ export interface HistoricalSeriesWindow {
   hasMoreAfter: boolean;
   liveCandle: CanonicalCandle | null;
   isLoadingMore: boolean;
+  consecutiveEmptyOlderPages?: number;
   maxActiveCandles?: number;
   lastError: string | null;
   lastErrorAtMs?: number;
@@ -153,6 +154,19 @@ export class HistoricalDataManager {
 
   public makeSeriesKey(instrumentIdOrSymbol: string, timeframe: string): string {
     return `${instrumentIdOrSymbol.trim().toUpperCase()}::${timeframe}`;
+  }
+
+  /**
+   * Non-destructive read of the active RAM series window (NEVER evicts or deletes the entry).
+   * Use on hot live-tick paths, reset-view checks, and chart-type switches so active pagination
+   * state (`hasMoreBefore`, `candles`) is never wiped mid-session.
+   */
+  public peekSeriesWindow(
+    instrumentIdOrSymbol: string,
+    timeframe: string,
+  ): HistoricalSeriesWindow | null {
+    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    return this.seriesMap.get(key) ?? null;
   }
 
   public getSeriesWindow(
@@ -361,9 +375,15 @@ export class HistoricalDataManager {
               ? Math.max(6, Math.min(20, Math.ceil(20 / parsedTf.count)))
               : 20;
         const minUnboundedBars = Math.min(targetLimit, baseMinBars);
-        const satisfiesRequestedLimit = params.limit
-          ? existing.candles.length >= params.limit || !existing.hasMoreBefore
-          : existing.candles.length >= minUnboundedBars || !existing.hasMoreBefore;
+        const isTinyTruncatedWindow =
+          existing.hasMoreBefore &&
+          existing.candles.length <= 10 &&
+          targetLimit >= 50;
+        const satisfiesRequestedLimit =
+          !isTinyTruncatedWindow &&
+          (params.limit
+            ? existing.candles.length >= Math.min(params.limit, Math.max(20, Math.floor(params.limit * 0.85))) || !existing.hasMoreBefore
+            : existing.candles.length >= minUnboundedBars || !existing.hasMoreBefore);
         const tfSec = getNominalTimeframeDurationSec(params.timeframe) ?? 60;
         const tfMs = tfSec * 1000;
         const nowMs = Date.now();
@@ -506,7 +526,38 @@ export class HistoricalDataManager {
     if (entry.lastError && entry.lastErrorAtMs && Date.now() - entry.lastErrorAtMs < 5000) {
       return false;
     }
-    return visibleRange.from <= this.config.prefetchThresholdBars;
+    const visibleSpan = Math.max(0, visibleRange.to - visibleRange.from);
+    const dynamicThreshold = Math.max(
+      this.config.prefetchThresholdBars,
+      Math.min(500, Math.round(visibleSpan * 0.3)),
+    );
+    return visibleRange.from <= dynamicThreshold;
+  }
+
+  /**
+   * Scales older history page size smoothly when the user zooms far out so empty left-edge space
+   * fills rapidly across both standard and derived non-time charts without flooding rate-limited FX feeds.
+   */
+  public computeRecommendedOlderPageSize(
+    visibleRange: { from: number; to: number } | null,
+    options?: { isDukascopy?: boolean; isDerived?: boolean },
+  ): number {
+    const isDuka = Boolean(options?.isDukascopy);
+    const isDerived = Boolean(options?.isDerived);
+    const basePage = isDerived ? (isDuka ? 700 : 2_000) : this.config.pageSize;
+    if (
+      !visibleRange ||
+      !Number.isFinite(visibleRange.from) ||
+      !Number.isFinite(visibleRange.to)
+    ) {
+      return basePage;
+    }
+
+    const blankLeftBars = visibleRange.from < 0 ? Math.ceil(-visibleRange.from) : 0;
+    const visibleSpan = Math.max(0, visibleRange.to - visibleRange.from);
+    const desired = Math.max(basePage, blankLeftBars + Math.round(visibleSpan * 0.5));
+    const maxCap = isDuka ? 700 : 2_000;
+    return Math.max(basePage, Math.min(maxCap, desired));
   }
 
   public async loadOlderPage(params: {
@@ -557,19 +608,40 @@ export class HistoricalDataManager {
         if (resp.coverage) {
           entry.coverage = resp.coverage;
         }
-        if (!(resp.error && addedCount === 0)) {
+        if (addedCount > 0) {
+          entry.consecutiveEmptyOlderPages = 0;
           entry.hasMoreBefore =
-            typeof resp.hasMoreBefore === 'boolean'
-              ? resp.hasMoreBefore
-              : olderBars.length > 0;
-          if (addedCount === 0 && !resp.error) {
+            typeof resp.hasMoreBefore === 'boolean' ? resp.hasMoreBefore : true;
+        } else if (!resp.error) {
+          // Require 2 consecutive empty older pages before permanently locking out scroll-left,
+          // so a single transient empty upstream response never kills historical pagination.
+          const emptyStreak = (entry.consecutiveEmptyOlderPages ?? 0) + 1;
+          entry.consecutiveEmptyOlderPages = emptyStreak;
+          if (resp.hasMoreBefore === false || emptyStreak >= 2) {
             entry.hasMoreBefore = false;
+          } else {
+            entry.lastError = 'Empty historical page; retrying on next scroll';
+            entry.lastErrorAtMs = Date.now();
           }
         }
-        entry.lastError = resp.error ?? null;
-        entry.lastErrorAtMs = entry.lastError ? Date.now() : undefined;
+        if (resp.error) {
+          entry.lastError = resp.error;
+          entry.lastErrorAtMs = Date.now();
+        } else if (addedCount > 0) {
+          entry.lastError = null;
+          entry.lastErrorAtMs = undefined;
+        }
 
-        const evictedCount = this.enforceWindowBudget(entry, params.visibleRange, {
+        const shiftedVisibleRange =
+          params.visibleRange &&
+          Number.isFinite(params.visibleRange.from) &&
+          Number.isFinite(params.visibleRange.to)
+            ? {
+                from: params.visibleRange.from + addedCount,
+                to: params.visibleRange.to + addedCount,
+              }
+            : params.visibleRange;
+        const evictedCount = this.enforceWindowBudget(entry, shiftedVisibleRange, {
           maxActiveCandles: params.maxActiveCandles,
           protectLeft: true,
         });
@@ -1032,7 +1104,7 @@ export class HistoricalDataManager {
         );
         fpWindow.candles =
           merged.length > maxKeep
-            ? merged.slice(-maxKeep)
+            ? merged.slice(0, maxKeep)
             : merged;
         fpWindow.hasMoreBefore = (resp.candles?.length ?? 0) >= pageLimit;
         fpWindow.lastAccessedAtMs = Date.now();

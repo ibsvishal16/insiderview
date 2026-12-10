@@ -9,7 +9,7 @@
  * - RSI (Wilder's Relative Strength Index, plotted in dedicated lower pane)
  */
 
-import type { UTCTimestamp } from 'lightweight-charts';
+import type { UTCTimestamp } from '../tv-engine';
 import type { CanonicalCandle, IndicatorConfig, IndicatorTypeId } from '../types/market';
 import { computeCVD, getSessionDayKey, type CVDCandlePoint, type CVDDivergence } from './cvd';
 

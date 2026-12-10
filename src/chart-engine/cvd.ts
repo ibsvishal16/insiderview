@@ -12,7 +12,7 @@
  *    - Bullish: Price Higher Low + CVD Lower Low
  */
 
-import type { UTCTimestamp } from 'lightweight-charts';
+import type { UTCTimestamp } from '../tv-engine';
 import type { CanonicalCandle, FootprintCandle } from '../types/market';
 
 export interface LinePoint {

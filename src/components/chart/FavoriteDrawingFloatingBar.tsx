@@ -58,7 +58,11 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
       className="chart-favorites-floating-bar"
       data-testid="chart-favorites-floating-bar"
       aria-label="Favorite Drawing Tools"
-      style={pos ? { left: `${pos.x}px`, top: `${pos.y}px`, right: 'auto' } : undefined}
+      style={
+        pos
+          ? { left: `${pos.x}px`, top: `${pos.y}px`, right: 'auto', bottom: 'auto', transform: 'none' }
+          : undefined
+      }
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}

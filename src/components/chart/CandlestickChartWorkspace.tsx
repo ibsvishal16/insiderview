@@ -25,6 +25,11 @@ import {
   type DrawingToolType,
 } from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
+import {
+  CoalescedCandleFlusher,
+  CoalescedQuoteFlusher,
+  liveMarketBus,
+} from '../../services/live-market-bus';
 import { v2Bridge } from '../../services/v2-bridge';
 import {
   FOOTPRINT_LOOKBACK_MS,
@@ -32,6 +37,7 @@ import {
   historicalDataManager,
 } from '../../services/historical-data-manager';
 import { mergeCandlePreservingRange } from '../../utils/candle-merge';
+import { resolveEffectiveIanaTimezone, resolveExchangeIanaTimezone } from '../../utils/timezones';
 import {
   getOptionStrikeMeta,
   isIndianOptionUnderlying,
@@ -58,7 +64,12 @@ import {
   parseTimeframeInput,
 } from '../../utils/timeframe';
 import { tickAggregator } from '../../chart-engine/tick-aggregator';
-import { usesLogicalOrderflowTimeMap } from '../../chart-engine/chart-type-switcher';
+import {
+  supportsOrderflowFootprintOverlay,
+  usesLogicalOrderflowTimeMap,
+} from '../../chart-engine/chart-type-switcher';
+import { PnFKagiCanvasOverlay } from './PnFKagiCanvasOverlay';
+import { buildDerivedBarFootprintCandles } from '../../chart-engine/orderflow-bars';
 import { formatPipMovement } from '../../utils/pip-calculator';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 import { buildQuoteTickerSnapshot } from '../../utils/live-price';
@@ -265,6 +276,7 @@ export function formatVerticalLineBadgeText(
   timeSec: number,
   timeframe?: string,
   timezone?: ChartTimezoneId,
+  exchangeTimezone?: string,
 ): { mainText: string; timeText: string; fullText: string } {
   const timeMs = timeSec * 1000;
   const d = new Date(timeMs);
@@ -272,14 +284,7 @@ export function formatVerticalLineBadgeText(
     return { mainText: '', timeText: '', fullText: '' };
   }
 
-  const tz =
-    !timezone || timezone === 'UTC' || timezone === 'EXCHANGE'
-      ? 'UTC'
-      : timezone === 'LOCAL'
-        ? typeof Intl !== 'undefined'
-          ? Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-          : 'UTC'
-        : timezone;
+  const tz = resolveEffectiveIanaTimezone(timezone, exchangeTimezone);
 
   let dayName = 'Mon';
   let day = '01';
@@ -447,6 +452,25 @@ const INTERACTIVE_DRAWING_TOOLS = new Set<DrawingToolId>([
   'frdp',
 ]);
 
+function formatFriendlyFeedMessage(raw?: string | null): string {
+  if (!raw) return '';
+  const cooldownMatch = /(?:rate-limit cooldown:\s*|cooling down\s*)(\d+)s/i.exec(raw);
+  if (cooldownMatch) {
+    return `Provider rate limit active — auto-retrying in ${cooldownMatch[1]}s`;
+  }
+  if (/\b429\b|too many requests|rate limited/i.test(raw)) {
+    return 'Provider rate limit reached — cooling down and auto-retrying shortly';
+  }
+  // Strip verbose raw query URLs and raw JSON error payloads for calm trader-facing notices
+  const cleaned = raw
+    .replace(/\(https?:\/\/[^)]+\)/gi, '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\{"error":\s*"([^"]+)"[^}]*\}/gi, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > 140 ? `${cleaned.slice(0, 137)}…` : cleaned;
+}
+
 const StreamReconnectBanner: React.FC = React.memo(() => {
   const streamState = useAppStore((s) => s.streamState);
   const streamError = useAppStore((s) => s.streamError);
@@ -457,25 +481,45 @@ const StreamReconnectBanner: React.FC = React.memo(() => {
     return null;
   }
 
+  const friendlyErr = formatFriendlyFeedMessage(streamError);
+  const isReconnecting = streamState === 'RECONNECTING';
+
   return (
     <div
       data-testid="chart-stream-reconnect-banner"
       role="status"
       style={{
-        background:
-          streamState === 'RECONNECTING'
-            ? 'rgba(245, 158, 11, 0.14)'
-            : 'rgba(242, 54, 69, 0.14)',
-        borderBottom: `1px solid ${streamState === 'RECONNECTING' ? '#FBBF24' : '#F23645'}`,
-        color: streamState === 'RECONNECTING' ? '#FDE68A' : '#FF8A80',
+        background: isReconnecting
+          ? 'rgba(245, 158, 11, 0.10)'
+          : 'rgba(242, 54, 69, 0.10)',
+        borderBottom: `1px solid ${isReconnecting ? 'rgba(251, 191, 36, 0.32)' : 'rgba(242, 54, 69, 0.34)'}`,
+        color: isReconnecting ? '#FDE68A' : '#FCA5A5',
+        backdropFilter: 'blur(8px)',
         fontSize: 11,
         fontFamily: 'var(--font-ui)',
-        padding: '4px 14px',
+        padding: '5px 14px',
         zIndex: 15,
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
       }}
     >
-      Live WebSocket {streamState} ({selectedSymbol} · {activeTimeframe})
-      {streamError ? `: ${streamError}` : ''}
+      <span
+        style={{
+          width: 6,
+          height: 6,
+          borderRadius: 99,
+          background: isReconnecting ? '#FBBF24' : '#F87171',
+          boxShadow: isReconnecting
+            ? '0 0 6px rgba(251, 191, 36, 0.65)'
+            : '0 0 6px rgba(248, 113, 113, 0.65)',
+          flexShrink: 0,
+        }}
+      />
+      <span>
+        {isReconnecting ? 'Reconnecting Live Feed' : 'Feed Notice'} ({selectedSymbol} · {activeTimeframe})
+        {friendlyErr ? ` — ${friendlyErr}` : ''}
+      </span>
     </div>
   );
 });
@@ -629,6 +673,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const footprintCandlesSortedRef = useRef<FootprintCandle[]>([]);
   const footprintCandlesMapRef = useRef<Map<number, FootprintCandle>>(new Map());
   const footprintSummaryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastLiveFootprintSyncMsRef = useRef<number>(0);
   const [footprintMeta, setFootprintMeta] = useState<{
     loading: boolean;
     error: string | null;
@@ -658,6 +703,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const [isBrushing, setIsBrushing] = useState(false);
   const [isLoadingOlderHistory, setIsLoadingOlderHistory] = useState(false);
   const historyCheckRef = useRef<() => void>(() => {});
+  const derivedAutoChainCountRef = useRef(0);
   const activeSeriesKeyRef = useRef<string>('');
   const handleResetChartViewRef = useRef<(anchor: { timeSec: number; x: number } | null, source: string) => Promise<void>>(() => Promise.resolve());
   const activeTabId = useAppStore((s) => s.activeTabId);
@@ -742,7 +788,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       }
     } else {
       if (replayFullFootprintsRef.current.length > 0) {
-        footprintOverlayRef.current?.setCandles(replayFullFootprintsRef.current);
+        if (isOrderflowBarFootprintActiveRef.current) {
+          syncDerivedBarFootprintsRef.current();
+        } else {
+          footprintOverlayRef.current?.setCandles(replayFullFootprintsRef.current);
+        }
         replayFullFootprintsRef.current = [];
       }
     }
@@ -751,6 +801,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   // Synchronize Footprint overlay candles whenever replay candles change
   useEffect(() => {
     if (!isReplayActive || candles.length === 0) return;
+    if (isOrderflowBarFootprintActiveRef.current) {
+      syncDerivedBarFootprintsRef.current();
+      return;
+    }
     const lastCandle = candles[candles.length - 1];
     if (!lastCandle) return;
     const maxOpenMs = lastCandle.openTimeMs;
@@ -809,7 +863,16 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   }, [instruments, selectedInstrumentId, selectedSymbol, selectedExchange]);
 
   const isTradeFootprintActive = activeChartType === 'footprint';
-  const isFootprintActive = isTradeFootprintActive;
+  const isOrderflowBarType = supportsOrderflowFootprintOverlay(activeChartType);
+  const isOrderflowBarFootprintActive = isOrderflowBarType && Boolean(chartSettings.orderflowBarFootprintOverlay);
+  const isFootprintActive = isTradeFootprintActive || isOrderflowBarFootprintActive;
+
+  const isOrderflowBarFootprintActiveRef = useRef(isOrderflowBarFootprintActive);
+  isOrderflowBarFootprintActiveRef.current = isOrderflowBarFootprintActive;
+  const derivedFootprintsSortedRef = useRef<FootprintCandle[]>([]);
+  const derivedFootprintsMapRef = useRef<Map<number, FootprintCandle>>(new Map());
+  const lastDerivedFpSyncMsRef = useRef(0);
+  const syncDerivedBarFootprintsRef = useRef<() => void>(() => {});
 
   const candlePrecision = useMemo(
     () =>
@@ -949,6 +1012,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         }
       },
     });
+    controller.setExchangeTimezone(resolveExchangeIanaTimezone(activeInstrument));
     controllerRef.current = controller;
     if (typeof window !== 'undefined') {
       (window as unknown as { __CHART_CONTROLLER__?: unknown }).__CHART_CONTROLLER__ = controller;
@@ -1055,7 +1119,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     const unsubRange = controller.subscribeVisibleRangeChange(onRangeChanged);
     const unsubAfterPaint =
       controller.subscribeAfterPaint?.(() => {
-        historyCheckRef.current();
         syncViewportNow(true);
       }) ?? (() => {});
 
@@ -1101,6 +1164,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         return;
       }
       pointerDownOnChart = true;
+      derivedAutoChainCountRef.current = 0;
       rendererFrameCapController.setInteractionActive(true);
       kickGestureSync(400);
     };
@@ -1112,6 +1176,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       if (!pointerDownOnChart) return;
       pointerDownOnChart = false;
       kickGestureSync(220);
+      historyCheckRef.current();
     };
     let wheelIdleTimer: ReturnType<typeof setTimeout> | null = null;
     const onChartWheel = (e: Event) => {
@@ -1124,8 +1189,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         return;
       }
       rendererFrameCapController.setInteractionActive(true);
+      derivedAutoChainCountRef.current = 0;
       kickGestureSync(260);
-      historyCheckRef.current();
       if (wheelIdleTimer) clearTimeout(wheelIdleTimer);
       wheelIdleTimer = setTimeout(() => {
         wheelIdleTimer = null;
@@ -1323,6 +1388,14 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           state.setSettingsModalOpen(true, 'volume-bars');
         } else if (state.activeChartType === 'delta-bars') {
           state.setSettingsModalOpen(true, 'delta-bars');
+        } else if (state.activeChartType === 'tick-bars') {
+          state.setSettingsModalOpen(true, 'tick-bars');
+        } else if (state.activeChartType === 'reversal-bars') {
+          state.setSettingsModalOpen(true, 'reversal-bars');
+        } else if (state.activeChartType === 'point-and-figure') {
+          state.setSettingsModalOpen(true, 'point-and-figure');
+        } else if (state.activeChartType === 'kagi') {
+          state.setSettingsModalOpen(true, 'kagi');
         } else if (state.activeChartType === 'footprint') {
           footprintOverlayRef.current?.openControls();
         } else {
@@ -1501,13 +1574,31 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       parsedActiveTf?.unit === 'D' ||
       parsedActiveTf?.unit === 'W' ||
       parsedActiveTf?.unit === 'M';
-    const initialLimitOverride = isHigherCalendarTf
-      ? undefined
-      : isFootprintActive
-        ? Math.max(profileBudgets.initialCandleLimit, Math.min(3000, computeThirtyDayBarBudget(activeTimeframe)))
-        : currentChartType === 'renko' || currentChartType === 'line-break'
-          ? Math.max(profileBudgets.initialCandleLimit, 3_000)
-          : profileBudgets.initialCandleLimit;
+    const upperTargetId = (effectiveInstrumentId || selectedSymbol).trim().toUpperCase();
+    const upperTargetSym = selectedSymbol.trim().toUpperCase();
+    const isDukascopyForex =
+      (upperTargetId.startsWith('EXNESS:') || activeInstrument?.dataProvider === 'EXNESS_API') &&
+      upperTargetSym !== 'BTCUSD' &&
+      upperTargetSym !== 'ETHUSD';
+    const isDerivedLogicalChart =
+      currentChartType === 'renko' ||
+      currentChartType === 'line-break' ||
+      usesLogicalOrderflowTimeMap(currentChartType);
+    const initialLimitOverride = isDukascopyForex
+      ? parsedActiveTf?.unit === 'M'
+        ? 120
+        : parsedActiveTf?.unit === 'W'
+          ? 260
+          : isDerivedLogicalChart
+            ? 1_050
+            : 700
+      : isHigherCalendarTf
+        ? undefined
+        : isFootprintActive
+          ? Math.max(profileBudgets.initialCandleLimit, Math.min(3000, computeThirtyDayBarBudget(activeTimeframe)))
+          : isDerivedLogicalChart
+            ? Math.max(profileBudgets.initialCandleLimit, 3_000)
+            : profileBudgets.initialCandleLimit;
 
     const ownerId = `chart-primary:${activeTabId || 'default'}`;
     const targetIdentifier = effectiveInstrumentId || selectedSymbol;
@@ -1589,7 +1680,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       })
       .finally(() => {
         if (!isCancelled) {
+          isLoadingCandlesRef.current = false;
           setIsLoadingCandles(false);
+          if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+            window.requestAnimationFrame(() => {
+              if (!isCancelled) {
+                historyCheckRef.current();
+              }
+            });
+          }
         }
       });
 
@@ -1688,6 +1787,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         if (isSameTimeframe(candle.timeframe, activeTimeframe)) {
           controllerRef.current?.updateCandle(candle);
           chartPricePublisherRef.current();
+          if (isOrderflowBarFootprintActiveRef.current) {
+            const nowSync = Date.now();
+            if (nowSync - lastDerivedFpSyncMsRef.current >= 120) {
+              lastDerivedFpSyncMsRef.current = nowSync;
+              syncDerivedBarFootprintsRef.current();
+            }
+          }
         }
       }
     });
@@ -1703,6 +1809,22 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
     const targetKey = (effectiveInstrumentId || selectedSymbol).trim().toUpperCase();
     const expectedProduct = activeInstrument?.productType;
+
+    let isEffectDisposed = false;
+    const quoteFlusher = new CoalescedQuoteFlusher(200, (batch) => {
+      // Price alerts are already evaluated at 0ms on each live_quote_update; skip duplicate alert pass here!
+      useAppStore.getState().setBatchTickerSnapshots(batch, { skipAlertEvaluation: true });
+    });
+    const candleFlusher = new CoalescedCandleFlusher(60, (candle) => {
+      recordLiveCandleUpdate(candle);
+      if (isOrderflowBarFootprintActiveRef.current) {
+        const nowSync = Date.now();
+        if (nowSync - lastDerivedFpSyncMsRef.current >= 120) {
+          lastDerivedFpSyncMsRef.current = nowSync;
+          syncDerivedBarFootprintsRef.current();
+        }
+      }
+    });
 
     const unsubscribe = streamApi.onEvent((event) => {
       if (useAppStore.getState().isReplayActive) {
@@ -1745,6 +1867,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           }
           const needsFootprintClusters =
             isTradeFootprintActive ||
+            isOrderflowBarFootprintActiveRef.current ||
             Boolean(useAppStore.getState().chartSettings.showLargeOrderBubbles) ||
             drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp');
           if (isMatch && needsFootprintClusters) {
@@ -1776,7 +1899,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 );
                 footprintCandlesMapRef.current = mergedMap;
                 footprintCandlesSortedRef.current = sorted;
-                footprintOverlayRef.current?.setCandles(sorted);
+                if (isOrderflowBarFootprintActiveRef.current) {
+                  syncDerivedBarFootprintsRef.current();
+                } else {
+                  footprintOverlayRef.current?.setCandles(sorted);
+                }
                 setFootprintMeta((prev) => ({
                   ...prev,
                   latestCandle: sorted[sorted.length - 1] ?? prev.latestCandle,
@@ -1855,14 +1982,19 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 effectiveInstrumentId || selectedInstrumentId || rawCandle.instrumentId,
             };
             controllerRef.current?.updateCandle(enrichedTickCandle);
-            recordLiveCandleUpdate(enrichedTickCandle);
+            liveMarketBus.publishCandle(
+              effectiveInstrumentId || selectedInstrumentId || selectedSymbol,
+              activeTimeframe,
+              enrichedTickCandle,
+            );
+            candleFlusher.enqueue(enrichedTickCandle);
             chartPricePublisherRef.current();
             rendererFrameCapController.recordEventReceived('candle');
           }
         }
 
         if (isActiveMatch && rawCandle && isValidCanonicalCandle(rawCandle)) {
-          const seriesWin = historicalDataManager.getSeriesWindow(
+          const seriesWin = historicalDataManager.peekSeriesWindow(
             effectiveInstrumentId || selectedSymbol,
             activeTimeframe,
           );
@@ -1887,8 +2019,75 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             controllerRef.current?.updateCandle(mergedLiveCandle);
             chartPricePublisherRef.current();
           }
-          recordLiveCandleUpdate(mergedLiveCandle);
+          liveMarketBus.publishCandle(
+            effectiveInstrumentId || selectedInstrumentId || eventInstId,
+            activeTimeframe,
+            mergedLiveCandle,
+          );
+          candleFlusher.enqueue(mergedLiveCandle);
           rendererFrameCapController.recordEventReceived('candle');
+          if (
+            (isTradeFootprintActive || isOrderflowBarFootprintActiveRef.current) &&
+            typeof backendClient.fetchLatestFootprint === 'function'
+          ) {
+            const nowFpMs = Date.now();
+            const isRolloverFp = Boolean(mergedCompletedCandle);
+            if (isRolloverFp || nowFpMs - lastLiveFootprintSyncMsRef.current >= 2500) {
+              lastLiveFootprintSyncMsRef.current = nowFpMs;
+              const reqInstId = effectiveInstrumentId || selectedSymbol;
+              const reqSym = selectedSymbol;
+              const reqTf = activeTimeframe;
+              const captureSeriesKey = activeSeriesKeyRef.current;
+              void backendClient
+                .fetchLatestFootprint({
+                  instrumentId: reqInstId,
+                  symbol: reqSym,
+                  timeframe: reqTf,
+                })
+                .then((resp) => {
+                  if (isEffectDisposed || activeSeriesKeyRef.current !== captureSeriesKey) return;
+                  if (!resp?.available || !resp.candle) return;
+                  const fpCandle = resp.candle;
+                  const firstCluster = fpCandle.levels[0] ?? {
+                    priceLevel: mergedLiveCandle.close,
+                    bidVolume: 0,
+                    askVolume: 0,
+                    unclassifiedVolume: 0,
+                    delta: 0,
+                    totalVolume: 0,
+                    tradeCount: 0,
+                    unclassifiedTradeCount: 0,
+                  };
+                  const fpEvt: FootprintLiveUpdateEvent = {
+                    instrumentId: fpCandle.instrumentId || reqInstId,
+                    symbol: fpCandle.symbol || reqSym,
+                    productType: fpCandle.productType || activeInstrument?.productType || 'SPOT',
+                    timeframe: reqTf,
+                    candleOpenMs: fpCandle.candleOpenMs,
+                    priceLevel: firstCluster.priceLevel,
+                    tickSize: fpCandle.tickSize,
+                    wasRollover: isRolloverFp,
+                    wasOutOfOrder: false,
+                    cluster: firstCluster,
+                    candle: fpCandle,
+                  };
+                  historicalDataManager.applyLiveFootprint(fpEvt.instrumentId, reqTf, fpEvt);
+                  const merged = mergeLiveFootprintUpdate(footprintCandlesMapRef.current, fpEvt, {
+                    expectedInstrumentId: effectiveInstrumentId,
+                    expectedTimeframe: reqTf,
+                    maxCandles: 500,
+                  });
+                  if (merged) {
+                    if (isOrderflowBarFootprintActiveRef.current) {
+                      syncDerivedBarFootprintsRef.current();
+                    } else {
+                      footprintOverlayRef.current?.applyLiveUpdate(fpEvt);
+                    }
+                  }
+                })
+                .catch(() => {});
+            }
+          }
           if (drawingsRef.current.some((d) => d.tool === 'avp' || d.tool === 'frvp' || d.tool === 'adp' || d.tool === 'frdp')) {
             const now = Date.now();
             if (now - lastSvgTickTimeRef.current >= 80) {
@@ -2061,9 +2260,22 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         const instId = String(p?.instrumentId || '').trim();
         if (instId) {
           const store = useAppStore.getState();
-          const quoteSnap = buildQuoteTickerSnapshot(p, store.tickerSnapshots[instId]);
+          const prevSnap = liveMarketBus.getLatestQuote(instId) ?? store.tickerSnapshots[instId];
+          const quoteSnap = buildQuoteTickerSnapshot(p, prevSnap);
           if (quoteSnap) {
-            store.setTickerSnapshot(quoteSnap.instrumentId, quoteSnap);
+            // Instant 0ms delivery to non-React subscribers (canvas overlays, orderflow widgets)
+            liveMarketBus.publishQuote(quoteSnap);
+            // Coalesced batch mutation into Zustand (prevents full tickerSnapshots clone on every WS tick)
+            quoteFlusher.enqueue(quoteSnap.instrumentId, quoteSnap);
+            // Keep price alerts and paper order/position fills exact on every live tick
+            if (typeof quoteSnap.lastPrice === 'number' && quoteSnap.lastPrice > 0) {
+              store.evaluatePriceAlerts(quoteSnap.instrumentId, quoteSnap.lastPrice);
+              store.evaluatePaperOrdersAndPositions(
+                quoteSnap.lastPrice,
+                quoteSnap.updatedAtMs || Date.now(),
+                quoteSnap.instrumentId,
+              );
+            }
           }
         }
       } else if (event.type === 'stream_gap_recorded') {
@@ -2101,7 +2313,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
         const hasDeltaProfile = drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp');
         const showVolumeBubbles = Boolean(useAppStore.getState().chartSettings.showLargeOrderBubbles);
-        if ((isTradeFootprintActive || hasDeltaProfile || showVolumeBubbles) && isActiveFpMatch && fpEvent?.candle) {
+        const wantsLiveFp = isTradeFootprintActive || isOrderflowBarFootprintActiveRef.current;
+        if ((wantsLiveFp || hasDeltaProfile || showVolumeBubbles) && isActiveFpMatch && fpEvent?.candle) {
           historicalDataManager.applyLiveFootprint(eventInstId, eventTf, fpEvent);
           const merged = mergeLiveFootprintUpdate(footprintCandlesMapRef.current, fpEvent, {
             expectedInstrumentId: effectiveInstrumentId,
@@ -2109,7 +2322,14 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             maxCandles: 500,
           });
           if (merged) {
-            if (isTradeFootprintActive) {
+            liveMarketBus.publishFootprint(fpEvent);
+            if (isOrderflowBarFootprintActiveRef.current) {
+              const nowSync = Date.now();
+              if (nowSync - lastDerivedFpSyncMsRef.current >= 120) {
+                lastDerivedFpSyncMsRef.current = nowSync;
+                syncDerivedBarFootprintsRef.current();
+              }
+            } else if (isTradeFootprintActive) {
               footprintOverlayRef.current?.applyLiveUpdate(fpEvent);
             }
             if (hasDeltaProfile || showVolumeBubbles) {
@@ -2149,6 +2369,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     });
 
     return () => {
+      isEffectDisposed = true;
+      // Dispose without flushing so symbol/timeframe switches never write stale candles/quotes into Zustand
+      quoteFlusher.dispose();
+      candleFlusher.dispose();
       if (footprintSummaryTimerRef.current) {
         clearTimeout(footprintSummaryTimerRef.current);
         footprintSummaryTimerRef.current = null;
@@ -2300,7 +2524,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       );
       footprintCandlesMapRef.current = mergedMap;
       footprintCandlesSortedRef.current = sortedMerged;
-      footprintOverlayRef.current?.setCandles(sortedMerged);
+      if (isOrderflowBarFootprintActiveRef.current) {
+        syncDerivedBarFootprintsRef.current();
+      } else {
+        footprintOverlayRef.current?.setCandles(sortedMerged);
+      }
       const latest = sortedMerged.length > 0 ? sortedMerged[sortedMerged.length - 1] : null;
       const hasGap = sortedMerged.some(
         (c) =>
@@ -2403,7 +2631,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     };
   }, [
     isFootprintActive,
-    isTradeFootprintActive,
     effectiveInstrumentId,
     selectedSymbol,
     activeTimeframe,
@@ -2416,7 +2643,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
   const handleResetChartView = useCallback(
     async (anchor: { timeSec: number; x: number } | null, source: string) => {
-      const seriesWin = historicalDataManager.getSeriesWindow(
+      const seriesWin = historicalDataManager.peekSeriesWindow(
         effectiveInstrumentId || selectedSymbol,
         activeTimeframe,
       );
@@ -2450,9 +2677,72 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
     const identity = effectiveInstrumentId || selectedSymbol;
     const expectedKey = historicalDataManager.makeSeriesKey(identity, activeTimeframe);
+
+    // 1. Independent Footprint zoom-out backfill: even if OHLC candles already cover the visible
+    // range, ensure Footprint clusters load whenever the user zooms/scrolls left past loaded FP bars.
+    if (isFootprintActive) {
+      const fpWin = historicalDataManager.getFootprintWindow(identity, activeTimeframe);
+      if (fpWin && fpWin.hasMoreBefore && !fpWin.isLoadingMore) {
+        const srcRange = ctrl.getSourceCandleVisibleRange() ?? visibleRange;
+        const validCandles = ctrl.getValidCandles();
+        const oldestLoadedFp = footprintCandlesSortedRef.current[0]?.candleOpenMs ?? Infinity;
+        if (validCandles.length > 0 && Number.isFinite(oldestLoadedFp)) {
+          const leftIdx = Math.max(0, Math.min(validCandles.length - 1, Math.floor(srcRange.from) - 10));
+          const visibleLeftMs = validCandles[leftIdx]?.openTimeMs ?? 0;
+          if (visibleLeftMs > 0 && visibleLeftMs <= oldestLoadedFp) {
+            void historicalDataManager
+              .loadOlderFootprintPage({
+                instrumentId: effectiveInstrumentId,
+                symbol: selectedSymbol,
+                timeframe: activeTimeframe,
+                endTimeMs: oldestLoadedFp - 1,
+              })
+              .then((fpList) => {
+                if (activeSeriesKeyRef.current !== expectedKey || fpList.length === 0) return;
+                const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
+                let added = 0;
+                for (const c of fpList) {
+                  if (!mergedMap.has(c.candleOpenMs)) added += 1;
+                  mergedMap.set(c.candleOpenMs, c);
+                }
+                if (added === 0) return;
+                const sorted = Array.from(mergedMap.values()).sort(
+                  (a, b) => a.candleOpenMs - b.candleOpenMs,
+                );
+                footprintCandlesMapRef.current = mergedMap;
+                footprintCandlesSortedRef.current = sorted;
+                if (isOrderflowBarFootprintActiveRef.current) {
+                  syncDerivedBarFootprintsRef.current();
+                } else {
+                  footprintOverlayRef.current?.setCandles(sorted);
+                }
+              });
+          }
+        }
+      }
+    }
+
     if (!historicalDataManager.shouldPrefetchOlder(identity, activeTimeframe, visibleRange)) {
       return;
     }
+
+    const upperIdentity = identity.trim().toUpperCase();
+    const upperSymForPage = selectedSymbol.trim().toUpperCase();
+    const isDukascopyPage =
+      (upperIdentity.startsWith('EXNESS:') || activeInstrument?.dataProvider === 'EXNESS_API') &&
+      upperSymForPage !== 'BTCUSD' &&
+      upperSymForPage !== 'ETHUSD';
+    const isDerivedChart = usesLogicalOrderflowTimeMap(activeChartType);
+    if (isDerivedChart) {
+      if (visibleRange.from > 20 || derivedAutoChainCountRef.current >= 8) {
+        return;
+      }
+      derivedAutoChainCountRef.current += 1;
+    }
+    const recommendedPageSize = historicalDataManager.computeRecommendedOlderPageSize(visibleRange, {
+      isDukascopy: isDukascopyPage,
+      isDerived: isDerivedChart,
+    });
 
     setIsLoadingOlderHistory(true);
     void historicalDataManager
@@ -2461,12 +2751,14 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         symbol: selectedSymbol,
         timeframe: activeTimeframe,
         visibleRange: ctrl.getSourceCandleVisibleRange(),
-        ...(usesLogicalOrderflowTimeMap(activeChartType)
-          ? { pageSize: 2_000, maxActiveCandles: 12_000 }
-          : {}),
+        pageSize: recommendedPageSize,
+        ...(isDerivedChart ? { maxActiveCandles: 35_000 } : {}),
       })
       .then((res) => {
         if (!res || activeSeriesKeyRef.current !== expectedKey) return;
+        if (isDerivedChart && (res.addedCount === 0 || res.evictedCount > 0)) {
+          derivedAutoChainCountRef.current = 8;
+        }
         if (res.addedCount > 0 || res.evictedCount > 0) {
           setCandlesAndGaps(
             res.candles,
@@ -2475,33 +2767,40 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             res.error ?? null,
           );
           if (isFootprintActive && res.candles.length > 0) {
-            const oldestLoadedFp = Array.from(footprintCandlesMapRef.current.keys()).reduce(
-              (min, t) => Math.min(min, t),
-              Infinity,
-            );
-            const targetEnd = Number.isFinite(oldestLoadedFp)
-              ? oldestLoadedFp - 1
-              : res.candles[res.candles.length - 1].openTimeMs;
-            const fpPagePromise = historicalDataManager.loadOlderFootprintPage({
-              instrumentId: effectiveInstrumentId,
-              symbol: selectedSymbol,
-              timeframe: activeTimeframe,
-              endTimeMs: targetEnd,
-            });
-            void fpPagePromise
-              .then((fpList) => {
-                if (activeSeriesKeyRef.current !== expectedKey) return;
-                const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
-                for (const c of fpList) {
-                  mergedMap.set(c.candleOpenMs, c);
-                }
-                const sorted = Array.from(mergedMap.values()).sort(
-                  (a, b) => a.candleOpenMs - b.candleOpenMs,
-                );
-                footprintCandlesMapRef.current = mergedMap;
-                footprintCandlesSortedRef.current = sorted;
-                footprintOverlayRef.current?.setCandles(sorted);
+            const fpWinAfter = historicalDataManager.getFootprintWindow(identity, activeTimeframe);
+            if (!fpWinAfter || (fpWinAfter.hasMoreBefore && !fpWinAfter.isLoadingMore)) {
+              const oldestLoadedFp = footprintCandlesSortedRef.current[0]?.candleOpenMs ?? Infinity;
+              const targetEnd = Number.isFinite(oldestLoadedFp)
+                ? oldestLoadedFp - 1
+                : res.candles[res.candles.length - 1].openTimeMs;
+              const fpPagePromise = historicalDataManager.loadOlderFootprintPage({
+                instrumentId: effectiveInstrumentId,
+                symbol: selectedSymbol,
+                timeframe: activeTimeframe,
+                endTimeMs: targetEnd,
               });
+              void fpPagePromise
+                .then((fpList) => {
+                  if (activeSeriesKeyRef.current !== expectedKey || fpList.length === 0) return;
+                  const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
+                  let added = 0;
+                  for (const c of fpList) {
+                    if (!mergedMap.has(c.candleOpenMs)) added += 1;
+                    mergedMap.set(c.candleOpenMs, c);
+                  }
+                  if (added === 0) return;
+                  const sorted = Array.from(mergedMap.values()).sort(
+                    (a, b) => a.candleOpenMs - b.candleOpenMs,
+                  );
+                  footprintCandlesMapRef.current = mergedMap;
+                  footprintCandlesSortedRef.current = sorted;
+                  if (isOrderflowBarFootprintActiveRef.current) {
+                    syncDerivedBarFootprintsRef.current();
+                  } else {
+                    footprintOverlayRef.current?.setCandles(sorted);
+                  }
+                });
+            }
           }
         }
       })
@@ -2537,11 +2836,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
         ? window.requestAnimationFrame(() => {
             chartPricePublisherRef.current();
-            // Do not auto-chain runaway backfill loops on derived chart types (Renko/Range/Volume/Delta/LineBreak);
-            // those already fetch up to 3,000 initial bars and paginate on user scroll-left.
-            if (!usesLogicalOrderflowTimeMap(activeChartType)) {
-              historyCheckRef.current();
-            }
+            // historyCheckRef enforces derivedAutoChainCountRef cap & left-edge threshold internally
+            historyCheckRef.current();
           })
         : 0;
     return () => {
@@ -2552,15 +2848,92 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [candles, effectivePrecision, pipSize, isCandleVisible]);
 
-  // 4. Switch chart type in-memory without recreating components or refetching backend data
+  // 4. Switch chart type in-memory without recreating components; automatically hydrate deep
+  // source history when switching into Renko / Range / Volume / Delta / Line-Break charts
   useEffect(() => {
     const controller = controllerRef.current;
     if (!controller) {
       return;
     }
+    derivedAutoChainCountRef.current = 0;
     controller.setChartType(activeChartType);
     chartPricePublisherRef.current();
+    if (isOrderflowBarFootprintActiveRef.current) {
+      syncDerivedBarFootprintsRef.current();
+    }
+
+    if (
+      !usesLogicalOrderflowTimeMap(activeChartType) ||
+      !window.insiderview?.candles ||
+      connectionState !== 'CONNECTED' ||
+      isLoadingCandlesRef.current
+    ) {
+      return;
+    }
+    const identity = effectiveInstrumentId || selectedSymbol;
+    const upperId = identity.trim().toUpperCase();
+    const upperSym = selectedSymbol.trim().toUpperCase();
+    const isDukaForex =
+      (upperId.startsWith('EXNESS:') || activeInstrument?.dataProvider === 'EXNESS_API') &&
+      upperSym !== 'BTCUSD' &&
+      upperSym !== 'ETHUSD';
+    const minDerivedSourceBars = isDukaForex ? 1_050 : 2_000;
+    const seriesWin = historicalDataManager.peekSeriesWindow(identity, activeTimeframe);
+    if (
+      !seriesWin ||
+      !seriesWin.hasMoreBefore ||
+      seriesWin.isLoadingMore ||
+      seriesWin.candles.length === 0 ||
+      seriesWin.candles.length >= minDerivedSourceBars
+    ) {
+      return;
+    }
+
+    const expectedKey = historicalDataManager.makeSeriesKey(identity, activeTimeframe);
+    let cancelled = false;
+    setIsLoadingOlderHistory(true);
+    void historicalDataManager
+      .loadOlderPage({
+        instrumentId: effectiveInstrumentId,
+        symbol: selectedSymbol,
+        timeframe: activeTimeframe,
+        visibleRange: controller.getSourceCandleVisibleRange(),
+        pageSize: isDukaForex ? 700 : 2_000,
+        maxActiveCandles: 12_000,
+      })
+      .then((res) => {
+        if (cancelled || !res || activeSeriesKeyRef.current !== expectedKey) return;
+        if (res.addedCount > 0 || res.evictedCount > 0) {
+          setCandlesAndGaps(
+            res.candles,
+            res.gaps,
+            res.coverage ?? null,
+            res.error ?? null,
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled && activeSeriesKeyRef.current === expectedKey) {
+          setIsLoadingOlderHistory(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeChartType]);
+
+  // Auto-retry chart load smoothly if a transient Dukascopy 429 cooldown interrupted an empty chart switch
+  useEffect(() => {
+    if (!candleLoadError || candles.length > 0) return;
+    const match = /(?:rate-limit cooldown:\s*|cooling down\s*)(\d+)s/i.exec(candleLoadError);
+    if (!match) return;
+    const waitSec = Math.max(2, Math.min(35, Number(match[1]) + 1));
+    const timer = setTimeout(() => {
+      useAppStore.getState().bumpProviderConfigVersion();
+    }, waitSec * 1_000);
+    return () => clearTimeout(timer);
+  }, [candleLoadError, candles.length, selectedSymbol, activeTimeframe]);
 
   // 5. Imperatively apply chart settings changes
   useEffect(() => {
@@ -2571,6 +2944,99 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     controller.applySettings(chartSettings);
     chartPricePublisherRef.current();
   }, [chartSettings]);
+
+  // 5A. Sync active instrument's native Exchange timezone for 'EXCHANGE' timezone mode
+  useEffect(() => {
+    const controller = controllerRef.current;
+    if (!controller) return;
+    controller.setExchangeTimezone(resolveExchangeIanaTimezone(activeInstrument));
+  }, [activeInstrument]);
+
+  // 5B. ATAS Non-Time Orderflow Bar Footprint Overlay (Range/Volume/Delta/Tick/Reversal + Footprint)
+  syncDerivedBarFootprintsRef.current = () => {
+    const controller = controllerRef.current;
+    const overlay = footprintOverlayRef.current;
+    if (!controller || !overlay || !isOrderflowBarFootprintActiveRef.current) return;
+    const derivedBars = controller.getDerivedOrderflowBars();
+    if (derivedBars.length === 0) {
+      derivedFootprintsSortedRef.current = [];
+      derivedFootprintsMapRef.current = new Map();
+      overlay.setCandles([]);
+      return;
+    }
+    const replayState = useAppStore.getState();
+    const activeReplayCutoffMs =
+      replayState.isReplayActive && replayState.candles.length > 0
+        ? replayState.candles[replayState.candles.length - 1]?.openTimeMs ?? null
+        : null;
+    const synthesized = buildDerivedBarFootprintCandles({
+      bars: derivedBars,
+      instrumentId: effectiveInstrumentId || selectedSymbol,
+      symbol: selectedSymbol,
+      provider: activeInstrument?.dataProvider || 'LOCAL',
+      productType: activeInstrument?.productType || 'SPOT',
+      timeframe: activeTimeframe,
+      tickSize: pipSize > 0 ? pipSize : 0.01,
+      sourceFootprints: footprintCandlesMapRef.current,
+      replayMaxTimestampMs: activeReplayCutoffMs,
+    });
+    const nextMap = new Map<number, FootprintCandle>();
+    for (const fp of synthesized) {
+      nextMap.set(fp.candleOpenMs, fp);
+    }
+    derivedFootprintsSortedRef.current = synthesized;
+    derivedFootprintsMapRef.current = nextMap;
+    overlay.setCandles(synthesized);
+    overlay.requestDraw();
+  };
+
+  useEffect(() => {
+    if (isOrderflowBarFootprintActive) {
+      const ctrl = controllerRef.current;
+      // Auto-zoom to readable ATAS cluster width if bars are currently squeezed too narrow
+      if (ctrl && ctrl.getBarSpacing() < 24) {
+        ctrl.zoomToBarSpacing(52);
+      }
+      syncDerivedBarFootprintsRef.current();
+    } else if (isTradeFootprintActive) {
+      footprintOverlayRef.current?.setCandles(footprintCandlesSortedRef.current);
+      footprintOverlayRef.current?.requestDraw();
+    }
+  }, [
+    isOrderflowBarFootprintActive,
+    isTradeFootprintActive,
+    activeChartType,
+    candles,
+    pipSize,
+    activeTimeframe,
+    selectedSymbol,
+    effectiveInstrumentId,
+    chartSettings.rangeBarMode,
+    chartSettings.rangeBarVariant,
+    chartSettings.rangeBarSize,
+    chartSettings.rangeBarReversalMultiplier,
+    chartSettings.rangeBarMinVolume,
+    chartSettings.rangeBarWickless,
+    chartSettings.volumeBarSize,
+    chartSettings.deltaBarSize,
+    chartSettings.tickBarSize,
+    chartSettings.reversalBarMinMove,
+    chartSettings.reversalBarReversalSize,
+    chartSettings.pnfBoxMethod,
+    chartSettings.pnfBoxSize,
+    chartSettings.pnfReversalBoxes,
+    chartSettings.pnfSource,
+    chartSettings.kagiReversalMode,
+    chartSettings.kagiReversalAmount,
+    chartSettings.lineBreakCount,
+    chartSettings.renkoMethod,
+    chartSettings.renkoSource,
+    chartSettings.renkoWicks,
+    chartSettings.renkoBoxSize,
+    chartSettings.renkoAtrPeriod,
+    chartSettings.renkoAtrMultiplier,
+    chartSettings.renkoAtrTimeframe,
+  ]);
 
   // 6. Sync App Theme, Seconds X-axis mode, Technical Indicators, and Crosshair mode
   useEffect(() => {
@@ -3492,8 +3958,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     const relY = e.clientY - rect.top;
 
     // Only open context menu when click originates inside the chart plotting bounds
-    const maxW = bounds.width > 0 ? bounds.width : rect.width;
-    const maxH = bounds.height > 0 ? bounds.height : rect.height;
+    const rightAxisReserve = chartSettings.priceScalePosition !== 'left' ? 68 : 0;
+    const bottomAxisReserve = chartSettings.timeScaleVisible !== false ? 28 : 0;
+    const rectPlotMaxW = rect.width > 0 ? Math.max(0, rect.width - bounds.left - rightAxisReserve) : Infinity;
+    const rectPlotMaxH = rect.height > 0 ? Math.max(0, rect.height - bounds.top - bottomAxisReserve) : Infinity;
+    const maxW = bounds.width > 0 ? Math.min(bounds.width, rectPlotMaxW) : Math.min(rect.width, rectPlotMaxW);
+    const maxH = bounds.height > 0 ? Math.min(bounds.height, rectPlotMaxH) : Math.min(rect.height, rectPlotMaxH);
     if (
       relX < bounds.left ||
       relX > bounds.left + maxW ||
@@ -8292,6 +8762,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         timeSec,
         activeTimeframe,
         chartSettings.timezone,
+        resolveExchangeIanaTimezone(activeInstrument),
       );
       if (!fullText) return null;
 
@@ -9145,86 +9616,120 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       />
       <StreamReconnectBanner />
 
-      {candleLoadError && (
-        <div
-          data-testid="chart-historical-error-banner"
-          role="alert"
-          style={{
-            background: appTheme === 'light' ? 'rgba(242, 54, 69, 0.12)' : 'rgba(242, 54, 69, 0.16)',
-            borderBottom: '1px solid #F23645',
-            color: appTheme === 'light' ? '#B91C1C' : '#FF8A80',
-            fontSize: 11,
-            fontFamily: 'var(--font-ui)',
-            padding: '6px 14px',
-            zIndex: 15,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-          }}
-        >
-          <span>Historical Candle Load Error ({selectedSymbol} · {activeTimeframe}): {candleLoadError}</span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {candleLoadError.toLowerCase().includes('exness') && (
+      {candleLoadError && (() => {
+        const isCooldown = /rate-limit cooldown|cooling down|429|too many requests/i.test(candleLoadError);
+        const friendlyNotice = formatFriendlyFeedMessage(candleLoadError);
+        const isLight = appTheme === 'light';
+        return (
+          <div
+            data-testid="chart-historical-error-banner"
+            role="alert"
+            title={candleLoadError}
+            style={{
+              background: isCooldown
+                ? isLight
+                  ? 'rgba(245, 158, 11, 0.12)'
+                  : 'rgba(245, 158, 11, 0.10)'
+                : isLight
+                  ? 'rgba(242, 54, 69, 0.10)'
+                  : 'rgba(242, 54, 69, 0.11)',
+              borderBottom: isCooldown
+                ? '1px solid rgba(251, 191, 36, 0.34)'
+                : '1px solid rgba(242, 54, 69, 0.36)',
+              color: isCooldown
+                ? isLight
+                  ? '#92400E'
+                  : '#FDE68A'
+                : isLight
+                  ? '#B91C1C'
+                  : '#FCA5A5',
+              backdropFilter: 'blur(8px)',
+              fontSize: 11,
+              fontFamily: 'var(--font-ui)',
+              padding: '5px 14px',
+              zIndex: 15,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 99,
+                  background: isCooldown ? '#FBBF24' : '#F87171',
+                  flexShrink: 0,
+                }}
+              />
+              <span>
+                {isCooldown ? 'Refreshing' : 'History Notice'} ({selectedSymbol} · {activeTimeframe}): {friendlyNotice}
+              </span>
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {candleLoadError.toLowerCase().includes('exness') && (
+                <button
+                  type="button"
+                  onClick={() => useAppStore.getState().setExnessSettingsModalOpen(true)}
+                  style={{
+                    padding: '3px 10px',
+                    background: '#2962FF',
+                    color: '#FFFFFF',
+                    border: 'none',
+                    borderRadius: 4,
+                    fontSize: 11,
+                    cursor: 'pointer',
+                    fontWeight: 600,
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  Configure Exness API
+                </button>
+              )}
+              {candleLoadError.toLowerCase().includes('fyers') && (
+                <button
+                  type="button"
+                  data-testid="fyers-error-configure-btn"
+                  onClick={() => useAppStore.getState().setFyersSettingsModalOpen(true)}
+                  style={{
+                    padding: '3px 10px',
+                    background: '#2962FF',
+                    color: '#FFFFFF',
+                    border: 'none',
+                    borderRadius: 4,
+                    fontSize: 11,
+                    cursor: 'pointer',
+                    fontWeight: 600,
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  Configure FYERS / Direct Token
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => useAppStore.getState().setExnessSettingsModalOpen(true)}
+                data-testid="historical-error-retry-btn"
+                onClick={() => useAppStore.getState().bumpProviderConfigVersion()}
                 style={{
                   padding: '3px 10px',
-                  background: '#2962FF',
-                  color: '#FFFFFF',
-                  border: 'none',
-                  borderRadius: 4,
+                  background: isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.09)',
+                  color: isLight ? '#0F172A' : '#F1F5F9',
+                  border: isLight ? '1px solid rgba(15, 23, 42, 0.16)' : '1px solid rgba(255, 255, 255, 0.18)',
+                  borderRadius: 5,
                   fontSize: 11,
                   cursor: 'pointer',
                   fontWeight: 600,
                   whiteSpace: 'nowrap',
                 }}
               >
-                Configure Exness API
+                Retry Load
               </button>
-            )}
-            {candleLoadError.toLowerCase().includes('fyers') && (
-              <button
-                type="button"
-                data-testid="fyers-error-configure-btn"
-                onClick={() => useAppStore.getState().setFyersSettingsModalOpen(true)}
-                style={{
-                  padding: '3px 10px',
-                  background: '#2962FF',
-                  color: '#FFFFFF',
-                  border: 'none',
-                  borderRadius: 4,
-                  fontSize: 11,
-                  cursor: 'pointer',
-                  fontWeight: 600,
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                Configure FYERS / Direct Token
-              </button>
-            )}
-            <button
-              type="button"
-              data-testid="historical-error-retry-btn"
-              onClick={() => useAppStore.getState().bumpProviderConfigVersion()}
-              style={{
-                padding: '3px 10px',
-                background: appTheme === 'light' ? '#DC2626' : 'rgba(255, 255, 255, 0.14)',
-                color: '#FFFFFF',
-                border: appTheme === 'light' ? '1px solid #B91C1C' : '1px solid rgba(255, 255, 255, 0.24)',
-                borderRadius: 4,
-                fontSize: 11,
-                cursor: 'pointer',
-                fontWeight: 600,
-                whiteSpace: 'nowrap',
-              }}
-            >
-              Retry Load
-            </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
         <div
           ref={wrapperRef}
@@ -9768,18 +10273,42 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           timeframe={activeTimeframe}
           settings={footprintSettings}
           appTheme={appTheme}
-          footprintCandlesSortedRef={footprintCandlesSortedRef}
-          footprintCandlesMapRef={footprintCandlesMapRef}
+          footprintCandlesSortedRef={
+            isOrderflowBarFootprintActive ? derivedFootprintsSortedRef : footprintCandlesSortedRef
+          }
+          footprintCandlesMapRef={
+            isOrderflowBarFootprintActive ? derivedFootprintsMapRef : footprintCandlesMapRef
+          }
           availability={footprintMeta.availability}
-          loading={footprintMeta.loading}
-          error={footprintMeta.error}
-          latestCandle={footprintMeta.latestCandle}
+          loading={isOrderflowBarFootprintActive ? false : footprintMeta.loading}
+          error={isOrderflowBarFootprintActive ? null : footprintMeta.error}
+          latestCandle={
+            isOrderflowBarFootprintActive
+              ? derivedFootprintsSortedRef.current[derivedFootprintsSortedRef.current.length - 1] ?? null
+              : footprintMeta.latestCandle
+          }
           onUpdateSettings={updateFootprintSettings}
           onResetSettings={resetFootprintSettings}
-          onToggleFootprintOff={toggleFootprintMode}
+          onToggleFootprintOff={() => {
+            if (isOrderflowBarFootprintActive) {
+              updateChartSettings({ orderflowBarFootprintOverlay: false });
+            } else {
+              toggleFootprintMode();
+            }
+          }}
           svgTick={svgTick}
           isReplayActive={isReplayActive}
-          replayMaxTimestampMs={replayMaxTimestampMs}
+          replayMaxTimestampMs={isOrderflowBarFootprintActive ? null : replayMaxTimestampMs}
+        />
+
+        <PnFKagiCanvasOverlay
+          activeChartType={activeChartType}
+          controllerRef={controllerRef}
+          plotBounds={plotBounds}
+          chartSettings={chartSettings}
+          isCandleVisible={isCandleVisible}
+          isFootprintOverlayActive={isOrderflowBarFootprintActive}
+          svgTick={svgTick}
         />
 
         <VolumeProfileCanvasOverlay
@@ -10710,16 +11239,20 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           >
             <div className="placeholder-card">
               <div className="placeholder-title" data-testid="empty-state-title">
-                {isSecondsTimeframe(activeTimeframe)
-                  ? `Waiting for Live ${activeTimeframe} Trades`
-                  : 'No Historical Candle Data Available'}
+                {isLoadingCandles
+                  ? `Loading ${selectedSymbol} (${activeTimeframe})…`
+                  : isSecondsTimeframe(activeTimeframe)
+                    ? `Waiting for Live ${activeTimeframe} Trades`
+                    : candleLoadError && /rate-limit cooldown|cooling down|429/i.test(candleLoadError)
+                      ? `Syncing ${selectedSymbol} History…`
+                      : `Waiting for ${selectedSymbol} Market History`}
               </div>
               <p className="placeholder-desc" data-testid="empty-state-description">
                 {isLoadingCandles
-                  ? `Querying local SQLite WAL storage for ${selectedSymbol} (${activeTimeframe})...`
+                  ? `Hydrating local DuckDB & Parquet storage for ${selectedSymbol} (${activeTimeframe})…`
                   : isSecondsTimeframe(activeTimeframe)
                     ? `Connected live WebSocket trades for ${selectedSymbol} build ${activeTimeframe} candles in real time as market trades execute.`
-                    : `Local SQLite database contains 0 canonical OHLCV candles for ${selectedSymbol} on the ${activeTimeframe} timeframe. Zero synthetic or fabricated candles are generated.`}
+                    : `No cached OHLCV candles yet for ${selectedSymbol} (${activeTimeframe}) in local DuckDB storage. Real exchange candles will load automatically — zero synthetic bars are ever fabricated.`}
               </p>
 
               <div className="placeholder-specs">

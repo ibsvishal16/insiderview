@@ -1,7 +1,7 @@
 /**
  * Pure TypeScript Exness HTTP REST Market Data Adapter (Zero WebSockets, Zero Python).
  *
- * Strictly exposes ONLY the user-approved 31 Exness Forex, Metals, Energy & Crypto-CFD scripts.
+ * Strictly exposes ONLY the user-approved 32 Exness Forex, Metals, Energy & Crypto-CFD scripts.
  *
  * Transport modes (in priority order):
  *  1. Optional Authenticated Exness REST Gateway (when user configures REST URL + API keys in Exness Settings).
@@ -17,6 +17,7 @@
  */
 
 import type { StoredCandle, TimeSalesTick } from '../storage/types';
+import { DukascopyBi5TickClient } from './dukascopy-bi5-ticks';
 import { parseCanonicalTimeframe, resampleStoredCandles } from './timeframe-utils';
 import type {
   CatalogInstrument,
@@ -46,14 +47,14 @@ export interface ExnessScriptDefinition {
 }
 
 /**
- * Exact 31 user-approved Exness scripts (strict allowlist — no extra symbols).
+ * Exact 32 user-approved Exness scripts (strict allowlist — no extra symbols).
  * Order matches the user's watchlist specification.
  */
 export const EXNESS_ALLOWED_SCRIPTS: ReadonlyArray<ExnessScriptDefinition> = [
   { symbol: 'BTCUSD', displayName: 'Bitcoin / US Dollar', baseCurrency: 'BTC', quoteCurrency: 'USD', dukascopySymbol: 'BTC/USD', binanceSpotSymbol: 'BTCUSDT', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
   { symbol: 'ETHUSD', displayName: 'Ethereum / US Dollar', baseCurrency: 'ETH', quoteCurrency: 'USD', dukascopySymbol: 'ETH/USD', binanceSpotSymbol: 'ETHUSDT', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
-  { symbol: 'XAUUSD', displayName: 'Gold / US Dollar', baseCurrency: 'XAU', quoteCurrency: 'USD', dukascopySymbol: 'XAU/USD', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
-  { symbol: 'XAGUSD', displayName: 'Silver / US Dollar', baseCurrency: 'XAG', quoteCurrency: 'USD', dukascopySymbol: 'XAG/USD', pipSize: 0.001, pricePrecision: 3, quantityPrecision: 2 },
+  { symbol: 'XAUUSD', displayName: 'Gold / US Dollar', baseCurrency: 'XAU', quoteCurrency: 'USD', dukascopySymbol: 'XAU/USD', swissquotePair: 'XAU/USD', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
+  { symbol: 'XAGUSD', displayName: 'Silver / US Dollar', baseCurrency: 'XAG', quoteCurrency: 'USD', dukascopySymbol: 'XAG/USD', swissquotePair: 'XAG/USD', pipSize: 0.001, pricePrecision: 3, quantityPrecision: 2 },
   { symbol: 'USOIL', displayName: 'US Crude Oil (WTI)', baseCurrency: 'USOIL', quoteCurrency: 'USD', dukascopySymbol: 'LIGHT.CMD/USD', pipSize: 0.01, pricePrecision: 2, quantityPrecision: 2 },
   { symbol: 'EURUSD', displayName: 'Euro / US Dollar', baseCurrency: 'EUR', quoteCurrency: 'USD', dukascopySymbol: 'EUR/USD', swissquotePair: 'EUR/USD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
   { symbol: 'GBPUSD', displayName: 'British Pound / US Dollar', baseCurrency: 'GBP', quoteCurrency: 'USD', dukascopySymbol: 'GBP/USD', swissquotePair: 'GBP/USD', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
@@ -73,6 +74,7 @@ export const EXNESS_ALLOWED_SCRIPTS: ReadonlyArray<ExnessScriptDefinition> = [
   { symbol: 'USDJPY', displayName: 'US Dollar / Japanese Yen', baseCurrency: 'USD', quoteCurrency: 'JPY', dukascopySymbol: 'USD/JPY', swissquotePair: 'USD/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
   { symbol: 'CADJPY', displayName: 'Canadian Dollar / Japanese Yen', baseCurrency: 'CAD', quoteCurrency: 'JPY', dukascopySymbol: 'CAD/JPY', swissquotePair: 'CAD/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
   { symbol: 'CHFJPY', displayName: 'Swiss Franc / Japanese Yen', baseCurrency: 'CHF', quoteCurrency: 'JPY', dukascopySymbol: 'CHF/JPY', swissquotePair: 'CHF/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
+  { symbol: 'AUDJPY', displayName: 'Australian Dollar / Japanese Yen', baseCurrency: 'AUD', quoteCurrency: 'JPY', dukascopySymbol: 'AUD/JPY', swissquotePair: 'AUD/JPY', pipSize: 0.01, pricePrecision: 3, quantityPrecision: 2 },
   { symbol: 'EURCHF', displayName: 'Euro / Swiss Franc', baseCurrency: 'EUR', quoteCurrency: 'CHF', dukascopySymbol: 'EUR/CHF', swissquotePair: 'EUR/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
   { symbol: 'CADCHF', displayName: 'Canadian Dollar / Swiss Franc', baseCurrency: 'CAD', quoteCurrency: 'CHF', dukascopySymbol: 'CAD/CHF', swissquotePair: 'CAD/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
   { symbol: 'GBPCHF', displayName: 'British Pound / Swiss Franc', baseCurrency: 'GBP', quoteCurrency: 'CHF', dukascopySymbol: 'GBP/CHF', swissquotePair: 'GBP/CHF', pipSize: 0.0001, pricePrecision: 5, quantityPrecision: 2 },
@@ -284,7 +286,11 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
   private readonly timeoutMs: number;
   private readonly minPollIntervalMs: number;
   private readonly fetchFn: FeedFetchFn;
+  private readonly hasCustomFetchFn: boolean;
+  private readonly bi5Client: DukascopyBi5TickClient;
   private readonly getCredentials?: () => ExnessRestCredentials | null;
+  private onLiveSwissTick?: (tick: TimeSalesTick) => void;
+  private swissTickSeq = 0;
 
   private readonly lastQuotes = new Map<
     string,
@@ -294,14 +300,50 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
   private readonly formingPeriodCache = new Map<string, { periodStartMs: number; candle: StoredCandle; fetchedAtMs: number }>();
   private readonly inFlightRequests = new Map<string, Promise<StoredCandle[]>>();
   private readonly swissquoteInFlight = new Map<string, Promise<StoredCandle[] | null>>();
+  private readonly swissquoteBboInFlight = new Map<string, Promise<{ bid: number; ask: number } | null>>();
+  private dukascopyActiveRequests = 0;
+  private readonly dukascopyHighQueue: Array<() => void> = [];
+  private readonly dukascopyLowQueue: Array<() => void> = [];
+  private readonly maxDukascopyConcurrency = 2;
+  private lastDukascopyRequestStartMs = 0;
   private preferredChartBaseUrl: string | null = null;
   private gatewayCooldownUntilMs = 0;
+  private dukascopyRateLimitedUntilMs = 0;
+  private dukascopy429Streak = 0;
+  private lastHighPriorityRequestMs = 0;
 
   private status: FeedProviderStatus;
 
   public resetCircuitBreakers(): void {
     this.preferredChartBaseUrl = null;
     this.gatewayCooldownUntilMs = 0;
+    this.dukascopyRateLimitedUntilMs = 0;
+    this.dukascopy429Streak = 0;
+  }
+
+  public getDukascopyRateLimitRemainingMs(nowMs = Date.now()): number {
+    return Math.max(0, this.dukascopyRateLimitedUntilMs - nowMs);
+  }
+
+  public isHighPriorityRecentlyActive(windowMs = 10_000): boolean {
+    return this.lastHighPriorityRequestMs > 0 && Date.now() - this.lastHighPriorityRequestMs < windowMs;
+  }
+
+  private markDukascopyRateLimited(retryAfterHeader?: string | null): number {
+    this.dukascopy429Streak = Math.min(5, this.dukascopy429Streak + 1);
+    let cooldownMs = Math.min(90_000, 30_000 * this.dukascopy429Streak);
+    if (retryAfterHeader) {
+      const sec = Number(retryAfterHeader);
+      if (Number.isFinite(sec) && sec > 0) {
+        cooldownMs = Math.max(cooldownMs, Math.min(180_000, Math.ceil(sec * 1_000)));
+      }
+    }
+    this.dukascopyRateLimitedUntilMs = Math.max(this.dukascopyRateLimitedUntilMs, Date.now() + cooldownMs);
+    return cooldownMs;
+  }
+
+  private isRateLimitText(text: string): boolean {
+    return /\b429\b|too many requests|rate limited/i.test(text);
   }
 
   constructor(options: ExnessRestAdapterOptions = {}) {
@@ -310,12 +352,17 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
         ? options.chartBaseUrls.map((u) => u.replace(/\/+$/, ''))
         : [...DEFAULT_CHART_BASE_URLS];
     this.binanceSpotBaseUrl = (options.binanceSpotBaseUrl ?? DEFAULT_BINANCE_SPOT_BASE_URL).replace(/\/+$/, '');
-    this.timeoutMs = Math.max(2_000, options.timeoutMs ?? 12_000);
+    this.timeoutMs = Math.max(2_000, options.timeoutMs ?? 20_000);
     this.minPollIntervalMs =
       typeof options.minPollIntervalMs === 'number' && options.minPollIntervalMs >= 0
         ? options.minPollIntervalMs
         : DEFAULT_MIN_POLL_INTERVAL_MS;
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
+    this.hasCustomFetchFn = typeof options.fetchFn === 'function';
+    this.bi5Client = new DukascopyBi5TickClient({
+      fetchFn: this.fetchFn,
+      timeoutMs: Math.min(8_000, this.timeoutMs),
+    });
     this.getCredentials = options.getCredentials;
 
     this.status = {
@@ -345,6 +392,112 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       return true;
     }
     return false;
+  }
+
+  public setLiveSwissTickSink(sink: ((tick: TimeSalesTick) => void) | undefined): void {
+    this.onLiveSwissTick = sink;
+  }
+
+  /**
+   * Fetch completed UTC hourly Dukascopy Swiss ECN `.bi5` real ticks for institutional
+   * Forex / Metals Footprint construction (Quote-Rule classified Bid/Ask clusters),
+   * with automatic fallback to `freeserv.dukascopy.com` `interval=TICK` when the `.bi5` CDN returns 503.
+   */
+  public async fetchSwissEcnHistoricalTicks(params: {
+    instrumentId?: string;
+    symbol: string;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    maxHours?: number;
+  }): Promise<TimeSalesTick[]> {
+    const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+    if (isTestEnv && !this.hasCustomFetchFn) {
+      return [];
+    }
+    const target = resolveExnessTarget(params.instrumentId || params.symbol);
+    const def = target.definition;
+    if (!def || def.binanceSpotSymbol) {
+      return [];
+    }
+    const endMs = params.endTimeMs && params.endTimeMs > 0 ? params.endTimeMs : Date.now();
+    const startMs =
+      params.startTimeMs && params.startTimeMs > 0
+        ? params.startTimeMs
+        : endMs - 12 * 3_600_000;
+    const bi5Ticks = await this.bi5Client.fetchTicksRange({
+      instrumentId: target.instrumentId,
+      symbol: target.symbol,
+      dukascopySymbol: def.dukascopySymbol,
+      pricePrecision: def.pricePrecision,
+      startMs,
+      endMs,
+      maxHours: params.maxHours ?? 18,
+    });
+    if (bi5Ticks.length > 0) {
+      return bi5Ticks;
+    }
+
+    // Fallback: `freeserv.dukascopy.com` `interval=TICK` returns live millisecond [tsMs, bid, ask, bidVol, askVol]
+    try {
+      const rawTicks = await this.fetchDukascopyChunk({
+        dukascopySymbol: def.dukascopySymbol,
+        dukascopyInterval: 'TICK',
+        endMs,
+        chunkLimit: 350,
+        priority: 'low',
+        offerSide: 'B',
+      });
+      if (rawTicks.length === 0) return [];
+      const sorted = rawTicks
+        .filter((r) => Array.isArray(r) && r.length >= 3 && Number.isFinite(Number(r[0])) && Number(r[0]) >= startMs)
+        .sort((a, b) => Number(a[0]) - Number(b[0]));
+      const roundFactor = 10 ** def.pricePrecision;
+      const snap = (v: number) => Math.round(v * roundFactor) / roundFactor;
+      const out: TimeSalesTick[] = [];
+      let prevMid = 0;
+      let prevAsk = 0;
+      let seq = 0;
+      for (const row of sorted) {
+        const tsMs = Number(row[0]);
+        const bid = Number(row[1]);
+        const ask = Number(row[2]);
+        if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0) continue;
+        const mid = snap((bid + ask) / 2);
+        const bidLiq = Number(row[3] ?? 0);
+        const askLiq = Number(row[4] ?? 0);
+        const side: 'BUY' | 'SELL' =
+          prevMid > 0
+            ? mid > prevMid
+              ? 'BUY'
+              : mid < prevMid
+                ? 'SELL'
+                : ask > prevAsk
+                  ? 'BUY'
+                  : 'SELL'
+            : askLiq >= bidLiq
+              ? 'BUY'
+              : 'SELL';
+        prevMid = mid;
+        prevAsk = ask;
+        seq += 1;
+        const rawQty = side === 'BUY' ? (askLiq > 0 ? askLiq / 1_000_000 : 1) : (bidLiq > 0 ? bidLiq / 1_000_000 : 1);
+        const qty = Number.isFinite(rawQty) && rawQty > 0 ? Math.max(0.01, Math.round(rawQty * 100) / 100) : 1;
+        out.push({
+          tradeId: `duka_tick:${tsMs}:${seq}`,
+          instrumentId: target.instrumentId,
+          symbol: target.symbol,
+          provider: target.provider,
+          timestampMs: tsMs,
+          price: mid,
+          qty,
+          quoteValue: mid * qty,
+          side,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
   }
 
   public getDefaultInstruments(): CatalogInstrument[] {
@@ -417,14 +570,14 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
           success: true,
           state: 'AUTHENTICATED',
           message:
-            'Exness API credentials saved to DPAPI vault. Live feed active for all 31 Forex/Metals/Energy scripts (add a Custom REST Gateway URL to route candles through your own bridge).',
+            'Exness API credentials saved to DPAPI vault. Live feed active for all 32 Forex/Metals/Energy scripts (add a Custom REST Gateway URL to route candles through your own bridge).',
         };
       }
       return {
         success: true,
         state: 'PUBLIC_REST',
         message:
-          'Built-in zero-auth live Forex feed is online for all 31 Exness scripts. Add API Key, Secret & Gateway URL if you want custom bridge routing.',
+          'Built-in zero-auth live Forex feed is online for all 32 Exness scripts. Add API Key, Secret & Gateway URL if you want custom bridge routing.',
       };
     }
 
@@ -660,27 +813,38 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     const target = resolveExnessTarget(req.instrumentId || req.symbol);
     const def = target.definition;
     if (!def) {
-      throw new Error(`Exness script '${target.symbol}' is not in the configured 31-script allowlist.`);
+      throw new Error(`Exness script '${target.symbol}' is not in the configured 32-script allowlist.`);
     }
 
     const plan = resolveExnessPlan(req.timeframe);
     if (!plan) {
       return [];
     }
-    const limit = Math.max(1, Math.min(1000, Math.floor(req.limit ?? 500)));
+    const maxSingleCallLimit = def.binanceSpotSymbol ? 1_000 : 1_400;
+    const limit = Math.max(1, Math.min(maxSingleCallLimit, Math.floor(req.limit ?? 350)));
     const isUnbounded = (!req.startTimeMs || req.startTimeMs <= 0) && (!req.endTimeMs || req.endTimeMs <= 0);
-    const isLivePoll = isUnbounded && limit <= 10;
+    const isLivePoll = isUnbounded && limit <= 30;
     const cacheKey = `${target.instrumentId}::${req.timeframe}::${isLivePoll ? 'poll' : `${limit}:${req.startTimeMs ?? 0}:${req.endTimeMs ?? 0}`}`;
 
     // Serve hot micro-cache on live polls to prevent redundant upstream calls during 1s sweeps.
-    // For the 26 Spot FX pairs, overlay zero-delay (~1 KB) Swissquote live BBO quotes every second!
+    // For the 26 Spot FX pairs, Swissquote live BBO ticks the forming candle with 0s latency,
+    // so we only need a gentle Dukascopy OHLC reconciliation every 45s (preventing HTTP 429!).
+    const baseLiveTtlMs =
+      def.swissquotePair && !this.hasCustomFetchFn
+        ? Math.max(this.minPollIntervalMs, 45_000)
+        : this.minPollIntervalMs;
     const effectivePollTtlMs =
       req.timeframe === '1M' || req.timeframe === '1W' || req.timeframe === '1w'
-        ? Math.max(this.minPollIntervalMs, 60_000)
-        : this.minPollIntervalMs;
-    if (isLivePoll && !def.binanceSpotSymbol && effectivePollTtlMs > 0) {
+        ? Math.max(baseLiveTtlMs, 60_000)
+        : baseLiveTtlMs;
+    if (isLivePoll && !def.binanceSpotSymbol) {
       const cached = this.pollCache.get(cacheKey);
-      if (cached && Date.now() - cached.fetchedAtMs < effectivePollTtlMs) {
+      const isDukaRateLimited = this.getDukascopyRateLimitRemainingMs() > 0;
+      const cacheFresh =
+        cached &&
+        ((effectivePollTtlMs > 0 && Date.now() - cached.fetchedAtMs < effectivePollTtlMs) ||
+          (isDukaRateLimited && Date.now() - cached.fetchedAtMs < 30 * 60_000));
+      if (cacheFresh && cached) {
         if (def.swissquotePair && cached.candles.length > 0) {
           const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, cached.candles);
           if (ticked) {
@@ -706,6 +870,34 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
   }
 
   /**
+   * Public live Swissquote BBO overlay for a locally-cached candle (from DuckDB/HotCache)
+   * so active Forex charts stay 100% LIVE with zero-delay ticks even when `freeserv.dukascopy.com`
+   * is cooling down from HTTP 429 rate-limiting.
+   */
+  public async tickCandleWithSwissquote(
+    instrumentIdOrSymbol: string,
+    timeframe: string,
+    seedCandles: StoredCandle[],
+  ): Promise<StoredCandle[] | null> {
+    if (seedCandles.length === 0) return null;
+    const target = resolveExnessTarget(instrumentIdOrSymbol);
+    const def = target.definition;
+    if (!def?.swissquotePair) return null;
+    const plan = resolveExnessPlan(timeframe);
+    if (!plan) return null;
+    const ticked = await this.tryTickWithSwissquote(target, def, plan, timeframe, seedCandles);
+    if (ticked && ticked.length > 0) {
+      const pollKey = `${target.instrumentId}::${timeframe}::poll`;
+      this.pollCache.set(pollKey, { candles: ticked, fetchedAtMs: Date.now() });
+      this.status.status = 'OK';
+      this.status.lastSyncAt = new Date().toISOString();
+      this.status.lastError = null;
+      return ticked;
+    }
+    return null;
+  }
+
+  /**
    * Lightweight (~1 KB) zero-delay live Bid/Ask tick from Swissquote Capital Markets
    * for all 26 Spot FX pairs — ticks the forming candle smoothly every second without hitting Yahoo!
    */
@@ -723,29 +915,76 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
 
     const sqPromise = (async (): Promise<StoredCandle[] | null> => {
     try {
-      const payload = await this.requestJsonWithTimeout<
-        Array<{
-          ts?: number;
-          spreadProfilePrices?: Array<{ bid?: number; ask?: number }>;
-        }>
-      >(`${DEFAULT_SWISSQUOTE_BBO_BASE_URL}/${def.swissquotePair}`, {}, 2_500);
-      const first = Array.isArray(payload) ? payload[0] : null;
-      const profile = first?.spreadProfilePrices?.[0];
-      const bid = typeof profile?.bid === 'number' && Number.isFinite(profile.bid) && profile.bid > 0 ? profile.bid : null;
-      const ask = typeof profile?.ask === 'number' && Number.isFinite(profile.ask) && profile.ask > 0 ? profile.ask : null;
-      if (bid === null || ask === null) return null;
+      const pairKey = def.swissquotePair!;
+      // Deduplicate concurrent in-flight Swissquote BBO requests across multiple open timeframes on the same pair
+      let inflight = this.swissquoteBboInFlight.get(pairKey);
+      if (!inflight) {
+        inflight = this.requestJsonWithTimeout<
+          Array<{
+            ts?: number;
+            spreadProfilePrices?: Array<{ bid?: number; ask?: number }>;
+          }>
+        >(`${DEFAULT_SWISSQUOTE_BBO_BASE_URL}/${pairKey}`, {}, 2_500)
+          .then((payload) => {
+            const first = Array.isArray(payload) ? payload[0] : null;
+            const profile = first?.spreadProfilePrices?.[0];
+            const b = typeof profile?.bid === 'number' && Number.isFinite(profile.bid) && profile.bid > 0 ? profile.bid : null;
+            const a = typeof profile?.ask === 'number' && Number.isFinite(profile.ask) && profile.ask > 0 ? profile.ask : null;
+            if (b === null || a === null) return null;
+            return { bid: b, ask: a };
+          })
+          .catch(() => null)
+          .finally(() => {
+            this.swissquoteBboInFlight.delete(pairKey);
+          });
+        this.swissquoteBboInFlight.set(pairKey, inflight);
+      }
+      const bbo = await inflight;
+      if (!bbo) return null;
+      const { bid, ask } = bbo;
 
       const nowMs = Date.now();
       const roundFactor = 10 ** def.pricePrecision;
       const snap = (v: number) => Math.round(v * roundFactor) / roundFactor;
+      const snappedBid = snap(bid);
+      const snappedAsk = snap(ask);
       const mid = snap((bid + ask) / 2);
 
+      const prevQuote = this.lastQuotes.get(target.instrumentId);
       this.lastQuotes.set(target.instrumentId, {
         price: mid,
-        bid: snap(bid),
-        ask: snap(ask),
+        bid: snappedBid,
+        ask: snappedAsk,
         updatedAtMs: nowMs,
       });
+
+      // Emit Quote-Rule classified Swissquote live ECN tick when bid/ask ticks so live Forex Footprint updates tick-by-tick
+      if (
+        this.onLiveSwissTick &&
+        (!prevQuote || prevQuote.bid !== snappedBid || prevQuote.ask !== snappedAsk || prevQuote.price !== mid)
+      ) {
+        const prevMid = prevQuote?.price ?? mid;
+        const side: 'BUY' | 'SELL' =
+          mid > prevMid
+            ? 'BUY'
+            : mid < prevMid
+              ? 'SELL'
+              : prevQuote?.ask !== null && prevQuote?.ask !== undefined && snappedAsk > prevQuote.ask
+                ? 'BUY'
+                : 'SELL';
+        this.swissTickSeq += 1;
+        this.onLiveSwissTick({
+          tradeId: `swissquote:${nowMs}:${this.swissTickSeq}`,
+          instrumentId: target.instrumentId,
+          symbol: target.symbol,
+          provider: target.provider,
+          timestampMs: nowMs,
+          price: mid,
+          qty: 1,
+          quoteValue: mid,
+          side,
+        });
+      }
 
       const next = existingCandles.map((c) => ({ ...c }));
       const last = next[next.length - 1];
@@ -795,6 +1034,181 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     return sqPromise;
   }
 
+  private async withDukascopySlot<T>(priority: 'high' | 'low', fn: () => Promise<T>): Promise<T> {
+    // Low-priority background sync runs strictly serially (only when 0 active requests) so it NEVER
+    // collides with live chart switches or bursts 2 simultaneous connections into freeserv.dukascopy.com.
+    const canAcquireNow =
+      priority === 'high'
+        ? this.dukascopyActiveRequests < this.maxDukascopyConcurrency
+        : this.dukascopyActiveRequests === 0 && this.dukascopyHighQueue.length === 0;
+
+    if (canAcquireNow) {
+      this.dukascopyActiveRequests += 1;
+    } else {
+      await new Promise<void>((resolve) => {
+        if (priority === 'high') {
+          this.dukascopyHighQueue.push(resolve);
+        } else {
+          this.dukascopyLowQueue.push(resolve);
+        }
+      });
+      // Slot ownership was already transferred atomically by the releasing finally block.
+    }
+
+    try {
+      // Global polite inter-request pacing against freeserv.dukascopy.com (skipped in unit tests with custom fetchFn)
+      if (!this.hasCustomFetchFn && this.lastDukascopyRequestStartMs > 0) {
+        const minSpacingMs = priority === 'low' ? 2_200 : 350;
+        const elapsed = Date.now() - this.lastDukascopyRequestStartMs;
+        if (elapsed < minSpacingMs) {
+          await new Promise((r) => setTimeout(r, minSpacingMs - elapsed));
+        }
+      }
+      this.lastDukascopyRequestStartMs = Date.now();
+      return await fn();
+    } finally {
+      // Atomically hand off the slot to the next eligible waiter without transiently dropping active count
+      const nextHigh = this.dukascopyHighQueue.shift();
+      if (nextHigh) {
+        nextHigh();
+      } else if (this.dukascopyActiveRequests === 1 && this.dukascopyLowQueue.length > 0) {
+        const nextLow = this.dukascopyLowQueue.shift()!;
+        nextLow();
+      } else {
+        this.dukascopyActiveRequests = Math.max(0, this.dukascopyActiveRequests - 1);
+      }
+    }
+  }
+
+  private async fetchDukascopyChunk(params: {
+    dukascopySymbol: string;
+    dukascopyInterval: string;
+    endMs: number;
+    chunkLimit: number;
+    priority: 'high' | 'low';
+    offerSide?: 'B' | 'A';
+  }): Promise<Array<[number, number, number, number, number, number]>> {
+    const qs = new URLSearchParams({
+      path: 'chart/json3',
+      instrument: params.dukascopySymbol,
+      offer_side: params.offerSide ?? 'B',
+      interval: params.dukascopyInterval,
+      splits: 'true',
+      stocks: 'true',
+      time_direction: 'P',
+      timestamp: String(Math.floor(params.endMs)),
+      limit: String(params.chunkLimit),
+      jsonp: 'cb',
+    });
+
+    const orderedUrls =
+      this.preferredChartBaseUrl && this.chartBaseUrls.includes(this.preferredChartBaseUrl)
+        ? [this.preferredChartBaseUrl, ...this.chartBaseUrls.filter((u) => u !== this.preferredChartBaseUrl)]
+        : this.chartBaseUrls;
+
+    if (params.priority === 'high') {
+      this.lastHighPriorityRequestMs = Date.now();
+    }
+    let remainingCooldownMs = this.getDukascopyRateLimitRemainingMs();
+    // For user-initiated high-priority chart switches, smoothly wait out short remaining cooldowns (<= 15s)
+    // instead of throwing a red error card when only a few seconds remain!
+    if (
+      remainingCooldownMs > 0 &&
+      remainingCooldownMs <= 15_000 &&
+      params.priority === 'high' &&
+      !this.hasCustomFetchFn
+    ) {
+      await new Promise((r) => setTimeout(r, remainingCooldownMs + 250));
+      remainingCooldownMs = this.getDukascopyRateLimitRemainingMs();
+    }
+    if (remainingCooldownMs > 0) {
+      throw new Error(
+        `HTTP 429 (Dukascopy rate-limit cooldown: ${Math.ceil(remainingCooldownMs / 1000)}s remaining)`,
+      );
+    }
+
+    return this.withDukascopySlot(params.priority, async () => {
+      const postSlotCooldown = this.getDukascopyRateLimitRemainingMs();
+      if (postSlotCooldown > 0) {
+        throw new Error(
+          `HTTP 429 (Dukascopy rate-limit cooldown: ${Math.ceil(postSlotCooldown / 1000)}s remaining)`,
+        );
+      }
+      let lastErr: Error | null = null;
+      const maxAttempts = this.hasCustomFetchFn ? 1 : 2;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        for (const baseUrl of orderedUrls) {
+          const url = `${baseUrl}/2.0/index.php?${qs.toString()}`;
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+          try {
+            const res = await this.fetchFn(url, {
+              method: 'GET',
+              headers: {
+                Accept: 'application/json, text/javascript, */*',
+                'User-Agent': USER_AGENT,
+                Referer: 'https://freeserv.dukascopy.com/',
+              },
+              signal: controller.signal,
+            });
+            if (!res.ok) {
+              const body = await res.text().catch(() => '');
+              if (res.status === 429 || this.isRateLimitText(body)) {
+                const retryAfter = typeof res.headers?.get === 'function' ? res.headers.get('retry-after') : null;
+                const cooldownMs = this.markDukascopyRateLimited(retryAfter);
+                throw new Error(
+                  `HTTP 429 (Dukascopy rate limited — cooling down ${Math.ceil(cooldownMs / 1000)}s)`,
+                );
+              }
+              throw new Error(`HTTP ${res.status} (${url}): ${body.slice(0, 160)}`);
+            }
+            const text = (await res.text()).trim();
+            if (this.isRateLimitText(text)) {
+              const cooldownMs = this.markDukascopyRateLimited(null);
+              throw new Error(
+                `HTTP 429 (Dukascopy rate limited — cooling down ${Math.ceil(cooldownMs / 1000)}s)`,
+              );
+            }
+            const cleaned = text.replace(/^[a-zA-Z0-9_]+\(/, '').replace(/\);?$/, '');
+            const parsed = JSON.parse(cleaned);
+            if (!Array.isArray(parsed)) {
+              throw new Error('Dukascopy ECN feed returned unexpected non-array payload');
+            }
+            // Guard against transient empty JSONP responses (`cb([])`) from Dukascopy when busy/throttled
+            // on modern post-2015 timestamps: retry once, and treat persistent empty post-2018 windows as
+            // retryable errors so scroll-left pagination never permanently locks `hasMoreBefore = false`.
+            if (parsed.length === 0 && params.endMs > Date.UTC(2015, 0, 1)) {
+              if (attempt + 1 < maxAttempts) {
+                await new Promise((r) => setTimeout(r, 250));
+                continue;
+              }
+              if (!this.hasCustomFetchFn && params.endMs > Date.UTC(2018, 0, 1)) {
+                throw new Error(`Dukascopy returned transient empty window for ${params.dukascopySymbol}`);
+              }
+            }
+            this.dukascopy429Streak = 0;
+            this.dukascopyRateLimitedUntilMs = 0;
+            this.preferredChartBaseUrl = baseUrl;
+            this.status.endpoint = baseUrl;
+            return parsed as Array<[number, number, number, number, number, number]>;
+          } catch (err) {
+            lastErr = err instanceof Error ? err : new Error(String(err));
+            // NEVER retry immediately on HTTP 429 — break cleanly so the cooldown can expire!
+            if (this.isRateLimitText(lastErr.message) || this.getDukascopyRateLimitRemainingMs() > 0) {
+              throw lastErr;
+            }
+            if (attempt + 1 < maxAttempts) {
+              await new Promise((r) => setTimeout(r, 250));
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+      }
+      throw lastErr ?? new Error('Exness Dukascopy ECN candle fetch failed');
+    });
+  }
+
   private async executeFetchCandles(
     target: ExnessTarget,
     def: ExnessScriptDefinition,
@@ -836,7 +1250,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       }
     }
 
-    // 3. Dukascopy Bank Swiss ECN institutional OHLCV feed (zero Yahoo Finance, real ECN volume)
+    // 3. Dukascopy Bank Swiss ECN institutional OHLCV feed (fast 350-bar cursor chunks so requests complete in ~1.7-3s without 12s aborts)
     if (!plan.dukascopyInterval) {
       return [];
     }
@@ -844,69 +1258,81 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     const resampleFactor = plan.needsResample
       ? Math.max(1, Math.ceil(plan.targetBucketMs / Math.max(1, plan.sourceBucketMs)))
       : 1;
-    const requestedBars = isLivePoll
-      ? Math.max(12, limit * resampleFactor + 4)
-      : Math.min(2_000, Math.max(limit * resampleFactor + 4, 200));
-
-    const qs = new URLSearchParams({
-      path: 'chart/json3',
-      instrument: def.dukascopySymbol,
-      offer_side: 'B',
-      interval: plan.dukascopyInterval,
-      splits: 'true',
-      stocks: 'true',
-      time_direction: 'P',
-      timestamp: String(Math.floor(endMs)),
-      limit: String(requestedBars),
-      jsonp: 'cb',
-    });
+    const totalRequestedSourceBars = isLivePoll
+      ? Math.max(8, limit * resampleFactor + 2)
+      : Math.min(2_000, Math.max(limit * resampleFactor + 4, Math.min(350, limit)));
+    // Keep each individual Dukascopy chart/json3 call <= 350 bars (empirically 1.7-3s vs 12-16s for 1000-2000 bars)
+    const MAX_DUKASCOPY_BARS_PER_CALL = 350;
+    const priority: 'high' | 'low' = isLivePoll ? 'low' : 'high';
 
     let lastErr: Error | null = null;
-    let rawRows: Array<[number, number, number, number, number, number]> | null = null;
+    const collectedRows: Array<[number, number, number, number, number, number]> = [];
+    let cursorEndMs = endMs;
+    let remainingBars = totalRequestedSourceBars;
+    const maxPages = isLivePoll ? 1 : Math.min(6, Math.max(1, Math.ceil(totalRequestedSourceBars / MAX_DUKASCOPY_BARS_PER_CALL)));
 
-    const orderedUrls =
-      this.preferredChartBaseUrl && this.chartBaseUrls.includes(this.preferredChartBaseUrl)
-        ? [this.preferredChartBaseUrl, ...this.chartBaseUrls.filter((u) => u !== this.preferredChartBaseUrl)]
-        : this.chartBaseUrls;
-
-    for (const baseUrl of orderedUrls) {
-      const url = `${baseUrl}/2.0/index.php?${qs.toString()}`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    for (let page = 0; page < maxPages && remainingBars > 0; page += 1) {
+      const chunkLimit = Math.min(MAX_DUKASCOPY_BARS_PER_CALL, remainingBars);
       try {
-        const res = await this.fetchFn(url, {
-          method: 'GET',
-          headers: {
-            Accept: 'application/json, text/javascript, */*',
-            'User-Agent': USER_AGENT,
-            Referer: 'https://freeserv.dukascopy.com/',
-          },
-          signal: controller.signal,
+        const chunkRows = await this.fetchDukascopyChunk({
+          dukascopySymbol: def.dukascopySymbol,
+          dukascopyInterval: plan.dukascopyInterval,
+          endMs: cursorEndMs,
+          chunkLimit,
+          priority,
         });
-        if (!res.ok) {
-          const body = await res.text().catch(() => '');
-          throw new Error(`HTTP ${res.status} (${url}): ${body.slice(0, 160)}`);
+        if (chunkRows.length === 0) {
+          break;
         }
-        const text = (await res.text()).trim();
-        const cleaned = text.replace(/^[a-zA-Z0-9_]+\(/, '').replace(/\);?$/, '');
-        const parsed = JSON.parse(cleaned);
-        if (!Array.isArray(parsed)) {
-          throw new Error('Dukascopy ECN feed returned unexpected non-array payload');
+        let earliestRowMs = Infinity;
+        for (const row of chunkRows) {
+          if (!Array.isArray(row) || row.length < 5) continue;
+          const rawTs = Number(row[0]);
+          if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
+          const tsMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+          if (tsMs < earliestRowMs) earliestRowMs = tsMs;
+          collectedRows.push(row);
         }
-        rawRows = parsed as Array<[number, number, number, number, number, number]>;
-        this.preferredChartBaseUrl = baseUrl;
-        this.status.endpoint = baseUrl;
-        break;
+        remainingBars -= chunkRows.length;
+        if (!Number.isFinite(earliestRowMs) || earliestRowMs >= cursorEndMs) {
+          break;
+        }
+        if (req.startTimeMs && req.startTimeMs > 0 && earliestRowMs <= req.startTimeMs) {
+          break;
+        }
+        // Dukascopy returned fewer bars than requested -> reached end of available history
+        if (chunkRows.length < Math.max(1, Math.floor(chunkLimit * 0.75))) {
+          break;
+        }
+        cursorEndMs = earliestRowMs - 1;
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err));
-      } finally {
-        clearTimeout(timer);
+        // If we already fetched at least one full recent page, return it instead of failing the whole chart switch
+        if (collectedRows.length > 0) {
+          break;
+        }
+        break;
       }
     }
 
+    const rawRows = collectedRows.length > 0 || lastErr === null ? collectedRows : null;
+
     if (!rawRows) {
       const stale = this.pollCache.get(cacheKey);
-      if (isLivePoll && stale && stale.candles.length > 0 && nowMs - stale.fetchedAtMs < 60_000) {
+      const rateLimited =
+        this.getDukascopyRateLimitRemainingMs() > 0 || (lastErr !== null && this.isRateLimitText(lastErr.message));
+      const maxGraceMs = rateLimited ? 30 * 60_000 : 60_000;
+      if (isLivePoll && stale && stale.candles.length > 0 && nowMs - stale.fetchedAtMs < maxGraceMs) {
+        if (def.swissquotePair) {
+          const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, stale.candles);
+          if (ticked && ticked.length > 0) {
+            stale.candles = ticked;
+            this.status.status = 'OK';
+            this.status.lastSyncAt = new Date(nowMs).toISOString();
+            this.status.lastError = null;
+            return ticked.slice(-limit);
+          }
+        }
         return stale.candles.slice(-limit);
       }
       this.status.requestsFailed += 1;
@@ -1084,6 +1510,197 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     this.status.lastSyncAt = new Date(nowMs).toISOString();
     this.status.lastError = null;
     return finalCandles;
+  }
+
+  /**
+   * Low-priority background single-chunk OHLC fetch (<= 350 bars) used by `ForexBootstrapSyncService`
+   * so background 2-year OHLC downloads NEVER preempt live chart switches (`priority: 'low'`).
+   */
+  public async fetchBackgroundOhlcChunk(params: {
+    symbol: string;
+    timeframe: '1D' | '1h' | '1m';
+    endTimeMs: number;
+    limit?: number;
+  }): Promise<StoredCandle[]> {
+    const target = resolveExnessTarget(params.symbol);
+    const def = target.definition;
+    if (!def) return [];
+    const plan = resolveExnessPlan(params.timeframe);
+    if (!plan) return [];
+    const chunkLimit = Math.max(10, Math.min(1_000, Math.floor(params.limit ?? 1_000)));
+
+    // BTCUSD / ETHUSD use zero-delay Binance Spot klines
+    if (def.binanceSpotSymbol) {
+      const fast = await this.tryFetchCryptoFastPath(
+        target,
+        def,
+        {
+          instrumentId: target.instrumentId,
+          symbol: target.symbol,
+          timeframe: params.timeframe,
+          endTimeMs: params.endTimeMs,
+          limit: chunkLimit,
+        },
+        plan,
+        chunkLimit,
+      );
+      return fast ?? [];
+    }
+
+    if (!plan.dukascopyInterval) return [];
+    const nowMs = Date.now();
+    const rawRows = await this.fetchDukascopyChunk({
+      dukascopySymbol: def.dukascopySymbol,
+      dukascopyInterval: plan.dukascopyInterval,
+      endMs: Math.min(params.endTimeMs, nowMs),
+      chunkLimit,
+      priority: 'low',
+      offerSide: 'B',
+    });
+    return this.parseDukascopyRowsToCandles(rawRows, target, def, plan, params.timeframe, nowMs, 'dukascopy_ecn');
+  }
+
+  /**
+   * Low-priority 1-minute real Bid + Ask chunk fetcher (`offer_side=B` + `offer_side=A` in parallel)
+   * storing true Dukascopy Ask volume in `buyVolume` and Bid volume in `sellVolume` for 30-day Footprint.
+   */
+  public async fetchBackgroundBidAsk1mChunk(params: {
+    symbol: string;
+    endTimeMs: number;
+    limit?: number;
+  }): Promise<StoredCandle[]> {
+    const target = resolveExnessTarget(params.symbol);
+    const def = target.definition;
+    if (!def) return [];
+    const plan = resolveExnessPlan('1m');
+    if (!plan) return [];
+    const chunkLimit = Math.max(10, Math.min(1_000, Math.floor(params.limit ?? 1_000)));
+
+    if (def.binanceSpotSymbol) {
+      const fast = await this.tryFetchCryptoFastPath(
+        target,
+        def,
+        {
+          instrumentId: target.instrumentId,
+          symbol: target.symbol,
+          timeframe: '1m',
+          endTimeMs: params.endTimeMs,
+          limit: chunkLimit,
+        },
+        plan,
+        chunkLimit,
+      );
+      return fast ?? [];
+    }
+
+    if (!plan.dukascopyInterval) return [];
+    const nowMs = Date.now();
+    const clampedEnd = Math.min(params.endTimeMs, nowMs);
+    const hadRecentRateLimit = this.dukascopy429Streak > 0;
+    // Fetch Bid then Ask sequentially via global low-priority pacer (>= 2.2s spacing) so freeserv never bursts 429s
+    const bidRows = await this.fetchDukascopyChunk({
+      dukascopySymbol: def.dukascopySymbol,
+      dukascopyInterval: plan.dukascopyInterval,
+      endMs: clampedEnd,
+      chunkLimit,
+      priority: 'low',
+      offerSide: 'B',
+    });
+    // During post-429 recovery, skip the optional secondary Ask call on this chunk to cut request rate in half
+    // while still making full progress on 1m OHLCV history (Ask resumes automatically once streak returns to 0).
+    const askRows =
+      hadRecentRateLimit || this.getDukascopyRateLimitRemainingMs() > 0
+        ? ([] as Array<[number, number, number, number, number, number]>)
+        : await this.fetchDukascopyChunk({
+            dukascopySymbol: def.dukascopySymbol,
+            dukascopyInterval: plan.dukascopyInterval,
+            endMs: clampedEnd,
+            chunkLimit,
+            priority: 'low',
+            offerSide: 'A',
+          }).catch(() => [] as Array<[number, number, number, number, number, number]>);
+
+    const askVolByBucket = new Map<number, number>();
+    for (const row of askRows) {
+      if (!Array.isArray(row) || row.length < 6) continue;
+      const rawTs = Number(row[0]);
+      const v = Number(row[5] ?? 0);
+      if (!Number.isFinite(rawTs) || rawTs <= 0 || !Number.isFinite(v) || v < 0) continue;
+      const openTimeMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+      const bucketOpenMs = Math.floor(openTimeMs / 60_000) * 60_000;
+      askVolByBucket.set(bucketOpenMs, v);
+    }
+
+    const baseBars = this.parseDukascopyRowsToCandles(
+      bidRows,
+      target,
+      def,
+      plan,
+      '1m',
+      nowMs,
+      'dukascopy_ecn_bidask',
+    );
+    return baseBars.map((bar) => {
+      const sellVol = Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0;
+      const askVol = askVolByBucket.get(bar.openTimeMs) ?? 0;
+      if (askVol > 0 || sellVol > 0) {
+        return {
+          ...bar,
+          buyVolume: askVol,
+          sellVolume: sellVol,
+          volume: askVol + sellVol,
+        };
+      }
+      return bar;
+    });
+  }
+
+  private parseDukascopyRowsToCandles(
+    rawRows: Array<[number, number, number, number, number, number]>,
+    target: ExnessTarget,
+    def: ExnessScriptDefinition,
+    plan: TimeframeFetchPlan,
+    timeframe: string,
+    nowMs: number,
+    source: string,
+  ): StoredCandle[] {
+    const roundFactor = 10 ** def.pricePrecision;
+    const snap = (v: number) => Math.round(v * roundFactor) / roundFactor;
+    const dedupedByTs = new Map<number, StoredCandle>();
+    for (const row of rawRows) {
+      if (!Array.isArray(row) || row.length < 5) continue;
+      const rawTs = Number(row[0]);
+      const o = Number(row[1]);
+      const h = Number(row[2]);
+      const l = Number(row[3]);
+      const c = Number(row[4]);
+      const rawVol = Number(row[5] ?? 0);
+      if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
+      if (![o, h, l, c].every((v) => Number.isFinite(v) && v > 0)) continue;
+      const openTimeMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+      const bucketOpenMs =
+        plan.sourceBucketMs <= 86_400_000
+          ? Math.floor(openTimeMs / plan.sourceBucketMs) * plan.sourceBucketMs
+          : openTimeMs;
+      dedupedByTs.set(bucketOpenMs, {
+        instrumentId: target.instrumentId,
+        symbol: target.symbol,
+        provider: target.provider,
+        productType: target.productType,
+        timeframe,
+        openTimeMs: bucketOpenMs,
+        open: snap(o),
+        high: snap(Math.max(o, h, l, c)),
+        low: snap(Math.min(o, h, l, c)),
+        close: snap(c),
+        volume: Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0,
+        tradeCount: 0,
+        isComplete: bucketOpenMs + plan.sourceBucketMs <= nowMs,
+        source,
+        updatedAtMs: nowMs,
+      });
+    }
+    return Array.from(dedupedByTs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
   }
 
   public async fetchRecentTrades(_req: FeedTradesRequest): Promise<TimeSalesTick[]> {

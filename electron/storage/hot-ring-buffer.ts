@@ -369,6 +369,11 @@ export class MarketHotCache {
       if (typeof endTimeMs === 'number' && endTimeMs > 0 && c.openTimeMs > endTimeMs) return false;
       return true;
     });
+    // For open-start backward pagination (scroll-left with only `endTimeMs`), the hot ring only
+    // holds recent bars — if it cannot satisfy `limit`, fall back to DuckDB/Parquet on disk!
+    if ((typeof startTimeMs !== 'number' || startTimeMs <= 0) && filtered.length < limit) {
+      return null;
+    }
     return filtered.slice(-Math.max(1, limit));
   }
 
@@ -537,6 +542,28 @@ export class MarketHotCache {
       this.quotes.set(key, hit);
     }
     return hit;
+  }
+
+  public clearInstrument(instrumentId: string): void {
+    const norm = normalizeStreamKey(instrumentId);
+    const prefix = `${norm}::`;
+    for (const key of Array.from(this.candleSeries.keys())) {
+      if (key.startsWith(prefix)) {
+        this.candleSeries.delete(key);
+      }
+    }
+    this.tickStreams.delete(norm);
+    this.largeOrderStreams.delete(norm);
+    this.quotes.delete(norm);
+    if (this.globalLargeOrders.size > 0) {
+      const kept = this.globalLargeOrders
+        .toRecentArray()
+        .filter((ev) => normalizeStreamKey(ev.instrumentId) !== norm);
+      this.globalLargeOrders.clear();
+      for (const ev of kept) {
+        this.globalLargeOrders.push(ev);
+      }
+    }
   }
 
   public clearAll(): void {

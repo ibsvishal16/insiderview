@@ -1,0 +1,1202 @@
+/**
+ * High-DPI Crisp Canvas2D Renderers for Insiderview Native Chart Engine.
+ *
+ * Features:
+ * - Slim TradingView candlestick body width (`barSpacingReducingCoeff = 0.34`, min 3px parity)
+ * - Razor-sharp 1px hairline wicks (`Math.max(1, Math.round(dpr))`) with odd/even body parity centering
+ * - OHLC Bars, Line, Area (gradient fill), Baseline (dual top/bottom fill), Histogram
+ * - Price lines + non-overlapping right/left axis pills + last-value tags + Series Markers
+ * - Separate Top-Layer renderer for 120 FPS crosshair + axis labels without redrawing candles
+ */
+
+import type { ChartPane } from './pane';
+import type { PriceScaleModel } from './price-scale';
+import type { SeriesModel } from './series';
+import type { TimeScaleModel } from './time-scale';
+import type { WebGL2RectBatchRenderer } from './webgl2-rect-renderer';
+import {
+  ColorType,
+  CrosshairMode,
+  LineStyle,
+  type ChartOptions,
+  type ChartRenderContext,
+  type ChartRenderHook,
+  type SeriesType,
+} from './types';
+
+export interface CrosshairRenderState {
+  visible: boolean;
+  x: number; // CSS px relative to plotLeft
+  y: number; // CSS px relative to pane top
+  paneIndex: number;
+  timeSec: number | null;
+  price: number | null;
+}
+
+export function setCanvasDash(ctx: CanvasRenderingContext2D, style: LineStyle | undefined, dpr: number): void {
+  const s = Math.max(1, dpr);
+  switch (style) {
+    case LineStyle.Dotted:
+      ctx.setLineDash([1.5 * s, 2.5 * s]);
+      break;
+    case LineStyle.Dashed:
+      ctx.setLineDash([4 * s, 4 * s]);
+      break;
+    case LineStyle.LargeDashed:
+      ctx.setLineDash([7 * s, 5 * s]);
+      break;
+    case LineStyle.SparseDotted:
+      ctx.setLineDash([1.5 * s, 6 * s]);
+      break;
+    case LineStyle.Solid:
+    default:
+      ctx.setLineDash([]);
+      break;
+  }
+}
+
+/**
+ * Slim TradingView candlestick body width in device pixels (matches `iv-slim-candle-v3` geometry).
+ */
+export function computeOptimalCandleBodyWidthPx(barSpacing: number, dpr: number): number {
+  if (barSpacing >= 2.5 && barSpacing <= 4) {
+    return Math.max(1, Math.floor(3 * dpr));
+  }
+  const coeff = 1 - (0.34 * Math.atan(Math.max(4, barSpacing) - 4)) / (0.5 * Math.PI);
+  const res = Math.floor(barSpacing * coeff * dpr);
+  const maxPx = Math.floor(barSpacing * dpr);
+  const optimal = Math.min(res, maxPx);
+  return Math.max(Math.max(1, Math.floor(dpr)), optimal);
+}
+
+/**
+ * Compute odd/even parity-matched body width & razor-sharp 1px hairline wick width in device pixels.
+ */
+export function computeCandleGeometryPx(
+  barSpacing: number,
+  dpr: number,
+): { bodyWidthPx: number; wickWidthPx: number } {
+  const wickWidthPx = Math.max(1, Math.round(dpr));
+  let bodyWidthPx = computeOptimalCandleBodyWidthPx(barSpacing, dpr);
+  if (bodyWidthPx >= 2 && bodyWidthPx % 2 !== wickWidthPx % 2) {
+    bodyWidthPx -= 1;
+  }
+  return {
+    bodyWidthPx: Math.max(1, bodyWidthPx),
+    wickWidthPx: Math.min(wickWidthPx, Math.max(1, bodyWidthPx)),
+  };
+}
+
+function getContrastTextColor(hexOrRgba: string): string {
+  const clean = hexOrRgba.trim();
+  const hexMatch = /^#([0-9a-f]{6})$/i.exec(clean);
+  if (hexMatch) {
+    const num = parseInt(hexMatch[1], 16);
+    const r = (num >> 16) & 255;
+    const g = (num >> 8) & 255;
+    const b = num & 255;
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    return luma > 165 ? '#131722' : '#FFFFFF';
+  }
+  return '#FFFFFF';
+}
+
+function drawAxisPill(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  yCenter: number,
+  width: number,
+  height: number,
+  bgColor: string,
+  text: string,
+  textColor: string,
+  font: string,
+  dpr: number,
+  alignRight = false,
+): void {
+  const h = Math.round(height * dpr);
+  const w = Math.round(width * dpr);
+  const px = Math.round(x * dpr);
+  const py = Math.round(yCenter * dpr - h / 2);
+
+  ctx.save();
+  ctx.fillStyle = bgColor;
+  ctx.fillRect(px, py, w, h);
+  ctx.fillStyle = textColor;
+  ctx.font = font;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = alignRight ? 'right' : 'left';
+  const textX = alignRight ? px + w - Math.round(6 * dpr) : px + Math.round(6 * dpr);
+  ctx.fillText(text, textX, py + h / 2 + 0.5 * dpr);
+  ctx.restore();
+}
+
+export function renderMainLayer(params: {
+  ctx: CanvasRenderingContext2D;
+  totalWidth: number;
+  totalHeight: number;
+  dpr: number;
+  plotLeft: number;
+  plotWidth: number;
+  rightAxisWidth: number;
+  leftAxisWidth: number;
+  timeAxisHeight: number;
+  panes: readonly ChartPane[];
+  timeScale: TimeScaleModel;
+  chartOptions: ChartOptions;
+  renderHooks: readonly ChartRenderHook[];
+  gpuRenderer?: WebGL2RectBatchRenderer | null;
+}): void {
+  const {
+    ctx,
+    totalWidth,
+    totalHeight,
+    dpr,
+    plotLeft,
+    plotWidth,
+    rightAxisWidth,
+    leftAxisWidth,
+    timeAxisHeight,
+    panes,
+    timeScale,
+    chartOptions,
+    renderHooks,
+    gpuRenderer,
+  } = params;
+
+  const devW = Math.round(totalWidth * dpr);
+  const devH = Math.round(totalHeight * dpr);
+  const layout = chartOptions.layout ?? {};
+  const fontSize = layout.fontSize ?? 11;
+  const fontFamily = layout.fontFamily ?? "'Inter', 'Segoe UI', sans-serif";
+  const axisFont = `${Math.round(fontSize * dpr)}px ${fontFamily}`;
+  const textColor = layout.textColor ?? '#868993';
+
+  // 1. Background fill
+  ctx.save();
+  const bg = layout.background;
+  if (bg?.type === ColorType.VerticalGradient && bg.topColor && bg.bottomColor) {
+    const grad = ctx.createLinearGradient(0, 0, 0, devH);
+    grad.addColorStop(0, bg.topColor);
+    grad.addColorStop(1, bg.bottomColor);
+    ctx.fillStyle = grad;
+  } else {
+    ctx.fillStyle = bg?.color ?? '#0C0E14';
+  }
+  ctx.fillRect(0, 0, devW, devH);
+  ctx.restore();
+
+  const visibleRange = timeScale.getVisibleLogicalRange();
+  const barSpacing = timeScale.options().barSpacing ?? 5.5;
+  const timeTicks = timeScale.computeTickMarks(chartOptions.localization?.locale ?? 'en-US');
+
+  // 2. Render each pane
+  for (let pIdx = 0; pIdx < panes.length; pIdx += 1) {
+    const pane = panes[pIdx];
+    const paneTop = pane.getTop();
+    const paneH = pane.getHeight();
+    const rightScale = pane.getOrCreatePriceScale('right');
+    const leftScale = pane.getOrCreatePriceScale('left');
+    const primaryScale = rightScale.options().visible ? rightScale : leftScale;
+    const priceTicks = primaryScale.computeTickMarks(fontSize);
+
+    // 2a. Plot area clip & grid
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(
+      Math.round(plotLeft * dpr),
+      Math.round(paneTop * dpr),
+      Math.round(plotWidth * dpr),
+      Math.round(paneH * dpr),
+    );
+    ctx.clip();
+
+    // Vertical grid lines
+    const vGrid = chartOptions.grid?.vertLines;
+    if (vGrid?.visible !== false && timeTicks.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = vGrid?.color ?? 'rgba(26, 32, 44, 0.45)';
+      ctx.lineWidth = Math.max(1, Math.round(dpr));
+      setCanvasDash(ctx, vGrid?.style, dpr);
+      ctx.beginPath();
+      for (const t of timeTicks) {
+        const gx = Math.round((plotLeft + t.x) * dpr) + 0.5;
+        ctx.moveTo(gx, Math.round(paneTop * dpr));
+        ctx.lineTo(gx, Math.round((paneTop + paneH) * dpr));
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Horizontal grid lines
+    const hGrid = chartOptions.grid?.horzLines;
+    if (hGrid?.visible !== false && priceTicks.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = hGrid?.color ?? 'rgba(26, 32, 44, 0.45)';
+      ctx.lineWidth = Math.max(1, Math.round(dpr));
+      setCanvasDash(ctx, hGrid?.style, dpr);
+      ctx.beginPath();
+      for (const pt of priceTicks) {
+        const gy = Math.round((paneTop + pt.y) * dpr) + 0.5;
+        ctx.moveTo(Math.round(plotLeft * dpr), gy);
+        ctx.lineTo(Math.round((plotLeft + plotWidth) * dpr), gy);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const renderCtx: ChartRenderContext = {
+      ctx,
+      dpr,
+      paneIndex: pIdx,
+      plotLeft,
+      plotTop: paneTop,
+      plotWidth,
+      plotHeight: paneH,
+      barSpacing,
+      visibleLogicalRange: visibleRange,
+    };
+
+    // Native ATAS beforeCandles render hooks
+    for (const hook of renderHooks) {
+      if ((hook.paneIndex ?? 0) === pIdx && hook.beforeCandles) {
+        ctx.save();
+        try {
+          hook.beforeCandles(renderCtx);
+        } catch {
+          // Isolate plugin hook errors
+        }
+        ctx.restore();
+      }
+    }
+
+    // 2b. Render all visible series in pane (Histograms behind Candles/Bars, Lines/Areas on top)
+    // When WebGL2 GPU renderer is available, batch all Histogram + Candlestick + Bar rects into
+    // a single instanced GPU draw call and composite via GPU texture-to-texture drawImage.
+    const allSeries = pane.getSeriesModels();
+    const orderedSeries = [
+      ...allSeries.filter((s) => s.kind === 'Histogram'),
+      ...allSeries.filter((s) => s.kind === 'Candlestick' || s.kind === 'Bar'),
+      ...allSeries.filter((s) => s.kind !== 'Histogram' && s.kind !== 'Candlestick' && s.kind !== 'Bar'),
+    ];
+
+    const hasGpuRectSeries =
+      Boolean(gpuRenderer?.isAvailable()) &&
+      orderedSeries.some(
+        (s) =>
+          s.options().visible !== false &&
+          s.store.length > 0 &&
+          (s.kind === 'Histogram' || s.kind === 'Candlestick' || s.kind === 'Bar'),
+      );
+
+    let gpuFrameActive = false;
+    if (hasGpuRectSeries && gpuRenderer) {
+      gpuFrameActive = gpuRenderer.beginFrame(devW, devH);
+      if (gpuFrameActive) {
+        gpuRenderer.setScissor(
+          Math.round(plotLeft * dpr),
+          Math.round(paneTop * dpr),
+          Math.round(plotWidth * dpr),
+          Math.round(paneH * dpr),
+        );
+      }
+    }
+
+    let gpuComposited = false;
+    const flushGpuLayerIfActive = () => {
+      if (!gpuFrameActive || gpuComposited || !gpuRenderer) return;
+      gpuComposited = true;
+      const drawnRects = gpuRenderer.endFrame();
+      if (drawnRects > 0) {
+        ctx.drawImage(gpuRenderer.canvas, 0, 0);
+      }
+    };
+
+    for (const series of orderedSeries) {
+      if (series.options().visible === false || series.store.length === 0) continue;
+      const isRectKind = series.kind === 'Histogram' || series.kind === 'Candlestick' || series.kind === 'Bar';
+      if (!isRectKind) {
+        // Composite GPU candles/histograms BEFORE drawing Line/Area/Baseline indicators on top
+        flushGpuLayerIfActive();
+      }
+      renderSeries({
+        ctx,
+        series,
+        timeScale,
+        priceScale: series.getPriceScaleModel(),
+        plotLeft,
+        plotWidth,
+        paneTop,
+        paneH,
+        barSpacing,
+        dpr,
+        fontSize,
+        fontFamily,
+        gpuRenderer: isRectKind && gpuFrameActive ? gpuRenderer : null,
+      });
+    }
+    flushGpuLayerIfActive();
+
+    // 2c. Render horizontal Price Lines inside plot area
+    const axisLabelsRight: Array<{ y: number; text: string; title?: string; bg: string; fg: string; priority: number }> = [];
+    const axisLabelsLeft: Array<{ y: number; text: string; title?: string; bg: string; fg: string; priority: number }> = [];
+
+    for (const series of orderedSeries) {
+      if (series.options().visible === false) continue;
+      const scale = series.getPriceScaleModel();
+      const sOpts = series.options();
+
+      // Custom price lines (Live price, Prev close, High/Low, OI levels, Paper orders)
+      for (const pl of series.priceLines()) {
+        const pOpts = pl.options();
+        const yRel = scale.priceToCoordinate(pOpts.price);
+        if (yRel === null) continue;
+        const yAbs = paneTop + yRel;
+        const lineColor = pOpts.color ?? '#2962FF';
+
+        if (pOpts.lineVisible !== false && yRel >= -2 && yRel <= paneH + 2) {
+          ctx.save();
+          ctx.strokeStyle = lineColor;
+          ctx.lineWidth = Math.max(1, Math.round((pOpts.lineWidth ?? 1) * dpr));
+          setCanvasDash(ctx, pOpts.lineStyle ?? LineStyle.Solid, dpr);
+          const py = Math.round(yAbs * dpr) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(Math.round(plotLeft * dpr), py);
+          ctx.lineTo(Math.round((plotLeft + plotWidth) * dpr), py);
+          ctx.stroke();
+
+          if (pOpts.title) {
+            ctx.setLineDash([]);
+            ctx.font = `${Math.round(Math.max(10, fontSize - 1) * dpr)}px ${fontFamily}`;
+            ctx.fillStyle = lineColor;
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(
+              pOpts.title,
+              Math.round((plotLeft + plotWidth - 6) * dpr),
+              py - Math.round(2 * dpr),
+            );
+          }
+          ctx.restore();
+        }
+
+        if (pOpts.axisLabelVisible !== false && yRel >= 0 && yRel <= paneH) {
+          const bgCol = pOpts.axisLabelColor ?? lineColor;
+          const fgCol = pOpts.axisLabelTextColor ?? getContrastTextColor(bgCol);
+          const pill = {
+            y: yAbs,
+            text: scale.formatPrice(pOpts.price),
+            title: pOpts.title ? pOpts.title.trim() : undefined,
+            bg: bgCol,
+            fg: fgCol,
+            priority: 2,
+          };
+          if (rightScale.options().visible && scale.id === 'right') axisLabelsRight.push(pill);
+          if (leftScale.options().visible && (scale.id === 'left' || (scale.id === 'right' && !rightScale.options().visible))) {
+            axisLabelsLeft.push(pill);
+          }
+        }
+      }
+
+      // Series built-in last value price line + axis pill
+      if (series.store.length > 0 && (sOpts.priceLineVisible || sOpts.lastValueVisible)) {
+        const lastIdx = series.store.length - 1;
+        const lastVal = series.store.closes[lastIdx];
+        const yRel = scale.priceToCoordinate(lastVal);
+        if (yRel !== null && yRel >= -2 && yRel <= paneH + 2) {
+          const yAbs = paneTop + yRel;
+          const isUp = series.store.isOhlc() ? lastVal >= series.store.opens[lastIdx] : true;
+          const tagColor =
+            sOpts.priceLineColor ??
+            (series.store.isOhlc()
+              ? isUp
+                ? sOpts.upColor ?? '#089981'
+                : sOpts.downColor ?? '#F23645'
+              : sOpts.color ?? '#2962FF');
+
+          if (sOpts.priceLineVisible) {
+            ctx.save();
+            ctx.strokeStyle = tagColor;
+            ctx.lineWidth = Math.max(1, Math.round((sOpts.priceLineWidth ?? 1) * dpr));
+            setCanvasDash(ctx, sOpts.priceLineStyle ?? LineStyle.Dashed, dpr);
+            const py = Math.round(yAbs * dpr) + 0.5;
+            ctx.beginPath();
+            ctx.moveTo(Math.round(plotLeft * dpr), py);
+            ctx.lineTo(Math.round((plotLeft + plotWidth) * dpr), py);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          if (sOpts.lastValueVisible) {
+            const pill = {
+              y: yAbs,
+              text: scale.formatPrice(lastVal),
+              bg: tagColor,
+              fg: getContrastTextColor(tagColor),
+              priority: 1,
+            };
+            if (rightScale.options().visible && scale.id === 'right') axisLabelsRight.push(pill);
+            if (leftScale.options().visible && (scale.id === 'left' || (scale.id === 'right' && !rightScale.options().visible))) {
+              axisLabelsLeft.push(pill);
+            }
+          }
+        }
+      }
+    }
+
+    // Native ATAS afterCandles render hooks
+    for (const hook of renderHooks) {
+      if ((hook.paneIndex ?? 0) === pIdx && hook.afterCandles) {
+        ctx.save();
+        try {
+          hook.afterCandles(renderCtx);
+        } catch {
+          // Isolate plugin hook errors
+        }
+        ctx.restore();
+      }
+    }
+
+    ctx.restore(); // End plot area clip
+
+    // 2d. Right Price Scale Axis
+    if (rightAxisWidth > 0) {
+      const rx = plotLeft + plotWidth;
+      renderPriceAxisColumn({
+        ctx,
+        x: rx,
+        top: paneTop,
+        width: rightAxisWidth,
+        height: paneH,
+        scale: rightScale,
+        ticks: rightScale.computeTickMarks(fontSize),
+        pills: axisLabelsRight,
+        textColor: rightScale.options().textColor ?? textColor,
+        font: axisFont,
+        fontSize,
+        dpr,
+        side: 'right',
+      });
+    }
+
+    // 2e. Left Price Scale Axis
+    if (leftAxisWidth > 0) {
+      renderPriceAxisColumn({
+        ctx,
+        x: 0,
+        top: paneTop,
+        width: leftAxisWidth,
+        height: paneH,
+        scale: leftScale,
+        ticks: leftScale.computeTickMarks(fontSize),
+        pills: axisLabelsLeft,
+        textColor: leftScale.options().textColor ?? textColor,
+        font: axisFont,
+        fontSize,
+        dpr,
+        side: 'left',
+      });
+    }
+
+    // 2f. Pane separator line between panes
+    if (pIdx > 0) {
+      ctx.save();
+      ctx.strokeStyle = layout.panes?.separatorColor ?? '#2B2B43';
+      ctx.lineWidth = Math.max(1, Math.round(dpr));
+      const sy = Math.round(paneTop * dpr) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, sy);
+      ctx.lineTo(devW, sy);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // 3. Bottom Time Scale Axis
+  if (timeAxisHeight > 0) {
+    const ty = totalHeight - timeAxisHeight;
+    const tsOpts = timeScale.options();
+    ctx.save();
+    if (tsOpts.borderVisible !== false) {
+      ctx.strokeStyle = tsOpts.borderColor ?? '#1C2230';
+      ctx.lineWidth = Math.max(1, Math.round(dpr));
+      const by = Math.round(ty * dpr) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, by);
+      ctx.lineTo(devW, by);
+      ctx.stroke();
+    }
+
+    ctx.font = axisFont;
+    ctx.fillStyle = textColor;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const labelY = Math.round((ty + timeAxisHeight * 0.52) * dpr);
+    for (const t of timeTicks) {
+      const lx = Math.round((plotLeft + t.x) * dpr);
+      ctx.fillText(t.label, lx, labelY);
+    }
+    ctx.restore();
+  }
+}
+
+function renderPriceAxisColumn(params: {
+  ctx: CanvasRenderingContext2D;
+  x: number;
+  top: number;
+  width: number;
+  height: number;
+  scale: PriceScaleModel;
+  ticks: { price: number; y: number; label: string }[];
+  pills: Array<{ y: number; text: string; title?: string; bg: string; fg: string; priority: number }>;
+  textColor: string;
+  font: string;
+  fontSize: number;
+  dpr: number;
+  side: 'left' | 'right';
+}): void {
+  const { ctx, x, top, width, height, scale, ticks, pills, textColor, font, fontSize, dpr, side } = params;
+  const sOpts = scale.options();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(Math.round(x * dpr), Math.round(top * dpr), Math.round(width * dpr), Math.round(height * dpr));
+  ctx.clip();
+
+  if (sOpts.borderVisible !== false) {
+    ctx.strokeStyle = sOpts.borderColor ?? '#1C2230';
+    ctx.lineWidth = Math.max(1, Math.round(dpr));
+    const bx = side === 'right' ? Math.round(x * dpr) + 0.5 : Math.round((x + width) * dpr) - 0.5;
+    ctx.beginPath();
+    ctx.moveTo(bx, Math.round(top * dpr));
+    ctx.lineTo(bx, Math.round((top + height) * dpr));
+    ctx.stroke();
+  }
+
+  ctx.font = font;
+  ctx.fillStyle = textColor;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = side === 'right' ? 'left' : 'right';
+  const textX = side === 'right' ? Math.round((x + 6) * dpr) : Math.round((x + width - 6) * dpr);
+
+  for (const t of ticks) {
+    const ty = Math.round((top + t.y) * dpr);
+    ctx.fillText(t.label, textX, ty);
+  }
+
+  // Render axis price pills with simple vertical collision avoidance
+  const pillH = Math.max(18, fontSize + 7);
+  const placedPills: Array<{ y: number; pill: { y: number; text: string; title?: string; bg: string; fg: string; priority: number } }> = [];
+  const sortedPills = [...pills].sort((a, b) => a.priority - b.priority);
+  for (const pill of sortedPills) {
+    let targetY = Math.max(top + pillH * 0.5, Math.min(top + height - pillH * 0.5, pill.y));
+    for (const placed of placedPills) {
+      if (Math.abs(targetY - placed.y) < pillH) {
+        targetY = targetY >= placed.y ? placed.y + pillH : placed.y - pillH;
+      }
+    }
+    if (targetY < top + pillH * 0.4 || targetY > top + height - pillH * 0.4) continue;
+    placedPills.push({ y: targetY, pill });
+    drawAxisPill(ctx, x + 1, targetY, width - 2, pillH, pill.bg, pill.text, pill.fg, font, dpr, side === 'left');
+  }
+
+  ctx.restore();
+
+  // Draw optional attached title tags (e.g. "High", "Low") cleanly just outside the axis border so prices never clip
+  if (placedPills.some((p) => Boolean(p.pill.title))) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, Math.round(top * dpr), ctx.canvas.width, Math.round(height * dpr));
+    ctx.clip();
+    ctx.font = font;
+    for (const { y: targetY, pill } of placedPills) {
+      if (!pill.title) continue;
+      const measuredW = ctx.measureText(pill.title).width / dpr;
+      const tagW = Math.ceil(measuredW + 10);
+      const tagX = side === 'right' ? x - tagW : x + width;
+      drawAxisPill(ctx, tagX, targetY, tagW, pillH, pill.bg, pill.title, pill.fg, font, dpr, side === 'right');
+    }
+    ctx.restore();
+  }
+}
+
+function renderSeries(params: {
+  ctx: CanvasRenderingContext2D;
+  series: SeriesModel<SeriesType>;
+  timeScale: TimeScaleModel;
+  priceScale: PriceScaleModel;
+  plotLeft: number;
+  plotWidth: number;
+  paneTop: number;
+  paneH: number;
+  barSpacing: number;
+  dpr: number;
+  fontSize: number;
+  fontFamily: string;
+  gpuRenderer?: WebGL2RectBatchRenderer | null;
+}): void {
+  const {
+    ctx,
+    series,
+    timeScale,
+    priceScale,
+    plotLeft,
+    plotWidth,
+    paneTop,
+    paneH,
+    barSpacing,
+    dpr,
+    fontSize,
+    fontFamily,
+    gpuRenderer,
+  } = params;
+  const store = series.store;
+  const n = store.length;
+  if (n === 0) return;
+
+  const lr = timeScale.getVisibleLogicalRange();
+  if (!lr) return;
+
+  const startLogical = Math.max(0, Math.floor(lr.from) - 2);
+  const endLogical = Math.min(timeScale.barCount() - 1, Math.ceil(lr.to) + 2);
+  if (startLogical > endLogical) return;
+
+  const startTimeSec = timeScale.getTimeAt(startLogical);
+  const endTimeSec = timeScale.getTimeAt(endLogical);
+  if (startTimeSec === null || endTimeSec === null) return;
+
+  const sStart = Math.max(0, store.lowerBound(startTimeSec) - 1);
+  const sEnd = Math.min(n - 1, store.upperBoundInclusive(endTimeSec) + 1);
+  if (sStart > sEnd) return;
+
+  const opts = series.options();
+  const times = store.times;
+  const closes = store.closes;
+
+  // Fast check: when series shares identical timestamp array length with master axis, index === logical!
+  const masterTimes = timeScale.getMasterTimes();
+  const directMapped =
+    masterTimes.length === n &&
+    masterTimes[sStart] === times[sStart] &&
+    masterTimes[sEnd] === times[sEnd];
+
+  const getBarX = (idx: number): number | null => {
+    const logical = directMapped ? idx : timeScale.indexOfTime(times[idx]);
+    if (logical < 0) return null;
+    const x = timeScale.logicalToCoordinate(logical);
+    return x !== null ? plotLeft + x : null;
+  };
+
+  if (series.kind === 'Candlestick') {
+    const opens = store.opens;
+    const highs = store.highs;
+    const lows = store.lows;
+    const { bodyWidthPx, wickWidthPx } = computeCandleGeometryPx(barSpacing, dpr);
+    const halfBodyPx = Math.floor(bodyWidthPx / 2);
+    const halfWickPx = Math.floor(wickWidthPx / 2);
+    const wickVisible = opts.wickVisible !== false;
+    const borderVisible = opts.borderVisible !== false && bodyWidthPx >= Math.max(3, Math.round(3 * dpr));
+    const borderWidthPx = Math.max(1, Math.round(dpr));
+
+    const defUp = opts.upColor ?? '#089981';
+    const defDown = opts.downColor ?? '#F23645';
+    const defWickUp = opts.wickUpColor ?? opts.wickColor ?? defUp;
+    const defWickDown = opts.wickDownColor ?? opts.wickColor ?? defDown;
+    const defBorderUp = opts.borderUpColor ?? opts.borderColor ?? defUp;
+    const defBorderDown = opts.borderDownColor ?? opts.borderColor ?? defDown;
+
+    for (let i = sStart; i <= sEnd; i += 1) {
+      const cxCss = getBarX(i);
+      if (cxCss === null || cxCss < plotLeft - barSpacing || cxCss > plotLeft + plotWidth + barSpacing) continue;
+
+      const oY = priceScale.priceToCoordinate(opens[i]);
+      const hY = priceScale.priceToCoordinate(highs[i]);
+      const lY = priceScale.priceToCoordinate(lows[i]);
+      const cY = priceScale.priceToCoordinate(closes[i]);
+      if (oY === null || hY === null || lY === null || cY === null) continue;
+
+      const isUp = closes[i] >= opens[i];
+      const override = store.styles.get(i);
+      const bodyCol = override?.color ?? (isUp ? defUp : defDown);
+      const wickCol = override?.wickColor ?? (isUp ? defWickUp : defWickDown);
+      const borderCol = override?.borderColor ?? (isUp ? defBorderUp : defBorderDown);
+
+      const cxPx = Math.round(cxCss * dpr);
+      const highPx = Math.round((paneTop + hY) * dpr);
+      const lowPx = Math.round((paneTop + lY) * dpr);
+      const openPx = Math.round((paneTop + oY) * dpr);
+      const closePx = Math.round((paneTop + cY) * dpr);
+
+      const topPx = Math.min(openPx, closePx);
+      const botPx = Math.max(openPx, closePx);
+      const bodyHeightPx = Math.max(Math.max(1, Math.round(dpr)), botPx - topPx);
+
+      // 1. Centered hairline wicks (strictly above and below body so transparent/hollow bodies stay clean)
+      if (wickVisible && wickCol !== 'rgba(0, 0, 0, 0)') {
+        const wx = cxPx - halfWickPx;
+        if (gpuRenderer) {
+          if (highPx < topPx) {
+            gpuRenderer.pushRectCss(wx, highPx, wickWidthPx, topPx - highPx, wickCol);
+          }
+          if (lowPx > topPx + bodyHeightPx) {
+            gpuRenderer.pushRectCss(wx, topPx + bodyHeightPx, wickWidthPx, lowPx - (topPx + bodyHeightPx), wickCol);
+          }
+        } else {
+          ctx.fillStyle = wickCol;
+          if (highPx < topPx) {
+            ctx.fillRect(wx, highPx, wickWidthPx, topPx - highPx);
+          }
+          if (lowPx > topPx + bodyHeightPx) {
+            ctx.fillRect(wx, topPx + bodyHeightPx, wickWidthPx, lowPx - (topPx + bodyHeightPx));
+          }
+        }
+      }
+
+      // 2. Candle body
+      const bx = cxPx - halfBodyPx;
+      if (bodyCol !== 'rgba(0, 0, 0, 0)') {
+        if (gpuRenderer) {
+          gpuRenderer.pushRectCss(bx, topPx, bodyWidthPx, bodyHeightPx, bodyCol);
+        } else {
+          ctx.fillStyle = bodyCol;
+          ctx.fillRect(bx, topPx, bodyWidthPx, bodyHeightPx);
+        }
+      }
+
+      // 3. Inner border (essential for Hollow Candles and crisp edges)
+      if (borderVisible && borderCol !== 'rgba(0, 0, 0, 0)' && borderCol !== bodyCol) {
+        if (gpuRenderer) {
+          gpuRenderer.pushRectCss(bx, topPx, bodyWidthPx, borderWidthPx, borderCol);
+          gpuRenderer.pushRectCss(bx, topPx + bodyHeightPx - borderWidthPx, bodyWidthPx, borderWidthPx, borderCol);
+          gpuRenderer.pushRectCss(bx, topPx, borderWidthPx, bodyHeightPx, borderCol);
+          gpuRenderer.pushRectCss(bx + bodyWidthPx - borderWidthPx, topPx, borderWidthPx, bodyHeightPx, borderCol);
+        } else {
+          ctx.fillStyle = borderCol;
+          ctx.fillRect(bx, topPx, bodyWidthPx, borderWidthPx);
+          ctx.fillRect(bx, topPx + bodyHeightPx - borderWidthPx, bodyWidthPx, borderWidthPx);
+          ctx.fillRect(bx, topPx, borderWidthPx, bodyHeightPx);
+          ctx.fillRect(bx + bodyWidthPx - borderWidthPx, topPx, borderWidthPx, bodyHeightPx);
+        }
+      }
+    }
+  } else if (series.kind === 'Bar') {
+    const opens = store.opens;
+    const highs = store.highs;
+    const lows = store.lows;
+    const defUp = opts.upColor ?? '#089981';
+    const defDown = opts.downColor ?? '#F23645';
+    const tickW = Math.max(2, Math.floor(barSpacing * 0.36 * dpr));
+    const stemW = opts.thinBars ? Math.max(1, Math.round(dpr)) : Math.max(1, Math.round(1.5 * dpr));
+    const showOpen = opts.openVisible !== false;
+
+    for (let i = sStart; i <= sEnd; i += 1) {
+      const cxCss = getBarX(i);
+      if (cxCss === null) continue;
+      const oY = priceScale.priceToCoordinate(opens[i]);
+      const hY = priceScale.priceToCoordinate(highs[i]);
+      const lY = priceScale.priceToCoordinate(lows[i]);
+      const cY = priceScale.priceToCoordinate(closes[i]);
+      if (oY === null || hY === null || lY === null || cY === null) continue;
+
+      const isUp = closes[i] >= opens[i];
+      const override = store.styles.get(i);
+      const barCol = override?.color ?? (isUp ? defUp : defDown);
+
+      const cxPx = Math.round(cxCss * dpr);
+      const highPx = Math.round((paneTop + hY) * dpr);
+      const lowPx = Math.round((paneTop + lY) * dpr);
+      const openPx = Math.round((paneTop + oY) * dpr);
+      const closePx = Math.round((paneTop + cY) * dpr);
+
+      if (gpuRenderer) {
+        gpuRenderer.pushRectCss(cxPx - Math.floor(stemW / 2), highPx, stemW, Math.max(1, lowPx - highPx + stemW), barCol);
+        if (showOpen) {
+          gpuRenderer.pushRectCss(cxPx - tickW, openPx, tickW, stemW, barCol);
+        }
+        gpuRenderer.pushRectCss(cxPx, closePx, tickW, stemW, barCol);
+      } else {
+        ctx.fillStyle = barCol;
+        ctx.fillRect(cxPx - Math.floor(stemW / 2), highPx, stemW, Math.max(1, lowPx - highPx + stemW));
+        if (showOpen) {
+          ctx.fillRect(cxPx - tickW, openPx, tickW, stemW);
+        }
+        ctx.fillRect(cxPx, closePx, tickW, stemW);
+      }
+    }
+  } else if (series.kind === 'Histogram') {
+    const baseVal = typeof opts.base === 'number' && Number.isFinite(opts.base) ? opts.base : 0;
+    const baseYRel = priceScale.priceToCoordinate(baseVal) ?? paneH;
+    const basePx = Math.round((paneTop + Math.max(0, Math.min(paneH, baseYRel))) * dpr);
+    const { bodyWidthPx } = computeCandleGeometryPx(barSpacing, dpr);
+    const halfW = Math.floor(bodyWidthPx / 2);
+    const defColor = opts.color ?? 'rgba(41, 98, 255, 0.45)';
+
+    for (let i = sStart; i <= sEnd; i += 1) {
+      const cxCss = getBarX(i);
+      if (cxCss === null) continue;
+      const vYRel = priceScale.priceToCoordinate(closes[i]);
+      if (vYRel === null) continue;
+      const valPx = Math.round((paneTop + vYRel) * dpr);
+      const topPx = Math.min(basePx, valPx);
+      const hPx = Math.max(1, Math.abs(basePx - valPx));
+      const histCol = store.styles.get(i)?.color ?? defColor;
+      if (gpuRenderer) {
+        gpuRenderer.pushRectCss(Math.round(cxCss * dpr) - halfW, topPx, bodyWidthPx, hPx, histCol);
+      } else {
+        ctx.fillStyle = histCol;
+        ctx.fillRect(Math.round(cxCss * dpr) - halfW, topPx, bodyWidthPx, hPx);
+      }
+    }
+  } else if (series.kind === 'Line' || series.kind === 'Area' || series.kind === 'Baseline') {
+    const points: Array<{ x: number; y: number; v: number }> = [];
+    for (let i = sStart; i <= sEnd; i += 1) {
+      const cxCss = getBarX(i);
+      if (cxCss === null) continue;
+      const vY = priceScale.priceToCoordinate(closes[i]);
+      if (vY === null) continue;
+      points.push({ x: cxCss * dpr, y: (paneTop + vY) * dpr, v: closes[i] });
+    }
+    if (points.length === 0) return;
+
+    const lineWidthPx = Math.max(1, (opts.lineWidth ?? 2) * dpr);
+
+    if (series.kind === 'Area' && points.length >= 2) {
+      const grad = ctx.createLinearGradient(0, paneTop * dpr, 0, (paneTop + paneH) * dpr);
+      grad.addColorStop(0, opts.topColor ?? 'rgba(41, 98, 255, 0.30)');
+      grad.addColorStop(1, opts.bottomColor ?? 'rgba(41, 98, 255, 0.02)');
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+      const bottomY = (paneTop + paneH) * dpr;
+      ctx.lineTo(points[points.length - 1].x, bottomY);
+      ctx.lineTo(points[0].x, bottomY);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.restore();
+    }
+
+    if (series.kind === 'Baseline') {
+      const basePrice = opts.baseValue?.price ?? points[0].v;
+      const baseYRel = priceScale.priceToCoordinate(basePrice) ?? paneH * 0.5;
+      const baseYPx = (paneTop + baseYRel) * dpr;
+
+      // Top clipped fill & line
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft * dpr, paneTop * dpr, plotWidth * dpr, Math.max(0, baseYPx - paneTop * dpr));
+      ctx.clip();
+      if (points.length >= 2) {
+        const topGrad = ctx.createLinearGradient(0, paneTop * dpr, 0, baseYPx);
+        topGrad.addColorStop(0, opts.topFillColor1 ?? 'rgba(8, 153, 129, 0.28)');
+        topGrad.addColorStop(1, opts.topFillColor2 ?? 'rgba(8, 153, 129, 0.04)');
+        ctx.beginPath();
+        ctx.moveTo(points[0].x, points[0].y);
+        for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+        ctx.lineTo(points[points.length - 1].x, baseYPx);
+        ctx.lineTo(points[0].x, baseYPx);
+        ctx.closePath();
+        ctx.fillStyle = topGrad;
+        ctx.fill();
+      }
+      ctx.strokeStyle = opts.topLineColor ?? '#089981';
+      ctx.lineWidth = lineWidthPx;
+      setCanvasDash(ctx, opts.lineStyle, dpr);
+      ctx.beginPath();
+      ctx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+      ctx.stroke();
+      ctx.restore();
+
+      // Bottom clipped fill & line
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft * dpr, baseYPx, plotWidth * dpr, Math.max(0, (paneTop + paneH) * dpr - baseYPx));
+      ctx.clip();
+      if (points.length >= 2) {
+        const botGrad = ctx.createLinearGradient(0, baseYPx, 0, (paneTop + paneH) * dpr);
+        botGrad.addColorStop(0, opts.bottomFillColor1 ?? 'rgba(242, 54, 69, 0.04)');
+        botGrad.addColorStop(1, opts.bottomFillColor2 ?? 'rgba(242, 54, 69, 0.28)');
+        ctx.beginPath();
+        ctx.moveTo(points[0].x, points[0].y);
+        for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+        ctx.lineTo(points[points.length - 1].x, baseYPx);
+        ctx.lineTo(points[0].x, baseYPx);
+        ctx.closePath();
+        ctx.fillStyle = botGrad;
+        ctx.fill();
+      }
+      ctx.strokeStyle = opts.bottomLineColor ?? '#F23645';
+      ctx.lineWidth = lineWidthPx;
+      setCanvasDash(ctx, opts.lineStyle, dpr);
+      ctx.beginPath();
+      ctx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      ctx.save();
+      ctx.strokeStyle = opts.lineColor ?? opts.color ?? '#2962FF';
+      ctx.lineWidth = lineWidthPx;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      setCanvasDash(ctx, opts.lineStyle, dpr);
+      ctx.beginPath();
+      ctx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // Render Series Markers (divergences, strategy signals)
+  const markers = series.getInternalMarkers();
+  if (markers.length > 0) {
+    ctx.save();
+    ctx.font = `600 ${Math.round(Math.max(10, fontSize - 1) * dpr)}px ${fontFamily}`;
+    ctx.textAlign = 'center';
+    for (const m of markers) {
+      const tSec = typeof m.time === 'number' ? m.time : Date.parse(String(m.time)) / 1000;
+      const idx = store.indexOfTime(tSec);
+      if (idx < sStart || idx > sEnd) continue;
+      const cxCss = getBarX(idx);
+      if (cxCss === null) continue;
+      const anchorPrice = store.isOhlc()
+        ? m.position === 'aboveBar'
+          ? store.highs[idx]
+          : m.position === 'belowBar'
+            ? store.lows[idx]
+            : (store.highs[idx] + store.lows[idx]) * 0.5
+        : store.closes[idx];
+      const yRel = priceScale.priceToCoordinate(anchorPrice);
+      if (yRel === null) continue;
+
+      const sz = Math.max(4, (m.size ?? 1) * 5) * dpr;
+      const px = Math.round(cxCss * dpr);
+      const offsetY = m.position === 'aboveBar' ? -sz * 1.8 : m.position === 'belowBar' ? sz * 1.8 : 0;
+      const py = Math.round((paneTop + yRel) * dpr + offsetY);
+
+      ctx.fillStyle = m.color || '#2962FF';
+      if (m.shape === 'arrowUp') {
+        ctx.beginPath();
+        ctx.moveTo(px, py - sz);
+        ctx.lineTo(px + sz, py + sz * 0.6);
+        ctx.lineTo(px - sz, py + sz * 0.6);
+        ctx.closePath();
+        ctx.fill();
+      } else if (m.shape === 'arrowDown') {
+        ctx.beginPath();
+        ctx.moveTo(px, py + sz);
+        ctx.lineTo(px + sz, py - sz * 0.6);
+        ctx.lineTo(px - sz, py - sz * 0.6);
+        ctx.closePath();
+        ctx.fill();
+      } else if (m.shape === 'square') {
+        ctx.fillRect(px - sz * 0.6, py - sz * 0.6, sz * 1.2, sz * 1.2);
+      } else {
+        ctx.beginPath();
+        ctx.arc(px, py, sz * 0.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (m.text) {
+        ctx.textBaseline = m.position === 'aboveBar' ? 'bottom' : 'top';
+        ctx.fillText(
+          m.text,
+          px,
+          m.position === 'aboveBar' ? py - sz * 1.2 : py + sz * 1.2,
+        );
+      }
+    }
+    ctx.restore();
+  }
+}
+
+/**
+ * Lightweight 120 FPS Top-Layer Renderer: paints ONLY crosshair lines, axis badges, and top hooks.
+ * Never redraws historical candles on mouse move!
+ */
+export function renderTopLayer(params: {
+  ctx: CanvasRenderingContext2D;
+  totalWidth: number;
+  totalHeight: number;
+  dpr: number;
+  plotLeft: number;
+  plotWidth: number;
+  rightAxisWidth: number;
+  leftAxisWidth: number;
+  timeAxisHeight: number;
+  panes: readonly ChartPane[];
+  timeScale: TimeScaleModel;
+  chartOptions: ChartOptions;
+  crosshair: CrosshairRenderState;
+  renderHooks: readonly ChartRenderHook[];
+}): void {
+  const {
+    ctx,
+    totalWidth,
+    totalHeight,
+    dpr,
+    plotLeft,
+    plotWidth,
+    rightAxisWidth,
+    leftAxisWidth,
+    timeAxisHeight,
+    panes,
+    timeScale,
+    chartOptions,
+    crosshair,
+    renderHooks,
+  } = params;
+
+  const devW = Math.round(totalWidth * dpr);
+  const devH = Math.round(totalHeight * dpr);
+  ctx.clearRect(0, 0, devW, devH);
+
+  // Native ATAS topLayer render hooks
+  if (renderHooks.length > 0) {
+    const visibleRange = timeScale.getVisibleLogicalRange();
+    const barSpacing = timeScale.options().barSpacing ?? 5.5;
+    for (const hook of renderHooks) {
+      if (!hook.topLayer) continue;
+      const paneIdx = hook.paneIndex ?? 0;
+      const pane = panes[paneIdx];
+      if (!pane) continue;
+      ctx.save();
+      try {
+        hook.topLayer({
+          ctx,
+          dpr,
+          paneIndex: paneIdx,
+          plotLeft,
+          plotTop: pane.getTop(),
+          plotWidth,
+          plotHeight: pane.getHeight(),
+          barSpacing,
+          visibleLogicalRange: visibleRange,
+        });
+      } catch {
+        // Isolate plugin errors
+      }
+      ctx.restore();
+    }
+  }
+
+  const chOpts = chartOptions.crosshair ?? {};
+  if (!crosshair.visible || chOpts.mode === CrosshairMode.Hidden) {
+    return;
+  }
+
+  const layout = chartOptions.layout ?? {};
+  const fontSize = layout.fontSize ?? 11;
+  const fontFamily = layout.fontFamily ?? "'Inter', 'Segoe UI', sans-serif";
+  const axisFont = `${Math.round(fontSize * dpr)}px ${fontFamily}`;
+
+  const totalPanesH = totalHeight - timeAxisHeight;
+  const cxAbs = plotLeft + crosshair.x;
+
+  // Vertical crosshair line across all panes
+  if (chOpts.vertLine?.visible !== false && crosshair.x >= 0 && crosshair.x <= plotWidth) {
+    ctx.save();
+    ctx.strokeStyle = chOpts.vertLine?.color ?? 'rgba(134, 137, 147, 0.55)';
+    ctx.lineWidth = Math.max(1, Math.round((chOpts.vertLine?.width ?? 1) * dpr));
+    setCanvasDash(ctx, chOpts.vertLine?.style ?? LineStyle.Dashed, dpr);
+    const vx = Math.round(cxAbs * dpr) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(vx, 0);
+    ctx.lineTo(vx, Math.round(totalPanesH * dpr));
+    ctx.stroke();
+    ctx.restore();
+
+    // Time axis crosshair badge
+    if (chOpts.vertLine?.labelVisible !== false && timeAxisHeight > 0 && crosshair.timeSec !== null) {
+      const formattedTime = chartOptions.localization?.timeFormatter
+        ? chartOptions.localization.timeFormatter(crosshair.timeSec)
+        : new Date(crosshair.timeSec * 1000).toISOString().slice(0, 16).replace('T', ' ');
+      ctx.save();
+      ctx.font = axisFont;
+      const textW = ctx.measureText(formattedTime).width / dpr;
+      const badgeW = Math.max(64, textW + 14);
+      const badgeX = Math.max(plotLeft, Math.min(plotLeft + plotWidth - badgeW, cxAbs - badgeW * 0.5));
+      const bg = chOpts.vertLine?.labelBackgroundColor ?? '#2962FF';
+      const ty = totalPanesH + timeAxisHeight * 0.5;
+      const h = Math.round((timeAxisHeight - 4) * dpr);
+      const w = Math.round(badgeW * dpr);
+      const px = Math.round(badgeX * dpr);
+      const py = Math.round(ty * dpr - h / 2);
+      ctx.fillStyle = bg;
+      ctx.fillRect(px, py, w, h);
+      ctx.fillStyle = getContrastTextColor(bg);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(formattedTime, px + w / 2, py + h / 2 + 0.5 * dpr);
+      ctx.restore();
+    }
+  }
+
+  // Horizontal crosshair line inside active pane
+  const activePane = panes[crosshair.paneIndex];
+  if (
+    activePane &&
+    chOpts.horzLine?.visible !== false &&
+    crosshair.y >= 0 &&
+    crosshair.y <= activePane.getHeight()
+  ) {
+    const cyAbs = activePane.getTop() + crosshair.y;
+    ctx.save();
+    ctx.strokeStyle = chOpts.horzLine?.color ?? 'rgba(134, 137, 147, 0.55)';
+    ctx.lineWidth = Math.max(1, Math.round((chOpts.horzLine?.width ?? 1) * dpr));
+    setCanvasDash(ctx, chOpts.horzLine?.style ?? LineStyle.Dashed, dpr);
+    const hy = Math.round(cyAbs * dpr) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(Math.round(plotLeft * dpr), hy);
+    ctx.lineTo(Math.round((plotLeft + plotWidth) * dpr), hy);
+    ctx.stroke();
+    ctx.restore();
+
+    if (chOpts.horzLine?.labelVisible !== false && crosshair.price !== null) {
+      const bg = chOpts.horzLine?.labelBackgroundColor ?? '#2962FF';
+      const fg = getContrastTextColor(bg);
+      const pillH = Math.max(18, fontSize + 7);
+      if (rightAxisWidth > 0) {
+        const rScale = activePane.getOrCreatePriceScale('right');
+        const pVal = rScale.coordinateToPrice(crosshair.y);
+        if (pVal !== null) {
+          drawAxisPill(
+            ctx,
+            plotLeft + plotWidth + 1,
+            cyAbs,
+            rightAxisWidth - 2,
+            pillH,
+            bg,
+            rScale.formatPrice(pVal),
+            fg,
+            axisFont,
+            dpr,
+            false,
+          );
+        }
+      }
+      if (leftAxisWidth > 0) {
+        const lScale = activePane.getOrCreatePriceScale('left');
+        const pVal = lScale.coordinateToPrice(crosshair.y);
+        if (pVal !== null) {
+          drawAxisPill(
+            ctx,
+            1,
+            cyAbs,
+            leftAxisWidth - 2,
+            pillH,
+            bg,
+            lScale.formatPrice(pVal),
+            fg,
+            axisFont,
+            dpr,
+            true,
+          );
+        }
+      }
+    }
+  }
+}

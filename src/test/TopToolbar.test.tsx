@@ -317,13 +317,14 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(document.querySelector('.tf-slider-next-btn')).toBeNull();
   });
 
-  it('includes Line break chart type with TradingView icon groups and omits unimplemented chart styles', () => {
+  it('includes Line break, Point & Figure, and Kagi chart types with TradingView icon groups and omits unimplemented chart styles', () => {
     render(<TopToolbar />);
     fireEvent.click(screen.getByTestId('chart-type-dropdown-btn'));
 
     const lineBreakOption = screen.getByTestId('chart-type-menu-option-line-break');
     expect(lineBreakOption).toHaveTextContent('Line break');
-    expect(screen.queryByTestId('chart-type-menu-option-kagi')).not.toBeInTheDocument();
+    expect(screen.getByTestId('chart-type-menu-option-point-and-figure')).toHaveTextContent('Point & Figure');
+    expect(screen.getByTestId('chart-type-menu-option-kagi')).toHaveTextContent('Kagi');
     expect(screen.queryByTestId('chart-type-menu-option-columns')).not.toBeInTheDocument();
 
     fireEvent.click(lineBreakOption);

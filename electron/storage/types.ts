@@ -170,6 +170,36 @@ export interface StoredCatalogInstrument {
   lastDiscoveredAt: string | null;
 }
 
+export interface StoredFootprintCluster {
+  instrumentId: string;
+  symbol: string;
+  provider: string;
+  productType: string;
+  timeframe: string;
+  candleOpenMs: number;
+  tickSize: number;
+  totalBidVolume: number;
+  totalAskVolume: number;
+  totalUnclassifiedVolume: number;
+  candleDelta: number;
+  totalVolume: number;
+  tradeCount: number;
+  provenance: string;
+  aggressorClassification: string;
+  isEstimated: boolean;
+  updatedAtMs: number;
+  /** Compact tuple array: [priceLevel, bidVol, askVol, unclVol, tradeCount] */
+  levelsPacked: Array<[number, number, number, number, number]>;
+}
+
+export interface FootprintClusterQueryFilter {
+  instrumentId: string;
+  timeframe: string;
+  startTimeMs?: number;
+  endTimeMs?: number;
+  limit?: number;
+}
+
 export interface StorageDiskSizeSummary {
   totalBytes: number;
   sqliteBytes: number;
@@ -177,6 +207,60 @@ export interface StorageDiskSizeSummary {
   parquetBytes: number;
   parquetFilesCount: number;
   updatedAtMs: number;
+}
+
+export interface SymbolStorageInventoryItem {
+  instrumentId: string;
+  symbol: string;
+  provider: string;
+  candleRows: number;
+  candleTimeframes: string[];
+  earliestCandleMs: number | null;
+  latestCandleMs: number | null;
+  tickRows: number;
+  earliestTickMs: number | null;
+  latestTickMs: number | null;
+  footprintClusterRows: number;
+  parquetFilesCount: number;
+  parquetBytes: number;
+  estimatedTotalBytes: number;
+}
+
+export interface StorageQuotaEnforcementResult {
+  enforced: boolean;
+  quotaBytes: number;
+  evictedFiles: number;
+  bytesFreed: number;
+  totalBytesBefore: number;
+  totalBytesAfter: number;
+}
+
+export interface InstrumentPurgeResult {
+  instrumentId: string;
+  deletedCandleRows: number;
+  deletedTickRows: number;
+  deletedLargeOrderRows: number;
+  deletedFootprintRows: number;
+  deletedParquetFiles: number;
+  bytesFreed: number;
+}
+
+export interface WorkspaceBackupResult {
+  success: boolean;
+  backupPath: string | null;
+  sizeBytes: number;
+  backupCount: number;
+  createdAtMs: number;
+  error?: string;
+}
+
+export interface StorageInventoryReport {
+  summary: StorageDiskSizeSummary;
+  quotaGb: number;
+  quotaBytes: number;
+  usagePercent: number;
+  durability: NonNullable<StorageTelemetry['durability']>;
+  symbols: SymbolStorageInventoryItem[];
 }
 
 export interface StorageTelemetry {
@@ -201,6 +285,7 @@ export interface StorageTelemetry {
     candleRows: number;
     timeSalesRows: number;
     largeOrderRows: number;
+    footprintClusterRows: number;
     parquetFilesCount: number;
     parquetTotalBytes: number;
   };
@@ -220,5 +305,18 @@ export interface StorageTelemetry {
     pendingTicks: number;
     pendingLargeOrders: number;
     flushesCompleted: number;
+  };
+  durability?: {
+    sqliteIntegrityOk: boolean;
+    sqliteRestoredFromBackup: boolean;
+    sqliteLastBackupAtMs: number | null;
+    sqliteBackupCount: number;
+    tickJournalEnabled: boolean;
+    tickJournalBytes: number;
+    tickJournalAppendedCount: number;
+    tickJournalReplayedCount: number;
+    tickJournalChecksumVerifiedCount?: number;
+    tickJournalCorruptLinesSkipped?: number;
+    diskQuotaGb?: number;
   };
 }

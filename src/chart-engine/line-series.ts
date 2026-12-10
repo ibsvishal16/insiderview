@@ -14,7 +14,7 @@ import {
   type LineData,
   type LineSeriesPartialOptions,
   type UTCTimestamp,
-} from 'lightweight-charts';
+} from '../tv-engine';
 import type { CanonicalCandle, CrosshairLegendData } from '../types/market';
 import { computeOhlcLegendFromCandle, extractValidSortedCandles } from './data-transformer';
 

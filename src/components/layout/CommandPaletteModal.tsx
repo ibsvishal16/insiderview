@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import type { Timeframe } from '../../types/market';
+import { resolveChartDataSourceLabel } from '../../utils/liveDataSource';
 
 interface CommandActionItem {
   id: string;
@@ -172,25 +173,36 @@ export const CommandPaletteModal: React.FC = () => {
     const matchedInstruments: CommandActionItem[] = instruments
       .filter((inst) => {
         if (!q) return inst.id === selectedInstrumentId;
+        const sourceLabel = resolveChartDataSourceLabel({
+          provider: inst.dataProvider,
+          symbol: inst.symbol,
+        });
         return (
           inst.symbol.toLowerCase().includes(q) ||
           inst.displayName.toLowerCase().includes(q) ||
+          sourceLabel.toLowerCase().includes(q) ||
           inst.dataProvider.toLowerCase().includes(q)
         );
       })
       .slice(0, q ? 10 : 1)
-      .map((inst) => ({
-        id: `inst-${inst.id}`,
-        group: 'Instrument',
-        label: inst.symbol,
-        hint: `${inst.displayName} · ${inst.dataProvider.replace('_API', '')}`,
-        keywords: `${inst.symbol} ${inst.displayName} ${inst.dataProvider}`,
-        icon: <Search size={14} />,
-        run: () => {
-          setActiveWorkspace('chart');
-          setSelectedInstrument(inst);
-        },
-      }));
+      .map((inst) => {
+        const sourceLabel = resolveChartDataSourceLabel({
+          provider: inst.dataProvider,
+          symbol: inst.symbol,
+        });
+        return {
+          id: `inst-${inst.id}`,
+          group: 'Instrument',
+          label: inst.symbol,
+          hint: `${inst.displayName} · ${sourceLabel.replace('_API', '')}`,
+          keywords: `${inst.symbol} ${inst.displayName} ${sourceLabel}`,
+          icon: <Search size={14} />,
+          run: () => {
+            setActiveWorkspace('chart');
+            setSelectedInstrument(inst);
+          },
+        };
+      });
 
     if (!q) {
       return [...matchedCommands, ...timeframes.slice(0, 4), ...matchedInstruments];

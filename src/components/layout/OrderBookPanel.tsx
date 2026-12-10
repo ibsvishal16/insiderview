@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Radio, Check, ChevronDown, Crosshair, Layers, RotateCcw } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import { liveMarketBus } from '../../services/live-market-bus';
 import { computeReplayCutoffTimestampMs } from '../../utils/timeframe';
 import { useAppStore } from '../../store/useAppStore';
 import type { OrderBookSnapshotView, TimeSalesTradeRecord } from '../../types/market';
@@ -42,6 +43,7 @@ export interface OrderBookPanelProps {
 }
 
 const DEPTH_OPTIONS = [10, 20, 50, 100, 200, 500, 1000] as const;
+const EMPTY_REPLAY_CANDLES: readonly import('../../types/market').CanonicalCandle[] = [];
 
 const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = false }) => {
   if (typeof window !== 'undefined' && (window as any).__componentRenderCounts) {
@@ -50,16 +52,15 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
   }
 
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
-  const activeInstrument = useAppStore(
-    useCallback(
-      (s) => s.instruments.find((i) => i.id === s.selectedInstrumentId) || null,
-      []
-    )
+  const instruments = useAppStore((s) => s.instruments);
+  const activeInstrument = useMemo(
+    () => instruments.find((i) => i.id === selectedInstrumentId) || null,
+    [instruments, selectedInstrumentId],
   );
   const appTheme = useAppStore((s) => s.appTheme);
   const isOrderBookEnabled = useAppStore((s) => s.isOrderBookEnabled);
   const isReplayActive = useAppStore((s) => s.isReplayActive);
-  const replayCandles = useAppStore((s) => s.candles);
+  const replayCandles = useAppStore((s) => (s.isReplayActive ? s.candles : EMPTY_REPLAY_CANDLES));
   const connectionState = useAppStore((s) => s.connectionState);
   const isDark = appTheme !== 'light';
 
@@ -97,6 +98,8 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
   const lastSequenceRef = useRef<number>(0);
   const pendingUpdateRef = useRef<OrderBookSnapshotView | null>(null);
   const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rafCommitRef = useRef<number | null>(null);
+  const fetchSeqRef = useRef<number>(0);
   const baselineLevelsRef = useRef<Map<string, number>>(new Map());
   const tradedVolumeRef = useRef<Map<number, TradedPriceBucket>>(new Map());
   const icebergLevelsRef = useRef<Map<number, IcebergLevelState>>(new Map());
@@ -120,6 +123,10 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
     if (throttleTimerRef.current) {
       clearTimeout(throttleTimerRef.current);
       throttleTimerRef.current = null;
+    }
+    if (rafCommitRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafCommitRef.current);
+      rafCommitRef.current = null;
     }
     if (tradeFlushTimerRef.current) {
       clearTimeout(tradeFlushTimerRef.current);
@@ -148,6 +155,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
   const fetchBook = useCallback(
     async (forceRefresh = false) => {
       if (!isSupported || (isReplayActive && !forceRefresh)) return;
+      const seq = ++fetchSeqRef.current;
       try {
         if (forceRefresh) setIsResyncing(true);
         const data = await backendClient.fetchOrderBook({
@@ -157,6 +165,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
           aggregationStep,
           forceRefresh,
         });
+        if (seq !== fetchSeqRef.current) return;
         if (data) {
           if (data.status === 'UNAVAILABLE') {
             setOrderbook((prev) =>
@@ -279,6 +288,7 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.insiderview?.stream?.onEvent) return;
     if (!isOrderBookEnabled || isReplayActive) return;
+    let disposed = false;
 
     const unsubscribe = window.insiderview.stream.onEvent((event) => {
       // Diagnostic pipeline accounting hook
@@ -348,27 +358,41 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
 
             lastWsEventMsRef.current = Date.now();
             pendingUpdateRef.current = payload;
+            liveMarketBus.publishOrderBook(payload);
             rendererFrameCapController.recordEventReceived('orderbook');
 
             if (typeof window !== 'undefined' && (window as any).__orderBookPipelineCounters) {
               const counters = (window as any).__orderBookPipelineCounters;
               counters.eventsHandlerProcessed++;
               counters.eventsBufferWritten++; // Internal code invariant
-              if (throttleTimerRef.current) {
+              if (throttleTimerRef.current || rafCommitRef.current !== null) {
                 counters.eventsBufferCoalesced++;
               }
             }
 
-            if (!throttleTimerRef.current) {
+            if (!throttleTimerRef.current && rafCommitRef.current === null) {
               if (typeof window !== 'undefined' && (window as any).__orderBookPipelineCounters) {
                 (window as any).__orderBookPipelineCounters.uiRenderBatchesScheduled++;
               }
               throttleTimerRef.current = setTimeout(() => {
                 throttleTimerRef.current = null;
-                if (pendingUpdateRef.current) {
-                  setOrderbook(pendingUpdateRef.current);
+                if (disposed) return;
+                const commit = () => {
+                  rafCommitRef.current = null;
+                  if (disposed) return;
+                  const nextSnap = pendingUpdateRef.current;
+                  pendingUpdateRef.current = null;
+                  if (nextSnap) {
+                    setOrderbook(nextSnap);
+                  }
+                };
+                const isHidden = typeof document !== 'undefined' && document.hidden;
+                if (!isHidden && typeof requestAnimationFrame === 'function') {
+                  rafCommitRef.current = requestAnimationFrame(commit);
+                } else {
+                  commit();
                 }
-              }, 100);
+              }, 84);
             }
           } else {
             if (typeof window !== 'undefined' && (window as any).__orderBookPipelineCounters) {
@@ -455,6 +479,8 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
     });
 
     return () => {
+      disposed = true;
+      pendingUpdateRef.current = null;
       unsubscribe();
       if (throttleTimerRef.current) {
         if (typeof window !== 'undefined' && (window as any).__orderBookPipelineCounters) {
@@ -462,6 +488,13 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({ isCollapsed = 
         }
         clearTimeout(throttleTimerRef.current);
         throttleTimerRef.current = null;
+      }
+      if (rafCommitRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        if (typeof window !== 'undefined' && (window as any).__orderBookPipelineCounters) {
+          (window as any).__orderBookPipelineCounters.eventsHandlerCancelled++;
+        }
+        cancelAnimationFrame(rafCommitRef.current);
+        rafCommitRef.current = null;
       }
       if (tradeFlushTimerRef.current) {
         clearTimeout(tradeFlushTimerRef.current);

@@ -7,6 +7,7 @@ import {
 } from '../../chart-engine';
 import { useAppStore } from '../../store/useAppStore';
 import { isMarketSessionOpen } from '../../utils/marketHours';
+import { resolveChartDataSourceLabel } from '../../utils/liveDataSource';
 import type {
   CanonicalCandle,
   ChartSettings,
@@ -119,9 +120,14 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
   const isDerivedMode =
     chartType === 'heikin-ashi' ||
     chartType === 'renko' ||
+    chartType === 'line-break' ||
     chartType === 'range-bars' ||
     chartType === 'volume-bars' ||
-    chartType === 'delta-bars';
+    chartType === 'delta-bars' ||
+    chartType === 'tick-bars' ||
+    chartType === 'reversal-bars' ||
+    chartType === 'point-and-figure' ||
+    chartType === 'kagi';
 
   // Skip full derived pipeline rebuild when user is hovering crosshair on non-Renko derived charts
   // (crosshair readout is already supplied directly by the chart controller).
@@ -251,10 +257,15 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     .split('·')
     .map((part) => part.trim())
     .filter(Boolean);
-  const brokerName =
+  const rawBrokerName =
     providerParts.length >= 2
       ? providerParts[1]
       : providerParts[0] ?? '';
+  const brokerName = resolveChartDataSourceLabel({
+    provider: rawBrokerName,
+    symbol,
+    candleSource: activeSourceCandle?.source,
+  });
 
   const subtitleParts = [
     showDescription ? displayName : '',
@@ -286,7 +297,15 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
       ? 'Volume Degraded (Unknown Attribution Drop)'
       : 'Volume Degraded (Local Queue Overflow)';
 
-  const volumeText = isForexOtcUnavailable
+  const isZeroQuoteOnlyVolume = Boolean(
+    activeReadout &&
+      activeReadout.volume !== null &&
+      Number.isFinite(activeReadout.volume) &&
+      activeReadout.volume <= 0 &&
+      (brokerName.toUpperCase().includes('SWISSQUOTE') || brokerName.toUpperCase().includes('DUKASCOPY')),
+  );
+
+  const volumeText = isForexOtcUnavailable || isZeroQuoteOnlyVolume
     ? ''
     : activeReadout && activeReadout.volume !== null && Number.isFinite(activeReadout.volume)
       ? `${activeReadout.volume.toFixed(2)}${unitSuffix}`
@@ -477,18 +496,18 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
             <div
               style={{
                 fontSize: 11,
-                color: 'var(--text-secondary)',
+                color: 'var(--text-muted)',
                 fontFamily: 'var(--font-ui)',
               }}
               data-testid="ohlc-no-data-label"
             >
-              O — · H — · L — · C — (NO HISTORICAL CANDLES IN SQLITE)
+              O — · H — · L — · C — · Syncing history
             </div>
           )
         )}
       </div>
 
-      {(showLiveStatus || (showVolume && !isForexOtcUnavailable && !isPerBrickVolumeDisabled)) && (
+      {(showLiveStatus || (showVolume && !isForexOtcUnavailable && !isPerBrickVolumeDisabled && !isZeroQuoteOnlyVolume)) && (
         <div className="chart-status-volume-group" data-testid="chart-status-volume-group">
           {showLiveStatus && streamState !== 'DISCONNECTED' && (
             <span
@@ -500,7 +519,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
               {streamState === 'CONNECTED' ? 'LIVE REST' : streamState}
             </span>
           )}
-          {showVolume && !isForexOtcUnavailable && !isPerBrickVolumeDisabled && (
+          {showVolume && !isForexOtcUnavailable && !isPerBrickVolumeDisabled && !isZeroQuoteOnlyVolume && (
             <span
               className="chart-volume-chip"
               data-testid="chart-volume-chip"

@@ -43,9 +43,6 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (id.includes('node_modules')) {
-            if (id.includes('lightweight-charts') || id.includes('fancy-canvas')) {
-              return 'vendor-charts';
-            }
             if (id.includes('lucide-react')) {
               return 'vendor-icons';
             }
@@ -53,6 +50,9 @@ export default defineConfig({
               return 'vendor-react';
             }
             return 'vendor-misc';
+          }
+          if (id.includes('/src/tv-engine/') || id.includes('\\src\\tv-engine\\')) {
+            return 'tv-engine';
           }
           if (id.includes('/src/chart-engine/') || id.includes('\\src\\chart-engine\\')) {
             return 'chart-engine';

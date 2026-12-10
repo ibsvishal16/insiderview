@@ -78,6 +78,14 @@ function generateTotpCode(base32Secret: string, nowMs: number = Date.now()): str
   return String(code).padStart(6, '0');
 }
 
+export interface FyersTotpResult {
+  success: boolean;
+  accessToken?: string;
+  message: string;
+  error?: string;
+  rateLimitedUntilMs?: number;
+}
+
 export interface FyersRestAdapterOptions {
   fyersApiBaseUrl?: string;
   symbolMasterBaseUrl?: string;
@@ -86,6 +94,8 @@ export interface FyersRestAdapterOptions {
   fetchFn?: FeedFetchFn;
   getCredentials?: () => FyersCredentials | null;
   onTokenRefreshed?: (token: string, expiresAtIso: string) => void;
+  getTotpCooldownUntilMs?: () => number;
+  onTotpRateLimit?: (untilMs: number, message: string) => void;
 }
 
 export function normalizeFyersAppId(raw: string): string {
@@ -454,8 +464,15 @@ export class FyersRestAdapter implements MarketFeedAdapter {
   private readonly fetchFn: FeedFetchFn;
   private readonly getCredentials?: () => FyersCredentials | null;
   private readonly onTokenRefreshed?: (token: string, expiresAtIso: string) => void;
+  private readonly getTotpCooldownUntilMs?: () => number;
+  private readonly onTotpRateLimit?: (untilMs: number, message: string) => void;
   private inFlightTokenRefresh: Promise<string | null> | null = null;
+  private inFlightTotpGeneration: Promise<FyersTotpResult> | null = null;
   private lastTokenRefreshAttemptMs = 0;
+  private lastTokenRefreshError: string | null = null;
+  private totpCooldownUntilMs = 0;
+  private lastRateLimitedFyersId: string | null = null;
+  private consecutiveTotpRateLimits = 0;
   private inFlightInstrumentsFetch: Promise<CatalogInstrument[]> | null = null;
 
   private readonly catalogMetaById = new Map<
@@ -489,8 +506,52 @@ export class FyersRestAdapter implements MarketFeedAdapter {
 
   private status: FeedProviderStatus;
 
-  public resetCircuitBreakers(): void {
+  public getTotpCooldownState(fyersId?: string): {
+    blocked: boolean;
+    untilMs: number;
+    remainingSec: number;
+    message: string | null;
+  } {
+    const nowMs = Date.now();
+    const normalizedId = fyersId?.trim().toUpperCase() || null;
+    if (normalizedId && this.lastRateLimitedFyersId && normalizedId !== this.lastRateLimitedFyersId) {
+      return { blocked: false, untilMs: 0, remainingSec: 0, message: null };
+    }
+    const persistedUntilMs = this.getTotpCooldownUntilMs?.() ?? 0;
+    const untilMs = Math.max(
+      this.totpCooldownUntilMs,
+      Number.isFinite(persistedUntilMs) ? persistedUntilMs : 0,
+    );
+    if (untilMs <= nowMs) {
+      return { blocked: false, untilMs: 0, remainingSec: 0, message: null };
+    }
+    const remainingSec = Math.max(1, Math.ceil((untilMs - nowMs) / 1000));
+    const mins = Math.ceil(remainingSec / 60);
+    const resumeIst = new Date(untilMs).toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const message =
+      `FYERS TOTP login is paused (~${mins}m left, until ${resumeIst} IST) due to FYERS "Too many requests" limit. ` +
+      `Repeating TOTP extends FYERS's block — use "Login via FYERS Browser" to connect immediately.`;
+    return { blocked: true, untilMs, remainingSec, message };
+  }
+
+  public clearTotpCooldown(): void {
+    this.totpCooldownUntilMs = 0;
+    this.lastRateLimitedFyersId = null;
+    this.consecutiveTotpRateLimits = 0;
+    this.lastTokenRefreshError = null;
     this.lastTokenRefreshAttemptMs = 0;
+  }
+
+  public resetCircuitBreakers(): void {
+    // Preserve active FYERS TOTP rate-limit cooldown so reconnect/breaker resets
+    // never hammer vagator/v2/send_login_otp_v2 and extend FYERS's lockout window.
+    if (!this.getTotpCooldownState().blocked) {
+      this.lastTokenRefreshAttemptMs = 0;
+    }
   }
 
   public clearRuntimeCaches(): void {
@@ -499,7 +560,9 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     this.lastQuotes.clear();
     this.pollCache.clear();
     this.inFlightCandleRequests.clear();
-    this.lastTokenRefreshAttemptMs = 0;
+    if (!this.getTotpCooldownState().blocked) {
+      this.lastTokenRefreshAttemptMs = 0;
+    }
   }
 
   constructor(options: FyersRestAdapterOptions = {}) {
@@ -509,6 +572,8 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.getCredentials = options.getCredentials;
     this.onTokenRefreshed = options.onTokenRefreshed;
+    this.getTotpCooldownUntilMs = options.getTotpCooldownUntilMs;
+    this.onTotpRateLimit = options.onTotpRateLimit;
 
     const defaults = this.getDefaultInstruments();
     this.hydrateCatalog(defaults);
@@ -710,6 +775,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
   }
 
   private isAuthErrorMessage(msg: string): boolean {
+    if (this.isRateLimitErrorMessage(msg)) return false;
     const lower = msg.toLowerCase();
     return (
       lower.includes('401') ||
@@ -723,16 +789,60 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     );
   }
 
+  private isTotpRateLimitResponse(status: number, message?: string): boolean {
+    if (status === 429) return true;
+    const text = (message ?? '').trim();
+    if (!text) return false;
+    return (
+      this.isRateLimitErrorMessage(text) ||
+      /too many requests|rate limit|try again later|temporarily blocked|throttl/i.test(text)
+    );
+  }
+
+  private recordTotpRateLimit(fyersId: string, rawMessage: string): { untilMs: number; message: string } {
+    this.consecutiveTotpRateLimits += 1;
+    // FYERS vagator/v2 sliding lockout clears after ~15-30m of ZERO attempts.
+    // Pause for 20m on first 429 and 30m on repeat so the lockout can expire cleanly.
+    const cooldownMs = this.consecutiveTotpRateLimits >= 2 ? 30 * 60_000 : 20 * 60_000;
+    const untilMs = Date.now() + cooldownMs;
+    this.totpCooldownUntilMs = Math.max(this.totpCooldownUntilMs, untilMs);
+    this.lastRateLimitedFyersId = fyersId.trim().toUpperCase();
+    const resumeIst = new Date(this.totpCooldownUntilMs).toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const mins = Math.ceil((this.totpCooldownUntilMs - Date.now()) / 60_000);
+    const friendly =
+      `${rawMessage} — Auto-TOTP retries are now paused for ${mins}m (until ${resumeIst} IST) so FYERS clears the block. ` +
+      `Click "Login via FYERS Browser" to connect immediately without waiting.`;
+    this.lastTokenRefreshError = friendly;
+    this.onTotpRateLimit?.(this.totpCooldownUntilMs, friendly);
+    return { untilMs: this.totpCooldownUntilMs, message: friendly };
+  }
+
   /**
-   * Transparently refreshes an expired FYERS v3 daily token via TOTP (deduplicated + 60s cooldown).
+   * Transparently refreshes an expired FYERS v3 daily token via TOTP
+   * (deduplicated + 5-minute error backoff + persistent 20-30m 429 lockout guard).
    */
   private async tryAutoRefreshAuthHeader(): Promise<string | null> {
     if (this.inFlightTokenRefresh) return this.inFlightTokenRefresh;
-    const nowMs = Date.now();
-    if (nowMs - this.lastTokenRefreshAttemptMs < 60_000) return null;
     const creds = this.getCredentials?.();
+    const cooldown = this.getTotpCooldownState(creds?.fyersId);
+    if (cooldown.blocked) {
+      this.lastTokenRefreshError = cooldown.message;
+      return null;
+    }
+    const nowMs = Date.now();
+    // 5-minute cooldown between background TOTP retries prevents spamming FYERS login API
+    if (nowMs - this.lastTokenRefreshAttemptMs < 5 * 60_000) return null;
     const appId = normalizeFyersAppId(creds?.appId ?? '');
-    if (!appId || !creds?.fyersId || !creds?.secretKey || !creds?.pin || !creds?.totpKey) {
+    if (!appId) {
+      return null;
+    }
+    if (!creds?.fyersId || !creds?.secretKey || !creds?.pin || !creds?.totpKey) {
+      this.lastTokenRefreshError =
+        'FYERS daily access token expired. Open Account → FYERS Settings to connect via Browser Login or Direct Token.';
       return null;
     }
     this.lastTokenRefreshAttemptMs = nowMs;
@@ -744,12 +854,15 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         pin: creds.pin!,
         totpKey: creds.totpKey!,
         redirectUri: creds.redirectUri,
+        source: 'auto',
       });
       if (res.success && res.accessToken) {
+        this.lastTokenRefreshError = null;
         const expiresAtIso = computeNextFyersTokenExpiryIso();
         this.onTokenRefreshed?.(res.accessToken, expiresAtIso);
         return `${appId}:${res.accessToken}`;
       }
+      this.lastTokenRefreshError = res.message || 'Automated FYERS TOTP token refresh failed.';
       return null;
     })().finally(() => {
       this.inFlightTokenRefresh = null;
@@ -759,6 +872,10 @@ export class FyersRestAdapter implements MarketFeedAdapter {
 
   public hasActiveAuth(): boolean {
     return this.getAuthHeader() !== null;
+  }
+
+  public getWsAccessToken(): string | null {
+    return this.getAuthHeader();
   }
 
   private async fetchRawDepthEntry(
@@ -891,6 +1008,8 @@ export class FyersRestAdapter implements MarketFeedAdapter {
   /**
    * Automated FYERS API v3 TOTP login in pure Node/TypeScript (zero Python dependency).
    * Generates a fresh v3 `access_token` using App ID + Secret Key + FYERS ID + PIN + TOTP 2FA Key.
+   * Deduplicated in-flight and guarded by a persistent 20-30 minute 429 cooldown so FYERS's
+   * vagator/v2 sliding lockout window is never accidentally extended.
    */
   public async generateAccessTokenWithTotp(params: {
     appId: string;
@@ -899,12 +1018,8 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     pin: string;
     totpKey: string;
     redirectUri?: string;
-  }): Promise<{
-    success: boolean;
-    accessToken?: string;
-    message: string;
-    error?: string;
-  }> {
+    source?: 'auto' | 'manual';
+  }): Promise<FyersTotpResult> {
     const fullAppId = normalizeFyersAppId(params.appId);
     const secretKey = params.secretKey.trim();
     const fyersId = params.fyersId.trim().toUpperCase();
@@ -919,20 +1034,63 @@ export class FyersRestAdapter implements MarketFeedAdapter {
       };
     }
 
+    const cooldown = this.getTotpCooldownState(fyersId);
+    if (cooldown.blocked) {
+      return {
+        success: false,
+        message: cooldown.message!,
+        error: 'TOTP_RATE_LIMITED',
+        rateLimitedUntilMs: cooldown.untilMs,
+      };
+    }
+
+    if (this.inFlightTotpGeneration) {
+      return this.inFlightTotpGeneration;
+    }
+
+    this.inFlightTotpGeneration = this.executeTotpLogin({
+      fullAppId,
+      secretKey,
+      fyersId,
+      pin,
+      totpKey,
+      redirectUri: params.redirectUri,
+    }).finally(() => {
+      this.inFlightTotpGeneration = null;
+    });
+
+    return this.inFlightTotpGeneration;
+  }
+
+  private async executeTotpLogin(params: {
+    fullAppId: string;
+    secretKey: string;
+    fyersId: string;
+    pin: string;
+    totpKey: string;
+    redirectUri?: string;
+  }): Promise<FyersTotpResult> {
+    const { fullAppId, secretKey, fyersId, pin, totpKey } = params;
+
     const postJson = async <T>(
       url: string,
       body: Record<string, unknown>,
       headers: Record<string, string> = {},
-    ): Promise<{ data: T; serverDateMs: number | null; status: number }> => {
+    ): Promise<{ data: T; serverDateMs: number | null; status: number; location: string | null }> => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12_000);
       try {
         const res = await this.fetchFn(url, {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             'Content-Type': 'application/json',
-            Accept: 'application/json',
-            'User-Agent': 'Insiderview-Desktop/1.0',
+            Accept: 'application/json, text/plain, */*',
+            'Accept-Language': 'en-US,en;q=0.9',
+            Origin: 'https://login.fyers.in',
+            Referer: 'https://login.fyers.in/',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
             ...headers,
           },
           body: JSON.stringify(body),
@@ -941,6 +1099,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         const dateHeader = res.headers?.get?.('date');
         const parsedDate = dateHeader ? Date.parse(dateHeader) : Number.NaN;
         const serverDateMs = Number.isFinite(parsedDate) ? parsedDate : null;
+        const location = res.headers?.get?.('location') ?? null;
         const text = await res.text();
         let parsed: T = {} as T;
         try {
@@ -948,7 +1107,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         } catch {
           parsed = { message: text.slice(0, 200) } as unknown as T;
         }
-        return { data: parsed, serverDateMs, status: res.status };
+        return { data: parsed, serverDateMs, status: res.status, location };
       } finally {
         clearTimeout(timer);
       }
@@ -964,9 +1123,19 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         },
       );
       if (!step1.data?.request_key) {
+        const rawMsg = `FYERS Step 1 (FYERS ID) failed: ${step1.data?.message || `HTTP ${step1.status}`}`;
+        if (this.isTotpRateLimitResponse(step1.status, step1.data?.message)) {
+          const recorded = this.recordTotpRateLimit(fyersId, rawMsg);
+          return {
+            success: false,
+            message: recorded.message,
+            error: 'TOTP_RATE_LIMITED',
+            rateLimitedUntilMs: recorded.untilMs,
+          };
+        }
         return {
           success: false,
-          message: `FYERS Step 1 (FYERS ID) failed: ${step1.data?.message || `HTTP ${step1.status}`}`,
+          message: rawMsg,
           error: step1.data?.message || 'STEP1_FAILED',
         };
       }
@@ -985,9 +1154,19 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         },
       );
       if (!step2.data?.request_key) {
+        const rawMsg = `FYERS Step 2 (TOTP) failed: ${step2.data?.message || 'Invalid TOTP 2FA Key'}`;
+        if (this.isTotpRateLimitResponse(step2.status, step2.data?.message)) {
+          const recorded = this.recordTotpRateLimit(fyersId, rawMsg);
+          return {
+            success: false,
+            message: recorded.message,
+            error: 'TOTP_RATE_LIMITED',
+            rateLimitedUntilMs: recorded.untilMs,
+          };
+        }
         return {
           success: false,
-          message: `FYERS Step 2 (TOTP) failed: ${step2.data?.message || 'Invalid TOTP 2FA Key'}`,
+          message: rawMsg,
           error: step2.data?.message || 'STEP2_TOTP_FAILED',
         };
       }
@@ -1004,9 +1183,19 @@ export class FyersRestAdapter implements MarketFeedAdapter {
       });
       const tradeAccessToken = step3.data?.data?.access_token;
       if (!tradeAccessToken) {
+        const rawMsg = `FYERS Step 3 (PIN) failed: ${step3.data?.message || 'Invalid 4-digit PIN'}`;
+        if (this.isTotpRateLimitResponse(step3.status, step3.data?.message)) {
+          const recorded = this.recordTotpRateLimit(fyersId, rawMsg);
+          return {
+            success: false,
+            message: recorded.message,
+            error: 'TOTP_RATE_LIMITED',
+            rateLimitedUntilMs: recorded.untilMs,
+          };
+        }
         return {
           success: false,
-          message: `FYERS Step 3 (PIN) failed: ${step3.data?.message || 'Invalid 4-digit PIN'}`,
+          message: rawMsg,
           error: step3.data?.message || 'STEP3_PIN_FAILED',
         };
       }
@@ -1032,7 +1221,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
       let authCode = '';
       let lastTokenErr = '';
       for (const redirectUri of candidateRedirects) {
-        const step4 = await postJson<{ s?: string; Url?: string; message?: string }>(
+        const step4 = await postJson<{ s?: string; Url?: string; url?: string; message?: string }>(
           `${this.fyersApiBaseUrl}/api/v3/token`,
           {
             fyers_id: fyersId,
@@ -1048,9 +1237,10 @@ export class FyersRestAdapter implements MarketFeedAdapter {
           },
           { Authorization: `Bearer ${tradeAccessToken}` },
         );
-        if (step4.data?.Url) {
+        const redirectTarget = step4.data?.Url || step4.data?.url || step4.location || '';
+        if (redirectTarget) {
           try {
-            const parsedUrl = new URL(step4.data.Url);
+            const parsedUrl = new URL(redirectTarget);
             const code = parsedUrl.searchParams.get('auth_code');
             if (code) {
               authCode = code;
@@ -1061,6 +1251,15 @@ export class FyersRestAdapter implements MarketFeedAdapter {
           }
         }
         lastTokenErr = step4.data?.message || `HTTP ${step4.status}`;
+        if (this.isTotpRateLimitResponse(step4.status, step4.data?.message)) {
+          const recorded = this.recordTotpRateLimit(fyersId, `FYERS Step 4 (App Auth Code) failed: ${lastTokenErr}`);
+          return {
+            success: false,
+            message: recorded.message,
+            error: 'TOTP_RATE_LIMITED',
+            rateLimitedUntilMs: recorded.untilMs,
+          };
+        }
       }
 
       if (!authCode) {
@@ -1086,13 +1285,24 @@ export class FyersRestAdapter implements MarketFeedAdapter {
       );
       const finalToken = step5.data?.access_token;
       if (!finalToken) {
+        const rawMsg = `FYERS Step 5 (Secret Key) failed: ${step5.data?.message || 'Invalid App Secret Key'}`;
+        if (this.isTotpRateLimitResponse(step5.status, step5.data?.message)) {
+          const recorded = this.recordTotpRateLimit(fyersId, rawMsg);
+          return {
+            success: false,
+            message: recorded.message,
+            error: 'TOTP_RATE_LIMITED',
+            rateLimitedUntilMs: recorded.untilMs,
+          };
+        }
         return {
           success: false,
-          message: `FYERS Step 5 (Secret Key) failed: ${step5.data?.message || 'Invalid App Secret Key'}`,
+          message: rawMsg,
           error: step5.data?.message || 'STEP5_VALIDATE_FAILED',
         };
       }
 
+      this.clearTotpCooldown();
       return {
         success: true,
         accessToken: finalToken,
@@ -1937,6 +2147,13 @@ export class FyersRestAdapter implements MarketFeedAdapter {
               // Fall through to error/fallback
             }
           }
+          if (this.lastTokenRefreshError) {
+            const detailedMsg = `${this.lastTokenRefreshError} (${errMsg})`;
+            this.status.requestsFailed += 1;
+            this.status.status = 'DEGRADED';
+            this.status.lastError = detailedMsg;
+            throw new Error(detailedMsg);
+          }
         }
         this.status.requestsFailed += 1;
         this.status.status = 'DEGRADED';
@@ -1946,7 +2163,12 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     }
 
     // Strict FYERS v3 API mode (Yahoo Finance fallback permanently removed)
-    const msg = `Connect your FYERS App ID & Access Token in Account → FYERS Settings to stream ${target.symbol} (${target.productType}).`;
+    const cooldownState = this.getTotpCooldownState();
+    const hasConfiguredApp = Boolean(normalizeFyersAppId(this.getCredentials?.()?.appId ?? ''));
+    const msg =
+      cooldownState.message ||
+      (hasConfiguredApp ? this.lastTokenRefreshError : null) ||
+      `Connect your FYERS App ID & Access Token in Account → FYERS Settings to stream ${target.symbol} (${target.productType}).`;
     this.status.requestsFailed += 1;
     this.status.status = 'DEGRADED';
     this.status.lastError = msg;

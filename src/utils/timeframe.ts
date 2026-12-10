@@ -452,19 +452,36 @@ export function isCandleSeriesContinuous(
     const prevDow = prevDt.getUTCDay();
     const currDow = currDt.getUTCDay();
 
-    // Weekend close: Fri >=17:00 UTC -> Sun/Mon <= 56h
-    if (prevDow === 5 && prevDt.getUTCHours() >= 17 && (currDow === 0 || currDow === 1) && diffMs <= 56 * 3_600_000) {
+    // Daily & weekly Forex/CFD bars open at 00:00 UTC and naturally skip Saturdays/Sundays & exchange holidays
+    if (parsedTf?.unit === 'D' && diffMs <= (parsedTf.count + 5) * 86_400_000) {
       continue;
     }
-    // Daily maintenance break around 21:00-23:10 UTC
+    if (parsedTf?.unit === 'W' && diffMs <= (parsedTf.count * 7 + 7) * 86_400_000) {
+      continue;
+    }
+
+    // Weekend close: Fri >=16:00 UTC (or Fri 4h bar at 16:00/20:00) -> Sun/Mon <= 60h (covers DST & early holiday closes)
+    if (
+      prevDow === 5 &&
+      (prevDt.getUTCHours() >= 16 || stepMs >= 14_400_000) &&
+      (currDow === 0 || currDow === 1) &&
+      diffMs <= 60 * 3_600_000
+    ) {
+      continue;
+    }
+    // Daily maintenance break around 20:00-23:59 UTC (Metals/Oil 1h CME halt, FX rollover, or US holiday early close)
     const prevHr = prevDt.getUTCHours();
     const currHr = currDt.getUTCHours();
     if (hasDailyBreak) {
-      if ((prevHr === 20 || prevHr === 21 || prevHr === 22) && (currHr === 22 || currHr === 23 || currHr === 0)) {
+      if ((prevHr >= 17 && prevHr <= 22) && (currHr === 22 || currHr === 23 || currHr === 0)) {
         if (diffMs <= Math.max(stepMs * 2, 130 * 60_000)) continue;
       }
+      // US holiday early close / full holiday halt for Metals & Oil (e.g. Thanksgiving, Christmas, Good Friday)
+      if (prevHr >= 16 && (currHr === 22 || currHr === 23 || currHr === 0) && diffMs <= 30 * 3_600_000) {
+        continue;
+      }
     } else if (stepMs < 3_600_000 && prevHr >= 21 && (currHr === 21 || currHr === 22 || currHr === 23)) {
-      if (diffMs <= Math.max(stepMs * 2, 25 * 60_000)) continue;
+      if (diffMs <= Math.max(stepMs * 3, 25 * 60_000)) continue;
     }
 
     return false;

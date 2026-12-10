@@ -29,6 +29,9 @@ import {
   VOLUME_BUBBLES_MIN_LOOKBACK_DAYS as MIN_LOOKBACK_DAYS,
   computeVolumeBubbles,
   declutterAndPositionBubbles,
+  formatBubblePrice,
+  formatBubbleTimestamp,
+  formatCompactNotional,
   isForexInstrument,
   normalizeAndDeduplicateBubbleTrades,
   type BubbleCandidate,
@@ -36,6 +39,7 @@ import {
   type PositionedBubble,
   type StoredBubbleTrade,
 } from '../../chart-engine/volume-bubbles';
+import { playBigTradeChime } from '../../utils/bigTradesAudio';
 import { SvgBubbleLayer } from './bubble-layout';
 
 export interface VolumeBubblesOverlayHandle {
@@ -82,12 +86,27 @@ export const VolumeBubblesOverlay = React.memo(
 
     const showLargeOrderBubbles = useAppStore((s) => Boolean(s.chartSettings.showLargeOrderBubbles));
     const bigTradesMinQty = useAppStore((s) => s.chartSettings.bigTradesMinQty ?? 0);
+    const bigTradesMaxQty = useAppStore((s) => s.chartSettings.bigTradesMaxQty ?? 0);
     const bigTradesMinNotional = useAppStore((s) => s.chartSettings.bigTradesMinNotional ?? 0);
     const bigTradesLookbackDays = useAppStore((s) => s.chartSettings.bigTradesLookbackDays ?? MIN_LOOKBACK_DAYS);
     const bigTradesAggregationMs = useAppStore((s) => s.chartSettings.bigTradesAggregationMs ?? 0);
+    const bigTradesSideFilter = useAppStore((s) => s.chartSettings.bigTradesSideFilter ?? 'ALL');
+    const bigTradesShape = useAppStore((s) => s.chartSettings.bigTradesShape ?? 'circle');
+    const bigTradesSizeMode = useAppStore((s) => s.chartSettings.bigTradesSizeMode ?? 'proportional');
+    const bigTradesLabelMode = useAppStore((s) => s.chartSettings.bigTradesLabelMode ?? 'qty');
+    const bigTradesMinRadius = useAppStore((s) => s.chartSettings.bigTradesMinRadius ?? 10);
+    const bigTradesMaxRadius = useAppStore((s) => s.chartSettings.bigTradesMaxRadius ?? 20);
+    const bigTradesWhaleHighlight = useAppStore((s) => s.chartSettings.bigTradesWhaleHighlight !== false);
+    const bigTradesBuyColor = useAppStore((s) => s.chartSettings.bigTradesBuyColor ?? '#22C55E');
+    const bigTradesSellColor = useAppStore((s) => s.chartSettings.bigTradesSellColor ?? '#EF4444');
+    const bigTradesAudioAlert = useAppStore((s) => Boolean(s.chartSettings.bigTradesAudioAlert));
     const bigTradesOpacity = useAppStore((s) => s.chartSettings.bigTradesOpacity ?? 1);
+    const appTheme = useAppStore((s) => s.appTheme);
     const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
     const isReplayActive = useAppStore((s) => s.isReplayActive);
+    const [hoveredBubble, setHoveredBubble] = useState<PositionedBubble | null>(null);
+    const alertedLiveKeysRef = useRef<Set<string>>(new Set());
+    const hasSeededLiveAlertsRef = useRef<boolean>(false);
     const replayCutoffMs = useMemo(
       () => computeReplayCutoffTimestampMs(candles, isReplayActive),
       [candles, isReplayActive],
@@ -130,6 +149,7 @@ export const VolumeBubblesOverlay = React.memo(
     );
 
     const minQty = Math.max(0, Number(bigTradesMinQty));
+    const maxQty = Math.max(0, Number(bigTradesMaxQty));
     const minNotional = Math.max(0, Number(bigTradesMinNotional));
     const lookbackDays = Math.max(MIN_LOOKBACK_DAYS, Number(bigTradesLookbackDays));
     const aggMs = Math.max(0, Number(bigTradesAggregationMs));
@@ -146,6 +166,9 @@ export const VolumeBubblesOverlay = React.memo(
     useEffect(() => {
       activeTargetRef.current = targetInstrumentId;
       seenKeysRef.current.clear();
+      alertedLiveKeysRef.current.clear();
+      hasSeededLiveAlertsRef.current = false;
+      setHoveredBubble(null);
       setLiveTrades([]);
       setPersistedLargeOrders([]);
       setBase1mCandles([]);
@@ -600,7 +623,11 @@ export const VolumeBubblesOverlay = React.memo(
         base1mFpMap,
         chartFpMap: footprintCandlesMapRef.current,
         minQty,
+        maxQty,
         minNotional,
+        sideFilter: bigTradesSideFilter,
+        labelMode: bigTradesLabelMode,
+        whaleHighlight: bigTradesWhaleHighlight,
         lookbackDays,
         aggregationMs: aggMs,
         replayCutoffMs,
@@ -619,13 +646,45 @@ export const VolumeBubblesOverlay = React.memo(
       footprintCandlesMapRef,
       chartFpMapSize,
       minQty,
+      maxQty,
       minNotional,
+      bigTradesSideFilter,
+      bigTradesLabelMode,
+      bigTradesWhaleHighlight,
       lookbackDays,
       aggMs,
       replayCutoffMs,
       isInrMarket,
       currencySymbol,
     ]);
+
+    // Audio chime on newly arriving live Big Trade / Whale prints (never on initial historical seed)
+    useEffect(() => {
+      if (!enabled || !bigTradesAudioAlert || isReplayActive) return;
+      const liveCandidates = bubbleCandidates.filter((c) => c.isLivePrint);
+      if (!hasSeededLiveAlertsRef.current) {
+        hasSeededLiveAlertsRef.current = true;
+        for (const c of liveCandidates) {
+          alertedLiveKeysRef.current.add(c.key);
+        }
+        return;
+      }
+      let newestFresh: BubbleCandidate | null = null;
+      for (const c of liveCandidates) {
+        if (!alertedLiveKeysRef.current.has(c.key)) {
+          alertedLiveKeysRef.current.add(c.key);
+          if (!newestFresh || (c.notional ?? c.qty * c.price) > (newestFresh.notional ?? newestFresh.qty * newestFresh.price)) {
+            newestFresh = c;
+          }
+        }
+      }
+      if (alertedLiveKeysRef.current.size > 1000) {
+        alertedLiveKeysRef.current = new Set(liveCandidates.map((c) => c.key));
+      }
+      if (newestFresh) {
+        playBigTradeChime(newestFresh.side, Boolean(newestFresh.isWhale));
+      }
+    }, [enabled, bigTradesAudioAlert, isReplayActive, bubbleCandidates]);
 
     // STAGE 2: Ultra-fast projection-only memo (< 0.2ms on 60/120Hz pan/zoom!)
     const displayBubbles = useMemo<PositionedBubble[]>(() => {
@@ -637,19 +696,131 @@ export const VolumeBubblesOverlay = React.memo(
         controller: controllerRef.current,
         plotBounds,
         minQty,
+        sizeMode: bigTradesSizeMode,
+        minRadius: bigTradesMinRadius,
+        maxRadius: bigTradesMaxRadius,
       });
-    }, [enabled, bubbleCandidates, candles, controllerRef, plotBounds, minQty, svgTick, paintTick]);
+    }, [
+      enabled,
+      bubbleCandidates,
+      candles,
+      controllerRef,
+      plotBounds,
+      minQty,
+      bigTradesSizeMode,
+      bigTradesMinRadius,
+      bigTradesMaxRadius,
+      svgTick,
+      paintTick,
+    ]);
+
+    const sourceTag = (src: PositionedBubble['source']): string => {
+      if (src === 'WHALE_ALERT') return 'WHALE PRINT';
+      if (src === 'LIVE_TRADE') return 'LIVE TAPE';
+      if (src === 'FOOTPRINT_CLUSTER') return 'FOOTPRINT PEAK';
+      return 'VOLUME SPIKE';
+    };
+
+    const isLight = appTheme === 'light';
+    const hudLeft = hoveredBubble
+      ? Math.max(
+          (plotBounds.left ?? 0) + 8,
+          Math.min(
+            (plotBounds.left ?? 0) + (plotBounds.width || 600) - 210,
+            (plotBounds.left ?? 0) + hoveredBubble.x + hoveredBubble.radius + 10,
+          ),
+        )
+      : 0;
+    const hudTop = hoveredBubble
+      ? Math.max(
+          (plotBounds.top ?? 0) + 8,
+          Math.min(
+            (plotBounds.top ?? 0) + (plotBounds.height || 400) - 110,
+            (plotBounds.top ?? 0) + hoveredBubble.y - 44,
+          ),
+        )
+      : 0;
 
     return (
-      <SvgBubbleLayer
-        testId="volume-bubbles-overlay"
-        scopeId={scopeId}
-        enabled={enabled}
-        plotBounds={plotBounds}
-        bubbles={displayBubbles}
-        opacity={bigTradesOpacity}
-        getItemTestId={getBubbleItemTestId}
-      />
+      <>
+        <SvgBubbleLayer
+          testId="volume-bubbles-overlay"
+          scopeId={scopeId}
+          enabled={enabled}
+          plotBounds={plotBounds}
+          bubbles={displayBubbles}
+          opacity={bigTradesOpacity}
+          shape={bigTradesShape}
+          whaleHighlight={bigTradesWhaleHighlight}
+          buyColor={bigTradesBuyColor}
+          sellColor={bigTradesSellColor}
+          getItemTestId={getBubbleItemTestId}
+          onHoverBubble={setHoveredBubble}
+        />
+        {enabled && hoveredBubble && (
+          <div
+            data-testid="bigtrade-hover-hud"
+            style={{
+              position: 'absolute',
+              left: hudLeft,
+              top: hudTop,
+              zIndex: 42,
+              pointerEvents: 'none',
+              minWidth: 192,
+              padding: '7px 10px',
+              borderRadius: 8,
+              background: isLight ? 'rgba(255,255,255,0.96)' : 'rgba(13, 18, 29, 0.94)',
+              border: `1px solid ${hoveredBubble.isWhale ? 'rgba(251, 191, 36, 0.6)' : hoveredBubble.side === 'BUY' ? 'rgba(34, 197, 94, 0.45)' : 'rgba(239, 68, 68, 0.45)'}`,
+              boxShadow: '0 8px 24px rgba(0,0,0,0.35)',
+              backdropFilter: 'blur(8px)',
+              color: isLight ? '#0f172a' : '#e2e8f0',
+              fontSize: 11,
+              fontFamily: 'var(--font-ui)',
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+              <span
+                style={{
+                  fontWeight: 700,
+                  fontSize: 10.5,
+                  color: hoveredBubble.side === 'BUY' ? '#22C55E' : '#F23645',
+                }}
+              >
+                {hoveredBubble.side === 'BUY' ? '▲ BIG BUY' : '▼ BIG SELL'}
+                {hoveredBubble.isWhale ? ' · WHALE' : ''}
+              </span>
+              <span
+                style={{
+                  fontSize: 9,
+                  fontWeight: 600,
+                  padding: '1px 5px',
+                  borderRadius: 4,
+                  background: isLight ? 'rgba(15,23,42,0.06)' : 'rgba(148,163,184,0.14)',
+                  color: isLight ? '#475569' : '#94a3b8',
+                }}
+              >
+                {sourceTag(hoveredBubble.source)}
+              </span>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', rowGap: 2, columnGap: 10, fontSize: 10.5 }}>
+              <span style={{ opacity: 0.65 }}>Price</span>
+              <span style={{ textAlign: 'right', fontWeight: 600 }}>{formatBubblePrice(hoveredBubble.price, instrument?.pricePrecision ?? 4)}</span>
+              <span style={{ opacity: 0.65 }}>Size</span>
+              <span style={{ textAlign: 'right', fontWeight: 600 }}>
+                {hoveredBubble.qty >= 100 ? hoveredBubble.qty.toLocaleString('en-US', { maximumFractionDigits: 2 }) : hoveredBubble.qty.toFixed(3)}
+                {hoveredBubble.fillCount > 1 ? ` (${hoveredBubble.fillCount} fills)` : ''}
+              </span>
+              <span style={{ opacity: 0.65 }}>Notional</span>
+              <span style={{ textAlign: 'right', fontWeight: 700, color: hoveredBubble.isWhale ? '#FBBF24' : undefined }}>
+                {formatCompactNotional(hoveredBubble.notional, currencySymbol) || '—'}
+              </span>
+              <span style={{ opacity: 0.65 }}>Time</span>
+              <span style={{ textAlign: 'right', opacity: 0.85 }}>{formatBubbleTimestamp(hoveredBubble.timestampMs, true)}</span>
+            </div>
+          </div>
+        )}
+      </>
     );
   }),
 );

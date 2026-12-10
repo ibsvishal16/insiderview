@@ -74,7 +74,13 @@ export type ChartType =
   | 'range-bars'
   | 'volume-bars'
   | 'delta-bars'
+  | 'tick-bars'
+  | 'reversal-bars'
+  | 'point-and-figure'
+  | 'kagi'
   | 'footprint';
+
+export type RangeBarVariant = 'grid' | 'range-us' | 'range-x' | 'range-z' | 'range-xv';
 
 export interface Instrument {
   id: string;
@@ -309,9 +315,41 @@ export type FootprintTickGroupingMode =
   | 500
   | 1000;
 
-export type FootprintStyleMode = 'volume' | 'bid-ask' | 'delta';
+export type FootprintStyleMode =
+  | 'volume'
+  | 'bid-ask'
+  | 'delta'
+  | 'bid-ask-profile'
+  | 'volume-delta'
+  | 'trades';
+
+export type FootprintClusterAlignment = 'left' | 'center' | 'right';
 
 export type FootprintBlockSizeMode = 'auto' | 'manual' | 'atr';
+
+export type FootprintScalingMode = 'per-bar' | 'visible-viewport';
+
+export type ClusterSearchMetric =
+  | 'volume'
+  | 'delta-abs'
+  | 'delta-pos'
+  | 'delta-neg'
+  | 'bid'
+  | 'ask'
+  | 'trades'
+  | 'imbalance';
+
+export type ClusterSearchLocation = 'any' | 'body' | 'upper-wick' | 'lower-wick' | 'high-low';
+
+export type ClusterSearchBarDirection = 'any' | 'bullish' | 'bearish';
+
+export interface ClusterSearchMatch {
+  candleOpenMs: number;
+  priceLevel: number;
+  metricValue: number;
+  metric: ClusterSearchMetric;
+  side: 'BUY' | 'SELL' | 'NEUTRAL';
+}
 
 export interface StackedImbalanceZone {
   candleOpenMs: number;
@@ -355,6 +393,7 @@ export interface FootprintAuctionSignal {
 
 export interface FootprintDisplaySettings {
   styleMode?: FootprintStyleMode;
+  clusterAlignment?: FootprintClusterAlignment;
   blockSizeMode?: FootprintBlockSizeMode;
   manualBlockSize?: number;
   atrMultiplier?: number;
@@ -391,6 +430,7 @@ export interface FootprintDisplaySettings {
   cellOpacity: number;
   showUnclassifiedBadge: boolean;
   showCellColor?: boolean;
+  showVolumeHistogram?: boolean;
   showValueArea?: boolean;
   showClusterBorder?: boolean;
   buyCellColor?: string;
@@ -404,7 +444,22 @@ export interface FootprintDisplaySettings {
   showBarBuySellPct?: boolean;
   showBarTradeCount?: boolean;
   showBarDeltaPct?: boolean;
+  showBarCotHighLow?: boolean;
   barStatsFontSize?: number;
+  barStatsPlacement?: 'table' | 'candle';
+  // ATAS 100% Pro Cluster Features
+  scalingMode?: FootprintScalingMode;
+  minClusterVolumeFilter?: number;
+  whaleClusterThreshold?: number;
+  whaleClusterColor?: string;
+  clusterSearchEnabled?: boolean;
+  clusterSearchMetric?: ClusterSearchMetric;
+  clusterSearchMin?: number;
+  clusterSearchMax?: number;
+  clusterSearchLocation?: ClusterSearchLocation;
+  clusterSearchBarDirection?: ClusterSearchBarDirection;
+  clusterSearchColor?: string;
+  showClusterHoverInspector?: boolean;
 }
 
 export type VolumeProfileRowsLayout = 'number_of_rows' | 'ticks_per_row';
@@ -898,10 +953,29 @@ export type ChartTimezoneId =
   | 'UTC'
   | 'EXCHANGE'
   | 'LOCAL'
-  | 'Asia/Kolkata'
+  | 'America/Los_Angeles'
+  | 'America/Phoenix'
+  | 'America/Chicago'
   | 'America/New_York'
+  | 'America/Toronto'
+  | 'America/Sao_Paulo'
   | 'Europe/London'
-  | 'Asia/Tokyo';
+  | 'Europe/Paris'
+  | 'Europe/Berlin'
+  | 'Europe/Zurich'
+  | 'Europe/Athens'
+  | 'Europe/Istanbul'
+  | 'Europe/Moscow'
+  | 'Asia/Dubai'
+  | 'Asia/Kolkata'
+  | 'Asia/Bangkok'
+  | 'Asia/Singapore'
+  | 'Asia/Hong_Kong'
+  | 'Asia/Shanghai'
+  | 'Asia/Seoul'
+  | 'Asia/Tokyo'
+  | 'Australia/Sydney'
+  | 'Pacific/Auckland';
 export type ChartPrecisionSetting =
   | 'default'
   | '0'
@@ -912,6 +986,11 @@ export type ChartPrecisionSetting =
   | '5'
   | '6'
   | '8';
+
+export type BigTradeShape = 'circle' | 'square' | 'diamond' | 'triangle';
+export type BigTradeSizeMode = 'proportional' | 'fixed';
+export type BigTradeLabelMode = 'qty' | 'notional' | 'both' | 'none';
+export type BigTradeSideFilter = 'ALL' | 'BUY' | 'SELL';
 
 export interface ChartSettings {
   // Core Appearance / Legacy Compatibility
@@ -946,10 +1025,23 @@ export interface ChartSettings {
   renkoLockedAtrBoxes?: Record<string, number>;
   renkoLockedAnchors?: Record<string, RenkoLockedAnchor>;
   rangeBarMode?: 'auto' | 'fixed';
+  rangeBarVariant?: RangeBarVariant;
   rangeBarSize?: number;
+  rangeBarMinVolume?: number;
+  rangeBarReversalMultiplier?: number;
   rangeBarWickless?: boolean;
   volumeBarSize?: number;
   deltaBarSize?: number;
+  tickBarSize?: number;
+  reversalBarMinMove?: number;
+  reversalBarReversalSize?: number;
+  pnfBoxMethod?: 'ATR' | 'FIXED';
+  pnfBoxSize?: number;
+  pnfReversalBoxes?: number;
+  pnfSource?: 'HL' | 'CLOSE';
+  kagiReversalMode?: 'ATR' | 'FIXED' | 'PERCENT';
+  kagiReversalAmount?: number;
+  orderflowBarFootprintOverlay?: boolean;
 
   // Per-Chart-Style Parameters (Line, Area, Baseline, Bar)
   lineColor?: string;
@@ -1014,9 +1106,19 @@ export interface ChartSettings {
   showGexLevels?: boolean;
   showLargeOrderBubbles?: boolean;
   bigTradesMinQty?: number;
+  bigTradesMaxQty?: number;
   bigTradesMinNotional?: number;
   bigTradesLookbackDays?: number;
   bigTradesAggregationMs?: number;
+  bigTradesSideFilter?: BigTradeSideFilter;
+  bigTradesShape?: BigTradeShape;
+  bigTradesSizeMode?: BigTradeSizeMode;
+  bigTradesLabelMode?: BigTradeLabelMode;
+  bigTradesMinRadius?: number;
+  bigTradesMaxRadius?: number;
+  bigTradesWhaleHighlight?: boolean;
+  bigTradesBuyColor?: string;
+  bigTradesSellColor?: string;
   bigTradesAudioAlert?: boolean;
   bigTradesOpacity?: number;
   showMonthVertical: boolean;
@@ -1855,6 +1957,8 @@ export interface FyersConnectionTestResult {
   success: boolean;
   message: string;
   authenticated?: boolean;
+  pendingAuthCode?: boolean;
+  authUrl?: string;
   tokenExpiresAt?: string;
   error?: string;
 }
@@ -2353,10 +2457,73 @@ export interface CorporateEventsResponse {
   cached?: boolean;
 }
 
+export interface SystemHealthTelemetry {
+  watchdog: {
+    startedAtMs: number;
+    uptimeSec: number;
+    eventLoopLagP50Ms: number;
+    eventLoopLagP95Ms: number;
+    eventLoopLagP99Ms: number;
+    eventLoopLagMaxMs: number;
+    mainRssMb: number;
+    mainHeapUsedMb: number;
+    rendererRssMb: number;
+    memoryPressureState: 'NORMAL' | 'ELEVATED' | 'CRITICAL';
+    memoryMitigationsTriggered: number;
+    lastMitigationAtMs: number | null;
+    workerState: 'DISABLED' | 'ONLINE' | 'RESTARTING' | 'FALLBACK_INLINE';
+    workerRestarts: number;
+    workerTasksCompleted: number;
+    unresponsiveCount: number;
+    isRendererUnresponsive: boolean;
+    lastCheckedAtMs: number;
+  } | null;
+  storage: {
+    duckdb?: {
+      candleRows: number;
+      timeSalesRows: number;
+      largeOrderRows: number;
+      footprintClusterRows?: number;
+      parquetFilesCount: number;
+      parquetTotalBytes: number;
+    };
+    durability?: {
+      sqliteIntegrityOk: boolean;
+      sqliteRestoredFromBackup: boolean;
+      sqliteLastBackupAtMs: number | null;
+      sqliteBackupCount: number;
+      tickJournalEnabled: boolean;
+      tickJournalBytes: number;
+      tickJournalAppendedCount: number;
+      tickJournalReplayedCount: number;
+      tickJournalChecksumVerifiedCount?: number;
+      tickJournalCorruptLinesSkipped?: number;
+      diskQuotaGb?: number;
+    };
+  } | null;
+  liveBatcher?: {
+    totalEventsEmitted: number;
+    totalBatchesEmitted?: number;
+    avgEventsPerBatch?: number;
+    binaryOrderBookPacking?: boolean;
+    totalCoalescedDrops: number;
+  } | null;
+  timestampMs: number;
+}
+
 export interface InsiderviewBridge {
   system: {
     getStatus: () => Promise<BackendStatus>;
     getDiagnostics: () => Promise<Record<string, unknown>>;
+    getHealthTelemetry?: () => Promise<SystemHealthTelemetry>;
+    compactAndArchive?: (options?: { pruneOlderThanDays?: number }) => Promise<{
+      exportedFiles: number;
+      prunedRows: number;
+      evictedQuotaFiles?: number;
+      totalBytesAfter: number;
+    }>;
+    clearFootprintClusters?: (instrumentId?: string) => Promise<{ deletedRows: number }>;
+    forceReconnectFeeds?: () => Promise<{ polledCount: number }>;
     getV2Endpoints?: () => Promise<{
       enabled: boolean;
       apiBaseUrl: string | null;
@@ -2386,6 +2553,10 @@ export interface InsiderviewBridge {
     getConfig: () => Promise<FyersConfigView>;
     saveConfig: (payload: Partial<FyersConfigPayload>) => Promise<FyersConfigView>;
     testConnection: (payload?: Partial<FyersConfigPayload>) => Promise<FyersConnectionTestResult>;
+    browserLogin?: (payload?: Partial<FyersConfigPayload>) => Promise<FyersConnectionTestResult>;
+    completeAuthCode?: (
+      payload?: Partial<FyersConfigPayload> & { authCodeOrUrl?: string },
+    ) => Promise<FyersConnectionTestResult>;
     disconnect: () => Promise<FyersConfigView>;
     searchOptions?: (params?: {
       search?: string;
@@ -2783,6 +2954,27 @@ export interface InsiderviewBridge {
   };
   storage?: {
     getTelemetry: () => Promise<Record<string, unknown> | null>;
+    getInventory?: (params?: { limit?: number }) => Promise<StorageInventoryReport | null>;
+    setQuota?: (params: { quotaGb: number }) => Promise<{
+      quotaGb: number;
+      quotaBytes: number;
+      enforcement: {
+        enforced: boolean;
+        quotaBytes: number;
+        evictedFiles: number;
+        bytesFreed: number;
+        totalBytesBefore: number;
+        totalBytesAfter: number;
+      };
+    }>;
+    purgeSymbol?: (params: { instrumentId: string }) => Promise<InstrumentPurgeResult>;
+    backupWorkspace?: () => Promise<WorkspaceBackupResult>;
+    compactAndArchive?: (options?: { pruneOlderThanDays?: number }) => Promise<{
+      exportedFiles: number;
+      prunedRows: number;
+      evictedQuotaFiles?: number;
+      totalBytesAfter: number;
+    }>;
     getLargeOrders: (filter?: {
       instrumentId?: string;
       limit?: number;
@@ -2800,6 +2992,92 @@ export interface InsiderviewBridge {
       largeOrderThreshold?: number;
     }) => Promise<{ ingested: number }>;
   };
+  forexSync?: {
+    getStatus: () => Promise<ForexBootstrapSyncStatus | null>;
+    pause: () => Promise<ForexBootstrapSyncStatus | null>;
+    resume: () => Promise<ForexBootstrapSyncStatus | null>;
+    prioritize: (symbol: string) => Promise<ForexBootstrapSyncStatus | null>;
+  };
+}
+
+export interface SymbolStorageInventoryItem {
+  instrumentId: string;
+  symbol: string;
+  provider: string;
+  candleRows: number;
+  candleTimeframes: string[];
+  earliestCandleMs: number | null;
+  latestCandleMs: number | null;
+  tickRows: number;
+  earliestTickMs: number | null;
+  latestTickMs: number | null;
+  footprintClusterRows: number;
+  parquetFilesCount: number;
+  parquetBytes: number;
+  estimatedTotalBytes: number;
+}
+
+export interface InstrumentPurgeResult {
+  instrumentId: string;
+  deletedCandleRows: number;
+  deletedTickRows: number;
+  deletedLargeOrderRows: number;
+  deletedFootprintRows: number;
+  deletedParquetFiles: number;
+  bytesFreed: number;
+}
+
+export interface WorkspaceBackupResult {
+  success: boolean;
+  backupPath: string | null;
+  sizeBytes: number;
+  backupCount: number;
+  createdAtMs: number;
+  error?: string;
+}
+
+export interface StorageInventoryReport {
+  summary: {
+    totalBytes: number;
+    sqliteBytes: number;
+    duckdbBytes: number;
+    parquetBytes: number;
+    parquetFilesCount: number;
+    updatedAtMs: number;
+  };
+  quotaGb: number;
+  quotaBytes: number;
+  usagePercent: number;
+  durability: {
+    sqliteIntegrityOk: boolean;
+    sqliteRestoredFromBackup: boolean;
+    sqliteLastBackupAtMs: number | null;
+    sqliteBackupCount: number;
+    tickJournalEnabled: boolean;
+    tickJournalBytes: number;
+    tickJournalAppendedCount: number;
+    tickJournalReplayedCount: number;
+    tickJournalChecksumVerifiedCount?: number;
+    tickJournalCorruptLinesSkipped?: number;
+    diskQuotaGb?: number;
+  };
+  symbols: SymbolStorageInventoryItem[];
+}
+
+export interface ForexBootstrapSyncStatus {
+  enabled: boolean;
+  running: boolean;
+  paused: boolean;
+  stage: 'idle' | 'daily_2y' | 'hourly_2y' | 'bidask_30d' | 'delta_catchup' | 'completed' | 'paused';
+  currentSymbol: string | null;
+  percentComplete: number;
+  totalSymbols: number;
+  dailyCompletedSymbols: number;
+  hourlyCompletedSymbols: number;
+  bidAskCompletedSymbols: number;
+  totalBarsDownloaded: number;
+  lastError: string | null;
+  updatedAtMs: number;
 }
 
 export interface AppUpdateCandidate {

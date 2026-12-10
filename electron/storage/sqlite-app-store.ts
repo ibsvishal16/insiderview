@@ -25,14 +25,141 @@ import type {
 
 export const APP_STATE_SCHEMA_VERSION = '1';
 
+export interface SqliteIntegrityStatus {
+  integrityOk: boolean;
+  restoredFromBackup: boolean;
+  lastBackupAtMs: number | null;
+  backupCount: number;
+}
+
 export class SqliteAppStore {
   public readonly dbPath: string;
   private db: DatabaseSync | null = null;
   private readonly stmtCache = new Map<string, StatementSync>();
   private journalMode = 'wal';
+  private integrityOk = true;
+  private restoredFromBackup = false;
+  private quarantinedFreshEmpty = false;
+  private lastBackupAtMs: number | null = null;
+  private backupCount = 0;
+  private backupSeq = 0;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
+  }
+
+  private getBackupDir(): string {
+    return path.join(path.dirname(this.dbPath), 'backups');
+  }
+
+  private runQuickCheck(db: DatabaseSync): boolean {
+    try {
+      const rows = db.prepare('PRAGMA quick_check;').all() as Array<{ quick_check?: string }>;
+      return rows.length === 1 && String(rows[0]?.quick_check ?? '').toLowerCase() === 'ok';
+    } catch {
+      return false;
+    }
+  }
+
+  private listBackupsDescending(): string[] {
+    if (this.dbPath === ':memory:') return [];
+    const dir = this.getBackupDir();
+    if (!fs.existsSync(dir)) return [];
+    try {
+      return fs
+        .readdirSync(dir)
+        .filter((f) => f.startsWith('app_state.') && f.endsWith('.sqlite3.bak'))
+        .sort()
+        .reverse()
+        .map((f) => path.join(dir, f));
+    } catch {
+      return [];
+    }
+  }
+
+  private isLikelyCorruptionError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /quick_check failed|SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database|malformed/i.test(
+      msg,
+    );
+  }
+
+  private quarantineCorruptDbFiles(): boolean {
+    if (this.dbPath === ':memory:') return false;
+    const stamp = `${Date.now()}.${process.pid}`;
+    for (const suffix of ['', '-wal', '-shm']) {
+      const src = `${this.dbPath}${suffix}`;
+      if (!fs.existsSync(src)) continue;
+      let cleared = false;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          fs.renameSync(src, `${src}.corrupt.${stamp}`);
+          cleared = true;
+          break;
+        } catch {
+          try {
+            if (fs.existsSync(src)) fs.unlinkSync(src);
+            cleared = true;
+            break;
+          } catch {
+            // Retry briefly if Windows AV/handle is releasing
+          }
+        }
+      }
+      if (!cleared && fs.existsSync(src)) {
+        // Refuse to copy a clean backup on top of a locked/remaining corrupt -wal/-shm file
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private tryRestoreLatestVerifiedBackup(): boolean {
+    const candidates = this.listBackupsDescending();
+    for (const candidate of candidates) {
+      let probe: DatabaseSync | null = null;
+      try {
+        probe = new DatabaseSync(candidate, { readOnly: true });
+        const ok = this.runQuickCheck(probe);
+        probe.close();
+        probe = null;
+        if (ok) {
+          fs.copyFileSync(candidate, this.dbPath);
+          return true;
+        }
+      } catch {
+        try {
+          probe?.close();
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    return false;
+  }
+
+  private openAndConfigure(dbPath: string): DatabaseSync {
+    const db = new DatabaseSync(dbPath);
+    try {
+      const jmRow = db.prepare('PRAGMA journal_mode = WAL;').get() as { journal_mode?: string } | undefined;
+      this.journalMode = String(jmRow?.journal_mode ?? 'wal').toLowerCase();
+      db.exec(`
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -16000;
+        PRAGMA busy_timeout = 5000;
+      `);
+      return db;
+    } catch (err) {
+      // Close handle immediately so Windows releases the file lock before quarantine/rename runs!
+      try {
+        db.close();
+      } catch {
+        // Ignore close error
+      }
+      throw err;
+    }
   }
 
   public open(): void {
@@ -40,21 +167,117 @@ export class SqliteAppStore {
     if (this.dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     }
-    const db = new DatabaseSync(this.dbPath);
 
-    // High-throughput, crash-safe desktop SQLite WAL configuration
-    const jmRow = db.prepare('PRAGMA journal_mode = WAL;').get() as { journal_mode?: string } | undefined;
-    this.journalMode = String(jmRow?.journal_mode ?? 'wal').toLowerCase();
-    db.exec(`
-      PRAGMA synchronous = NORMAL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -16000;
-      PRAGMA busy_timeout = 5000;
-    `);
+    let db: DatabaseSync | null = null;
+    try {
+      db = this.openAndConfigure(this.dbPath);
+      const ok = this.runQuickCheck(db);
+      if (!ok) {
+        throw new Error('SQLite PRAGMA quick_check failed');
+      }
+      this.integrityOk = true;
+    } catch (err) {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors on corrupt handle
+      }
+      db = null;
+
+      if (this.dbPath === ':memory:' || !this.isLikelyCorruptionError(err)) {
+        // Rethrow transient locks (SQLITE_BUSY / EACCES / SQLITE_FULL) instead of quarantining a healthy DB!
+        throw err;
+      }
+
+      // Quarantine corrupted DB + sidecars and auto-restore from newest verified rolling backup (if present)
+      const cleared = this.quarantineCorruptDbFiles();
+      const restored = cleared ? this.tryRestoreLatestVerifiedBackup() : false;
+      this.restoredFromBackup = restored;
+      this.quarantinedFreshEmpty = cleared && !restored;
+      db = this.openAndConfigure(this.dbPath);
+      this.integrityOk = this.runQuickCheck(db);
+    }
 
     this.initSchema(db);
     this.db = db;
+    this.backupCount = this.listBackupsDescending().length;
+  }
+
+  /**
+   * Create an atomic, WAL-safe hot backup via `VACUUM INTO`, verify it with `PRAGMA quick_check`,
+   * and prune old backups beyond `maxBackups`.
+   */
+  public createVerifiedBackup(maxBackups = 3): string | null {
+    if (!this.db || this.dbPath === ':memory:') return null;
+    const cap = Math.max(1, Math.floor(maxBackups));
+    const dir = this.getBackupDir();
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      this.backupSeq += 1;
+      const seqStr = String(this.backupSeq).padStart(4, '0');
+      const targetPath = path.join(dir, `app_state.${ts}.${process.pid}.${seqStr}.sqlite3.bak`);
+      const sqlPath = targetPath.replace(/\\/g, '/').replace(/'/g, "''");
+      this.db.exec(`VACUUM INTO '${sqlPath}';`);
+
+      // Independently verify the generated backup is structurally healthy
+      let verifyDb: DatabaseSync | null = null;
+      try {
+        verifyDb = new DatabaseSync(targetPath, { readOnly: true });
+        const ok = this.runQuickCheck(verifyDb);
+        verifyDb.close();
+        verifyDb = null;
+        if (!ok) {
+          try {
+            fs.unlinkSync(targetPath);
+          } catch {
+            // Ignore
+          }
+          return null;
+        }
+      } catch {
+        try {
+          verifyDb?.close();
+        } catch {
+          // Ignore
+        }
+        try {
+          if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+        } catch {
+          // Ignore
+        }
+        return null;
+      }
+
+      // Prune older backups beyond retention cap
+      const allBackups = this.listBackupsDescending();
+      for (let i = cap; i < allBackups.length; i += 1) {
+        try {
+          fs.unlinkSync(allBackups[i]);
+        } catch {
+          // Best-effort prune
+        }
+      }
+
+      this.lastBackupAtMs = Date.now();
+      this.backupCount = this.listBackupsDescending().length;
+      return targetPath;
+    } catch {
+      return null;
+    }
+  }
+
+  public shouldAllowBootBackup(): boolean {
+    return this.integrityOk && !this.quarantinedFreshEmpty;
+  }
+
+  public getIntegrityStatus(): SqliteIntegrityStatus {
+    return {
+      integrityOk: this.integrityOk,
+      restoredFromBackup: this.restoredFromBackup,
+      lastBackupAtMs: this.lastBackupAtMs,
+      backupCount: this.backupCount,
+    };
   }
 
   private initSchema(db: DatabaseSync): void {

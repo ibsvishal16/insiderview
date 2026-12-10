@@ -3,6 +3,13 @@ import { backendClient } from '../services/backend-client';
 import { getCategoryTabsForExchange } from '../utils/instrument-discovery';
 import { alertAudioManager } from '../utils/alert-audio';
 import {
+  VALID_CHART_TIMEZONES,
+  resolveExchangeIanaTimezone,
+  toChartTimezoneId,
+  toV2TimezoneSelection,
+} from '../utils/timezones';
+import { v2Bridge } from '../services/v2-bridge';
+import {
   findBestTickerSnapshot,
   isCandleMatchingChart,
   resolveActiveInstrument,
@@ -331,6 +338,7 @@ interface UiSessionSnapshot {
   optionChainProvider?: string;
   oneClickRequireConfirmation?: boolean;
   v2TimezoneSelection?: TimezoneDisplaySelection;
+  chartTimezone?: ChartSettings['timezone'];
   savedLogicalRanges?: Record<string, { from: number; to: number }>;
   chartVisibleLogicalRange?: { from: number; to: number } | null;
 }
@@ -403,6 +411,7 @@ export function persistUiSessionSnapshot(state: AppState): void {
       optionChainProvider: state.optionChainProvider,
       oneClickRequireConfirmation: state.oneClickRequireConfirmation,
       v2TimezoneSelection: state.v2TimezoneSelection,
+      chartTimezone: state.chartSettings.timezone,
       savedLogicalRanges: state.savedLogicalRanges,
       chartVisibleLogicalRange: state.chartVisibleLogicalRange,
     };
@@ -1247,9 +1256,14 @@ const ALLOWED_CHART_TYPES_SET = new Set<ChartType>([
   'hollow-candles',
   'heikin-ashi',
   'renko',
+  'line-break',
   'range-bars',
   'volume-bars',
   'delta-bars',
+  'tick-bars',
+  'reversal-bars',
+  'point-and-figure',
+  'kagi',
   'footprint',
 ]);
 
@@ -2536,7 +2550,10 @@ interface AppState {
   ) => void;
   recordLiveCandleUpdate: (candle: CanonicalCandle) => void;
   setTickerSnapshot: (key: string, snapshot: InstrumentTickerSnapshot) => void;
-  setBatchTickerSnapshots: (batch: Record<string, InstrumentTickerSnapshot>) => void;
+  setBatchTickerSnapshots: (
+    batch: Record<string, InstrumentTickerSnapshot>,
+    options?: { skipAlertEvaluation?: boolean },
+  ) => void;
   setWorkspaceLayout: (partial: Partial<WorkspaceLayoutSettings>) => void;
   setWatchlistWidth: (width: number) => void;
   toggleWatchlistCollapsed: () => void;
@@ -3081,6 +3098,12 @@ export const useAppStore = create<AppState>((set) => {
   chartPriceCoordinateSnapshot: null,
   chartSettings: {
     ...DEFAULT_CHART_SETTINGS,
+    timezone:
+      (initialUiSnapshot?.chartTimezone &&
+      VALID_CHART_TIMEZONES.has(initialUiSnapshot.chartTimezone)
+        ? initialUiSnapshot.chartTimezone
+        : toChartTimezoneId(initialUiSnapshot?.v2TimezoneSelection)) ??
+      DEFAULT_CHART_SETTINGS.timezone,
     tradingShowBuySellButtons: initialTradingShowBuySellButtons,
   },
   isMarketProfileActive: initialUiSnapshot?.isMarketProfileActive ?? false,
@@ -3155,7 +3178,11 @@ export const useAppStore = create<AppState>((set) => {
   tickerSnapshots: {},
   v2FeedStatus: null,
   v2RightPanel: null,
-  v2TimezoneSelection: initialUiSnapshot?.v2TimezoneSelection ?? { mode: 'UTC', label: 'UTC' },
+  v2TimezoneSelection:
+    initialUiSnapshot?.chartTimezone &&
+    VALID_CHART_TIMEZONES.has(initialUiSnapshot.chartTimezone)
+      ? toV2TimezoneSelection(initialUiSnapshot.chartTimezone)
+      : initialUiSnapshot?.v2TimezoneSelection ?? { mode: 'UTC', label: 'UTC' },
   oneClickRequireConfirmation: initialUiSnapshot?.oneClickRequireConfirmation ?? false,
   workspaceLayout: {
     ...initialWorkspaceLayout,
@@ -3241,7 +3268,20 @@ export const useAppStore = create<AppState>((set) => {
 
   setV2FeedStatus: (v2FeedStatus) => set({ v2FeedStatus }),
   setV2RightPanel: (v2RightPanel) => set({ v2RightPanel }),
-  setV2TimezoneSelection: (v2TimezoneSelection) => set({ v2TimezoneSelection }),
+  setV2TimezoneSelection: (v2TimezoneSelection) =>
+    set((prev) => {
+      const mappedTz = toChartTimezoneId(v2TimezoneSelection);
+      if (mappedTz && mappedTz !== prev.chartSettings.timezone) {
+        return {
+          v2TimezoneSelection,
+          chartSettings: {
+            ...prev.chartSettings,
+            timezone: mappedTz,
+          },
+        };
+      }
+      return { v2TimezoneSelection };
+    }),
   setOneClickRequireConfirmation: (oneClickRequireConfirmation) => set({ oneClickRequireConfirmation }),
   applyV2PaperOrder: (order) =>
     set((prev) => {
@@ -3398,12 +3438,23 @@ export const useAppStore = create<AppState>((set) => {
       const shouldRegisterInstrument = !prev.instruments.some(
         (i) => i.id === instId || i.symbol === symb,
       );
+      const exchangeTzSync =
+        prev.chartSettings.timezone === 'EXCHANGE'
+          ? {
+              v2TimezoneSelection: toV2TimezoneSelection(
+                'EXCHANGE',
+                new Date(),
+                resolveExchangeIanaTimezone(instrument),
+              ),
+            }
+          : {};
       return {
         instruments: shouldRegisterInstrument ? [...prev.instruments, instrument] : prev.instruments,
         selectedInstrumentId: instId,
         selectedSymbol: symb,
         selectedExchange: mappedExchange !== 'ALL' ? mappedExchange : prev.selectedExchange,
         chartTabs: updatedTabs,
+        ...exchangeTzSync,
         candles: instrumentChanged ? [] : prev.candles,
         candleLoadError: null,
         crosshairData: null,
@@ -3444,10 +3495,21 @@ export const useAppStore = create<AppState>((set) => {
           : t,
       );
       persistChartTabs(updatedTabs, prev.activeTabId);
+      const exchangeTzSync =
+        prev.chartSettings.timezone === 'EXCHANGE'
+          ? {
+              v2TimezoneSelection: toV2TimezoneSelection(
+                'EXCHANGE',
+                new Date(),
+                resolveExchangeIanaTimezone(matched ?? { id: nextInstId }),
+              ),
+            }
+          : {};
       return {
         selectedInstrumentId: nextInstId,
         selectedSymbol: nextSymb,
         chartTabs: updatedTabs,
+        ...exchangeTzSync,
         candleLoadError: null,
         crosshairData: null,
         latestLiveCandle: null,
@@ -5852,6 +5914,23 @@ export const useAppStore = create<AppState>((set) => {
           prev.currentUser?.id ?? null,
         );
       }
+      const tzChanged = nextSettings.timezone !== prev.chartSettings.timezone;
+      if (tzChanged) {
+        const activeInst = resolveActiveInstrument(
+          prev.instruments,
+          prev.selectedInstrumentId,
+          prev.selectedSymbol,
+        );
+        const exchangeIana = resolveExchangeIanaTimezone(activeInst);
+        const nextV2Tz = toV2TimezoneSelection(nextSettings.timezone, new Date(), exchangeIana);
+        v2Bridge.client?.workspaceStore.setActiveTimezone(
+          nextSettings.timezone === 'UTC' ? 'UTC' : nextV2Tz.label || nextSettings.timezone,
+        );
+        return {
+          chartSettings: nextSettings,
+          v2TimezoneSelection: nextV2Tz,
+        };
+      }
       return {
         chartSettings: nextSettings,
       };
@@ -5863,8 +5942,24 @@ export const useAppStore = create<AppState>((set) => {
         DEFAULT_CHART_SETTINGS.tradingShowBuySellButtons,
         prev.currentUser?.id ?? null,
       );
+      const activeInst = resolveActiveInstrument(
+        prev.instruments,
+        prev.selectedInstrumentId,
+        prev.selectedSymbol,
+      );
+      const nextV2Tz = toV2TimezoneSelection(
+        DEFAULT_CHART_SETTINGS.timezone,
+        new Date(),
+        resolveExchangeIanaTimezone(activeInst),
+      );
+      v2Bridge.client?.workspaceStore.setActiveTimezone(
+        DEFAULT_CHART_SETTINGS.timezone === 'UTC'
+          ? 'UTC'
+          : nextV2Tz.label || DEFAULT_CHART_SETTINGS.timezone,
+      );
       return {
         chartSettings: { ...DEFAULT_CHART_SETTINGS },
+        v2TimezoneSelection: nextV2Tz,
       };
     }),
   updateMarketProfileSettings: (partial) =>
@@ -6252,39 +6347,93 @@ export const useAppStore = create<AppState>((set) => {
       useAppStore.getState().evaluatePaperOrdersAndPositions(snapshot.lastPrice, snapshot.updatedAtMs || Date.now(), key);
     }
   },
-  setBatchTickerSnapshots: (batch) => {
+  setBatchTickerSnapshots: (batch, options) => {
     const entries = Object.entries(batch);
     if (entries.length === 0) return;
-    const prevSnaps = useAppStore.getState().tickerSnapshots;
-    let changed = false;
-    for (let i = 0; i < entries.length; i++) {
-      const [key, nextSnap] = entries[i];
-      const oldSnap = prevSnaps[key];
-      if (
-        !oldSnap ||
-        oldSnap.lastPrice !== nextSnap.lastPrice ||
-        oldSnap.changeAbs !== nextSnap.changeAbs ||
-        oldSnap.changePercent !== nextSnap.changePercent ||
-        oldSnap.volume !== nextSnap.volume ||
-        oldSnap.isPartial !== nextSnap.isPartial
-      ) {
-        changed = true;
-        break;
+    const stateBefore = useAppStore.getState();
+    const prevSnaps = stateBefore.tickerSnapshots;
+    const activeIdBefore = stateBefore.selectedInstrumentId;
+    let changed = Boolean(activeIdBefore && !prevSnaps[activeIdBefore]);
+    if (!changed) {
+      for (let i = 0; i < entries.length; i++) {
+        const [key, nextSnap] = entries[i];
+        const oldSnap = prevSnaps[key];
+        if (
+          !oldSnap ||
+          oldSnap.lastPrice !== nextSnap.lastPrice ||
+          oldSnap.bidPrice !== nextSnap.bidPrice ||
+          oldSnap.askPrice !== nextSnap.askPrice ||
+          oldSnap.changeAbs !== nextSnap.changeAbs ||
+          oldSnap.changePercent !== nextSnap.changePercent ||
+          oldSnap.volume !== nextSnap.volume ||
+          oldSnap.isPartial !== nextSnap.isPartial
+        ) {
+          changed = true;
+          break;
+        }
       }
     }
     if (changed) {
-      set((prev) => ({
-        tickerSnapshots: {
+      set((prev) => {
+        const nextSnapshots: Record<string, InstrumentTickerSnapshot> = {
           ...prev.tickerSnapshots,
           ...batch,
-        },
-      }));
+        };
+        const activeInstId = prev.selectedInstrumentId;
+        if (activeInstId && !batch[activeInstId]) {
+          for (let i = 0; i < entries.length; i++) {
+            const [key, snapshot] = entries[i];
+            if (
+              key !== activeInstId &&
+              isCandleMatchingChart(
+                {
+                  instrumentId: key,
+                  symbol: key,
+                  timeframe: prev.activeTimeframe,
+                  openTimeMs: snapshot.updatedAtMs || Date.now(),
+                  open: snapshot.lastPrice,
+                  high: snapshot.lastPrice,
+                  low: snapshot.lastPrice,
+                  close: snapshot.lastPrice,
+                  volume: snapshot.volume,
+                  isComplete: !snapshot.isPartial,
+                  source: 'TICKER_SNAPSHOT',
+                  ingestedAt: new Date(snapshot.updatedAtMs || Date.now()).toISOString(),
+                },
+                activeInstId,
+                prev.selectedSymbol,
+                activeInstId,
+              )
+            ) {
+              nextSnapshots[activeInstId] = {
+                ...snapshot,
+                instrumentId: activeInstId,
+              };
+              break;
+            }
+          }
+        }
+        return {
+          tickerSnapshots: nextSnapshots,
+        };
+      });
     }
+    if (options?.skipAlertEvaluation) return;
     const state = useAppStore.getState();
-    if (state.alerts.some((a) => a.status === 'ACTIVE')) {
+    const activeAlerts = state.alerts.filter((a) => a.status === 'ACTIVE');
+    if (activeAlerts.length > 0) {
       for (let i = 0; i < entries.length; i++) {
         const [key, snap] = entries[i];
-        if (snap.lastPrice > 0) {
+        if (snap.lastPrice <= 0) continue;
+        const normKey = key.trim().toUpperCase();
+        if (
+          activeAlerts.some(
+            (a) =>
+              a.instrumentId.toUpperCase() === normKey ||
+              a.symbol.toUpperCase() === normKey ||
+              (!normKey.startsWith('OPTION:') && normKey.endsWith(`:${a.symbol.toUpperCase()}`)),
+          )
+        ) {
           useAppStore.getState().evaluatePriceAlerts(key, snap.lastPrice);
         }
       }
@@ -7184,6 +7333,21 @@ export const useAppStore = create<AppState>((set) => {
         updatedInstruments = [...prev.instruments, optInst];
       }
 
+      const targetInst =
+        updatedInstruments.find((i) => i.id === targetTab.instrumentId) ??
+        updatedInstruments.find((i) => i.symbol === targetTab.symbol) ??
+        { id: targetTab.instrumentId };
+      const exchangeTzSync =
+        prev.chartSettings.timezone === 'EXCHANGE'
+          ? {
+              v2TimezoneSelection: toV2TimezoneSelection(
+                'EXCHANGE',
+                new Date(),
+                resolveExchangeIanaTimezone(targetInst),
+              ),
+            }
+          : {};
+
       return {
         instruments: updatedInstruments,
         activeTabId: tabId,
@@ -7191,6 +7355,7 @@ export const useAppStore = create<AppState>((set) => {
         selectedInstrumentId: targetTab.instrumentId,
         selectedSymbol: targetTab.symbol,
         selectedExchange: targetExchange !== 'ALL' ? targetExchange : prev.selectedExchange,
+        ...exchangeTzSync,
         activeTimeframe: targetTab.timeframe,
         activeChartType: targetTab.chartType,
         candleLoadError: null,
@@ -7336,10 +7501,15 @@ export const useAppStore = create<AppState>((set) => {
       let toastToTrigger: PriceAlertItem | null = null;
 
       const nextAlerts = prev.alerts.map((alert) => {
+        const alertInstUpper = alert.instrumentId.toUpperCase();
+        const alertSymUpper = alert.symbol.toUpperCase();
+        const isIncomingOption = normInst.startsWith('OPTION:');
+        const isAlertOption = alertInstUpper.startsWith('OPTION:');
         const matchesSymbol =
-          alert.instrumentId.toUpperCase() === normInst ||
-          alert.symbol.toUpperCase() === normInst ||
-          normInst.includes(alert.symbol.toUpperCase());
+          alertInstUpper === normInst ||
+          alertSymUpper === normInst ||
+          (isIncomingOption === isAlertOption &&
+            (normInst.endsWith(`:${alertSymUpper}`) || normInst.includes(alertSymUpper)));
 
         if (!matchesSymbol || alert.status !== 'ACTIVE') {
           return alert;

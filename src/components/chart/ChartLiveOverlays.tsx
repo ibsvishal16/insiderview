@@ -171,7 +171,7 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     const isUp = activeLatestCandle.close >= activeLatestCandle.open;
     const badgeBg = isUp ? bullishColor : bearishColor;
     const topPx = Math.min(
-      Math.max(4, plotBounds.top + boundsH - 18),
+      Math.max(4, plotBounds.top + boundsH - 21),
       Math.max(4, Math.round(plotBounds.top + priceY + 9)),
     );
 
@@ -183,23 +183,21 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
         style={{
           position: 'absolute',
           top: `${topPx}px`,
-          ...(isLeftOnly
-            ? { left: '2px', width: `${leftScaleW - 4}px` }
-            : { right: '2px', width: `${rightScaleW - 4}px` }),
+          ...(isLeftOnly ? { left: '2px' } : { right: '2px' }),
           backgroundColor: badgeBg,
           color: '#FFFFFF',
           zIndex: 9,
           pointerEvents: 'none',
           fontFamily: 'var(--font-ui)',
           fontVariantNumeric: 'tabular-nums',
-          fontSize: '10px',
-          fontWeight: 600,
-          lineHeight: '16px',
-          minHeight: '16px',
+          fontSize: '12px',
+          fontWeight: 700,
+          lineHeight: '19px',
+          minHeight: '19px',
           minWidth: `${(isLeftOnly ? leftScaleW : rightScaleW) - 4}px`,
           width: 'max-content',
           whiteSpace: 'nowrap',
-          padding: '0 4px',
+          padding: '0 5px',
           borderRadius: '0 0 3px 3px',
           borderTop: '1px solid rgba(255, 255, 255, 0.24)',
           textAlign: 'center',

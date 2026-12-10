@@ -28,6 +28,7 @@ import {
   TickMarkType,
   createChart,
   createSeriesMarkers,
+  type ChartRenderHook,
   type ISeriesMarkersPluginApi,
   type SeriesMarker,
   type HistogramData,
@@ -38,7 +39,7 @@ import {
   type SeriesType,
   type Time,
   type UTCTimestamp,
-} from 'lightweight-charts';
+} from '../tv-engine';
 
 /**
  * Open Interest Levels data payload for native chart rendering (BUG-CHART-OI-001).
@@ -77,7 +78,13 @@ import {
   hexToRgba,
   sanitizeChartSettings,
 } from './chart-settings';
-import { buildChartSeriesForType, usesLogicalOrderflowTimeMap } from './chart-type-switcher';
+import {
+  buildChartSeriesForType,
+  isNonTimeOrderflowBarType,
+  supportsOrderflowFootprintOverlay,
+  usesLogicalOrderflowTimeMap,
+} from './chart-type-switcher';
+import type { DerivedOrderflowBar } from './orderflow-bars';
 import {
   SUPPORTED_PRICE_SCALE_MODES,
   createSharedPriceCoordinateMapper,
@@ -89,6 +96,7 @@ import {
   addTimeframeBarOffsetSec,
   computeTimeframeBarOffset,
 } from '../utils/timeframe';
+import { resolveEffectiveIanaTimezone } from '../utils/timezones';
 import {
   computeOhlcLegendFromCandle,
   extractValidSortedCandles,
@@ -140,7 +148,7 @@ export const TRADINGVIEW_MIDNIGHT_THEME = Object.freeze({
 });
 
 export const DEFAULT_VISIBLE_BARS = 220;
-export const DEFAULT_RIGHT_OFFSET_BARS = 12;
+export const DEFAULT_RIGHT_OFFSET_BARS = 38;
 
 const WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
@@ -199,16 +207,8 @@ function fromLwcPriceScaleMode(
   return fallback.logScale ? 'logarithmic' : fallback.priceScaleMode;
 }
 
-function resolveIanaTimezone(tz: ChartTimezoneId | undefined): string {
-  if (!tz || tz === 'UTC' || tz === 'EXCHANGE') return 'UTC';
-  if (tz === 'LOCAL') {
-    try {
-      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-    } catch {
-      return 'UTC';
-    }
-  }
-  return tz;
+function resolveIanaTimezone(tz: ChartTimezoneId | undefined, exchangeTimezone?: string): string {
+  return resolveEffectiveIanaTimezone(tz, exchangeTimezone);
 }
 
 const ZONED_DATE_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>();
@@ -235,8 +235,9 @@ function getOrCreateZonedDateFormatter(zone: string): Intl.DateTimeFormat {
 function getZonedDateParts(
   timeMs: number,
   tz: ChartTimezoneId | undefined,
+  exchangeTimezone?: string,
 ): { year: number; month: number; day: number; weekday: number; hh: string; mm: string; ss: string } {
-  const zone = resolveIanaTimezone(tz);
+  const zone = resolveIanaTimezone(tz, exchangeTimezone);
   const d = new Date(timeMs);
   if (zone === 'UTC') {
     return {
@@ -283,6 +284,7 @@ export function formatBottomAxisTick(
   renkoTimeMap?: ReadonlyMap<number, number>,
   options?: {
     timezone?: ChartTimezoneId;
+    exchangeTimezone?: string;
     showDateLabels?: boolean;
     showTimeLabels?: boolean;
   },
@@ -299,7 +301,7 @@ export function formatBottomAxisTick(
 
   const showDate = options?.showDateLabels ?? true;
   const showTime = options?.showTimeLabels ?? true;
-  const parts = getZonedDateParts(timeMs, options?.timezone);
+  const parts = getZonedDateParts(timeMs, options?.timezone, options?.exchangeTimezone);
 
   switch (tickMarkType) {
     case TickMarkType.Year:
@@ -322,6 +324,7 @@ export function formatCrosshairAxisTime(
   renkoTimeMap?: ReadonlyMap<number, number>,
   timezone?: ChartTimezoneId,
   includeYear = false,
+  exchangeTimezone?: string,
 ): string {
   const timeMs = resolveAxisTimeMs(time, renkoTimeMap);
   if (timeMs === null || !Number.isFinite(timeMs)) {
@@ -331,7 +334,7 @@ export function formatCrosshairAxisTime(
   if (Number.isNaN(d.getTime())) {
     return String(time);
   }
-  const parts = getZonedDateParts(timeMs, timezone);
+  const parts = getZonedDateParts(timeMs, timezone, exchangeTimezone);
   const weekday = WEEKDAYS_SHORT[parts.weekday];
   const month = MONTHS_SHORT[parts.month];
   if (includeYear) {
@@ -488,6 +491,7 @@ export class CandlestickChartController {
   private activePythonOverlays: Array<{ scriptId: string; scriptName: string; plots: PythonScriptPlotSeries[] }> = [];
   private activePythonMarkers: PythonScriptMarker[] = [];
   private instrumentProvider: string | undefined;
+  private exchangeTimezone = 'UTC';
   private currentSettings: ChartSettings = { ...DEFAULT_CHART_SETTINGS };
   private isPrimarySeriesVisible = true;
   private pricePrecision = 2;
@@ -512,6 +516,9 @@ export class CandlestickChartController {
   private legendMapBySec = new Map<number, CrosshairLegendData>();
   private renkoTimeMap = new Map<number, number>();
   private derivedIndicatorCandles: CanonicalCandle[] | undefined = undefined;
+  private lastDerivedOrderflowBars: DerivedOrderflowBar[] = [];
+  private lastOrderflowThreshold: number | null = null;
+  private lastOrderflowSecondaryThreshold: number | null = null;
   private lastAutoBaselinePrice: number | null = null;
   private lastEffectiveRenkoBoxSize: number | null = null;
   private lastInsufficientAtrHistory = false;
@@ -531,6 +538,9 @@ export class CandlestickChartController {
     low: number;
     close: number;
     color?: string;
+    borderColor?: string;
+    wickColor?: string;
+    volume?: number;
   }> = [];
   private lastCrosshairState: {
     timeSec: number;
@@ -561,6 +571,7 @@ export class CandlestickChartController {
   private priceAxisDragPlotHeight = 0;
   private panCandidate = false;
   private panTargetPane = 0;
+  private panStartX = 0;
   private panStartY = 0;
   private panStartPriceRange: { minPrice: number; maxPrice: number; inverted: boolean } | null = null;
   private panPlotHeight = 0;
@@ -652,6 +663,7 @@ export class CandlestickChartController {
             usesLogicalOrderflowTimeMap(this.activeChartType) ? this.renkoTimeMap : undefined,
             this.currentSettings.timezone,
             this.isHigherTimeframeCrosshair(),
+            this.exchangeTimezone,
           ),
       },
       grid: {
@@ -742,6 +754,7 @@ export class CandlestickChartController {
             usesLogicalOrderflowTimeMap(this.activeChartType) ? this.renkoTimeMap : undefined,
             {
               timezone: this.currentSettings.timezone,
+              exchangeTimezone: this.exchangeTimezone,
               showDateLabels: this.currentSettings.showDateLabels,
               showTimeLabels: this.currentSettings.showTimeLabels,
             },
@@ -989,6 +1002,7 @@ export class CandlestickChartController {
       renkoMap,
       this.currentSettings.timezone,
       this.isHigherTimeframeCrosshair(),
+      this.exchangeTimezone,
     );
     const coordX =
       param.point && Number.isFinite(param.point.x)
@@ -1029,7 +1043,10 @@ export class CandlestickChartController {
     this.renderCurrentSeries(isLogicalTimeTransition);
     // When leaving Footprint (wide 56px+ cluster spacing) back to normal candlestick/line/HA,
     // restore crisp TradingView candle width (~8.5px spacing) so candles don't appear oversized.
-    if (prevType === 'footprint' && chartType !== 'footprint' && this.getBarSpacing() > 14) {
+    const targetHasFootprintClusters =
+      chartType === 'footprint' ||
+      (supportsOrderflowFootprintOverlay(chartType) && Boolean(this.currentSettings.orderflowBarFootprintOverlay));
+    if (prevType === 'footprint' && !targetHasFootprintClusters && this.getBarSpacing() > 14) {
       this.zoomToBarSpacing(5.5);
       if (this.chart && this.currentSettings.autoScale) {
         this.chart.priceScale('right').applyOptions({ autoScale: true });
@@ -1180,9 +1197,13 @@ export class CandlestickChartController {
       alreadyValidated: true,
     });
 
+    const prevRenkoTimeMap = this.renkoTimeMap;
     this.legendMapBySec = pipeline.legendsByTimeSec;
     this.renkoTimeMap = pipeline.renkoTimeMap;
     this.derivedIndicatorCandles = pipeline.derivedIndicatorCandles;
+    this.lastDerivedOrderflowBars = pipeline.derivedOrderflowBars ?? [];
+    this.lastOrderflowThreshold = pipeline.effectiveOrderflowThreshold ?? null;
+    this.lastOrderflowSecondaryThreshold = pipeline.effectiveOrderflowSecondaryThreshold ?? null;
     this.lastEffectiveRenkoBoxSize = pipeline.effectiveRenkoBoxSize;
     this.lastInsufficientAtrHistory = pipeline.insufficientAtrHistory;
     this.lastRenderedRenkoBricks =
@@ -1199,13 +1220,16 @@ export class CandlestickChartController {
         : [];
     this.lastRenderedDerivedBars =
       usesLogicalOrderflowTimeMap(this.activeChartType) || this.activeChartType === 'heikin-ashi'
-        ? pipeline.candleData.map((b) => ({
+        ? pipeline.candleData.map((b, idx) => ({
             timeSec: Number(b.time),
             open: b.open,
             high: b.high,
             low: b.low,
             close: b.close,
             color: b.color,
+            borderColor: b.borderColor,
+            wickColor: b.wickColor,
+            volume: pipeline.volumeData[idx]?.value,
           }))
         : [];
 
@@ -1580,7 +1604,28 @@ export class CandlestickChartController {
       prevRange &&
       prevAnchorTime !== undefined
     ) {
-      const nextAnchorIdx = this.resolveTimeIndex(prevAnchorTime);
+      let nextAnchorIdx = this.resolveTimeIndex(prevAnchorTime);
+      if (usesLogicalOrderflowTimeMap(this.activeChartType)) {
+        const prevSourceMs = prevRenkoTimeMap.get(prevAnchorTime);
+        if (typeof prevSourceMs === 'number' && Number.isFinite(prevSourceMs)) {
+          // Locate the first brick in the updated Renko/derived series at or after the previous real source time
+          let lo = 0;
+          let hi = this.renderedTimeSecs.length - 1;
+          let found = this.renderedTimeSecs.length - 1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const tSec = this.renderedTimeSecs[mid];
+            const srcMs = this.renkoTimeMap.get(tSec) ?? tSec * 1000;
+            if (srcMs >= prevSourceMs) {
+              found = mid;
+              hi = mid - 1;
+            } else {
+              lo = mid + 1;
+            }
+          }
+          nextAnchorIdx = found;
+        }
+      }
       const delta = nextAnchorIdx - prevAnchorIdx;
       if (delta !== 0) {
         this.runTrackedRangeMutation('renderCurrentSeries.preserveViewport', () => {
@@ -1914,9 +1959,10 @@ export class CandlestickChartController {
     this.lastVisibleLowPrice = minLow;
     this.visibleHighLowSeriesOwner = targetSeries;
 
+    const hlBadgeColor = this.appTheme === 'light' ? '#475569' : '#334155';
     const highOpts = {
       price: maxHigh,
-      color: '#1E40AF',
+      color: hlBadgeColor,
       lineWidth: 1 as const,
       lineStyle: LineStyle.Dotted,
       lineVisible: false,
@@ -1925,7 +1971,7 @@ export class CandlestickChartController {
     };
     const lowOpts = {
       price: minLow,
-      color: '#1E40AF',
+      color: hlBadgeColor,
       lineWidth: 1 as const,
       lineStyle: LineStyle.Dotted,
       lineVisible: false,
@@ -4105,15 +4151,20 @@ export class CandlestickChartController {
     }
     const maxDataBars = Math.max(1, DEFAULT_VISIBLE_BARS - DEFAULT_RIGHT_OFFSET_BARS);
     const dataBarsToShow = Math.min(renderedCount, maxDataBars);
+    const rightRatio = DEFAULT_RIGHT_OFFSET_BARS / DEFAULT_VISIBLE_BARS;
+    // Keep sleek TradingView-slim candlestick width (~5.5px barSpacing) even on shorter datasets
+    // while keeping the latest candle consistently anchored at ~83% horizontally on reset & initial load.
+    const plotWidth = this.getEffectivePlotWidth();
+    const minBarsForTvWidth = plotWidth > 0 ? Math.max(25, Math.min(240, Math.round(plotWidth / 5.5))) : 25;
+    const provisionalRight =
+      renderedCount >= maxDataBars
+        ? DEFAULT_RIGHT_OFFSET_BARS
+        : Math.max(10, Math.round(dataBarsToShow * (DEFAULT_RIGHT_OFFSET_BARS / maxDataBars)));
+    const visibleBars = Math.max(minBarsForTvWidth, dataBarsToShow + provisionalRight);
     const effectiveRightOffset =
       renderedCount >= maxDataBars
         ? DEFAULT_RIGHT_OFFSET_BARS
-        : Math.max(6, Math.round(dataBarsToShow * (DEFAULT_RIGHT_OFFSET_BARS / maxDataBars)));
-    // Keep sleek TradingView-slim candlestick width (~5.5px barSpacing) even on shorter datasets
-    // while preserving exact 280-bar reset on full datasets.
-    const plotWidth = this.getEffectivePlotWidth();
-    const minBarsForTvWidth = plotWidth > 0 ? Math.max(25, Math.min(240, Math.round(plotWidth / 5.5))) : 25;
-    const visibleBars = Math.max(minBarsForTvWidth, dataBarsToShow + effectiveRightOffset);
+        : Math.max(10, Math.round(visibleBars * rightRatio));
     const rightBar = renderedCount - 1 + effectiveRightOffset;
     const leftBar = rightBar - (visibleBars - 1);
     return { from: leftBar, to: rightBar };
@@ -4138,11 +4189,11 @@ export class CandlestickChartController {
       return;
     }
     const priceSpan = maxHigh - minLow;
-    const rawTop = this.currentSettings.scaleMarginTop ?? 0.1;
-    const rawBottom = this.currentSettings.scaleMarginBottom ?? 0.08;
-    const topFrac = Math.max(0.08, Math.min(0.35, rawTop > 1 ? rawTop / 100 : rawTop));
+    const rawTop = this.currentSettings.scaleMarginTop ?? 0.16;
+    const rawBottom = this.currentSettings.scaleMarginBottom ?? 0.18;
+    const topFrac = Math.max(0.16, Math.min(0.35, rawTop > 1 ? rawTop / 100 : rawTop));
     const bottomFrac = Math.max(
-      this.isVolumeActive() ? 0.18 : 0.08,
+      this.isVolumeActive() ? 0.22 : 0.18,
       Math.min(0.4, rawBottom > 1 ? rawBottom / 100 : rawBottom),
     );
     const topPad =
@@ -4311,6 +4362,7 @@ export class CandlestickChartController {
       this.panCandidate = true;
       this.panTargetPane = 0;
       this.isVerticalPanning = false;
+      this.panStartX = event.clientX;
       this.panStartY = event.clientY;
       this.panStartPriceRange = {
         minPrice: pr.minPrice,
@@ -4335,6 +4387,7 @@ export class CandlestickChartController {
       this.panCandidate = true;
       this.panTargetPane = plotTargetPane;
       this.isVerticalPanning = false;
+      this.panStartX = event.clientX;
       this.panStartY = event.clientY;
       this.panStartPriceRange = {
         minPrice: oscRange.from,
@@ -4443,8 +4496,9 @@ export class CandlestickChartController {
       return;
     }
 
+    const totalDx = event.clientX - this.panStartX;
     const totalDy = event.clientY - this.panStartY;
-    if (!this.isVerticalPanning && Math.abs(totalDy) >= 2) {
+    if (!this.isVerticalPanning && Math.abs(totalDy) >= 6 && Math.abs(totalDy) > Math.abs(totalDx) * 1.2) {
       this.isVerticalPanning = true;
       if (this.panTargetPane === 0) {
         const series = this.getActivePrimarySeries();
@@ -4639,11 +4693,16 @@ export class CandlestickChartController {
       return;
     }
 
-    // Preserve existing price range so vertical scale stays 100% frozen during horizontal time zoom
+    // Preserve existing price range only when price is already manually locked; otherwise keep auto-scale active
     const priceScale = this.chart.priceScale('right');
     const existingPriceRange = priceScale.getVisibleRange();
-    if (existingPriceRange && Number.isFinite(existingPriceRange.from) && Number.isFinite(existingPriceRange.to)) {
-      this.isResetPriceLocked = true;
+    const keepManualPrice = Boolean(
+      this.isResetPriceLocked &&
+        existingPriceRange &&
+        Number.isFinite(existingPriceRange.from) &&
+        Number.isFinite(existingPriceRange.to),
+    );
+    if (keepManualPrice) {
       priceScale.applyOptions({ autoScale: false });
       const series = this.getActivePrimarySeries();
       series?.priceScale().applyOptions({ autoScale: false });
@@ -4680,7 +4739,7 @@ export class CandlestickChartController {
         barSpacing: targetBarSpacing,
         rightOffset: newRightOffset,
       });
-      if (existingPriceRange && Number.isFinite(existingPriceRange.from) && Number.isFinite(existingPriceRange.to)) {
+      if (keepManualPrice && existingPriceRange) {
         priceScale.setVisibleRange({ from: existingPriceRange.from, to: existingPriceRange.to });
         const series = this.getActivePrimarySeries();
         series?.priceScale().setVisibleRange({ from: existingPriceRange.from, to: existingPriceRange.to });
@@ -5268,6 +5327,22 @@ export class CandlestickChartController {
     return Boolean(this.chart.chartElement());
   }
 
+  public registerRenderHook(hook: ChartRenderHook): () => void {
+    if (this.isDisposed || !this.chart || typeof this.chart.registerRenderHook !== 'function') {
+      return () => {};
+    }
+    return this.chart.registerRenderHook(hook);
+  }
+
+  public requestRepaint(main = true, top = false): void {
+    if (this.isDisposed || !this.chart) {
+      return;
+    }
+    if (typeof this.chart.requestRepaint === 'function') {
+      this.chart.requestRepaint(main, top);
+    }
+  }
+
   public subscribeAfterPaint(cb: () => void): () => void {
     if (this.isDisposed || !this.chart || typeof this.chart.chartElement !== 'function') {
       return () => {};
@@ -5851,9 +5926,13 @@ export class CandlestickChartController {
     this.legendMapBySec = pipeline.legendsByTimeSec;
     this.renkoTimeMap = pipeline.renkoTimeMap;
     this.derivedIndicatorCandles = pipeline.derivedIndicatorCandles;
+    this.lastDerivedOrderflowBars = pipeline.derivedOrderflowBars ?? [];
+    this.lastOrderflowThreshold = pipeline.effectiveOrderflowThreshold ?? null;
+    this.lastOrderflowSecondaryThreshold = pipeline.effectiveOrderflowSecondaryThreshold ?? null;
     this.lastEffectiveRenkoBoxSize = pipeline.effectiveRenkoBoxSize;
     this.lastInsufficientAtrHistory = pipeline.insufficientAtrHistory;
 
+    const nextLastVol = pipeline.volumeData[nextData.length - 1]?.value;
     const tailUnchanged =
       nextData.length === prevBars.length &&
       Number(nextAtPrevLast.time) === prevLast.timeSec &&
@@ -5861,7 +5940,10 @@ export class CandlestickChartController {
       nextAtPrevLast.high === prevLast.high &&
       nextAtPrevLast.low === prevLast.low &&
       nextAtPrevLast.close === prevLast.close &&
-      nextAtPrevLast.color === prevLast.color;
+      nextAtPrevLast.color === prevLast.color &&
+      nextAtPrevLast.borderColor === prevLast.borderColor &&
+      nextAtPrevLast.wickColor === prevLast.wickColor &&
+      nextLastVol === prevLast.volume;
 
     if (tailUnchanged) {
       this.syncLiveMarketPriceLine();
@@ -5879,13 +5961,16 @@ export class CandlestickChartController {
         direction: b.close >= b.open ? (1 as const) : (-1 as const),
       }));
     }
-    this.lastRenderedDerivedBars = nextData.map((b) => ({
+    this.lastRenderedDerivedBars = nextData.map((b, idx) => ({
       timeSec: Number(b.time),
       open: b.open,
       high: b.high,
       low: b.low,
       close: b.close,
       color: b.color,
+      borderColor: b.borderColor,
+      wickColor: b.wickColor,
+      volume: pipeline.volumeData[idx]?.value,
     }));
     this.renderedTimeSecs = nextData.map((bar) => Number(bar.time));
     this.renderedHighLows = nextData.map((bar) => ({
@@ -6110,14 +6195,26 @@ export class CandlestickChartController {
             prevSettings.renkoLockedAnchors,
             this.currentSettings.renkoLockedAnchors,
           ))) ||
-      ((this.activeChartType === 'range-bars' ||
-        this.activeChartType === 'volume-bars' ||
-        this.activeChartType === 'delta-bars') &&
+      (supportsOrderflowFootprintOverlay(this.activeChartType) &&
+        prevSettings.orderflowBarFootprintOverlay !== this.currentSettings.orderflowBarFootprintOverlay) ||
+      (isNonTimeOrderflowBarType(this.activeChartType) &&
         (prevSettings.rangeBarMode !== this.currentSettings.rangeBarMode ||
+          prevSettings.rangeBarVariant !== this.currentSettings.rangeBarVariant ||
           prevSettings.rangeBarSize !== this.currentSettings.rangeBarSize ||
+          prevSettings.rangeBarMinVolume !== this.currentSettings.rangeBarMinVolume ||
+          prevSettings.rangeBarReversalMultiplier !== this.currentSettings.rangeBarReversalMultiplier ||
           prevSettings.rangeBarWickless !== this.currentSettings.rangeBarWickless ||
           prevSettings.volumeBarSize !== this.currentSettings.volumeBarSize ||
-          prevSettings.deltaBarSize !== this.currentSettings.deltaBarSize));
+          prevSettings.deltaBarSize !== this.currentSettings.deltaBarSize ||
+          prevSettings.tickBarSize !== this.currentSettings.tickBarSize ||
+          prevSettings.reversalBarMinMove !== this.currentSettings.reversalBarMinMove ||
+          prevSettings.reversalBarReversalSize !== this.currentSettings.reversalBarReversalSize ||
+          prevSettings.pnfBoxMethod !== this.currentSettings.pnfBoxMethod ||
+          prevSettings.pnfBoxSize !== this.currentSettings.pnfBoxSize ||
+          prevSettings.pnfReversalBoxes !== this.currentSettings.pnfReversalBoxes ||
+          prevSettings.pnfSource !== this.currentSettings.pnfSource ||
+          prevSettings.kagiReversalMode !== this.currentSettings.kagiReversalMode ||
+          prevSettings.kagiReversalAmount !== this.currentSettings.kagiReversalAmount));
 
     if (needsSeriesRecompute) {
       this.renderCurrentSeries();
@@ -6126,22 +6223,47 @@ export class CandlestickChartController {
       prevSettings.showDateLabels !== this.currentSettings.showDateLabels ||
       prevSettings.showTimeLabels !== this.currentSettings.showTimeLabels
     ) {
-      this.chart.applyOptions({
-        timeScale: {
-          tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
-            formatBottomAxisTick(
-              time,
-              tickMarkType,
-              usesLogicalOrderflowTimeMap(this.activeChartType) ? this.renkoTimeMap : undefined,
-              {
-                timezone: this.currentSettings.timezone,
-                showDateLabels: this.currentSettings.showDateLabels,
-                showTimeLabels: this.currentSettings.showTimeLabels,
-              },
-            ),
-        },
-      });
+      this.refreshTimeFormatters();
     }
+  }
+
+  public setExchangeTimezone(ianaZone: string): void {
+    const normalized = ianaZone && ianaZone.trim() ? ianaZone.trim() : 'UTC';
+    if (this.exchangeTimezone === normalized) return;
+    this.exchangeTimezone = normalized;
+    if (this.currentSettings.timezone === 'EXCHANGE') {
+      this.refreshTimeFormatters();
+    }
+  }
+
+  private refreshTimeFormatters(): void {
+    if (this.isDisposed || !this.chart) return;
+    this.chart.applyOptions({
+      localization: {
+        timeFormatter: (time: Time): string =>
+          formatCrosshairAxisTime(
+            time,
+            usesLogicalOrderflowTimeMap(this.activeChartType) ? this.renkoTimeMap : undefined,
+            this.currentSettings.timezone,
+            this.isHigherTimeframeCrosshair(),
+            this.exchangeTimezone,
+          ),
+      },
+      timeScale: {
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
+          formatBottomAxisTick(
+            time,
+            tickMarkType,
+            usesLogicalOrderflowTimeMap(this.activeChartType) ? this.renkoTimeMap : undefined,
+            {
+              timezone: this.currentSettings.timezone,
+              exchangeTimezone: this.exchangeTimezone,
+              showDateLabels: this.currentSettings.showDateLabels,
+              showTimeLabels: this.currentSettings.showTimeLabels,
+            },
+          ),
+      },
+    });
   }
 
   public resize(width: number, height: number): void {
@@ -6158,6 +6280,29 @@ export class CandlestickChartController {
 
   public getValidCandles(): readonly CanonicalCandle[] {
     return this.validCandles;
+  }
+
+  /**
+   * Returns the exact candle array currently indexed by the primary LightweightCharts series:
+   * derived logical-time candles for Range/Volume/Delta/Tick/Reversal/Renko/LineBreak,
+   * or canonical time candles for standard Candlestick/Footprint charts.
+   */
+  public getActiveSeriesCandles(): readonly CanonicalCandle[] {
+    if (usesLogicalOrderflowTimeMap(this.activeChartType) && this.derivedIndicatorCandles) {
+      return this.derivedIndicatorCandles;
+    }
+    return this.validCandles;
+  }
+
+  public getDerivedOrderflowBars(): readonly DerivedOrderflowBar[] {
+    return this.lastDerivedOrderflowBars;
+  }
+
+  public getEffectiveOrderflowBarThreshold(): { threshold: number | null; secondaryThreshold: number | null } {
+    return {
+      threshold: this.lastOrderflowThreshold,
+      secondaryThreshold: this.lastOrderflowSecondaryThreshold,
+    };
   }
 
   public getLatestLegend(): CrosshairLegendData | null {

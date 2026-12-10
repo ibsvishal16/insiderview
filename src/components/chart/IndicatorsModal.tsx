@@ -491,7 +491,7 @@ export const IndicatorsModal: React.FC = () => {
         updateChartSettings({ showLargeOrderBubbles: true });
       }
       setIndicatorsModalOpen(false);
-      setSettingsModalOpen(true, 'orderflow');
+      setSettingsModalOpen(true, 'big-trades');
       return;
     }
     if (item.indicatorTypeId) {

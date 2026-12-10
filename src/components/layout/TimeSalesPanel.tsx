@@ -9,12 +9,29 @@ import {
   Filter,
   X,
   Zap,
+  Pause,
+  Play,
+  Volume2,
+  VolumeX,
+  Copy,
+  Layers,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import { liveMarketBus } from '../../services/live-market-bus';
 import { computeReplayCutoffTimestampMs } from '../../utils/timeframe';
 import { useAppStore } from '../../store/useAppStore';
 import type { TimeSalesTradeRecord } from '../../types/market';
-import { aggregateTapeSweeps, computeTapeVelocity } from '../../utils/orderflowDom';
+import {
+  aggregateTapeSweeps,
+  computeSmartTapeAnalytics,
+} from '../../utils/orderflowDom';
+import { formatCompactNotional } from '../../chart-engine/volume-bubbles';
+import { playBigTradeChime } from '../../utils/bigTradesAudio';
+import {
+  formatZoneWallClock,
+  resolveEffectiveIanaTimezone,
+  resolveExchangeIanaTimezone,
+} from '../../utils/timezones';
 import {
   getProviderBadgeStyle,
   matchesOrderflowTarget,
@@ -25,7 +42,9 @@ export interface TimeSalesPanelProps {
   isCollapsed?: boolean;
 }
 
-const LIMIT_OPTIONS = [50, 100, 200] as const;
+const LIMIT_OPTIONS = [50, 100, 200, 500] as const;
+const SWEEP_WINDOW_OPTIONS = [75, 250, 500, 1000] as const;
+const EMPTY_REPLAY_CANDLES: readonly import('../../types/market').CanonicalCandle[] = [];
 type SideFilter = 'ALL' | 'BUY' | 'SELL';
 
 const SIZE_PRESETS = [0, 0.1, 0.5, 1.0, 5.0] as const;
@@ -75,22 +94,23 @@ function normalizeTradeRecord(
   };
 }
 
-function formatTradeTime(ts: number): string {
-  if (!ts || !Number.isFinite(ts)) return '--:--:--';
+function formatTradeTime(ts: number, ianaZone = 'UTC', includeMs = false): string {
+  if (!ts || !Number.isFinite(ts)) return includeMs ? '--:--:--.---' : '--:--:--';
   const d = new Date(ts);
-  const h = String(d.getHours()).padStart(2, '0');
-  const m = String(d.getMinutes()).padStart(2, '0');
-  const s = String(d.getSeconds()).padStart(2, '0');
-  return `${h}:${m}:${s}`;
+  const hms = formatZoneWallClock(ianaZone, d, true);
+  if (!includeMs) return hms;
+  const ms = String(d.getUTCMilliseconds()).padStart(3, '0');
+  return `${hms}.${ms}`;
 }
 
 export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = false }) => {
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const instruments = useAppStore((s) => s.instruments);
   const appTheme = useAppStore((s) => s.appTheme);
+  const chartTimezone = useAppStore((s) => s.chartSettings.timezone);
   const isTimeSalesEnabled = useAppStore((s) => s.isTimeSalesEnabled);
   const isReplayActive = useAppStore((s) => s.isReplayActive);
-  const replayCandles = useAppStore((s) => s.candles);
+  const replayCandles = useAppStore((s) => (s.isReplayActive ? s.candles : EMPTY_REPLAY_CANDLES));
   const connectionState = useAppStore((s) => s.connectionState);
   const isDark = appTheme !== 'light';
 
@@ -103,9 +123,18 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
   const [limit, setLimit] = useState<number>(100);
   const [filter, setFilter] = useState<SideFilter>('ALL');
   const [minSize, setMinSize] = useState<number>(0);
+  const [maxSize, setMaxSize] = useState<number>(0);
   const [minValue, setMinValue] = useState<number>(0);
+  const [bigOnly, setBigOnly] = useState<boolean>(false);
   const [showFilterBar, setShowFilterBar] = useState<boolean>(true);
   const [aggregateSweeps, setAggregateSweeps] = useState<boolean>(false);
+  const [sweepWindowMs, setSweepWindowMs] = useState<number>(75);
+  const [groupByPrice, setGroupByPrice] = useState<boolean>(false);
+  const [showMilliseconds, setShowMilliseconds] = useState<boolean>(false);
+  const [audioAlertsEnabled, setAudioAlertsEnabled] = useState<boolean>(false);
+  const [isTapeFrozen, setIsTapeFrozen] = useState<boolean>(false);
+  const [frozenQueuedCount, setFrozenQueuedCount] = useState<number>(0);
+  const [copiedFeedback, setCopiedFeedback] = useState<boolean>(false);
   const [isResyncing, setIsResyncing] = useState<boolean>(false);
   const [showLimitMenu, setShowLimitMenu] = useState<boolean>(false);
   const [isConnected, setIsConnected] = useState<boolean>(true);
@@ -114,7 +143,14 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
   const seenTradeIdsRef = useRef<Set<string>>(new Set());
   const lastWsEventMsRef = useRef<number>(0);
   const tradeQueueRef = useRef<TimeSalesTradeRecord[]>([]);
+  const frozenBufferRef = useRef<TimeSalesTradeRecord[]>([]);
+  const isTapeFrozenRef = useRef<boolean>(false);
+  isTapeFrozenRef.current = isTapeFrozen;
+  const audioAlertsRef = useRef<boolean>(false);
+  audioAlertsRef.current = audioAlertsEnabled;
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rafCommitRef = useRef<number | null>(null);
+  const fetchSeqRef = useRef<number>(0);
 
   const activeInstrument = useMemo(() => {
     return instruments.find((i) => i.id === selectedInstrumentId) || null;
@@ -123,6 +159,14 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
   const targetId = activeInstrument?.id || selectedInstrumentId || 'BINANCE:SPOT:BTCUSDT';
   const targetSymbol = activeInstrument?.symbol || targetId.split(':').pop() || 'BTCUSDT';
   const provider = normalizeOrderflowProvider(activeInstrument?.dataProvider, targetId);
+  const isInrMarket = provider === 'FYERS' || activeInstrument?.quoteCurrency === 'INR';
+  const currencySymbol = isInrMarket ? '₹' : '$';
+  const blockMinNotional = isInrMarket ? 500_000 : 25_000;
+  const whaleMinNotional = isInrMarket ? 2_000_000 : 100_000;
+  const effectiveIanaZone = useMemo(
+    () => resolveEffectiveIanaTimezone(chartTimezone, resolveExchangeIanaTimezone(activeInstrument)),
+    [chartTimezone, activeInstrument],
+  );
   const providerBadgeStyle = getProviderBadgeStyle(provider);
   const isFyersIndex =
     provider === 'FYERS' &&
@@ -132,20 +176,36 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
     !isFyersIndex &&
     (provider === 'BINANCE' || provider === 'COINDCX' || provider === 'FYERS');
 
-  // Reset seen trades on instrument switch
+  // Reset seen trades & freeze buffer on instrument switch
   useEffect(() => {
     seenTradeIdsRef.current.clear();
     lastWsEventMsRef.current = 0;
     tradeQueueRef.current = [];
+    frozenBufferRef.current = [];
+    setFrozenQueuedCount(0);
+    setIsTapeFrozen(false);
     setTrades([]);
     setUnavailableReason(null);
     setIsConnected(true);
   }, [targetId]);
 
+  const toggleTapeFreeze = useCallback(() => {
+    const wasFrozen = isTapeFrozenRef.current;
+    if (wasFrozen) {
+      if (frozenBufferRef.current.length > 0) {
+        const flushed = frozenBufferRef.current.splice(0, frozenBufferRef.current.length).reverse();
+        setTrades((prev) => [...flushed, ...prev].slice(0, limit));
+      }
+      setFrozenQueuedCount(0);
+    }
+    setIsTapeFrozen(!wasFrozen);
+  }, [limit]);
+
   // 1. Fetch Time & Sales snapshot
   const fetchTrades = useCallback(
     async (forceRefresh = false) => {
       if (!isSupported || (isReplayActive && !forceRefresh)) return;
+      const seq = ++fetchSeqRef.current;
       try {
         if (forceRefresh) setIsResyncing(true);
         const data = await backendClient.fetchTimeSales({
@@ -154,6 +214,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
           limit,
           seedRecent: true,
         });
+        if (seq !== fetchSeqRef.current) return;
 
         if (data && data.available === false) {
           setUnavailableReason(data.reason || 'Live Time & Sales tape is currently unavailable.');
@@ -238,6 +299,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
   useEffect(() => {
     if (typeof window === 'undefined' || !window.insiderview?.stream?.onEvent) return;
     if (!isTimeSalesEnabled || isReplayActive) return;
+    let disposed = false;
 
     const unsubscribe = window.insiderview.stream.onEvent((event) => {
       if (event.type === 'live_trade_update' && event.payload) {
@@ -279,39 +341,81 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
           }
 
           lastWsEventMsRef.current = Date.now();
-          tradeQueueRef.current.unshift(payload);
+          liveMarketBus.publishTrade(payload);
 
-          if (!flushTimerRef.current) {
+          if (audioAlertsRef.current) {
+            const notional = payload.quantity * payload.price;
+            if (notional >= blockMinNotional || payload.quantity >= 1.0) {
+              const side: 'BUY' | 'SELL' = payload.aggressorSide === 'SELL' ? 'SELL' : 'BUY';
+              playBigTradeChime(side, notional >= whaleMinNotional);
+            }
+          }
+
+          if (isTapeFrozenRef.current) {
+            frozenBufferRef.current.push(payload);
+            if (frozenBufferRef.current.length > limit) {
+              frozenBufferRef.current.splice(0, frozenBufferRef.current.length - limit);
+            }
+            setFrozenQueuedCount(frozenBufferRef.current.length);
+            return;
+          }
+
+          // O(1) bounded append (replaces O(N) unshift + prevents unbounded memory growth when tab is hidden)
+          tradeQueueRef.current.push(payload);
+          if (tradeQueueRef.current.length > limit) {
+            tradeQueueRef.current.splice(0, tradeQueueRef.current.length - limit);
+          }
+
+          if (!flushTimerRef.current && rafCommitRef.current === null) {
             flushTimerRef.current = setTimeout(() => {
               flushTimerRef.current = null;
-              const queued = tradeQueueRef.current;
-              tradeQueueRef.current = [];
-              if (queued.length > 0) {
-                setUnavailableReason(null);
-                setIsConnected(true);
-                setTrades((prev) => {
-                  const next = [...queued, ...prev];
-                  return next.slice(0, limit);
-                });
+              if (disposed) return;
+              const commit = () => {
+                rafCommitRef.current = null;
+                if (disposed) return;
+                const queued = tradeQueueRef.current;
+                tradeQueueRef.current = [];
+                if (queued.length > 0) {
+                  // Newest trade first
+                  queued.reverse();
+                  setUnavailableReason(null);
+                  setIsConnected(true);
+                  setTrades((prev) => {
+                    const next = [...queued, ...prev];
+                    return next.slice(0, limit);
+                  });
+                }
+              };
+              const isHidden = typeof document !== 'undefined' && document.hidden;
+              if (!isHidden && typeof requestAnimationFrame === 'function') {
+                rafCommitRef.current = requestAnimationFrame(commit);
+              } else {
+                commit();
               }
-            }, 120);
+            }, 100);
           }
         }
       }
     });
 
     return () => {
+      disposed = true;
+      tradeQueueRef.current = [];
       unsubscribe();
       if (flushTimerRef.current) {
         clearTimeout(flushTimerRef.current);
         flushTimerRef.current = null;
       }
+      if (rafCommitRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafCommitRef.current);
+        rafCommitRef.current = null;
+      }
     };
-  }, [targetId, targetSymbol, provider, activeInstrument?.productType, limit, isTimeSalesEnabled, isReplayActive]);
+  }, [targetId, targetSymbol, provider, activeInstrument?.productType, limit, isTimeSalesEnabled, isReplayActive, blockMinNotional, whaleMinNotional]);
 
-  // 4. Smart polling fallback (only polls when WS is inactive and Replay is off)
+  // 4. Smart polling fallback (only polls when WS is inactive, tape is unfrozen, and Replay is off)
   useEffect(() => {
-    if (!isSupported || !isTimeSalesEnabled || isReplayActive) return;
+    if (!isSupported || !isTimeSalesEnabled || isReplayActive || isTapeFrozen) return;
     const intervalMs = isCollapsed ? 3000 : 1500;
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
@@ -323,7 +427,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
     }, intervalMs);
 
     return () => clearInterval(timer);
-  }, [fetchTrades, isSupported, isCollapsed, isTimeSalesEnabled, isReplayActive]);
+  }, [fetchTrades, isSupported, isCollapsed, isTimeSalesEnabled, isReplayActive, isTapeFrozen]);
 
   // Calculations for precision & volume metrics
   const pricePrecision = useMemo(() => {
@@ -347,7 +451,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
     return trades;
   }, [trades, isReplayActive, replayMaxTimestampMs]);
 
-  // Filtered trades by Side, Min Size, and Min Dollar Value
+  // Filtered trades by Side, Min/Max Size, and Min Value
   const filteredTrades = useMemo(() => {
     let list = replayScopedTrades.slice(0, limit);
     if (filter !== 'ALL') {
@@ -356,20 +460,39 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
     if (minSize > 0) {
       list = list.filter((t) => t.quantity >= minSize);
     }
+    if (maxSize > 0) {
+      list = list.filter((t) => t.quantity <= maxSize);
+    }
     if (minValue > 0) {
       list = list.filter((t) => t.quantity * t.price >= minValue);
     }
     return list;
-  }, [replayScopedTrades, filter, limit, minSize, minValue]);
+  }, [replayScopedTrades, filter, limit, minSize, maxSize, minValue]);
 
-  // Reconstructed Tape Rows (Sweep Aggregation merges <=75ms consecutive same-side fills)
-  const tapeRows = useMemo(
-    () => aggregateTapeSweeps(filteredTrades, aggregateSweeps, 75),
-    [filteredTrades, aggregateSweeps],
+  // Reconstructed Tape Rows (ATAS Sweep & Split-Order Reconstruction with Iceberg & Whale detection)
+  const reconstructedRows = useMemo(
+    () =>
+      aggregateTapeSweeps(filteredTrades, aggregateSweeps, sweepWindowMs, {
+        groupByPrice,
+        blockMinQty: 1.0,
+        blockMinNotional,
+        whaleMinNotional,
+      }),
+    [filteredTrades, aggregateSweeps, sweepWindowMs, groupByPrice, blockMinNotional, whaleMinNotional],
   );
 
-  // Speed-of-Tape velocity (trades/sec & vol/sec over 5s rolling window)
-  const tapeVelocity = useMemo(() => computeTapeVelocity(replayScopedTrades), [replayScopedTrades]);
+  // Optional 1-click Whale / Big Prints Only view
+  const tapeRows = useMemo(
+    () => (bigOnly ? reconstructedRows.filter((r) => r.isBlockOrder || r.isWhale || r.isIceberg) : reconstructedRows),
+    [reconstructedRows, bigOnly],
+  );
+
+  // Institutional Smart Tape Analytics (Speed-of-Tape, Whales, Icebergs, Sweeps, Largest Print)
+  const smartAnalytics = useMemo(
+    () => computeSmartTapeAnalytics(replayScopedTrades, reconstructedRows),
+    [replayScopedTrades, reconstructedRows],
+  );
+  const tapeVelocity = smartAnalytics.velocity;
 
   // Max trade/sweep size for proportional bar
   const maxQty = useMemo(() => {
@@ -414,13 +537,33 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
     };
   }, [filteredTrades]);
 
-  const hasActiveFilter = minSize > 0 || minValue > 0 || filter !== 'ALL';
+  const hasActiveFilter = minSize > 0 || maxSize > 0 || minValue > 0 || filter !== 'ALL' || bigOnly;
 
   const clearFilters = useCallback(() => {
     setMinSize(0);
+    setMaxSize(0);
     setMinValue(0);
+    setBigOnly(false);
     setFilter('ALL');
   }, []);
+
+  const handleCopyCsv = useCallback(() => {
+    if (tapeRows.length === 0 || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    const header = 'Time,Side,Price,Size,Notional,Fills,Flags';
+    const body = tapeRows.map((r) => {
+      const flags = [r.isWhale ? 'WHALE' : r.isBlockOrder ? 'BLOCK' : '', r.isIceberg ? 'ICEBERG' : '', r.isSweep ? `SWEEP(${r.priceLevelsSwept}L)` : '']
+        .filter(Boolean)
+        .join('|');
+      return `${formatTradeTime(r.timestampMs, effectiveIanaZone, true)},${r.aggressorSide},${r.price},${r.quantity},${Math.round(r.notional)},${r.fillCount},${flags}`;
+    });
+    void navigator.clipboard
+      .writeText([header, ...body].join('\n'))
+      .then(() => {
+        setCopiedFeedback(true);
+        setTimeout(() => setCopiedFeedback(false), 1500);
+      })
+      .catch(() => {});
+  }, [tapeRows, effectiveIanaZone]);
 
   const themeColors = useMemo(() => {
     if (isDark) {
@@ -634,11 +777,35 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
             ))}
           </div>
 
+          {/* Pause / Freeze Tape Button */}
+          <button
+            type="button"
+            data-testid="timesales-pause-btn"
+            title={isTapeFrozen ? `Resume Smart Tape (${frozenQueuedCount} queued)` : 'Freeze / Pause Smart Tape to inspect prints'}
+            onClick={toggleTapeFreeze}
+            style={{
+              background: isTapeFrozen ? 'rgba(245, 158, 11, 0.18)' : themeColors.bg,
+              border: `1px solid ${isTapeFrozen ? '#F59E0B' : themeColors.border}`,
+              color: isTapeFrozen ? '#FBBF24' : themeColors.subText,
+              padding: '2px 5px',
+              borderRadius: 4,
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 3,
+              fontSize: 10,
+              fontWeight: 600,
+            }}
+          >
+            {isTapeFrozen ? <Play size={10} /> : <Pause size={10} />}
+            {isTapeFrozen && frozenQueuedCount > 0 && <span>+{frozenQueuedCount}</span>}
+          </button>
+
           {/* Sweep Aggregator Toggle */}
           <button
             type="button"
             data-testid="timesales-sweep-toggle-btn"
-            title="Reconstruct & Merge Multi-Fill Market Sweeps (<=75ms same-side)"
+            title={`Reconstruct & Merge Multi-Fill Market Sweeps (<=${sweepWindowMs}ms same-side)`}
             onClick={() => setAggregateSweeps((v) => !v)}
             style={{
               background: aggregateSweeps ? 'rgba(41, 98, 255, 0.16)' : themeColors.bg,
@@ -656,6 +823,32 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
           >
             <Zap size={10} />
             <span>Sweep</span>
+          </button>
+
+          {/* Audio Alert Toggle */}
+          <button
+            type="button"
+            data-testid="timesales-audio-toggle-btn"
+            title={audioAlertsEnabled ? 'Mute Whale Print Audio Alerts' : 'Enable Audio Chime on Whale / Block Prints'}
+            onClick={() => {
+              setAudioAlertsEnabled((prev) => {
+                const next = !prev;
+                if (next) playBigTradeChime('BUY', false, { force: true });
+                return next;
+              });
+            }}
+            style={{
+              background: audioAlertsEnabled ? 'rgba(245, 158, 11, 0.16)' : themeColors.bg,
+              border: `1px solid ${audioAlertsEnabled ? '#F59E0B' : themeColors.border}`,
+              color: audioAlertsEnabled ? '#FBBF24' : themeColors.subText,
+              padding: '3px 5px',
+              borderRadius: 4,
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+            }}
+          >
+            {audioAlertsEnabled ? <Volume2 size={11} /> : <VolumeX size={11} />}
           </button>
 
           {/* Toggle Order Filter Bar Button */}
@@ -802,28 +995,53 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
             fontSize: 11,
           }}
         >
-          {/* Row 1: Min Size Filter */}
+          {/* Row 1: Min / Max Size Filter */}
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-              <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 500 }}>Min Size</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 500 }}>Size</span>
               <input
                 type="number"
                 data-testid="timesales-min-size-input"
                 min="0"
                 step="any"
                 value={minSize || ''}
-                placeholder="0"
+                placeholder="Min"
                 onChange={(e) => {
                   const val = parseFloat(e.target.value);
                   setMinSize(Number.isFinite(val) && val >= 0 ? val : 0);
                 }}
                 style={{
-                  width: 52,
-                  padding: '2px 5px',
-                  fontSize: 11,
+                  width: 46,
+                  padding: '2px 4px',
+                  fontSize: 10.5,
                   fontVariantNumeric: 'tabular-nums',
                   background: themeColors.bg,
                   border: `1px solid ${minSize > 0 ? '#2962FF' : themeColors.border}`,
+                  color: themeColors.text,
+                  borderRadius: 5,
+                  outline: 'none',
+                  textAlign: 'right',
+                }}
+              />
+              <span style={{ fontSize: 10, color: themeColors.subText }}>–</span>
+              <input
+                type="number"
+                data-testid="timesales-max-size-input"
+                min="0"
+                step="any"
+                value={maxSize || ''}
+                placeholder="Max"
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  setMaxSize(Number.isFinite(val) && val >= 0 ? val : 0);
+                }}
+                style={{
+                  width: 46,
+                  padding: '2px 4px',
+                  fontSize: 10.5,
+                  fontVariantNumeric: 'tabular-nums',
+                  background: themeColors.bg,
+                  border: `1px solid ${maxSize > 0 ? '#2962FF' : themeColors.border}`,
                   color: themeColors.text,
                   borderRadius: 5,
                   outline: 'none',
@@ -845,7 +1063,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                     color: minSize === preset ? '#60a5fa' : themeColors.subText,
                     border: `1px solid ${minSize === preset ? 'rgba(41, 98, 255, 0.45)' : themeColors.border}`,
                     borderRadius: 5,
-                    padding: '2px 6px',
+                    padding: '2px 5px',
                     fontSize: 10,
                     fontWeight: minSize === preset ? 600 : 500,
                     cursor: 'pointer',
@@ -858,7 +1076,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
             </div>
           </div>
 
-          {/* Row 2: Min USD Value Filter & Status Counter */}
+          {/* Row 2: Min Notional Value Filter + ATAS Smart Controls */}
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap' }}>
               <span style={{ fontSize: 10, color: themeColors.subText, fontWeight: 500, marginRight: 2 }}>Value</span>
@@ -873,23 +1091,136 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                     color: minValue === val ? '#60a5fa' : themeColors.subText,
                     border: `1px solid ${minValue === val ? 'rgba(41, 98, 255, 0.45)' : themeColors.border}`,
                     borderRadius: 5,
-                    padding: '2px 6px',
+                    padding: '2px 5px',
                     fontSize: 10,
                     fontWeight: minValue === val ? 600 : 500,
                     cursor: 'pointer',
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  {val === 0 ? 'Any $' : `$${val >= 1000 ? `${val / 1000}k` : val}+`}
+                  {val === 0 ? `Any ${currencySymbol}` : `${currencySymbol}${val >= 1000 ? `${val / 1000}k` : val}+`}
                 </button>
               ))}
+              {/* 1-Click Big / Whale Only Toggle */}
+              <button
+                type="button"
+                data-testid="timesales-big-only-btn"
+                title="Show only Whale, Block, and Iceberg institutional prints"
+                onClick={() => setBigOnly((v) => !v)}
+                style={{
+                  background: bigOnly ? 'rgba(245, 158, 11, 0.2)' : 'transparent',
+                  color: bigOnly ? '#FBBF24' : themeColors.subText,
+                  border: `1px solid ${bigOnly ? 'rgba(245, 158, 11, 0.55)' : themeColors.border}`,
+                  borderRadius: 5,
+                  padding: '2px 6px',
+                  fontSize: 10,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                Big Only
+              </button>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+              {/* Sweep Window & Price-Grouping controls when Sweep is ON */}
+              {aggregateSweeps && (
+                <>
+                  <select
+                    data-testid="timesales-sweep-window-select"
+                    title="Split-Order / Sweep Aggregation Window"
+                    value={sweepWindowMs}
+                    onChange={(e) => setSweepWindowMs(Number(e.target.value))}
+                    style={{
+                      background: themeColors.bg,
+                      border: `1px solid ${themeColors.border}`,
+                      color: themeColors.text,
+                      borderRadius: 4,
+                      fontSize: 10,
+                      padding: '1px 4px',
+                      outline: 'none',
+                    }}
+                  >
+                    {SWEEP_WINDOW_OPTIONS.map((w) => (
+                      <option key={w} value={w}>
+                        {w >= 1000 ? `${w / 1000}s` : `${w}ms`}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="timesales-group-price-btn"
+                    title={groupByPrice ? 'Grouping same-price algo splits (click for multi-level sweeps)' : 'Merging multi-level sweeps (click to group exact same price only)'}
+                    onClick={() => setGroupByPrice((v) => !v)}
+                    style={{
+                      background: groupByPrice ? 'rgba(56, 189, 248, 0.16)' : themeColors.bg,
+                      border: `1px solid ${groupByPrice ? '#38BDF8' : themeColors.border}`,
+                      color: groupByPrice ? '#38BDF8' : themeColors.subText,
+                      borderRadius: 4,
+                      padding: '1px 5px',
+                      fontSize: 9.5,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 2,
+                    }}
+                  >
+                    <Layers size={9} />
+                    <span>{groupByPrice ? 'Same Px' : 'Multi-L'}</span>
+                  </button>
+                </>
+              )}
+
+              {/* Milliseconds Timestamp Toggle */}
+              <button
+                type="button"
+                data-testid="timesales-ms-toggle-btn"
+                title="Toggle millisecond precision (.mmm) on tape timestamps"
+                onClick={() => setShowMilliseconds((v) => !v)}
+                style={{
+                  background: showMilliseconds ? 'rgba(41, 98, 255, 0.15)' : themeColors.bg,
+                  border: `1px solid ${showMilliseconds ? '#2962FF' : themeColors.border}`,
+                  color: showMilliseconds ? '#60a5fa' : themeColors.subText,
+                  borderRadius: 4,
+                  padding: '1px 5px',
+                  fontSize: 9.5,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                .ms
+              </button>
+
+              {/* Copy CSV Snapshot */}
+              <button
+                type="button"
+                data-testid="timesales-export-btn"
+                title="Copy visible Smart Tape prints as CSV"
+                onClick={handleCopyCsv}
+                style={{
+                  background: themeColors.bg,
+                  border: `1px solid ${copiedFeedback ? '#22C55E' : themeColors.border}`,
+                  color: copiedFeedback ? '#22C55E' : themeColors.subText,
+                  borderRadius: 4,
+                  padding: '2px 5px',
+                  fontSize: 9.5,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 2,
+                }}
+              >
+                {copiedFeedback ? <Check size={9} /> : <Copy size={9} />}
+                <span>{copiedFeedback ? 'Copied' : 'CSV'}</span>
+              </button>
+
               {/* Speed-of-Tape Velocity Pill */}
               <span
                 data-testid="timesales-speed-meter"
-                title="Speed of Tape (Trades/sec · Vol/sec over 5s window)"
+                title={`Speed of Tape (Trades/sec · Vol/sec · ${formatCompactNotional(tapeVelocity.notionalPerSec, currencySymbol) || `${currencySymbol}0`}/s over 5s)`}
                 style={{
                   fontSize: 10,
                   color: tapeVelocity.tradesPerSec >= 3 ? '#089981' : themeColors.subText,
@@ -943,17 +1274,55 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
               )}
             </div>
           </div>
+
+          {/* Row 3: Smart Tape Institutional Telemetry Strip (Whales, Icebergs, Largest Print) */}
+          <div
+            data-testid="timesales-smart-telemetry"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              fontSize: 9.5,
+              color: themeColors.subText,
+              fontVariantNumeric: 'tabular-nums',
+              paddingTop: 2,
+              borderTop: `1px solid ${themeColors.subBorder}`,
+            }}
+          >
+            <span>
+              Whales: <strong style={{ color: smartAnalytics.whaleCount > 0 ? '#FBBF24' : themeColors.text }}>{smartAnalytics.whaleCount}</strong>
+              {' · '}
+              Icebergs: <strong style={{ color: smartAnalytics.icebergCount > 0 ? '#38BDF8' : themeColors.text }}>{smartAnalytics.icebergCount}</strong>
+            </span>
+            <span>
+              Max:{' '}
+              <strong
+                style={{
+                  color: smartAnalytics.largestPrint
+                    ? smartAnalytics.largestPrint.aggressorSide === 'BUY'
+                      ? themeColors.buyColor
+                      : themeColors.sellColor
+                    : themeColors.text,
+                }}
+              >
+                {smartAnalytics.largestPrint
+                  ? formatCompactNotional(smartAnalytics.largestPrint.notional, currencySymbol) || safeToFixed(smartAnalytics.largestPrint.quantity, 2, '0')
+                  : '—'}
+              </strong>
+            </span>
+          </div>
         </div>
       )}
 
-      {/* 3. Table Header */}
+      {/* 3. Table Header (4 Columns: Time | Price | Size | Value) */}
       <div
         data-testid="timesales-table-header"
         style={{
           display: 'grid',
-          gridTemplateColumns: '1fr 1fr 1fr',
-          padding: '6px 12px',
-          fontSize: 11,
+          gridTemplateColumns: '1.1fr 1fr 0.85fr 0.75fr',
+          padding: '6px 10px',
+          fontSize: 10.5,
           fontWeight: 600,
           color: themeColors.subText,
           borderBottom: `1px solid ${themeColors.subBorder}`,
@@ -962,6 +1331,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
         <span>Time</span>
         <span style={{ textAlign: 'center' }}>Price</span>
         <span style={{ textAlign: 'right' }}>Size</span>
+        <span style={{ textAlign: 'right' }}>Value</span>
       </div>
 
       {/* 4. Trades List (Scrollable) */}
@@ -1081,31 +1451,44 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
             const barBg = isBuy ? themeColors.buyBarBg : isSell ? themeColors.sellBarBg : 'transparent';
             const barWidthPct = Math.min(100, Math.round((t.quantity / maxQty) * 100));
 
-            // Highlight large whale / block orders (e.g. >= 1 BTC or >= $25k)
+            // Highlight institutional whale / block / iceberg orders
             const isBlockOrder = t.isBlockOrder;
+            const isWhale = t.isWhale;
+            const notionalLabel = formatCompactNotional(t.notional, currencySymbol) || `${currencySymbol}0`;
 
             return (
               <div
                 key={t.rowKey}
                 data-testid={`timesales-row-${idx}`}
+                data-whale={isWhale ? 'true' : 'false'}
+                data-iceberg={t.isIceberg ? 'true' : 'false'}
                 style={{
                   position: 'relative',
                   display: 'grid',
-                  gridTemplateColumns: '1fr 1fr 1fr',
-                  padding: '3px 12px',
+                  gridTemplateColumns: '1.1fr 1fr 0.85fr 0.75fr',
+                  padding: '3px 10px',
                   fontSize: 11,
                   fontVariantNumeric: 'tabular-nums',
                   lineHeight: '16px',
                   alignItems: 'center',
-                  background: t.isSweep
-                    ? isBuy
-                      ? 'rgba(16, 185, 129, 0.10)'
-                      : 'rgba(244, 63, 94, 0.10)'
-                    : isBlockOrder
-                      ? isDark
-                        ? 'rgba(245, 158, 11, 0.06)'
-                        : 'rgba(217, 119, 6, 0.06)'
-                      : undefined,
+                  borderLeft: isWhale
+                    ? '2px solid #FBBF24'
+                    : t.isIceberg
+                      ? '2px solid #38BDF8'
+                      : '2px solid transparent',
+                  background: isWhale
+                    ? isDark
+                      ? 'rgba(251, 191, 36, 0.11)'
+                      : 'rgba(217, 119, 6, 0.11)'
+                    : t.isSweep
+                      ? isBuy
+                        ? 'rgba(16, 185, 129, 0.10)'
+                        : 'rgba(244, 63, 94, 0.10)'
+                      : isBlockOrder
+                        ? isDark
+                          ? 'rgba(245, 158, 11, 0.06)'
+                          : 'rgba(217, 119, 6, 0.06)'
+                        : undefined,
                 }}
               >
                 {/* Horizontal Volume Bar */}
@@ -1120,17 +1503,33 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                     pointerEvents: 'none',
                   }}
                 />
-                <span style={{ color: themeColors.subText, fontSize: 10, zIndex: 1, display: 'flex', alignItems: 'center', gap: 3 }}>
-                  {formatTradeTime(t.timestampMs)}
+                <span style={{ color: themeColors.subText, fontSize: 10, zIndex: 1, display: 'flex', alignItems: 'center', gap: 3, whiteSpace: 'nowrap' }}>
+                  {formatTradeTime(t.timestampMs, effectiveIanaZone, showMilliseconds)}
                   {isBlockOrder && (
-                    <span title="Block / Whale Order" style={{ display: 'inline-flex' }}>
-                      <Zap size={9} style={{ color: themeColors.blockOrderGold }} />
+                    <span title={isWhale ? 'Whale Print' : 'Block Order'} style={{ display: 'inline-flex' }}>
+                      <Zap size={9} style={{ color: isWhale ? '#FBBF24' : themeColors.blockOrderGold }} />
+                    </span>
+                  )}
+                  {t.isIceberg && (
+                    <span
+                      data-testid="timesales-iceberg-badge"
+                      title={`Hidden Iceberg Reload (${t.fillCount} fills at ${safeToFixed(t.price, pricePrecision)})`}
+                      style={{
+                        fontSize: 8,
+                        padding: '0 3px',
+                        borderRadius: 2,
+                        background: 'rgba(56, 189, 248, 0.22)',
+                        color: '#38BDF8',
+                        fontWeight: 700,
+                      }}
+                    >
+                      ICE
                     </span>
                   )}
                   {t.isSweep && (
                     <span
                       data-testid="timesales-sweep-badge"
-                      title={`Reconstructed Sweep (${t.fillCount} fills)`}
+                      title={`Reconstructed Sweep (${t.fillCount} fills across ${t.priceLevelsSwept} price level${t.priceLevelsSwept > 1 ? 's' : ''})`}
                       style={{
                         fontSize: 8.5,
                         padding: '0 3px',
@@ -1140,7 +1539,7 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                         fontWeight: 600,
                       }}
                     >
-                      ×{t.fillCount}
+                      ×{t.fillCount}{t.priceLevelsSwept > 1 ? `·${t.priceLevelsSwept}L` : ''}
                     </span>
                   )}
                 </span>
@@ -1163,12 +1562,23 @@ export const TimeSalesPanel: React.FC<TimeSalesPanelProps> = ({ isCollapsed = fa
                 <span
                   style={{
                     textAlign: 'right',
-                    color: isBlockOrder ? themeColors.blockOrderGold : themeColors.text,
+                    color: isWhale ? '#FBBF24' : isBlockOrder ? themeColors.blockOrderGold : themeColors.text,
                     zIndex: 1,
                     fontWeight: 600,
                   }}
                 >
                   {safeToFixed(t.quantity, qtyPrecision)}
+                </span>
+                <span
+                  style={{
+                    textAlign: 'right',
+                    color: isWhale ? '#FBBF24' : themeColors.subText,
+                    fontSize: 10,
+                    fontWeight: isWhale ? 700 : 500,
+                    zIndex: 1,
+                  }}
+                >
+                  {notionalLabel}
                 </span>
               </div>
             );
