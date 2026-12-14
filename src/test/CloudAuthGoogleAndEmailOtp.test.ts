@@ -496,4 +496,116 @@ describe('Cloud Auth — 6-Digit Email OTP & Direct Google OAuth 2.0 (PKCE)', ()
       store.close();
     }
   });
+
+  it('desktop Google OAuth issues >128-char stateless state, upserts D1 if init write failed, and renders auto-close HTML', async () => {
+    const { db, raw } = createRealSqliteD1Mock();
+    let failFirstInsert = true;
+    const flakyDb: D1DatabaseLike = {
+      prepare(query: string): D1PreparedStatementLike {
+        const inner = db.prepare(query);
+        if (failFirstInsert && query.includes('INSERT INTO oauth_pending_sessions') && query.includes("'pending'")) {
+          const failingStmt: D1PreparedStatementLike = {
+            bind(..._values: unknown[]) {
+              return failingStmt;
+            },
+            first: inner.first,
+            all: inner.all,
+            async run() {
+              failFirstInsert = false;
+              throw new Error('Simulated transient D1 init write failure');
+            },
+          };
+          return failingStmt;
+        }
+        return inner;
+      },
+      batch: db.batch.bind(db),
+    };
+
+    const env: WorkerEnv = {
+      DB: flakyDb,
+      JWT_SECRET: 'test-jwt-secret-super-secure-1234567890',
+      JWT_ISSUER: 'insiderview-cloud',
+      GOOGLE_CLIENT_ID: '12345.apps.googleusercontent.com',
+      GOOGLE_CLIENT_SECRET: 'gsec_mock_secret',
+    };
+
+    // 1. Desktop init succeeds with stateless HMAC state (> 128 chars) even if D1 init insert failed
+    const initRes = await handleWorkerRequest(
+      new Request(`${WORKER_ORIGIN}/api/auth/google/init`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientType: 'desktop' }),
+      }),
+      env,
+    );
+    expect(initRes.status).toBe(200);
+    const initData = (await initRes.json()) as { ok: boolean; state: string; authUrl: string };
+    expect(initData.ok).toBe(true);
+    expect(initData.state.startsWith('iv1.')).toBe(true);
+    expect(initData.state.length).toBeGreaterThan(150);
+
+    // Confirm row did NOT exist after init failure
+    const preRow = raw
+      .prepare('SELECT state FROM oauth_pending_sessions WHERE state = ?')
+      .get(initData.state);
+    expect(preRow).toBeUndefined();
+
+    // 2. Poll before callback still reports pending via stateless HMAC verification
+    const pollPending = await handleWorkerRequest(
+      new Request(`${WORKER_ORIGIN}/api/auth/google/poll?state=${encodeURIComponent(initData.state)}`),
+      env,
+    );
+    expect(pollPending.status).toBe(200);
+    expect(((await pollPending.json()) as { status: string }).status).toBe('pending');
+
+    // 3. Callback renders desktop auto-close script & upserts completed row into D1
+    const mockGoogleFetch = async (input: string): Promise<Response> => {
+      if (input === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.desktop_mock' }), { status: 200 });
+      }
+      if (input === 'https://openidconnect.googleapis.com/v1/userinfo') {
+        return new Response(
+          JSON.stringify({
+            sub: 'google-desktop-sub-777',
+            email: 'desktop.trader@gmail.com',
+            email_verified: true,
+            name: 'Desktop Trader',
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${input}`);
+    };
+
+    const cbRes = await handleWorkerRequest(
+      new Request(
+        `${WORKER_ORIGIN}/api/auth/google/callback?code=desktop_code&state=${encodeURIComponent(initData.state)}`,
+      ),
+      env,
+      mockGoogleFetch,
+    );
+    expect(cbRes.status).toBe(200);
+    const cbHtml = await cbRes.text();
+    expect(cbHtml).toContain('Signed in to Insiderview');
+    expect(cbHtml).toContain('window.close()');
+    expect(cbHtml).toContain('id="iv-close-btn"');
+
+    // Verify D1 row was upserted as completed even though init INSERT had failed!
+    const postRow = raw
+      .prepare('SELECT status, token FROM oauth_pending_sessions WHERE state = ?')
+      .get(initData.state) as { status: string; token: string } | undefined;
+    expect(postRow?.status).toBe('completed');
+    expect(Boolean(postRow?.token)).toBe(true);
+
+    // 4. Poll returns completed cleanly
+    const pollDone = await handleWorkerRequest(
+      new Request(`${WORKER_ORIGIN}/api/auth/google/poll?state=${encodeURIComponent(initData.state)}`),
+      env,
+    );
+    expect(pollDone.status).toBe(200);
+    const pollDoneJson = (await pollDone.json()) as { status: string; user: { email: string } };
+    expect(pollDoneJson.status).toBe('completed');
+    expect(pollDoneJson.user.email).toBe('desktop.trader@gmail.com');
+  });
 });

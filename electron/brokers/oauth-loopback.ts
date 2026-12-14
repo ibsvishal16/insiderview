@@ -16,6 +16,9 @@ const DEFAULT_LOOPBACK_PORT = 41937;
 
 function renderHtmlResult(title: string, detail: string, ok: boolean): string {
   const accent = ok ? '#10B981' : '#F43F5E';
+  const autoCloseScript = ok
+    ? `<script>setTimeout(function(){try{window.open('','_self');}catch(e){}try{window.close();}catch(e){}}, 600);</script>`
+    : '';
   return `<!doctype html>
 <html>
 <head>
@@ -33,6 +36,7 @@ function renderHtmlResult(title: string, detail: string, ok: boolean): string {
     <h1>${title}</h1>
     <p>${detail}</p>
   </div>
+  ${autoCloseScript}
 </body>
 </html>`;
 }

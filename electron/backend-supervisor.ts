@@ -4905,8 +4905,11 @@ export class BackendSupervisor {
       return { ok: false, status: 'error', error: 'Invalid Cloud Auth server URL.' };
     }
     const cleanState = String(params?.state || '').trim();
-    if (cleanState.length < 16) {
+    if (cleanState.length < 16 || cleanState.length > 1024) {
       return { ok: false, status: 'error', error: 'Invalid OAuth state.' };
+    }
+    if (!this.storage?.isStarted()) {
+      return { ok: true, status: 'pending' };
     }
 
     const controller = new AbortController();

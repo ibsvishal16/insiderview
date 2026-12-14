@@ -170,6 +170,21 @@ if (!gotTheLock) {
       ? { width: 1440, height: 900, isMaximized: false, isFullScreen: false }
       : loadPersistedWindowState(userDataPath, screen.getAllDisplays());
 
+    const resolveDesktopIconPath = (): string | undefined => {
+      const candidates = [
+        process.resourcesPath ? path.join(process.resourcesPath, 'icon.ico') : '',
+        path.join(projectRoot, 'build', 'icon.ico'),
+        path.resolve(process.cwd(), 'build', 'icon.ico'),
+      ];
+      for (const candidate of candidates) {
+        if (candidate && fs.existsSync(candidate)) {
+          return candidate;
+        }
+      }
+      return undefined;
+    };
+    const appIconPath = resolveDesktopIconPath();
+
     mainWindow = new BrowserWindow({
       ...(typeof savedWindowState.x === 'number' && typeof savedWindowState.y === 'number'
         ? { x: savedWindowState.x, y: savedWindowState.y }
@@ -181,6 +196,7 @@ if (!gotTheLock) {
       frame: false,
       backgroundColor: '#131722',
       title: 'Insiderview Desktop',
+      ...(appIconPath ? { icon: appIconPath } : {}),
       show: !isSmokeTestMode || Boolean(screenshotOutputPath) || isLayoutAuditMode || isAuthAuditMode || isRedesignAuditMode || isPerfAuditMode || isPeriodSeparatorsAudit,
       webPreferences: {
         preload: path.join(__dirname, 'preload.js'),

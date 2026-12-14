@@ -456,7 +456,12 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
       );
 
       const useSingleHop = Boolean(window.insiderview?.auth?.pollGoogleOAuthAndLogin);
-      const deadline = Math.min(init.expiresAtMs, Date.now() + 180_000);
+      const serverRemainingMs = Number.isFinite(init.expiresAtMs)
+        ? init.expiresAtMs - Date.now()
+        : 180_000;
+      const pollWindowMs =
+        serverRemainingMs > 30_000 ? Math.min(serverRemainingMs, 300_000) : 180_000;
+      const deadline = Date.now() + pollWindowMs;
       let popupClosedGracePolls = 0;
       while (!googleAbortRef.current && Date.now() < deadline) {
         await new Promise<void>((r) => {
@@ -464,7 +469,7 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
           setTimeout(() => {
             wakePoll = null;
             r();
-          }, 750);
+          }, 500);
         });
         if (googleAbortRef.current) return;
 

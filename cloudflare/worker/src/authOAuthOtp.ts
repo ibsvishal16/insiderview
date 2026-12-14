@@ -950,6 +950,10 @@ function renderOAuthCallbackHtml(opts: {
   user?: { id: string; email: string; displayName: string; avatarUrl?: string | null };
 }): Response {
   const mobileDeepLink = `com.insiderview.mobile://oauth-done?ok=${opts.ok ? '1' : '0'}`;
+  const desktopFallbackMsg =
+    opts.clientType === 'desktop' && opts.ok
+      ? `${opts.message.replace(/Closing this window and returning to Insiderview Desktop\.?\.?\.?$/i, '').trim()} You can close this tab and return to Insiderview Desktop.`.trim()
+      : opts.message;
   const safePayloadScript =
     opts.clientType === 'web' && opts.returnOrigin
       ? `<script>
@@ -977,14 +981,33 @@ function renderOAuthCallbackHtml(opts: {
             } catch (e) {}
           })();
         </script>`
-        : '';
+        : opts.clientType === 'desktop' && opts.ok
+          ? `<script>
+          (function(){
+            function tryClose() {
+              try { window.open('', '_self'); } catch (e) {}
+              try { window.close(); } catch (e) {}
+            }
+            setTimeout(tryClose, 250);
+            setTimeout(tryClose, 750);
+            setTimeout(function(){
+              var p = document.getElementById('iv-oauth-msg');
+              if (p) p.textContent = ${JSON.stringify(desktopFallbackMsg).replace(/</g, '\\u003c')};
+              var btn = document.getElementById('iv-close-btn');
+              if (btn) btn.style.display = 'inline-block';
+            }, 1600);
+          })();
+        </script>`
+          : '';
 
   const accent = opts.ok ? '#10B981' : '#EF4444';
   const icon = opts.ok ? '✓' : '!';
   const mobileReturnBtn =
     opts.clientType === 'mobile'
       ? `<a href="${escapeHtml(mobileDeepLink)}" style="display:inline-block;margin-top:18px;padding:10px 18px;border-radius:10px;background:#2563EB;color:#fff;font-size:13px;font-weight:700;text-decoration:none;">Return to Insiderview App</a>`
-      : '';
+      : opts.clientType === 'desktop'
+        ? `<button id="iv-close-btn" type="button" onclick="try{window.open('','_self');}catch(e){}try{window.close();}catch(e){}" style="display:${opts.ok ? 'none' : 'inline-block'};margin-top:18px;padding:10px 18px;border:0;border-radius:10px;background:#2563EB;color:#fff;font-size:13px;font-weight:700;cursor:pointer;">Close Window</button>`
+        : '';
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1003,7 +1026,7 @@ function renderOAuthCallbackHtml(opts: {
   <div class="card">
     <div class="badge">${icon}</div>
     <h1>${escapeHtml(opts.title)}</h1>
-    <p>${escapeHtml(opts.message)}</p>
+    <p id="iv-oauth-msg">${escapeHtml(opts.message)}</p>
     ${mobileReturnBtn}
   </div>
   ${safePayloadScript}
@@ -1095,9 +1118,21 @@ export async function handleGoogleOAuthCallback(
     await putOAuthPollCache(state, { ok: false, status: 'error', error: errText }, nowMs);
     try {
       await env.DB.prepare(
-        "UPDATE oauth_pending_sessions SET status = 'error', error_message = ? WHERE state = ?",
+        `INSERT INTO oauth_pending_sessions (state, code_verifier, client_type, return_origin, status, token, user_json, error_message, created_at_ms, expires_at_ms)
+         VALUES (?, ?, ?, ?, 'error', NULL, NULL, ?, ?, ?)
+         ON CONFLICT(state) DO UPDATE SET
+           status = 'error',
+           error_message = excluded.error_message`,
       )
-        .bind(errText, state)
+        .bind(
+          state,
+          session.code_verifier,
+          session.client_type,
+          session.return_origin,
+          errText,
+          nowMs,
+          session.expires_at_ms,
+        )
         .run();
     } catch {
       // Edge cache already stores poll error
@@ -1247,9 +1282,24 @@ export async function handleGoogleOAuthCallback(
 
     try {
       await env.DB.prepare(
-        "UPDATE oauth_pending_sessions SET status = 'completed', token = ?, user_json = ? WHERE state = ?",
+        `INSERT INTO oauth_pending_sessions (state, code_verifier, client_type, return_origin, status, token, user_json, error_message, created_at_ms, expires_at_ms)
+         VALUES (?, ?, ?, ?, 'completed', ?, ?, NULL, ?, ?)
+         ON CONFLICT(state) DO UPDATE SET
+           status = 'completed',
+           token = excluded.token,
+           user_json = excluded.user_json,
+           error_message = NULL`,
       )
-        .bind(jwt, JSON.stringify(userPayload), state)
+        .bind(
+          state,
+          session.code_verifier,
+          session.client_type,
+          session.return_origin,
+          jwt,
+          JSON.stringify(userPayload),
+          nowMs,
+          session.expires_at_ms,
+        )
         .run();
     } catch {
       // Edge cache delivers completed session to Mobile/Desktop poll with 0 D1 writes!
@@ -1260,7 +1310,7 @@ export async function handleGoogleOAuthCallback(
       title: 'Signed in to Insiderview',
       message:
         session.client_type === 'desktop'
-          ? `Verified as ${userRow.email}. You can close this tab and return to Insiderview Desktop.`
+          ? `Verified as ${userRow.email}. Closing this window and returning to Insiderview Desktop...`
           : session.client_type === 'mobile'
             ? `Verified as ${userRow.email}. Returning to Insiderview Mobile...`
             : `Verified as ${userRow.email}. Returning to Insiderview Web...`,
@@ -1274,9 +1324,21 @@ export async function handleGoogleOAuthCallback(
     await putOAuthPollCache(state, { ok: false, status: 'error', error: msg.slice(0, 240) }, nowMs);
     try {
       await env.DB.prepare(
-        "UPDATE oauth_pending_sessions SET status = 'error', error_message = ? WHERE state = ?",
+        `INSERT INTO oauth_pending_sessions (state, code_verifier, client_type, return_origin, status, token, user_json, error_message, created_at_ms, expires_at_ms)
+         VALUES (?, ?, ?, ?, 'error', NULL, NULL, ?, ?, ?)
+         ON CONFLICT(state) DO UPDATE SET
+           status = 'error',
+           error_message = excluded.error_message`,
       )
-        .bind(msg.slice(0, 240), state)
+        .bind(
+          state,
+          session.code_verifier,
+          session.client_type,
+          session.return_origin,
+          msg.slice(0, 240),
+          nowMs,
+          session.expires_at_ms,
+        )
         .run();
     } catch {
       // Never throw Error 1101 inside OAuth catch handler!
@@ -1298,7 +1360,7 @@ export async function handleGoogleOAuthPoll(
   jwtSecret = '',
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const cleanState = String(state || '').trim();
-  if (!cleanState || cleanState.length < 16) {
+  if (!cleanState || cleanState.length < 16 || cleanState.length > 1024) {
     return { status: 400, payload: { ok: false, status: 'invalid', error: 'Invalid OAuth state.' } };
   }
 

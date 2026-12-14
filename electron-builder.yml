@@ -17,6 +17,8 @@ extraResources:
     filter:
       - "**/*"
       - "!*.example.json"
+  - from: build/icon.ico
+    to: icon.ico
 win:
   icon: build/icon.ico
   target:

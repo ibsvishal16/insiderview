@@ -9,6 +9,11 @@ import { OfflineUpdaterService } from './updater';
 import { getTradingBrokerManager } from './brokers/broker-execution-manager';
 import type { TradingBrokerId } from './brokers/trading-vault';
 import { logDesktopEvent } from './logger';
+import {
+  closeTrackedOAuthBrowserWindow,
+  focusDesktopWindow,
+  openOAuthBrowserWindow,
+} from './oauth-browser';
 import { applySecurityPolicy } from './security';
 
 export class IpcSecurityError extends Error {
@@ -1408,13 +1413,18 @@ export function registerIpcHandlers(
       _event,
       params: { state: string; serverUrl?: string; rememberMe?: boolean },
     ) => {
-      const safeState = typeof params?.state === 'string' ? params.state.trim().slice(0, 128) : '';
+      const safeState = typeof params?.state === 'string' ? params.state.trim().slice(0, 1024) : '';
       const safeUrl = typeof params?.serverUrl === 'string' ? params.serverUrl.trim().slice(0, 300) : undefined;
-      return await supervisor.pollGoogleOAuthAndLogin({
+      const result = await supervisor.pollGoogleOAuthAndLogin({
         state: safeState,
         serverUrl: safeUrl,
         rememberMe: params?.rememberMe === undefined ? true : Boolean(params.rememberMe),
       });
+      if ((result as { status?: string } | null)?.status === 'completed') {
+        void closeTrackedOAuthBrowserWindow();
+        focusDesktopWindow(mainWindow);
+      }
+      return result;
     },
   );
 
@@ -1446,15 +1456,7 @@ export function registerIpcHandlers(
 
   handleSecure('auth:open-external-oauth', async (_event, url: string) => {
     try {
-      const parsed = new URL(String(url || '').trim());
-      const isGoogleAuth =
-        parsed.protocol === 'https:' && parsed.hostname === 'accounts.google.com';
-      const isWorkerAuth =
-        parsed.protocol === 'https:' && parsed.hostname.endsWith('.workers.dev');
-      if (isGoogleAuth || isWorkerAuth) {
-        await shell.openExternal(parsed.toString());
-        return true;
-      }
+      return await openOAuthBrowserWindow(String(url || '').trim());
     } catch {
       // Reject non-HTTPS / untrusted hosts safely
     }
@@ -1610,6 +1612,12 @@ export function registerIpcHandlers(
     const titlePrefix =
       panelMode === 'dom' ? 'Smart DOM' : panelMode === 'tape' ? 'Smart Tape' : 'Insiderview';
 
+    const popoutIconPath = [
+      process.resourcesPath ? path.join(process.resourcesPath, 'icon.ico') : '',
+      path.resolve(__dirname, '..', 'build', 'icon.ico'),
+      path.resolve(process.cwd(), 'build', 'icon.ico'),
+    ].find((p) => Boolean(p) && fs.existsSync(p));
+
     const popoutWin = new BrowserWindow({
       x: posX,
       y: posY,
@@ -1621,6 +1629,7 @@ export function registerIpcHandlers(
       alwaysOnTop: Boolean(params?.alwaysOnTop),
       backgroundColor: '#131722',
       title: params?.symbol ? `${params.symbol} · ${titlePrefix}` : titlePrefix,
+      ...(popoutIconPath ? { icon: popoutIconPath } : {}),
       webPreferences: {
         preload: path.join(__dirname, 'preload.js'),
         contextIsolation: true,
