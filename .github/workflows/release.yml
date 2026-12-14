@@ -186,7 +186,15 @@ jobs:
           export INSIDERVIEW_KEY_ALIAS="$(printf '%s' "$INSIDERVIEW_KEY_ALIAS" | tr -d '\r\n')"
           export INSIDERVIEW_KEY_PASSWORD="$(printf '%s' "$INSIDERVIEW_KEY_PASSWORD" | tr -d '\r\n')"
           if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$INSIDERVIEW_STORE_PASSWORD" && -n "$INSIDERVIEW_KEY_ALIAS" && -n "$INSIDERVIEW_KEY_PASSWORD" ]]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > android/insiderview-release-upload.jks
+            set +e
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > android/insiderview-release-upload.jks 2> /tmp/b64.err
+            B64_EC=$?
+            set -e
+            if [[ $B64_EC -ne 0 || ! -s android/insiderview-release-upload.jks ]]; then
+              B64_ERR="$(tr '\n' ' ' < /tmp/b64.err | cut -c1-200)"
+              echo "::error title=Android Keystore Base64 Failed::base64 decode failed (exit=$B64_EC): $B64_ERR — paste exact 3776-char base64 from github-secrets-copy.txt into ANDROID_KEYSTORE_BASE64"
+              exit 1
+            fi
             ls -lh android/insiderview-release-upload.jks
             export INSIDERVIEW_KEYSTORE_PATH="insiderview-release-upload.jks"
             set +e

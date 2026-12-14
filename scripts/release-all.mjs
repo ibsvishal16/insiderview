@@ -384,6 +384,7 @@ function main() {
       runStep('Stage synced version files', 'git', [
         'add',
         'package.json',
+        'package-lock.json',
         'android/app/build.gradle',
         'public/sw.js',
       ]);
