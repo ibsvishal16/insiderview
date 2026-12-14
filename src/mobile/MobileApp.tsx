@@ -4198,10 +4198,25 @@ export const MobileApp: React.FC = () => {
             symbols={mobileCatalog}
             quotes={watchlistQuotes}
             favorites={favorites}
+            serverUrl={cloudState.serverUrl}
             onToggleFavorite={handleToggleFavorite}
+            onRefreshQuotes={() => {
+              void loadFullMobileCatalog(true);
+            }}
             onSelectSymbol={(id) => {
               triggerMobileHaptic('light', hapticsEnabled);
-              setSelectedInstrumentId(id);
+              const existing = mobileCatalog.find(
+                (s) => s.id === id || isSameInstrumentId(s.id, id),
+              );
+              if (existing) {
+                setSelectedInstrumentId(existing.id);
+              } else if (id.startsWith('FYERS:STOCK:') || id.startsWith('NSE:')) {
+                const sym = id.replace(/^(FYERS:STOCK:|NSE:)/, '').trim();
+                const resolved = resolveOptionUnderlyingInstrument('NSE', sym);
+                setSelectedInstrumentId(resolved?.id ?? id);
+              } else {
+                setSelectedInstrumentId(id);
+              }
               setMobilePrimaryTab('chart');
             }}
           />

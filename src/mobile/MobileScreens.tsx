@@ -1,4 +1,4 @@
-import React, { memo, useMemo, useState } from 'react';
+import React, { Suspense, lazy, memo, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowDownToLine,
@@ -550,11 +550,14 @@ export const MobileWatchlistScreen: React.FC<{
 /* ============================================================================
  * 2. MARKET SCANNER / EXPLORE SCREEN (Top Movers + Market Breadth)
  * ============================================================================ */
+const LazyInstitutionalScannerPanels = lazy(() => import('./MobileInstitutionalScannerPanels'));
+
 export const MobileScannerScreen: React.FC<{
   palette: MobilePalette;
   symbols: readonly MobileSymbolEntry[];
   quotes: Record<string, WatchlistQuoteItem>;
   favorites: string[];
+  serverUrl?: string;
   onToggleFavorite: (instrumentId: string) => void;
   onSelectSymbol: (instrumentId: string) => void;
   onRefreshQuotes?: () => void;
@@ -564,11 +567,14 @@ export const MobileScannerScreen: React.FC<{
   symbols,
   quotes,
   favorites,
+  serverUrl,
   onToggleFavorite,
   onSelectSymbol,
   onRefreshQuotes,
   isRefreshing = false,
 }) => {
+  const [scannerTab, setScannerTab] = useState<'sector' | 'fii-dii' | 'delivery' | 'movers'>('sector');
+  const [instRefreshSignal, setInstRefreshSignal] = useState(0);
   const [filter, setFilter] = useState<'movers' | 'gainers' | 'losers' | 'forex'>('movers');
   const [visibleLimit, setVisibleLimit] = useState(60);
   const favSet = useMemo(() => new Set(favorites), [favorites]);
@@ -649,7 +655,13 @@ export const MobileScannerScreen: React.FC<{
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 17, fontWeight: 800, color: P.textStrong }}>Market Scanner</div>
               <div style={{ fontSize: 11, color: P.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                Real-time Volatility &amp; Momentum Movers
+                {scannerTab === 'sector'
+                  ? 'NSE Sector Rotation & India VIX Money Flow'
+                  : scannerTab === 'fii-dii'
+                    ? 'FII / DII Cash & Participant F&O OI Flow'
+                    : scannerTab === 'delivery'
+                      ? 'NSE EOD Delivery % Accumulation Scanner'
+                      : 'Real-time Volatility & Momentum Movers'}
               </div>
             </div>
           </div>
@@ -660,119 +672,209 @@ export const MobileScannerScreen: React.FC<{
                 fontWeight: 700,
                 padding: '3px 8px',
                 borderRadius: 999,
-                backgroundColor: hasLiveQuotes ? 'rgba(16, 185, 129, 0.14)' : P.surfaceAlt,
-                color: hasLiveQuotes ? P.green : P.muted,
+                backgroundColor:
+                  scannerTab !== 'movers' || hasLiveQuotes ? 'rgba(16, 185, 129, 0.14)' : P.surfaceAlt,
+                color: scannerTab !== 'movers' || hasLiveQuotes ? P.green : P.muted,
                 whiteSpace: 'nowrap',
               }}
             >
-              {hasLiveQuotes ? 'LIVE' : 'SYNCING'}
+              {scannerTab !== 'movers' ? 'NSE EDGE' : hasLiveQuotes ? 'LIVE' : 'SYNCING'}
             </span>
-            {onRefreshQuotes && (
-              <button
-                type="button"
-                aria-label="Refresh Scanner"
-                onClick={onRefreshQuotes}
-                disabled={isRefreshing}
-                style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 8,
-                  border: `1px solid ${P.borderStrong}`,
-                  backgroundColor: P.surfaceAlt,
-                  color: P.text,
-                  display: 'grid',
-                  placeItems: 'center',
-                  cursor: 'pointer',
-                }}
-              >
-                <RefreshCw size={13} />
-              </button>
-            )}
+            <button
+              type="button"
+              aria-label="Refresh Scanner"
+              onClick={() => {
+                if (scannerTab === 'movers') {
+                  onRefreshQuotes?.();
+                } else {
+                  setInstRefreshSignal((n) => n + 1);
+                }
+              }}
+              disabled={scannerTab === 'movers' && isRefreshing}
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: 8,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: P.text,
+                display: 'grid',
+                placeItems: 'center',
+                cursor: 'pointer',
+              }}
+            >
+              <RefreshCw size={13} />
+            </button>
           </div>
         </div>
 
-        {/* Market Breadth Bar */}
+        {/* Primary 4-Tab Institutional Scanner Switcher */}
         <div
+          role="tablist"
+          aria-label="Scanner sections"
           style={{
-            padding: '8px 10px',
+            display: 'grid',
+            gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+            gap: 5,
+            padding: 3,
             borderRadius: 10,
             backgroundColor: P.inputBg,
             border: `1px solid ${P.border}`,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 6,
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 700 }}>
-            <span style={{ color: P.green }}>▲ Advancing: {breadth.adv}</span>
-            <span style={{ color: P.muted }}>
-              {breadth.hasData ? `Breadth ${breadth.advPct}%` : 'Waiting for quotes'}
-            </span>
-            <span style={{ color: P.red }}>▼ Declining: {breadth.dec}</span>
-          </div>
-          <div
-            style={{
-              height: 6,
-              borderRadius: 999,
-              backgroundColor: breadth.hasData ? 'rgba(242, 54, 69, 0.35)' : P.surfaceAlt,
-              overflow: 'hidden',
-            }}
-          >
-            {breadth.hasData && (
-              <div
-                style={{
-                  width: `${breadth.advPct}%`,
-                  height: '100%',
-                  backgroundColor: P.green,
-                  transition: 'width 0.3s ease',
-                }}
-              />
-            )}
-          </div>
-        </div>
-
-        {/* Filter Chips (scrollable cleanly at 360px) */}
-        <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 2 }}>
           {(
             [
+              { id: 'sector', label: 'Sector' },
+              { id: 'fii-dii', label: 'FII / DII' },
+              { id: 'delivery', label: 'Delivery' },
               { id: 'movers', label: 'Movers' },
-              { id: 'gainers', label: 'Gainers' },
-              { id: 'losers', label: 'Losers' },
-              { id: 'forex', label: 'FX & Gold' },
             ] as const
-          ).map((f) => {
-            const active = filter === f.id;
+          ).map((t) => {
+            const active = scannerTab === t.id;
             return (
               <button
-                key={f.id}
+                key={t.id}
                 type="button"
-                onClick={() => {
-                  setFilter(f.id);
-                  setVisibleLimit(60);
-                }}
+                role="tab"
+                aria-selected={active}
+                data-testid={`scanner-tab-${t.id}`}
+                onClick={() => setScannerTab(t.id)}
                 style={{
-                  flex: 1,
-                  minWidth: 74,
-                  padding: '6px 8px',
-                  borderRadius: 8,
-                  border: `1px solid ${active ? P.accent : P.border}`,
-                  backgroundColor: active ? P.accentSoft : P.surfaceAlt,
-                  color: active ? P.accentText : P.text,
-                  fontSize: 11,
-                  fontWeight: 700,
+                  padding: '7px 4px',
+                  borderRadius: 7,
+                  border: active ? `1px solid ${P.accent}` : '1px solid transparent',
+                  backgroundColor: active ? P.accentSoft : 'transparent',
+                  color: active ? P.accentText : P.muted,
+                  fontSize: 11.5,
+                  fontWeight: 800,
                   whiteSpace: 'nowrap',
                   cursor: 'pointer',
                 }}
               >
-                {f.label}
+                {t.label}
               </button>
             );
           })}
         </div>
+
+        {scannerTab === 'movers' && (
+          <>
+            {/* Market Breadth Bar */}
+            <div
+              style={{
+                padding: '8px 10px',
+                borderRadius: 10,
+                backgroundColor: P.inputBg,
+                border: `1px solid ${P.border}`,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 700 }}>
+                <span style={{ color: P.green }}>▲ Advancing: {breadth.adv}</span>
+                <span style={{ color: P.muted }}>
+                  {breadth.hasData ? `Breadth ${breadth.advPct}%` : 'Waiting for quotes'}
+                </span>
+                <span style={{ color: P.red }}>▼ Declining: {breadth.dec}</span>
+              </div>
+              <div
+                style={{
+                  height: 6,
+                  borderRadius: 999,
+                  backgroundColor: breadth.hasData ? 'rgba(242, 54, 69, 0.35)' : P.surfaceAlt,
+                  overflow: 'hidden',
+                }}
+              >
+                {breadth.hasData && (
+                  <div
+                    style={{
+                      width: `${breadth.advPct}%`,
+                      height: '100%',
+                      backgroundColor: P.green,
+                      transition: 'width 0.3s ease',
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+
+            {/* Filter Chips (scrollable cleanly at 360px) */}
+            <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 2 }}>
+              {(
+                [
+                  { id: 'movers', label: 'Movers' },
+                  { id: 'gainers', label: 'Gainers' },
+                  { id: 'losers', label: 'Losers' },
+                  { id: 'forex', label: 'FX & Gold' },
+                ] as const
+              ).map((f) => {
+                const active = filter === f.id;
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setFilter(f.id);
+                      setVisibleLimit(60);
+                    }}
+                    style={{
+                      flex: 1,
+                      minWidth: 74,
+                      padding: '6px 8px',
+                      borderRadius: 8,
+                      border: `1px solid ${active ? P.accent : P.border}`,
+                      backgroundColor: active ? P.accentSoft : P.surfaceAlt,
+                      color: active ? P.accentText : P.text,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      whiteSpace: 'nowrap',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {f.label}
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Scanner Cards */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+      {/* Institutional Lazy Panels (Sector Rotation, FII/DII Flow, NSE Delivery Accumulation) */}
+      {scannerTab !== 'movers' ? (
+        <Suspense
+          fallback={
+            <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {[0, 1, 2, 3].map((k) => (
+                <div
+                  key={k}
+                  style={{
+                    height: 66,
+                    borderRadius: 12,
+                    backgroundColor: P.surface,
+                    border: `1px solid ${P.border}`,
+                    opacity: 0.65,
+                  }}
+                />
+              ))}
+            </div>
+          }
+        >
+          <LazyInstitutionalScannerPanels
+            mode={scannerTab}
+            palette={P}
+            serverUrl={serverUrl}
+            symbols={symbols}
+            favorites={favorites}
+            onToggleFavorite={onToggleFavorite}
+            onSelectSymbol={onSelectSymbol}
+            refreshSignal={instRefreshSignal}
+          />
+        </Suspense>
+      ) : (
+        /* Movers Scanner Cards */
+        <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
         {visibleRanked.map((s) => {
           const q = quotes[s.id];
           const pct = typeof q?.changePct === 'number' && Number.isFinite(q.changePct) ? q.changePct : null;
@@ -921,6 +1023,7 @@ export const MobileScannerScreen: React.FC<{
           </div>
         )}
       </div>
+      )}
     </div>
   );
 });
