@@ -1,6 +1,6 @@
 {
   "name": "insiderview-desktop",
-  "version": "0.2.0-beta.5",
+  "version": "0.2.0-beta.6",
   "private": true,
   "description": "Insiderview Desktop — Professional Windows Charting & Market Analysis Platform",
   "author": "Insiderview Technologies <contact@insiderview.com>",
@@ -19,7 +19,7 @@
     "deploy:cloud": "npm --prefix cloudflare/worker run deploy",
     "build:electron": "tsc -p tsconfig.node.json",
     "dev:electron": "npm.cmd run build:electron && electron .",
-    "build": "tsc -p tsconfig.json && vite build && npm.cmd run build:electron",
+    "build": "tsc -p tsconfig.json && vite build && npm run build:electron",
     "pack:installer": "node scripts/verify-windows-signing.mjs && npm run build && electron-builder --win --x64 && powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows-artifact-signatures.ps1",
     "dist": "npm run pack:installer",
     "release:bump": "node scripts/release-all.mjs --bump-only",

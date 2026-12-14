@@ -138,17 +138,30 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Setup Android SDK (Ubuntu pre-installed SDK + Licenses)
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          fi
+          echo "Using Android SDK: $SDK_ROOT"
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" || \
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37" || true
 
       - name: Install dependencies
         run: npm ci
@@ -169,8 +182,12 @@ jobs:
           mkdir -p android-dist
           sed -i 's/\r$//' android/gradlew
           chmod +x android/gradlew
+          export INSIDERVIEW_STORE_PASSWORD="$(printf '%s' "$INSIDERVIEW_STORE_PASSWORD" | tr -d '\r\n')"
+          export INSIDERVIEW_KEY_ALIAS="$(printf '%s' "$INSIDERVIEW_KEY_ALIAS" | tr -d '\r\n')"
+          export INSIDERVIEW_KEY_PASSWORD="$(printf '%s' "$INSIDERVIEW_KEY_PASSWORD" | tr -d '\r\n')"
           if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$INSIDERVIEW_STORE_PASSWORD" && -n "$INSIDERVIEW_KEY_ALIAS" && -n "$INSIDERVIEW_KEY_PASSWORD" ]]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/insiderview-release-upload.jks
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > android/insiderview-release-upload.jks
+            ls -lh android/insiderview-release-upload.jks
             export INSIDERVIEW_KEYSTORE_PATH="insiderview-release-upload.jks"
             (cd android && ./gradlew assembleRelease --no-daemon)
             cp android/app/build/outputs/apk/release/app-release.apk "android-dist/Insiderview-Mobile-${RELEASE_VERSION}.apk"
@@ -204,7 +221,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Check Cloudflare Credentials
@@ -212,7 +229,8 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          if [[ -n "$CLOUDFLARE_API_TOKEN" ]]; then
+          TOKEN_CLEAN="$(printf '%s' "$CLOUDFLARE_API_TOKEN" | tr -d '[:space:]')"
+          if [[ -n "$TOKEN_CLEAN" ]]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
@@ -229,16 +247,25 @@ jobs:
         if: steps.cf_check.outputs.enabled == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '5b2de38071214bf97fc53ad62ae2ea34' }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         working-directory: cloudflare/worker
-        run: npx wrangler deploy --keep-vars
+        run: |
+          export CLOUDFLARE_API_TOKEN="$(printf '%s' "$CLOUDFLARE_API_TOKEN" | tr -d '[:space:]')"
+          export CLOUDFLARE_ACCOUNT_ID="$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | tr -d '[:space:]')"
+          [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] || export CLOUDFLARE_ACCOUNT_ID="5b2de38071214bf97fc53ad62ae2ea34"
+          node -v
+          ./node_modules/.bin/wrangler --version
+          ./node_modules/.bin/wrangler deploy --keep-vars
 
       - name: Build & Deploy Web to Cloudflare Pages (insiderview-web)
         if: steps.cf_check.outputs.enabled == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '5b2de38071214bf97fc53ad62ae2ea34' }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
+          export CLOUDFLARE_API_TOKEN="$(printf '%s' "$CLOUDFLARE_API_TOKEN" | tr -d '[:space:]')"
+          export CLOUDFLARE_ACCOUNT_ID="$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | tr -d '[:space:]')"
+          [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] || export CLOUDFLARE_ACCOUNT_ID="5b2de38071214bf97fc53ad62ae2ea34"
           npm run build
           ./cloudflare/worker/node_modules/.bin/wrangler pages deploy dist --project-name=insiderview-web --branch=main
 
