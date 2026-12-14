@@ -1032,7 +1032,7 @@ export class OfflineUpdaterService {
   public async launchPendingInstallerAndShutdown(hooks: {
     beforeSpawnStopBackend: () => Promise<void>;
     triggerAppExit: () => Promise<void>;
-    spawnInstallerFn?: (installerPath: string) => void;
+    spawnInstallerFn?: (installerPath: string, args: string[]) => void;
   }): Promise<{ started: boolean; fileName: string; version: string | null }> {
     const target = this.candidate;
     if (!target || !target.filePath) {
@@ -1058,10 +1058,12 @@ export class OfflineUpdaterService {
 
     await hooks.beforeSpawnStopBackend();
 
+    const installerArgs = process.platform === 'win32' ? ['--updated'] : [];
+
     if (hooks.spawnInstallerFn) {
-      hooks.spawnInstallerFn(target.filePath);
+      hooks.spawnInstallerFn(target.filePath, installerArgs);
     } else {
-      const child = spawn(target.filePath, [], {
+      const child = spawn(target.filePath, installerArgs, {
         detached: true,
         stdio: 'ignore',
         windowsHide: false,

@@ -1862,11 +1862,17 @@ export function registerIpcHandlers(
   handleSecure('updater:install', async () => {
     return await updater.launchPendingInstallerAndShutdown({
       beforeSpawnStopBackend: async () => {
-        await supervisor.stop();
+        await Promise.allSettled([
+          supervisor.stop(),
+          watchdog ? watchdog.stop() : Promise.resolve(),
+        ]);
       },
       triggerAppExit: async () => {
         if (orchestrator) {
-          await orchestrator.requestShutdown({ reason: 'MENU_EXIT' });
+          await orchestrator.requestShutdown({
+            reason: 'MENU_EXIT',
+            skipRendererNotify: true,
+          });
         } else if (typeof app.quit === 'function') {
           app.quit();
         }

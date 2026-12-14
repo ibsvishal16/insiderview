@@ -408,4 +408,53 @@ releaseNotes: |
       expect(installSpy).toHaveBeenCalledTimes(1);
     });
   });
+
+  it('prevents NSIS MAX_PATH upgrade failures: excludes @capacitor from Desktop packaging, cleans legacy installs pre-uninstall, and passes --updated on win32', async () => {
+    const repoRoot = path.resolve(__dirname, '..', '..');
+    const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const prodDeps = Object.keys(pkg.dependencies ?? {});
+    expect(prodDeps.filter((d) => d.startsWith('@capacitor/'))).toEqual([]);
+    expect(Object.keys(pkg.devDependencies ?? {})).toContain('@capacitor/android');
+
+    const builderYml = fs.readFileSync(path.join(repoRoot, 'electron-builder.yml'), 'utf8');
+    expect(builderYml).toContain('!**/node_modules/@capacitor{,/**/*}');
+
+    const installerNsh = fs.readFileSync(path.join(repoRoot, 'build', 'installer.nsh'), 'utf8');
+    expect(installerNsh).toContain('Section "-PreInstallCleanup"');
+    expect(installerNsh).toContain('resources\\app.asar.unpacked\\node_modules\\@capacitor');
+    expect(installerNsh).toContain('\\\\?\\${TARGET_DIR}\\resources\\app.asar.unpacked\\node_modules\\@capacitor');
+    expect(installerNsh).not.toMatch(/taskkill\.exe"?\s+[^\r\n]*\/T\b/i);
+
+    const updater = await import(/* @vite-ignore */ updaterModulePath);
+    const userData = path.join(tempRoot, 'win-args-userdata');
+    const updatesDir = path.join(tempRoot, 'win-args-updates');
+    fs.mkdirSync(userData, { recursive: true });
+    fs.mkdirSync(updatesDir, { recursive: true });
+    fs.writeFileSync(path.join(updatesDir, 'Insiderview Desktop Setup-0.9.0.exe'), Buffer.from('NEW'));
+
+    const service = new updater.OfflineUpdaterService({
+      userDataPath: userData,
+      currentVersion: '0.2.0',
+      appName: 'Insiderview Desktop',
+      isPackaged: true,
+    });
+    await service.setFolderAndCheck(updatesDir);
+
+    let capturedArgs: string[] = [];
+    await service.launchPendingInstallerAndShutdown({
+      beforeSpawnStopBackend: async () => {},
+      spawnInstallerFn: (_p: string, args: string[]) => {
+        capturedArgs = args;
+      },
+      triggerAppExit: async () => {},
+    });
+    if (process.platform === 'win32') {
+      expect(capturedArgs).toEqual(['--updated']);
+    } else {
+      expect(capturedArgs).toEqual([]);
+    }
+  });
 });
