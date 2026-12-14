@@ -1061,6 +1061,7 @@ export default {
         url.pathname === '/api/market/symbols' ||
         url.pathname === '/api/market/instruments' ||
         url.pathname === '/api/options/chain' ||
+        url.pathname === '/api/app/latest-release' ||
         url.pathname.startsWith('/api/scanner/'));
 
     const edgeCache =
