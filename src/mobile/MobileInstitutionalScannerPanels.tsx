@@ -25,6 +25,8 @@ interface SectorRotationItem {
   pct1m: number;
   activePct: number;
   activeRs: number;
+  trendRs?: number;
+  momentumRs?: number;
   quadrant: string;
   flowDirection: 'INFLOW' | 'OUTFLOW' | string;
   flowScore: number;
@@ -223,9 +225,12 @@ export const MobileInstitutionalScannerPanels: React.FC<{
 }) => {
   const baseUrl = (serverUrl || DEFAULT_CLOUD_SYNC_URL).replace(/\/+$/, '');
 
-  // Per-tab lightweight filters
+  // Per-tab lightweight filters & interactive chart selection
   const [sectorTf, setSectorTf] = useState<'1D' | '1W' | '1M'>('1D');
+  const [selectedSectorIndex, setSelectedSectorIndex] = useState<string | null>(null);
   const [fiiDays, setFiiDays] = useState<10 | 20 | 30>(10);
+  const [fiiChartMetric, setFiiChartMetric] = useState<'idx-fut' | 'long-pct' | 'options' | 'cash'>('idx-fut');
+  const [selectedFiiDayIdx, setSelectedFiiDayIdx] = useState<number | null>(null);
   const [minDelivPct, setMinDelivPct] = useState<40 | 50 | 60>(40);
   const [delivSignalFilter, setDelivSignalFilter] = useState<'ALL' | 'ACCUMULATION' | 'DISTRIBUTION'>('ALL');
   const [delivVisible, setDelivVisible] = useState(40);
@@ -515,6 +520,275 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                 </div>
               </div>
             </div>
+
+            {/* 4-Quadrant Rotation Map (vs NIFTY 50) — Matches Desktop Institutional RRG */}
+            {sectors.length > 0 && (() => {
+              const W = 340;
+              const H = 205;
+              const padL = 14;
+              const padR = 14;
+              const padT = 16;
+              const padB = 16;
+              const plotW = W - padL - padR;
+              const plotH = H - padT - padB;
+
+              const getTrend = (s: SectorRotationItem) =>
+                typeof s.trendRs === 'number' && Number.isFinite(s.trendRs) ? s.trendRs : s.activeRs;
+              const getMom = (s: SectorRotationItem) =>
+                typeof s.momentumRs === 'number' && Number.isFinite(s.momentumRs)
+                  ? s.momentumRs
+                  : Number.isFinite(s.pct1d)
+                    ? s.pct1d - (Number.isFinite(s.pct1w) ? s.pct1w * 0.2 : 0)
+                    : s.activeRs;
+
+              let maxAbsX = 2.0;
+              let maxAbsY = 1.8;
+              for (const s of sectors) {
+                maxAbsX = Math.max(maxAbsX, Math.abs(getTrend(s)) * 1.2);
+                maxAbsY = Math.max(maxAbsY, Math.abs(getMom(s)) * 1.25);
+              }
+              const toX = (v: number) => padL + ((v + maxAbsX) / (2 * maxAbsX)) * plotW;
+              const toY = (v: number) => padT + (1 - (v + maxAbsY) / (2 * maxAbsY)) * plotH;
+              const midX = toX(0);
+              const midY = toY(0);
+
+              const activeSec =
+                sectors.find((s) => s.index === selectedSectorIndex) ?? sectors[0] ?? null;
+              const dotColor = (quad: string) => {
+                const u = String(quad || '').toUpperCase();
+                if (u.includes('LEAD')) return '#10B981';
+                if (u.includes('IMPROV')) return '#3B82F6';
+                if (u.includes('WEAK')) return '#F59E0B';
+                return '#F23645';
+              };
+
+              const sortedByRs = [...sectors].sort((a, b) => b.activeRs - a.activeRs);
+              let maxAbsRs = 0.5;
+              for (const s of sortedByRs) {
+                if (Number.isFinite(s.activeRs)) {
+                  maxAbsRs = Math.max(maxAbsRs, Math.abs(s.activeRs));
+                }
+              }
+
+              return (
+                <>
+                  <div
+                    data-testid="mobile-sector-quadrant-map"
+                    style={{
+                      padding: '10px 10px 8px',
+                      borderRadius: 12,
+                      backgroundColor: P.surface,
+                      border: `1px solid ${P.border}`,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <span style={{ fontSize: 12, fontWeight: 800, color: P.textStrong }}>
+                        4-Quadrant Rotation Map (vs NIFTY 50)
+                      </span>
+                      <span style={{ fontSize: 9.5, color: P.muted, fontWeight: 600 }}>
+                        X: Trend RS · Y: Momentum
+                      </span>
+                    </div>
+
+                    <svg
+                      viewBox={`0 0 ${W} ${H}`}
+                      style={{ width: '100%', height: 205, display: 'block', userSelect: 'none' }}
+                    >
+                      {/* Top-Left: Improving */}
+                      <rect x={padL} y={padT} width={midX - padL} height={midY - padT} fill="rgba(59, 130, 246, 0.10)" />
+                      {/* Top-Right: Leading */}
+                      <rect x={midX} y={padT} width={W - padR - midX} height={midY - padT} fill="rgba(16, 185, 129, 0.12)" />
+                      {/* Bottom-Left: Lagging */}
+                      <rect x={padL} y={midY} width={midX - padL} height={H - padB - midY} fill="rgba(242, 54, 69, 0.11)" />
+                      {/* Bottom-Right: Weakening */}
+                      <rect x={midX} y={midY} width={W - padR - midX} height={H - padB - midY} fill="rgba(245, 158, 11, 0.10)" />
+
+                      {/* Crosshair Axes */}
+                      <line x1={padL} y1={midY} x2={W - padR} y2={midY} stroke={P.borderStrong} strokeDasharray="3 3" strokeWidth="1" />
+                      <line x1={midX} y1={padT} x2={midX} y2={H - padB} stroke={P.borderStrong} strokeDasharray="3 3" strokeWidth="1" />
+
+                      {/* Quadrant Labels */}
+                      <text x={padL + 5} y={padT + 11} fill="#60A5FA" fontSize="8" fontWeight="700">IMPROVING (Inflow)</text>
+                      <text x={W - padR - 5} y={padT + 11} textAnchor="end" fill="#10B981" fontSize="8" fontWeight="700">LEADING (Strong)</text>
+                      <text x={padL + 5} y={H - padB - 5} fill="#F87171" fontSize="8" fontWeight="700">LAGGING (Outflow)</text>
+                      <text x={W - padR - 5} y={H - padB - 5} textAnchor="end" fill="#F59E0B" fontSize="8" fontWeight="700">WEAKENING</text>
+
+                      {/* Sector Dots */}
+                      {sectors.map((s) => {
+                        const cx = Math.max(padL + 8, Math.min(W - padR - 8, toX(getTrend(s))));
+                        const cy = Math.max(padT + 16, Math.min(H - padB - 14, toY(getMom(s))));
+                        const isSel = activeSec?.index === s.index;
+                        const fill = dotColor(s.quadrant);
+                        const labelAnchor = cx > W - 68 ? 'end' : 'start';
+                        const labelDx = labelAnchor === 'end' ? -7 : 7;
+                        return (
+                          <g
+                            key={s.index}
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => setSelectedSectorIndex(s.index)}
+                          >
+                            {isSel && (
+                              <circle
+                                cx={cx}
+                                cy={cy}
+                                r={8}
+                                fill="none"
+                                stroke="#FFFFFF"
+                                strokeWidth="1.6"
+                                opacity="0.9"
+                              />
+                            )}
+                            <circle cx={cx} cy={cy} r={isSel ? 5 : 3.8} fill={fill} />
+                            <text
+                              x={cx + labelDx}
+                              y={cy + 3}
+                              textAnchor={labelAnchor}
+                              fill={isSel ? P.textStrong : P.text}
+                              fontSize={isSel ? '8.5' : '7.5'}
+                              fontWeight={isSel ? '800' : '600'}
+                            >
+                              {s.shortName}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </svg>
+
+                    {activeSec && (
+                      <div
+                        style={{
+                          padding: '6px 8px',
+                          borderRadius: 8,
+                          backgroundColor: P.inputBg,
+                          border: `1px solid ${P.border}`,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          fontSize: 10.5,
+                        }}
+                      >
+                        <span style={{ fontWeight: 800, color: P.textStrong }}>
+                          {activeSec.index}
+                        </span>
+                        <span style={{ fontWeight: 700, color: activeSec.activeRs >= 0 ? P.green : P.red, fontVariantNumeric: 'tabular-nums' }}>
+                          {formatSignedPct(activeSec.activePct)} · RS {formatSignedPct(activeSec.activeRs)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Relative Strength Diverging Horizontal Bar Chart */}
+                  <div
+                    data-testid="mobile-sector-rs-bars"
+                    style={{
+                      padding: '10px 11px',
+                      borderRadius: 12,
+                      backgroundColor: P.surface,
+                      border: `1px solid ${P.border}`,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <span style={{ fontSize: 12, fontWeight: 800, color: P.textStrong }}>
+                        Relative Strength ({sectorTf}) vs NIFTY 50
+                      </span>
+                      <span style={{ fontSize: 9.5, color: P.muted, fontWeight: 600 }}>
+                        Inflow ↑ / Outflow ↓
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      {sortedByRs.slice(0, 12).map((sec) => {
+                        const isPos = sec.activeRs >= 0;
+                        const halfPct = Math.min(48, Math.max(3, (Math.abs(sec.activeRs) / maxAbsRs) * 48));
+                        const isSel = activeSec?.index === sec.index;
+                        return (
+                          <button
+                            key={`rs-${sec.index}`}
+                            type="button"
+                            onClick={() => setSelectedSectorIndex(sec.index)}
+                            style={{
+                              width: '100%',
+                              display: 'grid',
+                              gridTemplateColumns: '76px 1fr 52px',
+                              alignItems: 'center',
+                              gap: 6,
+                              padding: '3px 4px',
+                              borderRadius: 6,
+                              border: 'none',
+                              backgroundColor: isSel ? P.surfaceAlt : 'transparent',
+                              cursor: 'pointer',
+                              textAlign: 'left',
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                color: P.textStrong,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {sec.shortName}
+                            </span>
+                            <div
+                              style={{
+                                position: 'relative',
+                                height: 8,
+                                borderRadius: 99,
+                                backgroundColor: P.inputBg,
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  position: 'absolute',
+                                  left: '50%',
+                                  top: 0,
+                                  bottom: 0,
+                                  width: 1,
+                                  backgroundColor: P.borderStrong,
+                                }}
+                              />
+                              <div
+                                style={{
+                                  position: 'absolute',
+                                  top: 1,
+                                  bottom: 1,
+                                  left: isPos ? '50%' : `${50 - halfPct}%`,
+                                  width: `${halfPct}%`,
+                                  borderRadius: 99,
+                                  backgroundColor: isPos ? P.green : P.red,
+                                }}
+                              />
+                            </div>
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 800,
+                                textAlign: 'right',
+                                fontVariantNumeric: 'tabular-nums',
+                                color: isPos ? P.green : P.red,
+                              }}
+                            >
+                              {formatSignedPct(sec.activeRs)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
 
             {/* Sector Cards */}
             {sectors.map((sec) => {
@@ -815,6 +1089,328 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                 </div>
               </div>
             )}
+
+            {/* Multi-Line FII / DII Institutional Positioning Trend Graph (Matches Desktop) */}
+            {history.length > 0 && (() => {
+              const chrono = [...history].reverse(); // oldest -> newest left-to-right
+              const W = 340;
+              const H = 164;
+              const padL = 42;
+              const padR = 12;
+              const padT = 14;
+              const padB = 24;
+              const plotW = W - padL - padR;
+              const plotH = H - padT - padB;
+
+              type ChartSeries = { key: string; label: string; color: string; values: Array<number | null> };
+              let series: ChartSeries[] = [];
+              let unitFmt = (v: number) => formatCompactSigned(v);
+              let refValue: number | null = 0;
+
+              if (fiiChartMetric === 'idx-fut') {
+                series = [
+                  {
+                    key: 'fii',
+                    label: 'FII Idx Fut',
+                    color: '#3B82F6',
+                    values: chrono.map((d) => (typeof d.fno?.fiiFutIdxNet === 'number' ? d.fno.fiiFutIdxNet : null)),
+                  },
+                  {
+                    key: 'dii',
+                    label: 'DII Idx Fut',
+                    color: '#10B981',
+                    values: chrono.map((d) => (typeof d.fno?.diiFutIdxNet === 'number' ? d.fno.diiFutIdxNet : null)),
+                  },
+                  {
+                    key: 'client',
+                    label: 'Client Idx Fut',
+                    color: '#F59E0B',
+                    values: chrono.map((d) => (typeof d.fno?.clientFutIdxNet === 'number' ? d.fno.clientFutIdxNet : null)),
+                  },
+                ];
+              } else if (fiiChartMetric === 'long-pct') {
+                refValue = 50;
+                unitFmt = (v: number) => `${v.toFixed(0)}%`;
+                series = [
+                  {
+                    key: 'fiiLong',
+                    label: 'FII Long %',
+                    color: '#38BDF8',
+                    values: chrono.map((d) =>
+                      typeof d.fno?.fiiFutIdxLongPct === 'number' ? d.fno.fiiFutIdxLongPct : null,
+                    ),
+                  },
+                  {
+                    key: 'clientLong',
+                    label: 'Client Long %',
+                    color: '#F59E0B',
+                    values: chrono.map((d) =>
+                      typeof d.fno?.clientFutIdxLongPct === 'number' ? d.fno.clientFutIdxLongPct : null,
+                    ),
+                  },
+                ];
+              } else if (fiiChartMetric === 'options') {
+                series = [
+                  {
+                    key: 'fiiCall',
+                    label: 'FII Call Net',
+                    color: '#10B981',
+                    values: chrono.map((d) =>
+                      typeof d.fno?.fiiOptCallNet === 'number' ? d.fno.fiiOptCallNet : null,
+                    ),
+                  },
+                  {
+                    key: 'fiiPut',
+                    label: 'FII Put Net',
+                    color: '#F23645',
+                    values: chrono.map((d) =>
+                      typeof d.fno?.fiiOptPutNet === 'number' ? d.fno.fiiOptPutNet : null,
+                    ),
+                  },
+                ];
+              } else {
+                unitFmt = (v: number) => `${v >= 0 ? '+' : ''}${Math.round(v)}Cr`;
+                series = [
+                  {
+                    key: 'fiiCash',
+                    label: 'FII Cash',
+                    color: '#3B82F6',
+                    values: chrono.map((d) => (typeof d.cash?.fiiNetCr === 'number' ? d.cash.fiiNetCr : null)),
+                  },
+                  {
+                    key: 'diiCash',
+                    label: 'DII Cash',
+                    color: '#10B981',
+                    values: chrono.map((d) => (typeof d.cash?.diiNetCr === 'number' ? d.cash.diiNetCr : null)),
+                  },
+                ];
+              }
+
+              const activeSeries = series.filter((s) => s.values.some((v) => v !== null));
+              const allNums = activeSeries.flatMap((s) => s.values.filter((v): v is number => v !== null));
+              let minV = fiiChartMetric === 'long-pct' ? 0 : -10;
+              let maxV = fiiChartMetric === 'long-pct' ? 100 : 10;
+              if (allNums.length > 0 && fiiChartMetric !== 'long-pct') {
+                const rawMin = Math.min(...allNums, 0);
+                const rawMax = Math.max(...allNums, 0);
+                const maxMag = Math.max(Math.abs(rawMin), Math.abs(rawMax), 1) * 1.12;
+                minV = -maxMag;
+                maxV = maxMag;
+              }
+              const spanV = Math.max(1e-6, maxV - minV);
+              const xFor = (idx: number) =>
+                chrono.length <= 1 ? padL + plotW / 2 : padL + (idx / (chrono.length - 1)) * plotW;
+              const yFor = (val: number) => padT + (1 - (val - minV) / spanV) * plotH;
+
+              const yTicks = [maxV, (maxV + minV) / 2, minV];
+              const xLabelIndices =
+                chrono.length <= 3
+                  ? chrono.map((_, i) => i)
+                  : [0, Math.floor((chrono.length - 1) / 2), chrono.length - 1];
+              const focusedIdx =
+                selectedFiiDayIdx !== null && selectedFiiDayIdx >= 0 && selectedFiiDayIdx < chrono.length
+                  ? selectedFiiDayIdx
+                  : chrono.length - 1;
+              const focusedDay = chrono[focusedIdx];
+
+              return (
+                <div
+                  data-testid="mobile-fii-dii-trend-chart"
+                  style={{
+                    padding: '10px 10px 9px',
+                    borderRadius: 12,
+                    backgroundColor: P.surface,
+                    border: `1px solid ${P.border}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  {/* Metric Switcher Pills */}
+                  <div style={{ display: 'flex', gap: 5, overflowX: 'auto', scrollbarWidth: 'none' }}>
+                    {(
+                      [
+                        { id: 'idx-fut', label: 'FII & DII Idx Fut Net' },
+                        { id: 'long-pct', label: 'FII Idx Long %' },
+                        { id: 'options', label: 'FII Idx Options Net' },
+                        { id: 'cash', label: 'Cash Net (₹ Cr)' },
+                      ] as const
+                    ).map((m) => {
+                      const active = fiiChartMetric === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          data-testid={`mobile-fii-metric-${m.id}`}
+                          onClick={() => setFiiChartMetric(m.id)}
+                          style={{
+                            padding: '4px 9px',
+                            borderRadius: 7,
+                            border: `1px solid ${active ? P.accent : P.border}`,
+                            backgroundColor: active ? P.accent : P.inputBg,
+                            color: active ? '#FFFFFF' : P.muted,
+                            fontSize: 10,
+                            fontWeight: 700,
+                            whiteSpace: 'nowrap',
+                            flexShrink: 0,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {m.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Legend Chips */}
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: 10, fontWeight: 700 }}>
+                    {activeSeries.map((s) => (
+                      <span key={s.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: P.text }}>
+                        <span style={{ width: 7, height: 7, borderRadius: 99, backgroundColor: s.color }} />
+                        {s.label}
+                      </span>
+                    ))}
+                  </div>
+
+                  {/* Responsive Multi-Line SVG */}
+                  {activeSeries.length === 0 ? (
+                    <div style={{ padding: '18px 8px', textAlign: 'center', fontSize: 11, color: P.muted }}>
+                      No session history available for this metric yet.
+                    </div>
+                  ) : (
+                    <svg
+                      viewBox={`0 0 ${W} ${H}`}
+                      style={{ width: '100%', height: 164, display: 'block', userSelect: 'none' }}
+                    >
+                      {/* Horizontal gridlines & Y ticks */}
+                      {yTicks.map((tv, idx) => {
+                        const y = yFor(tv);
+                        return (
+                          <g key={`yt-${idx}`}>
+                            <line x1={padL} y1={y} x2={W - padR} y2={y} stroke={P.border} strokeWidth="1" />
+                            <text x={padL - 5} y={y + 3} textAnchor="end" fill={P.muted} fontSize="8" fontWeight="600">
+                              {unitFmt(tv)}
+                            </text>
+                          </g>
+                        );
+                      })}
+
+                      {/* Reference zero / 50% dashed axis */}
+                      {refValue !== null && refValue >= minV && refValue <= maxV && (
+                        <line
+                          x1={padL}
+                          y1={yFor(refValue)}
+                          x2={W - padR}
+                          y2={yFor(refValue)}
+                          stroke={P.borderStrong}
+                          strokeDasharray="3 3"
+                          strokeWidth="1"
+                        />
+                      )}
+
+                      {/* Focused day vertical highlight */}
+                      <line
+                        x1={xFor(focusedIdx)}
+                        y1={padT}
+                        x2={xFor(focusedIdx)}
+                        y2={H - padB}
+                        stroke={P.accent}
+                        strokeOpacity="0.45"
+                        strokeDasharray="2 2"
+                        strokeWidth="1"
+                      />
+
+                      {/* Series polylines + points */}
+                      {activeSeries.map((s) => {
+                        const pts = s.values
+                          .map((v, idx) => (v !== null ? `${xFor(idx).toFixed(1)},${yFor(v).toFixed(1)}` : null))
+                          .filter((p): p is string => p !== null);
+                        return (
+                          <g key={s.key}>
+                            {pts.length >= 2 && (
+                              <polyline
+                                fill="none"
+                                stroke={s.color}
+                                strokeWidth="2"
+                                strokeLinejoin="round"
+                                strokeLinecap="round"
+                                points={pts.join(' ')}
+                              />
+                            )}
+                            {s.values.map((v, idx) => {
+                              if (v === null) return null;
+                              const isSel = idx === focusedIdx;
+                              return (
+                                <circle
+                                  key={`${s.key}-${idx}`}
+                                  cx={xFor(idx)}
+                                  cy={yFor(v)}
+                                  r={isSel ? 4.2 : 2.6}
+                                  fill={s.color}
+                                  stroke={isSel ? '#FFFFFF' : 'none'}
+                                  strokeWidth={isSel ? 1.4 : 0}
+                                  style={{ cursor: 'pointer' }}
+                                  onClick={() => setSelectedFiiDayIdx(idx)}
+                                />
+                              );
+                            })}
+                          </g>
+                        );
+                      })}
+
+                      {/* X-axis session dates */}
+                      {xLabelIndices.map((idx) => (
+                        <text
+                          key={`xt-${idx}`}
+                          x={xFor(idx)}
+                          y={H - 6}
+                          textAnchor={idx === 0 ? 'start' : idx === chrono.length - 1 ? 'end' : 'middle'}
+                          fill={P.muted}
+                          fontSize="8.5"
+                          fontWeight="600"
+                        >
+                          {chrono[idx]?.label || chrono[idx]?.date}
+                        </text>
+                      ))}
+                    </svg>
+                  )}
+
+                  {/* Interactive Tap Readout Pill */}
+                  {focusedDay && activeSeries.length > 0 && (
+                    <div
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: 8,
+                        backgroundColor: P.inputBg,
+                        border: `1px solid ${P.border}`,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        fontSize: 10,
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      <span style={{ fontWeight: 800, color: P.textStrong }}>
+                        {focusedDay.label || focusedDay.date}
+                      </span>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        {activeSeries.map((s) => {
+                          const v = s.values[focusedIdx];
+                          if (v === null) return null;
+                          return (
+                            <span key={s.key} style={{ color: s.color, fontWeight: 700 }}>
+                              {s.label.split(' ')[0]}: {unitFmt(v)}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Participant OI Matrix */}
             {participants.length > 0 && (

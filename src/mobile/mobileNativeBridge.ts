@@ -41,6 +41,28 @@ interface CapacitorWindow extends Window {
           symbol?: string;
           notificationId?: number;
         }) => Promise<{ ok: boolean; id?: number; reason?: string }>;
+        canInstallUpdates?: () => Promise<{ allowed: boolean }>;
+        openInstallPermissionSettings?: () => Promise<{ ok: boolean }>;
+        downloadAndInstallUpdate?: (opts: {
+          url: string;
+          version?: string;
+        }) => Promise<{
+          ok: boolean;
+          stage: 'downloading' | 'verifying' | 'permission_required' | 'installing' | 'error';
+          downloadedBytes?: number;
+          error?: string;
+        }>;
+        installCachedUpdate?: (opts: {
+          version?: string;
+        }) => Promise<{
+          ok: boolean;
+          stage: 'not_cached' | 'permission_required' | 'installing' | 'error';
+          error?: string;
+        }>;
+        addListener?: (
+          eventName: 'updateDownloadProgress',
+          listenerFunc: (data: MobileApkUpdateProgress) => void,
+        ) => Promise<{ remove: () => Promise<void> }> | { remove: () => void };
         getRuntimeDiagnostics?: () => Promise<{
           versionName: string;
           versionCode: number;
@@ -50,6 +72,7 @@ interface CapacitorWindow extends Window {
           isDebuggable: boolean;
           notificationsEnabled: boolean;
           hasFirebaseConfig: boolean;
+          canInstallUpdates?: boolean;
         }>;
       };
       PushNotifications?: {
@@ -158,6 +181,123 @@ export function syncMobileStatusBarTheme(theme: 'dark' | 'light' | 'midnight'): 
     }
   } catch {
     // ignore
+  }
+}
+
+export interface MobileApkUpdateProgress {
+  stage: 'idle' | 'downloading' | 'verifying' | 'permission_required' | 'installing' | 'error';
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  error?: string;
+}
+
+export function supportsNativeInAppApkUpdate(): boolean {
+  try {
+    return typeof getCap()?.Plugins?.InsiderviewNative?.downloadAndInstallUpdate === 'function';
+  } catch {
+    return false;
+  }
+}
+
+export function registerNativeUpdateProgressListener(
+  onProgress: (progress: MobileApkUpdateProgress) => void,
+): () => void {
+  const nativePlugin = getCap()?.Plugins?.InsiderviewNative;
+  if (!nativePlugin?.addListener) {
+    return () => {};
+  }
+  let handleRef: { remove: () => void | Promise<void> } | null = null;
+  let disposed = false;
+  try {
+    const maybePromise = nativePlugin.addListener('updateDownloadProgress', (data) => {
+      if (!data) return;
+      onProgress({
+        stage: data.stage || 'downloading',
+        progress: Number(data.progress) || 0,
+        downloadedBytes: Number(data.downloadedBytes) || 0,
+        totalBytes: Number(data.totalBytes) || 0,
+        error: data.error,
+      });
+    });
+    if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+      void (maybePromise as Promise<{ remove: () => Promise<void> }>).then((h) => {
+        if (disposed) {
+          void h.remove();
+        } else {
+          handleRef = h;
+        }
+      });
+    } else if (maybePromise && typeof (maybePromise as { remove?: unknown }).remove === 'function') {
+      handleRef = maybePromise as { remove: () => void };
+    }
+  } catch {
+    // ignore
+  }
+  return () => {
+    disposed = true;
+    try {
+      void handleRef?.remove?.();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export async function downloadAndInstallNativeApk(
+  url: string,
+  version?: string,
+): Promise<{
+  ok: boolean;
+  stage: 'downloading' | 'verifying' | 'permission_required' | 'installing' | 'error' | 'unsupported';
+  downloadedBytes?: number;
+  error?: string;
+}> {
+  const nativePlugin = getCap()?.Plugins?.InsiderviewNative;
+  if (!nativePlugin?.downloadAndInstallUpdate) {
+    return { ok: false, stage: 'unsupported', error: 'Native in-app updater unavailable.' };
+  }
+  try {
+    return await nativePlugin.downloadAndInstallUpdate({ url, version });
+  } catch (err) {
+    return {
+      ok: false,
+      stage: 'error',
+      error: err instanceof Error ? err.message : 'Unable to start in-app APK update.',
+    };
+  }
+}
+
+export async function installCachedNativeApk(version?: string): Promise<{
+  ok: boolean;
+  stage: 'not_cached' | 'permission_required' | 'installing' | 'error' | 'unsupported';
+  error?: string;
+}> {
+  const nativePlugin = getCap()?.Plugins?.InsiderviewNative;
+  if (!nativePlugin?.installCachedUpdate) {
+    return { ok: false, stage: 'unsupported' };
+  }
+  try {
+    return await nativePlugin.installCachedUpdate({ version });
+  } catch (err) {
+    return {
+      ok: false,
+      stage: 'error',
+      error: err instanceof Error ? err.message : 'Unable to install cached update.',
+    };
+  }
+}
+
+export async function openNativeInstallPermissionSettings(): Promise<boolean> {
+  const nativePlugin = getCap()?.Plugins?.InsiderviewNative;
+  if (!nativePlugin?.openInstallPermissionSettings) {
+    return false;
+  }
+  try {
+    const res = await nativePlugin.openInstallPermissionSettings();
+    return Boolean(res?.ok);
+  } catch {
+    return false;
   }
 }
 

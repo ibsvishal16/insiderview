@@ -135,18 +135,24 @@ import {
   type MobileThemeMode,
 } from './MobileScreens';
 import {
+  downloadAndInstallNativeApk,
   getNativeRuntimeDiagnostics,
+  installCachedNativeApk,
   isNativeCapacitorApp,
   openNativeExternalBrowser,
+  openNativeInstallPermissionSettings,
   registerAndroidHardwareBack,
   registerMobileAppStateChange,
   registerNativePushTokenListener,
+  registerNativeUpdateProgressListener,
   requestMobileNotificationPermission,
   runMobileGoogleOAuthFlow,
   setMobileLandscapeFullscreen,
   showMobileAlertNotification,
+  supportsNativeInAppApkUpdate,
   syncMobileStatusBarTheme,
   triggerMobileHaptic,
+  type MobileApkUpdateProgress,
 } from './mobileNativeBridge';
 import {
   checkForMobileAppUpdate,
@@ -864,7 +870,13 @@ export const MobileApp: React.FC = () => {
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const [mobileAppUpdate, setMobileAppUpdate] = useState<MobileUpdateCheckResult | null>(null);
   const [isCheckingMobileUpdate, setIsCheckingMobileUpdate] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const dismissedUpdateVersionRef = useRef<string | null>(null);
+  const [updateDownloadState, setUpdateDownloadState] = useState<MobileApkUpdateProgress | null>(null);
   const nativeVersionRef = useRef<string | undefined>(undefined);
+  const lastAutoUpdateCheckRef = useRef<number>(0);
+  const updateStageRef = useRef<MobileApkUpdateProgress['stage']>('idle');
+  updateStageRef.current = updateDownloadState?.stage ?? 'idle';
 
   // Track live network connectivity cleanly across Android WebView, Mobile Web & Desktop Web
   useEffect(() => {
@@ -899,10 +911,51 @@ export const MobileApp: React.FC = () => {
     };
   }, []);
 
-  // Hydrate notification status & run silent background release check on native APK
+  // Hydrate notification status & run automatic background release check on launch + app resume
   useEffect(() => {
     let active = true;
     let updateTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const handleDiscoveredUpdate = (res: MobileUpdateCheckResult) => {
+      if (!active) return;
+      setMobileAppUpdate(res);
+      if (res.status === 'update-available' && res.latestVersion) {
+        const ver = res.latestVersion;
+        if (dismissedUpdateVersionRef.current !== ver) {
+          setUpdateModalOpen(true);
+        }
+        // Dispatch a native Android system notification once per version (zero spam)
+        try {
+          const notifiedKey = 'iv_mobile_notified_update_v1';
+          const lastNotified = localStorage.getItem(notifiedKey);
+          if (lastNotified !== ver && isNativeCapacitorApp()) {
+            localStorage.setItem(notifiedKey, ver);
+            void showMobileAlertNotification({
+              title: `Insiderview Update v${ver} Ready`,
+              body: 'Tap to download & install directly inside the app.',
+              notificationId: 90215,
+            }).catch(() => {});
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
+    };
+
+    const runBackgroundUpdateCheck = (versionOverride?: string, force = false) => {
+      const now = Date.now();
+      if (!force && now - lastAutoUpdateCheckRef.current < 10 * 60 * 1000) {
+        return;
+      }
+      lastAutoUpdateCheckRef.current = now;
+      void checkForMobileAppUpdate({
+        currentVersion: versionOverride || nativeVersionRef.current,
+        serverUrl: cloudState.serverUrl,
+      })
+        .then(handleDiscoveredUpdate)
+        .catch(() => {});
+    };
+
     void getNativeRuntimeDiagnostics()
       .then((diag) => {
         if (!active) return;
@@ -910,23 +963,46 @@ export const MobileApp: React.FC = () => {
         nativeVersionRef.current = diag.versionName;
         if (diag.isNative) {
           updateTimer = setTimeout(() => {
-            void checkForMobileAppUpdate({
-              currentVersion: diag.versionName,
-              serverUrl: cloudState.serverUrl,
-            })
-              .then((res) => {
-                if (active) setMobileAppUpdate(res);
-              })
-              .catch(() => {});
-          }, 3_500);
+            runBackgroundUpdateCheck(diag.versionName, true);
+          }, 1_800);
         }
       })
       .catch(() => {});
+
+    const unsubProgress = registerNativeUpdateProgressListener((prog) => {
+      if (!active) return;
+      setUpdateDownloadState(prog);
+    });
+
+    const unsubAppState = registerMobileAppStateChange((isActive) => {
+      if (!active || !isActive) return;
+      // If user just returned from Android "Allow from this source" permission screen, finish install automatically!
+      if (updateStageRef.current === 'permission_required' && isNativeCapacitorApp()) {
+        void installCachedNativeApk(mobileAppUpdate?.latestVersion || undefined).then((res) => {
+          if (!active) return;
+          if (res.ok) {
+            setUpdateDownloadState({
+              stage: 'installing',
+              progress: 100,
+              downloadedBytes: 0,
+              totalBytes: 0,
+            });
+          }
+        });
+        return;
+      }
+      if (isNativeCapacitorApp()) {
+        runBackgroundUpdateCheck(nativeVersionRef.current, false);
+      }
+    });
+
     return () => {
       active = false;
       if (updateTimer) clearTimeout(updateTimer);
+      unsubProgress();
+      unsubAppState();
     };
-  }, [cloudState.serverUrl]);
+  }, [cloudState.serverUrl, mobileAppUpdate?.latestVersion]);
 
   useEffect(() => {
     if (!cloudState.token || !cloudState.user) return;
@@ -1217,6 +1293,64 @@ export const MobileApp: React.FC = () => {
       setTriggeredToast((curr) => (curr === msg ? null : curr));
     }, durationMs);
   }, []);
+
+  const handleDirectInAppUpdate = useCallback(() => {
+    triggerMobileHaptic('success', hapticsEnabled);
+    if (!isNativeCapacitorApp()) {
+      void triggerWebAppReloadForUpdate();
+      return;
+    }
+    const targetUrl = mobileAppUpdate?.apkDownloadUrl;
+    const targetVer = mobileAppUpdate?.latestVersion || undefined;
+    if (!targetUrl) {
+      const fallbackUrl = mobileAppUpdate?.releaseUrl;
+      if (fallbackUrl) {
+        void openNativeExternalBrowser(fallbackUrl);
+      }
+      return;
+    }
+    setUpdateModalOpen(true);
+    if (supportsNativeInAppApkUpdate()) {
+      setUpdateDownloadState({
+        stage: 'downloading',
+        progress: 1,
+        downloadedBytes: 0,
+        totalBytes: mobileAppUpdate?.apkSizeBytes || 0,
+      });
+      void downloadAndInstallNativeApk(targetUrl, targetVer).then((res) => {
+        if (res.stage === 'permission_required') {
+          setUpdateDownloadState({
+            stage: 'permission_required',
+            progress: 100,
+            downloadedBytes: res.downloadedBytes || mobileAppUpdate?.apkSizeBytes || 0,
+            totalBytes: res.downloadedBytes || mobileAppUpdate?.apkSizeBytes || 0,
+          });
+        } else if (res.stage === 'installing' && res.ok) {
+          setUpdateDownloadState({
+            stage: 'installing',
+            progress: 100,
+            downloadedBytes: res.downloadedBytes || mobileAppUpdate?.apkSizeBytes || 0,
+            totalBytes: res.downloadedBytes || mobileAppUpdate?.apkSizeBytes || 0,
+          });
+        } else if (res.stage === 'unsupported') {
+          setUpdateDownloadState(null);
+          void openNativeExternalBrowser(targetUrl);
+          showToast('Opening signed APK installer…', 3_500);
+        } else if (!res.ok) {
+          setUpdateDownloadState({
+            stage: 'error',
+            progress: 0,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            error: res.error || 'In-app update failed. Please try again.',
+          });
+        }
+      });
+    } else {
+      void openNativeExternalBrowser(targetUrl);
+      showToast('Opening signed APK installer…', 3_500);
+    }
+  }, [hapticsEnabled, mobileAppUpdate, showToast]);
 
   // Debounced workspace persistence (400ms) with flush on pagehide/beforeunload/background
   const workspaceSnapshotForPersist = useMemo(
@@ -4309,6 +4443,8 @@ export const MobileApp: React.FC = () => {
                 .then((res) => {
                   setMobileAppUpdate(res);
                   if (res.status === 'update-available' && res.latestVersion) {
+                    dismissedUpdateVersionRef.current = null;
+                    setUpdateModalOpen(true);
                     showToast(`Update v${res.latestVersion} is ready to install!`, 4_000);
                   } else if (res.status === 'up-to-date') {
                     showToast(`You are on the latest version (v${res.currentVersion}).`, 2_800);
@@ -4318,18 +4454,7 @@ export const MobileApp: React.FC = () => {
                 })
                 .finally(() => setIsCheckingMobileUpdate(false));
             }}
-            onInstallAppUpdate={() => {
-              triggerMobileHaptic('success', hapticsEnabled);
-              if (isNativeCapacitorApp()) {
-                const targetUrl = mobileAppUpdate?.apkDownloadUrl || mobileAppUpdate?.releaseUrl;
-                if (targetUrl) {
-                  void openNativeExternalBrowser(targetUrl);
-                  showToast('Downloading signed APK update in browser — tap to install in-place.', 4_500);
-                }
-              } else {
-                void triggerWebAppReloadForUpdate();
-              }
-            }}
+            onInstallAppUpdate={handleDirectInAppUpdate}
             drawingsCount={drawings.length}
             indicatorsCount={indicators.length}
             alertsCount={alerts.length}
@@ -6966,6 +7091,361 @@ export const MobileApp: React.FC = () => {
         onReset={() => setChartSettings({ ...DEFAULT_CHART_SETTINGS })}
         onClose={() => setCandleSettingsOpen(false)}
       />
+
+      {/* ==================== AUTOMATIC IN-APP UPDATE BANNER (WHEN MODAL DISMISSED) ==================== */}
+      {mobileAppUpdate?.status === 'update-available' &&
+        mobileAppUpdate.latestVersion &&
+        !updateModalOpen &&
+        !mobileFullscreen && (
+          <button
+            type="button"
+            data-testid="mobile-update-banner"
+            onClick={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setUpdateModalOpen(true);
+            }}
+            style={{
+              position: 'fixed',
+              bottom: 'calc(64px + env(safe-area-inset-bottom, 0px))',
+              left: 12,
+              right: 12,
+              zIndex: 68,
+              padding: '9px 12px',
+              borderRadius: 11,
+              border: `1px solid ${P.accent}`,
+              backgroundColor: P.surface,
+              color: P.textStrong,
+              boxShadow: '0 10px 28px rgba(0, 0, 0, 0.42)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              cursor: 'pointer',
+              textAlign: 'left',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <span
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: 999,
+                  backgroundColor: P.green,
+                  flexShrink: 0,
+                }}
+              />
+              <span style={{ fontSize: 12, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                New Update v{mobileAppUpdate.latestVersion} ready
+              </span>
+            </div>
+            <span
+              style={{
+                padding: '4px 10px',
+                borderRadius: 7,
+                backgroundColor: P.accent,
+                color: '#FFFFFF',
+                fontSize: 11,
+                fontWeight: 800,
+                flexShrink: 0,
+              }}
+            >
+              Update
+            </span>
+          </button>
+        )}
+
+      {/* ==================== AUTOMATIC IN-APP UPDATE POPUP + DIRECT INSTALLER ==================== */}
+      {updateModalOpen && mobileAppUpdate?.status === 'update-available' && mobileAppUpdate.latestVersion && (
+        <div
+          data-testid="mobile-update-popup"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 95,
+            backgroundColor: 'rgba(6, 10, 18, 0.72)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: 360,
+              borderRadius: 16,
+              backgroundColor: P.surface,
+              border: `1px solid ${P.borderStrong}`,
+              padding: 18,
+              boxShadow: '0 22px 54px rgba(0, 0, 0, 0.55)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 }}>
+              <div>
+                <div
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '2px 8px',
+                    borderRadius: 999,
+                    backgroundColor: P.accentSoft,
+                    color: P.accentText,
+                    fontSize: 10,
+                    fontWeight: 800,
+                    letterSpacing: '0.03em',
+                    marginBottom: 6,
+                  }}
+                >
+                  NEW UPDATE AVAILABLE
+                </div>
+                <div style={{ fontSize: 16, fontWeight: 800, color: P.textStrong }}>
+                  Insiderview v{mobileAppUpdate.latestVersion}
+                </div>
+                <div style={{ fontSize: 11.5, color: P.muted, marginTop: 2 }}>
+                  Current: v{mobileAppUpdate.currentVersion}
+                  {mobileAppUpdate.apkSizeBytes > 0
+                    ? ` · ${(mobileAppUpdate.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                    : ''}
+                </div>
+              </div>
+              {updateDownloadState?.stage !== 'downloading' && (
+                <button
+                  type="button"
+                  aria-label="Dismiss update popup"
+                  onClick={() => {
+                    dismissedUpdateVersionRef.current = mobileAppUpdate.latestVersion;
+                    setUpdateModalOpen(false);
+                  }}
+                  style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: 8,
+                    border: `1px solid ${P.border}`,
+                    backgroundColor: P.surfaceAlt,
+                    color: P.muted,
+                    display: 'grid',
+                    placeItems: 'center',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+
+            <div
+              style={{
+                padding: '9px 11px',
+                borderRadius: 10,
+                backgroundColor: P.inputBg,
+                border: `1px solid ${P.border}`,
+                fontSize: 11.5,
+                lineHeight: 1.5,
+                color: P.text,
+              }}
+            >
+              Downloads directly inside the app (no File Manager clutter) and launches instant in-place update while keeping your login &amp; charts safe.
+            </div>
+
+            {updateDownloadState && updateDownloadState.stage !== 'idle' && (
+              <div
+                data-testid="mobile-update-progress"
+                style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 700 }}>
+                  <span
+                    style={{
+                      color:
+                        updateDownloadState.stage === 'error'
+                          ? P.red
+                          : updateDownloadState.stage === 'permission_required'
+                            ? '#F59E0B'
+                            : P.accentText,
+                    }}
+                  >
+                    {updateDownloadState.stage === 'downloading'
+                      ? 'Downloading update in-app…'
+                      : updateDownloadState.stage === 'verifying'
+                        ? 'Verifying package signature…'
+                        : updateDownloadState.stage === 'permission_required'
+                          ? 'One-time permission needed: Allow Install'
+                          : updateDownloadState.stage === 'installing'
+                            ? 'Opening Android installer…'
+                            : updateDownloadState.error || 'Update failed'}
+                  </span>
+                  {(updateDownloadState.stage === 'downloading' || updateDownloadState.stage === 'verifying') && (
+                    <span style={{ color: P.textStrong, fontVariantNumeric: 'tabular-nums' }}>
+                      {updateDownloadState.progress}%
+                    </span>
+                  )}
+                </div>
+
+                {(updateDownloadState.stage === 'downloading' ||
+                  updateDownloadState.stage === 'verifying' ||
+                  updateDownloadState.stage === 'installing') && (
+                  <div
+                    style={{
+                      height: 7,
+                      borderRadius: 999,
+                      backgroundColor: P.surfaceAlt,
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${Math.max(4, updateDownloadState.progress)}%`,
+                        height: '100%',
+                        backgroundColor: updateDownloadState.stage === 'installing' ? P.green : P.accent,
+                        transition: 'width 150ms linear',
+                      }}
+                    />
+                  </div>
+                )}
+
+                {updateDownloadState.stage === 'downloading' && updateDownloadState.downloadedBytes > 0 && (
+                  <div style={{ fontSize: 10.5, color: P.muted, fontVariantNumeric: 'tabular-nums' }}>
+                    {(updateDownloadState.downloadedBytes / (1024 * 1024)).toFixed(1)} MB
+                    {updateDownloadState.totalBytes > 0
+                      ? ` / ${(updateDownloadState.totalBytes / (1024 * 1024)).toFixed(1)} MB`
+                      : ''}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
+              {updateDownloadState?.stage === 'permission_required' ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="mobile-update-allow-install-btn"
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      void openNativeInstallPermissionSettings();
+                    }}
+                    style={{
+                      flex: 1,
+                      height: 40,
+                      borderRadius: 10,
+                      border: 'none',
+                      backgroundColor: P.accent,
+                      color: '#FFFFFF',
+                      fontSize: 12.5,
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Allow Install Permission
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mobile-update-install-cached-btn"
+                    onClick={() => {
+                      triggerMobileHaptic('success', hapticsEnabled);
+                      void installCachedNativeApk(mobileAppUpdate.latestVersion || undefined).then((res) => {
+                        if (res.ok) {
+                          setUpdateDownloadState({
+                            stage: 'installing',
+                            progress: 100,
+                            downloadedBytes: 0,
+                            totalBytes: 0,
+                          });
+                        } else if (res.stage === 'not_cached') {
+                          handleDirectInAppUpdate();
+                        }
+                      });
+                    }}
+                    style={{
+                      height: 40,
+                      padding: '0 14px',
+                      borderRadius: 10,
+                      border: `1px solid ${P.green}`,
+                      backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                      color: P.green,
+                      fontSize: 12.5,
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Install
+                  </button>
+                </>
+              ) : (
+                <>
+                  {updateDownloadState?.stage !== 'downloading' && (
+                    <button
+                      type="button"
+                      data-testid="mobile-update-later-btn"
+                      onClick={() => {
+                        dismissedUpdateVersionRef.current = mobileAppUpdate.latestVersion;
+                        setUpdateModalOpen(false);
+                      }}
+                      style={{
+                        height: 40,
+                        padding: '0 16px',
+                        borderRadius: 10,
+                        border: `1px solid ${P.borderStrong}`,
+                        backgroundColor: P.surfaceAlt,
+                        color: P.text,
+                        fontSize: 12.5,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Later
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="mobile-update-now-btn"
+                    disabled={
+                      updateDownloadState?.stage === 'downloading' ||
+                      updateDownloadState?.stage === 'verifying'
+                    }
+                    onClick={handleDirectInAppUpdate}
+                    style={{
+                      flex: 1,
+                      height: 40,
+                      borderRadius: 10,
+                      border: 'none',
+                      backgroundColor:
+                        updateDownloadState?.stage === 'downloading' ||
+                        updateDownloadState?.stage === 'verifying'
+                          ? P.surfaceAlt
+                          : P.accent,
+                      color:
+                        updateDownloadState?.stage === 'downloading' ||
+                        updateDownloadState?.stage === 'verifying'
+                          ? P.muted
+                          : '#FFFFFF',
+                      fontSize: 13,
+                      fontWeight: 800,
+                      cursor:
+                        updateDownloadState?.stage === 'downloading' ||
+                        updateDownloadState?.stage === 'verifying'
+                          ? 'wait'
+                          : 'pointer',
+                    }}
+                  >
+                    {updateDownloadState?.stage === 'downloading'
+                      ? `Downloading ${updateDownloadState.progress}%…`
+                      : updateDownloadState?.stage === 'verifying'
+                        ? 'Verifying…'
+                        : updateDownloadState?.stage === 'error'
+                          ? 'Retry Update'
+                          : 'Update Now'}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

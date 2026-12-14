@@ -248,6 +248,23 @@ describe('MobileOptionChainScreen (NSE & CoinDCX only)', () => {
     // Open Chart button delegates cleanly
     fireEvent.click(screen.getByTestId('mobile-options-open-chart-btn'));
     expect(onOpenChart).toHaveBeenCalledWith('COINDCX', 'BTC');
+
+    // Dhan-style 3-view swipe panes: Puts -> Back -> Calls + Bottom Highlight Filter bar
+    fireEvent.click(screen.getByTestId('mobile-options-pane-puts'));
+    expect(screen.getByTestId('mobile-options-showing-puts')).toBeTruthy();
+    expect(screen.getByTestId('mobile-options-expanded-puts')).toBeTruthy();
+    expect(screen.getByText('Delta')).toBeTruthy();
+    expect(screen.getByText('Vega')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('mobile-options-pane-back'));
+    fireEvent.click(screen.getByTestId('mobile-options-pane-calls'));
+    expect(screen.getByTestId('mobile-options-showing-calls')).toBeTruthy();
+    expect(screen.getByTestId('mobile-options-expanded-calls')).toBeTruthy();
+
+    // Bottom highlight filters work cleanly
+    expect(screen.getByTestId('mobile-options-highlight-bar')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('mobile-options-filter-high-oi'));
+    fireEvent.click(screen.getByTestId('mobile-options-filter-active-only'));
   });
 
   it('shows offline message cleanly and makes zero fetches when internet is off', async () => {

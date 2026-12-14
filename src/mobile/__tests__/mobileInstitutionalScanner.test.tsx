@@ -192,23 +192,28 @@ describe('Mobile 4-Tab Institutional Scanner (Sector, FII/DII, Delivery, Movers)
       />,
     );
 
-    // 1. Sector tab loads by default with NIFTY 50, INDIA VIX, and REALTY sector + tappable stock pill
+    // 1. Sector tab loads by default with NIFTY 50, INDIA VIX, 4-Quadrant Map, RS Bars, and REALTY sector
     await waitFor(() => {
       expect(screen.getByTestId('mobile-scanner-sector-panel')).toBeTruthy();
+      expect(screen.getByTestId('mobile-sector-quadrant-map')).toBeTruthy();
+      expect(screen.getByTestId('mobile-sector-rs-bars')).toBeTruthy();
       expect(screen.getByText('14.97')).toBeTruthy();
       expect(screen.getByText('DLF')).toBeTruthy();
     });
     fireEvent.click(screen.getByText('RELIANCE'));
     expect(onSelectSymbol).toHaveBeenCalledWith('FYERS:STOCK:RELIANCE');
 
-    // 2. Switch to FII / DII tab -> renders Cash Market Flow + FII Index Futures Bias + Participant OI
+    // 2. Switch to FII / DII tab -> renders Cash Market Flow + FII Trend Graph + Participant OI
     fireEvent.click(screen.getByTestId('scanner-tab-fii-dii'));
     await waitFor(() => {
       expect(screen.getByTestId('mobile-scanner-fii-dii-panel')).toBeTruthy();
+      expect(screen.getByTestId('mobile-fii-dii-trend-chart')).toBeTruthy();
       expect(screen.getByText(/BEARISH/i)).toBeTruthy();
       expect(screen.getByText('Cash Market Flow')).toBeTruthy();
       expect(screen.getByText('FII')).toBeTruthy();
     });
+    fireEvent.click(screen.getByTestId('mobile-fii-metric-long-pct'));
+    expect(screen.getByText('FII Long %')).toBeTruthy();
 
     // 3. Switch to Delivery tab -> renders DELHIVERY strong accumulation & opens chart on tap
     fireEvent.click(screen.getByTestId('scanner-tab-delivery'));

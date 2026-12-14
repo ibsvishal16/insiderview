@@ -3,6 +3,7 @@ import {
   Activity,
   AlertCircle,
   Bell,
+  ChevronLeft,
   ChevronRight,
   Layers,
   RefreshCw,
@@ -18,6 +19,8 @@ import { isNseMarketOpenIst } from './mobileTimeframeAlign';
 
 export type MobileOptionsProvider = 'NSE' | 'COINDCX';
 export type MobileOptionsColumnView = 'oi' | 'greeks';
+export type MobileOptionsChainPane = 'center' | 'puts' | 'calls';
+export type MobileOptionsHighlightFilter = 'none' | 'high-oi' | 'high-vol' | 'high-iv';
 export type MobileOptionsStrikeWindow = 10 | 20 | 'all';
 
 export interface MobileOptionLeg {
@@ -445,6 +448,9 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   const [underlying, setUnderlying] = useState<string>(initialCtx.underlying);
   const [selectedExpiry, setSelectedExpiry] = useState<string>('');
   const [columnView, setColumnView] = useState<MobileOptionsColumnView>('oi');
+  const [chainPane, setChainPane] = useState<MobileOptionsChainPane>('center');
+  const [highlightFilter, setHighlightFilter] = useState<MobileOptionsHighlightFilter>('none');
+  const [activeOnlyStrikes, setActiveOnlyStrikes] = useState<boolean>(false);
   const [strikeWindow, setStrikeWindow] = useState<MobileOptionsStrikeWindow>(10);
   const [nseSearchOpen, setNseSearchOpen] = useState(false);
   const [nseSearchInput, setNseSearchInput] = useState('');
@@ -459,6 +465,8 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   const [detailRow, setDetailRow] = useState<MobileOptionStrikeRow | null>(null);
 
   const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const sideScrollRef = useRef<HTMLDivElement | null>(null);
+  const touchSwipeRef = useRef<{ x: number; y: number; scrollLeft: number; maxScrollLeft: number } | null>(null);
   const atmRowRef = useRef<HTMLButtonElement | null>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
   const hasAutoCenteredKeyRef = useRef<string>('');
@@ -599,8 +607,86 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
 
   const visibleStrikes = useMemo(() => {
     if (!snapshot?.strikes?.length) return [];
-    return sliceStrikesAroundAtm(snapshot.strikes, snapshot.spotPrice, strikeWindow);
-  }, [snapshot, strikeWindow]);
+    const sliced = sliceStrikesAroundAtm(snapshot.strikes, snapshot.spotPrice, strikeWindow);
+    if (!activeOnlyStrikes) return sliced;
+    const activeRows = sliced.filter(
+      (r) => r.isAtm || r.call.ltp > 0 || r.put.ltp > 0 || r.call.oi > 0 || r.put.oi > 0,
+    );
+    return activeRows.length > 0 ? activeRows : sliced;
+  }, [snapshot, strikeWindow, activeOnlyStrikes]);
+
+  // Auto-position horizontal scroll when opening Showing Calls (right-aligned) vs Showing Puts (left-aligned)
+  useEffect(() => {
+    if (chainPane === 'center') return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = sideScrollRef.current;
+      if (!el) return;
+      if (chainPane === 'calls') {
+        el.scrollLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+      } else {
+        el.scrollLeft = 0;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [chainPane, visibleStrikes.length]);
+
+  // Top-3 strike highlight sets for High OI / High Vol / High IV bottom filter pills
+  const highlightSets = useMemo(() => {
+    const topN = (pairs: Array<{ strike: number; value: number }>, n = 3): Set<number> => {
+      const sorted = pairs
+        .filter((p) => Number.isFinite(p.value) && p.value > 0)
+        .sort((a, b) => b.value - a.value)
+        .slice(0, n);
+      return new Set(sorted.map((s) => s.strike));
+    };
+    return {
+      callOi: topN(visibleStrikes.map((r) => ({ strike: r.strike, value: r.call.oi }))),
+      putOi: topN(visibleStrikes.map((r) => ({ strike: r.strike, value: r.put.oi }))),
+      callVol: topN(visibleStrikes.map((r) => ({ strike: r.strike, value: r.call.volume }))),
+      putVol: topN(visibleStrikes.map((r) => ({ strike: r.strike, value: r.put.volume }))),
+      callIv: topN(visibleStrikes.map((r) => ({ strike: r.strike, value: r.call.iv }))),
+      putIv: topN(visibleStrikes.map((r) => ({ strike: r.strike, value: r.put.iv }))),
+    };
+  }, [visibleStrikes]);
+
+  const formatStrikePcr = (callOi: number, putOi: number): string => {
+    if (callOi <= 0) return putOi > 0 ? '∞' : '—';
+    const r = putOi / callOi;
+    return r >= 10 ? r.toFixed(1) : r.toFixed(2);
+  };
+
+  const handleChainTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const hEl = sideScrollRef.current;
+    touchSwipeRef.current = {
+      x: t.clientX,
+      y: t.clientY,
+      scrollLeft: hEl ? hEl.scrollLeft : 0,
+      maxScrollLeft: hEl ? Math.max(0, hEl.scrollWidth - hEl.clientWidth) : 0,
+    };
+  };
+
+  const handleChainTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const start = touchSwipeRef.current;
+    touchSwipeRef.current = null;
+    if (!start || e.changedTouches.length !== 1) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+    if (Math.abs(dx) < 55 || Math.abs(dx) < Math.abs(dy) * 1.35) return;
+
+    if (chainPane === 'center') {
+      triggerMobileHaptic('light', hapticsEnabled);
+      setChainPane(dx < 0 ? 'puts' : 'calls');
+    } else if (chainPane === 'puts' && dx > 55 && start.scrollLeft <= 6) {
+      triggerMobileHaptic('light', hapticsEnabled);
+      setChainPane('center');
+    } else if (chainPane === 'calls' && dx < -55 && start.scrollLeft >= Math.max(0, start.maxScrollLeft - 6)) {
+      triggerMobileHaptic('light', hapticsEnabled);
+      setChainPane('center');
+    }
+  };
 
   // Auto-center ATM row once per chain load
   useEffect(() => {
@@ -1174,10 +1260,11 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
         </div>
       )}
 
-      {/* ==================== 3. VIEW MODE & STRIKE RANGE BAR ==================== */}
+      {/* ==================== 3. DHAN-STYLE PANE SWITCHER + CONTROLS BAR ==================== */}
       <div
+        data-testid="mobile-options-pane-bar"
         style={{
-          padding: '6px 12px',
+          padding: '6px 10px',
           backgroundColor: P.surface,
           borderBottom: `1px solid ${P.border}`,
           display: 'flex',
@@ -1187,40 +1274,247 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
           flexShrink: 0,
         }}
       >
-        {/* OI/LTP vs Greeks/IV Switch */}
-        <div style={{ display: 'inline-flex', gap: 4 }}>
-          {(
-            [
-              { id: 'oi', label: 'OI & LTP' },
-              { id: 'greeks', label: 'Greeks & IV' },
-            ] as const
-          ).map((mode) => {
-            const active = columnView === mode.id;
-            return (
-              <button
-                key={mode.id}
-                type="button"
-                data-testid={`mobile-options-view-${mode.id}`}
-                onClick={() => {
-                  triggerMobileHaptic('light', hapticsEnabled);
-                  setColumnView(mode.id);
-                }}
-                style={{
-                  padding: '3px 8px',
-                  borderRadius: 6,
-                  border: `1px solid ${active ? P.accent : P.border}`,
-                  backgroundColor: active ? P.accentSoft : 'transparent',
-                  color: active ? P.accentText : P.muted,
-                  fontSize: 10.5,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                }}
-              >
-                {mode.label}
-              </button>
-            );
-          })}
+        {chainPane === 'center' ? (
+          <button
+            type="button"
+            data-testid="mobile-options-pane-calls"
+            onClick={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setChainPane('calls');
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 3,
+              padding: '4px 10px',
+              borderRadius: 7,
+              border: `1px solid rgba(245, 158, 11, 0.35)`,
+              backgroundColor: 'rgba(245, 158, 11, 0.12)',
+              color: '#F59E0B',
+              fontSize: 11,
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            <ChevronLeft size={13} />
+            <span>Calls</span>
+          </button>
+        ) : chainPane === 'puts' ? (
+          <button
+            type="button"
+            data-testid="mobile-options-pane-back"
+            onClick={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setChainPane('center');
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 3,
+              padding: '4px 10px',
+              borderRadius: 7,
+              border: `1px solid ${P.borderStrong}`,
+              backgroundColor: P.surfaceAlt,
+              color: P.textStrong,
+              fontSize: 11,
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            <ChevronLeft size={13} />
+            <span>Back</span>
+          </button>
+        ) : (
+          <span
+            data-testid="mobile-options-showing-calls"
+            style={{
+              fontSize: 11.5,
+              fontWeight: 800,
+              color: '#F59E0B',
+              padding: '4px 4px',
+            }}
+          >
+            Showing Calls
+          </span>
+        )}
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong, letterSpacing: '-0.01em' }}>
+            Option Chain
+          </span>
         </div>
+
+        {chainPane === 'center' ? (
+          <button
+            type="button"
+            data-testid="mobile-options-pane-puts"
+            onClick={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setChainPane('puts');
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 3,
+              padding: '4px 10px',
+              borderRadius: 7,
+              border: `1px solid rgba(99, 102, 241, 0.38)`,
+              backgroundColor: 'rgba(99, 102, 241, 0.14)',
+              color: isLight ? '#4F46E5' : '#818CF8',
+              fontSize: 11,
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            <span>Puts</span>
+            <ChevronRight size={13} />
+          </button>
+        ) : chainPane === 'puts' ? (
+          <span
+            data-testid="mobile-options-showing-puts"
+            style={{
+              fontSize: 11.5,
+              fontWeight: 800,
+              color: isLight ? '#4F46E5' : '#818CF8',
+              padding: '4px 4px',
+            }}
+          >
+            Showing Puts
+          </span>
+        ) : (
+          <button
+            type="button"
+            data-testid="mobile-options-pane-back"
+            onClick={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setChainPane('center');
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 3,
+              padding: '4px 10px',
+              borderRadius: 7,
+              border: `1px solid ${P.borderStrong}`,
+              backgroundColor: P.surfaceAlt,
+              color: P.textStrong,
+              fontSize: 11,
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            <span>Back</span>
+            <ChevronRight size={13} />
+          </button>
+        )}
+      </div>
+
+      {/* Sub-Controls: Quick View Toggle + Strike Range + ATM Center */}
+      <div
+        style={{
+          padding: '5px 10px',
+          backgroundColor: P.surface,
+          borderBottom: `1px solid ${P.border}`,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 6,
+          flexShrink: 0,
+        }}
+      >
+        {/* OI/LTP vs Greeks/IV Switch (Center) OR Swipe-to-Greeks Quick Jump (Calls/Puts) */}
+        {chainPane === 'center' ? (
+          <div style={{ display: 'inline-flex', gap: 4 }}>
+            {(
+              [
+                { id: 'oi', label: 'OI & LTP' },
+                { id: 'greeks', label: 'Greeks & IV' },
+              ] as const
+            ).map((mode) => {
+              const active = columnView === mode.id;
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  data-testid={`mobile-options-view-${mode.id}`}
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    setColumnView(mode.id);
+                  }}
+                  style={{
+                    padding: '3px 8px',
+                    borderRadius: 6,
+                    border: `1px solid ${active ? P.accent : P.border}`,
+                    backgroundColor: active ? P.accentSoft : 'transparent',
+                    color: active ? P.accentText : P.muted,
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {mode.label}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <button
+              type="button"
+              data-testid="mobile-options-jump-greeks"
+              onClick={() => {
+                triggerMobileHaptic('light', hapticsEnabled);
+                const el = sideScrollRef.current;
+                if (!el) return;
+                const targetX = chainPane === 'puts' ? el.scrollWidth : 0;
+                if (typeof el.scrollTo === 'function') {
+                  el.scrollTo({ left: targetX, behavior: 'smooth' });
+                } else {
+                  el.scrollLeft = targetX;
+                }
+              }}
+              style={{
+                padding: '3px 8px',
+                borderRadius: 6,
+                border: `1px solid ${P.accent}`,
+                backgroundColor: P.accentSoft,
+                color: P.accentText,
+                fontSize: 10,
+                fontWeight: 800,
+                cursor: 'pointer',
+              }}
+            >
+              {chainPane === 'puts' ? 'Greeks →' : '← Greeks'}
+            </button>
+            <button
+              type="button"
+              data-testid="mobile-options-jump-core"
+              onClick={() => {
+                triggerMobileHaptic('light', hapticsEnabled);
+                const el = sideScrollRef.current;
+                if (!el) return;
+                const targetX = chainPane === 'puts' ? 0 : el.scrollWidth;
+                if (typeof el.scrollTo === 'function') {
+                  el.scrollTo({ left: targetX, behavior: 'smooth' });
+                } else {
+                  el.scrollLeft = targetX;
+                }
+              }}
+              style={{
+                padding: '3px 8px',
+                borderRadius: 6,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: P.text,
+                fontSize: 10,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              LTP · OI · IV
+            </button>
+          </div>
+        )}
 
         {/* Strike Window (±10 / ±20 / All) + ATM Center */}
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -1278,37 +1572,40 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
         </div>
       </div>
 
-      {/* ==================== 4. STICKY COLUMN HEADERS ==================== */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '1fr 58px 68px 58px 1fr',
-          padding: '6px 8px',
-          backgroundColor: P.surfaceAlt,
-          borderBottom: `1px solid ${P.borderStrong}`,
-          fontSize: 9.5,
-          fontWeight: 800,
-          color: P.muted,
-          textTransform: 'uppercase',
-          letterSpacing: '0.03em',
-          flexShrink: 0,
-        }}
-      >
-        <span style={{ textAlign: 'left', color: P.red }}>
-          {columnView === 'oi' ? 'Call OI' : 'CE Δ · IV'}
-        </span>
-        <span style={{ textAlign: 'right', color: P.red }}>CE LTP</span>
-        <span style={{ textAlign: 'center', color: P.textStrong }}>Strike</span>
-        <span style={{ textAlign: 'left', color: P.green }}>PE LTP</span>
-        <span style={{ textAlign: 'right', color: P.green }}>
-          {columnView === 'oi' ? 'Put OI' : 'PE Δ · IV'}
-        </span>
-      </div>
+      {/* ==================== 4. STICKY COLUMN HEADERS (CENTER T-TABLE MODE) ==================== */}
+      {chainPane === 'center' && (
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: '1fr 62px 72px 62px 1fr',
+            padding: '6px 8px',
+            backgroundColor: P.surfaceAlt,
+            borderBottom: `1px solid ${P.borderStrong}`,
+            fontSize: 9.5,
+            fontWeight: 800,
+            color: P.muted,
+            letterSpacing: '0.02em',
+            flexShrink: 0,
+          }}
+        >
+          <span style={{ textAlign: 'left', color: P.red }}>
+            {columnView === 'oi' ? 'OI · chg' : 'CE Δ · IV'}
+          </span>
+          <span style={{ textAlign: 'right', color: P.red }}>LTP</span>
+          <span style={{ textAlign: 'center', color: P.textStrong }}>Strike / PCR</span>
+          <span style={{ textAlign: 'left', color: P.green }}>LTP</span>
+          <span style={{ textAlign: 'right', color: P.green }}>
+            {columnView === 'oi' ? 'OI · chg' : 'PE Δ · IV'}
+          </span>
+        </div>
+      )}
 
-      {/* ==================== 5. SCROLLABLE OPTION CHAIN TABLE ==================== */}
+      {/* ==================== 5. SCROLLABLE 3-PANE SWIPEABLE OPTION CHAIN TABLE ==================== */}
       <div
         ref={listScrollRef}
         data-testid="mobile-options-table"
+        onTouchStart={handleChainTouchStart}
+        onTouchEnd={handleChainTouchEnd}
         style={{
           flex: 1,
           minHeight: 0,
@@ -1374,12 +1671,21 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
               </button>
             )}
           </div>
-        ) : (
+        ) : chainPane === 'center' ? (
           visibleStrikes.map((row) => {
             const callBarPct = Math.min(100, Math.round((row.call.oi / maxOiInView) * 100));
             const putBarPct = Math.min(100, Math.round((row.put.oi / maxOiInView) * 100));
             const isCallWall = snapshot?.callGammaWallStrike === row.strike;
             const isPutWall = snapshot?.putGammaWallStrike === row.strike;
+            const callHighlighted =
+              (highlightFilter === 'high-oi' && highlightSets.callOi.has(row.strike)) ||
+              (highlightFilter === 'high-vol' && highlightSets.callVol.has(row.strike)) ||
+              (highlightFilter === 'high-iv' && highlightSets.callIv.has(row.strike));
+            const putHighlighted =
+              (highlightFilter === 'high-oi' && highlightSets.putOi.has(row.strike)) ||
+              (highlightFilter === 'high-vol' && highlightSets.putVol.has(row.strike)) ||
+              (highlightFilter === 'high-iv' && highlightSets.putIv.has(row.strike));
+            const strikePcr = formatStrikePcr(row.call.oi, row.put.oi);
 
             return (
               <React.Fragment key={row.strike}>
@@ -1387,22 +1693,30 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                   <div
                     data-testid="mobile-options-spot-divider"
                     style={{
+                      position: 'relative',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      gap: 6,
-                      padding: '3px 10px',
-                      backgroundColor: P.accentSoft,
-                      borderTop: `1px solid ${P.accent}`,
-                      borderBottom: `1px solid ${P.accent}`,
-                      fontSize: 10.5,
-                      fontWeight: 800,
-                      color: P.accentText,
-                      fontVariantNumeric: 'tabular-nums',
+                      padding: '4px 10px',
+                      backgroundColor: isLight ? 'rgba(13, 148, 136, 0.06)' : 'rgba(13, 148, 136, 0.10)',
+                      borderTop: `1px dashed rgba(13, 148, 136, 0.55)`,
+                      borderBottom: `1px dashed rgba(13, 148, 136, 0.55)`,
                     }}
                   >
-                    <span>ATM SPOT</span>
-                    <span>{formatSpotPrice(snapshot.spotPrice, isNse)}</span>
+                    <span
+                      style={{
+                        padding: '2px 10px',
+                        borderRadius: 6,
+                        backgroundColor: '#0D9488',
+                        color: '#FFFFFF',
+                        fontSize: 11,
+                        fontWeight: 800,
+                        fontVariantNumeric: 'tabular-nums',
+                        boxShadow: '0 2px 6px rgba(13, 148, 136, 0.35)',
+                      }}
+                    >
+                      {formatSpotPrice(snapshot.spotPrice, isNse)}
+                    </span>
                   </div>
                 )}
 
@@ -1417,10 +1731,10 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                   style={{
                     width: '100%',
                     display: 'grid',
-                    gridTemplateColumns: '1fr 58px 68px 58px 1fr',
+                    gridTemplateColumns: '1fr 62px 72px 62px 1fr',
                     alignItems: 'center',
                     padding: 0,
-                    minHeight: 40,
+                    minHeight: 44,
                     border: 'none',
                     borderBottom: `1px solid ${P.border}`,
                     backgroundColor: 'transparent',
@@ -1436,7 +1750,11 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       position: 'relative',
                       height: '100%',
                       padding: '5px 6px 5px 8px',
-                      backgroundColor: row.call.isItm ? itmCallBg : 'transparent',
+                      backgroundColor: callHighlighted
+                        ? 'rgba(245, 158, 11, 0.18)'
+                        : row.call.isItm
+                          ? itmCallBg
+                          : 'transparent',
                       display: 'flex',
                       flexDirection: 'column',
                       justifyContent: 'center',
@@ -1447,28 +1765,35 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       <div
                         style={{
                           position: 'absolute',
-                          top: 3,
-                          bottom: 3,
-                          right: 0,
-                          width: `${callBarPct}%`,
-                          backgroundColor: isCallWall ? 'rgba(239, 68, 68, 0.30)' : 'rgba(239, 68, 68, 0.14)',
-                          borderRadius: '3px 0 0 3px',
+                          bottom: 2,
+                          left: 6,
+                          width: `${Math.max(8, Math.round(callBarPct * 0.78))}%`,
+                          height: 3,
+                          backgroundColor: isCallWall ? P.red : 'rgba(239, 68, 68, 0.45)',
+                          borderRadius: 99,
                           pointerEvents: 'none',
                         }}
                       />
                     )}
                     {columnView === 'oi' ? (
                       <>
-                        <span style={{ position: 'relative', fontSize: 11, fontWeight: isCallWall ? 800 : 600, color: isCallWall ? P.red : P.textStrong }}>
+                        <span
+                          style={{
+                            position: 'relative',
+                            fontSize: 11.5,
+                            fontWeight: isCallWall || callHighlighted ? 800 : 700,
+                            color: isCallWall ? P.red : P.textStrong,
+                          }}
+                        >
                           {formatCompactOi(row.call.oi, isNse)}
                         </span>
                         {row.call.oiChange !== 0 && (
                           <span
                             style={{
                               position: 'relative',
-                              fontSize: 9,
+                              fontSize: 9.5,
                               fontWeight: 600,
-                              color: row.call.oiChange > 0 ? P.red : P.green,
+                              color: row.call.oiChange > 0 ? P.green : P.red,
                             }}
                           >
                             {row.call.oiChange > 0 ? '+' : ''}
@@ -1478,7 +1803,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       </>
                     ) : (
                       <>
-                        <span style={{ fontSize: 11, fontWeight: 700, color: P.textStrong }}>
+                        <span style={{ fontSize: 11.5, fontWeight: 700, color: P.textStrong }}>
                           {row.call.delta ? row.call.delta.toFixed(2) : '—'}
                         </span>
                         <span style={{ fontSize: 9.5, color: P.muted }}>
@@ -1493,19 +1818,38 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                     style={{
                       height: '100%',
                       padding: '5px 6px',
-                      backgroundColor: row.call.isItm ? itmCallBg : 'transparent',
+                      backgroundColor: callHighlighted
+                        ? 'rgba(245, 158, 11, 0.14)'
+                        : row.call.isItm
+                          ? itmCallBg
+                          : 'transparent',
                       display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'flex-end',
-                      fontSize: 11.5,
-                      fontWeight: 700,
-                      color: row.call.ltp > 0 ? P.textStrong : P.muted,
+                      flexDirection: 'column',
+                      alignItems: 'flex-end',
+                      justifyContent: 'center',
                     }}
                   >
-                    {formatOptionPremium(row.call.ltp, isNse)}
+                    <span
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 800,
+                        color: row.call.ltp > 0 ? P.textStrong : P.muted,
+                      }}
+                    >
+                      {formatOptionPremium(row.call.ltp, isNse)}
+                    </span>
+                    {highlightFilter === 'high-vol' ? (
+                      <span style={{ fontSize: 9, color: callHighlighted ? '#F59E0B' : P.muted, fontWeight: 700 }}>
+                        V {formatCompactOi(row.call.volume, isNse)}
+                      </span>
+                    ) : highlightFilter === 'high-iv' ? (
+                      <span style={{ fontSize: 9, color: callHighlighted ? '#F59E0B' : P.muted, fontWeight: 700 }}>
+                        IV {row.call.iv > 0 ? `${row.call.iv.toFixed(1)}` : '—'}
+                      </span>
+                    ) : null}
                   </div>
 
-                  {/* CENTER STRIKE */}
+                  {/* CENTER STRIKE + PCR (Dhan Style) */}
                   <div
                     style={{
                       height: '100%',
@@ -1517,6 +1861,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       flexDirection: 'column',
                       alignItems: 'center',
                       justifyContent: 'center',
+                      gap: 1,
                     }}
                   >
                     <span
@@ -1528,18 +1873,22 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                     >
                       {formatStrikeLabel(row.strike)}
                     </span>
-                    {(isCallWall || isPutWall) && (
-                      <span
-                        style={{
-                          fontSize: 8,
-                          fontWeight: 800,
-                          color: isCallWall ? P.red : P.green,
-                          lineHeight: 1.1,
-                        }}
-                      >
-                        {isCallWall && isPutWall ? 'C/P WALL' : isCallWall ? 'RES WALL' : 'SUP WALL'}
-                      </span>
-                    )}
+                    <span
+                      style={{
+                        fontSize: 9,
+                        fontWeight: 700,
+                        color: isCallWall ? P.red : isPutWall ? P.green : P.muted,
+                        lineHeight: 1.1,
+                      }}
+                    >
+                      {isCallWall && isPutWall
+                        ? 'C/P WALL'
+                        : isCallWall
+                          ? 'RES · ' + strikePcr
+                          : isPutWall
+                            ? 'SUP · ' + strikePcr
+                            : strikePcr}
+                    </span>
                   </div>
 
                   {/* PUT LTP */}
@@ -1547,16 +1896,35 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                     style={{
                       height: '100%',
                       padding: '5px 6px',
-                      backgroundColor: row.put.isItm ? itmPutBg : 'transparent',
+                      backgroundColor: putHighlighted
+                        ? 'rgba(16, 185, 129, 0.14)'
+                        : row.put.isItm
+                          ? itmPutBg
+                          : 'transparent',
                       display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'flex-start',
-                      fontSize: 11.5,
-                      fontWeight: 700,
-                      color: row.put.ltp > 0 ? P.textStrong : P.muted,
+                      flexDirection: 'column',
+                      alignItems: 'flex-start',
+                      justifyContent: 'center',
                     }}
                   >
-                    {formatOptionPremium(row.put.ltp, isNse)}
+                    <span
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 800,
+                        color: row.put.ltp > 0 ? P.textStrong : P.muted,
+                      }}
+                    >
+                      {formatOptionPremium(row.put.ltp, isNse)}
+                    </span>
+                    {highlightFilter === 'high-vol' ? (
+                      <span style={{ fontSize: 9, color: putHighlighted ? P.green : P.muted, fontWeight: 700 }}>
+                        V {formatCompactOi(row.put.volume, isNse)}
+                      </span>
+                    ) : highlightFilter === 'high-iv' ? (
+                      <span style={{ fontSize: 9, color: putHighlighted ? P.green : P.muted, fontWeight: 700 }}>
+                        IV {row.put.iv > 0 ? `${row.put.iv.toFixed(1)}` : '—'}
+                      </span>
+                    ) : null}
                   </div>
 
                   {/* PUT OI / GREEKS */}
@@ -1565,7 +1933,11 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       position: 'relative',
                       height: '100%',
                       padding: '5px 8px 5px 6px',
-                      backgroundColor: row.put.isItm ? itmPutBg : 'transparent',
+                      backgroundColor: putHighlighted
+                        ? 'rgba(16, 185, 129, 0.18)'
+                        : row.put.isItm
+                          ? itmPutBg
+                          : 'transparent',
                       display: 'flex',
                       flexDirection: 'column',
                       alignItems: 'flex-end',
@@ -1577,26 +1949,33 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       <div
                         style={{
                           position: 'absolute',
-                          top: 3,
-                          bottom: 3,
-                          left: 0,
-                          width: `${putBarPct}%`,
-                          backgroundColor: isPutWall ? 'rgba(16, 185, 129, 0.30)' : 'rgba(16, 185, 129, 0.14)',
-                          borderRadius: '0 3px 3px 0',
+                          bottom: 2,
+                          right: 6,
+                          width: `${Math.max(8, Math.round(putBarPct * 0.78))}%`,
+                          height: 3,
+                          backgroundColor: isPutWall ? P.green : 'rgba(16, 185, 129, 0.45)',
+                          borderRadius: 99,
                           pointerEvents: 'none',
                         }}
                       />
                     )}
                     {columnView === 'oi' ? (
                       <>
-                        <span style={{ position: 'relative', fontSize: 11, fontWeight: isPutWall ? 800 : 600, color: isPutWall ? P.green : P.textStrong }}>
+                        <span
+                          style={{
+                            position: 'relative',
+                            fontSize: 11.5,
+                            fontWeight: isPutWall || putHighlighted ? 800 : 700,
+                            color: isPutWall ? P.green : P.textStrong,
+                          }}
+                        >
                           {formatCompactOi(row.put.oi, isNse)}
                         </span>
                         {row.put.oiChange !== 0 && (
                           <span
                             style={{
                               position: 'relative',
-                              fontSize: 9,
+                              fontSize: 9.5,
                               fontWeight: 600,
                               color: row.put.oiChange > 0 ? P.green : P.red,
                             }}
@@ -1608,7 +1987,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       </>
                     ) : (
                       <>
-                        <span style={{ fontSize: 11, fontWeight: 700, color: P.textStrong }}>
+                        <span style={{ fontSize: 11.5, fontWeight: 700, color: P.textStrong }}>
                           {row.put.delta ? row.put.delta.toFixed(2) : '—'}
                         </span>
                         <span style={{ fontSize: 9.5, color: P.muted }}>
@@ -1621,8 +2000,397 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
               </React.Fragment>
             );
           })
+        ) : (
+          /* ==================== EXPANDED DHAN-STYLE SHOWING PUTS / SHOWING CALLS VIEW ==================== */
+          <div
+            ref={sideScrollRef}
+            data-testid={`mobile-options-expanded-${chainPane}`}
+            style={{
+              width: '100%',
+              overflowX: 'auto',
+              WebkitOverflowScrolling: 'touch',
+            }}
+          >
+            <div style={{ minWidth: 660 }}>
+              {/* Sticky Header Row */}
+              <div
+                style={{
+                  position: 'sticky',
+                  top: 0,
+                  zIndex: 6,
+                  display: 'flex',
+                  backgroundColor: P.surfaceAlt,
+                  borderBottom: `1px solid ${P.borderStrong}`,
+                  fontSize: 10,
+                  fontWeight: 800,
+                  color: P.muted,
+                }}
+              >
+                {chainPane === 'puts' ? (
+                  <>
+                    <div
+                      style={{
+                        position: 'sticky',
+                        left: 0,
+                        zIndex: 8,
+                        width: 74,
+                        flexShrink: 0,
+                        padding: '7px 6px',
+                        textAlign: 'center',
+                        backgroundColor: P.surfaceAlt,
+                        borderRight: `1px solid ${P.borderStrong}`,
+                        color: P.textStrong,
+                      }}
+                    >
+                      Strike / PCR
+                    </div>
+                    {(['LTP', 'OI · chg', 'Vol.', 'IV', 'Delta', 'Gamma', 'Theta', 'Vega'] as const).map(
+                      (col, idx) => (
+                        <div
+                          key={col}
+                          style={{
+                            width: idx <= 2 ? 80 : 69,
+                            flexShrink: 0,
+                            padding: '7px 6px',
+                            textAlign: 'right',
+                          }}
+                        >
+                          {col}
+                        </div>
+                      ),
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {(['Vega', 'Theta', 'Gamma', 'Delta', 'IV', 'Vol.', 'OI · chg', 'LTP'] as const).map(
+                      (col, idx) => (
+                        <div
+                          key={col}
+                          style={{
+                            width: idx >= 5 ? 80 : 69,
+                            flexShrink: 0,
+                            padding: '7px 6px',
+                            textAlign: 'right',
+                          }}
+                        >
+                          {col}
+                        </div>
+                      ),
+                    )}
+                    <div
+                      style={{
+                        position: 'sticky',
+                        right: 0,
+                        zIndex: 8,
+                        width: 74,
+                        flexShrink: 0,
+                        padding: '7px 6px',
+                        textAlign: 'center',
+                        backgroundColor: P.surfaceAlt,
+                        borderLeft: `1px solid ${P.borderStrong}`,
+                        color: P.textStrong,
+                      }}
+                    >
+                      Strike / PCR
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Expanded Rows */}
+              {visibleStrikes.map((row) => {
+                const isPutPane = chainPane === 'puts';
+                const leg = isPutPane ? row.put : row.call;
+                const strikePcr = formatStrikePcr(row.call.oi, row.put.oi);
+                const oiHit =
+                  highlightFilter === 'high-oi' &&
+                  (isPutPane ? highlightSets.putOi.has(row.strike) : highlightSets.callOi.has(row.strike));
+                const volHit =
+                  highlightFilter === 'high-vol' &&
+                  (isPutPane ? highlightSets.putVol.has(row.strike) : highlightSets.callVol.has(row.strike));
+                const ivHit =
+                  highlightFilter === 'high-iv' &&
+                  (isPutPane ? highlightSets.putIv.has(row.strike) : highlightSets.callIv.has(row.strike));
+                const rowItmBg = leg.isItm ? (isPutPane ? itmPutBg : itmCallBg) : 'transparent';
+
+                const strikeStickyCell = (
+                  <div
+                    style={{
+                      position: 'sticky',
+                      ...(isPutPane ? { left: 0, borderRight: `1px solid ${P.borderStrong}` } : { right: 0, borderLeft: `1px solid ${P.borderStrong}` }),
+                      zIndex: 4,
+                      width: 74,
+                      flexShrink: 0,
+                      padding: '6px 4px',
+                      backgroundColor: row.isAtm ? P.accentSoft : P.surface,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <span style={{ fontSize: 11.5, fontWeight: 800, color: row.isAtm ? P.accentText : P.textStrong }}>
+                      {formatStrikeLabel(row.strike)}
+                    </span>
+                    <span style={{ fontSize: 9, fontWeight: 700, color: P.muted }}>{strikePcr}</span>
+                  </div>
+                );
+
+                const metricCells = [
+                  {
+                    key: 'ltp',
+                    width: 80,
+                    hi: false,
+                    content: (
+                      <>
+                        <span style={{ fontSize: 12, fontWeight: 800, color: leg.ltp > 0 ? P.textStrong : P.muted }}>
+                          {formatOptionPremium(leg.ltp, isNse)}
+                        </span>
+                        <span style={{ fontSize: 9, color: P.muted }}>
+                          B {formatOptionPremium(leg.bid, isNse)}
+                        </span>
+                      </>
+                    ),
+                  },
+                  {
+                    key: 'oi',
+                    width: 80,
+                    hi: oiHit,
+                    content: (
+                      <>
+                        <span style={{ fontSize: 11.5, fontWeight: oiHit ? 800 : 700, color: oiHit ? P.green : P.textStrong }}>
+                          {formatCompactOi(leg.oi, isNse)}
+                        </span>
+                        <span style={{ fontSize: 9, fontWeight: 600, color: leg.oiChange >= 0 ? P.green : P.red }}>
+                          {leg.oiChange > 0 ? '+' : ''}
+                          {formatCompactOi(leg.oiChange, isNse)}
+                        </span>
+                      </>
+                    ),
+                  },
+                  {
+                    key: 'vol',
+                    width: 80,
+                    hi: volHit,
+                    content: (
+                      <span style={{ fontSize: 11.5, fontWeight: volHit ? 800 : 700, color: volHit ? '#F59E0B' : P.textStrong }}>
+                        {formatCompactOi(leg.volume, isNse)}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'iv',
+                    width: 69,
+                    hi: ivHit,
+                    content: (
+                      <span style={{ fontSize: 11.5, fontWeight: ivHit ? 800 : 700, color: ivHit ? '#38BDF8' : P.textStrong }}>
+                        {leg.iv > 0 ? leg.iv.toFixed(2) : '—'}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'delta',
+                    width: 69,
+                    hi: false,
+                    content: (
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: P.textStrong }}>
+                        {Number.isFinite(leg.delta) ? leg.delta.toFixed(4) : '—'}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'gamma',
+                    width: 69,
+                    hi: false,
+                    content: (
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: P.text }}>
+                        {Number.isFinite(leg.gamma) ? leg.gamma.toFixed(5) : '—'}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'theta',
+                    width: 69,
+                    hi: false,
+                    content: (
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: P.red }}>
+                        {Number.isFinite(leg.theta) ? leg.theta.toFixed(3) : '—'}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'vega',
+                    width: 69,
+                    hi: false,
+                    content: (
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: P.text }}>
+                        {Number.isFinite(leg.vega) ? leg.vega.toFixed(3) : '—'}
+                      </span>
+                    ),
+                  },
+                ];
+
+                const orderedCells = isPutPane ? metricCells : [...metricCells].reverse();
+
+                return (
+                  <React.Fragment key={row.strike}>
+                    {row.isAtm && snapshot && snapshot.spotPrice > 0 && (
+                      <div
+                        data-testid="mobile-options-spot-divider"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: isPutPane ? 'flex-start' : 'flex-end',
+                          padding: '4px 8px',
+                          backgroundColor: isLight ? 'rgba(13, 148, 136, 0.06)' : 'rgba(13, 148, 136, 0.10)',
+                          borderTop: '1px dashed rgba(13, 148, 136, 0.55)',
+                          borderBottom: '1px dashed rgba(13, 148, 136, 0.55)',
+                        }}
+                      >
+                        <span
+                          style={{
+                            position: 'sticky',
+                            ...(isPutPane ? { left: 6 } : { right: 6 }),
+                            padding: '2px 10px',
+                            borderRadius: 6,
+                            backgroundColor: '#0D9488',
+                            color: '#FFFFFF',
+                            fontSize: 11,
+                            fontWeight: 800,
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
+                          {formatSpotPrice(snapshot.spotPrice, isNse)}
+                        </span>
+                      </div>
+                    )}
+
+                    <button
+                      ref={row.isAtm ? atmRowRef : undefined}
+                      type="button"
+                      data-testid={`mobile-options-row-${row.strike}`}
+                      onClick={() => {
+                        triggerMobileHaptic('light', hapticsEnabled);
+                        setDetailRow(row);
+                      }}
+                      style={{
+                        width: '100%',
+                        display: 'flex',
+                        alignItems: 'stretch',
+                        minHeight: 46,
+                        padding: 0,
+                        border: 'none',
+                        borderBottom: `1px solid ${P.border}`,
+                        backgroundColor: rowItmBg,
+                        color: P.text,
+                        cursor: 'pointer',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      {isPutPane && strikeStickyCell}
+                      {orderedCells.map((cell) => (
+                        <div
+                          key={cell.key}
+                          style={{
+                            width: cell.width,
+                            flexShrink: 0,
+                            padding: '6px 6px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'flex-end',
+                            justifyContent: 'center',
+                            backgroundColor: cell.hi ? 'rgba(245, 158, 11, 0.16)' : 'transparent',
+                          }}
+                        >
+                          {cell.content}
+                        </div>
+                      ))}
+                      {!isPutPane && strikeStickyCell}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          </div>
         )}
       </div>
+
+      {/* ==================== 5B. DHAN-STYLE BOTTOM HIGHLIGHT FILTER BAR ==================== */}
+      {snapshot && snapshot.strikes.length > 0 && (
+        <div
+          data-testid="mobile-options-highlight-bar"
+          style={{
+            padding: '6px 10px',
+            backgroundColor: P.surface,
+            borderTop: `1px solid ${P.border}`,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            overflowX: 'auto',
+            scrollbarWidth: 'none',
+            flexShrink: 0,
+          }}
+        >
+          {(
+            [
+              { id: 'high-oi', label: 'High OI' },
+              { id: 'high-vol', label: 'High Vol' },
+              { id: 'high-iv', label: 'High IV' },
+            ] as const
+          ).map((f) => {
+            const active = highlightFilter === f.id;
+            return (
+              <button
+                key={f.id}
+                type="button"
+                data-testid={`mobile-options-filter-${f.id}`}
+                onClick={() => {
+                  triggerMobileHaptic('light', hapticsEnabled);
+                  setHighlightFilter((curr) => (curr === f.id ? 'none' : f.id));
+                }}
+                style={{
+                  padding: '4px 10px',
+                  borderRadius: 999,
+                  border: `1px solid ${active ? P.accent : P.borderStrong}`,
+                  backgroundColor: active ? P.accentSoft : P.inputBg,
+                  color: active ? P.accentText : P.text,
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
+                  cursor: 'pointer',
+                }}
+              >
+                {f.label}
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            data-testid="mobile-options-filter-active-only"
+            onClick={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setActiveOnlyStrikes((v) => !v);
+            }}
+            style={{
+              marginLeft: 'auto',
+              padding: '4px 10px',
+              borderRadius: 999,
+              border: `1px solid ${activeOnlyStrikes ? P.green : P.borderStrong}`,
+              backgroundColor: activeOnlyStrikes ? 'rgba(16, 185, 129, 0.15)' : P.surfaceAlt,
+              color: activeOnlyStrikes ? P.green : P.text,
+              fontSize: 10.5,
+              fontWeight: 700,
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
+              cursor: 'pointer',
+            }}
+          >
+            {activeOnlyStrikes ? 'Show: Active' : 'Show: All'}
+          </button>
+        </div>
+      )}
 
       {/* ==================== 6. STRIKE DETAIL BOTTOM SHEET (ON ROW TAP) ==================== */}
       {detailRow && (

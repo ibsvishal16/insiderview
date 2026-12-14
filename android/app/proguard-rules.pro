@@ -11,6 +11,7 @@
 # 1. Preserve Insiderview native Activity & custom Capacitor plugins
 -keep class com.insiderview.mobile.MainActivity { *; }
 -keep class com.insiderview.mobile.InsiderviewNativePlugin { *; }
+-keep class com.insiderview.mobile.UpdateFileProvider { *; }
 -keep class com.insiderview.mobile.** {
     @com.getcapacitor.PluginMethod <methods>;
     @android.webkit.JavascriptInterface <methods>;
