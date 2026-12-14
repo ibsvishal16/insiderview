@@ -413,8 +413,10 @@ export class BinanceWsStreamEngine {
           ? ((globalThis as unknown as { WebSocket: WebSocketCtorLike }).WebSocket)
           : null;
     this.staleTimeoutMs = Math.max(5_000, options.staleTimeoutMs ?? 30_000);
-    this.spotWsBaseUrl = options.spotWsBaseUrl ?? 'wss://stream.binance.com:9443/stream';
-    this.futuresWsBaseUrl = options.futuresWsBaseUrl ?? 'wss://fstream.binance.com/stream';
+    // Use Port-443 Binance Vision public stream first (fast & unblocked globally including India), failing over to :9443
+    this.spotWsBaseUrl = options.spotWsBaseUrl ?? 'wss://data-stream.binance.vision/stream';
+    // Binance USD-M Futures moved live public market streams from /stream (silent 0 msg/s) to /market/stream
+    this.futuresWsBaseUrl = options.futuresWsBaseUrl ?? 'wss://fstream.binance.com/market/stream';
 
     this.endpoints = {
       SPOT: {
@@ -609,7 +611,11 @@ export class BinanceWsStreamEngine {
 
   private connectEndpoint(ep: EndpointConnection, streamsKey: string): void {
     if (this.stopped || !this.wsCtor || !streamsKey) return;
-    const base = ep.productType === 'FUTURES' ? this.futuresWsBaseUrl : this.spotWsBaseUrl;
+    const spotBase =
+      ep.reconnectAttempts % 2 === 1 && this.spotWsBaseUrl === 'wss://data-stream.binance.vision/stream'
+        ? 'wss://stream.binance.com:9443/stream'
+        : this.spotWsBaseUrl;
+    const base = ep.productType === 'FUTURES' ? this.futuresWsBaseUrl : spotBase;
     const url = `${base}?streams=${streamsKey}`;
     ep.state = ep.hadPreviousConnection ? 'RECONNECTING' : 'CONNECTING';
 

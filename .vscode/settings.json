@@ -1,3 +1,17 @@
 {
-    "python.terminal.useEnvFile": true
+    "python.terminal.useEnvFile": true,
+    "java.server.launchMode": "LightWeight",
+    "java.project.importOnFirstTimeStartup": "disabled",
+    "java.configuration.updateBuildConfiguration": "disabled",
+    "java.import.gradle.enabled": false,
+    "java.import.generatesMetadataFilesAtProjectRoot": false,
+    "java.import.exclusions": [
+        "**/node_modules/**",
+        "**/.metadata/**",
+        "**/archetype-resources/**",
+        "**/META-INF/maven/**",
+        "**/android/**"
+    ],
+    "gradle.autoDetect": "off",
+    "gradle.nestedProjects": false
 }

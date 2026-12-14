@@ -282,4 +282,29 @@ describe('P0 Renko Stability Fix — Strict Regression Audit', () => {
     ctrl.destroy();
     container.remove();
   });
+
+  it('preserves 100% of overlapping bricks for Mean Renko and UniRenko when older history is prepended', () => {
+    const full = makeCandles(1500, 1700000000000, 'COINDCX:BTCUSDT', 48000);
+    const initial = full.slice(500);
+    const boxSize = 250;
+
+    for (const variant of ['mean', 'unirenko'] as const) {
+      const before = calculateRenkoBricks(initial, boxSize, null, 'OHLC', { variant });
+      expect(before.bricks.length).toBeGreaterThan(20);
+      expect(before.resolvedAnchor).not.toBeNull();
+
+      const after = calculateRenkoBricks(full, boxSize, before.resolvedAnchor, 'OHLC', { variant });
+      const anchorMs = before.resolvedAnchor!.anchorTimeMs;
+      const beforeFwd = before.bricks.filter((b) => b.sourceTimeMs >= anchorMs);
+      const afterFwd = after.bricks.filter((b) => b.sourceTimeMs >= anchorMs);
+
+      expect(afterFwd.length).toBe(beforeFwd.length);
+      for (let i = 0; i < beforeFwd.length; i += 1) {
+        expect(afterFwd[i].open).toBe(beforeFwd[i].open);
+        expect(afterFwd[i].close).toBe(beforeFwd[i].close);
+        expect(afterFwd[i].direction).toBe(beforeFwd[i].direction);
+        expect(afterFwd[i].sourceTimeMs).toBe(beforeFwd[i].sourceTimeMs);
+      }
+    }
+  });
 });

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Insiderview Mobile — Strict HTTPS-Only Network Security Policy.
+  Blocks cleartext HTTP traffic in release and production environments
+  and trusts only verified system Certificate Authorities.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

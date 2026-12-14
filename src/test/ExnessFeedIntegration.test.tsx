@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -48,6 +48,7 @@ const EXPECTED_31_SYMBOLS = [
   'CADJPY',
   'CHFJPY',
   'AUDJPY',
+  'USDCHF',
   'EURCHF',
   'CADCHF',
   'GBPCHF',
@@ -73,7 +74,14 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+beforeEach(() => {
+  // Pin deterministic Forex open-market weekday (Wed Dec 9, 2026 14:00 UTC) so live tests never flake on weekends
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.UTC(2026, 11, 9, 14, 0, 0));
+});
+
 afterEach(() => {
+  vi.useRealTimers();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     try {
@@ -84,9 +92,9 @@ afterEach(() => {
   }
 });
 
-describe('Exness Pure TypeScript HTTP REST Feed — Exact 32 Scripts', () => {
-  it('exposes ONLY the exact 32 user-approved scripts with accurate broker precisions', () => {
-    expect(EXNESS_ALLOWED_SCRIPTS).toHaveLength(32);
+describe('Exness Pure TypeScript HTTP REST Feed — Exact 33 Scripts', () => {
+  it('exposes ONLY the exact 33 user-approved scripts with accurate broker precisions', () => {
+    expect(EXNESS_ALLOWED_SCRIPTS).toHaveLength(33);
     expect(EXNESS_ALLOWED_SCRIPTS.map((s) => s.symbol)).toEqual([...EXPECTED_31_SYMBOLS]);
 
     const bySym = new Map(EXNESS_ALLOWED_SCRIPTS.map((s) => [s.symbol, s]));
@@ -98,6 +106,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 32 Scripts', () => {
     expect(bySym.get('NZDUSD')).toMatchObject({ dukascopySymbol: 'NZD/USD', pipSize: 0.0001, pricePrecision: 5 });
     expect(bySym.get('USDJPY')).toMatchObject({ dukascopySymbol: 'USD/JPY', pipSize: 0.01, pricePrecision: 3 });
     expect(bySym.get('AUDJPY')).toMatchObject({ dukascopySymbol: 'AUD/JPY', swissquotePair: 'AUD/JPY', pipSize: 0.01, pricePrecision: 3 });
+    expect(bySym.get('USDCHF')).toMatchObject({ dukascopySymbol: 'USD/CHF', swissquotePair: 'USD/CHF', pipSize: 0.0001, pricePrecision: 5 });
     expect(bySym.get('GBPNZD')).toMatchObject({ dukascopySymbol: 'GBP/NZD', pipSize: 0.0001, pricePrecision: 5 });
 
     // Verify 10-pip moves compute exact pips (never 10x inflated pipette counts)
@@ -128,7 +137,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 32 Scripts', () => {
     });
   });
 
-  it('seeds exactly 32 Exness scripts into SQLite and prunes any extraneous pre-existing Exness symbols', async () => {
+  it('seeds exactly 33 Exness scripts into SQLite and prunes any extraneous pre-existing Exness symbols', async () => {
     const dir = makeTempDir('iv-exness-prune-');
     const storage = new StorageEngine({ baseDir: dir, flushIntervalMs: 50 });
     await storage.start();
@@ -185,14 +194,14 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 32 Scripts', () => {
 
     try {
       const listed = manager.listInstruments({ provider: 'EXNESS_API' });
-      expect(listed.count).toBe(32);
+      expect(listed.count).toBe(33);
       expect(listed.instruments.map((i) => i.symbol).sort()).toEqual([...EXPECTED_31_SYMBOLS].sort());
       expect(listed.instruments.some((i) => i.symbol === 'AAPL')).toBe(false);
       expect(listed.instruments.some((i) => i.symbol === 'USDTRY')).toBe(false);
 
       const refreshed = await manager.refreshInstruments();
       expect(refreshed.refreshed).toBe(true);
-      expect(refreshed.count).toBe(32);
+      expect(refreshed.count).toBe(33);
     } finally {
       manager.stop();
       await storage.stop();
@@ -269,7 +278,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 32 Scripts', () => {
         symbol: 'USDTRY',
         timeframe: '1m',
       }),
-    ).rejects.toThrow(/32-script allowlist/i);
+    ).rejects.toThrow(/33-script allowlist/i);
 
     // Authenticated Exness REST gateway mode takes precedence when configured
     const authedAdapter = new ExnessRestAdapter({
@@ -423,7 +432,7 @@ describe('Exness Pure TypeScript HTTP REST Feed — Exact 32 Scripts', () => {
       category: 'ALL',
       limit: 80,
     });
-    expect(discovery.totalMatches).toBe(32);
+    expect(discovery.totalMatches).toBe(33);
     expect(discovery.items.map((i) => i.symbol)).toEqual([...EXPECTED_31_SYMBOLS]);
 
     const goldMeta = formatInstrumentFeedMeta(discovery.items.find((i) => i.symbol === 'XAUUSD'));

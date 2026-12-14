@@ -35,4 +35,4 @@ nsis:
 publish:
   - provider: github
     owner: ibsvishal16
-    repo: insiderview-releases
+    repo: insiderview

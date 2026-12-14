@@ -1,26 +1,46 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart2, Check, Code2, Layers, Search, Settings, Star, X } from 'lucide-react';
+import { Activity, BarChart2, Check, Code2, Layers, Search, Settings, Star, TrendingUp, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import type { IndicatorTypeId } from '../../types/market';
 
-export type IndicatorCategoryPill = 'favorites' | 'indicators' | 'profiles';
+export type IndicatorCategoryPill = 'favorites' | 'indicators' | 'profiles' | 'delta_profiles' | 'vwap';
 
 interface ScriptItem {
   id: string;
   name: string;
-  category: 'indicators' | 'profiles';
+  category: 'indicators' | 'profiles' | 'delta_profiles' | 'vwap';
   alsoInIndicators?: boolean;
+  alsoInDeltaProfiles?: boolean;
   indicatorTypeId?: IndicatorTypeId;
-  isAction?: 'frvp' | 'vrvp' | 'svp' | 'pvp' | 'avp' | 'adp' | 'frdp' | 'vdp' | 'tpo' | 'volume_bubbles' | 'avwap';
+  isAction?:
+    | 'frvp'
+    | 'vrvp'
+    | 'svp'
+    | 'pvp'
+    | 'avp'
+    | 'adp'
+    | 'frdp'
+    | 'vdp'
+    | 'tpo'
+    | 'volume_bubbles'
+    | 'avwap'
+    | 'cluster_search_markers'
+    | 'dynamic_levels'
+    | 'iceberg_absorption_markers'
+    | 'sweep_divergence_markers'
+    | 'key_structural_levels'
+    | 'smart_money_concepts'
+    | 'compare_symbol_overlay'
+    | 'mansfield_rs';
   description?: string;
 }
 
 const ALL_SCRIPTS: ScriptItem[] = [
-  // PROFILES (Genuinely Developed Volume, Delta & Market Profiles)
+  // DELTA PROFILES (Dedicated Delta Profile & Orderflow Delta Panel)
   {
     id: 'delta_profile',
     name: 'Delta Profile (Z-Score, Imbalance & Absorption)',
-    category: 'profiles',
+    category: 'delta_profiles',
     alsoInIndicators: true,
     isAction: 'vdp',
     description:
@@ -29,7 +49,7 @@ const ALL_SCRIPTS: ScriptItem[] = [
   {
     id: 'fixed_range_dp',
     name: 'Fixed Range Delta Profile (Institutional)',
-    category: 'profiles',
+    category: 'delta_profiles',
     alsoInIndicators: true,
     isAction: 'frdp',
     description:
@@ -38,12 +58,13 @@ const ALL_SCRIPTS: ScriptItem[] = [
   {
     id: 'anchored_delta_profile',
     name: 'Anchored Delta Profile (Institutional)',
-    category: 'profiles',
+    category: 'delta_profiles',
     alsoInIndicators: true,
     isAction: 'adp',
     description:
       'Single-point Anchored Delta Profile forward in time with Δ-POC, Δ-VAH/VAL (70%), Z-Score climax anomalies, 300% stacked imbalances, passive absorption, VW-Δ centroids & auction regime',
   },
+  // VOLUME PROFILES (Volume & Market Profiles)
   {
     id: 'market_profile_tpo',
     name: 'Market Profile (TPO Profile)',
@@ -112,14 +133,16 @@ const ALL_SCRIPTS: ScriptItem[] = [
   {
     id: 'vwap',
     name: 'Session VWAP (UTC / Exchange / IST)',
-    category: 'indicators',
+    category: 'vwap',
+    alsoInIndicators: true,
     indicatorTypeId: 'vwap',
     description: 'Volume-Weighted Average Price resetting at UTC, Exchange, or NSE 09:15 IST session open',
   },
   {
     id: 'anchored_vwap',
     name: 'Anchored VWAP (±1σ/2σ/3σ Bands)',
-    category: 'indicators',
+    category: 'vwap',
+    alsoInIndicators: true,
     isAction: 'avwap',
     description: 'Click any candle to anchor cumulative VWAP with dynamic standard-deviation bands forward',
   },
@@ -211,22 +234,24 @@ const ALL_SCRIPTS: ScriptItem[] = [
     id: 'cvd',
     name: 'Cumulative Volume Delta (CVD with Auto-Divergence)',
     category: 'indicators',
+    alsoInDeltaProfiles: true,
     indicatorTypeId: 'cvd',
     description: 'Cumulative aggressor delta tracking divergence against price highs/lows',
   },
   {
-    id: 'pace_of_tape',
-    name: 'Pace of Tape (PoT Activity Burst)',
+    id: 'bar_delta',
+    name: 'Per-Bar Delta Oscillator (Max/Min Delta Wicks)',
     category: 'indicators',
-    indicatorTypeId: 'pace_of_tape',
-    description: 'Measures tape speed & volume burst intensity relative to rolling median (2.0x = spike)',
+    alsoInDeltaProfiles: true,
+    indicatorTypeId: 'bar_delta',
+    description: 'ATAS-style per-bar Delta candles anchored at 0 with intra-bar Max/Min Delta exhaustion wicks',
   },
   {
     id: 'bar_statistics',
     name: 'Bar Statistics Matrix (ATAS Orderflow Grid)',
     category: 'indicators',
     indicatorTypeId: 'bar_statistics',
-    description: 'Per-bar table beneath the chart showing Delta, Delta %, Max/Min Delta, Cum Delta & Pace',
+    description: 'Per-bar table beneath the chart showing Delta, Delta %, Max/Min Delta & Cumulative Delta',
   },
   {
     id: 'volume_bubbles',
@@ -234,6 +259,71 @@ const ALL_SCRIPTS: ScriptItem[] = [
     category: 'indicators',
     isAction: 'volume_bubbles',
     description: 'Colored green/red circular volume & delta print bubbles directly on candles',
+  },
+  {
+    id: 'atas_cluster_search',
+    name: 'ATAS Cluster Search (Chart Markers)',
+    category: 'indicators',
+    alsoInIndicators: true,
+    isAction: 'cluster_search_markers',
+    description: 'Highlights institutional high-volume, delta, or imbalance clusters directly on any chart (Circle/Square/Diamond/Box)',
+  },
+  {
+    id: 'atas_dynamic_levels',
+    name: 'Dynamic Levels (Developing POC / VAH / VAL)',
+    category: 'profiles',
+    alsoInIndicators: true,
+    isAction: 'dynamic_levels',
+    description: 'ATAS-style bar-by-bar Developing POC, VAH, and VAL channel resetting cleanly each session',
+  },
+  {
+    id: 'atas_iceberg_absorption',
+    name: 'Passive Absorption Markers (Chart)',
+    category: 'indicators',
+    alsoInIndicators: true,
+    isAction: 'iceberg_absorption_markers',
+    description: 'Plots passive institutional limit absorption (ABS) zones directly on the price chart',
+  },
+  {
+    id: 'atas_sweep_divergence',
+    name: 'Delta Divergence Markers (On-Chart)',
+    category: 'indicators',
+    alsoInIndicators: true,
+    alsoInDeltaProfiles: true,
+    isAction: 'sweep_divergence_markers',
+    description: 'Plots Swing Delta Divergences (DIV ↑ / DIV ↓) directly on the price chart for intraday & swing reversals',
+  },
+  {
+    id: 'key_structural_levels',
+    name: 'Key Structural Levels (PDH/PDL, PWH/PWL, CPR, Camarilla & ORB)',
+    category: 'indicators',
+    alsoInIndicators: true,
+    isAction: 'key_structural_levels',
+    description: 'Auto-plots Previous Day/Week/Month H/L/C, Narrow & Virgin CPR, Camarilla H3/H4/L3/L4, and Opening Range Breakout (ORB)',
+  },
+  {
+    id: 'smart_money_concepts',
+    name: 'Smart Money Concepts (BOS, CHoCH, FVG, Order Blocks, EQH/EQL)',
+    category: 'indicators',
+    alsoInIndicators: true,
+    isAction: 'smart_money_concepts',
+    description: 'Auto Market Structure (BOS/CHoCH), unmitigated Fair Value Gaps (FVG), Institutional Order Blocks, and Equal Highs/Lows liquidity pools',
+  },
+  {
+    id: 'compare_symbol_overlay',
+    name: 'Compare Symbol Overlay (Benchmark Curve)',
+    category: 'indicators',
+    alsoInIndicators: true,
+    isAction: 'compare_symbol_overlay',
+    description: 'Overlays a benchmark symbol (NIFTY, BTCUSDT, EURUSD, Gold) on the price chart in Rebased or % Change mode',
+  },
+  {
+    id: 'mansfield_rs',
+    name: 'Mansfield Relative Strength (RS Line vs Benchmark)',
+    category: 'indicators',
+    alsoInIndicators: true,
+    isAction: 'mansfield_rs',
+    description: 'Stan Weinstein institutional RS oscillator vs benchmark: above 0 = market leader outperforming, below 0 = laggard',
   },
 ];
 
@@ -245,6 +335,8 @@ const CATEGORY_TABS: Array<{
   { id: 'favorites', label: 'Favorites', icon: Star },
   { id: 'indicators', label: 'Indicators', icon: BarChart2 },
   { id: 'profiles', label: 'Volume Profile', icon: Layers },
+  { id: 'delta_profiles', label: 'Delta Profile', icon: Activity },
+  { id: 'vwap', label: 'VWAP', icon: TrendingUp },
 ];
 
 export const IndicatorsModal: React.FC = () => {
@@ -277,6 +369,26 @@ export const IndicatorsModal: React.FC = () => {
   const toggleFavoriteIndicator = useAppStore((s) => s.toggleFavoriteIndicator);
   const chartSettings = useAppStore((s) => s.chartSettings);
   const updateChartSettings = useAppStore((s) => s.updateChartSettings);
+  const orderflowMarkersSettings = useAppStore((s) => s.orderflowMarkersSettings);
+  const updateOrderflowMarkersSettings = useAppStore((s) => s.updateOrderflowMarkersSettings);
+  const compareOverlayConfig = useAppStore((s) => s.compareOverlayConfig);
+  const mansfieldRsConfig = useAppStore((s) => s.mansfieldRsConfig);
+  const updateCompareOverlayConfig = useAppStore((s) => s.updateCompareOverlayConfig);
+  const updateMansfieldRsConfig = useAppStore((s) => s.updateMansfieldRsConfig);
+  const setCompareModalOpen = useAppStore((s) => s.setCompareModalOpen);
+  const toggleOrderflowMarkerLayer = useAppStore((s) => s.toggleOrderflowMarkerLayer);
+  const setOrderflowMarkersSettingsModalOpen = useAppStore(
+    (s) => s.setOrderflowMarkersSettingsModalOpen,
+  );
+  const keyLevelsSettings = useAppStore((s) => s.keyLevelsSettings);
+  const toggleKeyLevelsEnabled = useAppStore((s) => s.toggleKeyLevelsEnabled);
+  const updateKeyLevelsSettings = useAppStore((s) => s.updateKeyLevelsSettings);
+  const smcSettings = useAppStore((s) => s.smcSettings);
+  const toggleSmcEnabled = useAppStore((s) => s.toggleSmcEnabled);
+  const updateSmcSettings = useAppStore((s) => s.updateSmcSettings);
+  const setStructuralSmcSettingsModalOpen = useAppStore(
+    (s) => s.setStructuralSmcSettingsModalOpen,
+  );
   const drawings = useAppStore((s) => s.drawings);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
   const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
@@ -372,6 +484,9 @@ export const IndicatorsModal: React.FC = () => {
     if (activeCategory === 'indicators') {
       return ALL_SCRIPTS.filter((item) => item.category === 'indicators' || item.alsoInIndicators);
     }
+    if (activeCategory === 'delta_profiles') {
+      return ALL_SCRIPTS.filter((item) => item.category === 'delta_profiles' || item.alsoInDeltaProfiles);
+    }
     return ALL_SCRIPTS.filter((item) => item.category === activeCategory);
   }, [searchQuery, activeCategory, favoriteIndicators]);
 
@@ -381,6 +496,8 @@ export const IndicatorsModal: React.FC = () => {
       favorites: ALL_SCRIPTS.filter((i) => favoriteIndicators.includes(i.id)).length,
       indicators: ALL_SCRIPTS.filter((i) => i.category === 'indicators' || i.alsoInIndicators).length,
       profiles: ALL_SCRIPTS.filter((i) => i.category === 'profiles').length,
+      delta_profiles: ALL_SCRIPTS.filter((i) => i.category === 'delta_profiles' || i.alsoInDeltaProfiles).length,
+      vwap: ALL_SCRIPTS.filter((i) => i.category === 'vwap').length,
     };
   }, [favoriteIndicators]);
 
@@ -434,6 +551,44 @@ export const IndicatorsModal: React.FC = () => {
     }
     if (item.isAction === 'volume_bubbles') {
       updateChartSettings({ showLargeOrderBubbles: !chartSettings.showLargeOrderBubbles });
+      return;
+    }
+    if (item.isAction === 'cluster_search_markers') {
+      toggleOrderflowMarkerLayer('clusterSearch');
+      return;
+    }
+    if (item.isAction === 'dynamic_levels') {
+      toggleOrderflowMarkerLayer('dynamicLevels');
+      return;
+    }
+    if (item.isAction === 'iceberg_absorption_markers') {
+      updateOrderflowMarkersSettings({
+        absorptionMarkersEnabled: !orderflowMarkersSettings.absorptionMarkersEnabled,
+        icebergMarkersEnabled: false,
+      });
+      return;
+    }
+    if (item.isAction === 'sweep_divergence_markers') {
+      updateOrderflowMarkersSettings({
+        divergenceMarkersEnabled: !orderflowMarkersSettings.divergenceMarkersEnabled,
+        sweepMarkersEnabled: false,
+      });
+      return;
+    }
+    if (item.isAction === 'key_structural_levels') {
+      toggleKeyLevelsEnabled();
+      return;
+    }
+    if (item.isAction === 'smart_money_concepts') {
+      toggleSmcEnabled();
+      return;
+    }
+    if (item.isAction === 'compare_symbol_overlay') {
+      updateCompareOverlayConfig({ enabled: !compareOverlayConfig.enabled, hidden: false });
+      return;
+    }
+    if (item.isAction === 'mansfield_rs') {
+      updateMansfieldRsConfig({ enabled: !mansfieldRsConfig.enabled, hidden: false });
       return;
     }
     if (item.indicatorTypeId) {
@@ -494,6 +649,72 @@ export const IndicatorsModal: React.FC = () => {
       setSettingsModalOpen(true, 'big-trades');
       return;
     }
+    if (item.isAction === 'cluster_search_markers') {
+      if (!orderflowMarkersSettings.clusterSearchEnabled) {
+        toggleOrderflowMarkerLayer('clusterSearch');
+      }
+      setIndicatorsModalOpen(false);
+      setOrderflowMarkersSettingsModalOpen(true);
+      return;
+    }
+    if (item.isAction === 'dynamic_levels') {
+      if (!orderflowMarkersSettings.dynamicLevelsEnabled) {
+        toggleOrderflowMarkerLayer('dynamicLevels');
+      }
+      setIndicatorsModalOpen(false);
+      setOrderflowMarkersSettingsModalOpen(true);
+      return;
+    }
+    if (item.isAction === 'iceberg_absorption_markers') {
+      updateOrderflowMarkersSettings({
+        absorptionMarkersEnabled: true,
+        icebergMarkersEnabled: false,
+      });
+      setIndicatorsModalOpen(false);
+      setOrderflowMarkersSettingsModalOpen(true);
+      return;
+    }
+    if (item.isAction === 'sweep_divergence_markers') {
+      updateOrderflowMarkersSettings({
+        divergenceMarkersEnabled: true,
+        sweepMarkersEnabled: false,
+      });
+      setIndicatorsModalOpen(false);
+      setOrderflowMarkersSettingsModalOpen(true);
+      return;
+    }
+    if (item.isAction === 'key_structural_levels') {
+      if (!keyLevelsSettings.enabled) {
+        updateKeyLevelsSettings({ enabled: true });
+      }
+      setIndicatorsModalOpen(false);
+      setStructuralSmcSettingsModalOpen(true, 'levels');
+      return;
+    }
+    if (item.isAction === 'smart_money_concepts') {
+      if (!smcSettings.enabled) {
+        updateSmcSettings({ enabled: true });
+      }
+      setIndicatorsModalOpen(false);
+      setStructuralSmcSettingsModalOpen(true, 'smc');
+      return;
+    }
+    if (item.isAction === 'compare_symbol_overlay') {
+      if (!compareOverlayConfig.enabled) {
+        updateCompareOverlayConfig({ enabled: true, hidden: false });
+      }
+      setIndicatorsModalOpen(false);
+      setCompareModalOpen(true);
+      return;
+    }
+    if (item.isAction === 'mansfield_rs') {
+      if (!mansfieldRsConfig.enabled) {
+        updateMansfieldRsConfig({ enabled: true, hidden: false });
+      }
+      setIndicatorsModalOpen(false);
+      setCompareModalOpen(true);
+      return;
+    }
     if (item.indicatorTypeId) {
       const existing = indicators.find((ind) => ind.typeId === item.indicatorTypeId);
       if (existing) {
@@ -529,6 +750,30 @@ export const IndicatorsModal: React.FC = () => {
     }
     if (item.isAction === 'volume_bubbles') {
       return Boolean(chartSettings.showLargeOrderBubbles);
+    }
+    if (item.isAction === 'cluster_search_markers') {
+      return Boolean(orderflowMarkersSettings.clusterSearchEnabled);
+    }
+    if (item.isAction === 'dynamic_levels') {
+      return Boolean(orderflowMarkersSettings.dynamicLevelsEnabled);
+    }
+    if (item.isAction === 'iceberg_absorption_markers') {
+      return Boolean(orderflowMarkersSettings.absorptionMarkersEnabled);
+    }
+    if (item.isAction === 'sweep_divergence_markers') {
+      return Boolean(orderflowMarkersSettings.divergenceMarkersEnabled);
+    }
+    if (item.isAction === 'key_structural_levels') {
+      return Boolean(keyLevelsSettings.enabled);
+    }
+    if (item.isAction === 'smart_money_concepts') {
+      return Boolean(smcSettings.enabled);
+    }
+    if (item.isAction === 'compare_symbol_overlay') {
+      return Boolean(compareOverlayConfig.enabled);
+    }
+    if (item.isAction === 'mansfield_rs') {
+      return Boolean(mansfieldRsConfig.enabled);
     }
     if (item.isAction === 'frvp') {
       return drawings.some((d) => d.tool === 'frvp');
@@ -630,30 +875,6 @@ export const IndicatorsModal: React.FC = () => {
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <button
-              type="button"
-              data-testid="open-python-studio-btn"
-              onClick={() => {
-                setIndicatorsModalOpen(false);
-                setPythonStudioOpen(true, 'indicator');
-              }}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 5,
-                padding: '4px 10px',
-                borderRadius: 6,
-                border: '1px solid rgba(56, 189, 248, 0.4)',
-                background: 'rgba(56, 189, 248, 0.14)',
-                color: '#38BDF8',
-                fontSize: 11.5,
-                fontWeight: 600,
-                cursor: 'pointer',
-              }}
-            >
-              <Code2 size={13} />
-              <span>Python Studio</span>
-            </button>
             <button
               type="button"
               data-testid="indicators-modal-close-btn"
@@ -791,6 +1012,51 @@ export const IndicatorsModal: React.FC = () => {
                 </button>
               );
             })}
+
+            <div
+              style={{
+                height: 1,
+                background: themeColors.border,
+                margin: '8px 4px 6px',
+                opacity: 0.7,
+              }}
+            />
+
+            <button
+              type="button"
+              data-testid="open-python-studio-btn"
+              onClick={() => {
+                setIndicatorsModalOpen(false);
+                setPythonStudioOpen(true, 'indicator');
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                width: '100%',
+                padding: '8px 10px',
+                borderRadius: 6,
+                border: '1px solid rgba(56, 189, 248, 0.35)',
+                background: 'rgba(56, 189, 248, 0.12)',
+                color: '#38BDF8',
+                cursor: 'pointer',
+                fontSize: 12.5,
+                fontWeight: 600,
+                transition: 'all 0.12s ease',
+                textAlign: 'left',
+              }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.background = 'rgba(56, 189, 248, 0.2)';
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.background = 'rgba(56, 189, 248, 0.12)';
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Code2 size={15} />
+                <span>Python Studio</span>
+              </div>
+            </button>
           </div>
 
           {/* Right Main Content Area: Search Bar + Column Header + Scripts List */}
@@ -833,7 +1099,7 @@ export const IndicatorsModal: React.FC = () => {
                   data-testid="indicators-search-input"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search indicators and volume profiles..."
+                  placeholder="Search indicators, profiles, VWAP..."
                   style={{
                     background: 'transparent',
                     border: 'none',

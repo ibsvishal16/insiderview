@@ -1,4 +1,6 @@
 import { app, BrowserWindow, dialog, IpcMainInvokeEvent, ipcMain, shell } from 'electron';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { BackendSupervisor } from './backend-supervisor';
 import { ShutdownOrchestrator } from './shutdown-orchestrator';
@@ -170,6 +172,125 @@ export function registerIpcHandlers(
 
   handleSecure('system:get-v2-endpoints', async () => {
     return supervisor.getV2Endpoints();
+  });
+
+  handleSecure(
+    'market:archive-cloud-hot-buffer',
+    async (
+      _event,
+      params: {
+        workerUrl: string;
+        targets: Array<{
+          instrumentId: string;
+          provider: string;
+          symbol: string;
+          productType: string;
+          timeframe: string;
+        }>;
+      },
+    ) => {
+      const safeUrl = typeof params?.workerUrl === 'string' ? params.workerUrl.trim().slice(0, 300) : '';
+      const rawTargets = Array.isArray(params?.targets) ? params.targets.slice(0, 25) : [];
+      const safeTargets = rawTargets
+        .filter((t) => t && typeof t.symbol === 'string' && typeof t.provider === 'string')
+        .map((t) => ({
+          instrumentId: String(t.instrumentId || `${t.provider}:${t.symbol}`).slice(0, 120),
+          provider: String(t.provider).trim().toUpperCase().slice(0, 40),
+          symbol: String(t.symbol).trim().toUpperCase().slice(0, 40),
+          productType: String(t.productType || 'SPOT').trim().toUpperCase().slice(0, 24),
+          timeframe: String(t.timeframe || '15m').trim().slice(0, 12),
+        }));
+      return supervisor.archiveCloudHotBuffer({
+        workerUrl: safeUrl,
+        targets: safeTargets,
+      });
+    },
+  );
+
+  handleSecure('system:get-about-info', async () => {
+    const appPath = app.getAppPath();
+    let commit = (process.env.INSIDERVIEW_BUILD_COMMIT || '').trim();
+    let buildDateIso = (process.env.INSIDERVIEW_BUILD_DATE || '').trim();
+    let duckdbVersion = '2.0.1-r.1';
+    let pkgVersion = app.getVersion() || '0.2.0-beta.4';
+
+    // Read package.json metadata cleanly without spawning child processes
+    try {
+      const pkgPath = path.join(appPath, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+          version?: string;
+          dependencies?: Record<string, string>;
+        };
+        if (pkg.version) pkgVersion = pkg.version;
+        if (pkg.dependencies?.['@duckdb/node-api']) {
+          duckdbVersion = pkg.dependencies['@duckdb/node-api'].replace(/^[^0-9]*/, '');
+        }
+        if (!buildDateIso) {
+          buildDateIso = fs.statSync(pkgPath).mtime.toISOString();
+        }
+      }
+    } catch {
+      // Keep safe defaults
+    }
+
+    // Resolve git HEAD commit hash + commit timestamp directly from .git (zero shell spawn)
+    if (!commit) {
+      try {
+        const gitDir = path.join(appPath, '.git');
+        const headPath = path.join(gitDir, 'HEAD');
+        if (fs.existsSync(headPath)) {
+          const headText = fs.readFileSync(headPath, 'utf8').trim();
+          if (headText.startsWith('ref:')) {
+            const refRel = headText.slice(4).trim();
+            const refPath = path.join(gitDir, refRel);
+            if (fs.existsSync(refPath)) {
+              commit = fs.readFileSync(refPath, 'utf8').trim();
+              buildDateIso = fs.statSync(refPath).mtime.toISOString();
+            } else {
+              const packedRefsPath = path.join(gitDir, 'packed-refs');
+              if (fs.existsSync(packedRefsPath)) {
+                const line = fs
+                  .readFileSync(packedRefsPath, 'utf8')
+                  .split(/\r?\n/)
+                  .find((l) => l.endsWith(` ${refRel}`));
+                if (line) commit = line.split(' ')[0].trim();
+              }
+            }
+          } else if (/^[0-9a-f]{7,40}$/i.test(headText)) {
+            commit = headText;
+            buildDateIso = fs.statSync(headPath).mtime.toISOString();
+          }
+        }
+      } catch {
+        // Non-git packaged install
+      }
+    }
+
+    if (!buildDateIso) {
+      try {
+        buildDateIso = fs.statSync(process.execPath).mtime.toISOString();
+      } catch {
+        buildDateIso = new Date().toISOString();
+      }
+    }
+
+    const versions = process.versions as Record<string, string | undefined>;
+    return {
+      appName: 'Insiderview Desktop',
+      version: pkgVersion,
+      setupType: app.isPackaged ? 'user setup' : 'dev setup',
+      commit: commit || 'release-build',
+      date: buildDateIso,
+      electron: versions.electron || 'unknown',
+      electronBuildId: versions.electron_build_id || undefined,
+      chromium: versions.chrome || 'unknown',
+      node: versions.node || 'unknown',
+      v8: versions.v8 || 'unknown',
+      chartEngine: pkgVersion,
+      duckdb: duckdbVersion,
+      os: `${os.type()} ${os.arch()} ${os.release()}`,
+    };
   });
 
   handleSecure(
@@ -806,6 +927,31 @@ export function registerIpcHandlers(
   );
 
   handleSecure(
+    'orderbook:history',
+    async (_event, params: { instrumentId?: string; startTimeMs?: number; endTimeMs?: number; limit?: number }) => {
+      const safeInstrumentId = typeof params?.instrumentId === 'string'
+        ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
+        : '';
+      if (!safeInstrumentId) return [];
+      const safeLimit = typeof params?.limit === 'number' && Number.isFinite(params.limit)
+        ? Math.max(1, Math.min(20_000, Math.floor(params.limit)))
+        : 2_000;
+      const safeStart = typeof params?.startTimeMs === 'number' && Number.isFinite(params.startTimeMs)
+        ? Math.max(0, Math.trunc(params.startTimeMs))
+        : undefined;
+      const safeEnd = typeof params?.endTimeMs === 'number' && Number.isFinite(params.endTimeMs)
+        ? Math.max(0, Math.trunc(params.endTimeMs))
+        : undefined;
+      return supervisor.getOrderBookHistory({
+        instrumentId: safeInstrumentId,
+        startTimeMs: safeStart,
+        endTimeMs: safeEnd,
+        limit: safeLimit,
+      });
+    },
+  );
+
+  handleSecure(
     'timesales:get',
     async (
       _event,
@@ -814,6 +960,8 @@ export function registerIpcHandlers(
         symbol: string;
         limit?: number;
         seedRecent?: boolean;
+        startTimeMs?: number;
+        endTimeMs?: number;
       },
     ) => {
       const safeInstrumentId =
@@ -826,13 +974,23 @@ export function registerIpcHandlers(
           : 'BTCUSDT';
       const safeLimit =
         typeof params?.limit === 'number' && Number.isFinite(params.limit)
-          ? Math.max(1, Math.min(300, Math.floor(params.limit)))
+          ? Math.max(1, Math.min(100_000, Math.floor(params.limit)))
           : 100;
+      const safeStart =
+        typeof params?.startTimeMs === 'number' && Number.isFinite(params.startTimeMs) && params.startTimeMs > 0
+          ? Math.trunc(params.startTimeMs)
+          : undefined;
+      const safeEnd =
+        typeof params?.endTimeMs === 'number' && Number.isFinite(params.endTimeMs) && params.endTimeMs > 0
+          ? Math.trunc(params.endTimeMs)
+          : undefined;
       return await supervisor.getTimeSales({
         instrumentId: safeInstrumentId,
         symbol: safeSymbol,
         limit: safeLimit,
         seedRecent: params?.seedRecent !== false,
+        startTimeMs: safeStart,
+        endTimeMs: safeEnd,
       });
     },
   );
@@ -1137,17 +1295,22 @@ export function registerIpcHandlers(
     'auth:login',
     async (
       _event,
-      params: { email: string; password: string; rememberMe?: boolean },
+      params: { email: string; password: string; rememberMe?: boolean; serverUrl?: string },
     ) => {
       const safeEmail = typeof params?.email === 'string' ? params.email.trim().slice(0, 160) : '';
       const safePassword =
         typeof params?.password === 'string' ? params.password.slice(0, 128) : '';
       const safeRemember =
         params?.rememberMe === undefined ? true : Boolean(params?.rememberMe);
+      const safeServerUrl =
+        typeof params?.serverUrl === 'string' && params.serverUrl.trim()
+          ? params.serverUrl.trim().slice(0, 240)
+          : undefined;
       return await supervisor.loginUserAccount({
         email: safeEmail,
         password: safePassword,
         rememberMe: safeRemember,
+        serverUrl: safeServerUrl,
       });
     },
   );
@@ -1163,6 +1326,7 @@ export function registerIpcHandlers(
         confirmPassword: string;
         acceptTerms: boolean;
         rememberMe?: boolean;
+        serverUrl?: string;
       },
     ) => {
       const safeName =
@@ -1172,6 +1336,10 @@ export function registerIpcHandlers(
         typeof params?.password === 'string' ? params.password.slice(0, 128) : '';
       const safeConfirm =
         typeof params?.confirmPassword === 'string' ? params.confirmPassword.slice(0, 128) : '';
+      const safeServerUrl =
+        typeof params?.serverUrl === 'string' && params.serverUrl.trim()
+          ? params.serverUrl.trim().slice(0, 240)
+          : undefined;
       return await supervisor.registerUserAccount({
         fullName: safeName,
         email: safeEmail,
@@ -1179,12 +1347,118 @@ export function registerIpcHandlers(
         confirmPassword: safeConfirm,
         acceptTerms: Boolean(params?.acceptTerms),
         rememberMe: params?.rememberMe === undefined ? true : Boolean(params?.rememberMe),
+        serverUrl: safeServerUrl,
       });
     },
   );
 
   handleSecure('auth:logout', async () => {
     return await supervisor.logoutUserAccount();
+  });
+
+  handleSecure(
+    'auth:login-cloud-session',
+    async (
+      _event,
+      params: {
+        cloudToken: string;
+        serverUrl?: string;
+        provider?: 'GOOGLE' | 'EMAIL_OTP' | 'CLOUD_SYNC';
+        rememberMe?: boolean;
+      },
+    ) => {
+      const safeToken =
+        typeof params?.cloudToken === 'string' ? params.cloudToken.trim().slice(0, 2048) : '';
+      const safeUrl =
+        typeof params?.serverUrl === 'string' ? params.serverUrl.trim().slice(0, 300) : undefined;
+      const safeProvider =
+        params?.provider === 'GOOGLE' || params?.provider === 'EMAIL_OTP'
+          ? params.provider
+          : 'CLOUD_SYNC';
+      return await supervisor.loginWithCloudToken({
+        cloudToken: safeToken,
+        serverUrl: safeUrl,
+        provider: safeProvider,
+        rememberMe: params?.rememberMe === undefined ? true : Boolean(params.rememberMe),
+      });
+    },
+  );
+
+  handleSecure(
+    'auth:verify-otp-and-login',
+    async (
+      _event,
+      params: { email: string; code: string; serverUrl?: string; rememberMe?: boolean },
+    ) => {
+      const safeEmail = typeof params?.email === 'string' ? params.email.trim().slice(0, 160) : '';
+      const safeCode = typeof params?.code === 'string' ? params.code.replace(/\D/g, '').slice(0, 6) : '';
+      const safeUrl = typeof params?.serverUrl === 'string' ? params.serverUrl.trim().slice(0, 300) : undefined;
+      return await supervisor.verifyEmailOtpAndLogin({
+        email: safeEmail,
+        code: safeCode,
+        serverUrl: safeUrl,
+        rememberMe: params?.rememberMe === undefined ? true : Boolean(params.rememberMe),
+      });
+    },
+  );
+
+  handleSecure(
+    'auth:poll-google-and-login',
+    async (
+      _event,
+      params: { state: string; serverUrl?: string; rememberMe?: boolean },
+    ) => {
+      const safeState = typeof params?.state === 'string' ? params.state.trim().slice(0, 128) : '';
+      const safeUrl = typeof params?.serverUrl === 'string' ? params.serverUrl.trim().slice(0, 300) : undefined;
+      return await supervisor.pollGoogleOAuthAndLogin({
+        state: safeState,
+        serverUrl: safeUrl,
+        rememberMe: params?.rememberMe === undefined ? true : Boolean(params.rememberMe),
+      });
+    },
+  );
+
+  handleSecure(
+    'auth:reset-password-otp',
+    async (
+      _event,
+      params: {
+        email: string;
+        code: string;
+        newPassword: string;
+        serverUrl?: string;
+        rememberMe?: boolean;
+      },
+    ) => {
+      const safeEmail = typeof params?.email === 'string' ? params.email.trim().slice(0, 160) : '';
+      const safeCode = typeof params?.code === 'string' ? params.code.replace(/\D/g, '').slice(0, 6) : '';
+      const safePassword = typeof params?.newPassword === 'string' ? params.newPassword.slice(0, 128) : '';
+      const safeUrl = typeof params?.serverUrl === 'string' ? params.serverUrl.trim().slice(0, 300) : undefined;
+      return await supervisor.resetPasswordWithEmailOtp({
+        email: safeEmail,
+        code: safeCode,
+        newPassword: safePassword,
+        serverUrl: safeUrl,
+        rememberMe: params?.rememberMe === undefined ? true : Boolean(params.rememberMe),
+      });
+    },
+  );
+
+  handleSecure('auth:open-external-oauth', async (_event, url: string) => {
+    try {
+      const parsed = new URL(String(url || '').trim());
+      const isGoogleAuth =
+        parsed.protocol === 'https:' && parsed.hostname === 'accounts.google.com';
+      const isWorkerAuth =
+        parsed.protocol === 'https:' && parsed.hostname.endsWith('.workers.dev');
+      if (isGoogleAuth || isWorkerAuth) {
+        await shell.openExternal(parsed.toString());
+        return true;
+      }
+    } catch {
+      // Reject non-HTTPS / untrusted hosts safely
+    }
+    return false;
   });
 
   handleSecure(
@@ -1282,6 +1556,9 @@ export function registerIpcHandlers(
     chartType?: string;
     category?: string;
     tabType?: string;
+    panelMode?: 'chart' | 'dom' | 'tape';
+    linkGroup?: string;
+    alwaysOnTop?: boolean;
     optionChainUnderlying?: string;
     optionChainProvider?: string;
     x?: number;
@@ -1289,6 +1566,8 @@ export function registerIpcHandlers(
     width?: number;
     height?: number;
   }) => {
+    const panelMode =
+      params?.panelMode === 'dom' || params?.panelMode === 'tape' ? params.panelMode : 'chart';
     const query = new URLSearchParams();
     if (params?.instrumentId) {
       query.set('instrumentId', params.instrumentId);
@@ -1300,6 +1579,8 @@ export function registerIpcHandlers(
     if (params?.timeframe) query.set('timeframe', params.timeframe);
     if (params?.chartType) query.set('chartType', params.chartType);
     if (params?.category) query.set('category', params.category);
+    if (panelMode !== 'chart') query.set('panel', panelMode);
+    if (params?.linkGroup) query.set('linkGroup', params.linkGroup);
     if (params?.tabType === 'option-chain') {
       query.set('view', 'option-chain');
       if (params.optionChainUnderlying) query.set('underlying', params.optionChainUnderlying);
@@ -1310,19 +1591,36 @@ export function registerIpcHandlers(
     const queryString = query.toString();
     const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 
-    const posX = typeof params?.x === 'number' && Number.isFinite(params.x) ? Math.max(0, Math.round(params.x - 200)) : undefined;
-    const posY = typeof params?.y === 'number' && Number.isFinite(params.y) ? Math.max(0, Math.round(params.y - 40)) : undefined;
+    // Preserve negative coordinates for monitors positioned left/above the primary display
+    const posX = typeof params?.x === 'number' && Number.isFinite(params.x) ? Math.round(params.x - 160) : undefined;
+    const posY = typeof params?.y === 'number' && Number.isFinite(params.y) ? Math.round(params.y - 40) : undefined;
+
+    const defaultW = panelMode === 'dom' ? 390 : panelMode === 'tape' ? 430 : 1280;
+    const defaultH = panelMode === 'dom' ? 820 : panelMode === 'tape' ? 720 : 800;
+    const minW = panelMode === 'chart' ? 800 : 320;
+    const minH = panelMode === 'chart' ? 600 : 380;
+    const clampedW =
+      typeof params?.width === 'number' && Number.isFinite(params.width)
+        ? Math.max(minW, Math.min(3840, Math.round(params.width)))
+        : defaultW;
+    const clampedH =
+      typeof params?.height === 'number' && Number.isFinite(params.height)
+        ? Math.max(minH, Math.min(2160, Math.round(params.height)))
+        : defaultH;
+    const titlePrefix =
+      panelMode === 'dom' ? 'Smart DOM' : panelMode === 'tape' ? 'Smart Tape' : 'Insiderview';
 
     const popoutWin = new BrowserWindow({
       x: posX,
       y: posY,
-      width: params?.width || 1280,
-      height: params?.height || 800,
-      minWidth: 800,
-      minHeight: 600,
+      width: clampedW,
+      height: clampedH,
+      minWidth: minW,
+      minHeight: minH,
       frame: false,
+      alwaysOnTop: Boolean(params?.alwaysOnTop),
       backgroundColor: '#131722',
-      title: params?.symbol ? `${params.symbol} · Insiderview` : 'Insiderview Desktop',
+      title: params?.symbol ? `${params.symbol} · ${titlePrefix}` : titlePrefix,
       webPreferences: {
         preload: path.join(__dirname, 'preload.js'),
         contextIsolation: true,
@@ -1330,7 +1628,8 @@ export function registerIpcHandlers(
         sandbox: true,
         webSecurity: true,
         spellcheck: false,
-        backgroundThrottling: true,
+        // Keep detached multi-monitor DOM/Tape/Chart live at full speed even when unfocused
+        backgroundThrottling: false,
       },
     });
 
@@ -1349,6 +1648,81 @@ export function registerIpcHandlers(
       await popoutWin.loadFile(indexHtml, { search: queryString });
     }
 
+    return true;
+  });
+
+  handleSecure('window:set-always-on-top', (event, enabled: boolean) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return false;
+    const next = Boolean(enabled);
+    win.setAlwaysOnTop(next, 'floating');
+    return win.isAlwaysOnTop();
+  });
+
+  handleSecure('window:is-always-on-top', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return false;
+    return win.isAlwaysOnTop();
+  });
+
+  handleSecure('window:broadcast-link-event', (event, payload: Record<string, unknown>) => {
+    if (!payload || typeof payload !== 'object') return false;
+    const ALLOWED_GROUPS = new Set(['RED', 'BLUE', 'GREEN', 'AMBER']);
+    const type = payload.type;
+    const linkGroup = payload.linkGroup;
+    const senderWindowId = payload.senderWindowId;
+    const instrumentId = payload.instrumentId;
+    const symbol = payload.symbol;
+    const timestampMs = payload.timestampMs;
+    const eventId = payload.eventId;
+    const timeframe = payload.timeframe;
+
+    if (
+      type !== 'SYMBOL_CHANGE' ||
+      typeof linkGroup !== 'string' ||
+      !ALLOWED_GROUPS.has(linkGroup) ||
+      typeof senderWindowId !== 'string' ||
+      senderWindowId.length === 0 ||
+      senderWindowId.length > 128 ||
+      typeof instrumentId !== 'string' ||
+      instrumentId.length === 0 ||
+      instrumentId.length > 128 ||
+      typeof symbol !== 'string' ||
+      symbol.length === 0 ||
+      symbol.length > 128 ||
+      typeof timestampMs !== 'number' ||
+      !Number.isFinite(timestampMs)
+    ) {
+      return false;
+    }
+
+    // Reconstruct a strictly validated clean object before relaying across windows
+    const sanitizedPayload: Record<string, unknown> = {
+      type: 'SYMBOL_CHANGE',
+      senderWindowId,
+      linkGroup,
+      instrumentId,
+      symbol,
+      timestampMs,
+    };
+    if (typeof eventId === 'string' && eventId.length > 0 && eventId.length <= 128) {
+      sanitizedPayload.eventId = eventId;
+    }
+    if (typeof timeframe === 'string' && timeframe.length > 0 && timeframe.length <= 32) {
+      sanitizedPayload.timeframe = timeframe;
+    }
+
+    const senderWin = BrowserWindow.fromWebContents(event.sender);
+    for (const win of appWindows) {
+      if (!win || win === senderWin || win.isDestroyed() || win.webContents.isDestroyed()) {
+        continue;
+      }
+      try {
+        win.webContents.send('window:link-event', sanitizedPayload);
+      } catch {
+        // Ignore closing window
+      }
+    }
     return true;
   });
 
@@ -1576,7 +1950,37 @@ export function registerIpcHandlers(
         minNotionalValue?: number;
       },
     ) => {
-      return await supervisor.getLargeOrders(filter);
+      const safeInstrumentId =
+        typeof filter?.instrumentId === 'string' && filter.instrumentId.trim().length > 0
+          ? filter.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
+          : undefined;
+      const safeLimit =
+        typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
+          ? Math.max(1, Math.min(2_500, Math.floor(filter.limit)))
+          : 200;
+      const safeStartTimeMs =
+        typeof filter?.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs) && filter.startTimeMs > 0
+          ? Math.trunc(filter.startTimeMs)
+          : undefined;
+      const safeEndTimeMs =
+        typeof filter?.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) && filter.endTimeMs > 0
+          ? Math.trunc(filter.endTimeMs)
+          : undefined;
+      const safeMinNotional =
+        typeof filter?.minNotionalValue === 'number' &&
+        Number.isFinite(filter.minNotionalValue) &&
+        filter.minNotionalValue > 0
+          ? Math.min(1_000_000_000_000, filter.minNotionalValue)
+          : undefined;
+      const safeSide = filter?.side === 'BUY' || filter?.side === 'SELL' ? filter.side : undefined;
+      return await supervisor.getLargeOrders({
+        instrumentId: safeInstrumentId,
+        limit: safeLimit,
+        startTimeMs: safeStartTimeMs,
+        endTimeMs: safeEndTimeMs,
+        side: safeSide,
+        minNotionalValue: safeMinNotional,
+      });
     },
   );
 
@@ -1627,23 +2031,37 @@ export function registerIpcHandlers(
       params: { ticks: Array<Record<string, unknown>>; largeOrderThreshold?: number },
     ) => {
       const ticks = Array.isArray(params?.ticks) ? params.ticks.slice(0, 5000) : [];
+      const feedMgr = supervisor.getFeedManager();
       const clean = ticks.map((t) => {
         const price = Number(t.price ?? 0);
         const qty = Number(t.qty ?? 0);
+        const rawInst = String(t.instrumentId ?? t.symbol ?? '').trim().toUpperCase();
+        const rawSym = String(t.symbol ?? t.instrumentId ?? '').trim().toUpperCase();
+        const canonicalInst = feedMgr
+          ? feedMgr.resolveCanonicalInstrumentId(rawInst, rawSym)
+          : rawInst;
+        const rawQuote = Number(t.quoteValue);
+        const safeQuote = Number.isFinite(rawQuote) && rawQuote > 0 ? rawQuote : price * qty;
         return {
           tradeId: String(t.tradeId ?? `${Date.now()}-${Math.random()}`),
-          instrumentId: String(t.instrumentId ?? t.symbol ?? '').toUpperCase(),
-          symbol: String(t.symbol ?? t.instrumentId ?? '').toUpperCase(),
+          instrumentId: canonicalInst,
+          symbol: rawSym,
           provider: String(t.provider ?? 'LOCAL'),
           timestampMs: Number(t.timestampMs ?? Date.now()),
           price,
           qty,
-          quoteValue: Number(t.quoteValue ?? price * qty),
+          quoteValue: safeQuote,
           side: (t.side === 'SELL' ? 'SELL' : 'BUY') as 'BUY' | 'SELL',
           isBuyerMaker: Boolean(t.isBuyerMaker),
         };
       });
-      supervisor.ingestMarketTimeSales(clean, params?.largeOrderThreshold);
+      const safeThreshold =
+        typeof params?.largeOrderThreshold === 'number' &&
+        Number.isFinite(params.largeOrderThreshold) &&
+        params.largeOrderThreshold > 0
+          ? params.largeOrderThreshold
+          : undefined;
+      supervisor.ingestMarketTimeSales(clean, safeThreshold);
       return { ingested: clean.length };
     },
   );

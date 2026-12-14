@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowUpCircle,
   BarChart2,
+  Info,
   Maximize2,
   Minimize2,
   NotebookPen,
@@ -46,6 +48,8 @@ export const CommandPaletteModal: React.FC = () => {
   const openBrokerConnectPanel = useAppStore((s) => s.openBrokerConnectPanel);
   const openBottomTradingMode = useAppStore((s) => s.openBottomTradingMode);
   const setAppTheme = useAppStore((s) => s.setAppTheme);
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
+  const setAboutModalOpen = useAppStore((s) => s.setAboutModalOpen);
 
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -146,6 +150,24 @@ export const CommandPaletteModal: React.FC = () => {
         icon: <SunMoon size={14} />,
         run: () => setAppTheme(appTheme === 'light' ? 'dark' : 'light'),
       },
+      {
+        id: 'check-for-updates',
+        group: 'Command',
+        label: 'Check for Updates...',
+        hint: 'Software Update',
+        keywords: 'update updates upgrade latest version release check',
+        icon: <ArrowUpCircle size={14} color="#10B981" />,
+        run: () => setUpdateModalOpen(true),
+      },
+      {
+        id: 'about-insiderview',
+        group: 'Command',
+        label: 'About Insiderview',
+        hint: 'Version & System Info',
+        keywords: 'about us version commit electron chromium node v8 os build info',
+        icon: <Info size={14} color="#38BDF8" />,
+        run: () => setAboutModalOpen(true),
+      },
     ];
 
     const timeframes: CommandActionItem[] = QUICK_TIMEFRAMES.map((tf) => ({
@@ -219,6 +241,8 @@ export const CommandPaletteModal: React.FC = () => {
     setActiveTimeframe,
     setActiveWorkspace,
     setAppTheme,
+    setUpdateModalOpen,
+    setAboutModalOpen,
     setIndicatorsModalOpen,
     setSelectedInstrument,
     setSettingsModalOpen,

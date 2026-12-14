@@ -4,6 +4,7 @@ import type {
   FootprintClusterLevel,
   ProductType,
   RangeBarVariant,
+  TimeSalesTradeRecord,
   Timeframe,
 } from '../types/market';
 import { calculateWilderAtr } from './renko';
@@ -37,6 +38,137 @@ export interface OrderflowBarBuildResult {
   threshold: number;
   secondaryThreshold?: number;
   timeMap: Map<number, number>;
+}
+
+/** Builds non-time bars from actual executed prints instead of candle-shape estimates. */
+export function buildTradeOrderflowBars(
+  trades: readonly TimeSalesTradeRecord[],
+  mode: 'VOLUME' | 'DELTA' | 'TICK',
+  configuredThreshold?: number | null,
+): OrderflowBarBuildResult {
+  const timeMap = new Map<number, number>();
+  const validTrades = trades.filter((trade) => Number.isFinite(trade.timestampMs) && trade.timestampMs > 0 &&
+    Number.isFinite(trade.price) && trade.price > 0 && Number.isFinite(trade.quantity) && trade.quantity > 0);
+  let isSorted = true;
+  for (let i = 1; i < validTrades.length; i += 1) {
+    if (validTrades[i].timestampMs < validTrades[i - 1].timestampMs) {
+      isSorted = false;
+      break;
+    }
+  }
+  const sorted = isSorted ? validTrades : validTrades.slice().sort((a, b) => a.timestampMs - b.timestampMs);
+  if (sorted.length === 0) return { bars: [], threshold: 0, timeMap };
+
+  const totalVolume = sorted.reduce((sum, trade) => sum + trade.quantity, 0);
+  const classified = sorted.filter((trade) => trade.aggressorSide === 'BUY' || trade.aggressorSide === 'SELL');
+  const classifiedAbsDelta = classified.reduce((sum, trade) => sum + trade.quantity, 0);
+  const autoThreshold = mode === 'VOLUME'
+    ? totalVolume / Math.max(1, Math.min(200, sorted.length))
+    : mode === 'DELTA'
+      ? classifiedAbsDelta / Math.max(1, Math.min(200, sorted.length))
+      : Math.max(10, Math.ceil(sorted.length / 200));
+  const threshold = configuredThreshold && Number.isFinite(configuredThreshold) && configuredThreshold > 0
+    ? mode === 'TICK' ? Math.max(1, Math.round(configuredThreshold)) : configuredThreshold
+    : autoThreshold;
+  if (!Number.isFinite(threshold) || threshold <= 0 || (mode === 'DELTA' && classified.length === 0)) {
+    return { bars: [], threshold: 0, timeMap };
+  }
+
+  const bars: DerivedOrderflowBar[] = [];
+  let lastSec = 0;
+  let started = false;
+  let curOpen = 0;
+  let curHigh = -Infinity;
+  let curLow = Infinity;
+  let curClose = 0;
+  let curVolume = 0;
+  let curBuy = 0;
+  let curSell = 0;
+  let curTicks = 0;
+  let curDelta = 0;
+  let curStartMs = sorted[0].timestampMs;
+  let curSourceMs = curStartMs;
+
+  const addPrint = (
+    price: number,
+    quantity: number,
+    side: TimeSalesTradeRecord['aggressorSide'],
+    timestampMs: number,
+    countTick = true,
+  ) => {
+    if (!started) {
+      curOpen = price;
+      curHigh = price;
+      curLow = price;
+      curStartMs = timestampMs;
+      started = true;
+    }
+    curHigh = Math.max(curHigh, price);
+    curLow = Math.min(curLow, price);
+    curClose = price;
+    curSourceMs = timestampMs;
+    curVolume += quantity;
+    if (countTick) curTicks += 1;
+    if (side === 'BUY') {
+      curBuy += quantity;
+      curDelta += quantity;
+    } else if (side === 'SELL') {
+      curSell += quantity;
+      curDelta -= quantity;
+    }
+  };
+  const emit = () => {
+    const timeSec = nextMonotonicTimeSec(Math.floor(curSourceMs / 1000), lastSec);
+    lastSec = timeSec;
+    timeMap.set(timeSec, curSourceMs);
+    bars.push({
+      logicalTimeSec: timeSec,
+      sourceTimeMs: curSourceMs,
+      sourceStartMs: curStartMs,
+      sourceEndMs: curSourceMs,
+      open: curOpen,
+      high: curHigh,
+      low: curLow,
+      close: curClose,
+      volume: curVolume,
+      buyVolume: curBuy,
+      sellVolume: curSell,
+      delta: curDelta,
+      tradeCount: curTicks,
+      isBullish: curClose >= curOpen,
+    });
+    started = false;
+    curVolume = 0;
+    curBuy = 0;
+    curSell = 0;
+    curTicks = 0;
+    curDelta = 0;
+    curHigh = -Infinity;
+    curLow = Infinity;
+  };
+
+  for (const trade of sorted) {
+    if (mode === 'VOLUME') {
+      let remaining = trade.quantity;
+      let firstSlice = true;
+      while (remaining > 1e-12) {
+        const portion = Math.min(remaining, Math.max(1e-12, threshold - curVolume));
+        addPrint(trade.price, portion, trade.aggressorSide, trade.timestampMs, firstSlice);
+        firstSlice = false;
+        remaining -= portion;
+        if (curVolume >= threshold - 1e-9) emit();
+      }
+    } else {
+      addPrint(trade.price, trade.quantity, trade.aggressorSide, trade.timestampMs);
+      const complete = mode === 'TICK'
+        ? curTicks >= threshold
+        : Math.abs(curDelta) >= threshold;
+      if (complete) emit();
+    }
+  }
+  if (started) emit();
+  trimBarsToCap(bars, timeMap);
+  return { bars, threshold, timeMap };
 }
 
 const MAX_DERIVED_ORDERFLOW_BARS = 10_000;
@@ -2117,4 +2249,566 @@ export function buildKagiBars(
 
   const displayThreshold = mode === 'PERCENT' ? percentThreshold : fixedThreshold;
   return { bars, threshold: displayThreshold, timeMap };
+}
+
+/**
+ * Pure Seconds Timeframe Candle Builder (`1s`, `5s`, `10s`, `15s`, `30s`, custom `Ns`).
+ * Aggregates executed trade prints directly into epoch-aligned canonical candles with
+ * exact `buyVolume`, `sellVolume`, and `tradeCount`.
+ */
+export function buildSecondsCandlesFromTrades(
+  trades: readonly TimeSalesTradeRecord[],
+  intervalSec: number,
+  meta: { symbol: string; instrumentId?: string; timeframe: Timeframe; provider?: string },
+): CanonicalCandle[] {
+  const safeSec = Math.max(1, Math.min(300, Math.round(intervalSec)));
+  const bucketMs = safeSec * 1000;
+  if (trades.length === 0) return [];
+
+  const valid = trades.filter(
+    (t) =>
+      Number.isFinite(t.timestampMs) &&
+      t.timestampMs > 0 &&
+      Number.isFinite(t.price) &&
+      t.price > 0 &&
+      Number.isFinite(t.quantity) &&
+      t.quantity >= 0,
+  );
+  if (valid.length === 0) return [];
+
+  let sorted = valid;
+  for (let i = 1; i < valid.length; i += 1) {
+    if (valid[i].timestampMs < valid[i - 1].timestampMs) {
+      sorted = valid.slice().sort((a, b) => a.timestampMs - b.timestampMs);
+      break;
+    }
+  }
+
+  const out: CanonicalCandle[] = [];
+  let curBucketOpenMs = -1;
+  let cur: CanonicalCandle | null = null;
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const t = sorted[i];
+    const openMs = Math.floor(t.timestampMs / bucketMs) * bucketMs;
+    const isBuy = t.aggressorSide === 'BUY';
+    const isSell = t.aggressorSide === 'SELL';
+
+    if (!cur || openMs !== curBucketOpenMs) {
+      if (cur) {
+        cur.isComplete = true;
+        out.push(cur);
+      }
+      curBucketOpenMs = openMs;
+      cur = {
+        ...(meta.instrumentId ? { instrumentId: meta.instrumentId } : {}),
+        symbol: meta.symbol,
+        ...(meta.provider ? { provider: meta.provider } : {}),
+        timeframe: meta.timeframe,
+        openTimeMs: openMs,
+        open: t.price,
+        high: t.price,
+        low: t.price,
+        close: t.price,
+        volume: t.quantity,
+        buyVolume: isBuy ? t.quantity : 0,
+        sellVolume: isSell ? t.quantity : 0,
+        tradeCount: 1,
+        isComplete: false,
+        source: 'LIVE_TRADE_SECONDS',
+        ingestedAt: '',
+      };
+    } else {
+      if (t.price > cur.high) cur.high = t.price;
+      if (t.price < cur.low) cur.low = t.price;
+      cur.close = t.price;
+      cur.volume += t.quantity;
+      if (isBuy) cur.buyVolume = (cur.buyVolume ?? 0) + t.quantity;
+      if (isSell) cur.sellVolume = (cur.sellVolume ?? 0) + t.quantity;
+      cur.tradeCount = (cur.tradeCount ?? 0) + 1;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+/**
+ * Tick-Exact Range Bars Builder from real executed prints (supports `grid`, `range-us`,
+ * `range-x`, `range-z`, and `range-xv` with optional `minVolume` gate).
+ */
+export function buildTradeRangeBars(
+  trades: readonly TimeSalesTradeRecord[],
+  configuredRangeSize?: number | null,
+  pipSize?: number,
+  wickless = false,
+  variant: RangeBarVariant = 'grid',
+  reversalMultiplier = 2.0,
+  minVolume?: number | null,
+): OrderflowBarBuildResult {
+  const timeMap = new Map<number, number>();
+  const valid = trades.filter(
+    (t) =>
+      Number.isFinite(t.timestampMs) &&
+      t.timestampMs > 0 &&
+      Number.isFinite(t.price) &&
+      t.price > 0 &&
+      Number.isFinite(t.quantity) &&
+      t.quantity >= 0,
+  );
+  if (valid.length === 0) return { bars: [], threshold: 0, timeMap };
+
+  let sorted = valid;
+  for (let i = 1; i < valid.length; i += 1) {
+    if (valid[i].timestampMs < valid[i - 1].timestampMs) {
+      sorted = valid.slice().sort((a, b) => a.timestampMs - b.timestampMs);
+      break;
+    }
+  }
+
+  let minP = Infinity;
+  let maxP = -Infinity;
+  for (let i = 0; i < sorted.length; i += 1) {
+    if (sorted[i].price < minP) minP = sorted[i].price;
+    if (sorted[i].price > maxP) maxP = sorted[i].price;
+  }
+  const span = Math.max(0, maxP - minP);
+  const minTick = pipSize && Number.isFinite(pipSize) && pipSize > 0 ? pipSize : 0.01;
+  const autoRange = Math.max(minTick * 5, span > 0 ? span / 40 : sorted[0].price * 0.001);
+  const threshold =
+    configuredRangeSize && Number.isFinite(configuredRangeSize) && configuredRangeSize > 0
+      ? configuredRangeSize
+      : autoRange;
+  const eps = threshold * 1e-9;
+  const revMult = Math.max(1.0, Math.min(5.0, Number.isFinite(reversalMultiplier) ? reversalMultiplier : 2.0));
+  const revDist = threshold * revMult;
+  const volGate = variant === 'range-xv' && minVolume && minVolume > 0 ? minVolume : 0;
+
+  const bars: DerivedOrderflowBar[] = [];
+  let lastSec = 0;
+  let open = sorted[0].price;
+  let high = open;
+  let low = open;
+  let close = open;
+  let vol = 0;
+  let buy = 0;
+  let sell = 0;
+  let count = 0;
+  let startMs = sorted[0].timestampMs;
+  let endMs = startMs;
+  let prevDir: number = 0;
+
+  const emitBar = (forceClose?: number) => {
+    const c = forceClose ?? close;
+    const baseSec = Math.floor(endMs / 1000);
+    const logicalSec = baseSec > lastSec ? baseSec : lastSec + 1;
+    lastSec = logicalSec;
+    const isBull = c >= open;
+    const finalHigh = wickless && variant !== 'range-us' ? Math.max(open, c) : Math.max(high, open, c);
+    const finalLow = wickless && variant !== 'range-us' ? Math.min(open, c) : Math.min(low, open, c);
+    bars.push({
+      logicalTimeSec: logicalSec,
+      sourceTimeMs: endMs,
+      sourceStartMs: startMs,
+      sourceEndMs: endMs,
+      open,
+      high: finalHigh,
+      low: finalLow,
+      close: c,
+      volume: vol,
+      buyVolume: buy,
+      sellVolume: sell,
+      delta: buy - sell,
+      tradeCount: Math.max(1, count),
+      isBullish: isBull,
+    });
+    timeMap.set(logicalSec, endMs);
+    prevDir = isBull ? 1 : -1;
+  };
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const t = sorted[i];
+    if (count === 0) {
+      open = t.price;
+      high = t.price;
+      low = t.price;
+      startMs = t.timestampMs;
+    }
+    if (t.price > high) high = t.price;
+    if (t.price < low) low = t.price;
+    close = t.price;
+    endMs = t.timestampMs;
+    vol += t.quantity;
+    count += 1;
+    if (t.aggressorSide === 'BUY') buy += t.quantity;
+    else if (t.aggressorSide === 'SELL') sell += t.quantity;
+
+    const currentRange = high - low;
+    const meetsVol = vol >= volGate;
+    let shouldClose = false;
+
+    if (variant === 'range-x' || variant === 'range-xv' || variant === 'range-z') {
+      const upMove = close - open;
+      const dnMove = open - close;
+      if (prevDir === 1) {
+        shouldClose = (upMove >= threshold - eps || dnMove >= revDist - eps) && meetsVol;
+      } else if (prevDir === -1) {
+        shouldClose = (dnMove >= threshold - eps || upMove >= revDist - eps) && meetsVol;
+      } else {
+        shouldClose = currentRange >= threshold - eps && meetsVol;
+      }
+    } else {
+      // Standard grid or range-us
+      shouldClose = currentRange >= threshold - eps && meetsVol;
+    }
+
+    if (shouldClose) {
+      emitBar(close);
+      // Reset next bar cleanly
+      if (variant === 'range-z') {
+        open = close;
+      } else if (variant === 'range-us') {
+        open = close;
+      } else {
+        open = close;
+      }
+      high = open;
+      low = open;
+      vol = 0;
+      buy = 0;
+      sell = 0;
+      count = 0;
+      startMs = t.timestampMs;
+      if (bars.length > MAX_DERIVED_ORDERFLOW_BARS + 1_000) {
+        trimBarsToCap(bars, timeMap);
+      }
+    }
+  }
+
+  if (count > 0) {
+    emitBar(close);
+  }
+  trimBarsToCap(bars, timeMap);
+  return { bars, threshold, timeMap };
+}
+
+/**
+ * Tick-Exact Reversal Bars Builder from real executed trade prints.
+ * Bar closes once price trends at least `minMove` from open and then pulls back by `reversalSize`.
+ */
+export function buildTradeReversalBars(
+  trades: readonly TimeSalesTradeRecord[],
+  configuredMinMove?: number | null,
+  configuredReversalSize?: number | null,
+  pipSize?: number,
+): OrderflowBarBuildResult {
+  const timeMap = new Map<number, number>();
+  const valid = trades.filter(
+    (t) =>
+      Number.isFinite(t.timestampMs) &&
+      t.timestampMs > 0 &&
+      Number.isFinite(t.price) &&
+      t.price > 0 &&
+      Number.isFinite(t.quantity) &&
+      t.quantity >= 0,
+  );
+  if (valid.length === 0) return { bars: [], threshold: 0, secondaryThreshold: 0, timeMap };
+
+  let sorted = valid;
+  for (let i = 1; i < valid.length; i += 1) {
+    if (valid[i].timestampMs < valid[i - 1].timestampMs) {
+      sorted = valid.slice().sort((a, b) => a.timestampMs - b.timestampMs);
+      break;
+    }
+  }
+
+  let minP = Infinity;
+  let maxP = -Infinity;
+  for (let i = 0; i < sorted.length; i += 1) {
+    if (sorted[i].price < minP) minP = sorted[i].price;
+    if (sorted[i].price > maxP) maxP = sorted[i].price;
+  }
+  const span = Math.max(0, maxP - minP);
+  const minTick = pipSize && Number.isFinite(pipSize) && pipSize > 0 ? pipSize : 0.01;
+  const autoMin = Math.max(minTick * 6, span > 0 ? span / 32 : sorted[0].price * 0.0012);
+  const minMove =
+    configuredMinMove && Number.isFinite(configuredMinMove) && configuredMinMove > 0
+      ? configuredMinMove
+      : autoMin;
+  const revSize =
+    configuredReversalSize && Number.isFinite(configuredReversalSize) && configuredReversalSize > 0
+      ? configuredReversalSize
+      : minMove * 0.5;
+  const eps = minMove * 1e-9;
+
+  const bars: DerivedOrderflowBar[] = [];
+  let lastSec = 0;
+  let open = sorted[0].price;
+  let high = open;
+  let low = open;
+  let close = open;
+  let vol = 0;
+  let buy = 0;
+  let sell = 0;
+  let count = 0;
+  let startMs = sorted[0].timestampMs;
+  let endMs = startMs;
+
+  const emitBar = () => {
+    const baseSec = Math.floor(endMs / 1000);
+    const logicalSec = baseSec > lastSec ? baseSec : lastSec + 1;
+    lastSec = logicalSec;
+    bars.push({
+      logicalTimeSec: logicalSec,
+      sourceTimeMs: endMs,
+      sourceStartMs: startMs,
+      sourceEndMs: endMs,
+      open,
+      high,
+      low,
+      close,
+      volume: vol,
+      buyVolume: buy,
+      sellVolume: sell,
+      delta: buy - sell,
+      tradeCount: Math.max(1, count),
+      isBullish: close >= open,
+    });
+    timeMap.set(logicalSec, endMs);
+  };
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const t = sorted[i];
+    if (count === 0) {
+      open = t.price;
+      high = t.price;
+      low = t.price;
+      startMs = t.timestampMs;
+    }
+    if (t.price > high) high = t.price;
+    if (t.price < low) low = t.price;
+    close = t.price;
+    endMs = t.timestampMs;
+    vol += t.quantity;
+    count += 1;
+    if (t.aggressorSide === 'BUY') buy += t.quantity;
+    else if (t.aggressorSide === 'SELL') sell += t.quantity;
+
+    const upReached = high - open >= minMove - eps && high - close >= revSize - eps;
+    const dnReached = open - low >= minMove - eps && close - low >= revSize - eps;
+    if (upReached || dnReached) {
+      emitBar();
+      open = close;
+      high = open;
+      low = open;
+      vol = 0;
+      buy = 0;
+      sell = 0;
+      count = 0;
+      startMs = t.timestampMs;
+      if (bars.length > MAX_DERIVED_ORDERFLOW_BARS + 1_000) {
+        trimBarsToCap(bars, timeMap);
+      }
+    }
+  }
+
+  if (count > 0) emitBar();
+  trimBarsToCap(bars, timeMap);
+  return { bars, threshold: minMove, secondaryThreshold: revSize, timeMap };
+}
+
+export interface NonTimeBarProgressInfo {
+  chartType: string;
+  current: number;
+  target: number;
+  pct: number; // 0 .. 100
+  label: string;
+  remainingLabel: string;
+}
+
+function fmtCompactProgress(v: number): string {
+  if (!Number.isFinite(v)) return '0';
+  const abs = Math.abs(v);
+  if (abs >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
+  if (abs >= 100) return String(Math.round(v));
+  if (abs >= 1) return v.toFixed(2).replace(/\.?0+$/, '');
+  return v.toFixed(4).replace(/\.?0+$/, '');
+}
+
+/**
+ * Computes ATAS-style live Bar Completion Progress for non-time bars
+ * (`volume-bars`, `delta-bars`, `tick-bars`, `range-bars`, `reversal-bars`, `renko`).
+ */
+export function computeNonTimeBarProgress(params: {
+  chartType: string;
+  lastBar?: DerivedOrderflowBar | null;
+  threshold?: number | null;
+  secondaryThreshold?: number | null;
+  livePrice?: number | null;
+  renkoBoxSize?: number | null;
+  renkoVariant?: 'classic' | 'mean' | 'unirenko';
+}): NonTimeBarProgressInfo | null {
+  const { chartType, lastBar, threshold, secondaryThreshold, livePrice, renkoBoxSize, renkoVariant } = params;
+
+  if (chartType === 'volume-bars' && lastBar && threshold && threshold > 0) {
+    const cur = Math.max(0, lastBar.volume);
+    const pct = Math.min(100, Math.round((cur / threshold) * 100));
+    const rem = Math.max(0, threshold - cur);
+    return {
+      chartType,
+      current: cur,
+      target: threshold,
+      pct,
+      label: `Vol ${fmtCompactProgress(cur)} / ${fmtCompactProgress(threshold)}`,
+      remainingLabel: `${fmtCompactProgress(rem)} left`,
+    };
+  }
+
+  if (chartType === 'delta-bars' && lastBar && threshold && threshold > 0) {
+    const cur = Math.abs(lastBar.delta);
+    const pct = Math.min(100, Math.round((cur / threshold) * 100));
+    const rem = Math.max(0, threshold - cur);
+    const sign = lastBar.delta >= 0 ? '+' : '-';
+    return {
+      chartType,
+      current: cur,
+      target: threshold,
+      pct,
+      label: `Δ ${sign}${fmtCompactProgress(cur)} / ${fmtCompactProgress(threshold)}`,
+      remainingLabel: `${fmtCompactProgress(rem)} Δ left`,
+    };
+  }
+
+  if (chartType === 'tick-bars' && lastBar && threshold && threshold > 0) {
+    const cur = Math.max(0, Math.round(lastBar.tradeCount));
+    const tgt = Math.max(1, Math.round(threshold));
+    const pct = Math.min(100, Math.round((cur / tgt) * 100));
+    const rem = Math.max(0, tgt - cur);
+    return {
+      chartType,
+      current: cur,
+      target: tgt,
+      pct,
+      label: `Ticks ${cur} / ${tgt}`,
+      remainingLabel: `${rem}T left`,
+    };
+  }
+
+  if (chartType === 'range-bars' && lastBar && threshold && threshold > 0) {
+    const cur = Math.max(0, lastBar.high - lastBar.low);
+    const pct = Math.min(100, Math.round((cur / threshold) * 100));
+    const rem = Math.max(0, threshold - cur);
+    return {
+      chartType,
+      current: cur,
+      target: threshold,
+      pct,
+      label: `Range ${fmtCompactProgress(cur)} / ${fmtCompactProgress(threshold)}`,
+      remainingLabel: `${fmtCompactProgress(rem)} left`,
+    };
+  }
+
+  if (chartType === 'reversal-bars' && lastBar && threshold && threshold > 0) {
+    const revTarget = secondaryThreshold && secondaryThreshold > 0 ? secondaryThreshold : threshold * 0.5;
+    const move = Math.max(lastBar.high - lastBar.open, lastBar.open - lastBar.low);
+    const pullback = Math.max(lastBar.high - lastBar.close, lastBar.close - lastBar.low);
+    if (move < threshold) {
+      const pct = Math.min(100, Math.round((move / threshold) * 100));
+      return {
+        chartType,
+        current: move,
+        target: threshold,
+        pct,
+        label: `Move ${fmtCompactProgress(move)} / ${fmtCompactProgress(threshold)}`,
+        remainingLabel: `${fmtCompactProgress(Math.max(0, threshold - move))} to arm`,
+      };
+    }
+    const pct = Math.min(100, Math.round((pullback / revTarget) * 100));
+    return {
+      chartType,
+      current: pullback,
+      target: revTarget,
+      pct,
+      label: `Rev ${fmtCompactProgress(pullback)} / ${fmtCompactProgress(revTarget)}`,
+      remainingLabel: `${fmtCompactProgress(Math.max(0, revTarget - pullback))} to close`,
+    };
+  }
+
+  if (chartType === 'renko' && lastBar && renkoBoxSize && renkoBoxSize > 0) {
+    const refPrice = livePrice && Number.isFinite(livePrice) ? livePrice : lastBar.close;
+    const cur = Math.abs(refPrice - lastBar.close);
+    const step = renkoVariant === 'mean' ? renkoBoxSize * 0.5 : renkoBoxSize;
+    const pct = Math.min(100, Math.round((cur / step) * 100));
+    const rem = Math.max(0, step - cur);
+    const tag = renkoVariant === 'mean' ? 'Mean Renko' : renkoVariant === 'unirenko' ? 'UniRenko' : 'Renko';
+    return {
+      chartType,
+      current: cur,
+      target: step,
+      pct,
+      label: `${tag} ${fmtCompactProgress(cur)} / ${fmtCompactProgress(step)}`,
+      remainingLabel: `${fmtCompactProgress(rem)} to brick`,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Returns true if a bar timestamp falls within Regular Trading Hours (RTH) for the given provider.
+ * Daily/Weekly/Monthly bars always return true so higher timeframes are never distorted.
+ */
+export function isTimestampInRthSession(
+  timestampMs: number,
+  provider?: string,
+  timeframe?: string,
+): boolean {
+  const tf = (timeframe || '').trim();
+  if (tf.endsWith('D') || tf.endsWith('W') || tf.endsWith('M')) {
+    return true;
+  }
+  const prov = (provider || '').toUpperCase();
+  const isIndia = prov.includes('FYERS') || prov.includes('SAMCO') || prov.includes('NSE') || prov.includes('BSE');
+  const isForex = prov.includes('EXNESS') || prov.includes('DUKASCOPY') || prov.includes('SWISSQUOTE') || prov.includes('FOREX');
+
+  const startMinUtc = isIndia ? 3 * 60 + 45 : isForex ? 7 * 60 : 8 * 60;
+  const endMinUtc = isIndia ? 10 * 60 : isForex ? 17 * 60 : 20 * 60;
+
+  const d = new Date(timestampMs);
+  const day = d.getUTCDay();
+  if ((isIndia || isForex) && (day === 0 || day === 6)) return false;
+  const minOfDay = d.getUTCHours() * 60 + d.getUTCMinutes();
+  return minOfDay >= startMinUtc && minOfDay <= endMinUtc;
+}
+
+/**
+ * Pure RTH vs ETH (Regular vs Extended Trading Hours) session candle filter.
+ * - `'ETH'` returns all candles unmodified.
+ * - Daily/Weekly/Monthly bars are never filtered out.
+ * - `'RTH'` filters intraday candles to regular market hours according to exchange/provider:
+ *   - `FYERS` / `SAMCO` (India NSE/BSE/MCX): 09:15–15:30 IST (03:45–10:00 UTC)
+ *   - `EXNESS_API` / `DUKASCOPY` / Forex: London + NY core session 07:00–17:00 UTC
+ *   - Default / Crypto / Global Futures: London + NY institutional session 08:00–20:00 UTC
+ */
+export function filterCandlesBySessionMode(
+  candles: readonly CanonicalCandle[],
+  mode: 'ETH' | 'RTH' | undefined,
+  provider?: string,
+): CanonicalCandle[] {
+  if (mode !== 'RTH' || candles.length === 0) {
+    return candles as CanonicalCandle[];
+  }
+  const sampleTf = (candles[0]?.timeframe || '').trim();
+  if (sampleTf.endsWith('D') || sampleTf.endsWith('W') || sampleTf.endsWith('M')) {
+    return candles as CanonicalCandle[];
+  }
+
+  const filtered: CanonicalCandle[] = [];
+  for (let i = 0; i < candles.length; i += 1) {
+    const c = candles[i];
+    if (isTimestampInRthSession(c.openTimeMs, provider ?? c.provider, c.timeframe)) {
+      filtered.push(c);
+    }
+  }
+  return filtered.length > 0 ? filtered : (candles as CanonicalCandle[]);
 }

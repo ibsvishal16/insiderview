@@ -1,0 +1,19 @@
+{
+  "name": "Insiderview — Pro Charts & Cloud Sync",
+  "short_name": "Insiderview",
+  "description": "Institutional multi-asset charting, drawing tools, indicators, volume profile & cloud-synced workspace for Web & Mobile.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0B0F19",
+  "theme_color": "#0B0F19",
+  "categories": ["finance", "productivity"],
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

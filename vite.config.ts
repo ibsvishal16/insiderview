@@ -1,9 +1,18 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import fs from 'node:fs';
 import path from 'node:path';
+
+const pkgJson = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as {
+  version?: string;
+};
+const appVersion = String(pkgJson.version || '0.2.0-beta.4').trim();
 
 export default defineConfig({
   plugins: [react()],
+  define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
+  },
   base: './',
   resolve: {
     alias: {
@@ -36,12 +45,15 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
-    target: 'chrome134',
+    target: ['es2022', 'chrome109', 'safari16', 'firefox115'],
     minify: 'esbuild',
     cssCodeSplit: true,
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes('vite/preload-helper') || id.includes('\0vite/preload-helper')) {
+            return 'vendor-react';
+          }
           if (id.includes('node_modules')) {
             if (id.includes('lucide-react')) {
               return 'vendor-icons';
@@ -56,6 +68,21 @@ export default defineConfig({
           }
           if (id.includes('/src/chart-engine/') || id.includes('\\src\\chart-engine\\')) {
             return 'chart-engine';
+          }
+          if (
+            id.includes('cloudSyncClient') ||
+            id.includes('mobileMarketFeed') ||
+            id.includes('webHistoryCache')
+          ) {
+            return 'web-sync';
+          }
+          if (
+            id.includes('/src/store/') ||
+            id.includes('\\src\\store\\') ||
+            id.includes('/src/services/') ||
+            id.includes('\\src\\services\\')
+          ) {
+            return 'app-core';
           }
         },
       },

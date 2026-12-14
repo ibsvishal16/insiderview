@@ -1,0 +1,188 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { handleWorkerRequest } from '../../cloudflare/worker/src/index';
+import type { WorkerEnv } from '../../cloudflare/worker/src/types';
+import { checkForMobileAppUpdate } from '../mobile/mobileAppUpdater';
+import { compareAppSemver } from '../utils/appVersion';
+// @ts-expect-error ESM release helper script
+import { computeNextVersion, readCurrentVersions, syncAllPlatformVersions } from '../../scripts/release-all.mjs';
+
+describe('Unified 3-Platform Release & Auto-Update System (Web + Desktop + Android)', () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'insiderview-release-all-'));
+    fs.mkdirSync(path.join(tempDir, 'android', 'app'), { recursive: true });
+    fs.mkdirSync(path.join(tempDir, 'public'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tempDir, 'package.json'),
+      JSON.stringify({ name: 'insiderview-desktop', version: '0.2.0-beta.4' }, null, 2),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tempDir, 'android', 'app', 'build.gradle'),
+      `android {\n  defaultConfig {\n    versionCode 10\n    versionName "0.2.0-beta.4"\n  }\n}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tempDir, 'public', 'sw.js'),
+      `const CACHE_NAME = 'insiderview-web-shell-v26';\nconst ASSET_CACHE_NAME = 'insiderview-web-assets-v26';\n`,
+      'utf8',
+    );
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('compares pre-release semver numerically (beta.10 > beta.9) and computes next bumps accurately', () => {
+    expect(compareAppSemver('0.2.0-beta.10', '0.2.0-beta.9')).toBeGreaterThan(0);
+    expect(compareAppSemver('0.2.0', '0.2.0-beta.10')).toBeGreaterThan(0);
+    expect(compareAppSemver('0.2.0-beta.4', '0.2.0-beta.4')).toBe(0);
+
+    expect(computeNextVersion('0.2.0-beta.4', 'beta')).toBe('0.2.0-beta.5');
+    expect(computeNextVersion('0.2.0-beta.9', 'beta')).toBe('0.2.0-beta.10');
+    expect(computeNextVersion('0.2.0-beta.4', 'patch')).toBe('0.2.0');
+    expect(computeNextVersion('0.2.0', 'patch')).toBe('0.2.1');
+    expect(computeNextVersion('0.2.0', 'minor')).toBe('0.3.0');
+    expect(computeNextVersion('0.2.0', 'major')).toBe('1.0.0');
+  });
+
+  it('atomically syncs package.json, Android build.gradle, and Web sw.js while respecting dry-run', () => {
+    const dry = syncAllPlatformVersions('0.2.0-beta.5', { rootDir: tempDir, dryRun: true });
+    expect(dry.next.packageVersion).toBe('0.2.0-beta.5');
+    expect(dry.next.androidVersionCode).toBe(11);
+    expect(dry.next.swCacheVersion).toBe(27);
+    // Dry-run must NOT mutate files
+    expect(readCurrentVersions(tempDir).packageVersion).toBe('0.2.0-beta.4');
+
+    const applied = syncAllPlatformVersions('0.2.0-beta.5', { rootDir: tempDir, dryRun: false });
+    expect(applied.dryRun).toBe(false);
+    const after = readCurrentVersions(tempDir);
+    expect(after.packageVersion).toBe('0.2.0-beta.5');
+    expect(after.androidVersionName).toBe('0.2.0-beta.5');
+    expect(after.androidVersionCode).toBe(11);
+    expect(after.swCacheVersion).toBe(27);
+  });
+
+  it('serves unified Web + Windows + Android release metadata from Cloudflare Worker /api/app/latest-release', async () => {
+    const mockFetch = async () =>
+      new Response(
+        JSON.stringify([
+          {
+            tag_name: 'v0.2.0-beta.5',
+            name: 'Insiderview v0.2.0-beta.5',
+            body: 'Candle continuity & unified 3-platform update support.',
+            published_at: '2026-12-15T10:00:00Z',
+            html_url: 'https://github.com/ibsvishal16/insiderview/releases/tag/v0.2.0-beta.5',
+            draft: false,
+            prerelease: true,
+            assets: [
+              {
+                name: 'Insiderview.Desktop.Setup.0.2.0-beta.5.exe',
+                size: 110_000_000,
+                browser_download_url: 'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.5/Insiderview.Desktop.Setup.0.2.0-beta.5.exe',
+              },
+              {
+                name: 'latest.yml',
+                size: 420,
+                browser_download_url: 'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.5/latest.yml',
+              },
+              {
+                name: 'Insiderview-Mobile-0.2.0-beta.5.apk',
+                size: 1_200_000,
+                browser_download_url: 'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.5/Insiderview-Mobile-0.2.0-beta.5.apk',
+              },
+            ],
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const env = {
+      DB: {} as WorkerEnv['DB'],
+      JWT_SECRET: 'unit-test-secret',
+      ALLOWED_ORIGINS: '*',
+      WEB_APP_ORIGIN: 'https://insiderview-web.pages.dev',
+    } as WorkerEnv;
+
+    const res = await handleWorkerRequest(
+      new Request('https://sync.test/api/app/latest-release'),
+      env,
+      mockFetch,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toContain('max-age=300');
+    const json = (await res.json()) as {
+      ok: boolean;
+      version: string;
+      windows: { fileName: string; downloadUrl: string; latestYmlUrl: string };
+      android: { fileName: string; downloadUrl: string; sizeBytes: number };
+      web: { url: string; version: string };
+    };
+    expect(json.ok).toBe(true);
+    expect(json.version).toBe('0.2.0-beta.5');
+    expect(json.windows.fileName).toContain('.exe');
+    expect(json.windows.latestYmlUrl).toContain('latest.yml');
+    expect(json.android.fileName).toBe('Insiderview-Mobile-0.2.0-beta.5.apk');
+    expect(json.android.sizeBytes).toBe(1_200_000);
+    expect(json.web.url).toBe('https://insiderview-web.pages.dev');
+  });
+
+  it('mobileAppUpdater detects newer APK via Edge and falls back cleanly to GitHub Releases', async () => {
+    // 1. Edge primary path -> update available
+    const edgeRes = await checkForMobileAppUpdate({
+      currentVersion: '0.2.0-beta.4',
+      serverUrl: 'https://edge.test',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            tagName: 'v0.2.0-beta.5',
+            version: '0.2.0-beta.5',
+            android: {
+              fileName: 'Insiderview-Mobile-0.2.0-beta.5.apk',
+              downloadUrl: 'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.5/Insiderview-Mobile-0.2.0-beta.5.apk',
+              sizeBytes: 1_250_000,
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(edgeRes.status).toBe('update-available');
+    expect(edgeRes.latestVersion).toBe('0.2.0-beta.5');
+    expect(edgeRes.apkDownloadUrl).toContain('.apk');
+
+    // 2. Edge fails -> falls back to GitHub Releases and reports up-to-date when on latest
+    const ghFallback = await checkForMobileAppUpdate({
+      currentVersion: '0.2.0-beta.5',
+      serverUrl: 'https://edge.test',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('edge.test')) {
+          return new Response('Edge error', { status: 502 });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: 'v0.2.0-beta.5',
+              draft: false,
+              assets: [
+                {
+                  name: 'Insiderview-Mobile-0.2.0-beta.5.apk',
+                  size: 1_250_000,
+                  browser_download_url: 'https://example.com/app.apk',
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      },
+    });
+    expect(ghFallback.status).toBe('up-to-date');
+    expect(ghFallback.latestVersion).toBe('0.2.0-beta.5');
+  });
+});

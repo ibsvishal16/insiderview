@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { Eye, EyeOff, Settings, X as LucideX } from 'lucide-react';
 import {
   computeIndicatorSeries,
@@ -8,6 +8,7 @@ import {
 import { usesLogicalOrderflowTimeMap } from '../../chart-engine/chart-type-switcher';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import { tickAggregator } from '../../chart-engine/tick-aggregator';
+import { isExecutedTradeFootprint } from '../../chart-engine/footprint';
 import { useAppStore } from '../../store/useAppStore';
 import type {
   AppThemeId,
@@ -21,8 +22,14 @@ import type {
 } from '../../types/market';
 import { isMarketSessionOpen } from '../../utils/marketHours';
 import { formatCandleCloseCountdown, isTickTimeframe } from '../../utils/timeframe';
-import { BarStatsMatrixOverlay } from './BarStatsMatrixOverlay';
-import { FootprintCanvasOverlay, type FootprintCanvasHandle } from './FootprintCanvasOverlay';
+import type { FootprintCanvasHandle } from './FootprintCanvasOverlay';
+
+const BarStatsMatrixOverlay = lazy(() =>
+  import('./BarStatsMatrixOverlay').then((m) => ({ default: m.BarStatsMatrixOverlay })),
+);
+const FootprintCanvasOverlay = lazy(() =>
+  import('./FootprintCanvasOverlay').then((m) => ({ default: m.FootprintCanvasOverlay })),
+);
 
 export type ComputedIndicatorOutput = NonNullable<ReturnType<typeof computeIndicatorSeries>>;
 
@@ -97,6 +104,24 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     const latestLiveCandle = useAppStore((s) => s.latestLiveCandle);
     const activeChartType = useAppStore((s) => s.activeChartType);
     const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
+    const [isOnline, setIsOnline] = useState<boolean>(() =>
+      typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
+    );
+
+    useEffect(() => {
+      if (typeof window === 'undefined') return;
+      const onOff = () => setIsOnline(false);
+      const onOn = () => {
+        setIsOnline(true);
+        setCountdownNowMs(Date.now());
+      };
+      window.addEventListener('offline', onOff);
+      window.addEventListener('online', onOn);
+      return () => {
+        window.removeEventListener('offline', onOff);
+        window.removeEventListener('online', onOn);
+      };
+    }, []);
 
     const hasValidCandles = useMemo(() => {
       if (candles.some((c) => isValidCanonicalCandle(c))) return true;
@@ -112,13 +137,13 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     });
 
     useEffect(() => {
-      if (!hasValidCandles) return;
+      if (!hasValidCandles || !isOnline) return;
       const syncNow = () => setCountdownNowMs(Date.now());
       syncNow();
       const intervalMs = isMarketOpen ? 1000 : 15000;
       const id = window.setInterval(syncNow, intervalMs);
       return () => window.clearInterval(id);
-    }, [hasValidCandles, activeTimeframe, isMarketOpen, selectedSymbol, selectedInstrumentId]);
+    }, [hasValidCandles, isOnline, activeTimeframe, isMarketOpen, selectedSymbol, selectedInstrumentId]);
 
     const activeLatestCandle = useMemo(() => {
       const lastHist = candles.length > 0 ? candles[candles.length - 1] : null;
@@ -131,7 +156,7 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     }, [candles, latestLiveCandle]);
 
     const candleCountdownText = useMemo(() => {
-      if (!isMarketOpen) return null;
+      if (!isOnline || !isMarketOpen) return null;
       if (isTickTimeframe(activeTimeframe)) {
         const progress =
           (selectedInstrumentId
@@ -245,6 +270,11 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
   }) {
     const crosshairTimeMs = useAppStore((s) => s.crosshairData?.timeMs ?? null);
     const latestLiveCandle = useAppStore((s) => s.latestLiveCandle);
+    const compareOverlayConfig = useAppStore((s) => s.compareOverlayConfig);
+    const mansfieldRsConfig = useAppStore((s) => s.mansfieldRsConfig);
+    const updateCompareOverlayConfig = useAppStore((s) => s.updateCompareOverlayConfig);
+    const updateMansfieldRsConfig = useAppStore((s) => s.updateMansfieldRsConfig);
+    const setCompareModalOpen = useAppStore((s) => s.setCompareModalOpen);
 
     const indicatorStatusRows = useMemo(() => {
       if (!showTitle && !showInputs && !showValues) return [];
@@ -301,11 +331,13 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
         }
 
         const allowName = showTitle && (ind.showName ?? true);
+        const mtfBadge =
+          ind.mtfTimeframe && ind.mtfTimeframe !== 'chart' ? ` [${ind.mtfTimeframe}]` : '';
         return {
           id: ind.id,
           enabled: ind.enabled,
           color: ind.color,
-          title: allowName ? baseName : '',
+          title: allowName ? `${baseName}${mtfBadge}` : '',
           inputs: showInputs && allowName ? inputsText : '',
           valuesText: showValues && formattedValues.length > 0 ? formattedValues.join(' / ') : '',
         };
@@ -322,7 +354,8 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
       effectivePrecision,
     ]);
 
-    if (indicatorStatusRows.length === 0) return null;
+    const hasCompareRows = compareOverlayConfig.enabled || mansfieldRsConfig.enabled;
+    if (indicatorStatusRows.length === 0 && !hasCompareRows) return null;
 
     return (
       <div
@@ -422,6 +455,150 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
             </div>
           </div>
         ))}
+
+        {compareOverlayConfig.enabled && (
+          <div
+            className="indicator-status-row"
+            data-testid="indicator-status-compare-overlay"
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              setCompareModalOpen(true);
+            }}
+          >
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: '50%',
+                backgroundColor: compareOverlayConfig.color || '#F59E0B',
+                flexShrink: 0,
+                opacity: compareOverlayConfig.hidden ? 0.4 : 1,
+              }}
+            />
+            <span
+              style={{
+                color: compareOverlayConfig.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                fontWeight: 600,
+                textDecoration: compareOverlayConfig.hidden ? 'line-through' : 'none',
+              }}
+            >
+              Compare ({compareOverlayConfig.benchmarkSymbol} · {compareOverlayConfig.mode === 'percent' ? '%' : 'Rebased'})
+            </span>
+            <div className="indicator-status-actions">
+              <button
+                type="button"
+                className="ind-action-btn"
+                data-testid="compare-overlay-hide-btn"
+                title={compareOverlayConfig.hidden ? 'Show' : 'Hide'}
+                aria-label={compareOverlayConfig.hidden ? 'Show' : 'Hide'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateCompareOverlayConfig({ hidden: !compareOverlayConfig.hidden });
+                }}
+              >
+                {compareOverlayConfig.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
+              </button>
+              <button
+                type="button"
+                className="ind-action-btn"
+                data-testid="compare-overlay-settings-btn"
+                title="Settings"
+                aria-label="Settings"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCompareModalOpen(true);
+                }}
+              >
+                <Settings size={12} />
+              </button>
+              <button
+                type="button"
+                className="ind-action-btn danger"
+                data-testid="compare-overlay-remove-btn"
+                title="Remove"
+                aria-label="Remove"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateCompareOverlayConfig({ enabled: false, hidden: false });
+                }}
+              >
+                <LucideX size={12} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {mansfieldRsConfig.enabled && (
+          <div
+            className="indicator-status-row"
+            data-testid="indicator-status-mansfield-rs"
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              setCompareModalOpen(true);
+            }}
+          >
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: '50%',
+                backgroundColor: mansfieldRsConfig.color || '#22D3EE',
+                flexShrink: 0,
+                opacity: mansfieldRsConfig.hidden ? 0.4 : 1,
+              }}
+            />
+            <span
+              style={{
+                color: mansfieldRsConfig.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                fontWeight: 600,
+                textDecoration: mansfieldRsConfig.hidden ? 'line-through' : 'none',
+              }}
+            >
+              Mansfield RS ({mansfieldRsConfig.benchmarkSymbol}, {mansfieldRsConfig.maPeriod})
+            </span>
+            <div className="indicator-status-actions">
+              <button
+                type="button"
+                className="ind-action-btn"
+                data-testid="mansfield-rs-hide-btn"
+                title={mansfieldRsConfig.hidden ? 'Show' : 'Hide'}
+                aria-label={mansfieldRsConfig.hidden ? 'Show' : 'Hide'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateMansfieldRsConfig({ hidden: !mansfieldRsConfig.hidden });
+                }}
+              >
+                {mansfieldRsConfig.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
+              </button>
+              <button
+                type="button"
+                className="ind-action-btn"
+                data-testid="mansfield-rs-settings-btn"
+                title="Settings"
+                aria-label="Settings"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCompareModalOpen(true);
+                }}
+              >
+                <Settings size={12} />
+              </button>
+              <button
+                type="button"
+                className="ind-action-btn danger"
+                data-testid="mansfield-rs-remove-btn"
+                title="Remove"
+                aria-label="Remove"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateMansfieldRsConfig({ enabled: false, hidden: false });
+                }}
+              >
+                <LucideX size={12} />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   },
@@ -478,38 +655,47 @@ export const FootprintOverlayHost: React.FC<FootprintOverlayHostProps> = React.m
     replayMaxTimestampMs,
   }) {
     const hoveredTimeMs = useAppStore((s) => (active ? (s.crosshairData?.timeMs ?? null) : null));
+    const summaryCandidate =
+      hoveredTimeMs !== null ? footprintCandlesMapRef.current.get(hoveredTimeMs) : latestCandle;
     const summaryCandle =
-      (hoveredTimeMs !== null ? footprintCandlesMapRef.current.get(hoveredTimeMs) : undefined) ??
-      latestCandle;
+      settings.dataMode === 'executed-trades-only'
+        ? summaryCandidate && isExecutedTradeFootprint(summaryCandidate)
+          ? summaryCandidate
+          : null
+        : summaryCandidate ?? latestCandle;
+
+    if (!active) return null;
 
     return (
-      <FootprintCanvasOverlay
-        ref={overlayRef}
-        controllerRef={controllerRef}
-        plotBounds={plotBounds}
-        active={active}
-        innerCandle={innerCandle}
-        instrument={instrument}
-        selectedSymbol={selectedSymbol}
-        timeframe={timeframe}
-        settings={settings}
-        appTheme={appTheme}
-        availabilityState={resolveFootprintAvailabilityState({
-          candles: footprintCandlesSortedRef.current,
-          availability,
-          productType: instrument?.productType,
-          innerCandle,
-        })}
-        loading={loading}
-        error={error}
-        summaryCandle={summaryCandle}
-        onUpdateSettings={onUpdateSettings}
-        onResetSettings={onResetSettings}
-        onToggleFootprintOff={onToggleFootprintOff}
-        svgTick={svgTick}
-        isReplayActive={isReplayActive}
-        replayMaxTimestampMs={replayMaxTimestampMs}
-      />
+      <Suspense fallback={null}>
+        <FootprintCanvasOverlay
+          ref={overlayRef}
+          controllerRef={controllerRef}
+          plotBounds={plotBounds}
+          active={active}
+          innerCandle={innerCandle}
+          instrument={instrument}
+          selectedSymbol={selectedSymbol}
+          timeframe={timeframe}
+          settings={settings}
+          appTheme={appTheme}
+          availabilityState={resolveFootprintAvailabilityState({
+            candles: footprintCandlesSortedRef.current,
+            availability,
+            productType: instrument?.productType,
+            innerCandle,
+          })}
+          loading={loading}
+          error={error}
+          summaryCandle={summaryCandle}
+          onUpdateSettings={onUpdateSettings}
+          onResetSettings={onResetSettings}
+          onToggleFootprintOff={onToggleFootprintOff}
+          svgTick={svgTick}
+          isReplayActive={isReplayActive}
+          replayMaxTimestampMs={replayMaxTimestampMs}
+        />
+      </Suspense>
     );
   },
 );
@@ -554,23 +740,27 @@ export const BarStatsMatrixHost: React.FC<BarStatsMatrixHostProps> = React.memo(
       return candles;
     }, [active, isReplayActive, candles, latestLiveCandle]);
 
+    if (!active) return null;
+
     return (
-      <BarStatsMatrixOverlay
-        active={active}
-        controllerRef={controllerRef}
-        candles={effectiveCandles}
-        footprintCandlesMapRef={footprintCandlesMapRef}
-        hoveredTimeMs={hoveredTimeMs}
-        plotLeft={plotLeft}
-        plotWidth={plotWidth}
-        svgTick={svgTick}
-        appTheme={appTheme}
-        onClose={() => {
-          if (barStatsIndicatorId) {
-            onToggleIndicator(barStatsIndicatorId);
-          }
-        }}
-      />
+      <Suspense fallback={null}>
+        <BarStatsMatrixOverlay
+          active={active}
+          controllerRef={controllerRef}
+          candles={effectiveCandles}
+          footprintCandlesMapRef={footprintCandlesMapRef}
+          hoveredTimeMs={hoveredTimeMs}
+          plotLeft={plotLeft}
+          plotWidth={plotWidth}
+          svgTick={svgTick}
+          appTheme={appTheme}
+          onClose={() => {
+            if (barStatsIndicatorId) {
+              onToggleIndicator(barStatsIndicatorId);
+            }
+          }}
+        />
+      </Suspense>
     );
   },
 );

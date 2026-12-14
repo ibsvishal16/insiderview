@@ -16,6 +16,7 @@ import {
 import { backendClient } from '../../services/backend-client';
 import { toV2CanonicalInstrumentId, toV2Timeframe, v2Bridge } from '../../services/v2-bridge';
 import { useAppStore } from '../../store/useAppStore';
+import { WELCOME_FOLLOW_UPS } from '../../utils/offlineAiKnowledge';
 
 interface ChatMessage {
   id: string;
@@ -25,15 +26,49 @@ interface ChatMessage {
   suggestedCode?: string | null;
   suggestedMode?: 'indicator' | 'backtest';
   suggestedName?: string;
+  followUps?: string[];
   error?: string;
 }
 
+/** Lightweight inline formatter for **bold** and `code` inside assistant bubbles */
+function renderFormattedChatText(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={idx} style={{ fontWeight: 700 }}>
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          style={{
+            padding: '1px 5px',
+            borderRadius: 4,
+            background: 'rgba(56, 189, 248, 0.14)',
+            color: '#7DD3FC',
+            fontSize: '0.92em',
+            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+          }}
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
-  { label: 'Footprint kaise use kare?', prompt: 'Footprint chart aur imbalance kaise use kare?' },
-  { label: 'Delta Bars indicator code', prompt: 'Delta Bars indicator ka Python code do jo delta plot kare as bar' },
-  { label: 'EMA Crossover Strategy', prompt: 'EMA crossover strategy ka backtest Python code do' },
-  { label: 'RSI + VWAP Strategy', prompt: 'RSI aur VWAP pullback strategy ka Python code do' },
-  { label: 'Heatmap spoof wall guide', prompt: 'Orderbook Heatmap aur spoof wall kaise read kare?' },
+  { label: 'ETH/RTH & Compare RS', prompt: 'ETH RTH aur Compare Mansfield RS ka kya kaam hai?' },
+  { label: 'SMC & Key Levels', prompt: 'Key Structural Levels (CPR/ORB) aur SMC (BOS/CHoCH/FVG) kaise use kare?' },
+  { label: 'MTF + Position Sizer', prompt: 'MTF Indicators aur R:R Position Sizer 1-click trade kaise use kare?' },
+  { label: 'Trendline & Telegram Alerts', prompt: 'Trendline, Indicator aur Telegram alerts kaise setup kare?' },
+  { label: 'Color Linking & Hotkeys', prompt: 'Top right Unlinked Blue Green Red color linking kya hai?' },
+  { label: 'EMA Crossover Python code', prompt: 'EMA crossover strategy ka backtest Python code do' },
 ];
 
 const DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
@@ -83,9 +118,9 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
       role: 'assistant',
       modeUsed: 'normal',
       text:
-        'Namaste! Main Insiderview Gemini AI Assistant hoon.\n\n' +
-        '• **Normal Mode (No API Key):** Built-in software trainer + Python Custom Indicator / Strategy generator (EMA Crossover, Delta Bars, RSI+VWAP) aur Gemini Web prompt helper.\n' +
-        '• **Gemini API Mode:** Apna Google Gemini API Key save karke live custom indicators, backtest strategies aur chart analysis generate kar sakte hain.',
+        'Hello! I am **Insiderview Assistant**. How can I help you today?\n\n' +
+        'Aap mujhse **Insiderview Desktop** ke kisi bhi feature, button, indicator, chart type, alert ya trading tool ke baare mein Hinglish ya English mein pooch sakte hain — **100% Free (No API Key needed)**.',
+      followUps: [...WELCOME_FOLLOW_UPS],
     },
   ]);
   const [inputText, setInputText] = useState('');
@@ -241,7 +276,7 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
     setSending(true);
 
     try {
-      if (v2Bridge.isActive() && v2Bridge.client) {
+      if (mode !== 'normal' && v2Bridge.isActive() && v2Bridge.client) {
         const streamId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         setMessages((prev) => [
           ...prev,
@@ -310,6 +345,7 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
         suggestedName: resp.suggestedCode
           ? inferDraftName(trimmed, resp.suggestedMode || 'indicator')
           : undefined,
+        followUps: Array.isArray(resp.followUps) ? resp.followUps : undefined,
         error: resp.error,
       };
       setMessages((prev) => [...prev, botMsg]);
@@ -349,12 +385,12 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
                 color: palette.text,
               }
             : {
-                width: 'min(920px, 96vw)',
-                height: 'min(760px, 90vh)',
+                width: 'min(520px, 95vw)',
+                height: 'min(660px, 84vh)',
                 backgroundColor: palette.bg,
                 border: `1px solid ${palette.border}`,
-                borderRadius: 12,
-                boxShadow: '0 24px 64px rgba(0, 0, 0, 0.55)',
+                borderRadius: 14,
+                boxShadow: '0 24px 64px rgba(0, 0, 0, 0.62)',
                 display: 'flex',
                 flexDirection: 'column',
                 overflow: 'hidden',
@@ -391,8 +427,18 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
               <Sparkles size={17} color="#38BDF8" />
             </div>
             <div>
-              <div style={{ fontSize: 14, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span>Gemini AI Assistant</span>
+              <div style={{ fontSize: 14, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: '50%',
+                    backgroundColor: '#10B981',
+                    boxShadow: '0 0 8px rgba(16, 185, 129, 0.8)',
+                    display: 'inline-block',
+                  }}
+                />
+                <span>Insiderview Assistant</span>
                 <span
                   style={{
                     fontSize: 10,
@@ -400,10 +446,10 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
                     borderRadius: 999,
                     backgroundColor: mode === 'api' ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.14)',
                     color: mode === 'api' ? '#34D399' : '#38BDF8',
-                    fontWeight: 500,
+                    fontWeight: 600,
                   }}
                 >
-                  {mode === 'api' ? 'Gemini API' : 'Normal (No Key)'}
+                  {mode === 'api' ? 'Gemini API' : 'Online · Free Guide'}
                 </span>
               </div>
               <div style={{ fontSize: 11, color: palette.subText }}>
@@ -718,7 +764,7 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
                     <>
                       <Bot size={13} color="#38BDF8" />
                       <span>
-                        Insiderview AI ({msg.modeUsed === 'api' ? `Gemini API · ${model}` : 'Normal Offline Mode'})
+                        Insiderview Assistant ({msg.modeUsed === 'api' ? `Gemini API · ${model}` : 'Free Guide'})
                       </span>
                     </>
                   )}
@@ -732,8 +778,40 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
                     color: msg.error && !msg.suggestedCode ? '#FCA5A5' : palette.text,
                   }}
                 >
-                  {msg.text}
+                  {isUser ? msg.text : renderFormattedChatText(msg.text)}
                 </div>
+
+                {!isUser && msg.followUps && msg.followUps.length > 0 && (
+                  <div
+                    data-testid={`ai-followups-${msg.id}`}
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                      marginTop: 10,
+                    }}
+                  >
+                    {msg.followUps.map((q) => (
+                      <button
+                        key={q}
+                        type="button"
+                        onClick={() => sendPrompt(q)}
+                        style={{
+                          padding: '4px 9px',
+                          borderRadius: 999,
+                          border: '1px solid rgba(56, 189, 248, 0.35)',
+                          backgroundColor: 'rgba(56, 189, 248, 0.08)',
+                          color: '#7DD3FC',
+                          fontSize: 11,
+                          fontWeight: 500,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {q}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {msg.suggestedCode && (
                   <div
@@ -882,7 +960,7 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
             placeholder={
               mode === 'api'
                 ? 'Ask Gemini API about indicators, strategies, or current chart...'
-                : 'Ask about Footprint, Heatmap, Options, or Python indicator/strategy code...'
+                : 'Ask Insiderview Assistant anything (e.g. ETH/RTH, Compare, Mansfield RS, Alerts, SMC)...'
             }
             style={{
               flex: 1,
@@ -928,17 +1006,16 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
     <div
       data-testid="ai-assistant-modal"
       role="dialog"
-      aria-label="Gemini AI Assistant"
+      aria-label="Insiderview Assistant"
       style={{
         position: 'fixed',
         inset: 0,
         zIndex: 1300,
-        backgroundColor: palette.overlay,
-        backdropFilter: 'blur(4px)',
+        backgroundColor: 'rgba(2, 6, 15, 0.35)',
         display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 16,
+        alignItems: 'flex-end',
+        justifyContent: 'flex-end',
+        padding: '16px 20px 44px 16px',
       }}
       onClick={(e) => {
         if (e.target === e.currentTarget) setIsOpen(false);

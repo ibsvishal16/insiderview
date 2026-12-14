@@ -87,10 +87,12 @@ const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-
 const INSTALLER_VERSION_RE = /(?:setup[-_ ]?|insiderview[-_ ]?desktop[-_ ]?)(?:setup[-_ ]?)?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.exe$/i;
 const GENERIC_VERSION_RE = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.exe$/i;
 export const DEFAULT_GITHUB_OWNER = 'ibsvishal16';
-export const DEFAULT_GITHUB_REPO = 'insiderview-releases';
+export const DEFAULT_GITHUB_REPO = 'insiderview';
+const LEGACY_GITHUB_REPO = 'insiderview-releases';
+const EDGE_LATEST_RELEASE_URL = 'https://insiderview-cloud-sync.insiderview-app.workers.dev/api/app/latest-release';
 
 /**
- * Compares two semver strings.
+ * Compares two semver strings with proper numeric pre-release ordering (`beta.10 > beta.9`).
  * Returns > 0 if a > b, < 0 if a < b, 0 if equal (or invalid fallback).
  */
 export function compareSemver(a: string, b: string): number {
@@ -111,7 +113,27 @@ export function compareSemver(a: string, b: string): number {
   if (!preA && !preB) return 0;
   if (!preA) return 1; // stable release > pre-release
   if (!preB) return -1;
-  return preA.localeCompare(preB);
+
+  const partsA = preA.split('.');
+  const partsB = preB.split('.');
+  const maxLen = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    const pa = partsA[i];
+    const pb = partsB[i];
+    if (pa === undefined) return -1;
+    if (pb === undefined) return 1;
+    const isNumA = /^\d+$/.test(pa);
+    const isNumB = /^\d+$/.test(pb);
+    if (isNumA && isNumB) {
+      const diff = Number(pa) - Number(pb);
+      if (diff !== 0) return diff > 0 ? 1 : -1;
+    } else if (isNumA !== isNumB) {
+      return isNumA ? -1 : 1;
+    } else if (pa !== pb) {
+      return pa > pb ? 1 : -1;
+    }
+  }
+  return 0;
 }
 
 export function extractVersionFromInstallerName(fileName: string): string | null {
@@ -537,8 +559,13 @@ export class OfflineUpdaterService {
           typeof raw.githubOwner === 'string' && raw.githubOwner.trim() ? raw.githubOwner.trim() : null;
       }
       if ('githubRepo' in raw) {
-        this.githubRepo =
+        const parsedRepo =
           typeof raw.githubRepo === 'string' && raw.githubRepo.trim() ? raw.githubRepo.trim() : null;
+        // Transparently migrate old default `ibsvishal16/insiderview-releases` -> unified `ibsvishal16/insiderview`
+        this.githubRepo =
+          this.githubOwner === DEFAULT_GITHUB_OWNER && parsedRepo === LEGACY_GITHUB_REPO
+            ? DEFAULT_GITHUB_REPO
+            : parsedRepo;
       }
       if (typeof raw.githubToken === 'string' && raw.githubToken.trim()) {
         this.githubToken = raw.githubToken.trim();
@@ -716,6 +743,61 @@ export class OfflineUpdaterService {
         }
       } else if (res.ok) {
         release = (await res.json()) as GithubReleasePayload;
+      } else if (
+        (res.status === 403 || res.status === 429) &&
+        this.githubOwner === DEFAULT_GITHUB_OWNER &&
+        this.githubRepo === DEFAULT_GITHUB_REPO
+      ) {
+        // Rate-limit-proof fallback via Cloudflare Edge cached release metadata
+        const edgeRes = await fetchFn(EDGE_LATEST_RELEASE_URL, {
+          headers: { Accept: 'application/json' },
+        });
+        if (edgeRes.ok) {
+          const edgeJson = (await edgeRes.json()) as {
+            ok?: boolean;
+            tagName?: string;
+            version?: string;
+            releaseNotes?: string | null;
+            publishedAt?: string | null;
+            releaseUrl?: string | null;
+            prerelease?: boolean;
+            windows?: {
+              fileName?: string;
+              downloadUrl?: string;
+              sizeBytes?: number;
+              latestYmlUrl?: string | null;
+            } | null;
+          };
+          if (edgeJson?.ok && (edgeJson.tagName || edgeJson.version)) {
+            const assets: GithubReleaseAssetPayload[] = [];
+            if (edgeJson.windows?.fileName && edgeJson.windows?.downloadUrl) {
+              assets.push({
+                name: edgeJson.windows.fileName,
+                size: Number(edgeJson.windows.sizeBytes) || 0,
+                browser_download_url: edgeJson.windows.downloadUrl,
+              });
+            }
+            if (edgeJson.windows?.latestYmlUrl) {
+              assets.push({
+                name: 'latest.yml',
+                size: 0,
+                browser_download_url: edgeJson.windows.latestYmlUrl,
+              });
+            }
+            release = {
+              tag_name: edgeJson.tagName || `v${edgeJson.version}`,
+              name: edgeJson.tagName || `v${edgeJson.version}`,
+              body: edgeJson.releaseNotes ?? null,
+              published_at: edgeJson.publishedAt ?? null,
+              html_url: edgeJson.releaseUrl ?? null,
+              prerelease: Boolean(edgeJson.prerelease),
+              assets,
+            };
+          }
+        }
+        if (!release) {
+          throw new Error(`GitHub API returned HTTP ${res.status}`);
+        }
       } else {
         let msg = `GitHub API returned HTTP ${res.status}`;
         try {

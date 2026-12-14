@@ -1,16 +1,95 @@
-name: Build & Publish Windows Release
+name: Unified 3-Platform Release (Web + Desktop + Android + Cloud)
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (e.g. v0.2.0-beta.5) — leave blank to use package.json version'
+        required: false
+        default: ''
+      deploy_cloud:
+        description: 'Deploy Cloudflare Worker & Web Pages'
+        type: boolean
+        default: true
+      build_windows:
+        description: 'Build Windows Desktop NSIS Installer (.exe)'
+        type: boolean
+        default: true
+      build_android:
+        description: 'Build Android Mobile APK (.apk)'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
 
+concurrency:
+  group: unified-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Preflight Verification + Resolve Unified Release Version
+  # ---------------------------------------------------------------------------
+  verify:
+    name: Verify & Resolve Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Resolve version & tag
+        id: meta
+        shell: bash
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+            [[ "$TAG" == v* ]] || TAG="v$TAG"
+            VER="${TAG#v}"
+          else
+            VER="$PKG_VER"
+            TAG="v$PKG_VER"
+          fi
+          IS_PRE="false"
+          if [[ "$VER" == *"-"* ]]; then IS_PRE="true"; fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "Unified Release Target: $TAG (version=$VER, prerelease=$IS_PRE)"
+
+      - name: Typecheck Renderer & Electron
+        run: npm run typecheck
+
+      - name: Run Release & Continuity Regression Tests
+        run: npx vitest run src/test/OfflineUpdater.test.tsx src/test/CandleGapContinuity.test.ts src/test/UnifiedReleaseSystem.test.ts
+
+  # ---------------------------------------------------------------------------
+  # 2. Windows Desktop Software (.exe + latest.yml + .blockmap)
+  # ---------------------------------------------------------------------------
   build-windows:
+    name: Build Windows Desktop (.exe)
+    needs: verify
+    if: github.event_name == 'push' || inputs.build_windows == true
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -22,25 +101,209 @@ jobs:
           node-version: 20
           cache: npm
 
-      - name: Install Node dependencies
+      - name: Install dependencies
         run: npm ci
 
-      - name: Run Typecheck
-        run: npm run typecheck
-
-      - name: Build frontend & Electron main
+      - name: Build Renderer & Electron Main
         run: npm run build
 
-      - name: Package Windows NSIS installer (.exe + latest.yml)
+      - name: Package Windows NSIS Installer
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: npx electron-builder --win --x64 --publish never
 
-      - name: Publish Release Assets to GitHub Releases
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
         with:
-          prerelease: ${{ contains(github.ref, '-beta') }}
-          generate_release_notes: true
-          files: |
+          name: windows-release
+          path: |
             release/*.exe
             release/latest.yml
             release/*.blockmap
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 3. Android Mobile App (Signed Release APK)
+  # ---------------------------------------------------------------------------
+  build-android:
+    name: Build Android APK (.apk)
+    needs: verify
+    if: github.event_name == 'push' || inputs.build_android == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Mobile Web Bundle & Sync Capacitor Android
+        run: |
+          npm run build:mobile
+          npx cap sync android
+
+      - name: Build Signed Release APK (or fallback Debug APK)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          INSIDERVIEW_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          INSIDERVIEW_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          INSIDERVIEW_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          mkdir -p android-dist
+          sed -i 's/\r$//' android/gradlew
+          chmod +x android/gradlew
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$INSIDERVIEW_STORE_PASSWORD" && -n "$INSIDERVIEW_KEY_ALIAS" && -n "$INSIDERVIEW_KEY_PASSWORD" ]]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/insiderview-release-upload.jks
+            export INSIDERVIEW_KEYSTORE_PATH="insiderview-release-upload.jks"
+            (cd android && ./gradlew assembleRelease --no-daemon)
+            cp android/app/build/outputs/apk/release/app-release.apk "android-dist/Insiderview-Mobile-${RELEASE_VERSION}.apk"
+            rm -f android/insiderview-release-upload.jks
+            echo "Signed release APK ready: android-dist/Insiderview-Mobile-${RELEASE_VERSION}.apk"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set — building unsigned debug APK instead. Run 'npm run release:secrets-guide' locally to configure release signing."
+            (cd android && ./gradlew assembleDebug --no-daemon)
+            cp android/app/build/outputs/apk/debug/app-debug.apk "android-dist/Insiderview-Mobile-${RELEASE_VERSION}-debug.apk"
+          fi
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: android-dist/*.apk
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 4. Cloudflare Worker (Edge API) + Cloudflare Pages (Web App)
+  # ---------------------------------------------------------------------------
+  deploy-cloud:
+    name: Deploy Web (Cloudflare Pages) & Worker
+    needs: verify
+    if: github.event_name == 'push' || inputs.deploy_cloud == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Check Cloudflare Credentials
+        id: cf_check
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [[ -n "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CLOUDFLARE_API_TOKEN secret not configured — skipping Web & Worker deploy. Run 'npm run release:secrets-guide' for setup instructions."
+          fi
+
+      - name: Install root & Worker dependencies
+        if: steps.cf_check.outputs.enabled == 'true'
+        run: |
+          npm ci
+          npm --prefix cloudflare/worker ci
+
+      - name: Deploy Cloudflare Worker (insiderview-cloud-sync)
+        if: steps.cf_check.outputs.enabled == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '5b2de38071214bf97fc53ad62ae2ea34' }}
+        working-directory: cloudflare/worker
+        run: npx wrangler deploy --keep-vars
+
+      - name: Build & Deploy Web to Cloudflare Pages (insiderview-web)
+        if: steps.cf_check.outputs.enabled == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '5b2de38071214bf97fc53ad62ae2ea34' }}
+        run: |
+          npm run build
+          ./cloudflare/worker/node_modules/.bin/wrangler pages deploy dist --project-name=insiderview-web --branch=main
+
+  # ---------------------------------------------------------------------------
+  # 5. Publish Unified GitHub Release (Desktop .exe + Android .apk + Checksums)
+  # ---------------------------------------------------------------------------
+  publish-release:
+    name: Publish Unified GitHub Release
+    needs: [verify, build-windows, build-android, deploy-cloud]
+    if: |
+      always() &&
+      needs.verify.result == 'success' &&
+      (needs.build-windows.result == 'success' || needs.build-android.result == 'success') &&
+      (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows Artifact
+        if: needs.build-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: release-bundle
+
+      - name: Download Android Artifact
+        if: needs.build-android.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: release-bundle
+
+      - name: Generate SHA256 Checksums
+        shell: bash
+        run: |
+          cd release-bundle
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Unified Release to ibsvishal16/insiderview
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: Insiderview ${{ needs.verify.outputs.tag }} (Web + Desktop + Android)
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ## Insiderview Unified Release `${{ needs.verify.outputs.tag }}`
+
+            All 3 platforms + Cloudflare Edge are synchronized on this release:
+            - **Web Terminal**: https://insiderview-web.pages.dev (auto-refreshes via Service Worker)
+            - **Windows Desktop**: Download `.exe` below or click **Check for Updates** inside the app
+            - **Android Mobile**: Download `.apk` below or tap **Menu → Check for App Updates** inside the app (in-place signed update)
+          files: |
+            release-bundle/*
+
+      - name: Mirror Release to legacy ibsvishal16/insiderview-releases (optional)
+        if: env.RELEASES_REPO_TOKEN != ''
+        env:
+          RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: ibsvishal16/insiderview-releases
+          token: ${{ secrets.RELEASES_REPO_TOKEN }}
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: Insiderview ${{ needs.verify.outputs.tag }} (Web + Desktop + Android)
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            release-bundle/*

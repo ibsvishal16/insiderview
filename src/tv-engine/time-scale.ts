@@ -75,8 +75,8 @@ export class TimeScaleModel implements ITimeScaleApi<Time> {
     this.onChange = onChange;
     this.opts = {
       visible: initial.visible ?? true,
-      rightOffset: initial.rightOffset ?? 12,
-      barSpacing: initial.barSpacing ?? 5.5,
+      rightOffset: initial.rightOffset ?? 10,
+      barSpacing: initial.barSpacing ?? 6,
       minBarSpacing: initial.minBarSpacing ?? 0.05,
       maxBarSpacing: initial.maxBarSpacing ?? 150,
       fixLeftEdge: initial.fixLeftEdge ?? false,

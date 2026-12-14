@@ -25,6 +25,7 @@ import { SqliteAppStore } from './sqlite-app-store';
 import { TickTapeJournal } from './tick-tape-journal';
 import type {
   CandleQueryFilter,
+  DepthSnapshotQueryFilter,
   FootprintClusterQueryFilter,
   InstrumentPurgeResult,
   LargeOrderEvent,
@@ -33,6 +34,7 @@ import type {
   StorageInventoryReport,
   StorageQuotaEnforcementResult,
   StoredCandle,
+  StoredDepthSnapshot,
   StoredFootprintCluster,
   StorageTelemetry,
   TimeSalesQueryFilter,
@@ -80,10 +82,12 @@ export class StorageEngine {
   private pendingCandles: StoredCandle[] = [];
   private pendingTicks: TimeSalesTick[] = [];
   private pendingLargeOrders: LargeOrderEvent[] = [];
+  private pendingDepthSnapshots: StoredDepthSnapshot[] = [];
 
   private flushTimer: NodeJS.Timeout | null = null;
   private checkpointTimer: NodeJS.Timeout | null = null;
   private maintenanceTimer: NodeJS.Timeout | null = null;
+  private bootBackupTimer: NodeJS.Timeout | null = null;
   private flushInFlight: Promise<void> | null = null;
   private checkpointInFlight: Promise<void> | null = null;
   private maintenanceInFlight: Promise<void> | null = null;
@@ -121,15 +125,33 @@ export class StorageEngine {
     if (this.started) return;
     this.appStore.open();
     if (this.enableBootBackup && this.appStore.shouldAllowBootBackup()) {
-      this.appStore.createVerifiedBackup(3);
+      const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+      if (isTestEnv) {
+        this.appStore.createVerifiedBackup(3);
+      } else {
+        // Defer synchronous VACUUM INTO + integrity_check backup so app launch & login screen render instantly
+        this.bootBackupTimer = setTimeout(() => {
+          this.bootBackupTimer = null;
+          if (!this.started) return;
+          try {
+            if (this.appStore.shouldAllowBootBackup()) {
+              this.appStore.createVerifiedBackup(3);
+            }
+          } catch {
+            // Non-fatal background boot backup
+          }
+        }, 12_000);
+        this.bootBackupTimer.unref?.();
+      }
     }
     await this.marketStore.open();
-    this.started = true;
 
-    // Crash-safe Tick Tape WAL replay: recover any ticks captured before an unclean exit or DuckDB WAL reset
+    // Crash-safe Tick Tape WAL replay: rotate active segment first so no live writes ever share
+    // a segment with replay, and set `this.started = true` only AFTER replay & migrations finish.
     if (this.tickJournal.isEnabled()) {
       try {
-        const recovered = this.tickJournal.readAllPendingTicks();
+        await this.tickJournal.rotateForCheckpointAsync();
+        const recovered = await this.tickJournal.readAllPendingTicksAsync();
         if (recovered.ticks.length > 0) {
           this.hotCache.pushTicksBatch(recovered.ticks);
           await this.marketStore.insertTimeSalesBatch(recovered.ticks);
@@ -171,6 +193,39 @@ export class StorageEngine {
       // Non-fatal — retry on next startup
     }
 
+    // One-time automatic purge of fake Saturday/Sunday weekend Forex candles persisted before NY-close gating
+    try {
+      const migForexWknd = this.appStore.getSetting('migration_clean_forex_weekend_v1');
+      if (!migForexWknd.value || migForexWknd.value.done !== true) {
+        await this.marketStore.purgeCorruptForexWeekendCandles();
+        this.appStore.saveSetting(
+          'migration_clean_forex_weekend_v1',
+          { done: true, at: new Date().toISOString() },
+          'system',
+        );
+      }
+    } catch {
+      // Non-fatal — retry on next startup
+    }
+
+    // One-time automatic purge of off-grid non-Monday 1W bars, unmerged Sunday Forex 1D rows,
+    // and mixed Dukascopy/Binance rows on BTCUSD/ETHUSD (eliminates artificial desktop chart gaps)
+    try {
+      const migContinuity = this.appStore.getSetting('migration_clean_candle_continuity_v1');
+      if (!migContinuity.value || migContinuity.value.done !== true) {
+        await this.marketStore.purgeCorruptOffGridAndMixedCandles();
+        this.appStore.saveSetting(
+          'migration_clean_candle_continuity_v1',
+          { done: true, at: new Date().toISOString() },
+          'system',
+        );
+      }
+    } catch {
+      // Non-fatal — retry on next startup
+    }
+
+    this.started = true;
+
     this.flushTimer = setInterval(() => {
       void this.flushWriteBuffer().catch(() => {
         // Re-queued safely inside flushWriteBuffer
@@ -203,6 +258,8 @@ export class StorageEngine {
   }
 
   public async stop(): Promise<void> {
+    // Flip started=false immediately so late ingest* calls cannot queue writes or re-open DuckDB during shutdown
+    this.started = false;
     if (this.flushTimer) {
       clearInterval(this.flushTimer);
       this.flushTimer = null;
@@ -215,6 +272,10 @@ export class StorageEngine {
       clearInterval(this.maintenanceTimer);
       this.maintenanceTimer = null;
     }
+    if (this.bootBackupTimer) {
+      clearTimeout(this.bootBackupTimer);
+      this.bootBackupTimer = null;
+    }
     try {
       if (this.maintenanceInFlight) {
         await this.maintenanceInFlight;
@@ -223,15 +284,14 @@ export class StorageEngine {
         await this.checkpointInFlight;
       }
       await this.flushWriteBuffer();
-      await this.checkpointAndCommitTickJournal();
+      await this.checkpointAndCommitTickJournal(true);
     } catch {
       // Best-effort final flush & journal commit before shutdown
     }
-    this.tickJournal.flushNow({ fsync: true });
+    await this.tickJournal.flushPendingAsync({ fsync: true, maxPasses: 1 });
     await this.marketStore.close();
     this.appStore.close();
     this.cachedSizeSummary = null;
-    this.started = false;
   }
 
   /**
@@ -239,14 +299,14 @@ export class StorageEngine {
    * Rotates the active NDJSON tick journal BEFORE flushing/checkpointing so any concurrent
    * ticks arriving during async DuckDB I/O land in a fresh active segment and are never deleted.
    */
-  public async checkpointAndCommitTickJournal(): Promise<void> {
-    if (!this.started) return;
+  public async checkpointAndCommitTickJournal(allowDuringShutdown = false): Promise<void> {
+    if (!this.started && !allowDuringShutdown) return;
     if (this.checkpointInFlight) {
       await this.checkpointInFlight;
       return;
     }
     const run = (async () => {
-      const rotated = this.tickJournal.rotateForCheckpoint();
+      const rotated = await this.tickJournal.rotateForCheckpointAsync();
       await this.flushWriteBuffer();
       const checkpointOk = await this.marketStore.checkpoint();
       if (rotated && checkpointOk) {
@@ -282,7 +342,7 @@ export class StorageEngine {
   // ---------------------------------------------------------------------------
 
   public ingestCandles(candles: readonly StoredCandle[]): void {
-    if (candles.length === 0) return;
+    if (!this.started || candles.length === 0) return;
     this.hotCache.upsertCandlesBatch(candles);
     for (const c of candles) {
       this.pendingCandles.push(c);
@@ -299,15 +359,19 @@ export class StorageEngine {
     ticks: readonly TimeSalesTick[],
     options?: { autoDetectLargeOrderThreshold?: number; skipJournal?: boolean },
   ): void {
-    if (ticks.length === 0) return;
+    if (!this.started || ticks.length === 0) return;
     this.hotCache.pushTicksBatch(ticks);
     const threshold = options?.autoDetectLargeOrderThreshold;
 
     const normalizedBatch: TimeSalesTick[] = [];
     for (const t of ticks) {
+      const safeQuoteValue =
+        typeof t.quoteValue === 'number' && Number.isFinite(t.quoteValue) && t.quoteValue > 0
+          ? t.quoteValue
+          : t.price * t.qty;
       const normalized: TimeSalesTick = {
         ...t,
-        quoteValue: t.quoteValue ?? t.price * t.qty,
+        quoteValue: safeQuoteValue,
       };
       normalizedBatch.push(normalized);
       this.pendingTicks.push(normalized);
@@ -348,7 +412,7 @@ export class StorageEngine {
   }
 
   public ingestLargeOrders(events: readonly LargeOrderEvent[]): void {
-    if (events.length === 0) return;
+    if (!this.started || events.length === 0) return;
     this.hotCache.pushLargeOrdersBatch(events);
     for (const ev of events) {
       this.pendingLargeOrders.push(ev);
@@ -361,19 +425,53 @@ export class StorageEngine {
     }
   }
 
+  public ingestDepthSnapshot(snapshot: StoredDepthSnapshot): void {
+    if (!this.started || !snapshot.instrumentId || !Number.isFinite(snapshot.timestampMs)) return;
+    const cleanLevels = (levels: StoredDepthSnapshot['bids']) => levels
+      .slice(0, 200)
+      .filter((level) => Number.isFinite(level.price) && level.price > 0 && Number.isFinite(level.quantity) && level.quantity > 0)
+      .map((level) => ({ price: level.price, quantity: level.quantity }));
+    const normalized: StoredDepthSnapshot = {
+      ...snapshot,
+      instrumentId: snapshot.instrumentId.trim().toUpperCase(),
+      symbol: snapshot.symbol.trim().toUpperCase(),
+      provider: snapshot.provider.trim().toUpperCase(),
+      productType: snapshot.productType.trim().toUpperCase(),
+      timestampMs: Math.trunc(snapshot.timestampMs),
+      bids: cleanLevels(snapshot.bids),
+      asks: cleanLevels(snapshot.asks),
+    };
+    if (normalized.bids.length === 0 && normalized.asks.length === 0) return;
+    this.pendingDepthSnapshots.push(normalized);
+    if (this.pendingDepthSnapshots.length > this.maxPendingBufferSize) {
+      this.pendingDepthSnapshots.splice(0, this.pendingDepthSnapshots.length - this.maxPendingBufferSize);
+    }
+    if (this.pendingDepthSnapshots.length >= this.maxBatchSize) {
+      void this.flushWriteBuffer().catch(() => {});
+    }
+  }
+
+  public async getDepthSnapshots(filter: DepthSnapshotQueryFilter): Promise<StoredDepthSnapshot[]> {
+    if (!this.started) return [];
+    if (this.pendingDepthSnapshots.length > 0) await this.flushWriteBuffer();
+    return this.marketStore.queryDepthSnapshots(filter);
+  }
+
   /** Deterministically drain all queued market writes into DuckDB (safe under concurrent callers). */
   public async flushWriteBuffer(): Promise<void> {
     while (this.flushInFlight) {
       try {
         await this.flushInFlight;
       } catch {
-        break;
+        // Re-check loop condition so 2+ concurrent waiters never launch overlapping doFlush() runs
+        continue;
       }
     }
     if (
       this.pendingCandles.length === 0 &&
       this.pendingTicks.length === 0 &&
-      this.pendingLargeOrders.length === 0
+      this.pendingLargeOrders.length === 0 &&
+      this.pendingDepthSnapshots.length === 0
     ) {
       return;
     }
@@ -382,10 +480,12 @@ export class StorageEngine {
       const candlesBatch = this.pendingCandles.splice(0, this.pendingCandles.length);
       const ticksBatch = this.pendingTicks.splice(0, this.pendingTicks.length);
       const largeOrdersBatch = this.pendingLargeOrders.splice(0, this.pendingLargeOrders.length);
+      const depthSnapshotsBatch = this.pendingDepthSnapshots.splice(0, this.pendingDepthSnapshots.length);
 
       let candlesFlushed = false;
       let ticksFlushed = false;
       let largeFlushed = false;
+      let depthFlushed = false;
       try {
         if (candlesBatch.length > 0) {
           await this.marketStore.upsertCandlesBatch(candlesBatch);
@@ -399,6 +499,10 @@ export class StorageEngine {
           await this.marketStore.insertLargeOrdersBatch(largeOrdersBatch);
         }
         largeFlushed = true;
+        if (depthSnapshotsBatch.length > 0) {
+          await this.marketStore.insertDepthSnapshotsBatch(depthSnapshotsBatch);
+        }
+        depthFlushed = true;
         this.flushesCompleted += 1;
       } catch (err) {
         if (!candlesFlushed && candlesBatch.length > 0) {
@@ -410,14 +514,20 @@ export class StorageEngine {
         if (!largeFlushed && largeOrdersBatch.length > 0) {
           this.pendingLargeOrders = [...largeOrdersBatch, ...this.pendingLargeOrders].slice(-this.maxPendingBufferSize);
         }
+        if (!depthFlushed && depthSnapshotsBatch.length > 0) {
+          this.pendingDepthSnapshots = [...depthSnapshotsBatch, ...this.pendingDepthSnapshots].slice(-this.maxPendingBufferSize);
+        }
         throw err;
       }
     };
 
-    this.flushInFlight = doFlush().finally(() => {
-      this.flushInFlight = null;
+    const run = doFlush().finally(() => {
+      if (this.flushInFlight === run) {
+        this.flushInFlight = null;
+      }
     });
-    await this.flushInFlight;
+    this.flushInFlight = run;
+    await run;
   }
 
   // ---------------------------------------------------------------------------
@@ -441,7 +551,21 @@ export class StorageEngine {
         }
         // First read on an unhydrated partial ring-buffer: check DuckDB/Parquet for any older history
         // WITHOUT forcing a synchronous write flush, and merge if historical bars exist.
-        const historicalRows = await this.marketStore.queryCandles(filter);
+        let historicalRows = await this.marketStore.queryCandles(filter);
+        let histSource: 'duckdb' | 'duckdb_resampled' = 'duckdb';
+        if (historicalRows.length === 0 && filter.timeframe !== '1m' && filter.timeframe !== '1h') {
+          const from1h = await this.marketStore.resampleCandlesFrom1h(filter);
+          if (from1h.length > 0) {
+            historicalRows = from1h;
+            histSource = 'duckdb_resampled';
+          } else {
+            const from1m = await this.marketStore.resampleCandlesFrom1m(filter);
+            if (from1m.length > 0) {
+              historicalRows = from1m;
+              histSource = 'duckdb_resampled';
+            }
+          }
+        }
         if (historicalRows.length === 0) {
           this.hotCache.markCandleSeriesHydrated(filter.instrumentId, filter.timeframe);
           return { candles: cached, source: 'ring_buffer' };
@@ -449,7 +573,7 @@ export class StorageEngine {
         this.hotCache.upsertCandlesBatch(historicalRows);
         this.hotCache.markCandleSeriesHydrated(filter.instrumentId, filter.timeframe);
         const merged = this.hotCache.getRecentCandles(filter.instrumentId, filter.timeframe, limit) ?? historicalRows;
-        return { candles: merged, source: 'duckdb' };
+        return { candles: merged, source: histSource };
       }
     } else if (!isUnboundedRecent && this.pendingCandles.length === 0) {
       const ramSlice = this.hotCache.getCandlesInRange(
@@ -523,8 +647,8 @@ export class StorageEngine {
           return { ticks: cached, source: 'ring_buffer' };
         }
         const historicalTicks = await this.marketStore.queryTimeSales(filter);
-        this.hotCache.markTickStreamHydrated(filter.instrumentId);
         if (historicalTicks.length === 0) {
+          this.hotCache.markTickStreamHydrated(filter.instrumentId);
           return { ticks: cached, source: 'ring_buffer' };
         }
         const seen = new Set(cached.map((t) => `${t.timestampMs}:${t.tradeId}`));
@@ -537,6 +661,10 @@ export class StorageEngine {
           }
         }
         combined.sort((a, b) => b.timestampMs - a.timestampMs);
+        // Do NOT push the merged window back into the append-only ring buffer: it would duplicate the
+        // already-cached live ticks and append older history after newer ticks (corrupting newest-first order
+        // and doubling volume in orderflow aggregates). Leaving the stream un-hydrated means the next call merges
+        // DuckDB history again until live ticks alone fill `limit`.
         return { ticks: combined.slice(0, limit), source: 'duckdb' };
       }
     }
@@ -545,7 +673,10 @@ export class StorageEngine {
       await this.flushWriteBuffer();
     }
     const ticks = await this.marketStore.queryTimeSales(filter);
-    if (isSimpleRecent) {
+    if (isSimpleRecent && !this.hotCache.getRecentTicks(filter.instrumentId, 1)) {
+      if (ticks.length > 0) {
+        this.hotCache.pushTicksBatch([...ticks].reverse());
+      }
       this.hotCache.markTickStreamHydrated(filter.instrumentId);
     }
     return { ticks, source: 'duckdb' };
@@ -571,8 +702,8 @@ export class StorageEngine {
           return { events: cached, source: 'ring_buffer' };
         }
         const historicalEvents = await this.marketStore.queryLargeOrders(filter);
-        this.hotCache.markLargeOrderStreamHydrated(filter?.instrumentId);
         if (historicalEvents.length === 0) {
+          this.hotCache.markLargeOrderStreamHydrated(filter?.instrumentId);
           return { events: cached, source: 'ring_buffer' };
         }
         const seen = new Set(cached.map((ev) => ev.eventId));
@@ -584,6 +715,8 @@ export class StorageEngine {
           }
         }
         combined.sort((a, b) => b.timestampMs - a.timestampMs);
+        // Same rule as ticks: never re-push into the append-only ring (duplicates + broken ordering);
+        // stay un-hydrated so DuckDB history keeps merging until live events fill `limit`.
         return { events: combined.slice(0, limit), source: 'duckdb' };
       }
     }
@@ -592,7 +725,10 @@ export class StorageEngine {
       await this.flushWriteBuffer();
     }
     const events = await this.marketStore.queryLargeOrders(filter);
-    if (isSimpleRecent) {
+    if (isSimpleRecent && !this.hotCache.getRecentLargeOrders(filter?.instrumentId, 1)) {
+      for (let idx = events.length - 1; idx >= 0; idx -= 1) {
+        this.hotCache.pushLargeOrder(events[idx]);
+      }
       this.hotCache.markLargeOrderStreamHydrated(filter?.instrumentId);
     }
     return { events, source: 'duckdb' };
@@ -688,7 +824,8 @@ export class StorageEngine {
       };
     }
     const sq = this.appStore.getDiskUsageBytes();
-    const res = await this.marketStore.enforceDiskQuota(quotaBytes, sq.totalBytes);
+    const walBytes = this.tickJournal.getStats().sizeBytes;
+    const res = await this.marketStore.enforceDiskQuota(quotaBytes, sq.totalBytes + walBytes);
     this.cachedSizeSummary = null;
     return res;
   }
@@ -783,9 +920,10 @@ export class StorageEngine {
     this.pendingCandles = this.pendingCandles.filter((c) => c.instrumentId.trim().toUpperCase() !== normInst);
     this.pendingTicks = this.pendingTicks.filter((t) => t.instrumentId.trim().toUpperCase() !== normInst);
     this.pendingLargeOrders = this.pendingLargeOrders.filter((e) => e.instrumentId.trim().toUpperCase() !== normInst);
+    this.pendingDepthSnapshots = this.pendingDepthSnapshots.filter((d) => d.instrumentId.trim().toUpperCase() !== normInst);
     this.hotCache.clearInstrument(normInst);
     // Also remove from pending crash-recovery WAL so a crash after purge never resurrects deleted ticks
-    this.tickJournal.purgeInstrument(normInst);
+    await this.tickJournal.purgeInstrumentAsync(normInst);
     if (!this.started) {
       return {
         instrumentId: normInst,

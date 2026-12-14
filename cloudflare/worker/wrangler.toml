@@ -1,0 +1,29 @@
+name = "insiderview-cloud-sync"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[vars]
+ALLOWED_ORIGINS = "*"
+JWT_ISSUER = "insiderview-cloud"
+
+# Automatic 6-hour Cron Trigger to purge OHLC hot-buffer candles older than 48 hours (2 days)
+# Keeps D1 storage tiny & guarantees zero Free-Tier quota overrun!
+[triggers]
+crons = ["0 */6 * * *"]
+
+# Create your free Cloudflare D1 database once with:
+#   npx wrangler d1 create insiderview-sync-db
+# Then paste the returned `database_id` below and run:
+#   npx wrangler d1 migrations apply insiderview-sync-db --remote
+#   npx wrangler secret put JWT_SECRET
+[[d1_databases]]
+binding = "DB"
+database_name = "insiderview-sync-db"
+database_id = "0e1ec240-8d20-4f37-bb26-0560cfe1eb3a"
+migrations_dir = "migrations"

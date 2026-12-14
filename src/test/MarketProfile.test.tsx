@@ -1,3 +1,4 @@
+import React from 'react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import type { CandlestickChartController } from '../chart-engine/CandlestickChartController';
@@ -7,7 +8,9 @@ import {
   getTpoBracketColor,
 } from '../chart-engine/market-profile';
 import {
+  computeMarketProfileSessionLayouts,
   MarketProfileCanvasOverlay,
+  type MarketProfileCanvasHandle,
 } from '../components/chart/MarketProfileCanvasOverlay';
 import { MarketProfileSettingsModal } from '../components/chart/MarketProfileSettingsModal';
 import { RightMarketDock } from '../components/layout/RightMarketDock';
@@ -255,6 +258,142 @@ describe('Institutional ATAS-Grade Market Profile (TPO)', () => {
         />,
       );
       expect(container.firstChild).toBeNull();
+    });
+
+    it('keeps adjacent zoomed-out 4h daily sessions strictly non-overlapping and aligned to their candles', () => {
+      // Simulate BNBUSDT 4h across 3 UTC days (Dec 11, Dec 12, Dec 13 partial day)
+      const dayMs = 24 * 60 * 60 * 1000;
+      const fourH = 4 * 60 * 60 * 1000;
+      const dec11 = Date.UTC(2026, 11, 11, 0, 0, 0);
+      const candles4h: CanonicalCandle[] = [];
+      for (let d = 0; d < 2; d++) {
+        for (let b = 0; b < 6; b++) {
+          candles4h.push(
+            makeCandle({
+              openTimeMs: dec11 + d * dayMs + b * fourH,
+              open: 448 + b,
+              high: 454 + b,
+              low: 444 + b,
+              close: 450 + b,
+              volume: 500,
+            }),
+          );
+        }
+      }
+      // Partial latest day (Dec 13) with a single 4h bar
+      candles4h.push(
+        makeCandle({
+          openTimeMs: dec11 + 2 * dayMs,
+          open: 450,
+          high: 455,
+          low: 445,
+          close: 449.79,
+          volume: 467,
+        }),
+      );
+
+      const result = computeMarketProfile(
+        candles4h,
+        { ...DEFAULT_MARKET_PROFILE_SETTINGS, enabled: true, sessionMode: 'daily' },
+        2,
+        0.1,
+      );
+      expect(result).not.toBeNull();
+      expect(result!.sessions).toHaveLength(3);
+
+      // 4h zoomed-out coordinate mapping: 4.5px per 4h bar (~27px per UTC day), anchored near right side of 900px plot
+      const dec11Sec = Math.floor(dec11 / 1000);
+      const barSpacing = 4.5;
+      const timeToCoordinate = (tSec: number) => 700 + ((tSec - dec11Sec) / (4 * 3600)) * barSpacing;
+
+      const layouts = computeMarketProfileSessionLayouts({
+        sessions: result!.sessions,
+        sessionMode: 'daily',
+        widthPercent: 70,
+        plotWidth: 900,
+        barSpacing,
+        timeToCoordinate,
+      });
+
+      expect(layouts).toHaveLength(3);
+      // Session X starts must align directly over Dec 11 (~700), Dec 12 (~727), Dec 13 (~754)
+      expect(layouts[0].sessionStartX).toBeCloseTo(700 - barSpacing * 0.5, 1);
+      expect(layouts[1].sessionStartX).toBeCloseTo(727 - barSpacing * 0.5, 1);
+      expect(layouts[2].sessionStartX).toBeCloseTo(754 - barSpacing * 0.5, 1);
+
+      // Strict non-overlap: historical day profiles and level lines must stop BEFORE the next day starts
+      expect(layouts[0].sessionStartX + layouts[0].availableWidth).toBeLessThan(layouts[1].sessionStartX);
+      expect(layouts[0].lineEndX).toBeLessThan(layouts[1].sessionStartX);
+      expect(layouts[1].sessionStartX + layouts[1].availableWidth).toBeLessThan(layouts[2].sessionStartX);
+      expect(layouts[1].lineEndX).toBeLessThan(layouts[2].sessionStartX);
+
+      // Latest partial single-candle day still gets a crisp readable width
+      expect(layouts[2].isLatestSession).toBe(true);
+      expect(layouts[2].availableWidth).toBeGreaterThanOrEqual(12);
+    });
+
+    it('subscribes to visible range changes and redraws via imperative requestDraw when chart pans or zooms', () => {
+      let rangeListener: (() => void) | null = null;
+      const unsubSpy = vi.fn();
+      let panOffsetPx = 0;
+      const timeCoordSpy = vi.fn((timeSec: number) => 400 + panOffsetPx + (timeSec - 1700000000) / 60);
+      const mockCtx = {
+        setTransform: vi.fn(),
+        clearRect: vi.fn(),
+        save: vi.fn(),
+        restore: vi.fn(),
+        beginPath: vi.fn(),
+        rect: vi.fn(),
+        clip: vi.fn(),
+        fillRect: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        stroke: vi.fn(),
+        setLineDash: vi.fn(),
+        fillText: vi.fn(),
+        measureText: vi.fn(() => ({ width: 48 })),
+      };
+      const getContextSpy = vi
+        .spyOn(HTMLCanvasElement.prototype, 'getContext')
+        .mockReturnValue(mockCtx as unknown as CanvasRenderingContext2D);
+
+      const reactiveController = {
+        priceToCoordinate: (price: number) => 500 - price * 2,
+        timeToCoordinate: timeCoordSpy,
+        getBarSpacing: () => 8,
+        subscribeVisibleRangeChange: (cb: () => void) => {
+          rangeListener = cb;
+          return unsubSpy;
+        },
+      } as unknown as CandlestickChartController;
+
+      const overlayRef = React.createRef<MarketProfileCanvasHandle>();
+      const { unmount } = render(
+        <MarketProfileCanvasOverlay
+          ref={overlayRef}
+          controllerRef={{ current: reactiveController }}
+          plotBounds={{ left: 0, top: 0, width: 800, height: 600 }}
+          active={true}
+          candles={dummyCandles}
+          instrument={dummyInstrument}
+          settings={{ ...DEFAULT_MARKET_PROFILE_SETTINGS, enabled: true }}
+          appTheme="dark"
+          svgTick={1}
+        />,
+      );
+
+      expect(rangeListener).not.toBeNull();
+      const initialCalls = timeCoordSpy.mock.calls.length;
+      expect(initialCalls).toBeGreaterThan(0);
+
+      // Simulate user panning the chart horizontally -> requestDraw must re-project coordinates immediately
+      panOffsetPx = 180;
+      overlayRef.current?.requestDraw();
+      expect(timeCoordSpy.mock.calls.length).toBeGreaterThan(initialCalls);
+
+      unmount();
+      expect(unsubSpy).toHaveBeenCalledTimes(1);
+      getContextSpy.mockRestore();
     });
   });
 

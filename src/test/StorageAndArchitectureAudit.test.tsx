@@ -616,7 +616,14 @@ describe('Architecture & 3-Tier Storage Audit Regression Suite', () => {
         instrumentId: 'BINANCE:SPOT:BTCUSDT',
         limit: 20,
       });
-      expect(ticks.map((t) => t.tradeId)).toEqual(['t-new', 't-keep']);
+      // Expired hot tick (t-old) is pruned from the hot `time_sales` table but archived to the
+      // 90-day cold ZSTD Parquet tier, so federated queries still return it (no silent data loss).
+      expect(ticks.map((t) => t.tradeId)).toEqual(['t-new', 't-keep', 't-old']);
+      const archivedParquet = fs
+        .readdirSync(tmpDir, { recursive: true })
+        .map(String)
+        .filter((p) => p.includes('time_sales') && p.endsWith('.parquet'));
+      expect(archivedParquet.length).toBeGreaterThan(0);
 
       // 5. Daily+ candles (1D) preserve > 30 days (multi-year charts remain intact)
       const daily100 = Array.from({ length: 100 }, (_, i) =>

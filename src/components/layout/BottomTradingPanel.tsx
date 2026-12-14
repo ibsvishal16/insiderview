@@ -846,18 +846,19 @@ export const BottomTradingPanel: React.FC = () => {
             alignItems: 'center',
             gap: '5px',
             height: '20px',
-            padding: '0 7px',
+            padding: '0 8px',
             borderRadius: '5px',
-            border: `1px solid ${colors.borderSubtle}`,
-            background: 'transparent',
-            color: colors.textSecondary,
+            border: isDark ? `1px solid ${colors.borderSubtle}` : '1px solid #CBD5E1',
+            background: isDark ? 'transparent' : '#FFFFFF',
+            color: isDark ? colors.textSecondary : '#0F172A',
+            boxShadow: isDark ? undefined : '0 1px 2px rgba(15, 23, 42, 0.04)',
             fontSize: '11px',
             fontWeight: 600,
             cursor: 'pointer',
             whiteSpace: 'nowrap',
           }}
         >
-          <PlugZap size={11} color="#38BDF8" />
+          <PlugZap size={11} color={isDark ? '#38BDF8' : '#0284C7'} />
           <span>{connectedTradingAccount === 'NONE' ? 'Connect Account' : 'Switch Account'}</span>
         </button>
         {connectedTradingAccount === 'PAPER' && (
@@ -870,7 +871,10 @@ export const BottomTradingPanel: React.FC = () => {
             data-testid="bottom-dock-live-balance"
             style={{ color: colors.textSecondary, whiteSpace: 'nowrap' }}
           >
-            Balance: <strong style={{ color: '#34D399', fontWeight: 600 }}>{liveBrokerSummary.balanceSummary}</strong>
+            Balance:{' '}
+            <strong style={{ color: isDark ? '#34D399' : '#047857', fontWeight: 600 }}>
+              {liveBrokerSummary.balanceSummary}
+            </strong>
           </span>
         )}
         {isReplayActive && (

@@ -1,0 +1,722 @@
+/**
+ * Native Capacitor + Mobile PWA Hardware Bridge for Insiderview Mobile.
+ *
+ * Gracefully uses native Android/iOS Capacitor plugins when running inside the
+ * packaged APK (`window.Capacitor?.isNativePlatform?.()`), and cleanly falls
+ * back to standard Web APIs (Vibration, Screen Orientation, Fullscreen, theme-color)
+ * when running in Mobile Chrome / Safari / PWA.
+ */
+
+import { APP_VERSION } from '../utils/appVersion';
+
+export type HapticStyle = 'light' | 'medium' | 'heavy' | 'success';
+
+interface CapacitorWindow extends Window {
+  Capacitor?: {
+    isNativePlatform?: () => boolean;
+    getPlatform?: () => string;
+    Plugins?: {
+      Haptics?: {
+        impact?: (opts: { style: 'LIGHT' | 'MEDIUM' | 'HEAVY' }) => Promise<void>;
+        notification?: (opts: { type: 'SUCCESS' | 'WARNING' | 'ERROR' }) => Promise<void>;
+      };
+      StatusBar?: {
+        setBackgroundColor?: (opts: { color: string }) => Promise<void>;
+        setStyle?: (opts: { style: 'DARK' | 'LIGHT' }) => Promise<void>;
+        hide?: () => Promise<void>;
+        show?: () => Promise<void>;
+      };
+      SystemBars?: {
+        setStyle?: (opts: { style: 'DARK' | 'LIGHT' | 'DEFAULT' }) => Promise<void>;
+        hide?: (opts?: { bar?: string }) => Promise<void>;
+        show?: (opts?: { bar?: string }) => Promise<void>;
+      };
+      InsiderviewNative?: {
+        openExternalBrowser?: (opts: { url: string }) => Promise<{ ok: boolean }>;
+        setOrientation?: (opts: { orientation: 'landscape' | 'portrait' | 'unspecified' }) => Promise<{ ok: boolean }>;
+        requestNotificationPermission?: () => Promise<{ granted: boolean; status: string }>;
+        showAlertNotification?: (opts: {
+          title: string;
+          body: string;
+          symbol?: string;
+          notificationId?: number;
+        }) => Promise<{ ok: boolean; id?: number; reason?: string }>;
+        getRuntimeDiagnostics?: () => Promise<{
+          versionName: string;
+          versionCode: number;
+          sdkInt: number;
+          manufacturer: string;
+          model: string;
+          isDebuggable: boolean;
+          notificationsEnabled: boolean;
+          hasFirebaseConfig: boolean;
+        }>;
+      };
+      PushNotifications?: {
+        requestPermissions?: () => Promise<{ receive?: string }>;
+        register?: () => Promise<void>;
+        addListener?: (
+          eventName: 'registration' | 'registrationError' | 'pushNotificationReceived',
+          listenerFunc: (data: { value?: string; error?: string; title?: string; body?: string }) => void,
+        ) => Promise<{ remove: () => Promise<void> }> | { remove: () => void };
+      };
+      App?: {
+        minimizeApp?: () => Promise<void>;
+        exitApp?: () => Promise<void>;
+        addListener?: (
+          eventName: 'backButton' | 'appStateChange' | 'appUrlOpen',
+          listenerFunc: (data: { canGoBack?: boolean; isActive?: boolean; url?: string }) => void,
+        ) => Promise<{ remove: () => Promise<void> }> | { remove: () => void };
+      };
+    };
+  };
+}
+
+function getCap(): CapacitorWindow['Capacitor'] | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (window as CapacitorWindow).Capacitor;
+}
+
+export function isNativeCapacitorApp(): boolean {
+  try {
+    return Boolean(getCap()?.isNativePlatform?.());
+  } catch {
+    return false;
+  }
+}
+
+export function getMobileRuntimeLabel(): 'Android Native App' | 'iOS Native App' | 'Installed PWA' | 'Mobile Web' {
+  const cap = getCap();
+  try {
+    if (cap?.isNativePlatform?.()) {
+      const plat = cap.getPlatform?.();
+      if (plat === 'ios') return 'iOS Native App';
+      return 'Android Native App';
+    }
+    if (
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(display-mode: standalone)').matches ||
+        (navigator as unknown as { standalone?: boolean }).standalone === true)
+    ) {
+      return 'Installed PWA';
+    }
+  } catch {
+    // ignore
+  }
+  return 'Mobile Web';
+}
+
+export function triggerMobileHaptic(style: HapticStyle = 'light', enabled = true): void {
+  if (!enabled || typeof window === 'undefined') return;
+  try {
+    const haptics = getCap()?.Plugins?.Haptics;
+    if (haptics) {
+      if (style === 'success' && haptics.notification) {
+        void haptics.notification({ type: 'SUCCESS' }).catch(() => {});
+        return;
+      }
+      if (haptics.impact) {
+        const capStyle = style === 'heavy' ? 'HEAVY' : style === 'medium' ? 'MEDIUM' : 'LIGHT';
+        void haptics.impact({ style: capStyle }).catch(() => {});
+        return;
+      }
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      const ms = style === 'heavy' ? 28 : style === 'success' ? [12, 35, 18] : style === 'medium' ? 16 : 8;
+      navigator.vibrate(ms);
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function syncMobileStatusBarTheme(theme: 'dark' | 'light' | 'midnight'): void {
+  if (typeof document === 'undefined') return;
+  const bgColor = theme === 'light' ? '#FFFFFF' : theme === 'midnight' ? '#05070B' : '#0B0F19';
+  try {
+    let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.name = 'theme-color';
+      document.head.appendChild(meta);
+    }
+    meta.content = bgColor;
+  } catch {
+    // ignore
+  }
+
+  try {
+    const sysBars = getCap()?.Plugins?.SystemBars;
+    if (sysBars?.setStyle) {
+      void sysBars.setStyle({ style: theme === 'light' ? 'LIGHT' : 'DARK' }).catch(() => {});
+    }
+    const sb = getCap()?.Plugins?.StatusBar;
+    if (sb) {
+      void sb.setBackgroundColor?.({ color: bgColor }).catch(() => {});
+      // In Capacitor StatusBar: style 'DARK' renders light/white icons on dark background
+      void sb.setStyle?.({ style: theme === 'light' ? 'LIGHT' : 'DARK' }).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export async function openNativeExternalBrowser(url: string): Promise<boolean> {
+  if (typeof window === 'undefined' || !url) return false;
+  try {
+    const nativePlugin = getCap()?.Plugins?.InsiderviewNative;
+    if (nativePlugin?.openExternalBrowser) {
+      await nativePlugin.openExternalBrowser({ url });
+      return true;
+    }
+  } catch {
+    // fall through to window.open
+  }
+  try {
+    const popup = window.open(url, '_blank', 'noopener,noreferrer');
+    return Boolean(popup);
+  } catch {
+    return false;
+  }
+}
+
+export async function setMobileLandscapeFullscreen(enterFullscreen: boolean): Promise<void> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  try {
+    const nativePlugin = getCap()?.Plugins?.InsiderviewNative;
+    if (nativePlugin?.setOrientation) {
+      await nativePlugin
+        .setOrientation({ orientation: enterFullscreen ? 'landscape' : 'unspecified' })
+        .catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const sysBars = getCap()?.Plugins?.SystemBars;
+    if (sysBars) {
+      if (enterFullscreen) {
+        await sysBars.hide?.({}).catch(() => {});
+      } else {
+        await sysBars.show?.({}).catch(() => {});
+      }
+    }
+    const sb = getCap()?.Plugins?.StatusBar;
+    if (sb) {
+      if (enterFullscreen) {
+        await sb.hide?.().catch(() => {});
+      } else {
+        await sb.show?.().catch(() => {});
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const docEl = document.documentElement as HTMLElement & {
+      requestFullscreen?: () => Promise<void>;
+    };
+    if (enterFullscreen) {
+      if (!document.fullscreenElement && typeof docEl.requestFullscreen === 'function') {
+        await docEl.requestFullscreen().catch(() => {});
+      }
+      const orient = screen.orientation as ScreenOrientation & {
+        lock?: (o: string) => Promise<void>;
+      };
+      if (typeof orient?.lock === 'function') {
+        await orient.lock('landscape').catch(() => {});
+      }
+    } else {
+      const orient = screen.orientation as ScreenOrientation & {
+        unlock?: () => void;
+      };
+      if (typeof orient?.unlock === 'function') {
+        try {
+          orient.unlock();
+        } catch {
+          // ignore
+        }
+      }
+      if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+        await document.exitFullscreen().catch(() => {});
+      }
+    }
+  } catch {
+    // Non-fatal on browsers that restrict orientation lock
+  }
+}
+
+/**
+ * Subscribe to the hardware Android Back button when running inside Capacitor.
+ * Return `true` from `onBack` to consume the event (e.g. close a sheet or go back to Chart).
+ */
+export function registerAndroidHardwareBack(onBack: () => boolean): () => void {
+  const appPlugin = getCap()?.Plugins?.App;
+  if (!appPlugin?.addListener) {
+    return () => {};
+  }
+  let handleRef: { remove: () => void | Promise<void> } | null = null;
+  let disposed = false;
+  try {
+    const maybePromise = appPlugin.addListener('backButton', (data) => {
+      const handled = onBack();
+      if (handled) return;
+      if (data?.canGoBack && window.history.length > 1) {
+        window.history.back();
+        return;
+      }
+      if (appPlugin.minimizeApp) {
+        void appPlugin.minimizeApp().catch(() => {});
+      } else if (appPlugin.exitApp) {
+        void appPlugin.exitApp().catch(() => {});
+      }
+    });
+    if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+      void (maybePromise as Promise<{ remove: () => Promise<void> }>).then((h) => {
+        if (disposed) {
+          void h.remove();
+        } else {
+          handleRef = h;
+        }
+      });
+    } else if (maybePromise && typeof (maybePromise as { remove?: unknown }).remove === 'function') {
+      handleRef = maybePromise as { remove: () => void };
+    }
+  } catch {
+    // ignore
+  }
+  return () => {
+    disposed = true;
+    try {
+      void handleRef?.remove?.();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export function registerMobileAppStateChange(onChange: (isActive: boolean) => void): () => void {
+  const appPlugin = getCap()?.Plugins?.App;
+  let handleRef: { remove: () => void | Promise<void> } | null = null;
+  let disposed = false;
+
+  const onVis = () => {
+    if (typeof document !== 'undefined') {
+      onChange(!document.hidden);
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVis);
+  }
+
+  if (appPlugin?.addListener) {
+    try {
+      const maybePromise = appPlugin.addListener('appStateChange', (data) => {
+        if (typeof data?.isActive === 'boolean') {
+          onChange(data.isActive);
+        }
+      });
+      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+        void (maybePromise as Promise<{ remove: () => Promise<void> }>).then((h) => {
+          if (disposed) {
+            void h.remove();
+          } else {
+            handleRef = h;
+          }
+        });
+      } else if (maybePromise && typeof (maybePromise as { remove?: unknown }).remove === 'function') {
+        handleRef = maybePromise as { remove: () => void };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return () => {
+    disposed = true;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVis);
+    }
+    try {
+      void handleRef?.remove?.();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export function registerMobileAppUrlOpen(onUrl: (url: string) => void): () => void {
+  const appPlugin = getCap()?.Plugins?.App;
+  if (!appPlugin?.addListener) {
+    return () => {};
+  }
+  let handleRef: { remove: () => void | Promise<void> } | null = null;
+  let disposed = false;
+  try {
+    const maybePromise = appPlugin.addListener('appUrlOpen', (data) => {
+      if (typeof data?.url === 'string' && data.url) {
+        onUrl(data.url);
+      }
+    });
+    if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+      void (maybePromise as Promise<{ remove: () => Promise<void> }>).then((h) => {
+        if (disposed) {
+          void h.remove();
+        } else {
+          handleRef = h;
+        }
+      });
+    } else if (maybePromise && typeof (maybePromise as { remove?: unknown }).remove === 'function') {
+      handleRef = maybePromise as { remove: () => void };
+    }
+  } catch {
+    // ignore
+  }
+  return () => {
+    disposed = true;
+    try {
+      void handleRef?.remove?.();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export interface MobileOAuthClientLike {
+  getState: () => { serverUrl: string };
+  initGoogleOAuth: (
+    clientType: 'desktop' | 'web' | 'mobile',
+    returnOrigin?: string,
+  ) => Promise<{ state: string; authUrl: string; expiresAtMs: number }>;
+  pollGoogleOAuth: (state: string) => Promise<
+    | { status: 'pending' }
+    | { status: 'completed'; token: string; user: { id: string; email: string; displayName: string } }
+    | { status: 'error' | 'expired'; error: string }
+  >;
+  adoptSession: (token: string, user: { id: string; email: string; displayName: string }) => void;
+}
+
+export async function runMobileGoogleOAuthFlow(opts: {
+  cloudClient: MobileOAuthClientLike;
+  abortRef: { current: boolean };
+  onInfo?: (msg: string | null) => void;
+  onError?: (msg: string | null) => void;
+  onAuthenticated: () => void;
+}): Promise<void> {
+  const { cloudClient, abortRef, onInfo, onError, onAuthenticated } = opts;
+  const isNative = isNativeCapacitorApp();
+  let popup: Window | null = null;
+  let removeMsg: (() => void) | null = null;
+  let removeUrlOpen: (() => void) | null = null;
+  let removeAppState: (() => void) | null = null;
+
+  try {
+    if (isNative) {
+      const init = await cloudClient.initGoogleOAuth('mobile');
+      const opened = await openNativeExternalBrowser(init.authUrl);
+      if (!opened) {
+        onError?.('Unable to launch system browser for Google Sign-In.');
+        return;
+      }
+      onInfo?.('Complete Google Sign-In in your browser — you will return to Insiderview automatically.');
+
+      let wakePoll: (() => void) | null = null;
+      const triggerWake = () => {
+        if (wakePoll) wakePoll();
+      };
+      removeUrlOpen = registerMobileAppUrlOpen((url) => {
+        if (url.includes('oauth-done')) triggerWake();
+      });
+      removeAppState = registerMobileAppStateChange((isActive) => {
+        if (isActive) triggerWake();
+      });
+
+      const deadline = Math.min(init.expiresAtMs, Date.now() + 180_000);
+      while (!abortRef.current && Date.now() < deadline) {
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(() => {
+            wakePoll = null;
+            resolve();
+          }, 1_100);
+          wakePoll = () => {
+            clearTimeout(t);
+            wakePoll = null;
+            resolve();
+          };
+        });
+        if (abortRef.current) break;
+        const poll = await cloudClient.pollGoogleOAuth(init.state);
+        if (poll.status === 'pending') continue;
+        if (poll.status === 'completed') {
+          onAuthenticated();
+          return;
+        }
+        onInfo?.(null);
+        onError?.(poll.error || 'Google Sign-In did not complete.');
+        return;
+      }
+      return;
+    }
+
+    // Web / Mobile Browser popup flow (synchronous popup open before await)
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      popup = window.open('', 'insiderview_google_oauth', 'width=500,height=660');
+    }
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const init = await cloudClient.initGoogleOAuth('web', origin);
+    if (popup && !popup.closed) {
+      popup.location.href = init.authUrl;
+    } else if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      popup = window.open(init.authUrl, '_blank');
+    }
+    onInfo?.('Complete Google Sign-In in the opened tab — Insiderview unlocks automatically.');
+
+    const workerOrigin = new URL(cloudClient.getState().serverUrl).origin;
+    let resolvedViaMsg = false;
+
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.origin !== workerOrigin) return;
+      const d = ev.data as {
+        type?: string;
+        ok?: boolean;
+        token?: string;
+        user?: { id: string; email: string; displayName: string };
+        error?: string;
+      };
+      if (d?.type !== 'insiderview-google-auth') return;
+      resolvedViaMsg = true;
+      removeMsg?.();
+      removeMsg = null;
+      if (d.ok && d.token && d.user) {
+        cloudClient.adoptSession(d.token, d.user);
+        onAuthenticated();
+      } else {
+        onError?.(d.error || 'Google Sign-In was cancelled.');
+        onInfo?.(null);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('message', onMsg);
+      removeMsg = () => window.removeEventListener('message', onMsg);
+    }
+
+    const deadline = Math.min(init.expiresAtMs, Date.now() + 180_000);
+    let closedGracePolls = 0;
+    while (!abortRef.current && !resolvedViaMsg && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 900));
+      if (abortRef.current || resolvedViaMsg) break;
+      const wasClosed = Boolean(popup && popup.closed);
+      const poll = await cloudClient.pollGoogleOAuth(init.state);
+      if (poll.status === 'pending') {
+        if (wasClosed) {
+          closedGracePolls += 1;
+          if (closedGracePolls >= 2) {
+            onInfo?.(null);
+            onError?.('Google Sign-In window was closed before completing.');
+            break;
+          }
+        }
+        continue;
+      }
+      if (poll.status === 'completed') {
+        onAuthenticated();
+        break;
+      }
+      onInfo?.(null);
+      onError?.(poll.error || 'Google Sign-In did not complete.');
+      break;
+    }
+  } catch (err) {
+    if (popup && !popup.closed) {
+      try {
+        popup.close();
+      } catch {
+        // Ignore
+      }
+    }
+    onError?.(err instanceof Error ? err.message : 'Unable to start Google Sign-In.');
+  } finally {
+    removeMsg?.();
+    removeUrlOpen?.();
+    removeAppState?.();
+  }
+}
+
+export interface MobileRuntimeDiagnostics {
+  platform: 'android' | 'ios' | 'web';
+  isNative: boolean;
+  versionName: string;
+  versionCode: number;
+  sdkInt: number | null;
+  manufacturer: string;
+  model: string;
+  isDebuggable: boolean;
+  notificationsEnabled: boolean;
+  hasFirebaseConfig: boolean;
+}
+
+export async function getNativeRuntimeDiagnostics(
+  fallbackVersion = APP_VERSION,
+): Promise<MobileRuntimeDiagnostics> {
+  const cap = getCap();
+  const isNative = Boolean(cap?.isNativePlatform?.());
+  const rawPlat = cap?.getPlatform?.();
+  const platform: 'android' | 'ios' | 'web' =
+    isNative && rawPlat === 'ios' ? 'ios' : isNative ? 'android' : 'web';
+
+  try {
+    const nativePlugin = cap?.Plugins?.InsiderviewNative;
+    if (nativePlugin?.getRuntimeDiagnostics) {
+      const d = await nativePlugin.getRuntimeDiagnostics();
+      return {
+        platform,
+        isNative,
+        versionName: d.versionName || fallbackVersion,
+        versionCode: Number(d.versionCode) || 0,
+        sdkInt: typeof d.sdkInt === 'number' ? d.sdkInt : null,
+        manufacturer: d.manufacturer || 'Android',
+        model: d.model || 'Device',
+        isDebuggable: Boolean(d.isDebuggable),
+        notificationsEnabled: Boolean(d.notificationsEnabled),
+        hasFirebaseConfig: Boolean(d.hasFirebaseConfig),
+      };
+    }
+  } catch {
+    // Fall back to web runtime detection
+  }
+
+  const webNotifGranted =
+    typeof Notification !== 'undefined' && Notification.permission === 'granted';
+  return {
+    platform,
+    isNative,
+    versionName: fallbackVersion,
+    versionCode: 0,
+    sdkInt: null,
+    manufacturer: 'Web',
+    model: typeof navigator !== 'undefined' ? (navigator.platform || 'Browser') : 'Browser',
+    isDebuggable: Boolean(import.meta.env?.DEV),
+    notificationsEnabled: webNotifGranted,
+    hasFirebaseConfig: false,
+  };
+}
+
+export async function requestMobileNotificationPermission(): Promise<{
+  granted: boolean;
+  status: string;
+}> {
+  try {
+    const nativePlugin = getCap()?.Plugins?.InsiderviewNative;
+    if (nativePlugin?.requestNotificationPermission) {
+      return await nativePlugin.requestNotificationPermission();
+    }
+  } catch {
+    // Fall through to Web Notification API
+  }
+  try {
+    if (typeof Notification === 'undefined') {
+      return { granted: false, status: 'unsupported' };
+    }
+    if (Notification.permission === 'granted') {
+      return { granted: true, status: 'granted' };
+    }
+    if (Notification.permission === 'denied') {
+      return { granted: false, status: 'denied' };
+    }
+    const res = await Notification.requestPermission();
+    return { granted: res === 'granted', status: res };
+  } catch {
+    return { granted: false, status: 'error' };
+  }
+}
+
+export async function showMobileAlertNotification(opts: {
+  title: string;
+  body: string;
+  symbol?: string;
+  notificationId?: number;
+}): Promise<boolean> {
+  if (!opts.title && !opts.body) return false;
+  try {
+    const nativePlugin = getCap()?.Plugins?.InsiderviewNative;
+    if (nativePlugin?.showAlertNotification) {
+      const res = await nativePlugin.showAlertNotification({
+        title: opts.title,
+        body: opts.body,
+        symbol: opts.symbol,
+        notificationId: opts.notificationId,
+      });
+      return Boolean(res?.ok);
+    }
+  } catch {
+    // Fall back to Web Notification API
+  }
+  try {
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      new Notification(opts.title, {
+        body: opts.body,
+        tag: opts.symbol ? `insiderview-alert-${opts.symbol}` : undefined,
+      });
+      return true;
+    }
+  } catch {
+    // Ignore restricted WebView / browser Notification constructor errors
+  }
+  return false;
+}
+
+/**
+ * Hooks into @capacitor/push-notifications if installed and Firebase google-services.json
+ * is configured on the native build, delivering the FCM/APNs device token for background push alerts.
+ */
+export function registerNativePushTokenListener(
+  onToken: (token: string, platform: 'android' | 'ios') => void,
+): () => void {
+  const cap = getCap();
+  const pushPlugin = cap?.Plugins?.PushNotifications;
+  if (!cap?.isNativePlatform?.() || !pushPlugin?.addListener || !pushPlugin?.register) {
+    return () => {};
+  }
+  const platform: 'android' | 'ios' = cap.getPlatform?.() === 'ios' ? 'ios' : 'android';
+  let handleRef: { remove: () => void | Promise<void> } | null = null;
+  let disposed = false;
+
+  try {
+    const maybeHandle = pushPlugin.addListener('registration', (data) => {
+      if (!disposed && typeof data?.value === 'string' && data.value.trim().length > 10) {
+        onToken(data.value.trim(), platform);
+      }
+    });
+    if (maybeHandle && typeof (maybeHandle as Promise<unknown>).then === 'function') {
+      void (maybeHandle as Promise<{ remove: () => Promise<void> }>).then((h) => {
+        if (disposed) void h.remove();
+        else handleRef = h;
+      });
+    } else if (maybeHandle && typeof (maybeHandle as { remove?: unknown }).remove === 'function') {
+      handleRef = maybeHandle as { remove: () => void };
+    }
+    void (async () => {
+      try {
+        const perm = await pushPlugin.requestPermissions?.();
+        if (!disposed && (!perm || perm.receive === 'granted')) {
+          await pushPlugin.register?.();
+        }
+      } catch {
+        // Firebase not yet configured on build; non-fatal
+      }
+    })();
+  } catch {
+    // Non-fatal
+  }
+
+  return () => {
+    disposed = true;
+    try {
+      void handleRef?.remove?.();
+    } catch {
+      // ignore
+    }
+  };
+}

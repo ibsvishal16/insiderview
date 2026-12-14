@@ -77,7 +77,7 @@ export interface ForexBootstrapSyncOptions {
 const SETTING_KEY = 'forex_bootstrap_sync_v1';
 const DEFAULT_OHLC_LOOKBACK_DAYS = 730; // 2 years
 const DEFAULT_BIDASK_LOOKBACK_DAYS = 30; // 30 days
-const DEFAULT_CHUNK_DELAY_MS = 2_400;
+const DEFAULT_CHUNK_DELAY_MS = 4_500; // ~12-13 req/min max: comfortably below freeserv.dukascopy.com's IP rate limit
 const DEFAULT_STARTUP_DELAY_MS = 4_000;
 const DEFAULT_MIN_DELTA_GAP_MS = 15 * 60_000; // 15 minutes
 const PERIODIC_DELTA_CHECK_MS = 60 * 60_000; // Check every 60 min (catches sleep/hibernate wakes too)
@@ -94,6 +94,7 @@ const PRIORITY_MAJOR_SYMBOLS = [
   'USOIL',
   'AUDUSD',
   'USDCAD',
+  'USDCHF',
   'GBPJPY',
   'EURJPY',
   'BTCUSD',
@@ -467,20 +468,24 @@ export class ForexBootstrapSyncService {
 
   private recordCleanChunk(): void {
     this.consecutiveCleanChunks += 1;
-    if (this.chunkDelayMs > 0 && this.consecutiveCleanChunks >= 4 && this.adaptiveDelayMs > this.chunkDelayMs) {
-      this.adaptiveDelayMs = Math.max(this.chunkDelayMs, this.adaptiveDelayMs - 1_000);
+    // Slow AIMD recovery: only tighten spacing after 12 consecutive clean chunks so we never re-trigger 429 loops
+    if (this.chunkDelayMs > 0 && this.consecutiveCleanChunks >= 12 && this.adaptiveDelayMs > this.chunkDelayMs) {
+      this.adaptiveDelayMs = Math.max(this.chunkDelayMs, this.adaptiveDelayMs - 500);
       this.consecutiveCleanChunks = 0;
     }
   }
 
   private async waitForDukascopyRateLimitCooldown(errMsg?: string): Promise<boolean> {
-    // Yield politely whenever the user just switched charts so high-priority chart loads get 100% rate-limit budget
-    if (
-      this.chunkDelayMs > 0 &&
-      typeof this.exnessAdapter.isHighPriorityRecentlyActive === 'function' &&
-      this.exnessAdapter.isHighPriorityRecentlyActive(8_000)
-    ) {
-      await this.sleepYield(2_500);
+    // Keep background chunks out of the provider while the chart is actively paging history.
+    // A single fixed pause still lets the bootstrap collide with a slow or multi-page chart load.
+    if (this.chunkDelayMs > 0 && typeof this.exnessAdapter.isHighPriorityRecentlyActive === 'function') {
+      while (
+        !this.stopped &&
+        !this.state.paused &&
+        this.exnessAdapter.isHighPriorityRecentlyActive(8_000)
+      ) {
+        await this.sleepYield(1_000);
+      }
     }
     const adapterCooldown =
       typeof this.exnessAdapter.getDukascopyRateLimitRemainingMs === 'function'
@@ -491,15 +496,19 @@ export class ForexBootstrapSyncService {
       return false;
     }
     this.consecutiveCleanChunks = 0;
-    // Adaptively slow down background chunk spacing on any 429 so we stay comfortably below Dukascopy's limit
+    // Adaptively slow down background chunk spacing on any 429 (up to 12s) so we stay well below Dukascopy's limit
     if (this.chunkDelayMs > 0) {
-      this.adaptiveDelayMs = Math.min(6_000, Math.max(this.adaptiveDelayMs + 1_200, 3_500));
+      this.adaptiveDelayMs = Math.min(12_000, Math.max(this.adaptiveDelayMs + 2_000, 6_500));
     }
-    const jitterMs = this.chunkDelayMs > 0 ? 1_000 + Math.floor(Math.random() * 1_500) : 0;
-    const waitMs = Math.max(adapterCooldown, is429Msg ? (this.chunkDelayMs > 0 ? 30_000 : 50) : 0) + jitterMs;
+    const jitterMs = this.chunkDelayMs > 0 ? 1_500 + Math.floor(Math.random() * 2_000) : 0;
+    const waitMs = Math.max(adapterCooldown, is429Msg ? (this.chunkDelayMs > 0 ? 45_000 : 50) : 0) + jitterMs;
     this.lastError = `Dukascopy rate-limit cooldown (${Math.ceil(waitMs / 1000)}s) — auto-resuming`;
     this.emitStatus();
     await this.sleepYield(waitMs);
+    if (!this.stopped && !this.state.paused) {
+      this.lastError = null;
+      this.emitStatus();
+    }
     return true;
   }
 

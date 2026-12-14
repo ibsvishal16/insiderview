@@ -308,48 +308,80 @@ export const VolumeProfileCanvasOverlay = forwardRef<
       ctx.restore();
     }
 
-    // 1c. Draw Developing POC (dPOC) Migration Step-Line (cached per profileKey)
-    if (settings.showDevelopingPoc && sampleCandles.length >= 2) {
+    // 1c. Draw Developing POC (dPOC) & Developing Value Area (dVAH / dVAL) Migration Step-Lines
+    if ((settings.showDevelopingPoc || settings.showDevelopingVa) && sampleCandles.length >= 2) {
       let dPocPath = cachedDevPocRef.current;
-      if (lastDevPocKeyRef.current !== profileKey) {
+      const devCacheKey = `${profileKey}:va${settings.valueAreaPercent ?? 70}`;
+      if (lastDevPocKeyRef.current !== devCacheKey) {
         dPocPath = computeDevelopingPocPath(sampleCandles, {
           rowsLayout: settings.rowsLayout,
           rowSize: settings.rowSize,
           pipSize: instrument?.pipSize,
           provider: instrument?.dataProvider,
           productType: instrument?.productType,
+          valueAreaPercent: settings.valueAreaPercent ?? 70,
         });
         cachedDevPocRef.current = dPocPath;
-        lastDevPocKeyRef.current = profileKey;
+        lastDevPocKeyRef.current = devCacheKey;
       }
       if (dPocPath.length >= 2) {
-        ctx.save();
-        ctx.strokeStyle = settings.developingPocColor || '#FACC15';
-        ctx.lineWidth = 1.5;
-        ctx.globalAlpha = 0.85;
-        if (settings.developingPocLineStyle === 'dashed') ctx.setLineDash([4, 4]);
-        else if (settings.developingPocLineStyle === 'dotted') ctx.setLineDash([2, 2]);
-        else ctx.setLineDash([]);
-
-        ctx.beginPath();
-        let started = false;
-        let prevY = 0;
-        for (const pt of dPocPath) {
-          const x = controller.timeToCoordinate(pt.timeSec);
-          const y = controller.priceToCoordinate(pt.pocPrice);
-          if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) continue;
-          if (!started) {
-            ctx.moveTo(x, y);
-            started = true;
-          } else {
-            // Step-line transition
-            ctx.lineTo(x, prevY);
-            ctx.lineTo(x, y);
-          }
-          prevY = y;
+        // Project timestamps to X coordinates once per draw (avoids 3x timeToCoordinate calls)
+        const projectedX = new Array<number | null>(dPocPath.length);
+        for (let i = 0; i < dPocPath.length; i += 1) {
+          const x = controller.timeToCoordinate(dPocPath[i].timeSec);
+          projectedX[i] = x !== null && Number.isFinite(x) ? x : null;
         }
-        if (started) ctx.stroke();
-        ctx.restore();
+
+        const strokeStepLine = (
+          getPrice: (pt: DevelopingPocPoint) => number,
+          color: string,
+          lineStyle: 'solid' | 'dashed' | 'dotted' | undefined,
+          lineWidth: number,
+          alpha: number,
+        ) => {
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = lineWidth;
+          ctx.globalAlpha = alpha;
+          if (lineStyle === 'dashed') ctx.setLineDash([4, 4]);
+          else if (lineStyle === 'dotted') ctx.setLineDash([2, 2]);
+          else ctx.setLineDash([]);
+
+          ctx.beginPath();
+          let started = false;
+          let prevY = 0;
+          for (let i = 0; i < dPocPath.length; i += 1) {
+            const x = projectedX[i];
+            if (x === null) continue;
+            const y = controller.priceToCoordinate(getPrice(dPocPath[i]));
+            if (y === null || !Number.isFinite(y)) continue;
+            if (!started) {
+              ctx.moveTo(x, y);
+              started = true;
+            } else {
+              ctx.lineTo(x, prevY);
+              ctx.lineTo(x, y);
+            }
+            prevY = y;
+          }
+          if (started) ctx.stroke();
+          ctx.restore();
+        };
+
+        if (settings.showDevelopingVa) {
+          const vaColor = settings.developingVaColor || '#00BCD4';
+          strokeStepLine((pt) => pt.vahPrice, vaColor, settings.developingVaLineStyle ?? 'dashed', 1.25, 0.8);
+          strokeStepLine((pt) => pt.valPrice, vaColor, settings.developingVaLineStyle ?? 'dashed', 1.25, 0.8);
+        }
+        if (settings.showDevelopingPoc) {
+          strokeStepLine(
+            (pt) => pt.pocPrice,
+            settings.developingPocColor || '#FACC15',
+            settings.developingPocLineStyle ?? 'solid',
+            1.6,
+            0.9,
+          );
+        }
       }
     }
 

@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
-  BookOpen,
   Camera,
   Check,
   ChevronDown,
@@ -9,6 +8,7 @@ import {
   Copy,
   Download,
   Globe,
+  Info,
   LogOut,
   Maximize2,
   Moon,
@@ -75,7 +75,7 @@ export const UserProfileMenu: React.FC = () => {
   const setExnessSettingsModalOpen = useAppStore((s) => s.setExnessSettingsModalOpen);
   const setFyersSettingsModalOpen = useAppStore((s) => s.setFyersSettingsModalOpen);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
-  const setUserManualModalOpen = useAppStore((s) => s.setUserManualModalOpen);
+  const setAboutModalOpen = useAppStore((s) => s.setAboutModalOpen);
   const setAiAssistantOpen = useAppStore((s) => s.setAiAssistantOpen);
   const isZenMode = useAppStore((s) => s.isZenMode);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
@@ -207,6 +207,7 @@ export const UserProfileMenu: React.FC = () => {
             </div>
           )}
 
+          {/* Group 1: Account & Broker Connections */}
           <button
             type="button"
             className="profile-menu-item"
@@ -214,10 +215,61 @@ export const UserProfileMenu: React.FC = () => {
             onMouseEnter={() => setActiveSub(null)}
             onClick={handleOpenProfile}
           >
-            <UserIcon size={15} />
+            <UserIcon size={15} color="var(--text-secondary)" />
             <span>Profile / Account</span>
           </button>
 
+          <div
+            className="profile-submenu-wrap"
+            onMouseEnter={() => setActiveSub('brokers')}
+          >
+            <button
+              type="button"
+              className={`profile-menu-item profile-submenu-trigger ${activeSub === 'brokers' ? 'active' : ''}`}
+              data-testid="profile-sub-brokers"
+              aria-expanded={activeSub === 'brokers'}
+              onClick={() => setActiveSub('brokers')}
+            >
+              <span className="profile-sub-left">
+                <Shield size={15} color={appTheme === 'light' ? '#D97706' : '#F59E0B'} />
+                <span>Broker Connections</span>
+              </span>
+              <ChevronRight size={13} className="profile-sub-arrow" />
+            </button>
+
+            {activeSub === 'brokers' && (
+              <div className="profile-subflyout" data-testid="profile-subflyout-brokers">
+                <button
+                  type="button"
+                  className="profile-menu-item"
+                  data-testid="menu-exness-settings-btn"
+                  onClick={() => {
+                    setIsOpen(false);
+                    setExnessSettingsModalOpen(true);
+                  }}
+                >
+                  <Shield size={14} color={appTheme === 'light' ? '#D97706' : '#F59E0B'} />
+                  <span>Exness Forex Settings</span>
+                </button>
+                <button
+                  type="button"
+                  className="profile-menu-item"
+                  data-testid="menu-fyers-settings-btn"
+                  onClick={() => {
+                    setIsOpen(false);
+                    setFyersSettingsModalOpen(true);
+                  }}
+                >
+                  <Globe size={14} color={appTheme === 'light' ? '#2563EB' : '#3B82F6'} />
+                  <span>FYERS Indian Market Settings</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="popover-divider" />
+
+          {/* Group 2: Workspace, Commands & Tools */}
           <button
             type="button"
             className="profile-menu-item"
@@ -228,7 +280,7 @@ export const UserProfileMenu: React.FC = () => {
               setSettingsModalOpen(true);
             }}
           >
-            <Settings size={15} color="#2962FF" />
+            <Settings size={15} color={appTheme === 'light' ? '#2563EB' : '#3B82F6'} />
             <span>Chart Settings</span>
           </button>
 
@@ -244,7 +296,20 @@ export const UserProfileMenu: React.FC = () => {
           >
             <Search size={15} color="var(--text-secondary)" />
             <span style={{ flex: 1 }}>Command Palette</span>
-            <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Ctrl+K</span>
+            <kbd
+              style={{
+                fontSize: 9.5,
+                fontFamily: 'var(--font-ui)',
+                fontWeight: 600,
+                padding: '1px 5px',
+                borderRadius: 4,
+                border: '1px solid var(--border-subtle)',
+                background: 'var(--bg-canvas)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              Ctrl+K
+            </kbd>
           </button>
 
           <button
@@ -259,69 +324,22 @@ export const UserProfileMenu: React.FC = () => {
           >
             <Maximize2 size={15} color="var(--text-secondary)" />
             <span style={{ flex: 1 }}>{isZenMode ? 'Exit Focus Mode' : 'Focus / Zen Mode'}</span>
-            <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Shift+F</span>
+            <kbd
+              style={{
+                fontSize: 9.5,
+                fontFamily: 'var(--font-ui)',
+                fontWeight: 600,
+                padding: '1px 5px',
+                borderRadius: 4,
+                border: '1px solid var(--border-subtle)',
+                background: 'var(--bg-canvas)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              Shift+F
+            </kbd>
           </button>
 
-          <button
-            type="button"
-            className="profile-menu-item"
-            data-testid="menu-check-updates-btn"
-            onMouseEnter={() => setActiveSub(null)}
-            onClick={() => {
-              setIsOpen(false);
-              setUpdateModalOpen(true);
-            }}
-          >
-            <ArrowUpCircle size={15} color="#10B981" />
-            <span style={{ flex: 1 }}>App Updates &amp; Version</span>
-            {updateAvailableVersion && (
-              <span
-                data-testid="menu-update-available-badge"
-                style={{
-                  fontSize: 10,
-                  fontWeight: 700,
-                  padding: '1px 6px',
-                  borderRadius: 999,
-                  background: 'rgba(16, 185, 129, 0.18)',
-                  color: '#34D399',
-                }}
-              >
-                v{updateAvailableVersion}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className="profile-menu-item"
-            data-testid="menu-user-manual-btn"
-            onMouseEnter={() => setActiveSub(null)}
-            onClick={() => {
-              setIsOpen(false);
-              setUserManualModalOpen(true);
-            }}
-          >
-            <BookOpen size={15} color="#38BDF8" />
-            <span>User Manual &amp; Guide</span>
-          </button>
-
-          <button
-            type="button"
-            className="profile-menu-item"
-            data-testid="menu-ai-assistant-btn"
-            onMouseEnter={() => setActiveSub(null)}
-            onClick={() => {
-              setIsOpen(false);
-              setAiAssistantOpen(true);
-            }}
-          >
-            <Sparkles size={15} color="#38BDF8" />
-            <span>Gemini AI Assistant</span>
-          </button>
-
-          <div className="popover-divider" />
-
-          {/* Submenu 1: Chart Snapshot */}
           <div
             className="profile-submenu-wrap"
             onMouseEnter={() => setActiveSub('snapshot')}
@@ -348,7 +366,7 @@ export const UserProfileMenu: React.FC = () => {
                   data-testid="menu-camera-download-btn"
                   onClick={() => void handleScreenshot('download')}
                 >
-                  <Download size={14} color="#2962FF" />
+                  <Download size={14} color={appTheme === 'light' ? '#2563EB' : '#3B82F6'} />
                   <span>Download Image (.PNG)</span>
                 </button>
                 <button
@@ -357,63 +375,88 @@ export const UserProfileMenu: React.FC = () => {
                   data-testid="menu-camera-copy-btn"
                   onClick={() => void handleScreenshot('copy')}
                 >
-                  <Copy size={14} color="#089981" />
+                  <Copy size={14} color={appTheme === 'light' ? '#047857' : '#089981'} />
                   <span>Copy Image (Ctrl+Alt+S)</span>
                 </button>
               </div>
             )}
           </div>
 
-          {/* Submenu 2: Broker Connections */}
+          <button
+            type="button"
+            className="profile-menu-item"
+            data-testid="menu-ai-assistant-btn"
+            onMouseEnter={() => setActiveSub(null)}
+            onClick={() => {
+              setIsOpen(false);
+              setAiAssistantOpen(true);
+            }}
+          >
+            <Sparkles size={15} color={appTheme === 'light' ? '#0284C7' : '#38BDF8'} />
+            <span>Gemini AI Assistant</span>
+          </button>
+
+          <div className="popover-divider" />
+
+          {/* Group 3: Appearance */}
           <div
             className="profile-submenu-wrap"
-            onMouseEnter={() => setActiveSub('brokers')}
+            onMouseEnter={() => setActiveSub('theme')}
           >
             <button
               type="button"
-              className={`profile-menu-item profile-submenu-trigger ${activeSub === 'brokers' ? 'active' : ''}`}
-              data-testid="profile-sub-brokers"
-              aria-expanded={activeSub === 'brokers'}
-              onClick={() => setActiveSub('brokers')}
+              className={`profile-menu-item profile-submenu-trigger ${activeSub === 'theme' ? 'active' : ''}`}
+              data-testid="profile-sub-theme"
+              aria-expanded={activeSub === 'theme'}
+              onClick={() => setActiveSub('theme')}
             >
               <span className="profile-sub-left">
-                <Shield size={15} color="#f59e0b" />
-                <span>Broker Connections</span>
+                {appTheme === 'light' ? (
+                  <Sun size={15} color="#D97706" />
+                ) : (
+                  <Moon size={15} color="#94A3B8" />
+                )}
+                <span>Workspace Theme</span>
               </span>
               <ChevronRight size={13} className="profile-sub-arrow" />
             </button>
 
-            {activeSub === 'brokers' && (
-              <div className="profile-subflyout" data-testid="profile-subflyout-brokers">
+            {activeSub === 'theme' && (
+              <div className="profile-subflyout" data-testid="profile-subflyout-theme">
                 <button
                   type="button"
-                  className="profile-menu-item"
-                  data-testid="menu-exness-settings-btn"
-                  onClick={() => {
-                    setIsOpen(false);
-                    setExnessSettingsModalOpen(true);
-                  }}
+                  className={`profile-menu-item ${appTheme === 'dark' ? 'active' : ''}`}
+                  data-testid="theme-option-dark"
+                  onClick={() => handleThemeChange('dark')}
                 >
-                  <Shield size={14} color="#f59e0b" />
-                  <span>Exness Forex Settings</span>
+                  <Moon size={14} />
+                  <span>Dark Theme</span>
+                  {appTheme === 'dark' && <Check size={13} color="var(--accent-primary)" style={{ marginLeft: 'auto' }} />}
                 </button>
                 <button
                   type="button"
-                  className="profile-menu-item"
-                  data-testid="menu-fyers-settings-btn"
-                  onClick={() => {
-                    setIsOpen(false);
-                    setFyersSettingsModalOpen(true);
-                  }}
+                  className={`profile-menu-item ${appTheme === 'light' ? 'active' : ''}`}
+                  data-testid="theme-option-light"
+                  onClick={() => handleThemeChange('light')}
                 >
-                  <Globe size={14} color="#3b82f6" />
-                  <span>FYERS Indian Market Settings</span>
+                  <Sun size={14} />
+                  <span>Light Theme</span>
+                  {appTheme === 'light' && <Check size={13} color="var(--accent-primary)" style={{ marginLeft: 'auto' }} />}
+                </button>
+                <button
+                  type="button"
+                  className={`profile-menu-item ${appTheme === 'midnight' ? 'active' : ''}`}
+                  data-testid="theme-option-midnight"
+                  onClick={() => handleThemeChange('midnight')}
+                >
+                  <Moon size={14} />
+                  <span>Midnight Theme</span>
+                  {appTheme === 'midnight' && <Check size={13} color="var(--accent-primary)" style={{ marginLeft: 'auto' }} />}
                 </button>
               </div>
             )}
           </div>
 
-          {/* Submenu 3: UI Design Style */}
           <div
             className="profile-submenu-wrap"
             onMouseEnter={() => setActiveSub('uiStyle')}
@@ -467,63 +510,56 @@ export const UserProfileMenu: React.FC = () => {
             )}
           </div>
 
-          {/* Submenu 4: Workspace Theme */}
-          <div
-            className="profile-submenu-wrap"
-            onMouseEnter={() => setActiveSub('theme')}
-          >
-            <button
-              type="button"
-              className={`profile-menu-item profile-submenu-trigger ${activeSub === 'theme' ? 'active' : ''}`}
-              data-testid="profile-sub-theme"
-              aria-expanded={activeSub === 'theme'}
-              onClick={() => setActiveSub('theme')}
-            >
-              <span className="profile-sub-left">
-                {appTheme === 'light' ? <Sun size={15} /> : <Moon size={15} />}
-                <span>Workspace Theme</span>
-              </span>
-              <ChevronRight size={13} className="profile-sub-arrow" />
-            </button>
+          <div className="popover-divider" />
 
-            {activeSub === 'theme' && (
-              <div className="profile-subflyout" data-testid="profile-subflyout-theme">
-                <button
-                  type="button"
-                  className={`profile-menu-item ${appTheme === 'dark' ? 'active' : ''}`}
-                  data-testid="theme-option-dark"
-                  onClick={() => handleThemeChange('dark')}
-                >
-                  <Moon size={14} />
-                  <span>Dark Theme</span>
-                  {appTheme === 'dark' && <Check size={13} color="var(--accent-primary)" style={{ marginLeft: 'auto' }} />}
-                </button>
-                <button
-                  type="button"
-                  className={`profile-menu-item ${appTheme === 'light' ? 'active' : ''}`}
-                  data-testid="theme-option-light"
-                  onClick={() => handleThemeChange('light')}
-                >
-                  <Sun size={14} />
-                  <span>Light Theme</span>
-                  {appTheme === 'light' && <Check size={13} color="var(--accent-primary)" style={{ marginLeft: 'auto' }} />}
-                </button>
-                <button
-                  type="button"
-                  className={`profile-menu-item ${appTheme === 'midnight' ? 'active' : ''}`}
-                  data-testid="theme-option-midnight"
-                  onClick={() => handleThemeChange('midnight')}
-                >
-                  <Moon size={14} />
-                  <span>Midnight Theme</span>
-                  {appTheme === 'midnight' && <Check size={13} color="var(--accent-primary)" style={{ marginLeft: 'auto' }} />}
-                </button>
-              </div>
+          {/* Group 4: Application Updates & About */}
+          <button
+            type="button"
+            className="profile-menu-item"
+            data-testid="menu-check-updates-btn"
+            onMouseEnter={() => setActiveSub(null)}
+            onClick={() => {
+              setIsOpen(false);
+              setUpdateModalOpen(true);
+            }}
+          >
+            <ArrowUpCircle size={15} color={appTheme === 'light' ? '#059669' : '#10B981'} />
+            <span style={{ flex: 1 }}>Check for Updates...</span>
+            {updateAvailableVersion && (
+              <span
+                data-testid="menu-update-available-badge"
+                style={{
+                  fontSize: 10,
+                  fontWeight: 700,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  background: appTheme === 'light' ? '#ECFDF5' : 'rgba(16, 185, 129, 0.18)',
+                  border: appTheme === 'light' ? '1px solid #6EE7B7' : 'none',
+                  color: appTheme === 'light' ? '#047857' : '#34D399',
+                }}
+              >
+                v{updateAvailableVersion}
+              </span>
             )}
-          </div>
+          </button>
+
+          <button
+            type="button"
+            className="profile-menu-item"
+            data-testid="menu-about-insiderview-btn"
+            onMouseEnter={() => setActiveSub(null)}
+            onClick={() => {
+              setIsOpen(false);
+              setAboutModalOpen(true);
+            }}
+          >
+            <Info size={15} color={appTheme === 'light' ? '#0078D4' : '#38BDF8'} />
+            <span>About Insiderview</span>
+          </button>
 
           <div className="popover-divider" />
 
+          {/* Group 5: Session */}
           <button
             type="button"
             className="profile-menu-item danger"

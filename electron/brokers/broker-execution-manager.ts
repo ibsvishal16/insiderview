@@ -557,7 +557,7 @@ export class TradingBrokerExecutionManager {
           ok: true,
           broker: 'COINDCX',
           executionMode: 'BROKER_LIVE',
-          brokerOrderId: String(firstOrder?.id || `cdx-${Date.now()}`),
+          brokerOrderId: firstOrder?.id ? String(firstOrder.id) : undefined,
           message: `CoinDCX ${order.side} ${order.qty} ${market} submitted.`,
           raw: json,
         };
@@ -624,7 +624,7 @@ export class TradingBrokerExecutionManager {
           ok: true,
           broker: 'FYERS',
           executionMode: 'BROKER_LIVE',
-          brokerOrderId: String(json.id || `fy-${Date.now()}`),
+          brokerOrderId: json.id ? String(json.id) : undefined,
           message: `FYERS ${order.side} ${order.qty} ${fyersSymbol} submitted.`,
           raw: json,
         };
@@ -690,7 +690,7 @@ export class TradingBrokerExecutionManager {
           ok: true,
           broker: 'EXNESS',
           executionMode: 'BROKER_LIVE',
-          brokerOrderId: String(json.id || json.orderId || `exn-${Date.now()}`),
+          brokerOrderId: json.id || json.orderId ? String(json.id || json.orderId) : undefined,
           message: `Exness ${order.side} ${order.qty} ${order.symbol} submitted.`,
           raw: json,
         };

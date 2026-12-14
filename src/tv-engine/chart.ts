@@ -250,6 +250,7 @@ export class InsiderviewChart implements IChartApi {
     this.boundTouchEnd = () => {
       this.activePinchDist = 0;
       this.dragMode = 'none';
+      this.activeTouchId = null;
     };
 
     this.rootEl.addEventListener('mousedown', this.boundMouseDown);
@@ -260,6 +261,7 @@ export class InsiderviewChart implements IChartApi {
     this.rootEl.addEventListener('touchstart', this.boundTouchStart, { passive: false });
     this.rootEl.addEventListener('touchmove', this.boundTouchMove, { passive: false });
     this.rootEl.addEventListener('touchend', this.boundTouchEnd);
+    this.rootEl.addEventListener('touchcancel', this.boundTouchEnd);
     if (typeof window !== 'undefined') {
       window.addEventListener('mousemove', this.boundWindowMouseMove);
       window.addEventListener('mouseup', this.boundWindowMouseUp);
@@ -318,6 +320,10 @@ export class InsiderviewChart implements IChartApi {
       typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
         ? window.devicePixelRatio
         : 1;
+    // On mobile screens, respect native DPR capped at 2x (avoids forced 4x pixel fill on 1x GPUs)
+    if (this.totalWidth > 0 && this.totalWidth <= 960) {
+      return Math.max(1, Math.min(2, rawDpr));
+    }
     const cssArea = this.totalWidth * this.totalHeight;
     const minSupersample = cssArea > 4_000_000 ? 1.5 : 2;
     return Math.max(minSupersample, Math.min(3, rawDpr));
@@ -825,6 +831,7 @@ export class InsiderviewChart implements IChartApi {
     this.rootEl.removeEventListener('touchstart', this.boundTouchStart);
     this.rootEl.removeEventListener('touchmove', this.boundTouchMove);
     this.rootEl.removeEventListener('touchend', this.boundTouchEnd);
+    this.rootEl.removeEventListener('touchcancel', this.boundTouchEnd);
     if (typeof window !== 'undefined') {
       window.removeEventListener('mousemove', this.boundWindowMouseMove);
       window.removeEventListener('mouseup', this.boundWindowMouseUp);
@@ -1145,18 +1152,49 @@ export class InsiderviewChart implements IChartApi {
     }
   }
 
+  private activeTouchId: number | null = null;
+
+  private isHorzTouchDragEnabled(): boolean {
+    if (typeof this.opts.handleScroll === 'boolean') {
+      return this.opts.handleScroll;
+    }
+    if (this.opts.handleScroll && typeof this.opts.handleScroll === 'object') {
+      if (this.opts.handleScroll.horzTouchDrag === false) return false;
+      if (this.opts.handleScroll.pressedMouseMove === false && this.opts.handleScroll.horzTouchDrag === undefined) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private handleTouchStart(e: TouchEvent): void {
-    if (e.touches.length === 2) {
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      this.activePinchDist = Math.hypot(dx, dy);
+    if (e.defaultPrevented) {
+      return;
+    }
+    if (e.touches.length >= 2) {
+      this.dragMode = 'none';
+      this.activeTouchId = null;
+      if (e.touches.length === 2) {
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        this.activePinchDist = Math.hypot(dx, dy);
+      }
     } else if (e.touches.length === 1) {
+      if (!this.isHorzTouchDragEnabled()) {
+        this.dragMode = 'none';
+        this.activeTouchId = null;
+        return;
+      }
       this.dragMode = 'pan';
+      this.activeTouchId = e.touches[0].identifier;
       this.dragLastX = e.touches[0].clientX;
     }
   }
 
   private handleTouchMove(e: TouchEvent): void {
+    if (e.defaultPrevented) {
+      return;
+    }
     const allowPinch =
       typeof this.opts.handleScale === 'boolean'
         ? this.opts.handleScale
@@ -1174,9 +1212,19 @@ export class InsiderviewChart implements IChartApi {
         const { plotLeft } = this.getAxisMetrics();
         this.timeScaleModel.zoomAroundCoordinate(factor, midX - rect.left - plotLeft);
       }
-    } else if (e.touches.length === 1 && this.dragMode === 'pan') {
-      const dx = e.touches[0].clientX - this.dragLastX;
-      this.dragLastX = e.touches[0].clientX;
+    } else if (e.touches.length === 1 && this.dragMode === 'pan' && this.isHorzTouchDragEnabled()) {
+      let touch = e.touches[0];
+      if (this.activeTouchId !== null) {
+        for (let i = 0; i < e.touches.length; i += 1) {
+          if (e.touches[i].identifier === this.activeTouchId) {
+            touch = e.touches[i];
+            break;
+          }
+        }
+        if (touch.identifier !== this.activeTouchId) return;
+      }
+      const dx = touch.clientX - this.dragLastX;
+      this.dragLastX = touch.clientX;
       if (dx !== 0) {
         this.timeScaleModel.panByPixels(dx);
       }

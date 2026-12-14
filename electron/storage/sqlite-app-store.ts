@@ -12,6 +12,7 @@
  * they belong exclusively in DuckDB + Apache Parquet (`DuckDbMarketStore`).
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
@@ -141,6 +142,8 @@ export class SqliteAppStore {
   private openAndConfigure(dbPath: string): DatabaseSync {
     const db = new DatabaseSync(dbPath);
     try {
+      // Configure busy_timeout FIRST so WAL negotiation waits instead of failing immediately on transient lock
+      db.exec('PRAGMA busy_timeout = 5000;');
       const jmRow = db.prepare('PRAGMA journal_mode = WAL;').get() as { journal_mode?: string } | undefined;
       this.journalMode = String(jmRow?.journal_mode ?? 'wal').toLowerCase();
       db.exec(`
@@ -148,7 +151,7 @@ export class SqliteAppStore {
         PRAGMA foreign_keys = ON;
         PRAGMA temp_store = MEMORY;
         PRAGMA cache_size = -16000;
-        PRAGMA busy_timeout = 5000;
+        PRAGMA mmap_size = 67108864;
       `);
       return db;
     } catch (err) {
@@ -191,11 +194,22 @@ export class SqliteAppStore {
 
       // Quarantine corrupted DB + sidecars and auto-restore from newest verified rolling backup (if present)
       const cleared = this.quarantineCorruptDbFiles();
-      const restored = cleared ? this.tryRestoreLatestVerifiedBackup() : false;
+      if (!cleared) {
+        throw new Error(`Failed to quarantine corrupted SQLite database at ${this.dbPath}`);
+      }
+      const restored = this.tryRestoreLatestVerifiedBackup();
       this.restoredFromBackup = restored;
-      this.quarantinedFreshEmpty = cleared && !restored;
+      this.quarantinedFreshEmpty = !restored;
       db = this.openAndConfigure(this.dbPath);
       this.integrityOk = this.runQuickCheck(db);
+      if (!this.integrityOk) {
+        try {
+          db.close();
+        } catch {
+          // Ignore close error
+        }
+        throw new Error(`SQLite integrity check failed after recovery at ${this.dbPath}`);
+      }
     }
 
     this.initSchema(db);
@@ -302,6 +316,43 @@ export class SqliteAppStore {
         updated_at_ms INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS auth_users (
+        id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        terms_accepted_at TEXT NOT NULL,
+        terms_version TEXT NOT NULL DEFAULT '1.0',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        last_login_at_ms INTEGER,
+        version INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        remember_me INTEGER NOT NULL DEFAULT 1,
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        revoked_at_ms INTEGER,
+        FOREIGN KEY (user_id) REFERENCES auth_users(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+
+      CREATE TABLE IF NOT EXISTS user_scoped_workspace_kv (
+        user_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'workspace',
+        value_json TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (user_id, key),
+        FOREIGN KEY (user_id) REFERENCES auth_users(id) ON DELETE CASCADE
+      );
+
       CREATE TABLE IF NOT EXISTS watchlists (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -404,10 +455,16 @@ export class SqliteAppStore {
         ON instruments_catalog (symbol);
     `);
 
-    db.prepare(
-      `INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    ).run(APP_STATE_SCHEMA_VERSION);
+    const existingVersionRow = db
+      .prepare(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
+      .get() as { value?: string } | undefined;
+    const existingVersion = existingVersionRow?.value ? String(existingVersionRow.value) : null;
+    if (!existingVersion || existingVersion !== APP_STATE_SCHEMA_VERSION) {
+      db.prepare(
+        `INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      ).run(APP_STATE_SCHEMA_VERSION);
+    }
   }
 
   private ensureDb(): DatabaseSync {
@@ -606,6 +663,776 @@ export class SqliteAppStore {
   }
 
   // ---------------------------------------------------------------------------
+  // 2B. Local User Accounts, Encrypted Password Auth & Per-User Workspace KV
+  // ---------------------------------------------------------------------------
+
+  private hashLocalPasswordAsync(password: string): Promise<string> {
+    const salt = crypto.randomBytes(16);
+    return new Promise((resolve, reject) => {
+      crypto.scrypt(password, salt, 64, { N: 16384, r: 8, p: 1 }, (err, derived) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve(`scrypt$${salt.toString('hex')}$${derived.toString('hex')}`);
+      });
+    });
+  }
+
+  private verifyLocalPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+    const parts = storedHash.split('$');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') return Promise.resolve(false);
+    try {
+      const salt = Buffer.from(parts[1], 'hex');
+      const expected = Buffer.from(parts[2], 'hex');
+      return new Promise((resolve) => {
+        crypto.scrypt(password, salt, expected.length, { N: 16384, r: 8, p: 1 }, (err, derived) => {
+          if (err || derived.length !== expected.length) {
+            resolve(false);
+            return;
+          }
+          try {
+            resolve(crypto.timingSafeEqual(derived, expected));
+          } catch {
+            resolve(false);
+          }
+        });
+      });
+    } catch {
+      return Promise.resolve(false);
+    }
+  }
+
+  private hashLocalPassword(password: string): string {
+    const salt = crypto.randomBytes(16);
+    const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+    return `scrypt$${salt.toString('hex')}$${derived.toString('hex')}`;
+  }
+
+  private verifyLocalPassword(password: string, storedHash: string): boolean {
+    const parts = storedHash.split('$');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+    try {
+      const salt = Buffer.from(parts[1], 'hex');
+      const expected = Buffer.from(parts[2], 'hex');
+      const derived = crypto.scryptSync(password, salt, expected.length, { N: 16384, r: 8, p: 1 });
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  private hashSessionToken(rawToken: string): string {
+    return crypto.createHash('sha256').update(rawToken).digest('hex');
+  }
+
+  private mapAuthUserRow(row: {
+    id: string;
+    full_name: string;
+    email: string;
+    terms_accepted_at: string;
+    terms_version: string;
+    is_active: number;
+    created_at_ms: number;
+    updated_at_ms: number;
+    last_login_at_ms: number | null;
+    version: number;
+  }) {
+    return {
+      id: row.id,
+      fullName: row.full_name,
+      email: row.email,
+      displayName: row.full_name,
+      role: 'USER',
+      termsAcceptedAt: row.terms_accepted_at,
+      termsVersion: row.terms_version || '1.0',
+      isActive: Boolean(row.is_active),
+      createdAt: new Date(row.created_at_ms).toISOString(),
+      updatedAt: new Date(row.updated_at_ms).toISOString(),
+      lastLoginAt: row.last_login_at_ms ? new Date(row.last_login_at_ms).toISOString() : null,
+      version: Number(row.version) || 1,
+    };
+  }
+
+  public hasAnyRegisteredUsers(): boolean {
+    const row = this.stmt('SELECT COUNT(*) AS c FROM auth_users WHERE is_active = 1').get() as
+      | { c: number }
+      | undefined;
+    return Number(row?.c ?? 0) > 0;
+  }
+
+  public getWorkspaceKeysForUser(
+    userId: string,
+  ): Record<string, { value: Record<string, unknown>; version: number; updatedAtMs: number }> {
+    const rows = this.stmt(
+      'SELECT key, value_json, version, updated_at_ms FROM user_scoped_workspace_kv WHERE user_id = ?',
+    ).all(userId) as Array<{ key: string; value_json: string; version: number; updated_at_ms: number }>;
+
+    const result: Record<string, { value: Record<string, unknown>; version: number; updatedAtMs: number }> = {};
+    for (const r of rows) {
+      try {
+        result[r.key] = {
+          value: JSON.parse(r.value_json) as Record<string, unknown>,
+          version: r.version,
+          updatedAtMs: r.updated_at_ms,
+        };
+      } catch {
+        // Ignore corrupted JSON entry
+      }
+    }
+    return result;
+  }
+
+  public saveWorkspaceKeyForUser(
+    userId: string,
+    key: string,
+    value: Record<string, unknown>,
+    category = 'workspace',
+  ): { ok: true; key: string; version: number; updatedAtMs: number } {
+    const nowMs = Date.now();
+    const existing = this.stmt(
+      'SELECT version FROM user_scoped_workspace_kv WHERE user_id = ? AND key = ?',
+    ).get(userId, key) as { version: number } | undefined;
+    const nextVersion = (existing?.version ?? 0) + 1;
+
+    this.stmt(
+      `INSERT INTO user_scoped_workspace_kv (user_id, key, category, value_json, version, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, key) DO UPDATE SET
+         category = excluded.category,
+         value_json = excluded.value_json,
+         version = excluded.version,
+         updated_at_ms = excluded.updated_at_ms`,
+    ).run(userId, key, category, JSON.stringify(value), nextVersion, nowMs);
+
+    return { ok: true, key, version: nextVersion, updatedAtMs: nowMs };
+  }
+
+  public importLegacyWorkspaceKeysForUser(
+    userId: string,
+    importValues: boolean,
+  ): { ok: true; imported: boolean; importedKeys: string[]; workspace: Record<string, { value: Record<string, unknown>; version: number; updatedAtMs: number }> } {
+    const importedKeys: string[] = [];
+    if (importValues) {
+      const legacy = this.getAllWorkspaceKeys();
+      for (const [key, entry] of Object.entries(legacy)) {
+        this.saveWorkspaceKeyForUser(userId, key, entry.value, 'workspace');
+        importedKeys.push(key);
+      }
+    }
+    return {
+      ok: true,
+      imported: importedKeys.length > 0,
+      importedKeys,
+      workspace: this.getWorkspaceKeysForUser(userId),
+    };
+  }
+
+  private createAuthSessionForUser(userId: string, rememberMe: boolean): { rawToken: string; expiresAtIso: string } {
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = this.hashSessionToken(rawToken);
+    const nowMs = Date.now();
+    const ttlMs = rememberMe ? 30 * 86_400_000 : 12 * 3_600_000;
+    const expiresAtMs = nowMs + ttlMs;
+    this.stmt(
+      `INSERT INTO auth_sessions (token_hash, user_id, remember_me, created_at_ms, expires_at_ms, revoked_at_ms)
+       VALUES (?, ?, ?, ?, ?, NULL)`,
+    ).run(tokenHash, userId, rememberMe ? 1 : 0, nowMs, expiresAtMs);
+    return {
+      rawToken,
+      expiresAtIso: new Date(expiresAtMs).toISOString(),
+    };
+  }
+
+  public registerUser(params: {
+    fullName: string;
+    email: string;
+    password: string;
+    confirmPassword: string;
+    acceptTerms: boolean;
+    rememberMe?: boolean;
+  }): Record<string, unknown> {
+    const cleanName = String(params.fullName || '').trim().replace(/\s+/g, ' ');
+    const cleanEmail = String(params.email || '').trim().toLowerCase();
+    const password = String(params.password || '');
+    const confirmPassword = String(params.confirmPassword || '');
+    const rememberMe = params.rememberMe !== false;
+
+    if (cleanName.length < 2) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Full name must be at least 2 characters.' };
+    }
+    if (!/^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$/.test(cleanEmail)) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Please enter a valid email address.' };
+    }
+    const strongPw =
+      password.length >= 8 &&
+      /[A-Z]/.test(password) &&
+      /[a-z]/.test(password) &&
+      /[0-9]/.test(password) &&
+      /[^A-Za-z0-9]/.test(password);
+    if (!strongPw) {
+      return {
+        ok: false,
+        authenticated: false,
+        statusCode: 400,
+        error: 'Password must be 8+ characters and include uppercase, lowercase, numeric, and special characters.',
+      };
+    }
+    if (password !== confirmPassword) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Passwords do not match.' };
+    }
+    if (!params.acceptTerms) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Please accept the Terms of Use to create your account.' };
+    }
+
+    const existing = this.stmt('SELECT id FROM auth_users WHERE email = ?').get(cleanEmail) as
+      | { id: string }
+      | undefined;
+    if (existing) {
+      return {
+        ok: false,
+        authenticated: false,
+        statusCode: 409,
+        error: 'An account with this email already exists. Please sign in instead.',
+      };
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const userId = `usr_${crypto.randomBytes(12).toString('hex')}`;
+    const passwordHash = this.hashLocalPassword(password);
+
+    this.stmt(
+      `INSERT INTO auth_users (
+         id, full_name, email, password_hash, terms_accepted_at, terms_version,
+         is_active, created_at_ms, updated_at_ms, last_login_at_ms, version
+       ) VALUES (?, ?, ?, ?, ?, '1.0', 1, ?, ?, ?, 1)`,
+    ).run(userId, cleanName, cleanEmail, passwordHash, nowIso, nowMs, nowMs, nowMs);
+
+    const { rawToken, expiresAtIso } = this.createAuthSessionForUser(userId, rememberMe);
+    const hasLegacy = Object.keys(this.getAllWorkspaceKeys()).length > 0;
+    const workspace = this.getWorkspaceKeysForUser(userId);
+
+    return {
+      ok: true,
+      authenticated: true,
+      cloudSyncActive: false,
+      authProvider: 'LOCAL_SQLITE',
+      rememberMe,
+      expiresAt: expiresAtIso,
+      legacyImportAvailable: hasLegacy,
+      userSessionToken: rawToken,
+      user: this.mapAuthUserRow({
+        id: userId,
+        full_name: cleanName,
+        email: cleanEmail,
+        terms_accepted_at: nowIso,
+        terms_version: '1.0',
+        is_active: 1,
+        created_at_ms: nowMs,
+        updated_at_ms: nowMs,
+        last_login_at_ms: nowMs,
+        version: 1,
+      }),
+      workspace,
+    };
+  }
+
+  public async registerUserAsync(params: {
+    fullName: string;
+    email: string;
+    password: string;
+    confirmPassword: string;
+    acceptTerms: boolean;
+    rememberMe?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const cleanName = String(params.fullName || '').trim().replace(/\s+/g, ' ').slice(0, 100);
+    const cleanEmail = String(params.email || '').trim().toLowerCase();
+    const password = String(params.password || '');
+    const confirmPassword = String(params.confirmPassword || '');
+    const rememberMe = params.rememberMe !== false;
+
+    if (cleanName.length < 2) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Full name must be at least 2 characters.' };
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail) || cleanEmail.length > 160) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Please enter a valid email address.' };
+    }
+    if (
+      password.length < 8 ||
+      password.length > 128 ||
+      !/[A-Z]/.test(password) ||
+      !/[a-z]/.test(password) ||
+      !/[0-9]/.test(password) ||
+      !/[^A-Za-z0-9]/.test(password)
+    ) {
+      return {
+        ok: false,
+        authenticated: false,
+        statusCode: 400,
+        error: 'Password must be 8+ characters and include uppercase, lowercase, numeric, and special characters.',
+      };
+    }
+    if (password !== confirmPassword) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Passwords do not match.' };
+    }
+    if (!params.acceptTerms) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Please accept the Terms of Use to create your account.' };
+    }
+
+    const existing = this.stmt('SELECT id FROM auth_users WHERE email = ?').get(cleanEmail);
+    if (existing) {
+      return {
+        ok: false,
+        authenticated: false,
+        statusCode: 409,
+        error: 'An account with this email already exists. Please sign in instead.',
+      };
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const userId = `usr_${crypto.randomBytes(12).toString('hex')}`;
+    const passwordHash = await this.hashLocalPasswordAsync(password);
+
+    this.stmt(
+      `INSERT INTO auth_users (
+         id, full_name, email, password_hash, terms_accepted_at, terms_version,
+         is_active, created_at_ms, updated_at_ms, last_login_at_ms, version
+       ) VALUES (?, ?, ?, ?, ?, '1.0', 1, ?, ?, ?, 1)`,
+    ).run(userId, cleanName, cleanEmail, passwordHash, nowIso, nowMs, nowMs, nowMs);
+
+    const { rawToken, expiresAtIso } = this.createAuthSessionForUser(userId, rememberMe);
+    const hasLegacy = Object.keys(this.getAllWorkspaceKeys()).length > 0;
+    const workspace = this.getWorkspaceKeysForUser(userId);
+
+    return {
+      ok: true,
+      authenticated: true,
+      cloudSyncActive: false,
+      authProvider: 'LOCAL_SQLITE',
+      rememberMe,
+      expiresAt: expiresAtIso,
+      legacyImportAvailable: hasLegacy,
+      userSessionToken: rawToken,
+      user: this.mapAuthUserRow({
+        id: userId,
+        full_name: cleanName,
+        email: cleanEmail,
+        terms_accepted_at: nowIso,
+        terms_version: '1.0',
+        is_active: 1,
+        created_at_ms: nowMs,
+        updated_at_ms: nowMs,
+        last_login_at_ms: nowMs,
+        version: 1,
+      }),
+      workspace,
+    };
+  }
+
+  public async loginUserAsync(params: {
+    email: string;
+    password: string;
+    rememberMe?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const cleanEmail = String(params.email || '').trim().toLowerCase();
+    const password = String(params.password || '');
+    const rememberMe = params.rememberMe !== false;
+
+    if (!cleanEmail || !password) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Email and password are required.' };
+    }
+
+    const row = this.stmt(
+      `SELECT id, full_name, email, password_hash, terms_accepted_at, terms_version,
+              is_active, created_at_ms, updated_at_ms, last_login_at_ms, version
+       FROM auth_users WHERE email = ?`,
+    ).get(cleanEmail) as
+      | {
+          id: string;
+          full_name: string;
+          email: string;
+          password_hash: string;
+          terms_accepted_at: string;
+          terms_version: string;
+          is_active: number;
+          created_at_ms: number;
+          updated_at_ms: number;
+          last_login_at_ms: number | null;
+          version: number;
+        }
+      | undefined;
+
+    if (!row || !row.is_active || !(await this.verifyLocalPasswordAsync(password, row.password_hash))) {
+      return { ok: false, authenticated: false, statusCode: 401, error: 'Invalid email address or password.' };
+    }
+
+    const nowMs = Date.now();
+    this.stmt('UPDATE auth_users SET last_login_at_ms = ?, updated_at_ms = ? WHERE id = ?').run(
+      nowMs,
+      nowMs,
+      row.id,
+    );
+
+    const { rawToken, expiresAtIso } = this.createAuthSessionForUser(row.id, rememberMe);
+    const workspace = this.getWorkspaceKeysForUser(row.id);
+
+    return {
+      ok: true,
+      authenticated: true,
+      cloudSyncActive: false,
+      authProvider: 'LOCAL_SQLITE',
+      rememberMe,
+      expiresAt: expiresAtIso,
+      legacyImportAvailable: false,
+      userSessionToken: rawToken,
+      user: this.mapAuthUserRow({
+        ...row,
+        last_login_at_ms: nowMs,
+        updated_at_ms: nowMs,
+      }),
+      workspace,
+    };
+  }
+
+  public loginUser(params: {
+    email: string;
+    password: string;
+    rememberMe?: boolean;
+  }): Record<string, unknown> {
+    const cleanEmail = String(params.email || '').trim().toLowerCase();
+    const password = String(params.password || '');
+    const rememberMe = params.rememberMe !== false;
+
+    if (!cleanEmail || !password) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Email and password are required.' };
+    }
+
+    const row = this.stmt(
+      `SELECT id, full_name, email, password_hash, terms_accepted_at, terms_version,
+              is_active, created_at_ms, updated_at_ms, last_login_at_ms, version
+       FROM auth_users WHERE email = ?`,
+    ).get(cleanEmail) as
+      | {
+          id: string;
+          full_name: string;
+          email: string;
+          password_hash: string;
+          terms_accepted_at: string;
+          terms_version: string;
+          is_active: number;
+          created_at_ms: number;
+          updated_at_ms: number;
+          last_login_at_ms: number | null;
+          version: number;
+        }
+      | undefined;
+
+    if (!row || !row.is_active || !this.verifyLocalPassword(password, row.password_hash)) {
+      return { ok: false, authenticated: false, statusCode: 401, error: 'Invalid email address or password.' };
+    }
+
+    const nowMs = Date.now();
+    this.stmt('UPDATE auth_users SET last_login_at_ms = ?, updated_at_ms = ? WHERE id = ?').run(
+      nowMs,
+      nowMs,
+      row.id,
+    );
+
+    const { rawToken, expiresAtIso } = this.createAuthSessionForUser(row.id, rememberMe);
+    const workspace = this.getWorkspaceKeysForUser(row.id);
+
+    return {
+      ok: true,
+      authenticated: true,
+      cloudSyncActive: false,
+      authProvider: 'LOCAL_SQLITE',
+      rememberMe,
+      expiresAt: expiresAtIso,
+      legacyImportAvailable: false,
+      userSessionToken: rawToken,
+      user: this.mapAuthUserRow({
+        ...row,
+        last_login_at_ms: nowMs,
+        updated_at_ms: nowMs,
+      }),
+      workspace,
+    };
+  }
+
+  /**
+   * Creates or links a local SQLite user + session after Electron Main Process
+   * has independently verified a Cloudflare Cloud Auth JWT (Google OAuth or Email OTP).
+   */
+  public upsertCloudVerifiedUserSession(params: {
+    email: string;
+    fullName: string;
+    provider: 'GOOGLE' | 'EMAIL_OTP' | 'CLOUD_SYNC';
+    rememberMe?: boolean;
+  }): Record<string, unknown> {
+    const cleanEmail = String(params.email || '').trim().toLowerCase();
+    const cleanName =
+      String(params.fullName || cleanEmail.split('@')[0] || 'Trader')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .slice(0, 100) || 'Trader';
+    const rememberMe = params.rememberMe !== false;
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Verified cloud email is invalid.' };
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    let row = this.stmt(
+      `SELECT id, full_name, email, terms_accepted_at, terms_version,
+              is_active, created_at_ms, updated_at_ms, last_login_at_ms, version
+       FROM auth_users WHERE email = ?`,
+    ).get(cleanEmail) as
+      | {
+          id: string;
+          full_name: string;
+          email: string;
+          terms_accepted_at: string;
+          terms_version: string;
+          is_active: number;
+          created_at_ms: number;
+          updated_at_ms: number;
+          last_login_at_ms: number | null;
+          version: number;
+        }
+      | undefined;
+
+    let legacyImportAvailable = false;
+    if (!row) {
+      const userId = `usr_${crypto.randomBytes(12).toString('hex')}`;
+      // Unusable non-scrypt password marker so password-login stays blocked until set explicitly
+      const lockedHash = `cloud_verified$${params.provider.toLowerCase()}$${crypto.randomBytes(16).toString('hex')}`;
+      this.stmt(
+        `INSERT INTO auth_users (
+          id, full_name, email, password_hash, terms_accepted_at, terms_version,
+          is_active, created_at_ms, updated_at_ms, last_login_at_ms, version
+        ) VALUES (?, ?, ?, ?, ?, '1.0', 1, ?, ?, ?, 1)`,
+      ).run(userId, cleanName, cleanEmail, lockedHash, nowIso, nowMs, nowMs, nowMs);
+
+      legacyImportAvailable = Object.keys(this.getAllWorkspaceKeys()).length > 0;
+      row = {
+        id: userId,
+        full_name: cleanName,
+        email: cleanEmail,
+        terms_accepted_at: nowIso,
+        terms_version: '1.0',
+        is_active: 1,
+        created_at_ms: nowMs,
+        updated_at_ms: nowMs,
+        last_login_at_ms: nowMs,
+        version: 1,
+      };
+    } else {
+      if (!row.is_active) {
+        return { ok: false, authenticated: false, statusCode: 403, error: 'Account is disabled.' };
+      }
+      this.stmt('UPDATE auth_users SET last_login_at_ms = ?, updated_at_ms = ? WHERE id = ?').run(
+        nowMs,
+        nowMs,
+        row.id,
+      );
+      row = { ...row, last_login_at_ms: nowMs, updated_at_ms: nowMs };
+    }
+
+    const { rawToken, expiresAtIso } = this.createAuthSessionForUser(row.id, rememberMe);
+    const workspace = this.getWorkspaceKeysForUser(row.id);
+
+    return {
+      ok: true,
+      authenticated: true,
+      cloudSyncActive: true,
+      authProvider: params.provider,
+      rememberMe,
+      expiresAt: expiresAtIso,
+      legacyImportAvailable,
+      userSessionToken: rawToken,
+      user: this.mapAuthUserRow(row),
+      workspace,
+    };
+  }
+
+  /**
+   * Resets a user's encrypted local SQLite scrypt password AFTER Cloudflare Worker has verified
+   * their 6-digit Email OTP. Revokes all older local sessions and returns a fresh session.
+   */
+  public async resetPasswordForVerifiedEmailAsync(params: {
+    email: string;
+    newPassword: string;
+    fullName?: string;
+    rememberMe?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const cleanEmail = String(params.email || '').trim().toLowerCase();
+    const newPassword = String(params.newPassword || '');
+    const rememberMe = params.rememberMe !== false;
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      return { ok: false, authenticated: false, statusCode: 400, error: 'Please enter a valid email address.' };
+    }
+    if (
+      newPassword.length < 8 ||
+      newPassword.length > 128 ||
+      !/[A-Z]/.test(newPassword) ||
+      !/[a-z]/.test(newPassword) ||
+      !/[0-9]/.test(newPassword) ||
+      !/[^A-Za-z0-9]/.test(newPassword)
+    ) {
+      return {
+        ok: false,
+        authenticated: false,
+        statusCode: 400,
+        error: 'New password must be 8+ characters and include uppercase, lowercase, numeric, and special characters.',
+      };
+    }
+
+    const passwordHash = await this.hashLocalPasswordAsync(newPassword);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    let row = this.stmt(
+      `SELECT id, full_name, email, terms_accepted_at, terms_version,
+              is_active, created_at_ms, updated_at_ms, last_login_at_ms, version
+       FROM auth_users WHERE email = ?`,
+    ).get(cleanEmail) as
+      | {
+          id: string;
+          full_name: string;
+          email: string;
+          terms_accepted_at: string;
+          terms_version: string;
+          is_active: number;
+          created_at_ms: number;
+          updated_at_ms: number;
+          last_login_at_ms: number | null;
+          version: number;
+        }
+      | undefined;
+
+    if (!row) {
+      const userId = `usr_${crypto.randomBytes(12).toString('hex')}`;
+      const cleanName =
+        String(params.fullName || cleanEmail.split('@')[0] || 'Trader')
+          .trim()
+          .replace(/\s+/g, ' ')
+          .slice(0, 100) || 'Trader';
+      this.stmt(
+        `INSERT INTO auth_users (
+          id, full_name, email, password_hash, terms_accepted_at, terms_version,
+          is_active, created_at_ms, updated_at_ms, last_login_at_ms, version
+        ) VALUES (?, ?, ?, ?, ?, '1.0', 1, ?, ?, ?, 1)`,
+      ).run(userId, cleanName, cleanEmail, passwordHash, nowIso, nowMs, nowMs, nowMs);
+      row = {
+        id: userId,
+        full_name: cleanName,
+        email: cleanEmail,
+        terms_accepted_at: nowIso,
+        terms_version: '1.0',
+        is_active: 1,
+        created_at_ms: nowMs,
+        updated_at_ms: nowMs,
+        last_login_at_ms: nowMs,
+        version: 1,
+      };
+    } else {
+      if (!row.is_active) {
+        return { ok: false, authenticated: false, statusCode: 403, error: 'Account is disabled.' };
+      }
+      this.stmt(
+        'UPDATE auth_users SET password_hash = ?, last_login_at_ms = ?, updated_at_ms = ?, version = version + 1 WHERE id = ?',
+      ).run(passwordHash, nowMs, nowMs, row.id);
+      // Revoke all previously issued sessions for this user upon password change
+      this.stmt('UPDATE auth_sessions SET revoked_at_ms = ? WHERE user_id = ? AND revoked_at_ms IS NULL').run(
+        nowMs,
+        row.id,
+      );
+      row = { ...row, last_login_at_ms: nowMs, updated_at_ms: nowMs, version: row.version + 1 };
+    }
+
+    const { rawToken, expiresAtIso } = this.createAuthSessionForUser(row.id, rememberMe);
+    const workspace = this.getWorkspaceKeysForUser(row.id);
+
+    return {
+      ok: true,
+      authenticated: true,
+      passwordReset: true,
+      cloudSyncActive: true,
+      authProvider: 'LOCAL_SQLITE',
+      rememberMe,
+      expiresAt: expiresAtIso,
+      legacyImportAvailable: false,
+      userSessionToken: rawToken,
+      user: this.mapAuthUserRow(row),
+      workspace,
+    };
+  }
+
+  public validateUserSession(rawToken: string): {
+    userId: string;
+    payload: Record<string, unknown>;
+  } | null {
+    if (!rawToken || !rawToken.trim()) return null;
+    const tokenHash = this.hashSessionToken(rawToken.trim());
+    const nowMs = Date.now();
+    const row = this.stmt(
+      `SELECT s.user_id, s.remember_me, s.expires_at_ms,
+              u.id, u.full_name, u.email, u.terms_accepted_at, u.terms_version,
+              u.is_active, u.created_at_ms, u.updated_at_ms, u.last_login_at_ms, u.version
+       FROM auth_sessions s
+       INNER JOIN auth_users u ON u.id = s.user_id
+       WHERE s.token_hash = ? AND s.revoked_at_ms IS NULL AND s.expires_at_ms > ? AND u.is_active = 1`,
+    ).get(tokenHash, nowMs) as
+      | {
+          user_id: string;
+          remember_me: number;
+          expires_at_ms: number;
+          id: string;
+          full_name: string;
+          email: string;
+          terms_accepted_at: string;
+          terms_version: string;
+          is_active: number;
+          created_at_ms: number;
+          updated_at_ms: number;
+          last_login_at_ms: number | null;
+          version: number;
+        }
+      | undefined;
+
+    if (!row) return null;
+    const workspace = this.getWorkspaceKeysForUser(row.user_id);
+    return {
+      userId: row.user_id,
+      payload: {
+        ok: true,
+        authenticated: true,
+        cloudSyncActive: false,
+        authProvider: 'LOCAL_SQLITE',
+        rememberMe: Boolean(row.remember_me),
+        expiresAt: new Date(row.expires_at_ms).toISOString(),
+        user: this.mapAuthUserRow(row),
+        workspace,
+      },
+    };
+  }
+
+  public revokeUserSession(rawToken: string): boolean {
+    if (!rawToken || !rawToken.trim()) return false;
+    const tokenHash = this.hashSessionToken(rawToken.trim());
+    const info = this.stmt(
+      'UPDATE auth_sessions SET revoked_at_ms = ? WHERE token_hash = ? AND revoked_at_ms IS NULL',
+    ).run(Date.now(), tokenHash);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  // ---------------------------------------------------------------------------
   // 3. Watchlists (`watchlists`)
   // ---------------------------------------------------------------------------
 
@@ -759,6 +1586,8 @@ export class SqliteAppStore {
         triggered_price, created_at_ms, triggered_at_ms, updated_at_ms
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
+        condition = excluded.condition,
+        target_price = excluded.target_price,
         status = excluded.status,
         note = excluded.note,
         triggered_price = excluded.triggered_price,
@@ -838,6 +1667,7 @@ export class SqliteAppStore {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         qty = excluded.qty,
+        entry_price = excluded.entry_price,
         current_price = excluded.current_price,
         stop_loss = excluded.stop_loss,
         take_profit = excluded.take_profit,

@@ -217,6 +217,7 @@ export interface ChartDrawingObject extends DrawingStyleSettings {
   tool: DrawingToolType;
   points: ChartPoint[];
   createdAtMs: number;
+  updatedAtMs?: number;
 }
 
 export interface DrawingToolTemplate {

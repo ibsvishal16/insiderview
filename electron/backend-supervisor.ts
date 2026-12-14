@@ -12,6 +12,7 @@ import {
   LargeOrderQueryFilter,
   StorageEngine,
   StoredCandle,
+  StoredDepthSnapshot,
   TimeSalesTick,
 } from './storage';
 import {
@@ -32,6 +33,11 @@ import {
   ForexBootstrapSyncService,
   type ForexBootstrapSyncStatus,
 } from './feeds/forex-bootstrap-sync';
+import {
+  archiveCloudHotBufferToLocalDb,
+  type CloudArchiveRunSummary,
+  type CloudArchiveSeriesTarget,
+} from './feeds/cloudflare-hot-buffer-sync';
 
 export type BackendConnectionState = 'STARTING' | 'CONNECTED' | 'DISCONNECTED' | 'ERROR';
 
@@ -148,6 +154,7 @@ export class BackendSupervisor {
   private readonly sessionToken: string;
   private state: BackendConnectionState = 'STARTING';
   private activeUserSessionToken: string | null = null;
+  private activeLocalUserId: string | null = null;
   private lastHealth: BackendHealthStatus['database'] = null;
   private lastUptime: number | null = null;
   private cachedExnessCreds: { apiKey: string; apiSecret: string; accountId?: string | null } | null | undefined = undefined;
@@ -168,6 +175,21 @@ export class BackendSupervisor {
   private liveBatcher: LiveEventBatcher | null = null;
   private feedManager: MarketFeedManager | null = null;
   private forexBootstrapSync: ForexBootstrapSyncService | null = null;
+  private forexSyncStartedAfterAuth = false;
+  private forexSyncDeferTimer: NodeJS.Timeout | null = null;
+
+  private scheduleDeferredBackgroundSync(): void {
+    if (this.forexSyncStartedAfterAuth || this.isShuttingDown) return;
+    if (process.env.VITEST || process.env.NODE_ENV === 'test') return;
+    this.forexSyncStartedAfterAuth = true;
+    if (this.forexSyncDeferTimer) clearTimeout(this.forexSyncDeferTimer);
+    this.forexSyncDeferTimer = setTimeout(() => {
+      this.forexSyncDeferTimer = null;
+      if (this.isShuttingDown || !this.activeLocalUserId) return;
+      this.forexBootstrapSync?.start();
+    }, 5_000);
+    this.forexSyncDeferTimer.unref?.();
+  }
   private orderflowEngine: OrderflowEngine | null = null;
   private optionChainService: OptionChainService | null = null;
   private liveQuotesService: LiveQuotesService | null = null;
@@ -559,9 +581,8 @@ export class BackendSupervisor {
         ohlcLookbackDays: 730,
         bidAskLookbackDays: 30,
       });
-      if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
-        this.forexBootstrapSync.start();
-      }
+      // Defer 730-day Forex backfill until AFTER the user signs in so the login screen stays 100% responsive
+      this.forexSyncStartedAfterAuth = false;
     }
     // Non-blocking startup FYERS token refresh if TOTP credentials exist and token is missing or expired
     void (async () => {
@@ -670,7 +691,6 @@ export class BackendSupervisor {
     });
 
     const sqStats = this.storage.appStore.stats();
-    const sizeSummary = this.storage.getDatabaseSizeSummary(0);
     this.lastHealth = {
       connected: sqStats.connected,
       path: sqStats.path,
@@ -678,11 +698,11 @@ export class BackendSupervisor {
       foreignKeys: sqStats.foreignKeys,
       schemaVersion: '1',
       instrumentCount: sqStats.instrumentCount,
-      totalSizeBytes: sizeSummary.totalBytes,
-      sqliteSizeBytes: sizeSummary.sqliteBytes,
-      duckdbSizeBytes: sizeSummary.duckdbBytes,
-      parquetSizeBytes: sizeSummary.parquetBytes,
-      parquetFilesCount: sizeSummary.parquetFilesCount,
+      totalSizeBytes: 0,
+      sqliteSizeBytes: 0,
+      duckdbSizeBytes: 0,
+      parquetSizeBytes: 0,
+      parquetFilesCount: 0,
     };
     this.lastUptime = 0;
 
@@ -694,17 +714,36 @@ export class BackendSupervisor {
       { storageDir: this.storage.baseDir, instrumentCount: sqStats.instrumentCount },
     );
 
-    // Non-blocking background catalog refresh from Binance Spot + Futures REST exchangeInfo
-    void this.feedManager
-      .refreshInstruments()
-      .then((res) => {
-        if (this.lastHealth && res.count > 0) {
-          this.lastHealth = { ...this.lastHealth, instrumentCount: res.count };
+    // Non-blocking deferred disk size scan + exchange catalog refresh (never block startup / login screen)
+    const deferTimer = setTimeout(() => {
+      if (this.isShuttingDown || !this.storage?.isStarted()) return;
+      try {
+        const sizeSummary = this.storage.getDatabaseSizeSummary(0);
+        if (this.lastHealth) {
+          this.lastHealth = {
+            ...this.lastHealth,
+            totalSizeBytes: sizeSummary.totalBytes,
+            sqliteSizeBytes: sizeSummary.sqliteBytes,
+            duckdbSizeBytes: sizeSummary.duckdbBytes,
+            parquetSizeBytes: sizeSummary.parquetBytes,
+            parquetFilesCount: sizeSummary.parquetFilesCount,
+          };
         }
-      })
-      .catch(() => {
-        // Offline startup remains fully operational with seeded SQLite catalog
-      });
+      } catch {
+        // Non-fatal
+      }
+      void this.feedManager
+        ?.refreshInstruments()
+        .then((res) => {
+          if (this.lastHealth && res && res.count > 0) {
+            this.lastHealth = { ...this.lastHealth, instrumentCount: res.count };
+          }
+        })
+        .catch(() => {
+          // Offline startup remains fully operational with seeded SQLite catalog
+        });
+    }, process.env.VITEST || process.env.NODE_ENV === 'test' ? 10 : 2500);
+    deferTimer.unref?.();
 
     return this.getStatus();
   }
@@ -3156,6 +3195,42 @@ export class BackendSupervisor {
     return this.storage.compactAndArchiveStorage(options);
   }
 
+  /**
+   * Pulls the rolling 48-hour (2-day) OHLC hot buffer from the configured Cloudflare Worker
+   * and permanently archives every candle into Desktop's Tier 3 DuckDB/Parquet database,
+   * allowing Cloudflare D1 to safely purge bars older than 48h and remain within Free Tier!
+   */
+  public async archiveCloudHotBuffer(params: {
+    workerUrl: string;
+    targets: CloudArchiveSeriesTarget[];
+  }): Promise<CloudArchiveRunSummary> {
+    if (!this.storage?.isStarted()) {
+      return {
+        ok: false,
+        totalFetched: 0,
+        totalArchived: 0,
+        seriesResults: [],
+        errors: ['Local DuckDB storage engine is not started.'],
+      };
+    }
+    const marketStore = this.storage.marketStore;
+    return archiveCloudHotBufferToLocalDb({
+      workerUrl: params.workerUrl,
+      targets: params.targets,
+      sink: {
+        upsertCandlesBatch: (rows) => marketStore.upsertCandlesBatch(rows),
+        getLatestCandleOpenTimeMs: async (instrumentId, timeframe) => {
+          const latest = await marketStore.queryCandles({
+            instrumentId,
+            timeframe,
+            limit: 1,
+          });
+          return latest.length > 0 ? latest[latest.length - 1].openTimeMs : null;
+        },
+      },
+    });
+  }
+
   public async getStorageInventory(limit = 200) {
     if (!this.storage?.isStarted()) return null;
     return this.storage.getStorageInventoryReport(limit);
@@ -3424,6 +3499,16 @@ export class BackendSupervisor {
     return this.authenticatedGet<Record<string, unknown>>(`/api/v1/orderbook?${query.toString()}`);
   }
 
+  public async getOrderBookHistory(params: {
+    instrumentId: string;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    limit?: number;
+  }): Promise<StoredDepthSnapshot[]> {
+    if (!this.storage?.isStarted()) return [];
+    return this.storage.getDepthSnapshots(params);
+  }
+
   public async resyncOrderBook(params: {
     instrumentId?: string;
     symbol: string;
@@ -3458,6 +3543,8 @@ export class BackendSupervisor {
     symbol: string;
     limit?: number;
     seedRecent?: boolean;
+    startTimeMs?: number;
+    endTimeMs?: number;
   }): Promise<Record<string, unknown>> {
     if (!this.port) {
       if (this.feedManager && this.storage?.isStarted()) {
@@ -3468,6 +3555,8 @@ export class BackendSupervisor {
         const res = await this.storage.getTimeSales({
           instrumentId: targetInstId,
           limit: params.limit ?? 100,
+          startTimeMs: params.startTimeMs,
+          endTimeMs: params.endTimeMs,
         });
         const receiveNowMs = Date.now();
         const inferredProvider =
@@ -3530,6 +3619,8 @@ export class BackendSupervisor {
     if (params.instrumentId) {
       query.set('instrumentId', params.instrumentId);
     }
+    if (params.startTimeMs) query.set('startTimeMs', String(params.startTimeMs));
+    if (params.endTimeMs) query.set('endTimeMs', String(params.endTimeMs));
     return this.authenticatedGet<Record<string, unknown>>(`/api/v1/timesales?${query.toString()}`);
   }
 
@@ -3946,7 +4037,8 @@ export class BackendSupervisor {
       if ((requestedMode === 'api' || requestedMode === 'auto') && apiKey) {
         try {
           const systemPrompt = [
-            'You are Insiderview Gemini AI Assistant inside Insiderview Desktop (trading, orderflow, options & journal terminal).',
+            'You are Insiderview Gemini AI Assistant inside Insiderview Desktop (Intraday, Swing & Positional Trading, Orderflow, Options & Journal terminal).',
+            'Key Insiderview Features: ETH/RTH session filter, Compare Symbol Overlay (Rebased/Percent) & Mansfield Relative Strength (RS Line), Top-Right Color Channel Symbol Linking (Unlinked/Blue/Green/Red/Yellow/Purple) for multi-monitor pop-outs, Key Structural Levels (PDH/PDL/PWH/PWL/PMH/PML/CPR/Virgin CPR/Camarilla/ORB), Smart Money Concepts (BOS/CHoCH/FVG/Order Blocks/EQH/EQL), Multi-Timeframe (MTF) Indicators, On-Chart R:R Position Sizer with 1-Click SL/TP Order Execution, Dynamic Sloped Trendline + Indicator (RSI/EMA/Supertrend/VWAP/MACD) + Telegram/Desktop Alerts, Footprint/Volume Profile/Delta Profile/VWAP panels, Bar Replay, Hotkey Manager, System Live FPS & 1-Click Sanitized Diagnostic Export.',
             `Active Chart: Symbol=${String(chartCtx.symbol ?? 'BTCUSDT')}, Timeframe=${String(chartCtx.timeframe ?? '15m')}, ChartType=${String(chartCtx.chartType ?? 'candlestick')}, Candles=${String(chartCtx.candleCount ?? 0)}.`,
             'Answer concisely in the user language (Hinglish/English). If asked for indicator/strategy code, wrap clean Python in ```python ... ```.',
           ].join(' ');
@@ -4351,6 +4443,117 @@ export class BackendSupervisor {
     return { ok: false, error: 'Unable to reach local security backend.' };
   }
 
+  private async authenticateOrProvisionCloudEmailAccount(params: {
+    mode: 'login' | 'register';
+    email: string;
+    password: string;
+    displayName?: string;
+    serverUrl?: string;
+    allowAutoProvisionOnMissing?: boolean;
+    timeoutMs?: number;
+  }): Promise<{ cloudToken: string; cloudUser: { id: string; email: string; displayName: string } } | null> {
+    if (!params.serverUrl || !params.serverUrl.trim()) return null;
+    const parsedUrl = this.resolveSafeCloudAuthOrigin(params.serverUrl);
+    if (!parsedUrl) return null;
+
+    const cleanEmail = String(params.email || '').trim().toLowerCase();
+    const cleanPassword = String(params.password || '');
+    const cleanName = String(params.displayName || '').trim() || cleanEmail.split('@')[0] || 'Trader';
+    if (!cleanEmail || !cleanPassword) return null;
+
+    const postJson = async (
+      pathSuffix: string,
+      payload: Record<string, unknown>,
+      timeoutMs: number,
+    ): Promise<{
+      status: number;
+      ok: boolean;
+      token?: string;
+      user?: { id: string; email: string; displayName: string };
+    } | null> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(`${parsedUrl.origin}${pathSuffix}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        const body = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          token?: string;
+          user?: { id?: string; email?: string; displayName?: string };
+        } | null;
+        return {
+          status: res.status,
+          ok: Boolean(res.ok && body?.ok),
+          token: typeof body?.token === 'string' ? body.token : undefined,
+          user:
+            body?.user?.email && body?.user?.id
+              ? {
+                  id: String(body.user.id),
+                  email: String(body.user.email).trim().toLowerCase(),
+                  displayName: String(body.user.displayName || cleanName),
+                }
+              : undefined,
+        };
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const budgetMs = Math.max(1_000, Math.min(params.timeoutMs ?? 3_500, 8_000));
+
+    if (params.mode === 'register') {
+      const reg = await postJson(
+        '/api/auth/register',
+        { email: cleanEmail, password: cleanPassword, displayName: cleanName },
+        budgetMs,
+      );
+      if (reg?.ok && reg.token && reg.user) {
+        return { cloudToken: reg.token, cloudUser: reg.user };
+      }
+      // If account already exists on Cloudflare with same password, sign in seamlessly
+      if (reg?.status === 409) {
+        const login = await postJson(
+          '/api/auth/login',
+          { email: cleanEmail, password: cleanPassword },
+          budgetMs,
+        );
+        if (login?.ok && login.token && login.user) {
+          return { cloudToken: login.token, cloudUser: login.user };
+        }
+      }
+      return null;
+    }
+
+    // mode === 'login'
+    const login = await postJson(
+      '/api/auth/login',
+      { email: cleanEmail, password: cleanPassword },
+      budgetMs,
+    );
+    if (login?.ok && login.token && login.user) {
+      return { cloudToken: login.token, cloudUser: login.user };
+    }
+    // If local SQLite already verified credentials and Cloudflare doesn't have this account yet,
+    // seamlessly provision the cloud account so Desktop + Web + Mobile stay unified.
+    if (params.allowAutoProvisionOnMissing && login?.status === 401) {
+      const reg = await postJson(
+        '/api/auth/register',
+        { email: cleanEmail, password: cleanPassword, displayName: cleanName },
+        budgetMs,
+      );
+      if (reg?.ok && reg.token && reg.user) {
+        return { cloudToken: reg.token, cloudUser: reg.user };
+      }
+    }
+    return null;
+  }
+
   public async registerUserAccount(params: {
     fullName: string;
     email: string;
@@ -4358,7 +4561,41 @@ export class BackendSupervisor {
     confirmPassword: string;
     acceptTerms: boolean;
     rememberMe?: boolean;
+    serverUrl?: string;
   }): Promise<Record<string, unknown>> {
+    if (!this.port && this.storage?.isStarted()) {
+      const result = await this.storage.appStore.registerUserAsync(params);
+      if (result.authenticated && typeof result.userSessionToken === 'string') {
+        const rawToken = result.userSessionToken;
+        this.activeUserSessionToken = rawToken;
+        this.activeLocalUserId = String((result.user as { id?: string } | undefined)?.id || '');
+        if (params.rememberMe !== false) {
+          this.persistRememberedToken(rawToken);
+        } else {
+          this.clearRememberedToken();
+        }
+        this.scheduleDeferredBackgroundSync();
+        const stripped = this.stripTokenFromAuthPayload(result);
+        const cloud = await this.authenticateOrProvisionCloudEmailAccount({
+          mode: 'register',
+          email: params.email,
+          password: params.password,
+          displayName: params.fullName,
+          serverUrl: params.serverUrl,
+          timeoutMs: 3_500,
+        });
+        if (cloud) {
+          return {
+            ...stripped,
+            cloudSyncActive: true,
+            cloudToken: cloud.cloudToken,
+            cloudUser: cloud.cloudUser,
+          };
+        }
+        return stripped;
+      }
+      return result;
+    }
     return this.submitAuthRequest('/api/v1/auth/register', params, params.rememberMe);
   }
 
@@ -4366,28 +4603,513 @@ export class BackendSupervisor {
     email: string;
     password: string;
     rememberMe?: boolean;
+    serverUrl?: string;
   }): Promise<Record<string, unknown>> {
+    if (!this.port && this.storage?.isStarted()) {
+      const result = await this.storage.appStore.loginUserAsync(params);
+      if (result.authenticated && typeof result.userSessionToken === 'string') {
+        const rawToken = result.userSessionToken;
+        this.activeUserSessionToken = rawToken;
+        this.activeLocalUserId = String((result.user as { id?: string } | undefined)?.id || '');
+        if (params.rememberMe !== false) {
+          this.persistRememberedToken(rawToken);
+        } else {
+          this.clearRememberedToken();
+        }
+        this.scheduleDeferredBackgroundSync();
+        const stripped = this.stripTokenFromAuthPayload(result);
+        const localUser = result.user as { fullName?: string; email?: string } | undefined;
+        const cloud = await this.authenticateOrProvisionCloudEmailAccount({
+          mode: 'login',
+          email: localUser?.email || params.email,
+          password: params.password,
+          displayName: localUser?.fullName,
+          serverUrl: params.serverUrl,
+          allowAutoProvisionOnMissing: true,
+          timeoutMs: 3_000,
+        });
+        if (cloud) {
+          return {
+            ...stripped,
+            cloudSyncActive: true,
+            cloudToken: cloud.cloudToken,
+            cloudUser: cloud.cloudUser,
+          };
+        }
+        return stripped;
+      }
+
+      // Local SQLite rejected credentials (e.g. brand-new PC or password was reset on Web/Mobile).
+      // Fall back to Cloudflare Cloud Auth and sync verified credentials into local SQLite cleanly!
+      if (params.serverUrl && String(params.password || '').length >= 8) {
+        const cloud = await this.authenticateOrProvisionCloudEmailAccount({
+          mode: 'login',
+          email: params.email,
+          password: params.password,
+          serverUrl: params.serverUrl,
+          allowAutoProvisionOnMissing: false,
+          timeoutMs: 5_000,
+        });
+        if (cloud) {
+          const syncedLocal = await this.storage.appStore.resetPasswordForVerifiedEmailAsync({
+            email: cloud.cloudUser.email,
+            newPassword: params.password,
+            fullName: cloud.cloudUser.displayName,
+            rememberMe: params.rememberMe !== false,
+          });
+          if (syncedLocal.authenticated && typeof syncedLocal.userSessionToken === 'string') {
+            const rawToken = syncedLocal.userSessionToken;
+            this.activeUserSessionToken = rawToken;
+            this.activeLocalUserId = String((syncedLocal.user as { id?: string } | undefined)?.id || '');
+            if (params.rememberMe !== false) {
+              this.persistRememberedToken(rawToken);
+            } else {
+              this.clearRememberedToken();
+            }
+            this.scheduleDeferredBackgroundSync();
+            return {
+              ...this.stripTokenFromAuthPayload(syncedLocal),
+              cloudSyncActive: true,
+              cloudToken: cloud.cloudToken,
+              cloudUser: cloud.cloudUser,
+            };
+          }
+        }
+      }
+
+      return result;
+    }
     return this.submitAuthRequest('/api/v1/auth/login', params, params.rememberMe);
+  }
+
+  /**
+   * Verifies a Cloudflare Cloud Auth JWT directly against the Worker's `/api/auth/me`
+   * from Electron Main Process (never trusting unverified renderer claims), then creates/links
+   * the matching local SQLite user session for per-user workspace isolation & offline continuity.
+   */
+  public async loginWithCloudToken(params: {
+    cloudToken: string;
+    serverUrl?: string;
+    provider?: 'GOOGLE' | 'EMAIL_OTP' | 'CLOUD_SYNC';
+    rememberMe?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const cleanToken = String(params?.cloudToken || '').trim();
+    if (!cleanToken || cleanToken.length < 20) {
+      return { ok: false, authenticated: false, error: 'Invalid cloud authentication token.' };
+    }
+
+    const rawServerUrl = String(
+      params?.serverUrl || 'https://insiderview-cloud-sync.insiderview-app.workers.dev',
+    )
+      .trim()
+      .replace(/\/+$/, '');
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawServerUrl);
+    } catch {
+      return { ok: false, authenticated: false, error: 'Invalid Cloud Auth server URL.' };
+    }
+    const isLocalLoopback =
+      parsedUrl.protocol === 'http:' &&
+      (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost');
+    if (parsedUrl.protocol !== 'https:' && !isLocalLoopback) {
+      return { ok: false, authenticated: false, error: 'Cloud Auth server must use HTTPS.' };
+    }
+
+    let verifiedUser: { id: string; email: string; displayName: string } | null = null;
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10_000);
+      try {
+        const res = await fetch(`${parsedUrl.origin}/api/auth/me`, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${cleanToken}`,
+          },
+          signal: controller.signal,
+        });
+        const body = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          user?: { id?: string; email?: string; displayName?: string };
+          error?: string;
+        } | null;
+        if (!res.ok || !body?.ok || !body.user?.email) {
+          return {
+            ok: false,
+            authenticated: false,
+            error: body?.error || 'Could not verify Cloudflare authentication token.',
+          };
+        }
+        verifiedUser = {
+          id: String(body.user.id || ''),
+          email: String(body.user.email).trim().toLowerCase(),
+          displayName: String(body.user.displayName || body.user.email.split('@')[0] || 'Trader'),
+        };
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        authenticated: false,
+        error:
+          err instanceof Error
+            ? `Cloud verification failed: ${err.message}`
+            : 'Unable to reach Cloudflare Auth Worker to verify session.',
+      };
+    }
+
+    if (!this.storage?.isStarted()) {
+      return { ok: false, authenticated: false, error: 'Local storage engine is not initialized yet.' };
+    }
+
+    const provider =
+      params?.provider === 'GOOGLE' || params?.provider === 'EMAIL_OTP'
+        ? params.provider
+        : 'CLOUD_SYNC';
+    const rememberMe = params?.rememberMe !== false;
+
+    const result = this.storage.appStore.upsertCloudVerifiedUserSession({
+      email: verifiedUser.email,
+      fullName: verifiedUser.displayName,
+      provider,
+      rememberMe,
+    });
+    if (result.authenticated && typeof result.userSessionToken === 'string') {
+      const rawToken = result.userSessionToken;
+      this.activeUserSessionToken = rawToken;
+      this.activeLocalUserId = String((result.user as { id?: string } | undefined)?.id || '');
+      if (rememberMe) {
+        this.persistRememberedToken(rawToken);
+      } else {
+        this.clearRememberedToken();
+      }
+      this.scheduleDeferredBackgroundSync();
+      return this.stripTokenFromAuthPayload(result);
+    }
+    return result;
+  }
+
+  private resolveSafeCloudAuthOrigin(rawServerUrl?: string): URL | null {
+    const clean = String(
+      rawServerUrl || 'https://insiderview-cloud-sync.insiderview-app.workers.dev',
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    try {
+      const parsed = new URL(clean);
+      const isLocalLoopback =
+        parsed.protocol === 'http:' &&
+        (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+      if (parsed.protocol !== 'https:' && !isLocalLoopback) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Single-hop Zero-Trust Email OTP verification: Electron Main directly calls Cloudflare
+   * `/api/auth/otp/verify` and immediately establishes the local SQLite session (saving an
+   * entire redundant `/api/auth/me` TLS round-trip!).
+   */
+  public async verifyEmailOtpAndLogin(params: {
+    email: string;
+    code: string;
+    serverUrl?: string;
+    rememberMe?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const parsedUrl = this.resolveSafeCloudAuthOrigin(params?.serverUrl);
+    if (!parsedUrl) {
+      return { ok: false, authenticated: false, error: 'Invalid Cloud Auth server URL.' };
+    }
+    const cleanEmail = String(params?.email || '').trim().toLowerCase();
+    const cleanCode = String(params?.code || '').replace(/\D/g, '').slice(0, 6);
+    if (!cleanEmail || cleanCode.length !== 6) {
+      return { ok: false, authenticated: false, error: 'Please enter a valid email and 6-digit code.' };
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12_000);
+    try {
+      const res = await fetch(`${parsedUrl.origin}/api/auth/otp/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, code: cleanCode }),
+        signal: controller.signal,
+      });
+      const body = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        token?: string;
+        user?: { id: string; email: string; displayName: string };
+        error?: string;
+      } | null;
+      if (!res.ok || !body?.ok || !body.token || !body.user?.email) {
+        return {
+          ok: false,
+          authenticated: false,
+          error: body?.error || `Verification failed (HTTP ${res.status}).`,
+        };
+      }
+      if (!this.storage?.isStarted()) {
+        return { ok: false, authenticated: false, error: 'Local storage engine is not initialized yet.' };
+      }
+      const rememberMe = params?.rememberMe !== false;
+      const result = this.storage.appStore.upsertCloudVerifiedUserSession({
+        email: body.user.email,
+        fullName: body.user.displayName || body.user.email.split('@')[0] || 'Trader',
+        provider: 'EMAIL_OTP',
+        rememberMe,
+      });
+      if (result.authenticated && typeof result.userSessionToken === 'string') {
+        const rawToken = result.userSessionToken;
+        this.activeUserSessionToken = rawToken;
+        this.activeLocalUserId = String((result.user as { id?: string } | undefined)?.id || '');
+        if (rememberMe) {
+          this.persistRememberedToken(rawToken);
+        } else {
+          this.clearRememberedToken();
+        }
+        this.scheduleDeferredBackgroundSync();
+        return {
+          ...this.stripTokenFromAuthPayload(result),
+          cloudToken: body.token,
+          cloudUser: body.user,
+        };
+      }
+      return result;
+    } catch (err) {
+      return {
+        ok: false,
+        authenticated: false,
+        error: err instanceof Error ? err.message : 'Unable to reach Cloudflare Auth Worker.',
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /**
+   * Single-hop Zero-Trust Google OAuth poll: Electron Main polls Cloudflare `/api/auth/google/poll`
+   * directly and unlocks local SQLite session immediately upon completion with ZERO extra round-trip.
+   */
+  public async pollGoogleOAuthAndLogin(params: {
+    state: string;
+    serverUrl?: string;
+    rememberMe?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const parsedUrl = this.resolveSafeCloudAuthOrigin(params?.serverUrl);
+    if (!parsedUrl) {
+      return { ok: false, status: 'error', error: 'Invalid Cloud Auth server URL.' };
+    }
+    const cleanState = String(params?.state || '').trim();
+    if (cleanState.length < 16) {
+      return { ok: false, status: 'error', error: 'Invalid OAuth state.' };
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const res = await fetch(
+        `${parsedUrl.origin}/api/auth/google/poll?state=${encodeURIComponent(cleanState)}`,
+        { method: 'GET', headers: { Accept: 'application/json' }, signal: controller.signal },
+      );
+      const body = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        status?: string;
+        token?: string;
+        user?: { id: string; email: string; displayName: string };
+        error?: string;
+      } | null;
+
+      if (body?.status === 'pending') {
+        return { ok: true, status: 'pending' };
+      }
+      if (body?.status !== 'completed' || !body.token || !body.user?.email) {
+        return {
+          ok: false,
+          status: body?.status === 'expired' ? 'expired' : 'error',
+          error: body?.error || 'Google Sign-In did not complete.',
+        };
+      }
+      if (!this.storage?.isStarted()) {
+        return { ok: false, status: 'error', error: 'Local storage engine is not initialized yet.' };
+      }
+      const rememberMe = params?.rememberMe !== false;
+      const result = this.storage.appStore.upsertCloudVerifiedUserSession({
+        email: body.user.email,
+        fullName: body.user.displayName || body.user.email.split('@')[0] || 'Trader',
+        provider: 'GOOGLE',
+        rememberMe,
+      });
+      if (result.authenticated && typeof result.userSessionToken === 'string') {
+        const rawToken = result.userSessionToken;
+        this.activeUserSessionToken = rawToken;
+        this.activeLocalUserId = String((result.user as { id?: string } | undefined)?.id || '');
+        if (rememberMe) {
+          this.persistRememberedToken(rawToken);
+        } else {
+          this.clearRememberedToken();
+        }
+        this.scheduleDeferredBackgroundSync();
+        return {
+          ok: true,
+          status: 'completed',
+          cloudToken: body.token,
+          cloudUser: body.user,
+          session: this.stripTokenFromAuthPayload(result),
+        };
+      }
+      return { ok: false, status: 'error', error: 'Could not establish local session.' };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 'error',
+        error: err instanceof Error ? err.message : 'Unable to reach Cloudflare Auth Worker.',
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /**
+   * Single-hop Zero-Trust Password Reset via 6-Digit Email OTP:
+   * 1. Electron Main calls Cloudflare `POST /api/auth/password/reset` (verifies OTP + updates D1 PBKDF2 password).
+   * 2. Immediately updates local SQLite scrypt password, revokes old sessions, and signs user in cleanly!
+   */
+  public async resetPasswordWithEmailOtp(params: {
+    email: string;
+    code: string;
+    newPassword: string;
+    serverUrl?: string;
+    rememberMe?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const parsedUrl = this.resolveSafeCloudAuthOrigin(params?.serverUrl);
+    if (!parsedUrl) {
+      return { ok: false, authenticated: false, error: 'Invalid Cloud Auth server URL.' };
+    }
+    const cleanEmail = String(params?.email || '').trim().toLowerCase();
+    const cleanCode = String(params?.code || '').replace(/\D/g, '').slice(0, 6);
+    const newPassword = String(params?.newPassword || '');
+    if (!cleanEmail || cleanCode.length !== 6) {
+      return { ok: false, authenticated: false, error: 'Please enter a valid email and 6-digit reset code.' };
+    }
+    if (
+      newPassword.length < 8 ||
+      newPassword.length > 128 ||
+      !/[A-Z]/.test(newPassword) ||
+      !/[a-z]/.test(newPassword) ||
+      !/[0-9]/.test(newPassword) ||
+      !/[^A-Za-z0-9]/.test(newPassword)
+    ) {
+      return {
+        ok: false,
+        authenticated: false,
+        error: 'New password must be 8+ characters with uppercase, lowercase, number, and symbol.',
+      };
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12_000);
+    try {
+      const res = await fetch(`${parsedUrl.origin}/api/auth/password/reset`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, code: cleanCode, newPassword }),
+        signal: controller.signal,
+      });
+      const body = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        token?: string;
+        user?: { id: string; email: string; displayName: string };
+        error?: string;
+      } | null;
+      if (!res.ok || !body?.ok || !body.token || !body.user?.email) {
+        return {
+          ok: false,
+          authenticated: false,
+          error: body?.error || `Password reset failed (HTTP ${res.status}).`,
+        };
+      }
+      if (!this.storage?.isStarted()) {
+        return { ok: false, authenticated: false, error: 'Local storage engine is not initialized yet.' };
+      }
+      const rememberMe = params?.rememberMe !== false;
+      const result = await this.storage.appStore.resetPasswordForVerifiedEmailAsync({
+        email: body.user.email,
+        newPassword,
+        fullName: body.user.displayName,
+        rememberMe,
+      });
+      if (result.authenticated && typeof result.userSessionToken === 'string') {
+        const rawToken = result.userSessionToken;
+        this.activeUserSessionToken = rawToken;
+        this.activeLocalUserId = String((result.user as { id?: string } | undefined)?.id || '');
+        if (rememberMe) {
+          this.persistRememberedToken(rawToken);
+        } else {
+          this.clearRememberedToken();
+        }
+        this.scheduleDeferredBackgroundSync();
+        return {
+          ...this.stripTokenFromAuthPayload(result),
+          cloudToken: body.token,
+          cloudUser: body.user,
+        };
+      }
+      return result;
+    } catch (err) {
+      return {
+        ok: false,
+        authenticated: false,
+        error: err instanceof Error ? err.message : 'Unable to reach Cloudflare Auth Worker.',
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   public async getCurrentUserSession(): Promise<Record<string, unknown>> {
     if (!this.port) {
-      const workspace = this.storage?.isStarted()
-        ? this.storage.appStore.getAllWorkspaceKeys()
-        : {};
+      if (!this.storage?.isStarted()) {
+        return {
+          authenticated: false,
+          cloudSyncActive: false,
+          authProvider: 'LOCAL_SQLITE',
+          hasRegisteredUsers: false,
+        };
+      }
+      const hasRegisteredUsers = this.storage.appStore.hasAnyRegisteredUsers();
+      const token = this.activeUserSessionToken ?? this.readRememberedToken();
+      if (!token) {
+        this.activeLocalUserId = null;
+        return {
+          authenticated: false,
+          cloudSyncActive: false,
+          authProvider: 'LOCAL_SQLITE',
+          hasRegisteredUsers,
+        };
+      }
+      const verified = this.storage.appStore.validateUserSession(token);
+      if (!verified) {
+        this.activeUserSessionToken = null;
+        this.activeLocalUserId = null;
+        this.clearRememberedToken();
+        return {
+          authenticated: false,
+          cloudSyncActive: false,
+          authProvider: 'LOCAL_SQLITE',
+          hasRegisteredUsers,
+        };
+      }
+      this.activeUserSessionToken = token;
+      this.activeLocalUserId = verified.userId;
+      this.scheduleDeferredBackgroundSync();
       return {
-        ok: true,
-        authenticated: true,
-        cloudSyncActive: false,
-        authProvider: 'LOCAL_STANDALONE',
-        user: {
-          id: 'local',
-          fullName: 'Local Workspace',
-          email: 'local@insiderview.desktop',
-          displayName: 'Local Workspace',
-          role: 'USER',
-        },
-        workspace,
+        ...verified.payload,
+        hasRegisteredUsers,
       };
     }
     const token = this.activeUserSessionToken ?? this.readRememberedToken();
@@ -4423,8 +5145,16 @@ export class BackendSupervisor {
   public async logoutUserAccount(): Promise<Record<string, unknown>> {
     const token = this.activeUserSessionToken ?? this.readRememberedToken();
     this.activeUserSessionToken = null;
+    this.activeLocalUserId = null;
     this.clearRememberedToken();
-    if (!this.port || !token) {
+    if (!this.port) {
+      const revoked =
+        Boolean(token) && this.storage?.isStarted()
+          ? this.storage.appStore.revokeUserSession(token!)
+          : false;
+      return { status: 'LOGGED_OUT', revoked };
+    }
+    if (!token) {
       return { status: 'LOGGED_OUT', revoked: false };
     }
     const url = `http://127.0.0.1:${this.port}/api/v1/auth/logout`;
@@ -4444,6 +5174,12 @@ export class BackendSupervisor {
 
   public async importLegacyWorkspaceForUser(importValues: boolean): Promise<Record<string, unknown>> {
     if (!this.port) {
+      if (this.storage?.isStarted() && this.activeLocalUserId) {
+        return this.storage.appStore.importLegacyWorkspaceKeysForUser(
+          this.activeLocalUserId,
+          importValues,
+        );
+      }
       return { ok: true, imported: false, importedKeys: [] };
     }
     if (!this.activeUserSessionToken) {
@@ -4455,7 +5191,10 @@ export class BackendSupervisor {
   public async getUserWorkspace(): Promise<Record<string, unknown>> {
     if (!this.port) {
       if (this.storage?.isStarted()) {
-        return { workspace: this.storage.appStore.getAllWorkspaceKeys(), settings: {} };
+        const workspace = this.activeLocalUserId
+          ? this.storage.appStore.getWorkspaceKeysForUser(this.activeLocalUserId)
+          : this.storage.appStore.getAllWorkspaceKeys();
+        return { userId: this.activeLocalUserId, workspace, settings: workspace };
       }
       return { workspace: {}, settings: {} };
     }
@@ -4473,6 +5212,14 @@ export class BackendSupervisor {
   }): Promise<Record<string, unknown>> {
     if (!this.port) {
       if (this.storage?.isStarted()) {
+        if (this.activeLocalUserId) {
+          return this.storage.appStore.saveWorkspaceKeyForUser(
+            this.activeLocalUserId,
+            params.key,
+            params.value,
+            params.category,
+          );
+        }
         return this.storage.appStore.saveWorkspaceKey(params.key, params.value, params.category);
       }
       return { ok: true, key: params.key };
@@ -4640,6 +5387,10 @@ export class BackendSupervisor {
   private async performStop(): Promise<void> {
     this.isShuttingDown = true;
     this.stopMainHealthMonitor();
+    if (this.forexSyncDeferTimer) {
+      clearTimeout(this.forexSyncDeferTimer);
+      this.forexSyncDeferTimer = null;
+    }
     this.forexBootstrapSync?.stop();
     this.exnessSyncState = 'IDLE';
     this.exnessSyncPromise = null;

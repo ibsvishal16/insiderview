@@ -7,6 +7,7 @@ import {
   getTpoBracketColor,
   TPO_LETTERS,
   type MarketProfileResult,
+  type MarketProfileSession,
 } from '../../chart-engine/market-profile';
 import type {
   AppThemeId,
@@ -18,6 +19,163 @@ import { useAppStore } from '../../store/useAppStore';
 
 export interface MarketProfileCanvasHandle {
   requestDraw: () => void;
+}
+
+export interface MarketProfileSessionLayout {
+  session: MarketProfileSession;
+  sessionIndex: number;
+  isLatestSession: boolean;
+  sessionStartX: number;
+  slotEndX: number;
+  slotWidth: number;
+  availableWidth: number;
+  lineEndX: number;
+}
+
+/**
+ * Compute non-overlapping horizontal slot boundaries for Market Profile (TPO) sessions.
+ * Ensures adjacent daily profiles never bleed into the next day even on zoomed-out
+ * higher timeframes (e.g. 4h / 1D where 1 day spans ~20-35px), while preserving full
+ * institutional bell-curve width on intraday timeframes.
+ */
+export function computeMarketProfileSessionLayouts(params: {
+  sessions: readonly MarketProfileSession[];
+  sessionMode: MarketProfileSettings['sessionMode'];
+  widthPercent: number;
+  plotWidth: number;
+  barSpacing: number;
+  timeToCoordinate: (timeSec: number) => number | null;
+}): MarketProfileSessionLayout[] {
+  const { sessions, sessionMode, plotWidth, timeToCoordinate } = params;
+  if (sessions.length === 0 || !Number.isFinite(plotWidth) || plotWidth <= 0) {
+    return [];
+  }
+
+  const pct = Math.max(15, Math.min(95, Number.isFinite(params.widthPercent) ? params.widthPercent : 70)) / 100;
+  const safeBarSpacing = Number.isFinite(params.barSpacing) && params.barSpacing > 0 ? params.barSpacing : 8;
+  const halfBar = Math.max(1, safeBarSpacing * 0.5);
+
+  if (sessionMode !== 'daily') {
+    const out: MarketProfileSessionLayout[] = [];
+    for (let sIdx = 0; sIdx < sessions.length; sIdx++) {
+      const session = sessions[sIdx];
+      if (session.rows.length === 0) continue;
+      const sessionStartX = 8;
+      const slotEndX = Math.max(sessionStartX + 40, plotWidth - 8);
+      const slotWidth = slotEndX - sessionStartX;
+      const availableWidth = Math.max(28, Math.min(plotWidth * 0.45, slotWidth * pct));
+      const lineEndX = Math.min(plotWidth - 6, sessionStartX + availableWidth + 16);
+      out.push({
+        session,
+        sessionIndex: sIdx,
+        isLatestSession: sIdx === sessions.length - 1,
+        sessionStartX,
+        slotEndX,
+        slotWidth,
+        availableWidth,
+        lineEndX,
+      });
+    }
+    return out;
+  }
+
+  interface RawResolvedSession {
+    session: MarketProfileSession;
+    sessionIndex: number;
+    rawStartX: number;
+    rawEndX: number;
+  }
+
+  const resolved: RawResolvedSession[] = [];
+  for (let sIdx = 0; sIdx < sessions.length; sIdx++) {
+    const session = sessions[sIdx];
+    if (session.rows.length === 0) continue;
+
+    const t0 = Math.floor(session.startTimeMs / 1000);
+    const t1 = Math.floor(session.endTimeMs / 1000);
+    const x0 = timeToCoordinate(t0);
+    const x1 = timeToCoordinate(t1);
+
+    const validX0 = x0 !== null && Number.isFinite(x0) ? x0 : null;
+    const validX1 = x1 !== null && Number.isFinite(x1) ? x1 : null;
+    if (validX0 === null && validX1 === null) continue;
+
+    const fallbackSpan = Math.max(
+      18,
+      Math.min(200, safeBarSpacing * Math.max(4, session.brackets.length)),
+    );
+
+    const rawStartX = validX0 !== null ? validX0 - halfBar : validX1! + halfBar - fallbackSpan;
+    const rawEndX = validX1 !== null ? validX1 + halfBar : validX0! - halfBar + fallbackSpan;
+
+    resolved.push({
+      session,
+      sessionIndex: sIdx,
+      rawStartX: Math.min(rawStartX, rawEndX),
+      rawEndX: Math.max(rawStartX, rawEndX),
+    });
+  }
+
+  if (resolved.length === 0) return [];
+
+  // Estimate natural 1-day pixel pitch from adjacent resolved sessions
+  const daySteps: number[] = [];
+  for (let i = 0; i < resolved.length - 1; i++) {
+    const step = resolved[i + 1].rawStartX - resolved[i].rawStartX;
+    if (Number.isFinite(step) && step > 4) {
+      daySteps.push(step);
+    }
+  }
+  daySteps.sort((a, b) => a - b);
+  const medianDayStep = daySteps.length > 0 ? daySteps[daySteps.length >> 1] : null;
+
+  const layouts: MarketProfileSessionLayout[] = [];
+  for (let i = 0; i < resolved.length; i++) {
+    const cur = resolved[i];
+    const next = i + 1 < resolved.length ? resolved[i + 1] : null;
+    const isLatestSession = cur.sessionIndex === sessions.length - 1;
+
+    let slotEndX: number;
+    let slotWidth: number;
+
+    if (next && next.rawStartX > cur.rawStartX + 4) {
+      // Strictly bound historical session to end before the next day starts (zero horizontal bleed)
+      slotEndX = next.rawStartX - 2;
+      slotWidth = Math.max(6, slotEndX - cur.rawStartX);
+    } else {
+      const rawSpan = Math.max(safeBarSpacing, cur.rawEndX - cur.rawStartX);
+      const naturalDaySpan = Math.max(rawSpan, medianDayStep ?? safeBarSpacing * 6);
+      const clampedLatestWidth = Math.max(16, Math.min(plotWidth * 0.45, naturalDaySpan));
+      slotEndX = cur.rawStartX + clampedLatestWidth;
+      slotWidth = clampedLatestWidth;
+    }
+
+    const availableWidth = isLatestSession
+      ? Math.max(12, Math.min(slotWidth * pct, Math.max(12, slotWidth - 2)))
+      : Math.max(6, Math.min(slotWidth * pct, Math.max(6, slotWidth - 4)));
+
+    const lineEndX = isLatestSession
+      ? Math.min(plotWidth - 6, cur.rawStartX + availableWidth + Math.min(20, Math.max(8, slotWidth * 0.25)))
+      : Math.min(slotEndX, cur.rawStartX + availableWidth + Math.min(8, Math.max(2, slotWidth * 0.12)));
+
+    // Viewport culling: skip sessions fully off-screen
+    if (Math.max(slotEndX, lineEndX) < -80 || cur.rawStartX > plotWidth + 80) {
+      continue;
+    }
+
+    layouts.push({
+      session: cur.session,
+      sessionIndex: cur.sessionIndex,
+      isLatestSession,
+      sessionStartX: cur.rawStartX,
+      slotEndX,
+      slotWidth,
+      availableWidth,
+      lineEndX,
+    });
+  }
+
+  return layouts;
 }
 
 export interface MarketProfileCanvasOverlayProps {
@@ -56,7 +214,6 @@ export const MarketProfileCanvasOverlay = forwardRef<
   ref,
 ) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const animFrameIdRef = useRef<number | null>(null);
   const cachedProfileRef = useRef<MarketProfileResult | null>(null);
   const lastCacheKeyRef = useRef<string>('');
   const openSettingsModal = useAppStore((s) => s.openMarketProfileSettingsModal);
@@ -104,32 +261,50 @@ export const MarketProfileCanvasOverlay = forwardRef<
     const dpr = window.devicePixelRatio || 1;
     const width = plotBounds.width;
     const height = plotBounds.height;
+    if (width <= 0 || height <= 0) return;
 
-    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
+    const targetW = Math.round(width * dpr);
+    const targetH = Math.round(height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, width, height);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    if (!active || !settings.enabled || !profileResult || profileResult.sessions.length === 0) {
+    if (!active || !settings.enabled || settings.hidden || !profileResult || profileResult.sessions.length === 0) {
       return;
     }
 
     const controller = controllerRef.current;
     if (!controller) return;
 
-    const priceToY = (price: number): number => {
+    const priceToY = (price: number): number | null => {
       const coord = controller.priceToCoordinate(price);
-      return coord !== null && Number.isFinite(coord) ? coord : 0;
+      return coord !== null && Number.isFinite(coord) ? coord : null;
     };
-    const timeToX = (timeMs: number): number => {
+    const timeToX = (timeMs: number): number | null => {
       const coord = controller.timeToCoordinate(Math.floor(timeMs / 1000));
-      return coord !== null && Number.isFinite(coord) ? coord : 0;
+      return coord !== null && Number.isFinite(coord) ? coord : null;
     };
-    const converters = { priceToY, timeToX };
+
+    const barSpacing =
+      typeof controller.getBarSpacing === 'function' ? controller.getBarSpacing() : 8;
+    const layouts = computeMarketProfileSessionLayouts({
+      sessions: profileResult.sessions,
+      sessionMode: settings.sessionMode,
+      widthPercent: settings.widthPercent,
+      plotWidth: width,
+      barSpacing,
+      timeToCoordinate: (timeSec) => controller.timeToCoordinate(timeSec),
+    });
+
+    if (layouts.length === 0) return;
+
     const isLight = appTheme === 'light';
+    const prec = Math.max(0, Math.min(8, instrument?.pricePrecision ?? 2));
+    const fmtPrice = (p: number) => (Number.isFinite(p) ? p.toFixed(prec) : '--');
 
     ctx.save();
     // Clip to plot bounds
@@ -137,47 +312,54 @@ export const MarketProfileCanvasOverlay = forwardRef<
     ctx.rect(0, 0, width, height);
     ctx.clip();
 
-    for (let sIdx = 0; sIdx < profileResult.sessions.length; sIdx++) {
-      const session = profileResult.sessions[sIdx];
+    for (let lIdx = 0; lIdx < layouts.length; lIdx++) {
+      const layout = layouts[lIdx];
+      const { session, isLatestSession, sessionStartX, slotEndX, slotWidth, availableWidth, lineEndX } = layout;
       if (session.rows.length === 0) continue;
 
-      // 1. Session horizontal boundaries
-      let sessionStartX = 0;
-      let sessionEndX = width;
+      // Label visibility thresholds so narrow zoomed-out sessions never pile text onto adjacent days
+      const canShowInlineLabels = isLatestSession || slotWidth >= 115;
+      const canShowIbText = slotWidth >= 95;
+      const canShowPoorBadges = isLatestSession || slotWidth >= 85;
+      const occupiedRightLabelYs: number[] = [];
 
-      if (settings.sessionMode === 'daily') {
-        const t0 = Math.floor(session.startTimeMs / 1000);
-        const t1 = Math.floor(session.endTimeMs / 1000);
-        const x0 = controller.timeToCoordinate(t0);
-        const x1 = controller.timeToCoordinate(t1);
+      const reserveRightLabelY = (y: number, minGap = 13): boolean => {
+        if (!Number.isFinite(y) || y < 10 || y > height - 8) return false;
+        if (occupiedRightLabelYs.some((existing) => Math.abs(existing - y) < minGap)) {
+          return false;
+        }
+        occupiedRightLabelYs.push(y);
+        return true;
+      };
 
-        // If neither coordinate is resolvable on screen, skip
-        if (x0 === null && x1 === null) continue;
+      const drawRightLabel = (
+        text: string,
+        y: number,
+        color: string,
+        font = '600 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+      ) => {
+        ctx.font = font;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        const textW = ctx.measureText(text).width;
+        const labelX = lineEndX + 5;
+        // Stop historical labels from bleeding into the next session slot, and keep latest inside canvas
+        const maxRightX = isLatestSession ? width - 4 : slotEndX - 2;
+        if (labelX + textW > maxRightX) return;
+        if (!reserveRightLabelY(y)) return;
+        ctx.fillStyle = color;
+        ctx.fillText(text, labelX, y);
+      };
 
-        const resolvedStartX = x0 !== null ? x0 : (x1 !== null ? x1 - 200 : null);
-        const resolvedEndX = x1 !== null ? x1 : (x0 !== null ? x0 + 200 : null);
-
-        if (resolvedStartX === null || resolvedEndX === null) continue;
-
-        sessionStartX = Math.min(resolvedStartX, resolvedEndX);
-        sessionEndX = Math.max(resolvedStartX, resolvedEndX);
-
-        // Natural viewport culling: if session is completely off-screen, skip
-        if (sessionEndX < -60 || sessionStartX > width + 60) continue;
-      }
-
-      const availableWidth = Math.max(80, (sessionEndX - sessionStartX) * (settings.widthPercent / 100));
-      const isLatestSession = sIdx === profileResult.sessions.length - 1;
-
-      // 2. Render Value Area Shading
-      if (settings.showValueArea && settings.valueAreaShading) {
-        const vahY = converters.priceToY(session.vahPrice);
-        const valY = converters.priceToY(session.valPrice);
+      // 1. Render Value Area Shading & Boundary Lines
+      const vahY = priceToY(session.vahPrice);
+      const valY = priceToY(session.valPrice);
+      if (settings.showValueArea && settings.valueAreaShading && vahY !== null && valY !== null) {
         const topY = Math.min(vahY, valY);
         const vaHeight = Math.max(4, Math.abs(valY - vahY));
 
-        ctx.fillStyle = isLight ? 'rgba(0, 188, 212, 0.08)' : 'rgba(0, 229, 255, 0.06)';
-        ctx.fillRect(sessionStartX, topY, availableWidth + 40, vaHeight);
+        ctx.fillStyle = isLight ? 'rgba(0, 188, 212, 0.09)' : 'rgba(0, 229, 255, 0.07)';
+        ctx.fillRect(sessionStartX, topY, availableWidth, vaHeight);
 
         // VAH dashed boundary line
         ctx.strokeStyle = settings.vahColor || '#00E5FF';
@@ -185,36 +367,29 @@ export const MarketProfileCanvasOverlay = forwardRef<
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
         ctx.moveTo(sessionStartX, vahY);
-        ctx.lineTo(sessionStartX + availableWidth + 60, vahY);
+        ctx.lineTo(lineEndX, vahY);
         ctx.stroke();
 
         // VAL dashed boundary line
         ctx.strokeStyle = settings.valColor || '#00E5FF';
         ctx.beginPath();
         ctx.moveTo(sessionStartX, valY);
-        ctx.lineTo(sessionStartX + availableWidth + 60, valY);
+        ctx.lineTo(lineEndX, valY);
         ctx.stroke();
         ctx.setLineDash([]);
-
-        // Labels
-        ctx.font = 'bold 9px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-        ctx.fillStyle = settings.vahColor || '#00E5FF';
-        ctx.fillText(`VAH ${session.vahPrice}`, sessionStartX + availableWidth + 8, vahY - 3);
-
-        ctx.fillStyle = settings.valColor || '#00E5FF';
-        ctx.fillText(`VAL ${session.valPrice}`, sessionStartX + availableWidth + 8, valY + 11);
       }
 
-      // 3. Render Dual Profile: Volume Profile Bars alongside TPO
+      // 2. Render Dual Profile: Volume Profile Bars alongside TPO
       if (settings.showVolumeProfile && session.maxRowVolume > 0) {
         const vpMaxWidth = availableWidth * 0.45;
         for (const row of session.rows) {
           if (row.volume <= 0) continue;
-          const y = converters.priceToY(row.price);
-          if (y < -20 || y > height + 20) continue;
+          const y = priceToY(row.price);
+          if (y === null || y < -20 || y > height + 20) continue;
 
+          const yPrev = priceToY(row.price - session.priceStep);
           const barLen = (row.volume / session.maxRowVolume) * vpMaxWidth;
-          const barHeight = Math.max(1, Math.abs(converters.priceToY(row.price - session.priceStep) - y) - 1);
+          const barHeight = Math.max(1, (yPrev !== null ? Math.abs(yPrev - y) : 4) - 1);
 
           ctx.fillStyle = row.inTpoVa
             ? (isLight ? 'rgba(41, 98, 255, 0.35)' : 'rgba(41, 98, 255, 0.45)')
@@ -223,173 +398,223 @@ export const MarketProfileCanvasOverlay = forwardRef<
         }
       }
 
-      // 4. Render TPO Letters or Profile Bars
+      // 3. Render TPO Letters or Profile Bars
       if (settings.showTpoProfile) {
         const maxLetters = Math.max(1, session.maxRowTpoCount);
         const letterSpacing = Math.min(10, Math.max(6, availableWidth / maxLetters));
+        const allowLetters = settings.showLetters && availableWidth >= 28;
 
         for (const row of session.rows) {
-          const y = converters.priceToY(row.price);
-          if (y < -20 || y > height + 20) continue;
+          const y = priceToY(row.price);
+          if (y === null || y < -20 || y > height + 20) continue;
 
           if (settings.mode === 'split') {
-            // Split mode: Plot brackets along time axis
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
             for (const b of row.brackets) {
-              const bx = converters.timeToX(b.startMs);
-              if (bx < -30 || bx > width + 30) continue;
+              const bx = timeToX(b.startMs);
+              if (bx === null || bx < -30 || bx > width + 30) continue;
 
-              const char = b.letter;
               ctx.font = 'bold 9px monospace, sans-serif';
               ctx.fillStyle = getTpoBracketColor(b.index, settings.colorScheme);
-              ctx.fillText(char, bx, y + 3);
+              ctx.fillText(b.letter, bx, y);
             }
           } else {
-            // Merged mode: Classic horizontal bell curve stack
             const chars = row.letters;
-            const barH = Math.max(3, Math.abs(converters.priceToY(row.price - session.priceStep) - y) - 1);
-            if (settings.showLetters && chars.length > 0 && barH >= 6) {
-              const fontSize = Math.min(11, Math.max(8, Math.floor(barH * 0.9)));
-              ctx.font = `bold ${fontSize}px monospace, monospace`;
+            const yPrev = priceToY(row.price - session.priceStep);
+            const barH = Math.max(2, (yPrev !== null ? Math.abs(yPrev - y) : 4) - 1);
+            if (allowLetters && chars.length > 0 && barH >= 7) {
+              const fontSize = Math.min(11, Math.max(8, Math.floor(barH * 0.88)));
+              ctx.font = `bold ${fontSize}px monospace`;
+              ctx.textAlign = 'left';
               ctx.textBaseline = 'middle';
+              const maxCharRight = sessionStartX + availableWidth;
               for (let cIdx = 0; cIdx < chars.length; cIdx++) {
-                const char = chars[cIdx];
                 const charX = sessionStartX + cIdx * letterSpacing;
-                if (charX > width) break;
+                if (charX + 5 > maxCharRight || charX > width) break;
 
+                const char = chars[cIdx];
                 const letterIdx = TPO_LETTERS.indexOf(char);
                 ctx.fillStyle = getTpoBracketColor(letterIdx >= 0 ? letterIdx : cIdx, settings.colorScheme);
                 ctx.fillText(char, charX, y);
               }
             } else {
-              // Compact horizontal bar fallback (super fast 60fps rendering)
-              const barLen = (row.tpoCount / maxLetters) * availableWidth;
-              ctx.fillStyle = row.isTpoPoc ? settings.tpoPocColor : (row.inTpoVa ? '#38BDF8' : '#64748b');
+              // Compact horizontal histogram bar strictly bounded inside availableWidth
+              const barLen = Math.max(2, (row.tpoCount / maxLetters) * availableWidth);
+              ctx.fillStyle = row.isTpoPoc
+                ? (settings.tpoPocColor || '#FF9800')
+                : row.inTpoVa
+                  ? (isLight ? 'rgba(2, 132, 199, 0.72)' : 'rgba(56, 189, 248, 0.74)')
+                  : (isLight ? 'rgba(100, 116, 139, 0.45)' : 'rgba(148, 163, 184, 0.46)');
               ctx.fillRect(sessionStartX, y - barH / 2, barLen, barH);
             }
           }
 
           // Single Print Tail Highlight
           if (settings.showSinglePrints && row.isSinglePrint) {
+            const spOffset = slotWidth >= 60 ? 5 : 2;
             ctx.fillStyle = settings.singlePrintColor || '#00E676';
-            ctx.fillRect(sessionStartX - 6, y - 4, 3, 8);
+            ctx.fillRect(sessionStartX - spOffset, y - 3, 2.5, 6);
           }
         }
       }
 
-      // 5. Initial Balance (IB) Bracket & Extensions
-      if (settings.showInitialBalance && session.ibHigh !== null && session.ibLow !== null) {
-        const ibTopY = converters.priceToY(session.ibHigh);
-        const ibBotY = converters.priceToY(session.ibLow);
-        const ibX = sessionStartX - 10;
+      // 4. Initial Balance (IB) Bracket & Extensions
+      const ibTopY = session.ibHigh !== null ? priceToY(session.ibHigh) : null;
+      const ibBotY = session.ibLow !== null ? priceToY(session.ibLow) : null;
+      const ext15HY = session.ibExtensions ? priceToY(session.ibExtensions.ext1_5High) : null;
+      const ext15LY = session.ibExtensions ? priceToY(session.ibExtensions.ext1_5Low) : null;
+
+      if (settings.showInitialBalance && ibTopY !== null && ibBotY !== null) {
+        const ibX = sessionStartX - (slotWidth >= 70 ? 7 : 3);
+        const tickHalf = slotWidth >= 70 ? 3.5 : 2;
 
         ctx.strokeStyle = settings.ibColor || '#E040FB';
-        ctx.lineWidth = 2.5;
+        ctx.lineWidth = slotWidth >= 60 ? 2.2 : 1.5;
         ctx.setLineDash([]);
         ctx.beginPath();
-        // Bracket line
         ctx.moveTo(ibX, ibTopY);
         ctx.lineTo(ibX, ibBotY);
-        // Top tick
-        ctx.moveTo(ibX - 4, ibTopY);
-        ctx.lineTo(ibX + 4, ibTopY);
-        // Bottom tick
-        ctx.moveTo(ibX - 4, ibBotY);
-        ctx.lineTo(ibX + 4, ibBotY);
+        ctx.moveTo(ibX - tickHalf, ibTopY);
+        ctx.lineTo(ibX + tickHalf, ibTopY);
+        ctx.moveTo(ibX - tickHalf, ibBotY);
+        ctx.lineTo(ibX + tickHalf, ibBotY);
         ctx.stroke();
 
-        ctx.font = 'bold 9px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-        ctx.fillStyle = settings.ibColor || '#E040FB';
-        ctx.fillText('IBH', ibX - 24, ibTopY + 3);
-        ctx.fillText('IBL', ibX - 24, ibBotY + 3);
+        // Only render IBH/IBL text when there is enough room left of the bracket (zero bleed onto prior day)
+        if (canShowIbText && Math.abs(ibBotY - ibTopY) >= 13 && ibX > 28) {
+          ctx.font = 'bold 9px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+          ctx.fillStyle = settings.ibColor || '#E040FB';
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('IBH', ibX - tickHalf - 3, ibTopY);
+          ctx.fillText('IBL', ibX - tickHalf - 3, ibBotY);
+        }
 
-        // IB Extensions
-        if (settings.showIbExtensions && session.ibExtensions) {
+        // IB Extensions lines (clipped cleanly to lineEndX)
+        if (settings.showIbExtensions && session.ibExtensions && ext15HY !== null && ext15LY !== null) {
           ctx.lineWidth = 1;
           ctx.setLineDash([2, 3]);
           ctx.strokeStyle = isLight ? 'rgba(224, 64, 251, 0.65)' : 'rgba(224, 64, 251, 0.45)';
-
-          const ext15HY = converters.priceToY(session.ibExtensions.ext1_5High);
-          const ext15LY = converters.priceToY(session.ibExtensions.ext1_5Low);
-
           ctx.beginPath();
           ctx.moveTo(sessionStartX, ext15HY);
-          ctx.lineTo(sessionStartX + availableWidth + 40, ext15HY);
+          ctx.lineTo(lineEndX, ext15HY);
           ctx.moveTo(sessionStartX, ext15LY);
-          ctx.lineTo(sessionStartX + availableWidth + 40, ext15LY);
+          ctx.lineTo(lineEndX, ext15LY);
           ctx.stroke();
-
-          ctx.fillText(`+1.5x IB (${session.ibExtensions.ext1_5High})`, sessionStartX + availableWidth + 4, ext15HY - 2);
-          ctx.fillText(`-1.5x IB (${session.ibExtensions.ext1_5Low})`, sessionStartX + availableWidth + 4, ext15LY + 9);
           ctx.setLineDash([]);
         }
       }
 
-      // 6. TPO Point of Control (POC) Line
-      if (settings.showTpoPoc && session.tpoPocPrice > 0) {
-        const pocY = converters.priceToY(session.tpoPocPrice);
+      // 5. TPO Point of Control (POC) Line + Priority Badge
+      const pocY = session.tpoPocPrice > 0 ? priceToY(session.tpoPocPrice) : null;
+      if (settings.showTpoPoc && pocY !== null) {
         const pocColor = settings.tpoPocColor || '#FF9800';
         const shouldExtendTpoPoc = settings.extendTpoPoc && isLatestSession;
 
         ctx.strokeStyle = pocColor;
-        ctx.lineWidth = 2;
+        ctx.lineWidth = isLatestSession ? 1.8 : 1.3;
         ctx.setLineDash(shouldExtendTpoPoc ? [6, 4] : []);
         ctx.beginPath();
         ctx.moveTo(sessionStartX, pocY);
-        ctx.lineTo(shouldExtendTpoPoc ? width : sessionStartX + availableWidth + 60, pocY);
+        ctx.lineTo(shouldExtendTpoPoc ? width : lineEndX, pocY);
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Label Badge
-        ctx.fillStyle = pocColor;
-        const pocText = `TPO POC ${session.tpoPocPrice}`;
-        ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-        const tWidth = ctx.measureText(pocText).width;
-        const badgeX = shouldExtendTpoPoc ? width - tWidth - 14 : sessionStartX + availableWidth + 8;
+        if (shouldExtendTpoPoc || canShowInlineLabels) {
+          const pocText = `TPO POC ${fmtPrice(session.tpoPocPrice)}`;
+          ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          const tWidth = ctx.measureText(pocText).width;
+          const badgeX = shouldExtendTpoPoc ? Math.max(8, width - tWidth - 14) : lineEndX + 5;
+          const fitsInside = shouldExtendTpoPoc || badgeX + tWidth + 6 <= (isLatestSession ? width - 4 : slotEndX - 2);
 
-        ctx.fillRect(badgeX - 4, pocY - 8, tWidth + 8, 16);
-        ctx.fillStyle = '#000000';
-        ctx.fillText(pocText, badgeX, pocY + 4);
+          if (fitsInside) {
+            if (!shouldExtendTpoPoc || badgeX <= lineEndX + 90) {
+              reserveRightLabelY(pocY, 16);
+            }
+            ctx.fillStyle = pocColor;
+            ctx.fillRect(badgeX - 4, pocY - 8, tWidth + 8, 16);
+            ctx.fillStyle = '#000000';
+            ctx.fillText(pocText, badgeX, pocY);
+          }
+        }
       }
 
-      // 7. Volume Point of Control (VPOC) Line
-      if (settings.showVolumeProfile && settings.showVPoc && session.vPocPrice > 0) {
-        const vpocY = converters.priceToY(session.vPocPrice);
+      // 6. Value Area Text Labels (priority after POC, collision-guarded)
+      if (settings.showValueArea && settings.valueAreaShading && canShowInlineLabels && vahY !== null && valY !== null) {
+        drawRightLabel(`VAH ${fmtPrice(session.vahPrice)}`, vahY, settings.vahColor || '#00E5FF');
+        drawRightLabel(`VAL ${fmtPrice(session.valPrice)}`, valY, settings.valColor || '#00E5FF');
+      }
+
+      // 7. Volume Point of Control (VPOC) Line & Badge
+      const vpocY =
+        settings.showVolumeProfile && settings.showVPoc && session.vPocPrice > 0
+          ? priceToY(session.vPocPrice)
+          : null;
+      if (vpocY !== null) {
         const vpocColor = settings.vPocColor || '#E91E63';
         const shouldExtendVPoc = settings.extendVPoc && isLatestSession;
 
         ctx.strokeStyle = vpocColor;
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.4;
         ctx.setLineDash(shouldExtendVPoc ? [3, 3] : [6, 4]);
         ctx.beginPath();
         ctx.moveTo(sessionStartX, vpocY);
-        ctx.lineTo(shouldExtendVPoc ? width : sessionStartX + availableWidth + 40, vpocY);
+        ctx.lineTo(shouldExtendVPoc ? width : lineEndX, vpocY);
         ctx.stroke();
         ctx.setLineDash([]);
 
-        ctx.fillStyle = vpocColor;
-        const vpocText = `VPOC ${session.vPocPrice}`;
-        ctx.font = 'bold 9px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-        const vpWidth = ctx.measureText(vpocText).width;
-        const vBadgeX = shouldExtendVPoc ? width - vpWidth - 14 : sessionStartX + availableWidth + 8;
+        if (shouldExtendVPoc || canShowInlineLabels) {
+          const vpocText = `VPOC ${fmtPrice(session.vPocPrice)}`;
+          ctx.font = 'bold 9px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          const vpWidth = ctx.measureText(vpocText).width;
+          const vBadgeX = shouldExtendVPoc ? Math.max(8, width - vpWidth - 14) : lineEndX + 5;
+          const fitsInside = shouldExtendVPoc || vBadgeX + vpWidth + 4 <= (isLatestSession ? width - 4 : slotEndX - 2);
 
-        ctx.fillRect(vBadgeX - 3, vpocY - 7, vpWidth + 6, 14);
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillText(vpocText, vBadgeX, vpocY + 3);
+          if (fitsInside && (shouldExtendVPoc || reserveRightLabelY(vpocY, 15))) {
+            ctx.fillStyle = vpocColor;
+            ctx.fillRect(vBadgeX - 3, vpocY - 7, vpWidth + 6, 14);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillText(vpocText, vBadgeX, vpocY);
+          }
+        }
       }
 
-      // 8. Poor High / Poor Low Badges
-      if (settings.showPoorExtremes) {
+      // 8. IB Extension Labels (lowest right-column priority, strictly collision-guarded)
+      if (
+        settings.showInitialBalance &&
+        settings.showIbExtensions &&
+        session.ibExtensions &&
+        canShowInlineLabels &&
+        ext15HY !== null &&
+        ext15LY !== null
+      ) {
+        const ibLabelColor = settings.ibColor || '#E040FB';
+        drawRightLabel(`+1.5x IB (${fmtPrice(session.ibExtensions.ext1_5High)})`, ext15HY, ibLabelColor);
+        drawRightLabel(`-1.5x IB (${fmtPrice(session.ibExtensions.ext1_5Low)})`, ext15LY, ibLabelColor);
+      }
+
+      // 9. Poor High / Poor Low Badges
+      if (settings.showPoorExtremes && canShowPoorBadges) {
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.font = 'bold 9px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        ctx.fillStyle = settings.poorExtremeColor || '#FF5252';
         if (session.poorHigh) {
-          const phY = converters.priceToY(session.highPrice);
-          ctx.fillStyle = settings.poorExtremeColor || '#FF5252';
-          ctx.font = 'bold 9px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-          ctx.fillText('POOR HIGH', sessionStartX, phY - 6);
+          const phY = priceToY(session.highPrice);
+          if (phY !== null && phY > 14 && phY < height - 6) {
+            ctx.fillText('POOR HIGH', sessionStartX, phY - 5);
+          }
         }
         if (session.poorLow) {
-          const plY = converters.priceToY(session.lowPrice);
-          ctx.fillStyle = settings.poorExtremeColor || '#FF5252';
-          ctx.font = 'bold 9px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-          ctx.fillText('POOR LOW', sessionStartX, plY + 14);
+          const plY = priceToY(session.lowPrice);
+          if (plY !== null && plY > 6 && plY < height - 14) {
+            ctx.fillText('POOR LOW', sessionStartX, plY + 12);
+          }
         }
       }
     }
@@ -403,21 +628,51 @@ export const MarketProfileCanvasOverlay = forwardRef<
     plotBounds.width,
     plotBounds.height,
     appTheme,
+    instrument?.pricePrecision,
   ]);
 
-  useImperativeHandle(ref, () => ({
-    requestDraw: () => {
-      if (animFrameIdRef.current !== null) return;
-      animFrameIdRef.current = requestAnimationFrame(() => {
-        animFrameIdRef.current = null;
-        draw();
-      });
-    },
-  }), [draw]);
+  const drawRef = useRef(draw);
+  drawRef.current = draw;
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      requestDraw: () => {
+        drawRef.current();
+      },
+    }),
+    [],
+  );
 
   useEffect(() => {
     draw();
   }, [draw, svgTick]);
+
+  // Direct viewport subscription so TPO Profile stays 100% locked to candles on pan/zoom/resize
+  useEffect(() => {
+    const controller = controllerRef.current;
+    if (!controller || !active || !settings.enabled) return;
+    if (typeof controller.subscribeVisibleRangeChange !== 'function') return;
+
+    let rafId = 0;
+    const unsub = controller.subscribeVisibleRangeChange(() => {
+      if (rafId !== 0) return;
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0;
+          drawRef.current();
+        });
+      } else {
+        drawRef.current();
+      }
+    });
+    return () => {
+      unsub();
+      if (rafId !== 0 && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [controllerRef, active, settings.enabled]);
 
   if (!active) return null;
 
@@ -601,61 +856,9 @@ export const MarketProfileCanvasOverlay = forwardRef<
           width: '100%',
           height: '100%',
           display: isHidden ? 'none' : 'block',
+          pointerEvents: 'none',
         }}
       />
-
-      {/* Interactive hit zones over active market profile sessions for double-click to open settings */}
-      {!isHidden && profileResult &&
-        profileResult.sessions.map((s, idx) => {
-          const controller = controllerRef.current;
-          let x1 = 0;
-          let x2 = plotBounds.width;
-          if (controller) {
-            const coord0 = controller.timeToCoordinate(Math.floor(s.startTimeMs / 1000));
-            const coord1 = controller.timeToCoordinate(Math.floor(s.endTimeMs / 1000));
-            if (coord0 !== null && coord1 !== null) {
-              x1 = Math.min(coord0, coord1);
-              x2 = Math.max(coord0, coord1);
-            } else if (coord0 !== null) {
-              x1 = coord0;
-              x2 = coord0 + 150;
-            } else if (coord1 !== null) {
-              x1 = Math.max(0, coord1 - 150);
-              x2 = coord1;
-            }
-          }
-          const yTop = controller
-            ? Math.max(0, controller.priceToCoordinate(s.highPrice) ?? 0)
-            : 0;
-          const yBottom = controller
-            ? Math.min(plotBounds.height, controller.priceToCoordinate(s.lowPrice) ?? plotBounds.height)
-            : plotBounds.height;
-          const hitHeight = Math.max(40, yBottom - yTop);
-          const hitWidth = Math.max(80, (x2 - x1) * (settings.widthPercent / 100));
-
-          return (
-            <div
-              key={s.sessionKey || idx}
-              data-testid={`market-profile-hit-zone-${idx}`}
-              title="Double-click to open Market Profile Settings"
-              onDoubleClick={(e) => {
-                e.stopPropagation();
-                if (onOpenSettings) onOpenSettings();
-                else openSettingsModal();
-              }}
-              style={{
-                position: 'absolute',
-                left: `${Math.max(0, x1)}px`,
-                top: `${yTop}px`,
-                width: `${hitWidth}px`,
-                height: `${hitHeight}px`,
-                pointerEvents: 'auto',
-                cursor: 'pointer',
-                backgroundColor: 'transparent',
-              }}
-            />
-          );
-        })}
 
       {/* Floating HUD Pill: ATAS Quick Controls (portaled into unified left indicator stack when available) */}
       {hudPortalContainer ? createPortal(hudPill, hudPortalContainer) : hudPill}

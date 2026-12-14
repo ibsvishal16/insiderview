@@ -18,7 +18,7 @@
 
 import { orderBookFormatCache } from './orderBookFormatCache';
 
-export type FramePacingPolicy = 'native' | '120fps' | '90fps' | '60fps' | 'adaptive';
+export type FramePacingPolicy = 'native' | '120fps' | '90fps' | '60fps' | '30fps' | 'adaptive';
 export type HardwarePerformanceProfile = 'low-resource' | 'balanced' | 'high-performance';
 
 export interface HardwareProfileBudgets {
@@ -210,6 +210,7 @@ class RendererFrameCapController {
    * - '120fps': Caps at 120 FPS (~8.33ms).
    * - '90fps': Caps at 90 FPS (~11.1ms).
    * - '60fps': Caps at 60 FPS (~16.67ms).
+   * - '30fps': Caps low-resource machines at 30 FPS (~33.3ms).
    * - 'adaptive': Selects policy dynamically based on screen refresh and hardware.
    */
   public setPolicy(policy: FramePacingPolicy, customFps?: number): void {
@@ -224,6 +225,8 @@ class RendererFrameCapController {
       this.setEnabled(true, 90);
     } else if (policy === '60fps') {
       this.setEnabled(true, 60);
+    } else if (policy === '30fps') {
+      this.setEnabled(true, 30);
     } else if (policy === 'adaptive') {
       const fps = customFps && customFps > 0 ? customFps : 120;
       this.setEnabled(true, fps);
@@ -505,16 +508,16 @@ class RendererFrameCapController {
         ? window.cancelAnimationFrame.bind(window)
         : null);
 
-    if (!this.enabled || !nativeCaf) {
-      if (nativeCaf) nativeCaf(handle);
-      return;
-    }
-
     this.activeCallbacks.delete(handle);
     for (const [channelId, entry] of this.namedChannelCallbacks.entries()) {
       if (entry.id === handle) {
         this.namedChannelCallbacks.delete(channelId);
       }
+    }
+
+    if (!this.enabled || !nativeCaf) {
+      if (nativeCaf) nativeCaf(handle);
+      return;
     }
   }
 

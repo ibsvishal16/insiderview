@@ -1,12 +1,15 @@
 /**
  * Zero-dependency Web Audio API institutional alert chime for Big Trades & Smart Tape Whale prints.
- * - Distinct harmonic pitch for Aggressive Buy (bright C6/E6) vs Aggressive Sell (deep E4/B3)
+ * - Distinct harmonic pitch for Aggressive Buy (bright A5/D6) vs Aggressive Sell (deep E4/B3)
  * - Double-tone resonant chime for ultra-whale prints
- * - Built-in 1,400ms cooldown prevents audio spam during volatile sweeps
+ * - Per-channel cooldown (`bubbles` vs `timesales`) so one panel never silences the other
+ * - Safe suspended-AudioContext resume handling so chimes never burn cooldown on a suspended context
  */
 
+export type BigTradeAudioChannel = 'bubbles' | 'timesales' | 'default';
+
 let sharedAudioCtx: AudioContext | null = null;
-let lastChimeAtMs = 0;
+const lastChimeByChannel = new Map<BigTradeAudioChannel, number>();
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -18,29 +21,13 @@ function getAudioContext(): AudioContext | null {
     if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
       sharedAudioCtx = new Ctor();
     }
-    if (sharedAudioCtx.state === 'suspended') {
-      void sharedAudioCtx.resume().catch(() => {});
-    }
     return sharedAudioCtx;
   } catch {
     return null;
   }
 }
 
-export function playBigTradeChime(
-  side: 'BUY' | 'SELL',
-  isWhale = false,
-  options?: { force?: boolean; cooldownMs?: number },
-): boolean {
-  const nowMs = Date.now();
-  const cooldown = options?.cooldownMs ?? 1_400;
-  if (!options?.force && nowMs - lastChimeAtMs < cooldown) {
-    return false;
-  }
-  const ctx = getAudioContext();
-  if (!ctx) return false;
-  lastChimeAtMs = nowMs;
-
+function scheduleTone(ctx: AudioContext, side: 'BUY' | 'SELL', isWhale: boolean): boolean {
   try {
     const t0 = ctx.currentTime;
     const baseFreq = side === 'BUY' ? 880 : 330; // A5 for Buy, E4 for Sell
@@ -77,6 +64,42 @@ export function playBigTradeChime(
   }
 }
 
+export function playBigTradeChime(
+  side: 'BUY' | 'SELL',
+  isWhale = false,
+  options?: { force?: boolean; cooldownMs?: number; channel?: BigTradeAudioChannel },
+): boolean {
+  const channel: BigTradeAudioChannel = options?.channel ?? 'default';
+  const nowMs = Date.now();
+  const cooldown = options?.cooldownMs ?? 1_400;
+  const prevMs = lastChimeByChannel.get(channel) ?? 0;
+  if (!options?.force && nowMs - prevMs < cooldown) {
+    return false;
+  }
+  const ctx = getAudioContext();
+  if (!ctx) return false;
+
+  if (ctx.state === 'suspended') {
+    void ctx
+      .resume()
+      .then(() => {
+        if (ctx.state === 'running') {
+          const checkNow = Date.now();
+          const last = lastChimeByChannel.get(channel) ?? 0;
+          if (options?.force || checkNow - last >= cooldown) {
+            lastChimeByChannel.set(channel, checkNow);
+            scheduleTone(ctx, side, isWhale);
+          }
+        }
+      })
+      .catch(() => {});
+    return true;
+  }
+
+  lastChimeByChannel.set(channel, nowMs);
+  return scheduleTone(ctx, side, isWhale);
+}
+
 export function resetBigTradeAudioCooldown(): void {
-  lastChimeAtMs = 0;
+  lastChimeByChannel.clear();
 }

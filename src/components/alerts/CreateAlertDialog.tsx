@@ -2,12 +2,24 @@ import React, { useState } from 'react';
 import {
   Bell,
   ChevronDown,
+  Send,
   Volume2,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
-import type { PriceAlertCondition, PriceAlertTriggerMode } from '../../types/market';
+import type { AlertSourceKind, PriceAlertCondition, PriceAlertTriggerMode } from '../../types/market';
 import { alertAudioManager } from '../../utils/alert-audio';
+import { sendTelegramAlertMessage } from '../../utils/alertEngine';
+
+const ALERT_SOURCE_OPTIONS: ReadonlyArray<{ id: AlertSourceKind; label: string }> = [
+  { id: 'price', label: 'Price Level' },
+  { id: 'drawing_trendline', label: 'Drawing Trendline / Ray' },
+  { id: 'indicator_rsi', label: 'RSI (Relative Strength Index)' },
+  { id: 'indicator_ema', label: 'EMA Price Cross' },
+  { id: 'indicator_supertrend', label: 'Supertrend Flip' },
+  { id: 'indicator_vwap', label: 'Session VWAP Cross' },
+  { id: 'indicator_macd', label: 'MACD Signal Crossover' },
+];
 
 export const CreateAlertDialog: React.FC = () => {
   const isCreateAlertModalOpen = useAppStore((s) => s.isCreateAlertModalOpen);
@@ -15,23 +27,38 @@ export const CreateAlertDialog: React.FC = () => {
   const closeCreateAlertModal = useAppStore((s) => s.closeCreateAlertModal);
   const addPriceAlert = useAppStore((s) => s.addPriceAlert);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
+  const telegramAlertConfig = useAppStore((s) => s.telegramAlertConfig);
+  const updateTelegramAlertConfig = useAppStore((s) => s.updateTelegramAlertConfig);
 
   const [activeTab, setActiveTab] = useState<'settings' | 'notifications'>('settings');
+  const [sourceKind, setSourceKind] = useState<AlertSourceKind>('price');
   const [condition, setCondition] = useState<PriceAlertCondition>('crossing');
   const [priceInput, setPriceInput] = useState<string>(() =>
     createAlertTarget?.price ? String(createAlertTarget.price) : '0',
   );
+  const [indicatorPeriod, setIndicatorPeriod] = useState<string>('14');
+  const [indicatorThreshold, setIndicatorThreshold] = useState<string>('70');
   const [triggerMode, setTriggerMode] = useState<PriceAlertTriggerMode>('once');
   const [showToast, setShowToast] = useState(true);
   const [playSound, setPlaySound] = useState(true);
+  const [sendDesktopNotification, setSendDesktopNotification] = useState(true);
+  const [sendTelegram, setSendTelegram] = useState<boolean>(() => Boolean(telegramAlertConfig.enabled));
+  const [telegramTestStatus, setTelegramTestStatus] = useState<string | null>(null);
   const [soundType, setSoundType] = useState<'thin' | 'beep' | 'bell'>('thin');
   const [message, setMessage] = useState('');
 
-  // Synchronize initial target price when dialog opens
+  // Synchronize initial target price & source kind when dialog opens
   React.useEffect(() => {
     if (createAlertTarget) {
+      const nextKind: AlertSourceKind = createAlertTarget.sourceKind ?? 'price';
+      setSourceKind(nextKind);
       setPriceInput(String(createAlertTarget.price));
-      const autoMsg = `${createAlertTarget.symbol}, ${activeTimeframe} Crossing horizontal line at ${createAlertTarget.price}`;
+      setSendTelegram(Boolean(useAppStore.getState().telegramAlertConfig.enabled));
+      setTelegramTestStatus(null);
+      const autoMsg =
+        nextKind === 'drawing_trendline'
+          ? `${createAlertTarget.symbol}, ${activeTimeframe} Crossing sloped trendline`
+          : `${createAlertTarget.symbol}, ${activeTimeframe} Crossing horizontal line at ${createAlertTarget.price}`;
       setMessage(autoMsg);
     }
   }, [createAlertTarget, activeTimeframe]);
@@ -40,20 +67,62 @@ export const CreateAlertDialog: React.FC = () => {
     return null;
   }
 
+  const isIndicatorSource = sourceKind.startsWith('indicator_');
+
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
-    const targetPrice = parseFloat(priceInput);
-    if (!Number.isFinite(targetPrice) || targetPrice <= 0) return;
+    const parsedPrice = parseFloat(priceInput);
+    const parsedPeriod = Math.max(2, Math.min(250, Math.round(parseFloat(indicatorPeriod) || 14)));
+    const parsedThreshold = parseFloat(indicatorThreshold);
+
+    if (!isIndicatorSource && (!Number.isFinite(parsedPrice) || parsedPrice <= 0)) return;
+
+    const targetPrice = isIndicatorSource
+      ? sourceKind === 'indicator_rsi' && Number.isFinite(parsedThreshold)
+        ? parsedThreshold
+        : Number.isFinite(parsedPrice) && parsedPrice > 0
+          ? parsedPrice
+          : createAlertTarget.price || 1
+      : parsedPrice;
+
+    const sourceLabel =
+      sourceKind === 'drawing_trendline'
+        ? `${createAlertTarget.symbol} Trendline`
+        : sourceKind === 'indicator_rsi'
+          ? `${createAlertTarget.symbol} RSI(${parsedPeriod}) @ ${Number.isFinite(parsedThreshold) ? parsedThreshold : 70}`
+          : sourceKind === 'indicator_ema'
+            ? `${createAlertTarget.symbol} EMA(${parsedPeriod})`
+            : sourceKind === 'indicator_supertrend'
+              ? `${createAlertTarget.symbol} Supertrend(${parsedPeriod})`
+              : sourceKind === 'indicator_vwap'
+                ? `${createAlertTarget.symbol} VWAP`
+                : sourceKind === 'indicator_macd'
+                  ? `${createAlertTarget.symbol} MACD Signal`
+                  : `${createAlertTarget.symbol} @ ${targetPrice}`;
 
     addPriceAlert({
       instrumentId: createAlertTarget.instrumentId,
       symbol: createAlertTarget.symbol,
-      displayName: `${createAlertTarget.symbol} @ ${targetPrice}`,
+      displayName: sourceLabel,
       targetPrice,
       condition,
       triggerMode,
       message: message.trim() || undefined,
       drawingId: createAlertTarget.drawingId,
+      sourceKind,
+      trendlineAnchor:
+        sourceKind === 'drawing_trendline' ? createAlertTarget.trendlineAnchor : undefined,
+      indicatorPeriod: isIndicatorSource ? parsedPeriod : undefined,
+      indicatorThreshold:
+        sourceKind === 'indicator_rsi' || sourceKind === 'indicator_supertrend'
+          ? Number.isFinite(parsedThreshold)
+            ? parsedThreshold
+            : sourceKind === 'indicator_rsi'
+              ? 70
+              : 3
+          : undefined,
+      sendDesktopNotification,
+      sendTelegram,
       status: 'ACTIVE',
       playSound,
       showToast,
@@ -170,6 +239,50 @@ export const CreateAlertDialog: React.FC = () => {
         <form onSubmit={handleCreate} style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 14 }}>
           {activeTab === 'settings' ? (
             <>
+              {/* Alert Source */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <label style={{ fontSize: 12, color: 'var(--text-secondary, #787b86)' }}>Alert Source</label>
+                <div style={{ position: 'relative' }}>
+                  <select
+                    data-testid="alert-source-select"
+                    className="alert-input-field"
+                    value={sourceKind}
+                    onChange={(e) => {
+                      const next = e.target.value as AlertSourceKind;
+                      setSourceKind(next);
+                      if (next === 'indicator_rsi') {
+                        setIndicatorPeriod('14');
+                        setIndicatorThreshold('70');
+                      } else if (next === 'indicator_ema') {
+                        setIndicatorPeriod('20');
+                      } else if (next === 'indicator_supertrend') {
+                        setIndicatorPeriod('10');
+                        setIndicatorThreshold('3');
+                      }
+                    }}
+                    style={{
+                      width: '100%',
+                      padding: '8px 30px 8px 12px',
+                      borderRadius: 4,
+                      outline: 'none',
+                      appearance: 'none',
+                    }}
+                  >
+                    {ALERT_SOURCE_OPTIONS.filter(
+                      (opt) => opt.id !== 'drawing_trendline' || Boolean(createAlertTarget.trendlineAnchor),
+                    ).map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    size={14}
+                    style={{ position: 'absolute', right: 10, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none', color: '#787b86' }}
+                  />
+                </div>
+              </div>
+
               {/* Condition */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <label style={{ fontSize: 12, color: 'var(--text-secondary, #787b86)' }}>Condition</label>
@@ -200,25 +313,67 @@ export const CreateAlertDialog: React.FC = () => {
                 </div>
               </div>
 
-              {/* Target Price */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <label style={{ fontSize: 12, color: 'var(--text-secondary, #787b86)' }}>Target Price</label>
-                <input
-                  type="number"
-                  step="any"
-                  data-testid="alert-price-input"
-                  className="alert-input-field"
-                  value={priceInput}
-                  onChange={(e) => setPriceInput(e.target.value)}
-                  style={{
-                    padding: '8px 12px',
-                    borderRadius: 4,
-                    outline: 'none',
-                    fontFamily: 'var(--font-ui)',
-                  }}
-                  required
-                />
-              </div>
+              {/* Target Price OR Indicator Parameters */}
+              {!isIndicatorSource ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <label style={{ fontSize: 12, color: 'var(--text-secondary, #787b86)' }}>
+                    {sourceKind === 'drawing_trendline' ? 'Reference Anchor Price (Dynamic Slope Active)' : 'Target Price'}
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    data-testid="alert-price-input"
+                    className="alert-input-field"
+                    value={priceInput}
+                    onChange={(e) => setPriceInput(e.target.value)}
+                    style={{
+                      padding: '8px 12px',
+                      borderRadius: 4,
+                      outline: 'none',
+                      fontFamily: 'var(--font-ui)',
+                    }}
+                    required
+                  />
+                </div>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  {(sourceKind === 'indicator_rsi' ||
+                    sourceKind === 'indicator_ema' ||
+                    sourceKind === 'indicator_supertrend') && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <label style={{ fontSize: 12, color: 'var(--text-secondary, #787b86)' }}>
+                        Indicator Period
+                      </label>
+                      <input
+                        type="number"
+                        min={2}
+                        max={250}
+                        data-testid="alert-indicator-period-input"
+                        className="alert-input-field"
+                        value={indicatorPeriod}
+                        onChange={(e) => setIndicatorPeriod(e.target.value)}
+                        style={{ padding: '7px 10px', borderRadius: 4, outline: 'none' }}
+                      />
+                    </div>
+                  )}
+                  {(sourceKind === 'indicator_rsi' || sourceKind === 'indicator_supertrend') && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <label style={{ fontSize: 12, color: 'var(--text-secondary, #787b86)' }}>
+                        {sourceKind === 'indicator_rsi' ? 'RSI Threshold (e.g. 70 / 30)' : 'ATR Multiplier'}
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        data-testid="alert-indicator-threshold-input"
+                        className="alert-input-field"
+                        value={indicatorThreshold}
+                        onChange={(e) => setIndicatorThreshold(e.target.value)}
+                        style={{ padding: '7px 10px', borderRadius: 4, outline: 'none' }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Trigger Frequency */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -335,6 +490,130 @@ export const CreateAlertDialog: React.FC = () => {
                         <Volume2 size={14} />
                         <span>Test</span>
                       </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Desktop OS Notification */}
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    data-testid="alert-desktop-notify-toggle"
+                    checked={sendDesktopNotification}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setSendDesktopNotification(next);
+                      if (
+                        next &&
+                        typeof Notification !== 'undefined' &&
+                        Notification.permission === 'default'
+                      ) {
+                        void Notification.requestPermission();
+                      }
+                    }}
+                  />
+                  <div>
+                    <div style={{ fontWeight: 600 }}>Desktop OS notification</div>
+                    <div style={{ fontSize: 11, color: 'var(--text-secondary, #787b86)' }}>
+                      Triggers a native Windows/OS banner even if Insiderview is minimized.
+                    </div>
+                  </div>
+                </label>
+
+                {/* Telegram Bot Delivery */}
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    padding: 10,
+                    borderRadius: 6,
+                    background: 'rgba(41, 98, 255, 0.06)',
+                    border: '1px solid rgba(41, 98, 255, 0.25)',
+                  }}
+                >
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      data-testid="alert-telegram-toggle"
+                      checked={sendTelegram}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        setSendTelegram(enabled);
+                        updateTelegramAlertConfig({ enabled });
+                      }}
+                    />
+                    <div>
+                      <div style={{ fontWeight: 600 }}>Send alert to Telegram Bot</div>
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary, #787b86)' }}>
+                        Instant phone push via your private Telegram Bot API.
+                      </div>
+                    </div>
+                  </label>
+
+                  {sendTelegram && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingLeft: 22 }}>
+                      <input
+                        type="password"
+                        data-testid="alert-telegram-token-input"
+                        className="alert-input-field"
+                        placeholder="Bot Token (from @BotFather)"
+                        value={telegramAlertConfig.botToken}
+                        onChange={(e) =>
+                          updateTelegramAlertConfig({ botToken: e.target.value, enabled: true })
+                        }
+                        style={{ padding: '6px 10px', borderRadius: 4, fontSize: 12, outline: 'none' }}
+                      />
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <input
+                          type="text"
+                          data-testid="alert-telegram-chatid-input"
+                          className="alert-input-field"
+                          placeholder="Chat ID (e.g. 123456789)"
+                          value={telegramAlertConfig.chatId}
+                          onChange={(e) =>
+                            updateTelegramAlertConfig({ chatId: e.target.value, enabled: true })
+                          }
+                          style={{ flex: 1, padding: '6px 10px', borderRadius: 4, fontSize: 12, outline: 'none' }}
+                        />
+                        <button
+                          type="button"
+                          data-testid="alert-telegram-test-btn"
+                          className="alert-btn-cancel"
+                          onClick={async () => {
+                            setTelegramTestStatus('Sending...');
+                            const res = await sendTelegramAlertMessage(
+                              telegramAlertConfig.botToken,
+                              telegramAlertConfig.chatId,
+                              `✅ Insiderview Desktop Telegram alert test succeeded for ${createAlertTarget.symbol}!`,
+                            );
+                            setTelegramTestStatus(res.ok ? 'Sent ✓' : res.error || 'Failed');
+                          }}
+                          style={{
+                            borderRadius: 4,
+                            padding: '5px 9px',
+                            cursor: 'pointer',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <Send size={12} />
+                          <span>Test</span>
+                        </button>
+                      </div>
+                      {telegramTestStatus && (
+                        <span
+                          data-testid="alert-telegram-test-status"
+                          style={{
+                            fontSize: 11,
+                            color: telegramTestStatus.includes('✓') ? '#10B981' : '#F43F5E',
+                          }}
+                        >
+                          {telegramTestStatus}
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>

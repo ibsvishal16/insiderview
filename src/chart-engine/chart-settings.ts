@@ -30,16 +30,24 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   showVolume: false,
   volumeOpacity: 0.38,
   renkoMethod: 'ATR',
+  renkoVariant: 'classic',
   renkoSource: 'CLOSE',
   renkoWicks: true,
   renkoBoxSize: 100,
   renkoAtrPeriod: 14,
   renkoAtrMultiplier: 1.0,
   renkoAtrTimeframe: 'chart',
+  unirenkoTrendStep: 1.0,
+  unirenkoReversalStep: 2.0,
+  unirenkoOpenOffsetPct: 50,
   renkoBullishColor: '#089981',
   renkoBearishColor: '#F23645',
   renkoLockedAtrBoxes: {},
   renkoLockedAnchors: {},
+  tickExactNonTimeBars: false,
+  nonTimeBarProgressVisible: true,
+  sessionFilterMode: 'ETH',
+  volumeCandlesProportionalWidth: true,
   rangeBarMode: 'auto',
   rangeBarVariant: 'grid',
   rangeBarSize: 0,
@@ -108,8 +116,8 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   lockPriceScale: false,
   invertPriceScale: false,
   priceScaleMode: 'regular',
-  scaleMarginTop: 0.16,
-  scaleMarginBottom: 0.18,
+  scaleMarginTop: 0.10,
+  scaleMarginBottom: 0.08,
   timeScaleVisible: true,
   showDateLabels: true,
   showTimeLabels: true,
@@ -170,7 +178,7 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   showLondonSession: true,
   showNewYorkSession: true,
   showSessionHighLow: true,
-  showHighLowPriceLabels: true,
+  showHighLowPriceLabels: false,
   showSessionBorders: true,
   tokyoSessionColor: '#00E5FF',
   londonSessionColor: '#2962FF',
@@ -572,16 +580,16 @@ export function sanitizeChartSettings(
   if (typeof partial.scaleMarginBottom === 'number' && Number.isFinite(partial.scaleMarginBottom)) {
     next.scaleMarginBottom = Math.max(0.01, Math.min(0.35, Number(partial.scaleMarginBottom.toFixed(2))));
   }
-  // Auto-upgrade untouched legacy default margins to balanced TradingView reset proportions (0.16 / 0.18)
+  // Auto-upgrade untouched legacy default margins to exact TradingView default proportions (0.10 / 0.08)
   if (
     ((partial.scaleMarginTop === 0.06 && partial.scaleMarginBottom === 0.04) ||
-      (partial.scaleMarginTop === 0.1 && partial.scaleMarginBottom === 0.08) ||
+      (partial.scaleMarginTop === 0.16 && partial.scaleMarginBottom === 0.18) ||
       (partial.scaleMarginTop === 0.2 && partial.scaleMarginBottom === 0.2)) &&
-    base.scaleMarginTop === 0.16 &&
-    base.scaleMarginBottom === 0.18
+    base.scaleMarginTop === 0.10 &&
+    base.scaleMarginBottom === 0.08
   ) {
-    next.scaleMarginTop = 0.16;
-    next.scaleMarginBottom = 0.18;
+    next.scaleMarginTop = 0.10;
+    next.scaleMarginBottom = 0.08;
   }
   if (typeof partial.scaleTextSize === 'number' && Number.isFinite(partial.scaleTextSize)) {
     next.scaleTextSize = Math.max(9, Math.min(18, Math.round(partial.scaleTextSize)));
@@ -597,6 +605,34 @@ export function sanitizeChartSettings(
   }
   if (typeof partial.barOpenVisible === 'boolean') {
     next.barOpenVisible = partial.barOpenVisible;
+  }
+  if (
+    partial.renkoVariant === 'classic' ||
+    partial.renkoVariant === 'mean' ||
+    partial.renkoVariant === 'unirenko'
+  ) {
+    next.renkoVariant = partial.renkoVariant;
+  }
+  if (typeof partial.unirenkoTrendStep === 'number' && Number.isFinite(partial.unirenkoTrendStep)) {
+    next.unirenkoTrendStep = Math.max(0.25, Math.min(10, Number(partial.unirenkoTrendStep.toFixed(2))));
+  }
+  if (typeof partial.unirenkoReversalStep === 'number' && Number.isFinite(partial.unirenkoReversalStep)) {
+    next.unirenkoReversalStep = Math.max(0.5, Math.min(20, Number(partial.unirenkoReversalStep.toFixed(2))));
+  }
+  if (typeof partial.unirenkoOpenOffsetPct === 'number' && Number.isFinite(partial.unirenkoOpenOffsetPct)) {
+    next.unirenkoOpenOffsetPct = Math.max(0, Math.min(100, Math.round(partial.unirenkoOpenOffsetPct)));
+  }
+  if (typeof partial.tickExactNonTimeBars === 'boolean') {
+    next.tickExactNonTimeBars = partial.tickExactNonTimeBars;
+  }
+  if (typeof partial.nonTimeBarProgressVisible === 'boolean') {
+    next.nonTimeBarProgressVisible = partial.nonTimeBarProgressVisible;
+  }
+  if (partial.sessionFilterMode === 'ETH' || partial.sessionFilterMode === 'RTH') {
+    next.sessionFilterMode = partial.sessionFilterMode;
+  }
+  if (typeof partial.volumeCandlesProportionalWidth === 'boolean') {
+    next.volumeCandlesProportionalWidth = partial.volumeCandlesProportionalWidth;
   }
   if (typeof partial.lineBreakCount === 'number' && Number.isFinite(partial.lineBreakCount)) {
     next.lineBreakCount = Math.max(1, Math.min(20, Math.round(partial.lineBreakCount)));
@@ -932,7 +968,7 @@ export function sanitizeChartSettings(
     next.bigTradesOpacity = Math.round(Math.max(0.1, Math.min(1, partial.bigTradesOpacity)) * 100) / 100;
   }
   if (typeof partial.bigTradesMinNotional === 'number' && Number.isFinite(partial.bigTradesMinNotional)) {
-    next.bigTradesMinNotional = Math.max(0, Math.round(partial.bigTradesMinNotional));
+    next.bigTradesMinNotional = Math.max(0, Math.min(1_000_000_000_000, Math.round(partial.bigTradesMinNotional)));
   }
   if (typeof partial.bigTradesLookbackDays === 'number' && Number.isFinite(partial.bigTradesLookbackDays)) {
     next.bigTradesLookbackDays = Math.max(30, Math.min(180, Math.round(partial.bigTradesLookbackDays)));

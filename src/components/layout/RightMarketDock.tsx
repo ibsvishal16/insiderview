@@ -1,11 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Activity,
   ArrowDown,
   ArrowUp,
   Bell,
-  BookOpen,
   Check,
   ChevronLeft,
   FolderPlus,
@@ -21,11 +19,8 @@ import {
   X,
 } from 'lucide-react';
 import { AlertsPanel } from './AlertsPanel';
-import { OrderBookPanel } from './OrderBookPanel';
-import { TimeSalesPanel } from './TimeSalesPanel';
 import { TradingSessionsSettingsModal } from '../settings/TradingSessionsSettingsModal';
 import { backendClient } from '../../services/backend-client';
-import { v2Bridge } from '../../services/v2-bridge';
 import {
   WATCHLIST_COLLAPSED_WIDTH,
   WATCHLIST_MAX_WIDTH,
@@ -355,58 +350,10 @@ const LayersFlyoutTrigger: React.FC<LayersFlyoutTriggerProps> = ({
   </div>
 );
 
-const V2ForexLiquidityPanel: React.FC<{
-  displayName: string;
-  pipSize: number;
-  selectedInstrumentId: string;
-  selectedSymbol: string;
-}> = React.memo(({ displayName, pipSize, selectedInstrumentId, selectedSymbol }) => {
-  const snap = useAppStore(
-    (s) => s.tickerSnapshots[selectedInstrumentId] ?? s.tickerSnapshots[selectedSymbol] ?? null,
-  );
-  return (
-    <div className="dock-subpanel" data-testid="v2-forex-liquidity-panel" style={{ padding: 12 }}>
-      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
-        {displayName} — Broker Liquidity
-      </div>
-      <div style={{ display: 'grid', gap: 6, fontSize: 11 }}>
-        <div>Asset Class: <strong>FOREX (No Synthetic L2 Book)</strong></div>
-        <div>Pip Size: <strong>{pipSize}</strong></div>
-        <div>Bid / Ask: <strong>{snap?.bidPrice ?? '--'} / {snap?.askPrice ?? '--'}</strong></div>
-      </div>
-    </div>
-  );
-});
-
-const V2ForexVelocityPanel: React.FC<{
-  displayName: string;
-  quoteCurrency: string;
-  contractSize: number;
-  selectedInstrumentId: string;
-  selectedSymbol: string;
-}> = React.memo(({ displayName, quoteCurrency, contractSize, selectedInstrumentId, selectedSymbol }) => {
-  const snap = useAppStore(
-    (s) => s.tickerSnapshots[selectedInstrumentId] ?? s.tickerSnapshots[selectedSymbol] ?? null,
-  );
-  return (
-    <div className="dock-subpanel" data-testid="v2-forex-velocity-panel" style={{ padding: 12 }}>
-      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
-        {displayName} — Tick Velocity
-      </div>
-      <div style={{ display: 'grid', gap: 6, fontSize: 11 }}>
-        <div>Quote Currency: <strong>{quoteCurrency}</strong></div>
-        <div>Last Mid Price: <strong>{snap?.lastPrice ?? '--'}</strong></div>
-        <div>Contract Size: <strong>{contractSize}</strong></div>
-      </div>
-    </div>
-  );
-});
-
 export const RightMarketDock: React.FC = () => {
   const instruments = useAppStore((s) => s.instruments);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
-  const v2RightPanel = useAppStore((s) => s.v2RightPanel);
   const watchlists = useAppStore((s) => s.watchlists);
   const activeWatchlistId = useAppStore((s) => s.activeWatchlistId);
   const rightDockTab = useAppStore((s) => s.rightDockTab);
@@ -436,10 +383,6 @@ export const RightMarketDock: React.FC = () => {
   const clearAuthSessionAndResetWorkspace = useAppStore(
     (s) => s.clearAuthSessionAndResetWorkspace,
   );
-  const isOrderBookEnabled = useAppStore((s) => s.isOrderBookEnabled);
-  const isTimeSalesEnabled = useAppStore((s) => s.isTimeSalesEnabled);
-  const toggleOrderBookEnabled = useAppStore((s) => s.toggleOrderBookEnabled);
-  const toggleTimeSalesEnabled = useAppStore((s) => s.toggleTimeSalesEnabled);
   const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
   const toggleVolumeProfile = useAppStore((s) => s.toggleVolumeProfile);
   const frvpSettings = useAppStore((s) => s.frvpSettings);
@@ -1104,7 +1047,7 @@ export const RightMarketDock: React.FC = () => {
     const fetchOneAndApply = async (inst: Instrument, liveRefresh: boolean) => {
       try {
         const isQuotaLimitedBroker =
-          inst.dataProvider === 'FYERS';
+          inst.dataProvider === 'FYERS' || inst.dataProvider === 'EXNESS_API';
         const resp = await backendClient.fetchCandles({
           instrumentId: inst.id,
           symbol: inst.symbol,
@@ -1172,6 +1115,41 @@ export const RightMarketDock: React.FC = () => {
       }
     });
 
+    const isWebRuntime = Boolean(typeof window !== 'undefined' && window.insiderview?.__isWebRuntime);
+
+    const fetchWebBatchQuotes = async (targets: Instrument[]) => {
+      if (isCancelled || targets.length === 0 || !window.insiderview?.quotes?.batch) return;
+      try {
+        const res = await window.insiderview.quotes.batch({
+          symbols: targets.map((t) => t.id),
+        });
+        if (isCancelled || !res?.quotes) return;
+        for (const inst of targets) {
+          const q = res.quotes[inst.id] || res.quotes[inst.symbol];
+          if (!q || !Number.isFinite(q.lastPrice) || q.lastPrice <= 0) continue;
+          const existingSnap = useAppStore.getState().tickerSnapshots[inst.id];
+          if (
+            existingSnap &&
+            existingSnap.updatedAtMs > q.updatedAtMs &&
+            Date.now() - existingSnap.updatedAtMs < 5_000
+          ) {
+            continue;
+          }
+          setTickerSnapshot(inst.id, {
+            instrumentId: inst.id,
+            lastPrice: q.lastPrice,
+            changeAbs: q.changeAbs,
+            changePercent: q.changePercent,
+            volume: q.volume,
+            isPartial: false,
+            updatedAtMs: q.updatedAtMs || Date.now(),
+          });
+        }
+      } catch {
+        // Silently skip if network unavailable
+      }
+    };
+
     const snapshots = useAppStore.getState().tickerSnapshots;
     const activeIdNow = useAppStore.getState().selectedInstrumentId;
     const activeSymNow = useAppStore.getState().selectedSymbol;
@@ -1183,14 +1161,18 @@ export const RightMarketDock: React.FC = () => {
         !snapshots[inst.symbol],
     );
     if (missing.length > 0) {
-      // Fast initial hydration in small batches (2 for Dukascopy Forex so chart switches are never starved)
-      const hasForexTargets = missing.some((inst) => inst.dataProvider === 'EXNESS_API');
-      const hydrateBatchSize = hasForexTargets ? 2 : 4;
-      void (async () => {
-        for (let i = 0; i < missing.length && !isCancelled; i += hydrateBatchSize) {
-          await Promise.all(missing.slice(i, i + hydrateBatchSize).map((inst) => fetchOneAndApply(inst, false)));
-        }
-      })();
+      if (isWebRuntime) {
+        void fetchWebBatchQuotes(missing.slice(0, 40));
+      } else {
+        // Fast initial hydration in small batches (2 for Dukascopy Forex so chart switches are never starved)
+        const hasForexTargets = missing.some((inst) => inst.dataProvider === 'EXNESS_API');
+        const hydrateBatchSize = hasForexTargets ? 2 : 4;
+        void (async () => {
+          for (let i = 0; i < missing.length && !isCancelled; i += hydrateBatchSize) {
+            await Promise.all(missing.slice(i, i + hydrateBatchSize).map((inst) => fetchOneAndApply(inst, false)));
+          }
+        })();
+      }
     }
 
     const pollVisibleLive = async () => {
@@ -1201,6 +1183,10 @@ export const RightMarketDock: React.FC = () => {
         const visibleTargets = watchlistInstruments.slice(start, end);
         const pool = visibleTargets.length > 0 ? visibleTargets : watchlistInstruments.slice(0, 15);
         if (pool.length === 0) return;
+        if (isWebRuntime) {
+          await fetchWebBatchQuotes(pool.slice(0, 30));
+          return;
+        }
         const nowMs = Date.now();
         const liveSnaps = useAppStore.getState().tickerSnapshots;
         // Poll 4 visible symbols per cycle in round-robin, skipping symbols with fresh live WS updates
@@ -1250,7 +1236,7 @@ export const RightMarketDock: React.FC = () => {
     const pollTimer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void pollVisibleLive();
-    }, 3500);
+    }, isWebRuntime ? 6_000 : 3_500);
 
     return () => {
       isCancelled = true;
@@ -1927,30 +1913,16 @@ export const RightMarketDock: React.FC = () => {
     </div>
   );
 
-  const activeTabMeta = DOCK_TABS.find((t) => t.id === rightDockTab);
-  const activeV2Panel =
-    v2RightPanel ??
-    v2Bridge.adaptRightPanel(
-      selectedInstrumentId || selectedSymbol,
-      instruments.find((i) => i.id === selectedInstrumentId || i.symbol === selectedSymbol)?.dataProvider,
-    );
-  const isV2ForexLiquidityMode =
-    v2Bridge.isActive() && activeV2Panel.mode === 'FOREX_LIQUIDITY';
+  const effectiveRightDockTab =
+    rightDockTab === 'orderbook' || rightDockTab === 'timesales' ? 'watchlist' : rightDockTab;
+  const activeTabMeta = DOCK_TABS.find((t) => t.id === effectiveRightDockTab);
 
   const panelTitle =
-    rightDockTab === 'orderbook'
-      ? isV2ForexLiquidityMode
-        ? 'Broker Spread Heatmap'
-        : 'Order Book (Level-2 Depth)'
-      : rightDockTab === 'timesales'
-        ? isV2ForexLiquidityMode
-          ? 'Tick Velocity & Liquidity'
-          : 'Time and Sales'
-        : rightDockTab === 'papertrading'
-            ? 'Paper Trading & Execution'
-            : activeTabMeta
-            ? activeTabMeta.title
-            : 'Workspace Profile';
+    effectiveRightDockTab === 'papertrading'
+      ? 'Paper Trading & Execution'
+      : activeTabMeta
+        ? activeTabMeta.title
+        : 'Workspace Profile';
 
   return (
     <div
@@ -1980,121 +1952,10 @@ export const RightMarketDock: React.FC = () => {
           <div className="right-dock-content" data-testid="right-dock-content">
             <div className="right-dock-panel-header" data-testid="right-dock-panel-header">
               <span>{panelTitle}</span>
-              {rightDockTab === 'orderbook' && (
-                <button
-                  type="button"
-                  data-testid="toggle-orderbook-btn"
-                  title={isOrderBookEnabled ? 'Turn Order Book OFF (Pause Live Updates)' : 'Turn Order Book ON (Resume Live Updates)'}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleOrderBookEnabled();
-                  }}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '4px',
-                    background: isOrderBookEnabled ? 'rgba(8, 153, 129, 0.18)' : 'rgba(255, 255, 255, 0.08)',
-                    border: `1px solid ${isOrderBookEnabled ? '#089981' : 'rgba(255, 255, 255, 0.15)'}`,
-                    color: isOrderBookEnabled ? '#089981' : '#787b86',
-                    borderRadius: '12px',
-                    padding: '1px 7px',
-                    fontSize: '10px',
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                    transition: 'all 0.15s ease',
-                    textTransform: 'none',
-                    lineHeight: '16px',
-                  }}
-                >
-                  <span
-                    style={{
-                      width: '6px',
-                      height: '6px',
-                      borderRadius: '50%',
-                      background: isOrderBookEnabled ? '#089981' : '#787b86',
-                      boxShadow: isOrderBookEnabled ? '0 0 5px rgba(8, 153, 129, 0.6)' : 'none',
-                    }}
-                  />
-                  <span>{isOrderBookEnabled ? 'ON' : 'OFF'}</span>
-                </button>
-              )}
-              {rightDockTab === 'timesales' && (
-                <button
-                  type="button"
-                  data-testid="toggle-timesales-btn"
-                  title={isTimeSalesEnabled ? 'Turn Time & Sales OFF (Pause Live Tape)' : 'Turn Time & Sales ON (Resume Live Tape)'}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleTimeSalesEnabled();
-                  }}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '4px',
-                    background: isTimeSalesEnabled ? 'rgba(8, 153, 129, 0.18)' : 'rgba(255, 255, 255, 0.08)',
-                    border: `1px solid ${isTimeSalesEnabled ? '#089981' : 'rgba(255, 255, 255, 0.15)'}`,
-                    color: isTimeSalesEnabled ? '#089981' : '#787b86',
-                    borderRadius: '12px',
-                    padding: '1px 7px',
-                    fontSize: '10px',
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                    transition: 'all 0.15s ease',
-                    textTransform: 'none',
-                    lineHeight: '16px',
-                  }}
-                >
-                  <span
-                    style={{
-                      width: '6px',
-                      height: '6px',
-                      borderRadius: '50%',
-                      background: isTimeSalesEnabled ? '#089981' : '#787b86',
-                      boxShadow: isTimeSalesEnabled ? '0 0 5px rgba(8, 153, 129, 0.6)' : 'none',
-                    }}
-                  />
-                  <span>{isTimeSalesEnabled ? 'ON' : 'OFF'}</span>
-                </button>
-              )}
             </div>
-            {rightDockTab === 'watchlist' && renderWatchlistContent()}
-            {rightDockTab === 'alerts' && <AlertsPanel />}
-            {rightDockTab === 'profile' && renderProfileContent()}
-            {rightDockTab === 'orderbook' &&
-              (isV2ForexLiquidityMode ? (
-                <V2ForexLiquidityPanel
-                  displayName={activeV2Panel.displayName}
-                  pipSize={activeV2Panel.metadata.pip_size}
-                  selectedInstrumentId={selectedInstrumentId}
-                  selectedSymbol={selectedSymbol}
-                />
-              ) : (
-                <OrderBookPanel isCollapsed={collapsed} />
-              ))}
-            {rightDockTab === 'timesales' &&
-              (isV2ForexLiquidityMode ? (
-                <V2ForexVelocityPanel
-                  displayName={activeV2Panel.displayName}
-                  quoteCurrency={activeV2Panel.metadata.quote_currency}
-                  contractSize={activeV2Panel.metadata.contract_size}
-                  selectedInstrumentId={selectedInstrumentId}
-                  selectedSymbol={selectedSymbol}
-                />
-              ) : (
-                <TimeSalesPanel isCollapsed={collapsed} />
-              ))}
-          </div>
-        )}
-
-        {/* Continuous background OrderBook & TimeSales runner: keeps streaming alive even when collapsed! */}
-        {collapsed && rightDockTab === 'orderbook' && (
-          <div style={{ display: 'none' }} aria-hidden="true">
-            <OrderBookPanel isCollapsed={true} />
-          </div>
-        )}
-        {collapsed && rightDockTab === 'timesales' && (
-          <div style={{ display: 'none' }} aria-hidden="true">
-            <TimeSalesPanel isCollapsed={true} />
+            {effectiveRightDockTab === 'watchlist' && renderWatchlistContent()}
+            {effectiveRightDockTab === 'alerts' && <AlertsPanel />}
+            {effectiveRightDockTab === 'profile' && renderProfileContent()}
           </div>
         )}
 
@@ -2104,7 +1965,7 @@ export const RightMarketDock: React.FC = () => {
           aria-label="Right Dock Sections"
         >
           {DOCK_TABS.map(({ id, label, title, Icon }) => {
-            const isActive = !collapsed && rightDockTab === id;
+            const isActive = !collapsed && effectiveRightDockTab === id;
             return (
               <React.Fragment key={id}>
                 <button
@@ -2129,55 +1990,9 @@ export const RightMarketDock: React.FC = () => {
                   <span className="right-rail-label">{label}</span>
                 </button>
 
-                {/* Order Book, Time & Sales, and Layers Buttons right below Alerts */}
+                {/* Chart Layers Button right below Alerts */}
                 {id === 'alerts' && (
                   <>
-                    {/* Order Book Tab Button (right below Alerts) */}
-                    <button
-                      type="button"
-                      data-testid="right-dock-tab-orderbook"
-                      className={`right-rail-btn ${!collapsed && rightDockTab === 'orderbook' ? 'active' : ''}`}
-                      title={
-                        !collapsed && rightDockTab === 'orderbook'
-                          ? 'Order Book (click to collapse)'
-                          : collapsed
-                            ? 'Open Order Book'
-                            : 'Order Book (Level-2 Depth)'
-                      }
-                      aria-label="Order Book"
-                      aria-pressed={!collapsed && rightDockTab === 'orderbook'}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleVerticalTabClick('orderbook');
-                      }}
-                    >
-                      <BookOpen size={20} strokeWidth={1.85} />
-                      <span className="right-rail-label">Book</span>
-                    </button>
-
-                    {/* Time & Sales Tab Button (right below Order Book) */}
-                    <button
-                      type="button"
-                      data-testid="right-dock-tab-timesales"
-                      className={`right-rail-btn ${!collapsed && rightDockTab === 'timesales' ? 'active' : ''}`}
-                      title={
-                        !collapsed && rightDockTab === 'timesales'
-                          ? 'Time and Sales (click to collapse)'
-                          : collapsed
-                            ? 'Open Time and Sales'
-                            : 'Time and Sales'
-                      }
-                      aria-label="Time and Sales"
-                      aria-pressed={!collapsed && rightDockTab === 'timesales'}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleVerticalTabClick('timesales');
-                      }}
-                    >
-                      <Activity size={20} strokeWidth={1.85} />
-                      <span className="right-rail-label right-rail-label--wrap">Time and Sales</span>
-                    </button>
-
                     <div ref={layersWrapRef} style={{ position: 'relative' }}>
                       <button
                         ref={layersBtnRef}

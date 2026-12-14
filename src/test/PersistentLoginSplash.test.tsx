@@ -212,6 +212,12 @@ describe('BUG-AUTH-SPLASH-001 — Persistent Login & Animated Startup Splash', (
     fireEvent.change(screen.getByTestId('register-password-input'), { target: { value: 'StrongPass!2026' } });
     fireEvent.change(screen.getByTestId('register-confirm-input'), { target: { value: 'StrongPass!2026' } });
     fireEvent.click(screen.getByTestId('register-terms-checkbox'));
+    const termsScrollBody = screen.getByTestId('auth-terms-scroll-body');
+    Object.defineProperty(termsScrollBody, 'scrollHeight', { value: 900, configurable: true });
+    Object.defineProperty(termsScrollBody, 'clientHeight', { value: 300, configurable: true });
+    Object.defineProperty(termsScrollBody, 'scrollTop', { value: 600, configurable: true });
+    fireEvent.scroll(termsScrollBody);
+    fireEvent.click(screen.getByTestId('auth-terms-accept-btn'));
     fireEvent.click(screen.getByTestId('register-submit-btn'));
 
     expect(await screen.findByTestId('insiderview-app-shell')).toBeInTheDocument();

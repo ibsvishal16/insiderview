@@ -10,7 +10,7 @@
  */
 
 import type { UTCTimestamp } from '../tv-engine';
-import type { CanonicalCandle, IndicatorConfig, IndicatorTypeId } from '../types/market';
+import type { CanonicalCandle, FootprintCandle, IndicatorConfig, IndicatorTypeId } from '../types/market';
 import { computeCVD, getSessionDayKey, type CVDCandlePoint, type CVDDivergence } from './cvd';
 
 export interface IndicatorCatalogItem {
@@ -176,6 +176,15 @@ export const IMPLEMENTED_INDICATORS_CATALOG: readonly IndicatorCatalogItem[] = [
     description: 'Cumulative delta. The standard chart indicator estimates delta from OHLCV candle shape; footprint inputs are available through footprint views.',
     defaultParams: { resetSession: 1, detectDivergence: 0, detectHidden: 1, lookback: 5 },
     defaultColor: '#00BCD4',
+  },
+  {
+    typeId: 'bar_delta',
+    name: 'Per-Bar Delta (Max/Min Delta Wicks)',
+    shortLabel: 'Delta',
+    pane: 'oscillator',
+    description: 'ATAS-style per-bar Delta candles anchored at 0 with intra-bar Max Delta / Min Delta wicks showing buyer/seller exhaustion.',
+    defaultParams: {},
+    defaultColor: '#089981',
   },
   {
     typeId: 'pace_of_tape',
@@ -1521,11 +1530,225 @@ export function calculatePaceOfTapeSeries(
   return { main, threshold };
 }
 
+export interface BarDeltaSeriesResult {
+  candles: CVDCandlePoint[];
+  zeroLine: LinePoint[];
+  deltaProvenance: 'UNAVAILABLE' | 'ESTIMATED_OHLCV' | 'FOOTPRINT' | 'MIXED';
+}
+
+/**
+ * ATAS-style Per-Bar Delta Oscillator with Max/Min Delta Wicks.
+ * Every bar opens at 0, closes at bar Delta, and projects upper/lower wicks to
+ * intra-bar Max Delta and Min Delta (exposing buyer/seller exhaustion & trapped flow).
+ */
+export function computeBarDeltaSeries(
+  candles: readonly CanonicalCandle[],
+  footprintMap?: ReadonlyMap<number, FootprintCandle> | null,
+): BarDeltaSeriesResult {
+  const n = candles.length;
+  if (n === 0) {
+    return { candles: [], zeroLine: [], deltaProvenance: 'UNAVAILABLE' };
+  }
+
+  const out: CVDCandlePoint[] = new Array(n);
+  const zeroLine: LinePoint[] = new Array(n);
+  let usedReal = false;
+  let usedEst = false;
+  const round6 = (v: number): number => Math.round(v * 1e6) / 1e6;
+
+  for (let i = 0; i < n; i += 1) {
+    const c = candles[i];
+    const t = toUtcSec(c.openTimeMs);
+    const fp = footprintMap?.get(c.openTimeMs) ?? footprintMap?.get(t as number);
+    const cBuyVol = typeof c.buyVolume === 'number' && Number.isFinite(c.buyVolume) ? c.buyVolume : 0;
+    const cSellVol = typeof c.sellVolume === 'number' && Number.isFinite(c.sellVolume) ? c.sellVolume : 0;
+    const hasTakerSplit = cBuyVol + cSellVol > 0;
+
+    let delta = 0;
+    if (fp && Number.isFinite(fp.candleDelta)) {
+      delta = round6(fp.candleDelta);
+      if (fp.isEstimated) usedEst = true;
+      else usedReal = true;
+    } else if (hasTakerSplit) {
+      delta = round6(cBuyVol - cSellVol);
+      usedReal = true;
+    } else {
+      const range = c.high - c.low;
+      const vol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 100;
+      if (range > 0) {
+        const factor = (c.close - c.open) / range;
+        delta = round6(vol * factor * 0.65);
+      } else {
+        delta = 0;
+      }
+      usedEst = true;
+    }
+
+    const bodyMax = Math.max(0, delta);
+    const bodyMin = Math.min(0, delta);
+    let maxDelta = bodyMax;
+    let minDelta = bodyMin;
+
+    if (fp && fp.levels && fp.levels.length > 0) {
+      let sumPos = 0;
+      let sumNeg = 0;
+      for (let k = 0; k < fp.levels.length; k += 1) {
+        const d = fp.levels[k].delta;
+        if (d > 0) sumPos += d;
+        else if (d < 0) sumNeg += d;
+      }
+      maxDelta = round6(Math.max(bodyMax, sumPos));
+      minDelta = round6(Math.min(bodyMin, sumNeg));
+    } else {
+      const range = c.high - c.low;
+      if (range > 0) {
+        const effVol = fp
+          ? fp.totalVolume || Math.abs(delta) || 100
+          : Number.isFinite(c.volume) && c.volume > 0
+            ? c.volume
+            : 100;
+        const wickBase = Math.max(Math.abs(delta), effVol * 0.28);
+        const upperRatio = Math.max(0, c.high - Math.max(c.open, c.close)) / range;
+        const lowerRatio = Math.max(0, Math.min(c.open, c.close) - c.low) / range;
+        maxDelta = round6(bodyMax + upperRatio * wickBase * 0.7);
+        minDelta = round6(bodyMin - lowerRatio * wickBase * 0.7);
+      }
+    }
+
+    out[i] = {
+      time: t,
+      open: 0,
+      high: maxDelta,
+      low: minDelta,
+      close: delta,
+    };
+    zeroLine[i] = { time: t, value: 0 };
+  }
+
+  const deltaProvenance: BarDeltaSeriesResult['deltaProvenance'] =
+    usedReal && usedEst
+      ? 'MIXED'
+      : usedReal
+        ? 'FOOTPRINT'
+        : usedEst
+          ? 'ESTIMATED_OHLCV'
+          : 'UNAVAILABLE';
+
+  return { candles: out, zeroLine, deltaProvenance };
+}
+
 export function getIndicatorMeta(typeId: IndicatorTypeId): IndicatorCatalogItem {
   return (
     IMPLEMENTED_INDICATORS_CATALOG.find((item) => item.typeId === typeId) ??
     IMPLEMENTED_INDICATORS_CATALOG[1]
   );
+}
+
+export const MTF_TIMEFRAME_DURATION_MS: Record<Exclude<import('../types/market').IndicatorMtfTimeframe, 'chart'>, number> = {
+  '5m': 5 * 60_000,
+  '15m': 15 * 60_000,
+  '30m': 30 * 60_000,
+  '1h': 60 * 60_000,
+  '4h': 4 * 60 * 60_000,
+  '1D': 24 * 60 * 60_000,
+  '1W': 7 * 24 * 60 * 60_000,
+};
+
+function getMtfBucketStartMs(tsMs: number, targetTf: Exclude<import('../types/market').IndicatorMtfTimeframe, 'chart'>): number {
+  if (targetTf === '1W') {
+    // Align weekly candles to Monday 00:00 UTC
+    const d = new Date(tsMs);
+    const utcDay = d.getUTCDay();
+    const diffToMonday = utcDay === 0 ? 6 : utcDay - 1;
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diffToMonday);
+  }
+  const bucketMs = MTF_TIMEFRAME_DURATION_MS[targetTf];
+  return Math.floor(tsMs / bucketMs) * bucketMs;
+}
+
+function inferBaseTimeframeMs(candles: readonly CanonicalCandle[], timeframe?: string): number {
+  if (timeframe) {
+    const trimmed = timeframe.trim();
+    const m = /^(\d+)([smhDWM])$/.exec(trimmed);
+    if (m) {
+      const n = Number(m[1]);
+      const u = m[2];
+      if (u === 's') return n * 1_000;
+      if (u === 'm') return n * 60_000;
+      if (u === 'h') return n * 3_600_000;
+      if (u === 'D') return n * 86_400_000;
+      if (u === 'W') return n * 7 * 86_400_000;
+      if (u === 'M') return n * 30 * 86_400_000;
+    }
+  }
+  if (candles.length < 2) return 60_000;
+  let minStep = Infinity;
+  const check = Math.min(20, candles.length - 1);
+  for (let i = 1; i <= check; i += 1) {
+    const dt = candles[i].openTimeMs - candles[i - 1].openTimeMs;
+    if (dt > 0 && dt < minStep) minStep = dt;
+  }
+  return Number.isFinite(minStep) ? minStep : 60_000;
+}
+
+/**
+ * Resamples lower-timeframe candles into canonical Higher-Timeframe (HTF) OHLCV candles
+ * for Multi-Timeframe (MTF) indicator computation.
+ */
+export function resampleCandlesToMtf(
+  candles: readonly CanonicalCandle[],
+  targetTf: Exclude<import('../types/market').IndicatorMtfTimeframe, 'chart'>,
+): CanonicalCandle[] {
+  if (candles.length === 0) return [];
+  const out: CanonicalCandle[] = [];
+  for (let i = 0; i < candles.length; i += 1) {
+    const c = candles[i];
+    if (!Number.isFinite(c.openTimeMs)) continue;
+    const bucketMs = getMtfBucketStartMs(c.openTimeMs, targetTf);
+    const last = out.length > 0 ? out[out.length - 1] : null;
+    if (!last || last.openTimeMs !== bucketMs) {
+      out.push({
+        ...c,
+        timeframe: targetTf,
+        openTimeMs: bucketMs,
+        buyVolume: c.buyVolume ?? 0,
+        sellVolume: c.sellVolume ?? 0,
+      });
+    } else {
+      if (c.high > last.high) last.high = c.high;
+      if (c.low < last.low) last.low = c.low;
+      last.close = c.close;
+      last.volume = (last.volume ?? 0) + (c.volume ?? 0);
+      last.buyVolume = (last.buyVolume ?? 0) + (c.buyVolume ?? 0);
+      last.sellVolume = (last.sellVolume ?? 0) + (c.sellVolume ?? 0);
+      last.isComplete = last.isComplete !== false && c.isComplete !== false;
+    }
+  }
+  return out;
+}
+
+function projectPointsToBaseTimes<T extends { time: UTCTimestamp }>(
+  htfPoints: readonly T[],
+  baseCandles: readonly CanonicalCandle[],
+): T[] {
+  if (htfPoints.length === 0 || baseCandles.length === 0) return [];
+  const projected: T[] = [];
+  let hIdx = 0;
+  let lastSec = -Infinity;
+  for (let i = 0; i < baseCandles.length; i += 1) {
+    const rawMs = baseCandles[i].openTimeMs;
+    if (!Number.isFinite(rawMs)) continue;
+    const baseSec = Math.floor(rawMs / 1000) as UTCTimestamp;
+    if (Number(baseSec) <= lastSec) continue;
+    while (hIdx + 1 < htfPoints.length && Number(htfPoints[hIdx + 1].time) <= Number(baseSec)) {
+      hIdx += 1;
+    }
+    if (Number(htfPoints[hIdx].time) <= Number(baseSec)) {
+      projected.push({ ...htfPoints[hIdx], time: baseSec });
+      lastSec = Number(baseSec);
+    }
+  }
+  return projected;
 }
 
 export function computeIndicatorSeries(
@@ -1538,6 +1761,40 @@ export function computeIndicatorSeries(
   }
   if (context?.timeframe && !isIndicatorVisibleForTimeframe(config, context.timeframe)) {
     return null;
+  }
+
+  // Multi-Timeframe (MTF) higher-timeframe resampling & causal step-projection
+  const mtfTf = config.mtfTimeframe;
+  if (mtfTf && mtfTf !== 'chart' && mtfTf in MTF_TIMEFRAME_DURATION_MS) {
+    const targetMs = MTF_TIMEFRAME_DURATION_MS[mtfTf];
+    const baseMs = inferBaseTimeframeMs(candles, context?.timeframe ?? candles[0]?.timeframe);
+    if (targetMs > baseMs) {
+      const htfCandles = resampleCandlesToMtf(candles, mtfTf);
+      if (htfCandles.length >= 2) {
+        const htfComputed = computeIndicatorSeries(
+          htfCandles,
+          { ...config, mtfTimeframe: 'chart', visibility: undefined },
+          { ...context, timeframe: mtfTf },
+        );
+        if (!htfComputed) return null;
+        return {
+          ...htfComputed,
+          label: `${htfComputed.label} [${mtfTf}]`,
+          lines: htfComputed.lines.map((line) => ({
+            ...line,
+            data: sanitizeLinePoints(projectPointsToBaseTimes(line.data, candles)),
+          })),
+          histograms: htfComputed.histograms?.map((hist) => ({
+            ...hist,
+            data: projectPointsToBaseTimes(hist.data, candles),
+          })),
+          candles: htfComputed.candles?.map((cs) => ({
+            ...cs,
+            data: projectPointsToBaseTimes(cs.data, candles),
+          })),
+        };
+      }
+    }
   }
   const color = config.color || '#2962FF';
   const mainWidth = clampLineWidth(config.lineWidth, 2);
@@ -1575,11 +1832,13 @@ export function computeIndicatorSeries(
                                 ? 'pivot'
                                 : config.id.startsWith('cvd')
                                   ? 'cvd'
-                                  : config.id.startsWith('pace_of_tape')
-                                    ? 'pace_of_tape'
-                                    : config.id.startsWith('bar_statistics')
-                                      ? 'bar_statistics'
-                                      : 'ema');
+                                  : config.id.startsWith('bar_delta')
+                                    ? 'bar_delta'
+                                    : config.id.startsWith('pace_of_tape')
+                                      ? 'pace_of_tape'
+                                      : config.id.startsWith('bar_statistics')
+                                        ? 'bar_statistics'
+                                        : 'ema');
 
   if (typeId === 'sma') {
     const period = config.params?.period ?? 20;
@@ -1978,6 +2237,41 @@ export function computeIndicatorSeries(
           ]
         : undefined,
       divergences: res.divergences,
+    };
+  }
+  if (typeId === 'bar_delta') {
+    const upColor = config.upColor || '#089981';
+    const downColor = config.downColor || '#F23645';
+    const res = computeBarDeltaSeries(candles);
+    const provenanceLabel =
+      res.deltaProvenance === 'FOOTPRINT'
+        ? 'Real Δ'
+        : res.deltaProvenance === 'MIXED'
+          ? 'Mixed Δ'
+          : 'OHLCV Δ';
+    return {
+      id: config.id,
+      typeId,
+      label: `Delta (Max/Min Wicks) · ${provenanceLabel}`,
+      pane: 'oscillator',
+      lines: [
+        {
+          key: 'zero',
+          color: 'rgba(120, 123, 134, 0.45)',
+          lineWidth: 1,
+          dashed: true,
+          lineStyle: 'dashed',
+          data: sanitizeLinePoints(res.zeroLine),
+        },
+      ],
+      candles: [
+        {
+          key: 'main',
+          upColor,
+          downColor,
+          data: res.candles,
+        },
+      ],
     };
   }
   if (typeId === 'pace_of_tape') {

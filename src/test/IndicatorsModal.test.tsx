@@ -242,4 +242,35 @@ describe('Indicators, metrics, and strategies Modal', () => {
     expect(modalDark.style.background).toBe('rgb(30, 34, 45)');
     expect(sidebarDark.style.background).toBe('rgb(20, 24, 36)');
   });
+
+  it('renders dedicated Delta Profile, VWAP, and sidebar Python Studio panels', () => {
+    useAppStore.setState({
+      isIndicatorsModalOpen: true,
+      isPythonStudioOpen: false,
+    });
+    render(<IndicatorsModal />);
+
+    // Delta Profile panel shows Delta Profiles & Delta orderflow tools
+    const deltaTab = screen.getByTestId('indicators-pill-delta_profiles');
+    expect(deltaTab).toHaveTextContent('Delta Profile');
+    fireEvent.click(deltaTab);
+    expect(screen.getByTestId('script-row-delta_profile')).toBeInTheDocument();
+    expect(screen.getByTestId('script-row-fixed_range_dp')).toBeInTheDocument();
+    expect(screen.getByTestId('script-row-anchored_delta_profile')).toBeInTheDocument();
+
+    // VWAP panel shows Session VWAP & Anchored VWAP
+    const vwapTab = screen.getByTestId('indicators-pill-vwap');
+    expect(vwapTab).toHaveTextContent('VWAP');
+    fireEvent.click(vwapTab);
+    expect(screen.getByTestId('script-row-vwap')).toBeInTheDocument();
+    expect(screen.getByTestId('script-row-anchored_vwap')).toBeInTheDocument();
+
+    // Python Studio lives inside the left category sidebar & opens Python Studio on click
+    const sidebar = screen.getByTestId('indicators-pill-row');
+    const pyBtn = screen.getByTestId('open-python-studio-btn');
+    expect(sidebar.contains(pyBtn)).toBe(true);
+    fireEvent.click(pyBtn);
+    expect(useAppStore.getState().isIndicatorsModalOpen).toBe(false);
+    expect(useAppStore.getState().isPythonStudioOpen).toBe(true);
+  });
 });

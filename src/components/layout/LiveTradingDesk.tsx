@@ -55,7 +55,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
   const connectTradingAccount = useAppStore((s) => s.connectTradingAccount);
   const armed = useAppStore((s) => s.isLiveChartOrderArmed);
   const setArmed = useAppStore((s) => s.setLiveChartOrderArmed);
-  const recordLiveOrder = useAppStore((s) => s.recordLiveOrder);
+  const placeChartRoutedOrder = useAppStore((s) => s.placeChartRoutedOrder);
   const cancelLiveOrder = useAppStore((s) => s.cancelLiveOrder);
   const closeLiveOrder = useAppStore((s) => s.closeLiveOrder);
   const openTradingBrokerLoginModal = useAppStore((s) => s.openTradingBrokerLoginModal);
@@ -118,7 +118,10 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
 
   const activePositions = useMemo(() => liveOrders.filter((o) => o.status === 'FILLED'), [liveOrders]);
   const openOrders = useMemo(() => liveOrders.filter((o) => o.status === 'OPEN'), [liveOrders]);
-  const closedOrders = useMemo(() => liveOrders.filter((o) => o.status === 'CLOSED'), [liveOrders]);
+  const closedOrders = useMemo(
+    () => liveOrders.filter((o) => o.status === 'CLOSED' || o.status === 'CANCELLED'),
+    [liveOrders],
+  );
 
   const selectedBrokerConnected =
     broker === 'FYERS' ? fyersConnected : broker === 'COINDCX' ? coindcxConnected : exnessConnected;
@@ -207,55 +210,29 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
     const safeSl = slNum !== null && Number.isFinite(slNum) ? slNum : null;
     const safeTp = tpNum !== null && Number.isFinite(tpNum) ? tpNum : null;
 
-    recordLiveOrder({
-      broker,
-      instrumentId: selectedInstrumentId || selectedSymbol,
-      symbol: selectedSymbol || 'BTCUSDT',
+    const route = placeChartRoutedOrder({
       side,
-      orderType,
+      type: orderType,
       qty: parsedQty,
-      price: execPrice,
+      price: orderType === 'MARKET' ? undefined : execPrice,
       stopLoss: safeSl,
       takeProfit: safeTp,
-      status: orderType === 'MARKET' ? 'FILLED' : 'OPEN',
+      symbol: selectedSymbol || 'BTCUSDT',
+      instrumentId: selectedInstrumentId || selectedSymbol,
       currency:
         broker === 'FYERS'
           ? 'INR'
           : broker === 'COINDCX' && (selectedSymbol || '').toUpperCase().endsWith('INR')
             ? 'INR'
             : currency || 'USD',
-      note: selectedBrokerConnected ? `${broker} Live Desk` : `${broker} Staged Live Ticket`,
+      entryReferencePrice: execPrice,
     });
-
-    if (window.insiderview?.tradingBroker?.placeOrder) {
-      void window.insiderview.tradingBroker
-        .placeOrder({
-          broker,
-          symbol: selectedSymbol || 'BTCUSDT',
-          instrumentId: selectedInstrumentId || selectedSymbol,
-          side,
-          orderType,
-          qty: parsedQty,
-          price: execPrice,
-          stopLoss: safeSl,
-          takeProfit: safeTp,
-        })
-        .then((res) => {
-          if (res?.message) {
-            pushNotice(res.message);
-          }
-        })
-        .catch(() => {
-          // Local Live Desk record preserved on dispatch failure
-        });
+    if (!route.ok) {
+      pushNotice(route.reason || 'Order was blocked.');
+      return;
     }
-
-    pushNotice(
-      `${broker} ${side} ${orderType} ${parsedQty} ${selectedSymbol} @ ${execPrice.toFixed(2)} ${
-        orderType === 'MARKET' ? 'recorded as FILLED' : 'queued as OPEN'
-      }.`,
-    );
-    setSubTab(orderType === 'MARKET' ? 'positions' : 'orders');
+    pushNotice(`${broker} ${side} ${orderType} ${parsedQty} ${selectedSymbol} submitted via ${route.routedTo}.`);
+    setSubTab(orderType === 'MARKET' && route.routedTo === 'PAPER' ? 'positions' : 'orders');
   };
 
   return (
@@ -283,7 +260,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               { id: 'ticket', label: 'Live Order Ticket' },
               { id: 'positions', label: `Live Positions (${activePositions.length})` },
               { id: 'orders', label: `Open Orders (${openOrders.length})` },
-              { id: 'closed', label: `Closed Fills (${closedOrders.length})` },
+              { id: 'closed', label: `History (${closedOrders.length})` },
             ] as const
           ).map((t) => (
             <button
@@ -858,7 +835,13 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                   {openOrders.map((ord) => (
                     <tr key={ord.id} style={{ borderBottom: `1px solid ${colors.border}` }}>
                       <td style={{ padding: '6px 8px', color: '#FBBF24' }}>{ord.broker}</td>
-                      <td style={{ padding: '6px 8px', fontWeight: 700 }}>{ord.symbol}</td>
+                      <td style={{ padding: '6px 8px', fontWeight: 700 }}>
+                        {ord.symbol}
+                        <div style={{ marginTop: 3, color: colors.textMuted, fontSize: 9.5, fontWeight: 500 }}>
+                          {ord.executionState || 'LOCAL'}{ord.brokerOrderId ? ` · ${ord.brokerOrderId}` : ''}
+                          {ord.note ? ` · ${ord.note}` : ''}
+                        </div>
+                      </td>
                       <td style={{ padding: '6px 8px' }}>
                         {ord.orderType} · {ord.side}
                       </td>
@@ -897,7 +880,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
           <div>
             {closedOrders.length === 0 ? (
               <div style={{ padding: '20px 0', textAlign: 'center', color: colors.textMuted, fontSize: 11.5 }}>
-                No closed live fills yet.
+                No closed or cancelled orders yet.
               </div>
             ) : (
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'monospace' }}>
@@ -909,7 +892,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                     <th style={{ padding: '6px 8px' }}>Qty (Mult)</th>
                     <th style={{ padding: '6px 8px' }}>Entry → Exit</th>
                     <th style={{ padding: '6px 8px' }}>Fees &amp; Tax</th>
-                    <th style={{ padding: '6px 8px', textAlign: 'right' }}>Net Realized P&amp;L</th>
+                    <th style={{ padding: '6px 8px', textAlign: 'right' }}>Result / Status</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -942,11 +925,13 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                           color: (c.realizedPnl ?? 0) >= 0 ? '#10B981' : '#F43F5E',
                         }}
                       >
-                        {(c.realizedPnl ?? 0) >= 0 ? '+' : ''}
-                        {formatMoney(c.realizedPnl ?? 0, curr)}
-                        {typeof c.realizedPnlPercent === 'number'
-                          ? ` (${c.realizedPnlPercent >= 0 ? '+' : ''}${c.realizedPnlPercent.toFixed(2)}%)`
-                          : ''}
+                        {c.status === 'CANCELLED' ? c.executionState || 'CANCELLED' : <>
+                          {(c.realizedPnl ?? 0) >= 0 ? '+' : ''}
+                          {formatMoney(c.realizedPnl ?? 0, curr)}
+                          {typeof c.realizedPnlPercent === 'number'
+                            ? ` (${c.realizedPnlPercent >= 0 ? '+' : ''}${c.realizedPnlPercent.toFixed(2)}%)`
+                            : ''}
+                        </>}
                       </td>
                     </tr>
                     );

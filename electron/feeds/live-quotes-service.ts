@@ -87,6 +87,7 @@ export class LiveQuotesService {
   private forexCache: CacheSlot<LiveBannerQuoteItem> | null = null;
   private forexInFlight: Promise<LiveBannerQuoteItem | null> | null = null;
   private eurusdPrevCloseCache: CacheSlot<number> | null = null;
+  private dukascopyBackoffUntilMs = 0;
 
   private nseCache: CacheSlot<Record<string, LiveBannerQuoteItem>> | null = null;
   private nseInFlight: Promise<Record<string, LiveBannerQuoteItem>> | null = null;
@@ -221,6 +222,9 @@ export class LiveQuotesService {
   }
 
   private async fetchDukascopyRows(instrument: string, interval: string, limit: number): Promise<Array<[number, number, number, number, number, number]>> {
+    if (Date.now() < this.dukascopyBackoffUntilMs) {
+      throw new Error('HTTP 429 (Dukascopy quote backoff active)');
+    }
     const url = `https://freeserv.dukascopy.com/2.0/index.php?path=chart%2Fjson3&instrument=${encodeURIComponent(instrument)}&offer_side=B&interval=${encodeURIComponent(interval)}&splits=true&stocks=true&time_direction=P&timestamp=${Date.now()}&limit=${limit}&jsonp=cb`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -232,11 +236,28 @@ export class LiveQuotesService {
         },
         signal: controller.signal,
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (res.status === 429) {
+        // Back off for 5 minutes on 429 so banner quote polling NEVER keeps Dukascopy IP-throttled
+        this.dukascopyBackoffUntilMs = Date.now() + 5 * 60_000;
+        throw new Error('HTTP 429');
+      }
+      if (!res.ok) {
+        this.dukascopyBackoffUntilMs = Date.now() + 60_000;
+        throw new Error(`HTTP ${res.status}`);
+      }
       const raw = (await res.text()).trim();
+      if (!/^(?:[a-zA-Z0-9_]+\(\s*)?\[/.test(raw) && /too many requests|rate[- ]?limit|http[\s/]*429/i.test(raw)) {
+        this.dukascopyBackoffUntilMs = Date.now() + 5 * 60_000;
+        throw new Error('HTTP 429');
+      }
       const cleaned = raw.replace(/^[a-zA-Z0-9_]+\(/, '').replace(/\);?$/, '');
       const parsed = JSON.parse(cleaned);
       return Array.isArray(parsed) ? (parsed as Array<[number, number, number, number, number, number]>) : [];
+    } catch (err) {
+      if (Date.now() >= this.dukascopyBackoffUntilMs) {
+        this.dukascopyBackoffUntilMs = Date.now() + 60_000;
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -246,6 +267,9 @@ export class LiveQuotesService {
     const nowMs = Date.now();
     if (this.eurusdPrevCloseCache && nowMs - this.eurusdPrevCloseCache.fetchedAtMs < FOREX_PREV_CLOSE_TTL_MS) {
       return this.eurusdPrevCloseCache.data;
+    }
+    if (nowMs < this.dukascopyBackoffUntilMs) {
+      return this.eurusdPrevCloseCache?.data ?? null;
     }
     try {
       const rows = await this.fetchDukascopyRows('EUR/USD', '1DAY', 2);

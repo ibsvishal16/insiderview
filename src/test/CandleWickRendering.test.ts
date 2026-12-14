@@ -152,4 +152,12 @@ describe('Native tv-engine Candle Wick Rendering & Slim Parity Geometry', () => 
     });
     expect(fpSeries.candleData[0].wickColor).toBe('rgba(0, 0, 0, 0)');
   });
+
+  it('uses TradingView default candle proportions (body/spacing ratio, 1px hairline wick, and 10%/8% margins)', () => {
+    const geom = computeCandleGeometryPx(6, 2);
+    expect(geom.wickWidthPx).toBe(2); // 1.0 CSS px @ 2x DPR
+    expect(geom.bodyWidthPx).toBe(8); // 4.0 CSS px = 66.7% of 6px slot, 2.0 CSS px clean gap
+    expect(DEFAULT_CHART_SETTINGS.scaleMarginTop).toBe(0.1);
+    expect(DEFAULT_CHART_SETTINGS.scaleMarginBottom).toBe(0.08);
+  });
 });

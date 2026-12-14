@@ -77,32 +77,60 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
 
       // -------------------------------------------------------------
       // Stage 2: Backend Process Startup & Readiness (15–25%)
+      // Instant event-driven push via onStatusChanged (fallback 60ms poll)
       // -------------------------------------------------------------
       const pollDeadline = Date.now() + 90000;
       let backendReady = false;
+      let pushError: string | null = null;
+      let resolveWake: (() => void) | null = null;
 
-      while (Date.now() < pollDeadline) {
-        let status: { state: string; errorMessage?: string | null } | null = null;
-        try {
-          status = await bridge.system.getStatus();
-        } catch {
-          // Ignore transient IPC error while backend process is spawning
+      const unsubStatus = bridge.system.onStatusChanged?.((pushed) => {
+        if (!isMountedRef.current || !pushed) return;
+        setBackendStatus(pushed as never);
+        if (pushed.state === 'CONNECTED') {
+          backendReady = true;
+          resolveWake?.();
+        } else if (pushed.state === 'ERROR') {
+          pushError = pushed.errorMessage || 'Local security backend failed to initialize.';
+          resolveWake?.();
         }
-        if (!isMountedRef.current) return;
+      });
 
-        if (status) {
-          setBackendStatus(status as never);
-          if (status.state === 'CONNECTED') {
-            backendReady = true;
-            break;
+      try {
+        while (!backendReady && !pushError && Date.now() < pollDeadline) {
+          let status: { state: string; errorMessage?: string | null } | null = null;
+          try {
+            status = await bridge.system.getStatus();
+          } catch {
+            // Ignore transient IPC error while backend process is spawning
           }
-          if (status.state === 'ERROR') {
-            throw new Error(
-              status.errorMessage || 'Local security backend failed to initialize.',
-            );
+          if (!isMountedRef.current) return;
+
+          if (status) {
+            setBackendStatus(status as never);
+            if (status.state === 'CONNECTED') {
+              backendReady = true;
+              break;
+            }
+            if (status.state === 'ERROR') {
+              pushError = status.errorMessage || 'Local security backend failed to initialize.';
+              break;
+            }
           }
+          await new Promise<void>((r) => {
+            resolveWake = r;
+            setTimeout(() => {
+              resolveWake = null;
+              r();
+            }, isTestEnv ? 10 : 60);
+          });
         }
-        await new Promise((r) => setTimeout(r, isTestEnv ? 10 : 120));
+      } finally {
+        unsubStatus?.();
+      }
+
+      if (pushError) {
+        throw new Error(pushError);
       }
 
       if (!backendReady) {
@@ -133,7 +161,6 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       // -------------------------------------------------------------
       // Stage 4: User Workspace Preferences Restoration (40–55%)
       // -------------------------------------------------------------
-      if (!isTestEnv) await new Promise((r) => setTimeout(r, 40));
       safeUpdate(55, 'Loading chart configurations...');
 
       // -------------------------------------------------------------
@@ -187,34 +214,35 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       } catch {
         // Non-fatal
       }
-      safeUpdate(75, 'Restoring watchlists & scanner...');
+      safeUpdate(75, 'Restoring watchlists & catalog...');
 
       // -------------------------------------------------------------
-      // Stage 6: Watchlists & Scanner Configuration Restoration (75–90%)
+      // Stage 6 & 7 (Parallel): Watchlists/Scanners + Instrument Catalog (75–100%)
       // -------------------------------------------------------------
-      try {
-        await backendClient.fetchScanners();
-      } catch {
-        // Optional scanner error does not block startup
-      }
-      safeUpdate(90, 'Finalizing terminal...');
-
-      // -------------------------------------------------------------
-      // Stage 7: Renderer Readiness & Catalog Verification (90–100%)
-      // -------------------------------------------------------------
-      try {
-        const catalog = await bridge.instruments.list();
-        if (isMountedRef.current && catalog?.instruments) {
-          setInstruments(catalog.instruments);
-        }
-      } catch {
-        // Catalog refresh error is non-fatal
+      const [, catalogOutcome] = await Promise.allSettled([
+        bridge.__isWebRuntime ? Promise.resolve([]) : backendClient.fetchScanners(),
+        bridge.instruments.list(),
+      ]);
+      if (
+        isMountedRef.current &&
+        catalogOutcome.status === 'fulfilled' &&
+        catalogOutcome.value?.instruments
+      ) {
+        setInstruments(catalogOutcome.value.instruments);
       }
 
       safeUpdate(100, 'Terminal ready');
 
-      // Brief completed hold, then smooth fade out
-      if (!isTestEnv) await new Promise((r) => setTimeout(r, 180));
+      // On Web runtime, exit splash immediately to maximize Core Web Vitals (LCP / TTID)
+      if (bridge.__isWebRuntime) {
+        if (isMountedRef.current) {
+          onComplete();
+        }
+        return;
+      }
+
+      // Snappy fade-out once Desktop workspace is ready
+      if (!isTestEnv) await new Promise((r) => setTimeout(r, 50));
       if (!isMountedRef.current) return;
 
       setIsFadingOut(true);
@@ -222,7 +250,7 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
         if (isMountedRef.current) {
           onComplete();
         }
-      }, isTestEnv ? 10 : 250);
+      }, isTestEnv ? 10 : 130);
     } catch (err) {
       if (!isMountedRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
@@ -273,41 +301,47 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       <header className="splash-topbar" data-testid="splash-topbar">
         <div className="splash-topbar-brand">
           <Activity size={14} color="#38bdf8" />
-          <span className="splash-topbar-title">INSIDERVIEW DESKTOP</span>
+          <span className="splash-topbar-title">
+            {typeof window !== 'undefined' && window.insiderview?.__isWebRuntime
+              ? 'INSIDERVIEW WEB'
+              : 'INSIDERVIEW DESKTOP'}
+          </span>
         </div>
         <div className="splash-topbar-drag-spacer" />
-        <div className="splash-window-controls" data-testid="splash-window-controls">
-          <button
-            type="button"
-            className="win-btn win-btn-minimize"
-            data-testid="splash-win-minimize"
-            onClick={handleMinimize}
-            aria-label="Minimize"
-            title="Minimize"
-          >
-            <Minus size={13} />
-          </button>
-          <button
-            type="button"
-            className="win-btn win-btn-maximize"
-            data-testid="splash-win-maximize"
-            onClick={handleToggleMaximize}
-            aria-label="Maximize / Fullscreen"
-            title="Maximize / Fullscreen"
-          >
-            <Square size={11} />
-          </button>
-          <button
-            type="button"
-            className="win-btn win-btn-close close"
-            data-testid="splash-win-close"
-            onClick={handleClose}
-            aria-label="Close"
-            title="Close"
-          >
-            <X size={13} />
-          </button>
-        </div>
+        {!(typeof window !== 'undefined' && window.insiderview?.__isWebRuntime) && (
+          <div className="splash-window-controls" data-testid="splash-window-controls">
+            <button
+              type="button"
+              className="win-btn win-btn-minimize"
+              data-testid="splash-win-minimize"
+              onClick={handleMinimize}
+              aria-label="Minimize"
+              title="Minimize"
+            >
+              <Minus size={13} />
+            </button>
+            <button
+              type="button"
+              className="win-btn win-btn-maximize"
+              data-testid="splash-win-maximize"
+              onClick={handleToggleMaximize}
+              aria-label="Maximize / Fullscreen"
+              title="Maximize / Fullscreen"
+            >
+              <Square size={11} />
+            </button>
+            <button
+              type="button"
+              className="win-btn win-btn-close close"
+              data-testid="splash-win-close"
+              onClick={handleClose}
+              aria-label="Close"
+              title="Close"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
       </header>
 
       <div className="splash-stage">

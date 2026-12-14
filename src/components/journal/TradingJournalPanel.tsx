@@ -1218,16 +1218,16 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
           )}
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <NotebookPen size={16} color="#34D399" />
+            <NotebookPen size={16} color={appTheme === 'light' ? '#059669' : '#34D399'} />
             <span style={{ fontSize: 13.5, fontWeight: 700 }}>Trading Journal &amp; Analytics</span>
             <span
               data-testid="journal-trade-count-badge"
               style={{
                 padding: '2px 7px',
                 borderRadius: 5,
-                backgroundColor: 'rgba(16, 185, 129, 0.16)',
-                border: '1px solid rgba(16, 185, 129, 0.4)',
-                color: '#34D399',
+                backgroundColor: appTheme === 'light' ? '#ECFDF5' : 'rgba(16, 185, 129, 0.16)',
+                border: appTheme === 'light' ? '1px solid #6EE7B7' : '1px solid rgba(16, 185, 129, 0.4)',
+                color: appTheme === 'light' ? '#047857' : '#34D399',
                 fontSize: 10,
                 fontWeight: 700,
               }}
@@ -1308,9 +1308,9 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
               gap: 6,
               padding: '6px 11px',
               borderRadius: 6,
-              backgroundColor: 'rgba(16, 185, 129, 0.16)',
-              border: '1px solid rgba(16, 185, 129, 0.55)',
-              color: '#34D399',
+              backgroundColor: appTheme === 'light' ? '#ECFDF5' : 'rgba(16, 185, 129, 0.16)',
+              border: appTheme === 'light' ? '1px solid #6EE7B7' : '1px solid rgba(16, 185, 129, 0.55)',
+              color: appTheme === 'light' ? '#047857' : '#34D399',
               fontSize: 11.5,
               fontWeight: 600,
               cursor: 'pointer',
@@ -1376,6 +1376,35 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
           >
             <Download size={13} />
             <span>CSV</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="journal-close-btn"
+            aria-label="Close Trading Journal"
+            title={embedded ? 'Close Trading Journal' : 'Close & Return to Chart'}
+            onClick={() => {
+              if (embedded) {
+                setPaperBottomPanelOpen(false);
+              } else {
+                setActiveWorkspace('chart');
+              }
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: 28,
+              height: 28,
+              borderRadius: 6,
+              backgroundColor: palette.panelAlt,
+              border: `1px solid ${palette.border}`,
+              color: palette.textSub,
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            <X size={15} />
           </button>
         </div>
       </div>

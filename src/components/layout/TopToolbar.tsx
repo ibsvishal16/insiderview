@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Clock,
   Columns,
+  GitCompareArrows,
   Grid2X2,
   Plus,
   RefreshCw,
@@ -45,16 +46,6 @@ interface TimeframeGroupDef {
 }
 
 const DEFAULT_TIMEFRAME_GROUPS: readonly TimeframeGroupDef[] = [
-  {
-    group: 'Ticks',
-    unitMatcher: (tf: string) => tf.endsWith('T'),
-    defaultItems: ['100T', '250T', '500T', '1000T'],
-  },
-  {
-    group: 'Seconds',
-    unitMatcher: (tf: string) => tf.endsWith('s'),
-    defaultItems: ['1s', '5s', '15s', '30s'],
-  },
   {
     group: 'Minutes',
     unitMatcher: (tf: string) => tf.endsWith('m'),
@@ -279,6 +270,33 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
       </svg>
     );
   }
+  if (type === 'hlc-bars') {
+    return (
+      <svg {...common}>
+        <line x1="8" y1="4.5" x2="8" y2="19.5" />
+        <line x1="8" y1="9" x2="11.5" y2="9" />
+        <line x1="16" y1="5.5" x2="16" y2="18.5" />
+        <line x1="16" y1="14" x2="19.5" y2="14" />
+      </svg>
+    );
+  }
+  if (type === 'step-line') {
+    return (
+      <svg {...common}>
+        <polyline points="3.5,16.5 9,16.5 9,10.5 15,10.5 15,6 20.5,6" />
+      </svg>
+    );
+  }
+  if (type === 'price-histogram') {
+    return (
+      <svg {...common}>
+        <line x1="5.5" y1="19.5" x2="5.5" y2="12" />
+        <line x1="10" y1="19.5" x2="10" y2="8" />
+        <line x1="14.5" y1="19.5" x2="14.5" y2="11" />
+        <line x1="19" y1="19.5" x2="19" y2="5.5" />
+      </svg>
+    );
+  }
   return (
     <svg {...common}>
       <polyline points="3.5,16.5 8.5,10 13.5,13.5 20.5,6" />
@@ -288,18 +306,20 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
 
 const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string; short: string; group: string }> = [
   { id: 'bar', label: 'Bars', short: 'Bars', group: 'candles' },
+  { id: 'hlc-bars', label: 'HLC bars', short: 'HLC', group: 'candles' },
   { id: 'candlestick', label: 'Candles', short: 'Candles', group: 'candles' },
   { id: 'hollow-candles', label: 'Hollow candles', short: 'Hollow', group: 'candles' },
-  { id: 'volume-candles', label: 'Volume Candles', short: 'Vol Candles', group: 'candles' },
+  { id: 'volume-candles', label: 'Volume Candles (Equivolume)', short: 'Vol Candles', group: 'candles' },
   { id: 'line', label: 'Line', short: 'Line', group: 'line' },
+  { id: 'step-line', label: 'Step line', short: 'Step Line', group: 'line' },
+  { id: 'price-histogram', label: 'Price histogram', short: 'Histogram', group: 'line' },
   { id: 'area', label: 'Area', short: 'Area', group: 'area' },
   { id: 'baseline', label: 'Baseline', short: 'Baseline', group: 'area' },
   { id: 'footprint', label: 'Footprint', short: 'Footprint', group: 'orderflow' },
   { id: 'volume-bars', label: 'Volume bars', short: 'Vol Bars', group: 'orderflow' },
   { id: 'delta-bars', label: 'Delta bars', short: 'Delta Bars', group: 'orderflow' },
-  { id: 'tick-bars', label: 'Tick bars', short: 'Tick Bars', group: 'orderflow' },
   { id: 'heikin-ashi', label: 'Heikin Ashi', short: 'HA', group: 'price' },
-  { id: 'renko', label: 'Renko', short: 'Renko', group: 'price' },
+  { id: 'renko', label: 'Renko (Classic / Mean / Uni)', short: 'Renko', group: 'price' },
   { id: 'line-break', label: 'Line break', short: 'Line break', group: 'price' },
   { id: 'range-bars', label: 'Range (US/X/Z/XV)', short: 'Range', group: 'price' },
   { id: 'reversal-bars', label: 'Reversal bars', short: 'Reversal', group: 'price' },
@@ -364,8 +384,17 @@ export const TopToolbar: React.FC = () => {
   const exitReplay = useAppStore((s) => s.exitReplay);
   const isIndicatorsModalOpen = useAppStore((s) => s.isIndicatorsModalOpen);
   const setIndicatorsModalOpen = useAppStore((s) => s.setIndicatorsModalOpen);
+  const isCompareModalOpen = useAppStore((s) => s.isCompareModalOpen);
+  const setCompareModalOpen = useAppStore((s) => s.setCompareModalOpen);
+  const isCompareActive = useAppStore(
+    (s) => s.compareOverlayConfig.enabled || s.mansfieldRsConfig.enabled,
+  );
   const activeWorkspace = useAppStore((s) => s.activeWorkspace);
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
+  const sessionFilterMode = useAppStore((s) => s.chartSettings.sessionFilterMode ?? 'ETH');
+  const updateChartSettings = useAppStore((s) => s.updateChartSettings);
+  const appTheme = useAppStore((s) => s.appTheme);
+  const isLightTheme = appTheme === 'light';
 
   const anyMenuOpen = openMenu !== null || isHeaderSearchOpen;
 
@@ -1331,6 +1360,83 @@ export const TopToolbar: React.FC = () => {
       </div>
 
       <div className="toolbar-separator" />
+
+      {/* 1-Click ETH / RTH Session Filter Toggle */}
+      <button
+        type="button"
+        className={`tf-btn ${sessionFilterMode === 'RTH' ? 'active' : ''}`}
+        data-testid="toolbar-session-filter-btn"
+        onClick={() =>
+          updateChartSettings({
+            sessionFilterMode: sessionFilterMode === 'RTH' ? 'ETH' : 'RTH',
+          })
+        }
+        title={
+          sessionFilterMode === 'RTH'
+            ? 'Regular Trading Hours (RTH) active — click for Extended Hours (ETH)'
+            : 'Extended Trading Hours (ETH / All Sessions) active — click to filter to RTH'
+        }
+        aria-label="Toggle RTH/ETH Session Hours"
+        aria-pressed={sessionFilterMode === 'RTH'}
+        style={{
+          fontSize: '11px',
+          fontWeight: 700,
+          letterSpacing: '0.3px',
+          padding: '0 7px',
+          color:
+            sessionFilterMode === 'RTH'
+              ? isLightTheme
+                ? '#B45309'
+                : '#FACC15'
+              : undefined,
+          background:
+            sessionFilterMode === 'RTH'
+              ? isLightTheme
+                ? '#FEF3C7'
+                : 'rgba(250, 204, 21, 0.14)'
+              : undefined,
+          borderColor:
+            sessionFilterMode === 'RTH' && isLightTheme ? '#F59E0B' : undefined,
+        }}
+      >
+        {sessionFilterMode}
+      </button>
+
+      {/* Compare Symbol & Mansfield RS Button */}
+      <button
+        type="button"
+        className={`tf-btn ${isCompareModalOpen || isCompareActive ? 'active' : ''}`}
+        data-testid="header-compare-btn"
+        onClick={() => {
+          closeHeaderSearch();
+          setOpenMenu(null);
+          setCompareModalOpen(true);
+        }}
+        title="Compare Symbol Overlay & Mansfield Relative Strength (RS Line)"
+        aria-label="Compare symbol and Mansfield RS"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '4px',
+          color:
+            isCompareModalOpen || isCompareActive
+              ? isLightTheme
+                ? '#0369A1'
+                : '#22D3EE'
+              : undefined,
+          background:
+            isCompareModalOpen || isCompareActive
+              ? isLightTheme
+                ? '#E0F2FE'
+                : 'rgba(34, 211, 238, 0.12)'
+              : undefined,
+          borderColor:
+            (isCompareModalOpen || isCompareActive) && isLightTheme ? '#38BDF8' : undefined,
+        }}
+      >
+        <GitCompareArrows size={14} />
+        <span style={{ fontSize: '12px', fontWeight: 600 }}>Compare</span>
+      </button>
 
       {/* Indicators Button */}
       <button

@@ -448,4 +448,221 @@ describe('Storage & Durability 100% Upgrade', () => {
       await engine.stop();
     }
   });
+
+  it('retains disk-backed Time & Sales and Large Orders across repeated calls after hot ring-buffer hydration', async () => {
+    const dir = makeTempDir('iv-storage-hydrate-');
+    tempDirs.push(dir);
+
+    const engine1 = new StorageEngine({
+      baseDir: dir,
+      flushIntervalMs: 50,
+      enableBootBackup: false,
+      enableTickJournal: false,
+    });
+    await engine1.start();
+    const t0 = Date.UTC(2025, 0, 10, 14, 0, 0);
+    await engine1.ingestTimeSales(
+      [
+        makeTick({ tradeId: 'disk-1', qty: 0.8, price: 100_000, quoteValue: 80_000, timestampMs: t0 + 1000 }),
+        makeTick({ tradeId: 'disk-2', qty: 1.2, price: 100_000, quoteValue: 120_000, timestampMs: t0 + 2000 }),
+        makeTick({ tradeId: 'disk-3', qty: 0.4, price: 100_000, quoteValue: 0, timestampMs: t0 + 3000 }), // quoteValue=0 falls back to price*qty ($40K)
+      ],
+      { autoDetectLargeOrderThreshold: 50_000 },
+    );
+    await engine1.stop();
+
+    const engine2 = new StorageEngine({
+      baseDir: dir,
+      flushIntervalMs: 50,
+      enableBootBackup: false,
+      enableTickJournal: false,
+    });
+    await engine2.start();
+    try {
+      // Call #1 hydrates hot cache from DuckDB; Call #2 uses hydrated path -> BOTH must preserve all historical records!
+      const ts1 = await engine2.getTimeSales({ instrumentId: 'BINANCE_SPOT:BTCUSDT', limit: 50 });
+      const ts2 = await engine2.getTimeSales({ instrumentId: 'BINANCE_SPOT:BTCUSDT', limit: 50 });
+      expect(ts1.ticks.map((t) => t.tradeId)).toEqual(['disk-3', 'disk-2', 'disk-1']);
+      expect(ts2.ticks.map((t) => t.tradeId)).toEqual(['disk-3', 'disk-2', 'disk-1']);
+      expect(ts2.ticks.find((t) => t.tradeId === 'disk-3')?.quoteValue).toBe(40_000);
+
+      const lo1 = await engine2.getLargeOrders({ instrumentId: 'BINANCE_SPOT:BTCUSDT', limit: 50 });
+      const lo2 = await engine2.getLargeOrders({ instrumentId: 'BINANCE_SPOT:BTCUSDT', limit: 50 });
+      expect(lo1.events.map((e) => e.qty)).toEqual([1.2, 0.8]);
+      expect(lo2.events.map((e) => e.qty)).toEqual([1.2, 0.8]);
+    } finally {
+      await engine2.stop();
+    }
+  });
+
+  it('deduplicates intra-batch large_orders, updates SQLite alert/position fields, guards non-finite inputs, purges depth/large-order Parquet, and blocks post-close DuckDB reopen', async () => {
+    const dir = makeTempDir('iv-db-audit-fixes-');
+    tempDirs.push(dir);
+
+    const engine = new StorageEngine({
+      baseDir: dir,
+      flushIntervalMs: 50,
+      enableBootBackup: false,
+      enableTickJournal: false,
+    });
+    await engine.start();
+
+    try {
+      const nowMs = Date.now();
+
+      // 1. Intra-batch duplicate event_id in large_orders must not poison-pill DuckDB ON CONFLICT
+      await engine.marketStore.insertLargeOrdersBatch([
+        {
+          eventId: 'dup-ev-1',
+          instrumentId: 'BINANCE_SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE',
+          timestampMs: nowMs,
+          price: 95_000,
+          qty: 2,
+          notionalValue: 190_000,
+          side: 'BUY',
+          eventType: 'WHALE_TRADE',
+          thresholdUsed: 50_000,
+        },
+        {
+          eventId: 'dup-ev-1',
+          instrumentId: 'BINANCE_SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE',
+          timestampMs: nowMs + 500,
+          price: 95_100,
+          qty: 3,
+          notionalValue: 285_300,
+          side: 'BUY',
+          eventType: 'WHALE_TRADE',
+          thresholdUsed: 50_000,
+        },
+      ]);
+      const loRes = await engine.marketStore.queryLargeOrders({ instrumentId: 'BINANCE_SPOT:BTCUSDT', limit: 10 });
+      expect(loRes).toHaveLength(1);
+      expect(loRes[0].qty).toBe(3);
+
+      // 2. SQLite upsertPriceAlert & upsertPaperPosition must persist edited condition/target_price/entry_price
+      engine.appStore.upsertPriceAlert({
+        id: 'al-1',
+        instrumentId: 'BINANCE_SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        condition: 'CROSS_ABOVE',
+        targetPrice: 95_000,
+        status: 'ACTIVE',
+        note: 'initial',
+        triggeredPrice: null,
+        createdAtMs: nowMs,
+        triggeredAtMs: null,
+        updatedAtMs: nowMs,
+      });
+      engine.appStore.upsertPriceAlert({
+        id: 'al-1',
+        instrumentId: 'BINANCE_SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        condition: 'CROSS_BELOW',
+        targetPrice: 92_500,
+        status: 'ACTIVE',
+        note: 'edited',
+        triggeredPrice: null,
+        createdAtMs: nowMs,
+        triggeredAtMs: null,
+        updatedAtMs: nowMs + 1000,
+      });
+      const alerts = engine.appStore.listPriceAlerts('BINANCE_SPOT:BTCUSDT');
+      expect(alerts[0].condition).toBe('CROSS_BELOW');
+      expect(alerts[0].targetPrice).toBe(92_500);
+
+      engine.appStore.upsertPaperPosition({
+        id: 'pos-1',
+        instrumentId: 'BINANCE_SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        side: 'BUY',
+        qty: 1,
+        entryPrice: 95_000,
+        currentPrice: 95_100,
+        stopLoss: null,
+        takeProfit: null,
+        realizedPnl: 0,
+        status: 'OPEN',
+        openedAtMs: nowMs,
+        closedAtMs: null,
+        updatedAtMs: nowMs,
+      });
+      engine.appStore.upsertPaperPosition({
+        id: 'pos-1',
+        instrumentId: 'BINANCE_SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        side: 'BUY',
+        qty: 2,
+        entryPrice: 94_500,
+        currentPrice: 94_600,
+        stopLoss: null,
+        takeProfit: null,
+        realizedPnl: 0,
+        status: 'OPEN',
+        openedAtMs: nowMs,
+        closedAtMs: null,
+        updatedAtMs: nowMs + 1000,
+      });
+      const positions = engine.appStore.listPaperPositions('OPEN');
+      expect(positions[0].qty).toBe(2);
+      expect(positions[0].entryPrice).toBe(94_500);
+
+      // 3. Non-finite sequence in depth snapshot + non-finite query limits must not throw
+      await engine.marketStore.insertDepthSnapshotsBatch([
+        {
+          instrumentId: 'BINANCE_SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE',
+          productType: 'SPOT',
+          timestampMs: nowMs,
+          sequence: Number.NaN,
+          tickSize: 1,
+          bestBid: 95_000,
+          bestAsk: 95_001,
+          bids: [{ price: 95_000, quantity: 5 }],
+          asks: [{ price: 95_001, quantity: 4 }],
+        },
+      ]);
+      const snaps = await engine.marketStore.queryDepthSnapshots({
+        instrumentId: 'BINANCE_SPOT:BTCUSDT',
+        limit: Number.NaN,
+      });
+      expect(snaps).toHaveLength(1);
+      expect(snaps[0].sequence).toBeNull();
+
+      // 4. Archive large_orders to Parquet atomically (zero .tmp left), then purgeInstrumentCache must clear depth + Parquet
+      await engine.marketStore.archiveToParquet();
+      const tmpFiles = fs
+        .readdirSync(dir, { recursive: true })
+        .map(String)
+        .filter((f) => f.endsWith('.parquet.tmp'));
+      expect(tmpFiles).toHaveLength(0);
+
+      await engine.purgeInstrumentCache('BINANCE_SPOT:BTCUSDT');
+      const snapsAfter = await engine.marketStore.queryDepthSnapshots({ instrumentId: 'BINANCE_SPOT:BTCUSDT' });
+      const loAfter = await engine.marketStore.queryLargeOrders({ instrumentId: 'BINANCE_SPOT:BTCUSDT' });
+      expect(snapsAfter).toHaveLength(0);
+      expect(loAfter).toHaveLength(0);
+
+      // 5. Non-finite startTimeMs/endTimeMs/limit in queryCandles must not produce invalid SQL
+      const safeCandles = await engine.marketStore.queryCandles({
+        instrumentId: 'BINANCE_SPOT:BTCUSDT',
+        timeframe: '1m',
+        limit: Number.POSITIVE_INFINITY,
+        startTimeMs: Number.NaN,
+        endTimeMs: Number.POSITIVE_INFINITY,
+      });
+      expect(Array.isArray(safeCandles)).toBe(true);
+    } finally {
+      await engine.stop();
+    }
+
+    // 6. After stop(), DuckDbMarketStore must reject late operations instead of silently re-opening
+    await expect(
+      engine.marketStore.queryCandles({ instrumentId: 'BINANCE_SPOT:BTCUSDT', timeframe: '1m' }),
+    ).rejects.toThrow(/closed/i);
+  });
 });

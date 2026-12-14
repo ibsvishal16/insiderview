@@ -90,6 +90,9 @@ export interface VolumeProfileComputeOptions {
 export interface DevelopingPocPoint {
   timeSec: number;
   pocPrice: number;
+  vahPrice: number;
+  valPrice: number;
+  sessionIndex?: number;
 }
 
 export interface NakedPocLevel {
@@ -558,12 +561,15 @@ export function computeVolumeProfile(
 }
 
 /**
- * Compute Developing POC (dPOC) step path across a sequence of candles.
- * Shows how institutional fair value migrated bar-by-bar during the range/session.
+ * Compute Developing POC (dPOC) + Developing Value Area (dVAH / dVAL) step path across a sequence of candles.
+ * Shows how institutional fair value and the 70% value area migrated bar-by-bar during the range/session.
  */
 export function computeDevelopingPocPath(
   candles: CanonicalCandle[],
-  options: Pick<VolumeProfileComputeOptions, 'rowsCount' | 'rowSize' | 'rowsLayout' | 'pipSize' | 'provider' | 'productType'> = {},
+  options: Pick<
+    VolumeProfileComputeOptions,
+    'rowsCount' | 'rowSize' | 'rowsLayout' | 'pipSize' | 'provider' | 'productType' | 'valueAreaPercent'
+  > = {},
 ): DevelopingPocPoint[] {
   if (!candles || candles.length < 2) return [];
   let minPrice = Infinity;
@@ -577,6 +583,7 @@ export function computeDevelopingPocPath(
   const pipSize = options.pipSize && options.pipSize > 0 ? options.pipSize : 0.0001;
   const provUpper = (options.provider || '').toUpperCase();
   const isForex = options.productType === 'FOREX' || provUpper === 'EXNESS_API' || provUpper === 'EXNESS';
+  const vaPct = Math.max(10, Math.min(95, options.valueAreaPercent ?? 70)) / 100;
 
   let rowsCount: number;
   if (options.rowsLayout === 'ticks_per_row') {
@@ -592,6 +599,7 @@ export function computeDevelopingPocPath(
 
   let pocIdx = 0;
   let maxVol = 0;
+  let cumTotalVol = 0;
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
@@ -630,24 +638,94 @@ export function computeDevelopingPocPath(
       const rp = minPrice + (r + 0.5) * priceStep;
       const inBody = bodySpan > 0 && rp >= bodyLow && rp <= bodyHigh;
       const w = inBody ? 0.7 : bodySpan > 0 ? 0.3 : 1.0;
-      rowVol[r] += vol * w * invW;
+      const addV = vol * w * invW;
+      rowVol[r] += addV;
+      cumTotalVol += addV;
       if (rowVol[r] > maxVol) {
         maxVol = rowVol[r];
         pocIdx = r;
       }
     }
+
+    // Expand 70% Value Area outward from running POC (standard Market Profile algorithm)
+    let loIdx = pocIdx;
+    let hiIdx = pocIdx;
+    let vaVol = rowVol[pocIdx];
+    const targetVaVol = cumTotalVol * vaPct;
+    while (vaVol < targetVaVol && (loIdx > 0 || hiIdx < rowsCount - 1)) {
+      const upVol = hiIdx + 1 < rowsCount ? rowVol[hiIdx + 1] : -1;
+      const dnVol = loIdx - 1 >= 0 ? rowVol[loIdx - 1] : -1;
+      if (upVol >= dnVol && hiIdx + 1 < rowsCount) {
+        hiIdx += 1;
+        vaVol += rowVol[hiIdx];
+      } else if (loIdx - 1 >= 0) {
+        loIdx -= 1;
+        vaVol += rowVol[loIdx];
+      } else {
+        break;
+      }
+    }
+
     const pocPrice = minPrice + (pocIdx + 0.5) * priceStep;
+    const vahPrice = minPrice + (hiIdx + 1) * priceStep;
+    const valPrice = minPrice + loIdx * priceStep;
     const timeSec = Math.floor(c.openTimeMs / 1000);
+    const prev = points.length > 0 ? points[points.length - 1] : null;
+    const eps = priceStep * 0.25;
     if (
-      points.length === 0 ||
-      Math.abs(points[points.length - 1].pocPrice - pocPrice) > priceStep * 0.25 ||
+      !prev ||
+      Math.abs(prev.pocPrice - pocPrice) > eps ||
+      Math.abs(prev.vahPrice - vahPrice) > eps ||
+      Math.abs(prev.valPrice - valPrice) > eps ||
       i === candles.length - 1
     ) {
-      points.push({ timeSec, pocPrice });
+      points.push({ timeSec, pocPrice, vahPrice, valPrice });
     }
   }
 
   return points;
+}
+
+/**
+ * ATAS Dynamic Levels:
+ * Computes Developing POC / VAH / VAL reset cleanly at each daily UTC session boundary
+ * (or across the entire visible range when resetMode === 'visible').
+ */
+export function computeSessionDevelopingLevels(
+  candles: CanonicalCandle[],
+  options: Pick<
+    VolumeProfileComputeOptions,
+    'rowsCount' | 'rowSize' | 'rowsLayout' | 'pipSize' | 'provider' | 'productType' | 'valueAreaPercent'
+  > & { resetMode?: 'daily' | 'visible' } = {},
+): DevelopingPocPoint[] {
+  if (!candles || candles.length < 2) return [];
+  if (options.resetMode === 'visible') {
+    return computeDevelopingPocPath(candles, options).map((pt) => ({ ...pt, sessionIndex: 0 }));
+  }
+
+  const dayBuckets = new Map<number, CanonicalCandle[]>();
+  for (let i = 0; i < candles.length; i += 1) {
+    const c = candles[i];
+    const dayKey = Math.floor(c.openTimeMs / 86_400_000);
+    let bucket = dayBuckets.get(dayKey);
+    if (!bucket) {
+      bucket = [];
+      dayBuckets.set(dayKey, bucket);
+    }
+    bucket.push(c);
+  }
+
+  const sortedDays = Array.from(dayBuckets.keys()).sort((a, b) => a - b);
+  const out: DevelopingPocPoint[] = [];
+  for (let sIdx = 0; sIdx < sortedDays.length; sIdx += 1) {
+    const sessCandles = dayBuckets.get(sortedDays[sIdx]);
+    if (!sessCandles || sessCandles.length < 2) continue;
+    const pts = computeDevelopingPocPath(sessCandles, options);
+    for (let k = 0; k < pts.length; k += 1) {
+      out.push({ ...pts[k], sessionIndex: sIdx });
+    }
+  }
+  return out;
 }
 
 /**

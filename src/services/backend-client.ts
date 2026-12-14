@@ -22,6 +22,8 @@ import {
 } from './trading/OptionPricingEngine';
 import type { InstrumentTickerSnapshot, OptionPositionMeta } from '../types/market';
 import { mergeCandlePreservingRange } from '../utils/candle-merge';
+import { answerOfflineInsiderviewQuestion } from '../utils/offlineAiKnowledge';
+import { sharedCloudSyncClient } from './cloudSyncClient';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
   sanitizeChartTemplates,
@@ -51,6 +53,7 @@ import type {
   Instrument,
   OptionChainSnapshot,
   OrderBookSnapshotView,
+  OrderBookHistorySnapshot,
   Timeframe,
   TimeSalesResponse,
   UserWorkspacePreferences,
@@ -886,6 +889,7 @@ export class BackendCommunicationClient {
     email: string;
     password: string;
     rememberMe?: boolean;
+    serverUrl?: string;
   }): Promise<AuthSessionResponse> {
     if (!window.insiderview?.auth) {
       return { authenticated: false, error: 'Authentication bridge unavailable.' };
@@ -901,6 +905,7 @@ export class BackendCommunicationClient {
     confirmPassword: string;
     acceptTerms: boolean;
     rememberMe?: boolean;
+    serverUrl?: string;
   }): Promise<AuthSessionResponse> {
     if (!window.insiderview?.auth) {
       return { authenticated: false, error: 'Authentication bridge unavailable.' };
@@ -911,9 +916,90 @@ export class BackendCommunicationClient {
 
   public async logoutUser(): Promise<void> {
     this.invalidateCache();
+    sharedCloudSyncClient.logout();
     if (window.insiderview?.auth) {
       await window.insiderview.auth.logout();
     }
+  }
+
+  public async loginWithCloudToken(params: {
+    cloudToken: string;
+    serverUrl?: string;
+    provider?: 'GOOGLE' | 'EMAIL_OTP' | 'CLOUD_SYNC';
+    rememberMe?: boolean;
+  }): Promise<AuthSessionResponse> {
+    if (!window.insiderview?.auth?.loginWithCloudToken) {
+      return { authenticated: false, error: 'Cloud authentication bridge unavailable.' };
+    }
+    this.invalidateCache();
+    return window.insiderview.auth.loginWithCloudToken(params);
+  }
+
+  public async verifyEmailOtpAndLogin(params: {
+    email: string;
+    code: string;
+    serverUrl?: string;
+    rememberMe?: boolean;
+  }): Promise<
+    AuthSessionResponse & {
+      cloudToken?: string;
+      cloudUser?: { id: string; email: string; displayName: string };
+    }
+  > {
+    if (!window.insiderview?.auth?.verifyEmailOtpAndLogin) {
+      return { authenticated: false, error: 'Single-hop OTP bridge unavailable.' };
+    }
+    this.invalidateCache();
+    return window.insiderview.auth.verifyEmailOtpAndLogin(params);
+  }
+
+  public async pollGoogleOAuthAndLogin(params: {
+    state: string;
+    serverUrl?: string;
+    rememberMe?: boolean;
+  }): Promise<{
+    ok?: boolean;
+    status?: 'pending' | 'completed' | 'error' | 'expired';
+    cloudToken?: string;
+    cloudUser?: { id: string; email: string; displayName: string };
+    session?: AuthSessionResponse;
+    error?: string;
+  } | null> {
+    if (!window.insiderview?.auth?.pollGoogleOAuthAndLogin) {
+      return null;
+    }
+    const res = await window.insiderview.auth.pollGoogleOAuthAndLogin(params);
+    if (res?.status === 'completed') {
+      this.invalidateCache();
+    }
+    return res;
+  }
+
+  public async resetPasswordWithEmailOtp(params: {
+    email: string;
+    code: string;
+    newPassword: string;
+    serverUrl?: string;
+    rememberMe?: boolean;
+  }): Promise<
+    AuthSessionResponse & {
+      passwordReset?: boolean;
+      cloudToken?: string;
+      cloudUser?: { id: string; email: string; displayName: string };
+    }
+  > {
+    if (!window.insiderview?.auth?.resetPasswordWithEmailOtp) {
+      return { authenticated: false, error: 'Password reset bridge unavailable.' };
+    }
+    this.invalidateCache();
+    return window.insiderview.auth.resetPasswordWithEmailOtp(params);
+  }
+
+  public async openExternalOAuth(url: string): Promise<boolean> {
+    if (!window.insiderview?.auth?.openExternalOAuth) {
+      return false;
+    }
+    return window.insiderview.auth.openExternalOAuth(url);
   }
 
   public async importLegacyWorkspace(importValues: boolean): Promise<{
@@ -1394,11 +1480,23 @@ export class BackendCommunicationClient {
     return window.insiderview.orderbook.resync(params);
   }
 
+  public async fetchOrderBookHistory(params: {
+    instrumentId: string;
+    startTimeMs?: number;
+    endTimeMs?: number;
+    limit?: number;
+  }): Promise<OrderBookHistorySnapshot[]> {
+    if (!window.insiderview?.orderbook?.history) return [];
+    return window.insiderview.orderbook.history(params);
+  }
+
   public async fetchTimeSales(params: {
     instrumentId?: string;
     symbol: string;
     limit?: number;
     seedRecent?: boolean;
+    startTimeMs?: number;
+    endTimeMs?: number;
   }): Promise<TimeSalesResponse> {
     const fallbackId = (params.instrumentId || params.symbol).trim().toUpperCase();
     if (!window.insiderview?.timesales) {
@@ -1676,7 +1774,7 @@ export class BackendCommunicationClient {
       }
     }
 
-    if (!result) {
+    if (!result && !this.isWebRuntime()) {
       const port = useAppStore.getState().backendStatus?.port || 64359;
       try {
         const query = new URLSearchParams({ underlying, provider });
@@ -1770,14 +1868,16 @@ export class BackendCommunicationClient {
       if (window.insiderview?.scanner?.nseMovers) {
         return await window.insiderview.scanner.nseMovers({ universe, limit });
       }
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      const query = new URLSearchParams({
-        universe,
-        limit: String(limit),
-      });
-      const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/nse-movers?${query.toString()}`);
-      if (res.ok) {
-        return await res.json();
+      if (!this.isWebRuntime()) {
+        const port = useAppStore.getState().backendStatus?.port || 64359;
+        const query = new URLSearchParams({
+          universe,
+          limit: String(limit),
+        });
+        const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/nse-movers?${query.toString()}`);
+        if (res.ok) {
+          return await res.json();
+        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchNseTopMovers error:', err);
@@ -1820,11 +1920,13 @@ export class BackendCommunicationClient {
           ? { market, thresholdPct, wallFilter, forceRefresh: true }
           : { market, thresholdPct, wallFilter };
         const ipcWalls = await window.insiderview.scanner.optionWalls(ipcParams);
-        if (ipcWalls && Array.isArray(ipcWalls.results) && ipcWalls.results.length > 0) {
-          this.optionWallScanCache.set(cacheKey, { atMs: Date.now(), data: ipcWalls });
+        if (ipcWalls && Array.isArray(ipcWalls.results) && (ipcWalls.results.length > 0 || this.isWebRuntime())) {
+          if (ipcWalls.results.length > 0) {
+            this.optionWallScanCache.set(cacheKey, { atMs: Date.now(), data: ipcWalls });
+          }
           return ipcWalls;
         }
-      } else {
+      } else if (!this.isWebRuntime()) {
         const port = useAppStore.getState().backendStatus?.port || 64359;
         const query = new URLSearchParams({
           market,
@@ -2029,14 +2131,16 @@ export class BackendCommunicationClient {
       if (window.insiderview?.scanner?.fiiDii) {
         return await window.insiderview.scanner.fiiDii({ days, refresh });
       }
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      const query = new URLSearchParams({
-        days: String(days),
-        refresh: refresh ? 'true' : 'false',
-      });
-      const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/fii-dii?${query.toString()}`);
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').FiiDiiFlowResponse;
+      if (!this.isWebRuntime()) {
+        const port = useAppStore.getState().backendStatus?.port || 64359;
+        const query = new URLSearchParams({
+          days: String(days),
+          refresh: refresh ? 'true' : 'false',
+        });
+        const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/fii-dii?${query.toString()}`);
+        if (res.ok) {
+          return (await res.json()) as import('../types/market').FiiDiiFlowResponse;
+        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchFiiDiiFlow failed:', err);
@@ -2077,16 +2181,18 @@ export class BackendCommunicationClient {
       if (window.insiderview?.scanner?.sectorRotation) {
         return await window.insiderview.scanner.sectorRotation({ timeframe, refresh });
       }
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      const query = new URLSearchParams({
-        timeframe,
-        refresh: refresh ? 'true' : 'false',
-      });
-      const res = await fetch(
-        `http://127.0.0.1:${port}/api/v1/scanner/sector-rotation?${query.toString()}`,
-      );
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').SectorRotationResponse;
+      if (!this.isWebRuntime()) {
+        const port = useAppStore.getState().backendStatus?.port || 64359;
+        const query = new URLSearchParams({
+          timeframe,
+          refresh: refresh ? 'true' : 'false',
+        });
+        const res = await fetch(
+          `http://127.0.0.1:${port}/api/v1/scanner/sector-rotation?${query.toString()}`,
+        );
+        if (res.ok) {
+          return (await res.json()) as import('../types/market').SectorRotationResponse;
+        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchSectorRotation failed:', err);
@@ -2136,18 +2242,20 @@ export class BackendCommunicationClient {
           refresh,
         });
       }
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      const query = new URLSearchParams({
-        horizon,
-        bucketFilter,
-        scope,
-        refresh: refresh ? 'true' : 'false',
-      });
-      const res = await fetch(
-        `http://127.0.0.1:${port}/api/v1/scanner/fo-buildup?${query.toString()}`,
-      );
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').FoBuildupScanResponse;
+      if (!this.isWebRuntime()) {
+        const port = useAppStore.getState().backendStatus?.port || 64359;
+        const query = new URLSearchParams({
+          horizon,
+          bucketFilter,
+          scope,
+          refresh: refresh ? 'true' : 'false',
+        });
+        const res = await fetch(
+          `http://127.0.0.1:${port}/api/v1/scanner/fo-buildup?${query.toString()}`,
+        );
+        if (res.ok) {
+          return (await res.json()) as import('../types/market').FoBuildupScanResponse;
+        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchFoBuildupScan failed:', err);
@@ -2194,19 +2302,21 @@ export class BackendCommunicationClient {
           refresh,
         });
       }
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      const query = new URLSearchParams({
-        universe,
-        minDelivPct: String(minDelivPct),
-        minVolRatio: String(minVolRatio),
-        signalFilter,
-        refresh: refresh ? 'true' : 'false',
-      });
-      const res = await fetch(
-        `http://127.0.0.1:${port}/api/v1/scanner/delivery?${query.toString()}`,
-      );
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').DeliveryScanResponse;
+      if (!this.isWebRuntime()) {
+        const port = useAppStore.getState().backendStatus?.port || 64359;
+        const query = new URLSearchParams({
+          universe,
+          minDelivPct: String(minDelivPct),
+          minVolRatio: String(minVolRatio),
+          signalFilter,
+          refresh: refresh ? 'true' : 'false',
+        });
+        const res = await fetch(
+          `http://127.0.0.1:${port}/api/v1/scanner/delivery?${query.toString()}`,
+        );
+        if (res.ok) {
+          return (await res.json()) as import('../types/market').DeliveryScanResponse;
+        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchDeliveryScan failed:', err);
@@ -2250,17 +2360,19 @@ export class BackendCommunicationClient {
           refresh,
         });
       }
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      const query = new URLSearchParams({
-        viewFilter,
-        sortBy,
-        refresh: refresh ? 'true' : 'false',
-      });
-      const res = await fetch(
-        `http://127.0.0.1:${port}/api/v1/scanner/fo-ban?${query.toString()}`,
-      );
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').FoBanMwplResponse;
+      if (!this.isWebRuntime()) {
+        const port = useAppStore.getState().backendStatus?.port || 64359;
+        const query = new URLSearchParams({
+          viewFilter,
+          sortBy,
+          refresh: refresh ? 'true' : 'false',
+        });
+        const res = await fetch(
+          `http://127.0.0.1:${port}/api/v1/scanner/fo-ban?${query.toString()}`,
+        );
+        if (res.ok) {
+          return (await res.json()) as import('../types/market').FoBanMwplResponse;
+        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchFoBanMwpl failed:', err);
@@ -2306,18 +2418,20 @@ export class BackendCommunicationClient {
           refresh,
         });
       }
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      const query = new URLSearchParams({
-        windowDays: String(windowDays),
-        universe,
-        categoryFilter,
-        refresh: refresh ? 'true' : 'false',
-      });
-      const res = await fetch(
-        `http://127.0.0.1:${port}/api/v1/scanner/events?${query.toString()}`,
-      );
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').CorporateEventsResponse;
+      if (!this.isWebRuntime()) {
+        const port = useAppStore.getState().backendStatus?.port || 64359;
+        const query = new URLSearchParams({
+          windowDays: String(windowDays),
+          universe,
+          categoryFilter,
+          refresh: refresh ? 'true' : 'false',
+        });
+        const res = await fetch(
+          `http://127.0.0.1:${port}/api/v1/scanner/events?${query.toString()}`,
+        );
+        if (res.ok) {
+          return (await res.json()) as import('../types/market').CorporateEventsResponse;
+        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchEventCalendar failed:', err);
@@ -2356,17 +2470,19 @@ export class BackendCommunicationClient {
           refresh,
         });
       }
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      const query = new URLSearchParams({
-        market,
-        signalFilter,
-        refresh: String(refresh),
-      });
-      const res = await fetch(
-        `http://127.0.0.1:${port}/api/v1/scanner/orderflow?${query.toString()}`,
-      );
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').OrderflowScannerResponse;
+      if (!this.isWebRuntime()) {
+        const port = useAppStore.getState().backendStatus?.port || 64359;
+        const query = new URLSearchParams({
+          market,
+          signalFilter,
+          refresh: String(refresh),
+        });
+        const res = await fetch(
+          `http://127.0.0.1:${port}/api/v1/scanner/orderflow?${query.toString()}`,
+        );
+        if (res.ok) {
+          return (await res.json()) as import('../types/market').OrderflowScannerResponse;
+        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchOrderflowScanner failed:', err);
@@ -2398,15 +2514,17 @@ export class BackendCommunicationClient {
     if (prov === 'BINANCE') {
       prov = 'DERIBIT';
     }
-    const port = useAppStore.getState().backendStatus?.port || 64359;
-    try {
-      const query = new URLSearchParams({ provider: prov });
-      const res = await fetch(`http://127.0.0.1:${port}/api/v1/options/underlyings?${query.toString()}`);
-      if (res.ok) {
-        return await res.json();
+    if (!this.isWebRuntime()) {
+      const port = useAppStore.getState().backendStatus?.port || 64359;
+      try {
+        const query = new URLSearchParams({ provider: prov });
+        const res = await fetch(`http://127.0.0.1:${port}/api/v1/options/underlyings?${query.toString()}`);
+        if (res.ok) {
+          return await res.json();
+        }
+      } catch {
+        // IPC or HTTP fallback
       }
-    } catch {
-      // IPC or HTTP fallback
     }
 
     const deribitUnderlyings = ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX', 'TRX', 'HYPE'];
@@ -2729,6 +2847,10 @@ export class BackendCommunicationClient {
   // Phase 6 Declarative Scanner & Unified Alert Engine Client APIs (ISTS-6.5)
   // =========================================================================
 
+  private isWebRuntime(): boolean {
+    return Boolean(typeof window !== 'undefined' && window.insiderview?.__isWebRuntime);
+  }
+
   private getBaseApiUrl(): string {
     const port = useAppStore.getState().backendStatus?.port || 64359;
     return `http://127.0.0.1:${port}/api/v1`;
@@ -2738,6 +2860,7 @@ export class BackendCommunicationClient {
     provider?: string;
     product_type?: string;
   }): Promise<ScannerConfig[]> {
+    if (this.isWebRuntime()) return [];
     try {
       const url = new URL(`${this.getBaseApiUrl()}/scanners`);
       if (filter?.provider) url.searchParams.set('provider', filter.provider);
@@ -2751,6 +2874,7 @@ export class BackendCommunicationClient {
   }
 
   public async fetchScanner(scannerId: string): Promise<ScannerConfig | null> {
+    if (this.isWebRuntime()) return null;
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}`);
       if (res.ok) {
@@ -2763,6 +2887,9 @@ export class BackendCommunicationClient {
   public async createScanner(
     config: ScannerConfig,
   ): Promise<{ success: boolean; config?: ScannerConfig; error?: string }> {
+    if (this.isWebRuntime()) {
+      return { success: false, error: 'Declarative Scanners require Insiderview Desktop.' };
+    }
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/scanners`, {
         method: 'POST',
@@ -2784,6 +2911,9 @@ export class BackendCommunicationClient {
     scannerId: string,
     config: ScannerConfig,
   ): Promise<{ success: boolean; config?: ScannerConfig; error?: string }> {
+    if (this.isWebRuntime()) {
+      return { success: false, error: 'Declarative Scanners require Insiderview Desktop.' };
+    }
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}`, {
         method: 'PUT',
@@ -2802,6 +2932,7 @@ export class BackendCommunicationClient {
   }
 
   public async deleteScanner(scannerId: string): Promise<boolean> {
+    if (this.isWebRuntime()) return false;
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}`, {
         method: 'DELETE',
@@ -2815,6 +2946,9 @@ export class BackendCommunicationClient {
   public async validateScanner(
     scannerId: string,
   ): Promise<ScannerValidationResult> {
+    if (this.isWebRuntime()) {
+      return { valid: false, status: 'NOT_SUPPORTED', message: 'Declarative Scanners require Insiderview Desktop.' };
+    }
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/validate`, {
         method: 'POST',
@@ -2827,6 +2961,7 @@ export class BackendCommunicationClient {
   }
 
   public async startScanner(scannerId: string): Promise<ScannerRuntimeStatus | null> {
+    if (this.isWebRuntime()) return null;
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/start`, {
         method: 'POST',
@@ -2839,6 +2974,7 @@ export class BackendCommunicationClient {
   }
 
   public async stopScanner(scannerId: string): Promise<ScannerRuntimeStatus | null> {
+    if (this.isWebRuntime()) return null;
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/stop`, {
         method: 'POST',
@@ -2851,6 +2987,7 @@ export class BackendCommunicationClient {
   }
 
   public async fetchScannerStatus(scannerId: string): Promise<ScannerRuntimeStatus | null> {
+    if (this.isWebRuntime()) return null;
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/status`);
       if (res.ok) {
@@ -2861,6 +2998,7 @@ export class BackendCommunicationClient {
   }
 
   public async fetchScannerRuntimeStatuses(): Promise<ScannerRuntimeStatus[]> {
+    if (this.isWebRuntime()) return [];
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/scanners/runtime/statuses`);
       if (res.ok) {
@@ -2879,6 +3017,7 @@ export class BackendCommunicationClient {
     limit?: number;
     offset?: number;
   }): Promise<{ alerts: UnifiedAlertEvent[]; count: number }> {
+    if (this.isWebRuntime()) return { alerts: [], count: 0 };
     try {
       const url = new URL(`${this.getBaseApiUrl()}/alerts`);
       if (params?.instrument_id) url.searchParams.set('instrument_id', params.instrument_id);
@@ -2897,6 +3036,7 @@ export class BackendCommunicationClient {
   }
 
   public async fetchAlertStats(): Promise<Record<string, unknown>> {
+    if (this.isWebRuntime()) return {};
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/alerts/stats`);
       if (res.ok) {
@@ -2907,6 +3047,7 @@ export class BackendCommunicationClient {
   }
 
   public async acknowledgeAlert(alertId: string): Promise<boolean> {
+    if (this.isWebRuntime()) return true;
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
         method: 'POST',
@@ -2918,6 +3059,7 @@ export class BackendCommunicationClient {
   }
 
   public async dismissAlert(alertId: string): Promise<boolean> {
+    if (this.isWebRuntime()) return true;
     try {
       const res = await fetch(`${this.getBaseApiUrl()}/alerts/${encodeURIComponent(alertId)}/dismiss`, {
         method: 'POST',
@@ -3174,6 +3316,9 @@ export class BackendCommunicationClient {
       activeIndicators?: string[];
     };
   }): Promise<import('../types/market').AiChatResponse> {
+    if (payload.mode === 'normal') {
+      return answerOfflineInsiderviewQuestion(payload.message, payload.chartContext);
+    }
     try {
       if (window.insiderview?.ai?.chat) {
         const raw = await window.insiderview.ai.chat(payload);
@@ -3183,6 +3328,7 @@ export class BackendCommunicationClient {
           modeUsed: raw?.modeUsed === 'api' ? 'api' : 'normal',
           suggestedCode: typeof raw?.suggestedCode === 'string' ? raw.suggestedCode : null,
           suggestedMode: raw?.suggestedMode === 'backtest' ? 'backtest' : 'indicator',
+          followUps: Array.isArray(raw?.followUps) ? raw.followUps : undefined,
           error: typeof raw?.error === 'string' ? raw.error : undefined,
         };
       }

@@ -1,0 +1,1316 @@
+/**
+ * Lightweight Browser & Mobile OHLC Market Feed Client.
+ *
+ * Strategy (Zero-Server Ready):
+ *  1. Uses the configured Cloudflare Worker OHLC Edge Proxy (`/api/market/candles`, `/api/market/quote`)
+ *     for CORS-free Forex/Metals (Swissquote + Dukascopy), CoinDCX, and Crypto.
+ *  2. Automatically falls back to direct public Binance REST (`data-api.binance.vision` / `fapi.binance.com`)
+ *     + direct browser WebSocket push (`stream.binance.com:9443` / `fstream.binance.com/market/stream`)
+ *     for Crypto so Mobile & Web charts work live immediately even before deploying a Cloudflare Worker!
+ */
+
+import type { CanonicalCandle, ProductType, Timeframe } from '../types/market';
+import {
+  alignMobileCandleBucketOpenMs,
+  getMobileCandleCloseTimeMs,
+  isForexWeekendClosedUtcForAlign,
+  isMobileLiveTickPlausible,
+  isNseMarketOpenIst,
+  sanitizeAndAlignMobileCandles,
+} from './mobileTimeframeAlign';
+import { registerMobileAppStateChange } from './mobileNativeBridge';
+
+export interface MobileSymbolEntry {
+  id: string;
+  symbol: string;
+  displayName: string;
+  provider: 'BINANCE_SPOT' | 'BINANCE_FUTURES' | 'COINDCX_SPOT' | 'COINDCX_FUTURES' | 'EXNESS_API' | 'FYERS' | 'NSE' | 'DERIBIT';
+  productType: ProductType;
+  category: 'CRYPTO' | 'FOREX' | 'METALS' | 'INDIAN';
+  pricePrecision: number;
+  pipSize: number;
+  providerPair?: string;
+}
+
+export const MOBILE_DEFAULT_SYMBOLS: readonly MobileSymbolEntry[] = [
+  { id: 'BINANCE_SPOT:BTCUSDT', symbol: 'BTCUSDT', displayName: 'Bitcoin / USDT (Spot)', provider: 'BINANCE_SPOT', productType: 'SPOT', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01 },
+  { id: 'BINANCE_SPOT:ETHUSDT', symbol: 'ETHUSDT', displayName: 'Ethereum / USDT (Spot)', provider: 'BINANCE_SPOT', productType: 'SPOT', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01 },
+  { id: 'BINANCE_SPOT:SOLUSDT', symbol: 'SOLUSDT', displayName: 'Solana / USDT (Spot)', provider: 'BINANCE_SPOT', productType: 'SPOT', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01 },
+  { id: 'BINANCE_SPOT:BNBUSDT', symbol: 'BNBUSDT', displayName: 'BNB / USDT (Spot)', provider: 'BINANCE_SPOT', productType: 'SPOT', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01 },
+  { id: 'BINANCE_SPOT:XRPUSDT', symbol: 'XRPUSDT', displayName: 'XRP / USDT (Spot)', provider: 'BINANCE_SPOT', productType: 'SPOT', category: 'CRYPTO', pricePrecision: 4, pipSize: 0.0001 },
+  { id: 'BINANCE_SPOT:DOGEUSDT', symbol: 'DOGEUSDT', displayName: 'Dogecoin / USDT (Spot)', provider: 'BINANCE_SPOT', productType: 'SPOT', category: 'CRYPTO', pricePrecision: 5, pipSize: 0.00001 },
+  { id: 'BINANCE_FUTURES:BTCUSDT', symbol: 'BTCUSDT', displayName: 'BTC / USDT Perpetual', provider: 'BINANCE_FUTURES', productType: 'FUTURES', category: 'CRYPTO', pricePrecision: 1, pipSize: 0.1 },
+  { id: 'BINANCE_FUTURES:ETHUSDT', symbol: 'ETHUSDT', displayName: 'ETH / USDT Perpetual', provider: 'BINANCE_FUTURES', productType: 'FUTURES', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01 },
+  { id: 'BINANCE_FUTURES:SOLUSDT', symbol: 'SOLUSDT', displayName: 'SOL / USDT Perpetual', provider: 'BINANCE_FUTURES', productType: 'FUTURES', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01 },
+  { id: 'COINDCX_SPOT:BTCUSDT', symbol: 'BTCUSDT', displayName: 'BTC / USDT (CoinDCX)', provider: 'COINDCX_SPOT', productType: 'SPOT', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01 },
+  { id: 'COINDCX_SPOT:ETHUSDT', symbol: 'ETHUSDT', displayName: 'ETH / USDT (CoinDCX)', provider: 'COINDCX_SPOT', productType: 'SPOT', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01 },
+  { id: 'EXNESS:FOREX:XAUUSD', symbol: 'XAUUSD', displayName: 'Gold / US Dollar', provider: 'EXNESS_API', productType: 'FOREX', category: 'METALS', pricePrecision: 2, pipSize: 0.01 },
+  { id: 'EXNESS:FOREX:XAGUSD', symbol: 'XAGUSD', displayName: 'Silver / US Dollar', provider: 'EXNESS_API', productType: 'FOREX', category: 'METALS', pricePrecision: 3, pipSize: 0.001 },
+  { id: 'EXNESS:FOREX:USOIL', symbol: 'USOIL', displayName: 'US Crude Oil (WTI)', provider: 'EXNESS_API', productType: 'FOREX', category: 'METALS', pricePrecision: 2, pipSize: 0.01 },
+  { id: 'EXNESS:FOREX:EURUSD', symbol: 'EURUSD', displayName: 'Euro / US Dollar', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 5, pipSize: 0.0001 },
+  { id: 'EXNESS:FOREX:GBPUSD', symbol: 'GBPUSD', displayName: 'British Pound / US Dollar', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 5, pipSize: 0.0001 },
+  { id: 'EXNESS:FOREX:USDJPY', symbol: 'USDJPY', displayName: 'US Dollar / Japanese Yen', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 3, pipSize: 0.01 },
+  { id: 'EXNESS:FOREX:GBPJPY', symbol: 'GBPJPY', displayName: 'British Pound / Japanese Yen', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 3, pipSize: 0.01 },
+  { id: 'EXNESS:FOREX:EURJPY', symbol: 'EURJPY', displayName: 'Euro / Japanese Yen', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 3, pipSize: 0.01 },
+  { id: 'EXNESS:FOREX:AUDUSD', symbol: 'AUDUSD', displayName: 'Australian Dollar / US Dollar', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 5, pipSize: 0.0001 },
+  { id: 'EXNESS:FOREX:USDCAD', symbol: 'USDCAD', displayName: 'US Dollar / Canadian Dollar', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 5, pipSize: 0.0001 },
+  { id: 'EXNESS:FOREX:USDCHF', symbol: 'USDCHF', displayName: 'US Dollar / Swiss Franc', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 5, pipSize: 0.0001 },
+  { id: 'EXNESS:FOREX:NZDUSD', symbol: 'NZDUSD', displayName: 'New Zealand Dollar / US Dollar', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 5, pipSize: 0.0001 },
+  { id: 'EXNESS:FOREX:EURGBP', symbol: 'EURGBP', displayName: 'Euro / British Pound', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 5, pipSize: 0.0001 },
+  { id: 'EXNESS:FOREX:GBPAUD', symbol: 'GBPAUD', displayName: 'British Pound / Australian Dollar', provider: 'EXNESS_API', productType: 'FOREX', category: 'FOREX', pricePrecision: 5, pipSize: 0.0001 },
+];
+
+const BINANCE_TF_MAP: Record<string, string> = {
+  '1m': '1m',
+  '3m': '3m',
+  '5m': '5m',
+  '15m': '15m',
+  '30m': '30m',
+  '1h': '1h',
+  '2h': '2h',
+  '4h': '4h',
+  '6h': '6h',
+  '8h': '8h',
+  '12h': '12h',
+  '1D': '1d',
+  '1W': '1w',
+  '1M': '1M',
+  '12M': '1M',
+};
+
+export function timeframeToMs(tf: Timeframe): number {
+  switch (tf) {
+    case '1m': return 60_000;
+    case '3m': return 180_000;
+    case '5m': return 300_000;
+    case '15m': return 900_000;
+    case '30m': return 1_800_000;
+    case '1h': return 3_600_000;
+    case '2h': return 7_200_000;
+    case '4h': return 14_400_000;
+    case '6h': return 21_600_000;
+    case '8h': return 28_800_000;
+    case '12h': return 43_200_000;
+    case '1D': return 86_400_000;
+    case '1W': return 604_800_000;
+    case '1M': return 2_592_000_000;
+    case '12M': return 31_536_000_000;
+    default: return 3_600_000;
+  }
+}
+
+export function alignCandleBucketOpenMs(tsMs: number, timeframe: Timeframe): number {
+  if (timeframe === '12M') {
+    const d = new Date(tsMs);
+    return Date.UTC(d.getUTCFullYear(), 0, 1);
+  }
+  if (timeframe === '1M') {
+    const d = new Date(tsMs);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+  }
+  if (timeframe === '1W') {
+    // Unix epoch 0 is Thursday 00:00 UTC; Jan 5, 1970 00:00 UTC (Monday) is +4 days
+    const WEEK_MS = 604_800_000;
+    const MON_OFFSET_MS = 4 * 86_400_000;
+    return Math.floor((tsMs - MON_OFFSET_MS) / WEEK_MS) * WEEK_MS + MON_OFFSET_MS;
+  }
+  const tfMs = timeframeToMs(timeframe);
+  return Math.floor(tsMs / tfMs) * tfMs;
+}
+
+async function fetchWithTimeout(
+  fetchFn: (input: string, init?: RequestInit) => Promise<Response>,
+  url: string,
+  timeoutMs = 8_000,
+  externalSignal?: AbortSignal,
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetchFn(url);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  try {
+    return await fetchFn(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+export async function fetchMobileOhlcCandles(
+  entry: MobileSymbolEntry,
+  timeframe: Timeframe,
+  cloudWorkerUrl: string,
+  limit = 500,
+  fetchFn: (input: string, init?: RequestInit) => Promise<Response> = (i, init) => fetch(i, init),
+  endTimeMs?: number,
+  signal?: AbortSignal,
+): Promise<{ candles: CanonicalCandle[]; source: 'cloudflare_proxy' | 'binance_direct' }> {
+  const nowIso = new Date().toISOString();
+  const safeEndTimeMs =
+    typeof endTimeMs === 'number' && Number.isFinite(endTimeMs) && endTimeMs > 0
+      ? Math.floor(endTimeMs)
+      : undefined;
+
+  // 1. Try Cloudflare Worker OHLC Edge Proxy first (required for CORS-free Forex/Metals & CoinDCX)
+  const cleanWorker = cloudWorkerUrl.trim().replace(/\/+$/, '');
+  let workerErrorDetail = '';
+  if (cleanWorker) {
+    try {
+      const qs = new URLSearchParams({
+        provider: entry.provider,
+        symbol: entry.symbol,
+        timeframe,
+        limit: String(limit),
+        align: 'mobile',
+      });
+      if (safeEndTimeMs) {
+        qs.set('endTimeMs', String(safeEndTimeMs));
+      }
+      if (entry.providerPair && (entry.provider === 'COINDCX_SPOT' || entry.provider === 'COINDCX_FUTURES')) {
+        qs.set('pair', entry.providerPair);
+      }
+      const res = await fetchWithTimeout(fetchFn, `${cleanWorker}/api/market/candles?${qs.toString()}`, 10_000, signal);
+      if (res.ok) {
+        const json = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          candles?: Array<{
+            openTimeMs: number;
+            open: number;
+            high: number;
+            low: number;
+            close: number;
+            volume: number;
+            isComplete?: boolean;
+          }>;
+        };
+        if (json.ok && Array.isArray(json.candles) && json.candles.length > 0) {
+          const mappedCandles: CanonicalCandle[] = json.candles.map((c) => ({
+            instrumentId: entry.id,
+            symbol: entry.symbol,
+            provider: entry.provider,
+            productType: entry.productType,
+            timeframe,
+            openTimeMs: c.openTimeMs,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            volume: c.volume,
+            isComplete: c.isComplete !== false,
+            source: 'cloudflare_edge',
+            ingestedAt: nowIso,
+          }));
+          return {
+            source: 'cloudflare_proxy',
+            candles: sanitizeAndAlignMobileCandles(mappedCandles, entry, timeframe),
+          };
+        }
+        workerErrorDetail = json.error ? ` (${json.error})` : ' (empty candles)';
+      } else {
+        workerErrorDetail = ` (HTTP ${res.status})`;
+      }
+    } catch (err) {
+      workerErrorDetail = err instanceof Error ? ` (${err.message})` : '';
+      // Fall back to direct Binance public REST for Crypto
+    }
+  }
+
+  // 2. Direct Browser Fallback for Binance Spot & Futures (works without any Worker running!)
+  if (entry.provider === 'BINANCE_SPOT' || entry.provider === 'BINANCE_FUTURES') {
+    const iv = BINANCE_TF_MAP[timeframe] ?? '1h';
+    const effLimit = timeframe === '12M' ? Math.min(1_000, Math.max(limit * 12, 240)) : limit;
+    const endQ = safeEndTimeMs ? `&endTime=${safeEndTimeMs}` : '';
+    const url =
+      entry.provider === 'BINANCE_FUTURES'
+        ? `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(entry.symbol)}&interval=${iv}&limit=${effLimit}${endQ}`
+        : `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(entry.symbol)}&interval=${iv}&limit=${effLimit}${endQ}`;
+    const res = await fetchWithTimeout(fetchFn, url, 10_000, signal);
+    if (!res.ok) {
+      throw new Error(`Binance HTTP ${res.status}`);
+    }
+    const rows = (await res.json()) as unknown[][];
+    const nowMs = Date.now();
+    const rawCandles: CanonicalCandle[] = rows
+      .filter((r) => Array.isArray(r) && r.length >= 7)
+      .map((r) => ({
+        instrumentId: entry.id,
+        symbol: entry.symbol,
+        provider: entry.provider,
+        productType: entry.productType,
+        timeframe,
+        openTimeMs: Number(r[0]),
+        open: Number(r[1]),
+        high: Number(r[2]),
+        low: Number(r[3]),
+        close: Number(r[4]),
+        volume: Number(r[5]),
+        isComplete: Number(r[6]) <= nowMs,
+        source: 'binance_direct',
+        ingestedAt: nowIso,
+      }))
+      .filter((c) => Number.isFinite(c.openTimeMs) && c.close > 0);
+    const candles = sanitizeAndAlignMobileCandles(rawCandles, entry, timeframe).slice(-limit);
+    return { source: 'binance_direct', candles };
+  }
+
+  throw new Error(
+    `Connect your Cloudflare Sync Worker URL (${cleanWorker || 'not set'}) to stream ${entry.displayName} in Mobile/Web${workerErrorDetail}.`,
+  );
+}
+
+export interface WatchlistQuoteItem {
+  price: number;
+  bid?: number | null;
+  ask?: number | null;
+  changePct: number | null;
+  volume?: number;
+}
+
+function isForexWeekendClosedUtc(tsMs: number): boolean {
+  return isForexWeekendClosedUtcForAlign(tsMs);
+}
+
+const unsupportedQuoteFailUntilMs = new Map<string, number>();
+
+export interface FetchWatchlistLiveQuotesOptions {
+  visibleEntryIds?: readonly string[];
+  scopes?: ReadonlyArray<'CRYPTO' | 'FOREX' | 'NSE'>;
+}
+
+/**
+ * Lightweight batch quote fetcher for the Web Watchlist Dock:
+ *  - Fetches Binance Spot 24h tickers in 1 single HTTP request (with Cloudflare fallback on ISP throttle)
+ *  - Fetches Binance USD-M Futures 24h tickers from fapi.binance.com (never stamps Spot prices on Perps!)
+ *  - Fetches visible Forex/Metals quotes via Cloudflare Worker Edge Proxy (preserving L1 bid/ask)
+ */
+export async function fetchWatchlistLiveQuotes(
+  entries: readonly MobileSymbolEntry[],
+  cloudWorkerUrl: string,
+  fetchFn: (input: string, init?: RequestInit) => Promise<Response> = (i, init) => fetch(i, init),
+  options?: FetchWatchlistLiveQuotesOptions,
+): Promise<Record<string, WatchlistQuoteItem>> {
+  const out: Record<string, WatchlistQuoteItem> = {};
+  const cleanWorker = cloudWorkerUrl.trim().replace(/\/+$/, '');
+  const allowedScopes = options?.scopes && options.scopes.length > 0 ? new Set(options.scopes) : null;
+
+  // 1. Primary Bulk Edge Tickers (only active scopes to minimize mobile bandwidth & battery)
+  if (cleanWorker) {
+    const hasCrypto =
+      (!allowedScopes || allowedScopes.has('CRYPTO')) &&
+      entries.some(
+        (e) =>
+          e.provider === 'BINANCE_SPOT' ||
+          e.provider === 'BINANCE_FUTURES' ||
+          e.provider === 'COINDCX_SPOT' ||
+          e.provider === 'COINDCX_FUTURES',
+      );
+    const hasForex =
+      (!allowedScopes || allowedScopes.has('FOREX')) &&
+      entries.some((e) => e.provider === 'EXNESS_API');
+    const hasNse =
+      (!allowedScopes || allowedScopes.has('NSE')) &&
+      entries.some((e) => e.provider === 'FYERS' || e.provider === 'NSE');
+    const scopes: Array<'CRYPTO' | 'FOREX' | 'NSE'> = [];
+    if (hasCrypto) scopes.push('CRYPTO');
+    if (hasForex) scopes.push('FOREX');
+    if (hasNse) scopes.push('NSE');
+
+    const bulkResults = await Promise.allSettled(
+      scopes.map(async (scope) => {
+        const res = await fetchWithTimeout(
+          fetchFn,
+          `${cleanWorker}/api/market/tickers?scope=${scope}`,
+          6_000,
+        );
+        if (!res.ok) return null;
+        const json = (await res.json()) as {
+          ok?: boolean;
+          tickers?: Record<string, [number, number | null]>;
+        };
+        return json?.ok && json.tickers ? json.tickers : null;
+      }),
+    );
+
+    const mergedMap: Record<string, [number, number | null]> = {};
+    for (const r of bulkResults) {
+      if (r.status === 'fulfilled' && r.value) {
+        Object.assign(mergedMap, r.value);
+      }
+    }
+
+    if (Object.keys(mergedMap).length > 0) {
+      for (const e of entries) {
+        const hit =
+          mergedMap[e.id] ??
+          mergedMap[`${e.provider}:${e.symbol}`] ??
+          (e.provider === 'EXNESS_API' ? mergedMap[`EXNESS:FOREX:${e.symbol}`] : undefined);
+        if (hit && Number.isFinite(hit[0]) && hit[0] > 0) {
+          out[e.id] = {
+            price: hit[0],
+            bid: null,
+            ask: null,
+            changePct: typeof hit[1] === 'number' && Number.isFinite(hit[1]) ? hit[1] : null,
+          };
+        }
+      }
+    }
+  }
+
+  // 2. Direct Binance Vision 24hr batch fallback only for Binance-compatible USDT/BTC spot pairs
+  const wantCryptoScope = !allowedScopes || allowedScopes.has('CRYPTO');
+  const missingSpotSymbols = wantCryptoScope
+    ? Array.from(
+        new Set(
+          entries
+            .filter(
+              (e) =>
+                !out[e.id] &&
+                (e.provider === 'BINANCE_SPOT' ||
+                  (e.provider === 'COINDCX_SPOT' && /(USDT|BTC|ETH|USDC|BNB)$/.test(e.symbol) && !e.symbol.endsWith('INR'))),
+            )
+            .map((e) => e.symbol),
+        ),
+      )
+    : [];
+  if (missingSpotSymbols.length > 0) {
+    try {
+      const symParam = encodeURIComponent(JSON.stringify(missingSpotSymbols.slice(0, 40)));
+      const res = await fetchWithTimeout(
+        fetchFn,
+        `https://data-api.binance.vision/api/v3/ticker/24hr?symbols=${symParam}`,
+        5_000,
+      );
+      if (res.ok) {
+        const rows = (await res.json()) as Array<{
+          symbol?: string;
+          lastPrice?: string;
+          bidPrice?: string;
+          askPrice?: string;
+          volume?: string;
+          priceChangePercent?: string;
+        }>;
+        if (Array.isArray(rows)) {
+          const bySym = new Map(rows.map((r) => [String(r.symbol || ''), r]));
+          for (const e of entries) {
+            if ((e.provider === 'BINANCE_SPOT' || e.provider === 'COINDCX_SPOT') && !out[e.id]) {
+              const hit = bySym.get(e.symbol);
+              if (hit) {
+                const px = Number(hit.lastPrice);
+                const pct = Number(hit.priceChangePercent);
+                const bid = Number(hit.bidPrice);
+                const ask = Number(hit.askPrice);
+                const vol = Number(hit.volume);
+                if (Number.isFinite(px) && px > 0) {
+                  out[e.id] = {
+                    price: px,
+                    bid: Number.isFinite(bid) && bid > 0 ? bid : null,
+                    ask: Number.isFinite(ask) && ask > 0 ? ask : null,
+                    changePct: Number.isFinite(pct) ? pct : null,
+                    volume: Number.isFinite(vol) && vol >= 0 ? vol : 0,
+                  };
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // 3. Individual quote fallback ONLY for explicitly visible priority IDs (max 4, with 60s negative cache)
+  const visibleSet = options?.visibleEntryIds ? new Set(options.visibleEntryIds) : null;
+  const nowMs = Date.now();
+  const stillMissing = visibleSet
+    ? entries
+        .filter((e) => {
+          if (!visibleSet.has(e.id) || out[e.id]) return false;
+          const blockedUntil = unsupportedQuoteFailUntilMs.get(e.id) ?? 0;
+          return blockedUntil <= nowMs;
+        })
+        .slice(0, 4)
+    : [];
+  if (cleanWorker && stillMissing.length > 0) {
+    await Promise.allSettled(
+      stillMissing.map(async (e) => {
+        try {
+          const pairQ =
+            e.providerPair && (e.provider === 'COINDCX_SPOT' || e.provider === 'COINDCX_FUTURES')
+              ? `&pair=${encodeURIComponent(e.providerPair)}`
+              : '';
+          const res = await fetchWithTimeout(
+            fetchFn,
+            `${cleanWorker}/api/market/quote?provider=${encodeURIComponent(e.provider)}&symbol=${encodeURIComponent(e.symbol)}${pairQ}`,
+            4_500,
+          );
+          if (!res.ok) {
+            unsupportedQuoteFailUntilMs.set(e.id, Date.now() + 60_000);
+            return;
+          }
+          const q = (await res.json()) as {
+            ok?: boolean;
+            price?: number;
+            bid?: number | null;
+            ask?: number | null;
+            changePercent?: number | null;
+          };
+          if (q.ok && typeof q.price === 'number' && Number.isFinite(q.price) && q.price > 0) {
+            out[e.id] = {
+              price: q.price,
+              bid: typeof q.bid === 'number' && Number.isFinite(q.bid) && q.bid > 0 ? q.bid : null,
+              ask: typeof q.ask === 'number' && Number.isFinite(q.ask) && q.ask > 0 ? q.ask : null,
+              changePct:
+                typeof q.changePercent === 'number' && Number.isFinite(q.changePercent)
+                  ? q.changePercent
+                  : out[e.id]?.changePct ?? null,
+            };
+          } else {
+            unsupportedQuoteFailUntilMs.set(e.id, Date.now() + 60_000);
+          }
+        } catch {
+          unsupportedQuoteFailUntilMs.set(e.id, Date.now() + 30_000);
+        }
+      }),
+    );
+  }
+  return out;
+}
+
+export interface MobileLiveStreamCallbacks {
+  onQuoteTick?: (quote: {
+    price: number;
+    bid: number | null;
+    ask: number | null;
+    updatedAtMs: number;
+  }) => void;
+  onStateChange?: (state: 'CONNECTED' | 'RECONNECTING', transport: 'WEBSOCKET' | 'REST_FALLBACK') => void;
+  /** Fired when a live tick arrives across an open-market multi-bar gap (e.g. after background sleep) so the chart can silently backfill contiguous bars instead of stitching a hole. */
+  onGapDetected?: () => void;
+}
+
+type WsKind = 'binance_vision_spot' | 'binance_futures' | 'coindcx_ws' | 'bybit_spot' | 'bybit_linear' | 'okx_spot' | 'okx_swap';
+
+function inferCoinDcxChannelPair(symbol: string, explicitPair?: string): string {
+  if (explicitPair && explicitPair.trim()) return explicitPair.trim();
+  const s = symbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (s.endsWith('INR') && s.length > 3) return `I-${s.slice(0, -3)}_INR`;
+  if (s.endsWith('USDT') && s.length > 4) return `B-${s.slice(0, -4)}_USDT`;
+  if (s.endsWith('BTC') && s.length > 3) return `B-${s.slice(0, -3)}_BTC`;
+  return `B-${s}_USDT`;
+}
+
+function toOkxWsInstId(symbol: string, isFutures: boolean): string {
+  const s = symbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const base = s.endsWith('USDT') ? s.slice(0, -4) : s.endsWith('USD') ? s.slice(0, -3) : s;
+  return isFutures ? `${base}-USDT-SWAP` : `${base}-USDT`;
+}
+
+/**
+ * Opens an ultra-fast, self-healing real-time tick stream:
+ *  - Crypto Spot / Futures / CoinDCX / BTCUSD / ETHUSD: Direct Port-443 Trade-by-Trade Push WebSockets
+ *    (`data-stream.binance.vision` @aggTrade, `stream.coindcx.com` new-trade, `stream.bybit.com` publicTrade,
+ *    `ws.okx.com` trades) delivering 10-50 real ticks/sec with automatic failover.
+ *  - Forex / Metals / NSE: Cloudflare Edge Server-Sent Events (`/api/market/stream`) pushing real Swissquote BBO
+ *    ticks every ~400ms (with uncached `/api/market/quote?live=1` fallback).
+ */
+export function subscribeMobileLiveCandle(
+  entry: MobileSymbolEntry,
+  timeframe: Timeframe,
+  cloudWorkerUrl: string,
+  getLatestCandle: () => CanonicalCandle | null,
+  onCandleUpdate: (candle: CanonicalCandle) => void,
+  callbacks?: MobileLiveStreamCallbacks,
+): () => void {
+  let closed = false;
+  const cleanWorker = cloudWorkerUrl.trim().replace(/\/+$/, '');
+  const symUpper = entry.symbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const isCryptoCfd = entry.provider === 'EXNESS_API' && (symUpper === 'BTCUSD' || symUpper === 'ETHUSD');
+  const isForex = entry.provider === 'EXNESS_API' && !isCryptoCfd;
+  const isNse = entry.provider === 'FYERS' || entry.provider === 'NSE';
+
+  let appIsActive = typeof document === 'undefined' ? true : !document.hidden;
+
+  // Apply an individual real-time trade or quote tick onto the active candle immediately
+  const applyLivePriceTick = (
+    price: number,
+    qty: number,
+    tsMs: number,
+    bid: number | null,
+    ask: number | null,
+    source: string,
+    highOverride?: number,
+    lowOverride?: number,
+  ) => {
+    if (closed || !Number.isFinite(price) || price <= 0) return;
+    const safeTs = Number.isFinite(tsMs) && tsMs > 0 ? tsMs : Date.now();
+    callbacks?.onQuoteTick?.({
+      price,
+      bid: typeof bid === 'number' && Number.isFinite(bid) && bid > 0 ? bid : null,
+      ask: typeof ask === 'number' && Number.isFinite(ask) && ask > 0 ? ask : null,
+      updatedAtMs: safeTs,
+    });
+    const prev = getLatestCandle();
+    if (!prev || prev.instrumentId !== entry.id || prev.timeframe !== timeframe) return;
+    if (!isMobileLiveTickPlausible(prev.close, price, entry)) return;
+
+    const alignedPrevOpen = alignMobileCandleBucketOpenMs(prev.openTimeMs, timeframe, entry);
+    const prevCloseBoundary = getMobileCandleCloseTimeMs(alignedPrevOpen, timeframe, entry);
+    const nextAlignedOpen = alignMobileCandleBucketOpenMs(safeTs, timeframe, entry);
+    const bucketOpen =
+      nextAlignedOpen <= alignedPrevOpen || (safeTs < prevCloseBoundary && alignedPrevOpen <= prev.openTimeMs)
+        ? alignedPrevOpen
+        : nextAlignedOpen;
+    const incVol = Number.isFinite(qty) && qty > 0 ? qty : 0;
+    const batchHigh = typeof highOverride === 'number' && Number.isFinite(highOverride) && highOverride > 0 ? highOverride : price;
+    const batchLow = typeof lowOverride === 'number' && Number.isFinite(lowOverride) && lowOverride > 0 ? lowOverride : price;
+    if (bucketOpen > alignedPrevOpen) {
+      const tfMs = timeframeToMs(timeframe);
+      const jumpMs = bucketOpen - alignedPrevOpen;
+      const isContiguousRollover =
+        bucketOpen <= prevCloseBoundary + Math.max(tfMs * 0.5, 60_000);
+      // Detect unexpected multi-bar gap on active sessions (e.g., app resumed after sleep)
+      const isMultiBarOpenGap =
+        !isContiguousRollover &&
+        tfMs < 86_400_000 &&
+        ((!isForex && !isNse && jumpMs > tfMs * 2) ||
+          (isForex && jumpMs > Math.max(tfMs * 3, 4 * 3_600_000) && jumpMs < 30 * 3_600_000) ||
+          (isNse &&
+            Math.floor((alignedPrevOpen + 19_800_000) / 86_400_000) ===
+              Math.floor((bucketOpen + 19_800_000) / 86_400_000) &&
+            jumpMs > tfMs * 2));
+      if (isMultiBarOpenGap && callbacks?.onGapDetected) {
+        callbacks.onGapDetected();
+        return;
+      }
+      // For contiguous intra-session candle rollovers, chain new bar open = prev.close (eliminates tick-delay open gaps!)
+      const nextOpen = isContiguousRollover && prev.close > 0 ? prev.close : price;
+      onCandleUpdate({
+        ...prev,
+        instrumentId: entry.id,
+        symbol: entry.symbol,
+        provider: entry.provider,
+        productType: entry.productType,
+        timeframe,
+        openTimeMs: bucketOpen,
+        open: nextOpen,
+        high: Math.max(nextOpen, price, batchHigh),
+        low: Math.min(nextOpen, price, batchLow),
+        close: price,
+        volume: incVol > 0 ? incVol : 1,
+        isComplete: false,
+        source,
+        ingestedAt: new Date(safeTs).toISOString(),
+      });
+    } else {
+      onCandleUpdate({
+        ...prev,
+        instrumentId: entry.id,
+        symbol: entry.symbol,
+        provider: entry.provider,
+        productType: entry.productType,
+        timeframe,
+        openTimeMs: alignedPrevOpen,
+        high: Math.max(prev.high, price, batchHigh),
+        low: Math.min(prev.low, price, batchLow),
+        close: price,
+        volume: incVol > 0 ? prev.volume + incVol : prev.volume,
+        isComplete: false,
+        source,
+        ingestedAt: new Date(safeTs).toISOString(),
+      });
+    }
+  };
+
+  // --- Edge Live Fallback / Primary Forex Stream: SSE (/api/market/stream) + Uncached Quote Poller ---
+  let pollTimer: number | null = null;
+  let sseSource: EventSource | null = null;
+  let sseReconnectTimer: number | null = null;
+  let sseErrorStreak = 0;
+
+  const isMarketClosedNow = () => {
+    const now = Date.now();
+    if (isForex && isForexWeekendClosedUtc(now)) return true;
+    if (isNse && !isNseMarketOpenIst(now)) return true;
+    return false;
+  };
+
+  const stopWorkerQuotePoller = () => {
+    if (pollTimer !== null && typeof window !== 'undefined') {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const stopWorkerSseStream = () => {
+    if (sseReconnectTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    if (sseSource) {
+      try {
+        sseSource.onopen = null;
+        sseSource.onmessage = null;
+        sseSource.onerror = null;
+        sseSource.close();
+      } catch {
+        // Ignore close errors
+      }
+      sseSource = null;
+    }
+  };
+
+  const startWorkerQuotePoller = () => {
+    if (closed || !appIsActive || !cleanWorker || pollTimer !== null || typeof window === 'undefined') return;
+    if (entry.provider === 'DERIBIT') return;
+    let inFlight = false;
+    const pollOnce = async () => {
+      if (closed || !appIsActive || inFlight || (typeof document !== 'undefined' && document.hidden)) return;
+      if (isMarketClosedNow()) return;
+      inFlight = true;
+      try {
+        const pairQ =
+          entry.providerPair && (entry.provider === 'COINDCX_SPOT' || entry.provider === 'COINDCX_FUTURES')
+            ? `&pair=${encodeURIComponent(entry.providerPair)}`
+            : '';
+        const res = await fetchWithTimeout(
+          (input, init) => fetch(input, { ...init, cache: 'no-store' }),
+          `${cleanWorker}/api/market/quote?provider=${encodeURIComponent(entry.provider)}&symbol=${encodeURIComponent(entry.symbol)}${pairQ}&live=1`,
+          4_500,
+        );
+        if (!res.ok) return;
+        const q = (await res.json()) as {
+          ok?: boolean;
+          price?: number;
+          bid?: number | null;
+          ask?: number | null;
+          updatedAtMs?: number;
+        };
+        if (!q.ok || typeof q.price !== 'number' || !Number.isFinite(q.price) || q.price <= 0) return;
+        callbacks?.onStateChange?.('CONNECTED', 'REST_FALLBACK');
+        applyLivePriceTick(
+          q.price,
+          0,
+          q.updatedAtMs ?? Date.now(),
+          q.bid ?? null,
+          q.ask ?? null,
+          'cloudflare_edge',
+        );
+      } catch {
+        callbacks?.onStateChange?.('RECONNECTING', 'REST_FALLBACK');
+      } finally {
+        inFlight = false;
+      }
+    };
+    void pollOnce();
+    pollTimer = window.setInterval(() => void pollOnce(), isNse ? 2_500 : 750);
+  };
+
+  const startWorkerSseOrPoller = () => {
+    if (closed || !appIsActive || !cleanWorker || typeof window === 'undefined' || entry.provider === 'DERIBIT') return;
+    if (typeof EventSource === 'undefined') {
+      startWorkerQuotePoller();
+      return;
+    }
+    if (sseSource) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (isMarketClosedNow()) return;
+
+    const pairQ =
+      entry.providerPair && (entry.provider === 'COINDCX_SPOT' || entry.provider === 'COINDCX_FUTURES')
+        ? `&pair=${encodeURIComponent(entry.providerPair)}`
+        : '';
+    const intervalMs = isNse ? 1500 : 400;
+    const sseUrl = `${cleanWorker}/api/market/stream?provider=${encodeURIComponent(entry.provider)}&symbol=${encodeURIComponent(entry.symbol)}${pairQ}&intervalMs=${intervalMs}`;
+
+    try {
+      const es = new EventSource(sseUrl);
+      sseSource = es;
+      es.onopen = () => {
+        if (closed || sseSource !== es) return;
+        sseErrorStreak = 0;
+        stopWorkerQuotePoller();
+        callbacks?.onStateChange?.('CONNECTED', 'REST_FALLBACK');
+      };
+      es.onmessage = (ev) => {
+        if (closed || sseSource !== es) return;
+        try {
+          const q = JSON.parse(String(ev.data)) as {
+            ok?: boolean;
+            price?: number;
+            bid?: number | null;
+            ask?: number | null;
+            updatedAtMs?: number;
+          };
+          if (!q.ok || typeof q.price !== 'number' || !Number.isFinite(q.price) || q.price <= 0) return;
+          sseErrorStreak = 0;
+          callbacks?.onStateChange?.('CONNECTED', 'REST_FALLBACK');
+          applyLivePriceTick(
+            q.price,
+            0,
+            q.updatedAtMs ?? Date.now(),
+            q.bid ?? null,
+            q.ask ?? null,
+            'cloudflare_sse',
+          );
+        } catch {
+          // Ignore non-JSON SSE keepalives
+        }
+      };
+      es.addEventListener('rollover', () => {
+        if (closed || sseSource !== es) return;
+        stopWorkerSseStream();
+        sseReconnectTimer = window.setTimeout(() => {
+          sseReconnectTimer = null;
+          if (!closed) startWorkerSseOrPoller();
+        }, 120);
+      });
+      es.onerror = () => {
+        if (closed || sseSource !== es) return;
+        stopWorkerSseStream();
+        sseErrorStreak += 1;
+        if (sseErrorStreak >= 2) {
+          startWorkerQuotePoller();
+        }
+        const retryDelay = Math.min(8_000, 450 * Math.pow(2, Math.min(sseErrorStreak - 1, 4)));
+        sseReconnectTimer = window.setTimeout(() => {
+          sseReconnectTimer = null;
+          if (!closed) startWorkerSseOrPoller();
+        }, retryDelay);
+      };
+    } catch {
+      startWorkerQuotePoller();
+    }
+  };
+
+  const stopAllEdgeFallbacks = () => {
+    stopWorkerSseStream();
+    stopWorkerQuotePoller();
+  };
+
+  // --- Build Direct Push WebSocket Candidate Chain (Port-443 Trade-by-Trade Streams!) ---
+  const wsCandidates: WsKind[] = [];
+  const effectiveCryptoSym = isCryptoCfd ? `${symUpper}T` : symUpper; // BTCUSD -> BTCUSDT
+  const isUsdtCrypto = effectiveCryptoSym.endsWith('USDT');
+
+  if (typeof WebSocket !== 'undefined') {
+    if (entry.provider === 'BINANCE_SPOT' || isCryptoCfd) {
+      wsCandidates.push('binance_vision_spot');
+      if (isUsdtCrypto) wsCandidates.push('bybit_spot', 'okx_spot');
+    } else if (entry.provider === 'BINANCE_FUTURES') {
+      // Bybit Linear works natively in India (~900ms, 25+ trades/s); Binance fstream works globally
+      if (isUsdtCrypto) wsCandidates.push('bybit_linear', 'binance_futures', 'okx_swap');
+      else wsCandidates.push('binance_futures');
+    } else if (entry.provider === 'COINDCX_SPOT') {
+      wsCandidates.push('coindcx_ws');
+      if (isUsdtCrypto) wsCandidates.push('binance_vision_spot', 'bybit_spot', 'okx_spot');
+    } else if (entry.provider === 'COINDCX_FUTURES') {
+      wsCandidates.push('coindcx_ws');
+      if (isUsdtCrypto) wsCandidates.push('bybit_linear', 'okx_swap');
+    }
+  }
+
+  if (wsCandidates.length > 0) {
+    const iv = BINANCE_TF_MAP[timeframe] ?? '1h';
+    const symLower = effectiveCryptoSym.toLowerCase();
+    const coinDcxPair = inferCoinDcxChannelPair(entry.symbol, entry.providerPair);
+    const coinDcxChannel =
+      entry.provider === 'COINDCX_FUTURES' ? `${coinDcxPair}@trades-futures` : coinDcxPair;
+
+    let ws: WebSocket | null = null;
+    let candidateIdx = 0;
+    let reconnectTimer: number | null = null;
+    let connectWatchdogTimer: number | null = null;
+    let staleCheckTimer: number | null = null;
+    let pingTimer: number | null = null;
+    let attempt = 0;
+    let receivedTickOnCurrent = false;
+    let lastMsgMs = Date.now();
+
+    const clearTimers = () => {
+      if (typeof window === 'undefined') return;
+      if (connectWatchdogTimer !== null) {
+        window.clearTimeout(connectWatchdogTimer);
+        connectWatchdogTimer = null;
+      }
+      if (staleCheckTimer !== null) {
+        window.clearInterval(staleCheckTimer);
+        staleCheckTimer = null;
+      }
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+    };
+
+    const closeCurrentSocket = () => {
+      clearTimers();
+      const s = ws;
+      ws = null;
+      if (s) {
+        try {
+          s.onopen = null;
+          s.onmessage = null;
+          s.onerror = null;
+          s.onclose = null;
+          s.close();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+
+    const markTickReceived = () => {
+      attempt = 0;
+      if (!receivedTickOnCurrent) {
+        receivedTickOnCurrent = true;
+        stopAllEdgeFallbacks();
+      }
+    };
+
+    const scheduleReconnect = (rotateCandidate: boolean) => {
+      if (closed || !appIsActive || typeof window === 'undefined') return;
+      clearTimers();
+      if (rotateCandidate && wsCandidates.length > 1) {
+        candidateIdx = (candidateIdx + 1) % wsCandidates.length;
+      }
+      attempt += 1;
+      callbacks?.onStateChange?.('RECONNECTING', 'WEBSOCKET');
+      // Never leave the chart frozen: start Edge SSE/quote fallback immediately while WS rotates
+      startWorkerSseOrPoller();
+      const delayMs =
+        rotateCandidate && attempt <= wsCandidates.length
+          ? 350
+          : Math.min(12_000, 1_200 * Math.pow(2, Math.min(attempt - 1, 5)));
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connectWs();
+      }, delayMs);
+    };
+
+    const connectWs = () => {
+      if (closed || !appIsActive) return;
+      closeCurrentSocket();
+      receivedTickOnCurrent = false;
+      lastMsgMs = Date.now();
+      const kind = wsCandidates[candidateIdx] ?? wsCandidates[0];
+
+      let wsUrl = '';
+      if (kind === 'binance_vision_spot') {
+        const streams =
+          timeframe === '12M'
+            ? `${symLower}@aggTrade`
+            : `${symLower}@aggTrade/${symLower}@kline_${iv}`;
+        wsUrl = `wss://data-stream.binance.vision/stream?streams=${streams}`;
+      } else if (kind === 'binance_futures') {
+        const streams =
+          timeframe === '12M'
+            ? `${symLower}@aggTrade`
+            : `${symLower}@aggTrade/${symLower}@kline_${iv}`;
+        wsUrl = `wss://fstream.binance.com/market/stream?streams=${streams}`;
+      } else if (kind === 'coindcx_ws') {
+        wsUrl = 'wss://stream.coindcx.com/socket.io/?EIO=3&transport=websocket';
+      } else if (kind === 'bybit_spot') {
+        wsUrl = 'wss://stream.bybit.com/v5/public/spot';
+      } else if (kind === 'bybit_linear') {
+        wsUrl = 'wss://stream.bybit.com/v5/public/linear';
+      } else {
+        wsUrl = 'wss://ws.okx.com:8443/ws/v5/public';
+      }
+
+      // If this WS candidate fails to connect within 2.5s (e.g. ISP block), failover immediately!
+      if (typeof window !== 'undefined') {
+        connectWatchdogTimer = window.setTimeout(() => {
+          connectWatchdogTimer = null;
+          if (!closed && !receivedTickOnCurrent) {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+              closeCurrentSocket();
+              scheduleReconnect(true);
+            } else {
+              // Connected but no trade tick yet (e.g. illiquid pair): start Edge SSE in parallel
+              startWorkerSseOrPoller();
+            }
+          }
+        }, 2_500);
+      }
+
+      try {
+        const sock = new WebSocket(wsUrl);
+        ws = sock;
+
+        sock.onopen = () => {
+          if (closed || !appIsActive || ws !== sock) {
+            try { sock.close(); } catch {}
+            return;
+          }
+          lastMsgMs = Date.now();
+          callbacks?.onStateChange?.('CONNECTED', 'WEBSOCKET');
+          if (typeof window !== 'undefined' && staleCheckTimer === null) {
+            staleCheckTimer = window.setInterval(() => {
+              if (closed || !appIsActive || ws !== sock) return;
+              if (sock.readyState === WebSocket.OPEN && Date.now() - lastMsgMs > 28_000) {
+                closeCurrentSocket();
+                scheduleReconnect(true);
+              }
+            }, 8_000);
+          }
+
+          if (kind === 'bybit_spot' || kind === 'bybit_linear') {
+            try {
+              sock.send(
+                JSON.stringify({
+                  op: 'subscribe',
+                  args: [`publicTrade.${effectiveCryptoSym}`, `tickers.${effectiveCryptoSym}`],
+                }),
+              );
+            } catch {}
+            pingTimer = window.setInterval(() => {
+              try {
+                if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ op: 'ping' }));
+              } catch {}
+            }, 18_000);
+          } else if (kind === 'okx_spot' || kind === 'okx_swap') {
+            const instId = toOkxWsInstId(effectiveCryptoSym, kind === 'okx_swap');
+            try {
+              sock.send(
+                JSON.stringify({
+                  op: 'subscribe',
+                  args: [
+                    { channel: 'trades', instId },
+                    { channel: 'tickers', instId },
+                  ],
+                }),
+              );
+            } catch {}
+            pingTimer = window.setInterval(() => {
+              try {
+                if (sock.readyState === WebSocket.OPEN) sock.send('ping');
+              } catch {}
+            }, 20_000);
+          } else if (kind === 'coindcx_ws') {
+            pingTimer = window.setInterval(() => {
+              try {
+                if (sock.readyState === WebSocket.OPEN) sock.send('2');
+              } catch {}
+            }, 20_000);
+          }
+        };
+
+        sock.onmessage = (ev) => {
+          if (closed || !appIsActive || ws !== sock) return;
+          lastMsgMs = Date.now();
+          const raw = String(ev.data ?? '');
+          if (!raw || raw === 'pong') return;
+
+          // CoinDCX Socket.IO Engine v3 framing
+          if (kind === 'coindcx_ws') {
+            if (raw === '2') {
+              try { sock.send('3'); } catch {}
+              return;
+            }
+            if (raw.startsWith('40')) {
+              try {
+                sock.send(`42${JSON.stringify(['join', { channelName: coinDcxChannel }])}`);
+              } catch {}
+              return;
+            }
+            if (!raw.startsWith('42')) return;
+            try {
+              const arr = JSON.parse(raw.slice(2)) as [string, { data?: string | Record<string, unknown> }];
+              const evName = arr?.[0];
+              if (evName !== 'new-trade') return;
+              const rawInner = arr?.[1]?.data;
+              const inner =
+                typeof rawInner === 'string'
+                  ? (JSON.parse(rawInner) as Record<string, unknown>)
+                  : (rawInner as Record<string, unknown> | undefined);
+              if (!inner) return;
+              const price = Number(inner.p ?? inner.price);
+              const qty = Number(inner.q ?? inner.quantity ?? 0);
+              const ts = Number(inner.T ?? inner.timestamp ?? Date.now());
+              if (Number.isFinite(price) && price > 0) {
+                markTickReceived();
+                applyLivePriceTick(price, qty, ts, null, null, 'coindcx_ws');
+              }
+            } catch {
+              // Ignore malformed frame
+            }
+            return;
+          }
+
+          try {
+            const parsed = JSON.parse(raw) as Record<string, unknown>;
+
+            // Binance Vision Spot / Futures combined stream (`aggTrade` + `kline`)
+            if (kind === 'binance_vision_spot' || kind === 'binance_futures') {
+              const d = (parsed.data ?? parsed) as Record<string, unknown>;
+              const evType = String(d.e ?? '');
+              if (evType === 'aggTrade') {
+                const price = Number(d.p);
+                const qty = Number(d.q ?? 0);
+                const ts = Number(d.T ?? d.E ?? Date.now());
+                if (Number.isFinite(price) && price > 0) {
+                  markTickReceived();
+                  applyLivePriceTick(price, qty, ts, null, null, 'binance_ws');
+                }
+                return;
+              }
+              const k = (d.k ?? undefined) as Record<string, unknown> | undefined;
+              if (k) {
+                const close = Number(k.c);
+                const rawOpenTimeMs = Number(k.t);
+                const kOpenRaw = Number(k.o);
+                const kHighRaw = Number(k.h);
+                const kLowRaw = Number(k.l);
+                const kOpen = Number.isFinite(kOpenRaw) && kOpenRaw > 0 ? kOpenRaw : close;
+                const kHigh = Number.isFinite(kHighRaw) && kHighRaw > 0 ? Math.max(kHighRaw, kOpen, close) : Math.max(kOpen, close);
+                const kLow = Number.isFinite(kLowRaw) && kLowRaw > 0 ? Math.min(kLowRaw, kOpen, close) : Math.min(kOpen, close);
+                if (!Number.isFinite(close) || close <= 0 || !Number.isFinite(rawOpenTimeMs)) return;
+                const prevSame = getLatestCandle();
+                if (!prevSame || prevSame.instrumentId !== entry.id || prevSame.timeframe !== timeframe) return;
+                if (!isMobileLiveTickPlausible(prevSame.close, close, entry)) return;
+                markTickReceived();
+                const openTimeMs = alignMobileCandleBucketOpenMs(rawOpenTimeMs, timeframe, entry);
+                const nowMs = Date.now();
+                const isSameBar = prevSame.openTimeMs === openTimeMs;
+                const kVolRaw = Number(k.v ?? 0);
+                const kVol = Number.isFinite(kVolRaw) && kVolRaw >= 0 ? kVolRaw : 0;
+                onCandleUpdate({
+                  instrumentId: entry.id,
+                  symbol: entry.symbol,
+                  provider: entry.provider,
+                  productType: entry.productType,
+                  timeframe,
+                  openTimeMs,
+                  open: isSameBar ? prevSame.open : kOpen,
+                  high: isSameBar ? Math.max(kHigh, prevSame.high) : kHigh,
+                  low: isSameBar ? Math.min(kLow, prevSame.low) : kLow,
+                  close,
+                  volume: isSameBar ? Math.max(kVol, prevSame.volume) : kVol,
+                  isComplete: Boolean(k.x),
+                  source: 'binance_ws',
+                  ingestedAt: new Date(nowMs).toISOString(),
+                });
+                callbacks?.onQuoteTick?.({ price: close, bid: null, ask: null, updatedAtMs: nowMs });
+              }
+              return;
+            }
+
+            // Bybit v5 Spot / Linear (`publicTrade` + `tickers`)
+            if (kind === 'bybit_spot' || kind === 'bybit_linear') {
+              const topic = String(parsed.topic ?? '');
+              if (topic.startsWith('publicTrade.')) {
+                const rows = Array.isArray(parsed.data) ? (parsed.data as Array<Record<string, unknown>>) : [];
+                if (rows.length > 0) {
+                  const lastTrade = rows[rows.length - 1];
+                  const price = Number(lastTrade.p);
+                  let totalQty = 0;
+                  let batchHigh = 0;
+                  let batchLow = Number.POSITIVE_INFINITY;
+                  for (const row of rows) {
+                    const rp = Number(row.p);
+                    if (Number.isFinite(rp) && rp > 0) {
+                      if (rp > batchHigh) batchHigh = rp;
+                      if (rp < batchLow) batchLow = rp;
+                    }
+                    const q = Number(row.v ?? 0);
+                    if (Number.isFinite(q) && q > 0) totalQty += q;
+                  }
+                  const ts = Number(lastTrade.T ?? parsed.ts ?? Date.now());
+                  if (Number.isFinite(price) && price > 0) {
+                    markTickReceived();
+                    applyLivePriceTick(
+                      price,
+                      totalQty,
+                      ts,
+                      null,
+                      null,
+                      'bybit_ws',
+                      batchHigh > 0 ? batchHigh : price,
+                      Number.isFinite(batchLow) ? batchLow : price,
+                    );
+                  }
+                }
+                return;
+              }
+              if (topic.startsWith('tickers.')) {
+                const d = parsed.data as Record<string, unknown> | undefined;
+                const price = Number(d?.lastPrice);
+                const bid = Number(d?.bid1Price);
+                const ask = Number(d?.ask1Price);
+                if (Number.isFinite(price) && price > 0) {
+                  markTickReceived();
+                  applyLivePriceTick(
+                    price,
+                    0,
+                    Number(parsed.ts ?? Date.now()),
+                    Number.isFinite(bid) && bid > 0 ? bid : null,
+                    Number.isFinite(ask) && ask > 0 ? ask : null,
+                    'bybit_ws',
+                  );
+                }
+              }
+              return;
+            }
+
+            // OKX v5 (`trades` + `tickers`)
+            if (kind === 'okx_spot' || kind === 'okx_swap') {
+              const arg = parsed.arg as { channel?: string } | undefined;
+              const rows = Array.isArray(parsed.data) ? (parsed.data as Array<Record<string, unknown>>) : [];
+              if (rows.length === 0) return;
+              const item = rows[rows.length - 1];
+              if (arg?.channel === 'trades') {
+                const price = Number(item.px);
+                let totalQty = 0;
+                let batchHigh = 0;
+                let batchLow = Number.POSITIVE_INFINITY;
+                for (const row of rows) {
+                  const rp = Number(row.px);
+                  if (Number.isFinite(rp) && rp > 0) {
+                    if (rp > batchHigh) batchHigh = rp;
+                    if (rp < batchLow) batchLow = rp;
+                  }
+                  const rq = Number(row.sz ?? 0);
+                  if (Number.isFinite(rq) && rq > 0) totalQty += rq;
+                }
+                const ts = Number(item.ts ?? Date.now());
+                if (Number.isFinite(price) && price > 0) {
+                  markTickReceived();
+                  applyLivePriceTick(
+                    price,
+                    totalQty,
+                    ts,
+                    null,
+                    null,
+                    'okx_ws',
+                    batchHigh > 0 ? batchHigh : price,
+                    Number.isFinite(batchLow) ? batchLow : price,
+                  );
+                }
+              } else if (arg?.channel === 'tickers') {
+                const price = Number(item.last);
+                const bid = Number(item.bidPx);
+                const ask = Number(item.askPx);
+                const ts = Number(item.ts ?? Date.now());
+                if (Number.isFinite(price) && price > 0) {
+                  markTickReceived();
+                  applyLivePriceTick(
+                    price,
+                    0,
+                    ts,
+                    Number.isFinite(bid) && bid > 0 ? bid : null,
+                    Number.isFinite(ask) && ask > 0 ? ask : null,
+                    'okx_ws',
+                  );
+                }
+              }
+            }
+          } catch {
+            // Ignore malformed WS frames
+          }
+        };
+
+        sock.onerror = () => {
+          if (ws === sock) {
+            try { sock.close(); } catch {}
+          }
+        };
+
+        sock.onclose = () => {
+          if (ws === sock) {
+            ws = null;
+            if (!closed && appIsActive) scheduleReconnect(!receivedTickOnCurrent);
+          }
+        };
+      } catch {
+        scheduleReconnect(true);
+      }
+    };
+
+    const onOnline = () => {
+      if (closed || !appIsActive) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN || Date.now() - lastMsgMs > 3_000) {
+        attempt = 0;
+        connectWs();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline);
+    }
+    const disposeAppState = registerMobileAppStateChange((isActive) => {
+      if (closed) return;
+      appIsActive = isActive;
+      if (!isActive) {
+        if (reconnectTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        closeCurrentSocket();
+        stopAllEdgeFallbacks();
+      } else {
+        attempt = 0;
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          connectWs();
+        }
+      }
+    });
+    if (appIsActive) {
+      connectWs();
+    }
+
+    return () => {
+      closed = true;
+      disposeAppState();
+      closeCurrentSocket();
+      stopAllEdgeFallbacks();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline);
+        if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      }
+    };
+  }
+
+  // Forex / Metals & NSE: Live Cloudflare Edge SSE stream (400ms Swissquote push) with native/visibility auto-resume
+  const onOnlineForexNse = () => {
+    if (!closed && appIsActive) {
+      stopAllEdgeFallbacks();
+      startWorkerSseOrPoller();
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', onOnlineForexNse);
+  }
+  const disposeForexAppState = registerMobileAppStateChange((isActive) => {
+    if (closed) return;
+    appIsActive = isActive;
+    if (!isActive) {
+      stopAllEdgeFallbacks();
+    } else {
+      startWorkerSseOrPoller();
+    }
+  });
+  if (appIsActive) {
+    startWorkerSseOrPoller();
+  }
+
+  return () => {
+    closed = true;
+    disposeForexAppState();
+    stopAllEdgeFallbacks();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', onOnlineForexNse);
+    }
+  };
+}

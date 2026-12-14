@@ -101,9 +101,27 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
   const buyStroke = useMemo(() => lightenHex(resolvedBuyStops[0], 0.48), [resolvedBuyStops]);
   const sellStroke = useMemo(() => lightenHex(resolvedSellStops[0], 0.48), [resolvedSellStops]);
 
+  const gStyle = { pointerEvents: 'auto' as const, cursor: 'pointer' as const };
+  const labelStyle = { pointerEvents: 'none' as const, paintOrder: 'stroke' as const, strokeLinejoin: 'round' as const };
+  const handleSvgMouseMove = onHoverBubble
+    ? (e: React.MouseEvent<SVGSVGElement>) => {
+        const targetEl = e.target instanceof Element ? e.target.closest('[data-bubble-key]') : null;
+        const key = targetEl?.getAttribute('data-bubble-key');
+        if (!key) {
+          onHoverBubble(null);
+          return;
+        }
+        const matched = bubbles.find((item) => item.key === key) ?? null;
+        onHoverBubble(matched);
+      }
+    : undefined;
+  const handleSvgMouseLeave = onHoverBubble ? () => onHoverBubble(null) : undefined;
+
   return (
     <svg
       data-testid={testId}
+      onMouseMove={handleSvgMouseMove}
+      onMouseLeave={handleSvgMouseLeave}
       style={{
         position: 'absolute',
         top: plotBounds.top ?? 0,
@@ -139,7 +157,15 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
           const strokeWidth = showWhaleHalo ? 1.8 : 1;
           const strokeOpacity = showWhaleHalo ? 0.92 : 0.62;
           const baseFontSize = b.radius >= 16 ? 10 : b.radius >= 14 ? 9.5 : b.radius >= 12 ? 9 : 8.5;
-          const fontSize = b.label.length >= 6 ? Math.max(7, baseFontSize - 1.6) : b.label.length >= 5 ? Math.max(7.2, baseFontSize - 1.1) : baseFontSize;
+          let displayLabel = '';
+          if (b.label && b.radius >= 9) {
+            // Fallback from "qty · $notional" to qty-only on tight radii so text stays legible inside the glyph
+            displayLabel = b.radius < 13 && b.label.includes('·') ? b.label.split('·')[0].trim() : b.label;
+            if (b.radius < 11 && displayLabel.length >= 6) {
+              displayLabel = `${displayLabel.slice(0, 4)}…`;
+            }
+          }
+          const fontSize = displayLabel.length >= 6 ? Math.max(7, baseFontSize - 1.6) : displayLabel.length >= 5 ? Math.max(7.2, baseFontSize - 1.1) : baseFontSize;
 
           const renderGlyph = () => {
             if (shape === 'square') {
@@ -239,20 +265,9 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
               );
             }
 
-            // Default: ATAS 3D Sphere / Circle
+            // Default: ATAS 3D Sphere / Circle (render main sphere before outer ring so <title> belongs to primary <circle>)
             return (
               <>
-                {showWhaleHalo && (
-                  <circle
-                    cx={b.x}
-                    cy={b.y}
-                    r={b.radius + 3.2}
-                    fill="none"
-                    stroke="#FBBF24"
-                    strokeOpacity={0.45}
-                    strokeWidth={1.6}
-                  />
-                )}
                 <circle
                   cx={b.x}
                   cy={b.y}
@@ -264,6 +279,17 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
                 >
                   <title>{b.tooltip}</title>
                 </circle>
+                {showWhaleHalo && (
+                  <circle
+                    cx={b.x}
+                    cy={b.y}
+                    r={b.radius + 3.2}
+                    fill="none"
+                    stroke="#FBBF24"
+                    strokeOpacity={0.45}
+                    strokeWidth={1.6}
+                  />
+                )}
               </>
             );
           };
@@ -274,26 +300,27 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
             <g
               key={b.key}
               data-testid={getItemTestId(b)}
+              data-bubble-key={b.key}
               data-bigtrade-shape={shape}
               data-bigtrade-whale={showWhaleHalo ? 'true' : 'false'}
-              style={{ pointerEvents: 'auto', cursor: 'pointer' }}
-              onMouseEnter={() => onHoverBubble?.(b)}
-              onMouseLeave={() => onHoverBubble?.(null)}
+              style={gStyle}
             >
               {renderGlyph()}
-              {b.label && (
+              {displayLabel && (
                 <text
                   x={b.x}
                   y={textY}
                   textAnchor="middle"
                   dominantBaseline="central"
                   fill="#FFFFFF"
+                  stroke="rgba(10, 14, 22, 0.85)"
+                  strokeWidth={2.2}
                   fontSize={fontSize}
                   fontWeight={600}
                   fontFamily="var(--font-ui)"
-                  style={{ pointerEvents: 'none' }}
+                  style={labelStyle}
                 >
-                  {b.label}
+                  {displayLabel}
                 </text>
               )}
             </g>

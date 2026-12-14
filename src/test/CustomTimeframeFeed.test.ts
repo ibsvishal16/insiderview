@@ -188,7 +188,8 @@ describe('Custom Timeframes End-to-End Across All Pure-TypeScript Providers & St
 
   it('fetches and resamples custom timeframes (20m, 3h) on Exness Forex & Crypto Fastpath instead of falling back to 1m', async () => {
     const requestedDukascopyIntervals: string[] = [];
-    const baseMs = Math.floor(Date.now() / 3_600_000) * 3_600_000 - 24 * 3_600_000;
+    // Deterministic Forex weekday window (Tue Dec 8 -> Wed Dec 9, 2026) so test never flakes on weekends
+    const baseMs = Date.UTC(2026, 11, 8, 12, 0, 0);
 
     const mockFetch: FeedFetchFn = async (url) => {
       const u = new URL(url);

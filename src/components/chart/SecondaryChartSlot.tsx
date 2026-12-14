@@ -21,6 +21,10 @@ import { useAppStore } from '../../store/useAppStore';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 import { mergeCandlePreservingRange } from '../../utils/candle-merge';
 import { isSameTimeframe } from '../../utils/timeframe';
+import {
+  findNearestSyncedBarMatch,
+  multiChartSyncBus,
+} from '../../utils/multiChartSyncBus';
 import type { CanonicalCandle, ChartTabItem, Timeframe } from '../../types/market';
 
 export interface SecondaryChartSlotProps {
@@ -91,10 +95,12 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         settings,
       });
 
-      const isLine = ct === 'line';
+      const isLine = ct === 'line' || ct === 'step-line' || ct === 'price-histogram';
+      const isStepLine = ct === 'step-line';
       const isArea = ct === 'area';
       const isBase = ct === 'baseline';
-      const isBar = ct === 'bar';
+      const isBar = ct === 'bar' || ct === 'hlc-bars';
+      const isHlc = ct === 'hlc-bars';
       const isCandle = !isLine && !isArea && !isBase && !isBar;
 
       const prevRange = !fitViewport ? chart.timeScale().getVisibleLogicalRange() : null;
@@ -107,8 +113,8 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       const prevAnchorTime = prevAnchorIdx >= 0 ? prevTimeSecs[prevAnchorIdx] : undefined;
 
       candleS.applyOptions({ visible: isCandle });
-      barS.applyOptions({ visible: isBar });
-      lineS.applyOptions({ visible: isLine });
+      barS.applyOptions({ visible: isBar, openVisible: isHlc ? false : settings.barOpenVisible !== false });
+      lineS.applyOptions({ visible: isLine, lineType: isStepLine ? 1 : 0 });
       areaS.applyOptions({ visible: isArea });
       baseS.applyOptions({ visible: isBase });
 
@@ -371,6 +377,128 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         });
     }
 
+    // Multi-Chart 60Hz Crosshair Sync (zero React re-renders)
+    let isApplyingRemoteCrosshair = false;
+    const onSecondaryCrosshairMove = (param: { time?: Time; point?: { x: number; y: number } }) => {
+      if (!isMounted || isApplyingRemoteCrosshair) return;
+      const st = useAppStore.getState();
+      if (st.multiChartLayout === '1x' || !st.multiChartSync.crosshair) return;
+      if (typeof param.time === 'number' && Number.isFinite(param.time)) {
+        // Resolve real Unix timestamp when this pane uses a logical orderflow time map (Renko/Range/Vol/Delta)
+        const realTimeSec = usesLogicalOrderflowTimeMap(chartTypeRef.current)
+          ? renkoTimeMapRef.current.get(param.time)
+          : param.time;
+        if (typeof realTimeSec !== 'number' || !Number.isFinite(realTimeSec)) return;
+
+        const activeS =
+          chartTypeRef.current === 'line'
+            ? lineSeries
+            : chartTypeRef.current === 'area'
+              ? areaSeries
+              : chartTypeRef.current === 'baseline'
+                ? baselineSeries
+                : chartTypeRef.current === 'bar'
+                  ? barSeries
+                  : series;
+        const yPrice =
+          param.point && typeof activeS.coordinateToPrice === 'function'
+            ? activeS.coordinateToPrice(param.point.y)
+            : null;
+        multiChartSyncBus.publishCrosshair({
+          sourceSlotId: tab.id,
+          timeSec: realTimeSec,
+          price: typeof yPrice === 'number' && Number.isFinite(yPrice) ? yPrice : null,
+          symbol: tab.symbol,
+        });
+      } else {
+        multiChartSyncBus.clear(tab.id);
+      }
+    };
+    chart.subscribeCrosshairMove(onSecondaryCrosshairMove);
+
+    const unsubscribeSyncBus = multiChartSyncBus.subscribe((ev) => {
+      if (!isMounted || ev.sourceSlotId === tab.id) return;
+      const st = useAppStore.getState();
+      if (ev.sourceSlotId !== '__broadcast__' && (st.multiChartLayout === '1x' || !st.multiChartSync.crosshair)) {
+        return;
+      }
+      isApplyingRemoteCrosshair = true;
+      try {
+        if (ev.timeSec === null) {
+          if (typeof chart.clearCrosshairPosition === 'function') {
+            chart.clearCrosshairPosition();
+          }
+          return;
+        }
+        const activeS =
+          chartTypeRef.current === 'line'
+            ? lineSeries
+            : chartTypeRef.current === 'area'
+              ? areaSeries
+              : chartTypeRef.current === 'baseline'
+                ? baselineSeries
+                : chartTypeRef.current === 'bar'
+                  ? barSeries
+                  : series;
+        const sameSymbol = Boolean(ev.symbol && ev.symbol === tab.symbol);
+
+        // Handle logical-time-mapped chart types (Renko / Range / Volume / Delta / Kagi / P&F)
+        if (usesLogicalOrderflowTimeMap(chartTypeRef.current) && renkoTimeMapRef.current.size > 0) {
+          let bestKey: number | null = null;
+          let bestRealSec = -Infinity;
+          let minRealSec = Infinity;
+          let maxRealSec = -Infinity;
+          renkoTimeMapRef.current.forEach((realSec, logicalKey) => {
+            if (realSec < minRealSec) minRealSec = realSec;
+            if (realSec > maxRealSec) maxRealSec = realSec;
+            if (realSec <= ev.timeSec! && realSec >= bestRealSec) {
+              bestRealSec = realSec;
+              bestKey = logicalKey;
+            }
+          });
+          if (bestKey === null || ev.timeSec < minRealSec || ev.timeSec > maxRealSec + 7200) {
+            if (typeof chart.clearCrosshairPosition === 'function') {
+              chart.clearCrosshairPosition();
+            }
+            return;
+          }
+          const fallbackClose =
+            candlesCacheRef.current.length > 0
+              ? candlesCacheRef.current[candlesCacheRef.current.length - 1].close
+              : 0;
+          const targetPrice =
+            sameSymbol && ev.price !== null && Number.isFinite(ev.price) ? ev.price : fallbackClose;
+          if (typeof chart.setCrosshairPosition === 'function') {
+            chart.setCrosshairPosition(targetPrice, bestKey as Time, activeS);
+          }
+          return;
+        }
+
+        const match = findNearestSyncedBarMatch(renderedTimeSecsRef.current, ev.timeSec);
+        if (!match) {
+          if (typeof chart.clearCrosshairPosition === 'function') {
+            chart.clearCrosshairPosition();
+          }
+          return;
+        }
+        const snappedBar = candlesCacheRef.current[match.index];
+        const fallbackPrice =
+          snappedBar?.close ??
+          (candlesCacheRef.current.length > 0
+            ? candlesCacheRef.current[candlesCacheRef.current.length - 1].close
+            : 0);
+        const targetPrice =
+          sameSymbol && ev.price !== null && Number.isFinite(ev.price) ? ev.price : fallbackPrice;
+        if (typeof chart.setCrosshairPosition === 'function') {
+          chart.setCrosshairPosition(targetPrice, match.timeSec as Time, activeS);
+        }
+      } catch {
+        // Ignore if series has no matching coordinate
+      } finally {
+        isApplyingRemoteCrosshair = false;
+      }
+    });
+
     // Load older history automatically on zoom-out or scroll-left in secondary multi-chart panes
     const onSecondaryRangeChange = (logicalRange: { from: number; to: number } | null) => {
       if (!isMounted || !logicalRange || loadingOlderRef.current || !window.insiderview?.candles) {
@@ -441,6 +569,8 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       rendererFrameCapController.unregisterChartPanel(panelKey);
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       if (ro) ro.disconnect();
+      unsubscribeSyncBus();
+      chart.unsubscribeCrosshairMove(onSecondaryCrosshairMove);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onSecondaryRangeChange);
       chart.remove();
       chartRef.current = null;
@@ -715,19 +845,8 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
               ${lastPrice.toFixed(2)}
             </span>
           )}
-          {isLoadingOlder && (
-            <span
-              data-testid={`slot-loading-older-${slotIndex}`}
-              style={{
-                color: isDark ? '#93C5FD' : '#2563EB',
-                fontSize: '10px',
-                fontWeight: 600,
-                marginLeft: 4,
-              }}
-            >
-              Loading history…
-            </span>
-          )}
+          {/* Silent TradingView-style left-scroll backfill */}
+          {void isLoadingOlder}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
@@ -808,7 +927,6 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
             ct === 'range-bars' ||
             ct === 'volume-bars' ||
             ct === 'delta-bars' ||
-            ct === 'tick-bars' ||
             ct === 'reversal-bars' ||
             ct === 'point-and-figure' ||
             ct === 'kagi'

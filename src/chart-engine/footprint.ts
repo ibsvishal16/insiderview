@@ -49,6 +49,7 @@ export const ALLOWED_TICK_MULTIPLIERS: ReadonlySet<FootprintTickGroupingMode> = 
 
 export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Object.freeze({
   styleMode: 'bid-ask',
+  dataMode: 'all',
   clusterAlignment: 'right',
   blockSizeMode: 'auto',
   manualBlockSize: 0,
@@ -63,6 +64,9 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   askImbalanceColor: '#22C55E',
   imbalanceRatio: 3.0,
   imbalanceMinVolume: 0,
+  imbalanceMinDiff: 0,
+  imbalanceMode: 'diagonal',
+  imbalanceIgnoreZeroEdge: false,
   highlightStackedImbalance: true,
   stackedImbalanceMinLevels: 3,
   stackedBuyColor: '#089981',
@@ -97,6 +101,7 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   showBarCvd: true,
   showBarDeltaChange: true,
   showBarMaxMinDelta: true,
+  showBarDeltaFinish: true,
   showBarBuySellPct: true,
   showBarTradeCount: false,
   showBarDeltaPct: true,
@@ -115,7 +120,17 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   clusterSearchBarDirection: 'any',
   clusterSearchColor: '#38BDF8',
   showClusterHoverInspector: true,
+  autoLodEnabled: true,
 });
+
+/** True only for per-trade data classified with the exchange's aggressor flag. */
+export function isExecutedTradeFootprint(candle: FootprintCandle): boolean {
+  return (
+    candle.isEstimated !== true &&
+    (candle.provenance === 'LOCAL_DUCKDB_TRADES' || candle.provenance === 'LIVE_WS_TRADES') &&
+    candle.aggressorClassification === 'EXCHANGE_MAKER_FLAG'
+  );
+}
 
 function sanitizeHexColor(val: unknown, fallback: string): string {
   if (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim())) {
@@ -161,7 +176,10 @@ export function sanitizeFootprintSettings(
     raw.styleMode === 'volume' ||
     raw.styleMode === 'delta' ||
     raw.styleMode === 'volume-delta' ||
-    raw.styleMode === 'trades'
+    raw.styleMode === 'trades' ||
+    raw.styleMode === 'profile-bid-ask' ||
+    raw.styleMode === 'delta-pct' ||
+    raw.styleMode === 'bid-ask-delta'
       ? raw.styleMode
       : fallback.styleMode ?? 'bid-ask';
 
@@ -202,6 +220,10 @@ export function sanitizeFootprintSettings(
 
   return {
     styleMode,
+    dataMode:
+      raw.dataMode === 'executed-trades-only' || raw.dataMode === 'all'
+        ? raw.dataMode
+        : fallback.dataMode ?? 'all',
     blockSizeMode,
     manualBlockSize,
     atrMultiplier,
@@ -225,6 +247,15 @@ export function sanitizeFootprintSettings(
     ),
     imbalanceRatio: ratio,
     imbalanceMinVolume: minVol,
+    imbalanceMinDiff: parseNonNeg(raw.imbalanceMinDiff, fallback.imbalanceMinDiff ?? 0),
+    imbalanceMode:
+      raw.imbalanceMode === 'horizontal' || raw.imbalanceMode === 'diagonal'
+        ? raw.imbalanceMode
+        : fallback.imbalanceMode ?? 'diagonal',
+    imbalanceIgnoreZeroEdge:
+      typeof raw.imbalanceIgnoreZeroEdge === 'boolean'
+        ? raw.imbalanceIgnoreZeroEdge
+        : fallback.imbalanceIgnoreZeroEdge ?? false,
     highlightStackedImbalance:
       typeof raw.highlightStackedImbalance === 'boolean'
         ? raw.highlightStackedImbalance
@@ -333,6 +364,10 @@ export function sanitizeFootprintSettings(
       typeof raw.showBarMaxMinDelta === 'boolean'
         ? raw.showBarMaxMinDelta
         : fallback.showBarMaxMinDelta ?? true,
+    showBarDeltaFinish:
+      typeof raw.showBarDeltaFinish === 'boolean'
+        ? raw.showBarDeltaFinish
+        : fallback.showBarDeltaFinish ?? true,
     showBarBuySellPct:
       typeof raw.showBarBuySellPct === 'boolean'
         ? raw.showBarBuySellPct
@@ -416,6 +451,10 @@ export function sanitizeFootprintSettings(
       typeof raw.showClusterHoverInspector === 'boolean'
         ? raw.showClusterHoverInspector
         : fallback.showClusterHoverInspector ?? true,
+    autoLodEnabled:
+      typeof raw.autoLodEnabled === 'boolean'
+        ? raw.autoLodEnabled
+        : fallback.autoLodEnabled ?? true,
   };
 }
 
@@ -471,6 +510,9 @@ export interface FootprintCandleMetrics {
   totalVolume: number;
   maxDelta: number;
   minDelta: number;
+  /** ATAS Delta Finish (trapped-traders pullback from intra-bar extreme delta) */
+  deltaFinish: number;
+  isDeltaTrapped: boolean;
   buyPct: number;
   sellPct: number;
   deltaPct: number;
@@ -648,16 +690,53 @@ export function detectDiagonalImbalances(
   tickStep: number,
   ratioThreshold = 3.0,
   minVolume = 0,
+  options?: {
+    mode?: 'diagonal' | 'horizontal';
+    minDiff?: number;
+    ignoreZeroEdge?: boolean;
+  },
 ): { bidImbalancePrices: Set<number>; askImbalancePrices: Set<number> } {
   const bidImbalancePrices = new Set<number>();
   const askImbalancePrices = new Set<number>();
-  if (sortedLevels.length < 2 || !Number.isFinite(tickStep) || tickStep <= 0) {
+  const mode = options?.mode === 'horizontal' ? 'horizontal' : 'diagonal';
+  if (sortedLevels.length < (mode === 'horizontal' ? 1 : 2) || !Number.isFinite(tickStep) || tickStep <= 0) {
     return { bidImbalancePrices, askImbalancePrices };
   }
 
   const ratio = Number.isFinite(ratioThreshold) && ratioThreshold >= 1.5 ? ratioThreshold : 3.0;
   const minVol = Number.isFinite(minVolume) && minVolume >= 0 ? minVolume : 0;
-  // Use the effective adjacent step (handles wide-bar stride bins while still rejecting multi-row gaps)
+  const minDiff =
+    options?.minDiff !== undefined && Number.isFinite(options.minDiff) && options.minDiff > 0
+      ? options.minDiff
+      : 0;
+  const ignoreZeroEdge = options?.ignoreZeroEdge === true;
+
+  const passesImbalance = (dominant: number, opposite: number): boolean => {
+    if (dominant <= 0 || dominant < minVol) return false;
+    if (dominant - opposite < minDiff) return false;
+    if (opposite <= 0) {
+      if (ignoreZeroEdge) {
+        return minVol > 0 || minDiff > 0;
+      }
+      return true;
+    }
+    return dominant >= ratio * opposite;
+  };
+
+  if (mode === 'horizontal') {
+    for (let i = 0; i < sortedLevels.length; i++) {
+      const lv = sortedLevels[i];
+      if (passesImbalance(lv.askVolume, lv.bidVolume)) {
+        askImbalancePrices.add(lv.priceLevel);
+      }
+      if (passesImbalance(lv.bidVolume, lv.askVolume)) {
+        bidImbalancePrices.add(lv.priceLevel);
+      }
+    }
+    return { bidImbalancePrices, askImbalancePrices };
+  }
+
+  // Diagonal mode: use the effective adjacent step (handles wide-bar stride bins while still rejecting multi-row gaps)
   let minPositiveGap = Infinity;
   for (let i = 0; i < sortedLevels.length - 1; i++) {
     const gap = sortedLevels[i + 1].priceLevel - sortedLevels[i].priceLevel;
@@ -674,18 +753,10 @@ export function detectDiagonalImbalances(
     if (Math.abs(upper.priceLevel - lower.priceLevel - effectiveStep) > tol) {
       continue;
     }
-    if (
-      upper.askVolume > 0 &&
-      upper.askVolume >= minVol &&
-      (lower.bidVolume > 0 ? upper.askVolume >= ratio * lower.bidVolume : true)
-    ) {
+    if (passesImbalance(upper.askVolume, lower.bidVolume)) {
       askImbalancePrices.add(upper.priceLevel);
     }
-    if (
-      lower.bidVolume > 0 &&
-      lower.bidVolume >= minVol &&
-      (upper.askVolume > 0 ? lower.bidVolume >= ratio * upper.askVolume : true)
-    ) {
+    if (passesImbalance(lower.bidVolume, upper.askVolume)) {
       bidImbalancePrices.add(lower.priceLevel);
     }
   }
@@ -710,7 +781,16 @@ export function detectStackedImbalances(
   }
 
   const minCount = Math.max(2, Math.round(minLevels));
-  const tol = tickStep * 1e-3;
+  // Compute effective adjacent step matching detectDiagonalImbalances so stride-binned bars stack cleanly
+  let minPositiveGap = Infinity;
+  for (let i = 0; i < sortedLevels.length - 1; i++) {
+    const gap = sortedLevels[i + 1].priceLevel - sortedLevels[i].priceLevel;
+    if (gap > tickStep * 1e-3 && gap < minPositiveGap) {
+      minPositiveGap = gap;
+    }
+  }
+  const effectiveStep = Number.isFinite(minPositiveGap) && minPositiveGap > tickStep ? minPositiveGap : tickStep;
+  const tol = effectiveStep * 0.05;
   let currentRun: number[] = [];
 
   for (let i = 0; i < sortedLevels.length; i++) {
@@ -722,7 +802,7 @@ export function detectStackedImbalances(
         currentRun.push(lvl.priceLevel);
       } else {
         const prevPrice = currentRun[currentRun.length - 1];
-        if (Math.abs(lvl.priceLevel - prevPrice - tickStep) <= tol) {
+        if (Math.abs(lvl.priceLevel - prevPrice - effectiveStep) <= tol) {
           currentRun.push(lvl.priceLevel);
         } else {
           if (currentRun.length >= minCount) {
@@ -1139,6 +1219,9 @@ export function computeCandleOrderFlowMetrics(
     tickStep?: number;
     imbalanceRatio?: number;
     imbalanceMinVolume?: number;
+    imbalanceMinDiff?: number;
+    imbalanceMode?: 'diagonal' | 'horizontal';
+    imbalanceIgnoreZeroEdge?: boolean;
     highlightStackedImbalance?: boolean;
     stackedImbalanceMinLevels?: number;
     ohlcIsBearish?: boolean;
@@ -1187,6 +1270,11 @@ export function computeCandleOrderFlowMetrics(
     tickStep,
     options?.imbalanceRatio ?? 3.0,
     options?.imbalanceMinVolume ?? 0,
+    {
+      mode: options?.imbalanceMode,
+      minDiff: options?.imbalanceMinDiff,
+      ignoreZeroEdge: options?.imbalanceIgnoreZeroEdge,
+    },
   );
 
   const minStackedLevels = options?.stackedImbalanceMinLevels ?? 3;
@@ -1250,6 +1338,17 @@ export function computeCandleOrderFlowMetrics(
     isBearishClose: options?.ohlcIsBearish,
   });
 
+  // ATAS Delta Finish: pullback from intra-bar extreme delta (identifies trapped buyers/sellers)
+  const deltaFinish =
+    candleDelta > 0
+      ? roundQty(candleDelta - maxDelta)
+      : candleDelta < 0
+        ? roundQty(candleDelta - minDelta)
+        : Math.abs(minDelta) > Math.abs(maxDelta)
+          ? roundQty(-minDelta)
+          : roundQty(-maxDelta);
+  const isDeltaTrapped = totalVolume > 0 && Math.abs(deltaFinish) >= totalVolume * 0.15;
+
   return {
     candleOpenMs: candle.candleOpenMs,
     tickStep,
@@ -1264,6 +1363,8 @@ export function computeCandleOrderFlowMetrics(
     totalVolume,
     maxDelta: roundQty(maxDelta),
     minDelta: roundQty(minDelta),
+    deltaFinish,
+    isDeltaTrapped,
     buyPct,
     sellPct,
     deltaPct,
@@ -1814,4 +1915,176 @@ export function evaluateClusterSearchMatches(params: {
   }
 
   return matches;
+}
+
+export interface FootprintProTemplate {
+  id: string;
+  name: string;
+  description: string;
+  builtIn?: boolean;
+  patch: Partial<FootprintDisplaySettings>;
+}
+
+export const FOOTPRINT_PRO_TEMPLATES: readonly FootprintProTemplate[] = [
+  {
+    id: 'atas-classic',
+    name: 'ATAS Classic',
+    description: 'Bid×Ask cells + Diagonal 300% Stacked Imbalances + Naked POC',
+    builtIn: true,
+    patch: {
+      styleMode: 'bid-ask',
+      imbalanceMode: 'diagonal',
+      imbalanceRatio: 3.0,
+      highlightImbalance: true,
+      highlightStackedImbalance: true,
+      extendStackedZones: true,
+      showNakedPoc: true,
+      showValueArea: false,
+      showBarDeltaFinish: true,
+      autoLodEnabled: true,
+    },
+  },
+  {
+    id: 'pro-profile-bid-ask',
+    name: 'Profile + Bid×Ask',
+    description: 'ATAS #1 Split: Volume Profile left + Bid×Ask numbers right',
+    builtIn: true,
+    patch: {
+      styleMode: 'profile-bid-ask',
+      imbalanceMode: 'diagonal',
+      imbalanceRatio: 3.0,
+      highlightPoc: true,
+      highlightImbalance: true,
+      showValueArea: true,
+      showBarDeltaFinish: true,
+      autoLodEnabled: true,
+    },
+  },
+  {
+    id: 'motivewave-delta-pct',
+    name: 'MW Delta %',
+    description: 'MotiveWave Volume Imprint: Delta Dominance % heatmap ladder',
+    builtIn: true,
+    patch: {
+      styleMode: 'delta-pct',
+      imbalanceMode: 'horizontal',
+      imbalanceRatio: 2.5,
+      highlightPoc: true,
+      showCellColor: true,
+      showBarDeltaFinish: true,
+      showBarDeltaPct: true,
+      autoLodEnabled: true,
+    },
+  },
+  {
+    id: 'institutional-auction',
+    name: 'Auction Pro',
+    description: 'Bid×Ask + Delta Split, 70% VA rail, Absorption, Unfinished & Trap Δ',
+    builtIn: true,
+    patch: {
+      styleMode: 'bid-ask-delta',
+      imbalanceMode: 'diagonal',
+      imbalanceRatio: 3.0,
+      highlightPoc: true,
+      showValueArea: true,
+      showAbsorptionZones: true,
+      showExhaustionPrints: true,
+      showUnfinishedBusiness: true,
+      extendUnfinishedLines: true,
+      showBarDeltaFinish: true,
+      autoLodEnabled: true,
+    },
+  },
+];
+
+const CUSTOM_TEMPLATES_STORAGE_KEY = 'insiderview_footprint_custom_templates_v1';
+let inMemoryCustomTemplates: FootprintProTemplate[] = [];
+
+function hashTemplateKey(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+export function loadCustomFootprintTemplates(): FootprintProTemplate[] {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
+      const raw = window.localStorage.getItem(CUSTOM_TEMPLATES_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          inMemoryCustomTemplates = parsed
+            .filter(
+              (t): t is FootprintProTemplate =>
+                Boolean(
+                  t &&
+                    typeof t.id === 'string' &&
+                    typeof t.name === 'string' &&
+                    t.patch &&
+                    typeof t.patch === 'object' &&
+                    !Array.isArray(t.patch),
+                ),
+            )
+            .map((t) => ({
+              id: t.id,
+              name: t.name.trim().slice(0, 32),
+              description: typeof t.description === 'string' ? t.description : '',
+              builtIn: false,
+              patch: sanitizeFootprintSettings(t.patch, DEFAULT_FOOTPRINT_SETTINGS),
+            }));
+          return inMemoryCustomTemplates.slice();
+        }
+      }
+    }
+  } catch {
+    // Fallback to in-memory cache when localStorage is unavailable
+  }
+  return inMemoryCustomTemplates.slice();
+}
+
+export function saveCustomFootprintTemplate(
+  name: string,
+  settings: FootprintDisplaySettings,
+): FootprintProTemplate[] {
+  const cleanName = name.trim().slice(0, 32);
+  if (!cleanName) return loadCustomFootprintTemplates();
+  const existing = loadCustomFootprintTemplates();
+  const lowerName = cleanName.toLowerCase();
+  const matched = existing.find((t) => t.name.trim().toLowerCase() === lowerName);
+  const slug = lowerName.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  const id = matched ? matched.id : `custom-${slug || 'preset'}-${hashTemplateKey(lowerName)}`;
+  const sanitizedPatch = sanitizeFootprintSettings(settings, DEFAULT_FOOTPRINT_SETTINGS);
+  const entry: FootprintProTemplate = {
+    id,
+    name: cleanName,
+    description: `${sanitizedPatch.styleMode || 'bid-ask'} · ${sanitizedPatch.imbalanceMode || 'diagonal'} ${sanitizedPatch.imbalanceRatio}x`,
+    builtIn: false,
+    patch: sanitizedPatch,
+  };
+  const next = [...existing.filter((t) => t.id !== id), entry].slice(-12);
+  inMemoryCustomTemplates = next;
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      window.localStorage.setItem(CUSTOM_TEMPLATES_STORAGE_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // Ignore quota or unavailable storage errors
+  }
+  return next;
+}
+
+export function deleteCustomFootprintTemplate(id: string): FootprintProTemplate[] {
+  const next = loadCustomFootprintTemplates().filter((t) => t.id !== id);
+  inMemoryCustomTemplates = next;
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      window.localStorage.setItem(CUSTOM_TEMPLATES_STORAGE_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // Ignore quota or unavailable storage errors
+  }
+  return next;
 }

@@ -197,6 +197,9 @@ describe('Forex Candle Series Continuity & Cache Invalidation', () => {
   });
 
   it('trips Dukascopy HTTP 429 circuit breaker immediately without retry spam and keeps EURUSD LIVE via Swissquote BBO', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2026, 11, 9, 14, 0, 0)); // Open Forex weekday (Wed 14:00 UTC)
+    try {
     let dukaCalls = 0;
     let sqCalls = 0;
     const mockFetch: typeof fetch = async (input) => {
@@ -256,6 +259,9 @@ describe('Forex Candle Series Continuity & Cache Invalidation', () => {
     expect(ticked).not.toBeNull();
     expect(ticked![ticked!.length - 1].close).toBeCloseTo(1.08758, 5);
     expect(adapter.getStatus()[0].status).toBe('OK');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('automatically fills missed PC-off / sleep downtime gap via Stage 4 delta_catchup on restart without re-downloading 2Y history', async () => {

@@ -123,6 +123,17 @@ const insiderviewBridge = Object.freeze({
       ipcRenderer.invoke('system:health-telemetry'),
     compactAndArchive: (options?: { pruneOlderThanDays?: number }): Promise<Record<string, unknown>> =>
       ipcRenderer.invoke('storage:compact-and-archive', options),
+    archiveCloudHotBuffer: (params: {
+      workerUrl: string;
+      targets: Array<{
+        instrumentId: string;
+        provider: string;
+        symbol: string;
+        productType: string;
+        timeframe: string;
+      }>;
+    }): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('market:archive-cloud-hot-buffer', params),
     clearFootprintClusters: (instrumentId?: string): Promise<Record<string, unknown>> =>
       ipcRenderer.invoke('storage:clear-footprint-clusters', instrumentId),
     forceReconnectFeeds: (): Promise<Record<string, unknown>> =>
@@ -131,6 +142,21 @@ const insiderviewBridge = Object.freeze({
       enabled: boolean;
       apiBaseUrl: string | null;
     }> => ipcRenderer.invoke('system:get-v2-endpoints'),
+    getAboutInfo: (): Promise<{
+      appName: string;
+      version: string;
+      setupType: string;
+      commit: string;
+      date: string;
+      electron: string;
+      electronBuildId?: string;
+      chromium: string;
+      node: string;
+      v8: string;
+      chartEngine: string;
+      duckdb: string;
+      os: string;
+    }> => ipcRenderer.invoke('system:get-about-info'),
     onStatusChanged: (callback: (status: BackendStatusDTO) => void): (() => void) => {
       const listener = (_event: Electron.IpcRendererEvent, payload: BackendStatusDTO) => {
         callback(payload);
@@ -308,6 +334,12 @@ const insiderviewBridge = Object.freeze({
       depth?: number;
       aggregationStep?: number;
     }) => ipcRenderer.invoke('orderbook:resync', params),
+    history: (params: {
+      instrumentId: string;
+      startTimeMs?: number;
+      endTimeMs?: number;
+      limit?: number;
+    }) => ipcRenderer.invoke('orderbook:history', params),
   }),
   timesales: Object.freeze({
     get: (params: {
@@ -315,6 +347,8 @@ const insiderviewBridge = Object.freeze({
       symbol: string;
       limit?: number;
       seedRecent?: boolean;
+      startTimeMs?: number;
+      endTimeMs?: number;
     }) => ipcRenderer.invoke('timesales:get', params),
   }),
   options: Object.freeze({
@@ -464,7 +498,7 @@ const insiderviewBridge = Object.freeze({
   }),
   auth: Object.freeze({
     getSession: () => ipcRenderer.invoke('auth:get-session'),
-    login: (params: { email: string; password: string; rememberMe?: boolean }) =>
+    login: (params: { email: string; password: string; rememberMe?: boolean; serverUrl?: string }) =>
       ipcRenderer.invoke('auth:login', params),
     register: (params: {
       fullName: string;
@@ -473,8 +507,35 @@ const insiderviewBridge = Object.freeze({
       confirmPassword: string;
       acceptTerms: boolean;
       rememberMe?: boolean;
+      serverUrl?: string;
     }) => ipcRenderer.invoke('auth:register', params),
     logout: () => ipcRenderer.invoke('auth:logout'),
+    loginWithCloudToken: (params: {
+      cloudToken: string;
+      serverUrl?: string;
+      provider?: 'GOOGLE' | 'EMAIL_OTP' | 'CLOUD_SYNC';
+      rememberMe?: boolean;
+    }) => ipcRenderer.invoke('auth:login-cloud-session', params),
+    verifyEmailOtpAndLogin: (params: {
+      email: string;
+      code: string;
+      serverUrl?: string;
+      rememberMe?: boolean;
+    }) => ipcRenderer.invoke('auth:verify-otp-and-login', params),
+    pollGoogleOAuthAndLogin: (params: {
+      state: string;
+      serverUrl?: string;
+      rememberMe?: boolean;
+    }) => ipcRenderer.invoke('auth:poll-google-and-login', params),
+    resetPasswordWithEmailOtp: (params: {
+      email: string;
+      code: string;
+      newPassword: string;
+      serverUrl?: string;
+      rememberMe?: boolean;
+    }) => ipcRenderer.invoke('auth:reset-password-otp', params),
+    openExternalOAuth: (url: string): Promise<boolean> =>
+      ipcRenderer.invoke('auth:open-external-oauth', url),
     importLegacyWorkspace: (importValues: boolean) =>
       ipcRenderer.invoke('auth:import-legacy-workspace', { importValues }),
   }),
@@ -493,6 +554,17 @@ const insiderviewBridge = Object.freeze({
     isMaximized: (): Promise<boolean> => ipcRenderer.invoke('window:is-maximized'),
     close: (): Promise<void> => ipcRenderer.invoke('window:close'),
     popoutTab: (params: Record<string, unknown>): Promise<boolean> => ipcRenderer.invoke('window:popout-tab', params),
+    setAlwaysOnTop: (enabled: boolean): Promise<boolean> => ipcRenderer.invoke('window:set-always-on-top', enabled),
+    isAlwaysOnTop: (): Promise<boolean> => ipcRenderer.invoke('window:is-always-on-top'),
+    broadcastLinkEvent: (payload: Record<string, unknown>): Promise<boolean> =>
+      ipcRenderer.invoke('window:broadcast-link-event', payload),
+    onLinkEvent: (callback: (payload: Record<string, unknown>) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: Record<string, unknown>) => {
+        callback(payload);
+      };
+      ipcRenderer.on('window:link-event', handler);
+      return () => ipcRenderer.removeListener('window:link-event', handler);
+    },
   }),
   updater: Object.freeze({
     getInfo: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('updater:get-info'),
@@ -531,6 +603,17 @@ const insiderviewBridge = Object.freeze({
       ipcRenderer.invoke('storage:backup-workspace'),
     compactAndArchive: (options?: { pruneOlderThanDays?: number }): Promise<Record<string, unknown>> =>
       ipcRenderer.invoke('storage:compact-and-archive', options),
+    archiveCloudHotBuffer: (params: {
+      workerUrl: string;
+      targets: Array<{
+        instrumentId: string;
+        provider: string;
+        symbol: string;
+        productType: string;
+        timeframe: string;
+      }>;
+    }): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('market:archive-cloud-hot-buffer', params),
     getLargeOrders: (filter?: {
       instrumentId?: string;
       limit?: number;

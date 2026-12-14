@@ -28,19 +28,31 @@ const SPEED_OPTIONS: SpeedOption[] = [
 
 export const ReplayControlBar: React.FC = () => {
   const isReplayActive = useAppStore((s) => s.isReplayActive);
+  if (!isReplayActive) return null;
+  return <ReplayControlBarInner />;
+};
+
+const ReplayControlBarInner: React.FC = () => {
+  const isReplayActive = true;
   const isReplaySelecting = useAppStore((s) => s.isReplaySelecting);
   const replayCutIndex = useAppStore((s) => s.replayCutIndex);
   const replaySpeedMs = useAppStore((s) => s.replaySpeedMs);
   const isReplayPlaying = useAppStore((s) => s.isReplayPlaying);
   const replayFullCandles = useAppStore((s) => s.replayFullCandles);
-  const candles = useAppStore((s) => s.candles);
+  const replayGranularity = useAppStore((s) => s.replayGranularity);
+  const replayTickIndex = useAppStore((s) => s.replayTickIndex);
+  const replayTicksPerBar = useAppStore((s) => s.replayTicksPerBar);
+  const replayCurrentTicks = useAppStore((s) => s.replayCurrentTicks);
+  const candlesLength = useAppStore((s) => s.candles.length);
 
   const startReplaySelect = useAppStore((s) => s.startReplaySelect);
   const cancelReplaySelect = useAppStore((s) => s.cancelReplaySelect);
+  const setReplayCutIndex = useAppStore((s) => s.setReplayCutIndex);
   const stepReplayForward = useAppStore((s) => s.stepReplayForward);
   const stepReplayBackward = useAppStore((s) => s.stepReplayBackward);
   const toggleReplayPlay = useAppStore((s) => s.toggleReplayPlay);
   const setReplaySpeed = useAppStore((s) => s.setReplaySpeed);
+  const setReplayGranularity = useAppStore((s) => s.setReplayGranularity);
   const exitReplay = useAppStore((s) => s.exitReplay);
 
   const paperPositions = useAppStore((s) => s.paperPositions);
@@ -88,7 +100,7 @@ export const ReplayControlBar: React.FC = () => {
 
   // Handle Dragging
   const handleDragStart = (e: React.MouseEvent) => {
-    if ((e.target as HTMLElement).closest('button')) return;
+    if ((e.target as HTMLElement).closest('button, input')) return;
     setIsDragging(true);
     const rect = barRef.current?.getBoundingClientRect();
     const currentX = rect ? rect.left : 0;
@@ -168,12 +180,9 @@ export const ReplayControlBar: React.FC = () => {
     exitReplay,
   ]);
 
-  if (!isReplayActive) return null;
-
-  const totalBars = replayFullCandles.length > 0 ? replayFullCandles.length : candles.length;
+  const totalBars = replayFullCandles.length > 0 ? replayFullCandles.length : candlesLength;
   const currentBarIndex = Math.min(totalBars, replayCutIndex + 1);
-  const currentCandle =
-    replayFullCandles[replayCutIndex] ?? (candles.length > 0 ? candles[candles.length - 1] : null);
+  const currentCandle = replayFullCandles[replayCutIndex] ?? null;
 
   const formatCandleTime = (ms: number) => {
     const d = new Date(ms);
@@ -194,8 +203,13 @@ export const ReplayControlBar: React.FC = () => {
     ms: replaySpeedMs,
   };
 
-  const canStepBack = replayCutIndex > 0;
-  const canStepForward = replayCutIndex < totalBars - 1;
+  const canStepBack =
+    replayCutIndex > 0 || (replayGranularity === 'tick' && replayTickIndex > 0);
+  const canStepForward =
+    replayCutIndex < totalBars - 1 ||
+    (replayGranularity === 'tick' &&
+      replayCurrentTicks.length > 0 &&
+      replayTickIndex < replayCurrentTicks.length - 1);
 
   const stylePosition: React.CSSProperties = position
     ? {
@@ -346,6 +360,42 @@ export const ReplayControlBar: React.FC = () => {
 
       <div style={{ width: '1px', height: '18px', background: '#363a45', margin: '0 4px' }} />
 
+      {/* Bar vs Tick Granularity Toggle (ATAS Tick-by-Tick Replay) */}
+      <button
+        type="button"
+        className="replay-btn"
+        data-testid="replay-granularity-toggle"
+        title={
+          replayGranularity === 'tick'
+            ? 'Tick-by-Tick Intra-Bar Replay (click to switch to Bar-by-Bar)'
+            : 'Bar-by-Bar Replay (click to switch to ATAS Tick-by-Tick intra-bar mode)'
+        }
+        onClick={() => setReplayGranularity(replayGranularity === 'tick' ? 'bar' : 'tick')}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '4px',
+          padding: '3px 7px',
+          background: replayGranularity === 'tick' ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.04)',
+          border: replayGranularity === 'tick' ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid #363a45',
+          borderRadius: '4px',
+          color: replayGranularity === 'tick' ? '#38bdf8' : '#b2b5be',
+          cursor: 'pointer',
+          fontSize: '10px',
+          fontWeight: 700,
+          letterSpacing: '0.02em',
+        }}
+      >
+        <span>{replayGranularity === 'tick' ? 'TICK' : 'BAR'}</span>
+        {replayGranularity === 'tick' && (
+          <span style={{ fontSize: '9px', opacity: 0.85 }}>
+            {replayCurrentTicks.length > 0 ? `${replayTickIndex + 1}/${replayCurrentTicks.length}` : `×${replayTicksPerBar}`}
+          </span>
+        )}
+      </button>
+
+      <div style={{ width: '1px', height: '18px', background: '#363a45', margin: '0 4px' }} />
+
       {/* Speed Selector */}
       <div ref={speedMenuRef} style={{ position: 'relative' }}>
         <button
@@ -422,7 +472,7 @@ export const ReplayControlBar: React.FC = () => {
 
       <div style={{ width: '1px', height: '18px', background: '#363a45', margin: '0 4px' }} />
 
-      {/* Bar Counter & Timestamp */}
+      {/* Bar Counter, Scrubber & Timestamp */}
       <div
         className="replay-status-info"
         data-testid="replay-status-bar"
@@ -432,15 +482,36 @@ export const ReplayControlBar: React.FC = () => {
           justifyContent: 'center',
           padding: '0 8px',
           lineHeight: '1.25',
+          minWidth: '126px',
         }}
       >
-        <span style={{ fontSize: '11px', fontWeight: 600, color: '#f0f3fa' }}>
-          Bar {currentBarIndex} / {totalBars}
-        </span>
-        {currentCandle && (
-          <span style={{ fontSize: '10px', color: '#787b86' }}>
-            {formatCandleTime(currentCandle.openTimeMs)}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+          <span style={{ fontSize: '11px', fontWeight: 600, color: '#f0f3fa' }}>
+            Bar {currentBarIndex} / {totalBars}
           </span>
+          {currentCandle && (
+            <span style={{ fontSize: '9.5px', color: '#787b86' }}>
+              {formatCandleTime(currentCandle.openTimeMs)}
+            </span>
+          )}
+        </div>
+        {totalBars > 1 && (
+          <input
+            type="range"
+            data-testid="replay-scrubber"
+            min={0}
+            max={Math.max(0, totalBars - 1)}
+            value={Math.min(Math.max(0, totalBars - 1), replayCutIndex)}
+            onChange={(e) => setReplayCutIndex(Number(e.target.value))}
+            title="Scrub replay position"
+            style={{
+              width: '100%',
+              height: '4px',
+              marginTop: '3px',
+              accentColor: '#2962ff',
+              cursor: 'pointer',
+            }}
+          />
         )}
       </div>
 

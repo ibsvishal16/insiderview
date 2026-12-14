@@ -1039,7 +1039,10 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
     }
 
     const ticks: TimeSalesTick[] = [];
-    rows.slice(0, limit).forEach((t, idx) => {
+    // Deterministic synthetic ID when the API omits `id`: fingerprint + occurrence count within this batch.
+    // The old `${ts}-${idx}-${price}` used the array index, so every poll re-saved the same trade under a new ID.
+    const seenFp = new Map<string, number>();
+    rows.slice(0, limit).forEach((t) => {
       const price = Number(t.p ?? t.price);
       const qty = Number(t.q ?? t.quantity);
       const timestampMs = normalizeEpochMs(Number(t.T ?? t.timestamp));
@@ -1048,8 +1051,17 @@ export class CoinDcxRestAdapter implements MarketFeedAdapter {
       }
       const isBuyerMaker = typeof t.m === 'boolean' ? t.m : Boolean(t.is_maker);
       const side: 'BUY' | 'SELL' = isBuyerMaker ? 'SELL' : 'BUY';
+      let tradeId: string;
+      if (t.id !== undefined && t.id !== null && String(t.id) !== '') {
+        tradeId = String(t.id);
+      } else {
+        const fp = `${timestampMs}-${price}-${qty}-${side === 'SELL' ? 'S' : 'B'}`;
+        const occ = seenFp.get(fp) ?? 0;
+        seenFp.set(fp, occ + 1);
+        tradeId = `${fp}-${occ}`;
+      }
       ticks.push({
-        tradeId: String(t.id ?? `${timestampMs}-${idx}-${price}`),
+        tradeId,
         instrumentId: target.instrumentId,
         symbol: target.symbol,
         provider: target.provider,

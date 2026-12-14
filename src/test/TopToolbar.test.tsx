@@ -11,8 +11,8 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
       useAppStore.setState({
         activeWorkspace: 'chart',
         activeChartType: 'candlestick',
-        activeTimeframe: '5s',
-        favoriteTimeframes: ['5s', '15s', '1m', '3m', '5m', '15m', '30m', '1h', '2h', '3h', '4h', '6h', '8h', '12h', '1D'],
+        activeTimeframe: '15m',
+        favoriteTimeframes: ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '3h', '4h', '6h', '8h', '12h', '1D', '1W'],
         customTimeframes: [],
         favoriteChartTypes: ['candlestick'],
         selectedSymbol: 'USOIL',
@@ -64,14 +64,13 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(screen.queryByTestId('tf-slider-next-btn')).not.toBeInTheDocument();
 
     // All favorite timeframes must be rendered directly
-    expect(screen.getAllByText('5s').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('15s')).toBeInTheDocument();
     expect(screen.getByText('1m')).toBeInTheDocument();
-    expect(screen.getByText('15m')).toBeInTheDocument();
+    expect(screen.getAllByText('15m').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('1h')).toBeInTheDocument();
     expect(screen.getByText('4h')).toBeInTheDocument();
     expect(screen.getByText('12h')).toBeInTheDocument();
     expect(screen.getByText('1D')).toBeInTheDocument();
+    expect(screen.getByText('1W')).toBeInTheDocument();
   });
 
   it('handles wheel scroll on timeframe strip without errors', () => {
@@ -129,22 +128,26 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(useAppStore.getState().isSettingsModalOpen).toBe(true);
   });
 
-  it('renders Ticks group in timeframe dropdown with 100T, 250T, 500T, 1000T', () => {
+  it('omits mini-scalp Ticks and Seconds groups and renders Intraday/Swing/Positional timeframes', () => {
     render(<TopToolbar />);
     const tfDropdownBtn = screen.getByTestId('timeframe-dropdown-btn');
     fireEvent.click(tfDropdownBtn);
 
-    // Ticks group title and dropdown option are present
-    expect(screen.getAllByText('Ticks').length).toBeGreaterThanOrEqual(1);
-    // Default tick timeframes are present
-    expect(screen.getByText('100T')).toBeInTheDocument();
-    expect(screen.getByText('250T')).toBeInTheDocument();
-    expect(screen.getByText('500T')).toBeInTheDocument();
-    expect(screen.getByText('1000T')).toBeInTheDocument();
+    // Mini-scalp Ticks and Seconds groups are removed
+    expect(screen.queryByText('Ticks')).toBeNull();
+    expect(screen.queryByText('Seconds')).toBeNull();
+    expect(screen.queryByText('100T')).toBeNull();
+    expect(screen.queryByText('5s')).toBeNull();
 
-    // Clicking 500T selects it as active timeframe
-    fireEvent.click(screen.getByText('500T'));
-    expect(useAppStore.getState().activeTimeframe).toBe('500T');
+    // Intraday / Swing / Positional groups & timeframes are present
+    expect(screen.getAllByText('Minutes').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('Hours').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('Days').length).toBeGreaterThanOrEqual(1);
+
+    // Clicking 4h selects it as active timeframe
+    const fourHourButtons = screen.getAllByText('4h');
+    fireEvent.click(fourHourButtons[fourHourButtons.length - 1]);
+    expect(useAppStore.getState().activeTimeframe).toBe('4h');
   });
 
   it('switches Chart and Options workspaces via standalone toolbar buttons', () => {

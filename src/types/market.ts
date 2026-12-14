@@ -38,6 +38,7 @@ export interface MarketStreamStatus {
 export type StandardTimeframe =
   | '1s'
   | '5s'
+  | '10s'
   | '15s'
   | '30s'
   | '1m'
@@ -49,10 +50,12 @@ export type StandardTimeframe =
   | '2h'
   | '4h'
   | '6h'
+  | '8h'
   | '12h'
   | '1D'
   | '1W'
   | '1M'
+  | '12M'
   | '100T'
   | '250T'
   | '500T'
@@ -64,8 +67,11 @@ export type ChartType =
   | 'candlestick'
   | 'volume-candles'
   | 'line'
+  | 'step-line'
+  | 'price-histogram'
   | 'area'
   | 'bar'
+  | 'hlc-bars'
   | 'baseline'
   | 'hollow-candles'
   | 'heikin-ashi'
@@ -81,6 +87,8 @@ export type ChartType =
   | 'footprint';
 
 export type RangeBarVariant = 'grid' | 'range-us' | 'range-x' | 'range-z' | 'range-xv';
+export type RenkoVariant = 'classic' | 'mean' | 'unirenko';
+export type RthEthSessionMode = 'ETH' | 'RTH';
 
 export interface Instrument {
   id: string;
@@ -321,7 +329,12 @@ export type FootprintStyleMode =
   | 'delta'
   | 'bid-ask-profile'
   | 'volume-delta'
-  | 'trades';
+  | 'trades'
+  | 'profile-bid-ask'
+  | 'delta-pct'
+  | 'bid-ask-delta';
+
+export type FootprintImbalanceMode = 'diagonal' | 'horizontal';
 
 export type FootprintClusterAlignment = 'left' | 'center' | 'right';
 
@@ -393,6 +406,7 @@ export interface FootprintAuctionSignal {
 
 export interface FootprintDisplaySettings {
   styleMode?: FootprintStyleMode;
+  dataMode?: 'all' | 'executed-trades-only';
   clusterAlignment?: FootprintClusterAlignment;
   blockSizeMode?: FootprintBlockSizeMode;
   manualBlockSize?: number;
@@ -407,6 +421,9 @@ export interface FootprintDisplaySettings {
   askImbalanceColor?: string;
   imbalanceRatio: number;
   imbalanceMinVolume: number;
+  imbalanceMinDiff?: number;
+  imbalanceMode?: FootprintImbalanceMode;
+  imbalanceIgnoreZeroEdge?: boolean;
   highlightStackedImbalance?: boolean;
   stackedImbalanceMinLevels?: number;
   stackedBuyColor?: string;
@@ -441,6 +458,7 @@ export interface FootprintDisplaySettings {
   showBarCvd?: boolean;
   showBarDeltaChange?: boolean;
   showBarMaxMinDelta?: boolean;
+  showBarDeltaFinish?: boolean;
   showBarBuySellPct?: boolean;
   showBarTradeCount?: boolean;
   showBarDeltaPct?: boolean;
@@ -460,6 +478,7 @@ export interface FootprintDisplaySettings {
   clusterSearchBarDirection?: ClusterSearchBarDirection;
   clusterSearchColor?: string;
   showClusterHoverInspector?: boolean;
+  autoLodEnabled?: boolean;
 }
 
 export type VolumeProfileRowsLayout = 'number_of_rows' | 'ticks_per_row';
@@ -906,6 +925,20 @@ export interface OrderBookSnapshotView {
   };
 }
 
+export interface OrderBookHistorySnapshot {
+  instrumentId: string;
+  symbol: string;
+  provider: string;
+  productType: ProductType | string;
+  timestampMs: number;
+  sequence: number | null;
+  tickSize: number;
+  bestBid: number | null;
+  bestAsk: number | null;
+  bids: Array<{ price: number; quantity: number }>;
+  asks: Array<{ price: number; quantity: number }>;
+}
+
 export type TimeSalesAggressorSide = 'BUY' | 'SELL' | 'UNCLASSIFIED';
 
 export interface TimeSalesTradeRecord {
@@ -1014,16 +1047,24 @@ export interface ChartSettings {
 
   // Renko Parameters
   renkoMethod: RenkoBoxMethod;
+  renkoVariant?: RenkoVariant; // Default 'classic' (preserves Traditional Renko); 'mean' = Median Renko; 'unirenko' = Hybrid/UniRenko
   renkoSource: RenkoPriceSource;
   renkoWicks?: boolean;
   renkoBoxSize: number; // Positive price distance (e.g., 100 for BTCUSDT); 0 = auto pipSize * 10
   renkoAtrPeriod: number; // Default 14
   renkoAtrMultiplier: number; // Default 1.0
   renkoAtrTimeframe?: RenkoAtrTimeframe; // Default 'chart'; '1h' matches CoinDCX/TV multi-month 15m Renko ATR
+  unirenkoTrendStep?: number; // Multiplier of boxSize for trend continuation (default 1.0)
+  unirenkoReversalStep?: number; // Multiplier of boxSize for reversal brick (default 2.0)
+  unirenkoOpenOffsetPct?: number; // 0..100% of prior brick body where next brick opens (default 50)
   renkoBullishColor: string;
   renkoBearishColor: string;
   renkoLockedAtrBoxes?: Record<string, number>;
   renkoLockedAnchors?: Record<string, RenkoLockedAnchor>;
+  tickExactNonTimeBars?: boolean; // Use real local SQLite trades for Range/Reversal/Renko when available (default true)
+  nonTimeBarProgressVisible?: boolean; // Show live completion gauge on non-time bars (default true)
+  sessionFilterMode?: RthEthSessionMode; // 'ETH' (all sessions) vs 'RTH' (Regular Trading Hours only)
+  volumeCandlesProportionalWidth?: boolean; // Equivolume proportional width on Volume Candles (default true)
   rangeBarMode?: 'auto' | 'fixed';
   rangeBarVariant?: RangeBarVariant;
   rangeBarSize?: number;
@@ -1426,6 +1467,8 @@ export interface LiveOrderRecord {
   filledAtMs?: number | null;
   closedAtMs?: number | null;
   note?: string;
+  brokerOrderId?: string;
+  executionState?: 'SUBMITTING' | 'ACCEPTED' | 'LOCAL_DESK' | 'REJECTED' | 'CANCEL_PENDING' | 'CANCELLED';
 }
 
 export interface DraftVisualOrder {
@@ -1463,6 +1506,7 @@ export type IndicatorTypeId =
   | 'pivot'
   | 'volume'
   | 'cvd'
+  | 'bar_delta'
   | 'pace_of_tape'
   | 'bar_statistics';
 
@@ -1470,6 +1514,7 @@ export interface UserWatchlistCollection {
   id: string;
   name: string;
   symbols: string[];
+  updatedAtMs?: number;
 }
 
 export type PriceAlertCondition =
@@ -1481,6 +1526,34 @@ export type PriceAlertCondition =
 
 export type PriceAlertTriggerMode = 'once' | 'every_time';
 
+export type AlertSourceKind =
+  | 'price'
+  | 'drawing_trendline'
+  | 'indicator_rsi'
+  | 'indicator_ema'
+  | 'indicator_supertrend'
+  | 'indicator_vwap'
+  | 'indicator_macd';
+
+export interface AlertTrendlineAnchor {
+  timeSec1: number;
+  price1: number;
+  timeSec2: number;
+  price2: number;
+}
+
+export interface TelegramAlertConfig {
+  enabled: boolean;
+  botToken: string;
+  chatId: string;
+}
+
+export const DEFAULT_TELEGRAM_ALERT_CONFIG: TelegramAlertConfig = {
+  enabled: false,
+  botToken: '',
+  chatId: '',
+};
+
 export interface PriceAlertItem {
   id: string;
   instrumentId: string;
@@ -1490,13 +1563,31 @@ export interface PriceAlertItem {
   condition: PriceAlertCondition;
   triggerMode: PriceAlertTriggerMode;
   message?: string;
-  drawingId?: string; // Connected horizontal line or ray if created from drawing
+  drawingId?: string; // Connected horizontal line, ray, or trendline drawing
+  /** Source type: standard price, sloped trendline drawing, or technical indicator condition */
+  sourceKind?: AlertSourceKind;
+  /** Anchor coordinates for sloped trendline/ray alerts (evaluated dynamically at current bar time) */
+  trendlineAnchor?: AlertTrendlineAnchor;
+  /** Optional indicator parameter (e.g. RSI period 14, EMA period 20, Supertrend mult 3) */
+  indicatorPeriod?: number;
+  /** Optional secondary threshold (e.g. RSI 70/30 level) */
+  indicatorThreshold?: number;
+  /** Send alert message via configured Telegram Bot */
+  sendTelegram?: boolean;
+  /** Send native OS desktop notification */
+  sendDesktopNotification?: boolean;
+  /** Dedup timestamp of last evaluated candle openTimeMs to prevent intra-bar alert spam */
+  lastEvaluatedBarMs?: number;
+  /** Previous indicator numeric value for clean crossing detection */
+  lastEvaluatedIndicatorValue?: number;
   status: 'ACTIVE' | 'TRIGGERED' | 'DISABLED';
   playSound: boolean;
   showToast: boolean;
   soundType?: 'thin' | 'beep' | 'bell';
   createdAtMs: number;
+  updatedAtMs?: number;
   triggeredAtMs?: number;
+  triggeredPrice?: number;
   lastEvaluatedPrice?: number;
 }
 
@@ -1530,11 +1621,15 @@ export interface IndicatorVisibilityConfig {
   months: { enabled: boolean; min: number; max: number };
 }
 
+export type IndicatorMtfTimeframe = 'chart' | '5m' | '15m' | '30m' | '1h' | '4h' | '1D' | '1W';
+
 export interface IndicatorConfig {
   id: string;
   typeId?: IndicatorTypeId;
   name: string;
   enabled: boolean;
+  updatedAtMs?: number;
+  mtfTimeframe?: IndicatorMtfTimeframe;
   color?: string;
   upColor?: string;
   downColor?: string;
@@ -1636,6 +1731,9 @@ export interface UserWorkspacePreferences {
   savedLogicalRanges?: Record<string, { from: number; to: number }>;
   activeWorkspace?: 'chart' | 'options' | 'scanner' | 'journal';
   scannerPreferences?: ScannerWorkspacePrefs;
+  compareOverlayConfig?: CompareOverlayConfig;
+  mansfieldRsConfig?: MansfieldRsConfig;
+  telegramAlertConfig?: TelegramAlertConfig;
 }
 
 export type ScannerToolId =
@@ -1848,6 +1946,7 @@ export interface ScannerWorkspacePrefs {
 export interface AuthSessionResponse {
   ok?: boolean;
   authenticated: boolean;
+  hasRegisteredUsers?: boolean;
   authProvider?: string;
   cloudSyncActive?: boolean;
   user?: UserProfile;
@@ -1863,6 +1962,8 @@ export interface AuthSessionResponse {
       updatedAt?: string;
     }
   >;
+  cloudToken?: string;
+  cloudUser?: { id: string; email: string; displayName: string };
   error?: string;
   statusCode?: number;
 }
@@ -2511,16 +2612,50 @@ export interface SystemHealthTelemetry {
   timestampMs: number;
 }
 
+export interface AppAboutInfo {
+  appName: string;
+  version: string;
+  setupType: string;
+  commit: string;
+  date: string;
+  electron: string;
+  electronBuildId?: string;
+  chromium: string;
+  node: string;
+  v8: string;
+  chartEngine: string;
+  duckdb: string;
+  os: string;
+}
+
 export interface InsiderviewBridge {
+  /** True when running inside a standard Web Browser (Cloudflare Pages Web Edition) rather than Electron Desktop. */
+  __isWebRuntime?: boolean;
   system: {
     getStatus: () => Promise<BackendStatus>;
     getDiagnostics: () => Promise<Record<string, unknown>>;
+    getAboutInfo?: () => Promise<AppAboutInfo>;
     getHealthTelemetry?: () => Promise<SystemHealthTelemetry>;
     compactAndArchive?: (options?: { pruneOlderThanDays?: number }) => Promise<{
       exportedFiles: number;
       prunedRows: number;
       evictedQuotaFiles?: number;
       totalBytesAfter: number;
+    }>;
+    archiveCloudHotBuffer?: (params: {
+      workerUrl: string;
+      targets: Array<{
+        instrumentId: string;
+        provider: string;
+        symbol: string;
+        productType: string;
+        timeframe: string;
+      }>;
+    }) => Promise<{
+      ok: boolean;
+      totalFetched: number;
+      totalArchived: number;
+      errors: string[];
     }>;
     clearFootprintClusters?: (instrumentId?: string) => Promise<{ deletedRows: number }>;
     forceReconnectFeeds?: () => Promise<{ polledCount: number }>;
@@ -2695,6 +2830,12 @@ export interface InsiderviewBridge {
       depth?: number;
       aggregationStep?: number;
     }) => Promise<OrderBookSnapshotView>;
+    history: (params: {
+      instrumentId: string;
+      startTimeMs?: number;
+      endTimeMs?: number;
+      limit?: number;
+    }) => Promise<OrderBookHistorySnapshot[]>;
   };
   timesales?: {
     get: (params: {
@@ -2702,6 +2843,8 @@ export interface InsiderviewBridge {
       symbol: string;
       limit?: number;
       seedRecent?: boolean;
+      startTimeMs?: number;
+      endTimeMs?: number;
     }) => Promise<TimeSalesResponse>;
   };
   quotes?: {
@@ -2889,6 +3032,7 @@ export interface InsiderviewBridge {
       email: string;
       password: string;
       rememberMe?: boolean;
+      serverUrl?: string;
     }) => Promise<AuthSessionResponse>;
     register: (params: {
       fullName: string;
@@ -2897,8 +3041,52 @@ export interface InsiderviewBridge {
       confirmPassword: string;
       acceptTerms: boolean;
       rememberMe?: boolean;
+      serverUrl?: string;
     }) => Promise<AuthSessionResponse>;
     logout: () => Promise<{ status: string; revoked?: boolean }>;
+    loginWithCloudToken?: (params: {
+      cloudToken: string;
+      serverUrl?: string;
+      provider?: 'GOOGLE' | 'EMAIL_OTP' | 'CLOUD_SYNC';
+      rememberMe?: boolean;
+    }) => Promise<AuthSessionResponse>;
+    verifyEmailOtpAndLogin?: (params: {
+      email: string;
+      code: string;
+      serverUrl?: string;
+      rememberMe?: boolean;
+    }) => Promise<
+      AuthSessionResponse & {
+        cloudToken?: string;
+        cloudUser?: { id: string; email: string; displayName: string };
+      }
+    >;
+    pollGoogleOAuthAndLogin?: (params: {
+      state: string;
+      serverUrl?: string;
+      rememberMe?: boolean;
+    }) => Promise<{
+      ok?: boolean;
+      status?: 'pending' | 'completed' | 'error' | 'expired';
+      cloudToken?: string;
+      cloudUser?: { id: string; email: string; displayName: string };
+      session?: AuthSessionResponse;
+      error?: string;
+    }>;
+    resetPasswordWithEmailOtp?: (params: {
+      email: string;
+      code: string;
+      newPassword: string;
+      serverUrl?: string;
+      rememberMe?: boolean;
+    }) => Promise<
+      AuthSessionResponse & {
+        passwordReset?: boolean;
+        cloudToken?: string;
+        cloudUser?: { id: string; email: string; displayName: string };
+      }
+    >;
+    openExternalOAuth?: (url: string) => Promise<boolean>;
     importLegacyWorkspace: (
       importValues: boolean,
     ) => Promise<{
@@ -2934,6 +3122,10 @@ export interface InsiderviewBridge {
     isMaximized: () => Promise<boolean>;
     close: () => Promise<void>;
     popoutTab?: (params: Record<string, unknown>) => Promise<boolean>;
+    setAlwaysOnTop?: (enabled: boolean) => Promise<boolean>;
+    isAlwaysOnTop?: () => Promise<boolean>;
+    broadcastLinkEvent?: (payload: Record<string, unknown>) => Promise<boolean>;
+    onLinkEvent?: (callback: (payload: Record<string, unknown>) => void) => () => void;
   };
   updater?: {
     getInfo: () => Promise<AppUpdaterState>;
@@ -2974,6 +3166,21 @@ export interface InsiderviewBridge {
       prunedRows: number;
       evictedQuotaFiles?: number;
       totalBytesAfter: number;
+    }>;
+    archiveCloudHotBuffer?: (params: {
+      workerUrl: string;
+      targets: Array<{
+        instrumentId: string;
+        provider: string;
+        symbol: string;
+        productType: string;
+        timeframe: string;
+      }>;
+    }) => Promise<{
+      ok: boolean;
+      totalFetched: number;
+      totalArchived: number;
+      errors: string[];
     }>;
     getLargeOrders: (filter?: {
       instrumentId?: string;
@@ -3237,8 +3444,227 @@ export interface AiChatResponse {
   reply: string;
   suggestedCode: string | null;
   suggestedMode: 'indicator' | 'backtest';
+  followUps?: string[];
   error?: string;
 }
+
+export type OrderflowMarkerShape = 'circle' | 'square' | 'diamond' | 'box';
+
+export interface ChartIcebergMarker {
+  id: string;
+  instrumentId: string;
+  symbol: string;
+  price: number;
+  side: 'BUY' | 'SELL' | 'MIXED';
+  executedQty: number;
+  reloadCount: number;
+  timestampMs: number;
+}
+
+export interface ChartSweepMarker {
+  id: string;
+  instrumentId: string;
+  symbol: string;
+  price: number;
+  side: 'BUY' | 'SELL';
+  totalQty: number;
+  fillCount: number;
+  priceLevelsSwept: number;
+  timestampMs: number;
+}
+
+export interface OrderflowMarkersSettings {
+  // 1. Standalone ATAS Cluster Search (works on any chart even when Footprint mode is OFF)
+  clusterSearchEnabled: boolean;
+  clusterSearchHidden?: boolean;
+  clusterSearchMetric: ClusterSearchMetric;
+  clusterSearchLocation: ClusterSearchLocation;
+  clusterSearchBarDirection: ClusterSearchBarDirection;
+  clusterSearchMin: number; // 0 = auto 92nd percentile
+  clusterSearchMax: number; // 0 = unlimited
+  clusterSearchShape: OrderflowMarkerShape;
+  clusterSearchShowLabels: boolean;
+  clusterSearchColor: string;
+  clusterSearchBuyColor: string;
+  clusterSearchSellColor: string;
+
+  // 2. Standalone ATAS Dynamic Levels (Session Developing POC / VAH / VAL)
+  dynamicLevelsEnabled: boolean;
+  dynamicLevelsHidden?: boolean;
+  dynamicLevelsResetMode: 'daily' | 'visible';
+  dynamicLevelsValueAreaPct: number; // default 70
+  dynamicLevelsShowPoc: boolean;
+  dynamicLevelsShowVa: boolean;
+  dynamicLevelsShowFill: boolean;
+  dynamicLevelsPocColor: string;
+  dynamicLevelsVahColor: string;
+  dynamicLevelsValColor: string;
+
+  // 3. Chart Passive Absorption & Live DOM Iceberg Markers
+  absorptionMarkersEnabled: boolean;
+  absorptionMarkersHidden?: boolean;
+  icebergMarkersEnabled: boolean;
+  absorptionSupportColor: string;
+  absorptionResistanceColor: string;
+  icebergBuyColor: string;
+  icebergSellColor: string;
+  absorptionMinRatio: number; // default 1.8x median volume
+
+  // 4. ATAS Tape Patterns (On-Chart Sweeps & Delta Divergences) + Speed of Tape Candle Highlight
+  sweepMarkersEnabled: boolean;
+  divergenceMarkersEnabled: boolean;
+  divergenceMarkersHidden?: boolean;
+  divergenceLookback: number; // default 5 bars pivot window
+  speedBurstEnabled: boolean;
+  speedBurstMinRatio: number; // default 2.2x rolling median pace
+  depthHeatmapSpoofEnabled: boolean; // default true when DOM Heatmap is active
+}
+
+export const DEFAULT_ORDERFLOW_MARKERS_SETTINGS: OrderflowMarkersSettings = {
+  clusterSearchEnabled: false,
+  clusterSearchHidden: false,
+  clusterSearchMetric: 'volume',
+  clusterSearchLocation: 'any',
+  clusterSearchBarDirection: 'any',
+  clusterSearchMin: 0,
+  clusterSearchMax: 0,
+  clusterSearchShape: 'circle',
+  clusterSearchShowLabels: true,
+  clusterSearchColor: '#38BDF8',
+  clusterSearchBuyColor: '#10B981',
+  clusterSearchSellColor: '#F43F5E',
+
+  dynamicLevelsEnabled: false,
+  dynamicLevelsHidden: false,
+  dynamicLevelsResetMode: 'daily',
+  dynamicLevelsValueAreaPct: 70,
+  dynamicLevelsShowPoc: true,
+  dynamicLevelsShowVa: true,
+  dynamicLevelsShowFill: true,
+  dynamicLevelsPocColor: '#FACC15',
+  dynamicLevelsVahColor: '#38BDF8',
+  dynamicLevelsValColor: '#F97316',
+
+  absorptionMarkersEnabled: false,
+  absorptionMarkersHidden: false,
+  icebergMarkersEnabled: false,
+  absorptionSupportColor: '#22D3EE',
+  absorptionResistanceColor: '#F59E0B',
+  icebergBuyColor: '#34D399',
+  icebergSellColor: '#FB7185',
+  absorptionMinRatio: 1.8,
+
+  sweepMarkersEnabled: false,
+  divergenceMarkersEnabled: false,
+  divergenceMarkersHidden: false,
+  divergenceLookback: 5,
+  speedBurstEnabled: false,
+  speedBurstMinRatio: 2.2,
+  depthHeatmapSpoofEnabled: true,
+};
+
+export type OrbDurationMinutes = 5 | 15 | 30 | 60;
+
+export interface KeyLevelsSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  showPdhPdlPdc: boolean;
+  showPwhPwl: boolean;
+  showPmhPml: boolean;
+  showCpr: boolean;
+  showVirginCpr: boolean;
+  showCamarilla: boolean;
+  showOrb: boolean;
+  orbMinutes: OrbDurationMinutes;
+  /** Session boundary mode: 'auto' uses IST 09:15 for NSE/Indian assets and UTC 00:00 for Crypto/Forex */
+  sessionMode: 'auto' | 'utc' | 'ist';
+  showLabels: boolean;
+  maxHistoricalDays: number; // default 3 days for CPR/Camarilla/ORB clutter control
+}
+
+export const DEFAULT_KEY_LEVELS_SETTINGS: KeyLevelsSettings = {
+  enabled: false,
+  hidden: false,
+  showPdhPdlPdc: true,
+  showPwhPwl: true,
+  showPmhPml: false,
+  showCpr: true,
+  showVirginCpr: true,
+  showCamarilla: false,
+  showOrb: true,
+  orbMinutes: 15,
+  sessionMode: 'auto',
+  showLabels: true,
+  maxHistoricalDays: 3,
+};
+
+export interface SmcSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  showStructure: boolean; // BOS & CHoCH
+  showFvg: boolean; // Fair Value Gaps
+  fvgOnlyUnmitigated: boolean;
+  fvgMinAtrRatio: number; // default 0.25x ATR to filter micro-noise
+  showOrderBlocks: boolean;
+  obOnlyUnmitigated: boolean;
+  showEqualHighsLows: boolean; // EQH / EQL Liquidity Pools
+  swingLookback: number; // default 5 bars left/right
+  maxActiveZones: number; // default 8 per type so chart stays clean
+  bullishColor: string;
+  bearishColor: string;
+}
+
+export const DEFAULT_SMC_SETTINGS: SmcSettings = {
+  enabled: false,
+  hidden: false,
+  showStructure: true,
+  showFvg: true,
+  fvgOnlyUnmitigated: true,
+  fvgMinAtrRatio: 0.25,
+  showOrderBlocks: true,
+  obOnlyUnmitigated: true,
+  showEqualHighsLows: true,
+  swingLookback: 5,
+  maxActiveZones: 8,
+  bullishColor: '#10B981',
+  bearishColor: '#F43F5E',
+};
+
+export interface CompareOverlayConfig {
+  enabled: boolean;
+  hidden?: boolean;
+  benchmarkSymbol: string;
+  benchmarkInstrumentId?: string;
+  mode: 'rebased' | 'percent';
+  color: string;
+}
+
+export const DEFAULT_COMPARE_OVERLAY_CONFIG: CompareOverlayConfig = {
+  enabled: false,
+  hidden: false,
+  benchmarkSymbol: 'BTCUSDT',
+  mode: 'rebased',
+  color: '#F59E0B',
+};
+
+export interface MansfieldRsConfig {
+  enabled: boolean;
+  hidden?: boolean;
+  benchmarkSymbol: string;
+  benchmarkInstrumentId?: string;
+  maPeriod: number;
+  signalPeriod: number;
+  color: string;
+}
+
+export const DEFAULT_MANSFIELD_RS_CONFIG: MansfieldRsConfig = {
+  enabled: false,
+  hidden: false,
+  benchmarkSymbol: 'BTCUSDT',
+  maPeriod: 52,
+  signalPeriod: 10,
+  color: '#22D3EE',
+};
 
 declare global {
   interface Window {

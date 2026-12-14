@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { AlertCircle, ArrowUpCircle, Minimize2, Minus, Square, X } from 'lucide-react';
+import { AlertCircle, ArrowUpCircle, Minimize2, Minus, Square, WifiOff, X } from 'lucide-react';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { TitleBar } from './components/layout/TitleBar';
 import { PanelErrorBoundary } from './components/layout/PanelErrorBoundary';
@@ -21,6 +21,9 @@ import type { UnifiedAlertEvent } from './types/scanner';
 import type { ChartType } from './types/market';
 import { parseTimeframeInput } from './utils/timeframe';
 import { buildQuoteTickerSnapshot } from './utils/live-price';
+import { matchHotkeyAction, sanitizeHotkeyBindings } from './utils/hotkeyManager';
+import { multiWindowLinkBus } from './utils/multiWindowLinkBus';
+import { computeAtmBracketPrices } from './utils/smartDomAtm';
 
 const TopToolbar = lazy(() => import('./components/layout/TopToolbar').then((module) => ({ default: module.TopToolbar })));
 const LeftDrawingBar = lazy(() => import('./components/layout/LeftDrawingBar').then((module) => ({ default: module.LeftDrawingBar })));
@@ -35,12 +38,14 @@ const TriggeredAlertModal = lazy(() => import('./components/alerts/TriggeredAler
 const FyersSettingsModal = lazy(() => import('./components/settings/FyersSettingsModal').then((module) => ({ default: module.FyersSettingsModal })));
 const ExnessSettingsModal = lazy(() => import('./components/settings/ExnessSettingsModal').then((module) => ({ default: module.ExnessSettingsModal })));
 const AppUpdateModal = lazy(() => import('./components/settings/AppUpdateModal').then((module) => ({ default: module.AppUpdateModal })));
-const UserManualModal = lazy(() => import('./components/help/UserManualModal').then((module) => ({ default: module.UserManualModal })));
+const AboutModal = lazy(() => import('./components/help/AboutModal').then((module) => ({ default: module.AboutModal })));
 const PythonStudioModal = lazy(() => import('./components/scripts/PythonStudioModal').then((module) => ({ default: module.PythonStudioModal })));
 const AiAssistantModal = lazy(() => import('./components/ai/AiAssistantModal').then((module) => ({ default: module.AiAssistantModal })));
 const OptionChainModal = lazy(() => import('./components/options/OptionChainModal').then((module) => ({ default: module.OptionChainModal })));
 const ScannerWorkspace = lazy(() => import('./components/scanner/ScannerWorkspace').then((module) => ({ default: module.ScannerWorkspace })));
 const CommandPaletteModal = lazy(() => import('./components/layout/CommandPaletteModal').then((module) => ({ default: module.CommandPaletteModal })));
+const PopoutPanelShell = lazy(() => import('./components/layout/PopoutPanelShell').then((module) => ({ default: module.PopoutPanelShell })));
+const HotkeyManagerModal = lazy(() => import('./components/settings/HotkeyManagerModal').then((module) => ({ default: module.HotkeyManagerModal })));
 
 interface GlobalErrorBoundaryState {
   hasError: boolean;
@@ -85,18 +90,40 @@ export class GlobalErrorBoundary extends React.Component<
   };
 
   handleClose = () => {
+    const isWeb =
+      typeof window !== 'undefined' &&
+      (!window.insiderview || Boolean(window.insiderview.__isWebRuntime));
+    if (isWeb) {
+      try {
+        const cs = typeof caches !== 'undefined' ? caches : null;
+        if (cs) {
+          void cs
+            .keys()
+            .then((keys) => Promise.all(keys.map((k) => cs.delete(k))))
+            .finally(() => window.location.reload());
+          return;
+        }
+      } catch {
+        // Fallback to direct reload
+      }
+      window.location.reload();
+      return;
+    }
     void window.insiderview?.windowControls.close();
   };
 
   render() {
     if (this.state.hasError) {
+      const isWebRecovery =
+        typeof window !== 'undefined' &&
+        (!window.insiderview || Boolean(window.insiderview.__isWebRuntime));
       return (
         <div
           className="app-shell"
           data-testid="interface-recovery-screen"
           style={{
             width: '100vw',
-            height: '100vh',
+            height: '100dvh',
             display: 'flex',
             flexDirection: 'column',
             backgroundColor: '#131722',
@@ -119,7 +146,7 @@ export class GlobalErrorBoundary extends React.Component<
             } as any}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', fontWeight: 600 }}>
-              <span>Insiderview Desktop</span>
+              <span>{isWebRecovery ? 'Insiderview Web' : 'Insiderview Desktop'}</span>
               <span
                 style={{
                   fontSize: '10px',
@@ -133,57 +160,59 @@ export class GlobalErrorBoundary extends React.Component<
                 Recovery Mode
               </span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '2px', WebkitAppRegion: 'no-drag' } as any}>
-              <button
-                type="button"
-                onClick={() => void window.insiderview?.windowControls.minimize()}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  color: '#94a3b8',
-                  cursor: 'pointer',
-                  padding: '6px 10px',
-                  display: 'grid',
-                  placeItems: 'center',
-                }}
-                title="Minimize"
-              >
-                <Minus size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={() => void window.insiderview?.windowControls.toggleMaximize()}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  color: '#94a3b8',
-                  cursor: 'pointer',
-                  padding: '6px 10px',
-                  display: 'grid',
-                  placeItems: 'center',
-                }}
-                title="Maximize"
-              >
-                <Square size={11} />
-              </button>
-              <button
-                type="button"
-                data-testid="recovery-close-btn"
-                onClick={this.handleClose}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  color: '#ef4444',
-                  cursor: 'pointer',
-                  padding: '6px 10px',
-                  display: 'grid',
-                  placeItems: 'center',
-                }}
-                title="Close Application"
-              >
-                <X size={14} />
-              </button>
-            </div>
+            {!isWebRecovery && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '2px', WebkitAppRegion: 'no-drag' } as any}>
+                <button
+                  type="button"
+                  onClick={() => void window.insiderview?.windowControls.minimize()}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: '#94a3b8',
+                    cursor: 'pointer',
+                    padding: '6px 10px',
+                    display: 'grid',
+                    placeItems: 'center',
+                  }}
+                  title="Minimize"
+                >
+                  <Minus size={13} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void window.insiderview?.windowControls.toggleMaximize()}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: '#94a3b8',
+                    cursor: 'pointer',
+                    padding: '6px 10px',
+                    display: 'grid',
+                    placeItems: 'center',
+                  }}
+                  title="Maximize"
+                >
+                  <Square size={11} />
+                </button>
+                <button
+                  type="button"
+                  data-testid="recovery-close-btn"
+                  onClick={this.handleClose}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: '#ef4444',
+                    cursor: 'pointer',
+                    padding: '6px 10px',
+                    display: 'grid',
+                    placeItems: 'center',
+                  }}
+                  title="Close Application"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            )}
           </header>
 
           {/* Recovery Dialog Body */}
@@ -284,7 +313,7 @@ export class GlobalErrorBoundary extends React.Component<
                     cursor: 'pointer',
                   }}
                 >
-                  Close Window
+                  {isWebRecovery ? 'Clear Cache & Reload' : 'Close Window'}
                 </button>
               </div>
             </div>
@@ -329,6 +358,17 @@ const AppContent: React.FC = () => {
   const setActiveChartType = useAppStore((s) => s.setActiveChartType);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
+  const isCreateAlertModalOpen = useAppStore((s) => s.isCreateAlertModalOpen);
+  const hasActiveAlertToast = useAppStore(
+    (s) => Boolean(s.activeTriggeredAlertToast || s.activeUnifiedAlertToast),
+  );
+  const isExnessSettingsModalOpen = useAppStore((s) => s.isExnessSettingsModalOpen);
+  const isFyersSettingsModalOpen = useAppStore((s) => s.isFyersSettingsModalOpen);
+  const isUpdateModalOpen = useAppStore((s) => s.isUpdateModalOpen);
+  const isAboutModalOpen = useAppStore((s) => s.isAboutModalOpen);
+  const isPythonStudioOpen = useAppStore((s) => s.isPythonStudioOpen);
+  const isAiAssistantOpen = useAppStore((s) => s.isAiAssistantOpen);
+  const isCommandPaletteOpen = useAppStore((s) => s.isCommandPaletteOpen);
   const updaterState = useAppStore((s) => s.updaterState);
   const setUpdaterState = useAppStore((s) => s.setUpdaterState);
   const dismissedUpdateVersion = useAppStore((s) => s.dismissedUpdateVersion);
@@ -344,8 +384,35 @@ const AppContent: React.FC = () => {
   const isPopoutWindow =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('popout') === '1';
+  const popoutPanelMode = (() => {
+    if (!isPopoutWindow || typeof window === 'undefined') return null;
+    const p = new URLSearchParams(window.location.search).get('panel');
+    return p === 'dom' || p === 'tape' ? p : null;
+  })();
   const [splashFinished, setSplashFinished] = useState(isPopoutWindow);
+  const [authInitialMode, setAuthInitialMode] = useState<'login' | 'register'>('login');
   const [webAuthRequired, setWebAuthRequired] = useState<boolean>(false);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOffline = () => setIsOnline(false);
+    const onOnline = () => setIsOnline(true);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authState === 'AUTHENTICATED') {
+      setAuthInitialMode('login');
+    }
+  }, [authState]);
   const [webAuthTokenInput, setWebAuthTokenInput] = useState<string>('');
   const [webAuthError, setWebAuthError] = useState<string | null>(null);
   const [webAuthRetryTick, setWebAuthRetryTick] = useState<number>(0);
@@ -353,24 +420,92 @@ const AppContent: React.FC = () => {
   const hasAuthBridge = Boolean(window.insiderview?.auth);
 
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      (window as unknown as { useAppStore?: typeof useAppStore }).useAppStore = useAppStore;
+    }
     const detected = rendererFrameCapController.detectOptimalProfile();
     rendererFrameCapController.setHardwareProfile(detected);
     historicalDataManager.applyHardwareProfileBudgets(
       rendererFrameCapController.getProfileBudgets(detected),
     );
+  }, []);
+
+  // Hydrate authenticated session silently when opened as a popped-out tab/window (`?popout=1`)
+  useEffect(() => {
+    if (!isPopoutWindow || !hasAuthBridge || hasCheckedInitialAuthRef.current) return;
+    hasCheckedInitialAuthRef.current = true;
+    let active = true;
+    void window.insiderview?.auth
+      ?.getSession()
+      .then((session) => {
+        if (!active || !session) return;
+        if (session.authenticated && session.user) {
+          setAuthenticatedSession(session);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isPopoutWindow, hasAuthBridge, setAuthenticatedSession]);
+
+  // Idle-prefetch core workspace JS chunks ONLY well after Login screen LCP settles (skip on Data-Saver/2G)
+  useEffect(() => {
+    if (authState !== 'UNAUTHENTICATED') return;
+    if (typeof process !== 'undefined' && (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true')) {
+      return;
+    }
+    const conn = (navigator as unknown as { connection?: { saveData?: boolean; effectiveType?: string } })?.connection;
+    if (conn?.saveData || conn?.effectiveType === '2g' || conn?.effectiveType === 'slow-2g') {
+      return;
+    }
+    let idleId: number | null = null;
+    const runPrefetch = () => {
+      void import('./components/layout/TopToolbar');
+      void import('./components/layout/LeftDrawingBar');
+      void import('./components/chart/ChartViewportSlot');
+      void import('./components/layout/RightMarketDock');
+      void import('./components/layout/StatusBar');
+    };
+    const timer = window.setTimeout(() => {
+      const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number })
+        .requestIdleCallback;
+      if (typeof ric === 'function') {
+        idleId = ric(runPrefetch, { timeout: 4000 });
+      } else {
+        runPrefetch();
+      }
+    }, 2800);
+    return () => {
+      window.clearTimeout(timer);
+      const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+      if (idleId !== null && typeof cic === 'function') {
+        cic(idleId);
+      }
+    };
+  }, [authState]);
+
+  // Defer updater metadata + GitHub check until after user authenticates (zero network contention on Login screen)
+  useEffect(() => {
+    if (authState !== 'AUTHENTICATED') return;
     const updaterApi = typeof window !== 'undefined' ? window.insiderview?.updater : undefined;
     if (!updaterApi) return;
 
     let active = true;
+    let githubTimer: number | null = null;
     updaterApi
       .getInfo()
       .then((info) => {
         if (!active || !info) return;
         setUpdaterState(info);
         if (info.githubRepo && info.autoCheckGithub !== false && updaterApi.checkGithub) {
-          void updaterApi.checkGithub().then((checked) => {
-            if (active && checked) setUpdaterState(checked);
-          });
+          const checkGithub = updaterApi.checkGithub;
+          githubTimer = window.setTimeout(() => {
+            if (!active) return;
+            void checkGithub().then((checked) => {
+              if (active && checked) setUpdaterState(checked);
+            });
+          }, 4000);
         }
       })
       .catch(() => {
@@ -385,9 +520,10 @@ const AppContent: React.FC = () => {
 
     return () => {
       active = false;
+      if (githubTimer !== null) window.clearTimeout(githubTimer);
       unsub?.();
     };
-  }, [setUpdaterState]);
+  }, [authState, setUpdaterState]);
 
   useEffect(() => {
     try {
@@ -400,8 +536,14 @@ const AppContent: React.FC = () => {
         setActiveChartType(chartTypeParam);
       }
       const instrumentIdParam = params.get('instrumentId');
-      if (instrumentIdParam) {
-        setSelectedSymbol(instrumentIdParam);
+      const symbolParam = params.get('symbol');
+      if (instrumentIdParam || symbolParam) {
+        useAppStore
+          .getState()
+          .applyRemoteLinkedSymbol(
+            instrumentIdParam || symbolParam || '',
+            symbolParam || instrumentIdParam || '',
+          );
       }
       const categoryParam = params.get('category');
       if (
@@ -426,6 +568,8 @@ const AppContent: React.FC = () => {
         const und = params.get('underlying') || 'BTC';
         const prov = params.get('provider') || 'BINANCE';
         useAppStore.getState().openOptionChainTab(und, prov);
+      } else if (params.get('view') === 'scanner') {
+        useAppStore.getState().setActiveWorkspace('scanner');
       }
     } catch {
       // Ignore query param parsing errors
@@ -708,10 +852,13 @@ const AppContent: React.FC = () => {
         })
       : null;
 
-    const pollInterval = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      void syncBackendAndCatalog();
-    }, 10000);
+    // On Web runtime, status updates are event-driven via onStatusChanged; skip redundant 10s polling that causes store churn
+    const pollInterval = bridge.__isWebRuntime
+      ? null
+      : setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
+          void syncBackendAndCatalog();
+        }, 10000);
 
     let hiddenSinceMs = 0;
     const handleOnline = () => {
@@ -744,7 +891,7 @@ const AppContent: React.FC = () => {
       if (unsubscribeStream) unsubscribeStream();
       if (unsubscribeLegacyLayout) unsubscribeLegacyLayout();
       void v2Bridge.dispose();
-      clearInterval(pollInterval);
+      if (pollInterval !== null) clearInterval(pollInterval);
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
       }
@@ -1064,7 +1211,7 @@ const AppContent: React.FC = () => {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         toggleCommandPalette();
         return;
@@ -1085,6 +1232,221 @@ const AppContent: React.FC = () => {
     return () => window.removeEventListener('keydown', handleGlobalShortcuts);
   }, [setZenMode, toggleCommandPalette, toggleZenMode]);
 
+  const hotkeyGateRef = useRef({
+    splashFinished,
+    webAuthRequired,
+    hasAuthBridge,
+    isPopoutWindow,
+  });
+  hotkeyGateRef.current = {
+    splashFinished,
+    webAuthRequired,
+    hasAuthBridge,
+    isPopoutWindow,
+  };
+
+  // Multi-Monitor Cross-Window Symbol Link Bus Listener (registered unconditionally before early returns)
+  useEffect(() => {
+    return multiWindowLinkBus.subscribe((ev) => {
+      const st = useAppStore.getState();
+      if (st.windowLinkGroup === 'NONE' || st.windowLinkGroup !== ev.linkGroup) return;
+      st.applyRemoteLinkedSymbol(ev.instrumentId, ev.symbol);
+    });
+  }, []);
+
+  // Cross-window localStorage sync for Hotkey bindings & master enable switch
+  useEffect(() => {
+    const handleStorageSync = (e: StorageEvent) => {
+      if (e.key === 'insiderview_hotkeys_enabled_v1') {
+        useAppStore.setState({ hotkeysEnabled: e.newValue === 'false' ? false : true });
+      } else if (e.key === 'insiderview_hotkeys_v1' && e.newValue) {
+        try {
+          useAppStore.setState({
+            hotkeyBindings: sanitizeHotkeyBindings(JSON.parse(e.newValue)),
+          });
+        } catch {
+          // Ignore malformed storage payload
+        }
+      }
+    };
+    window.addEventListener('storage', handleStorageSync);
+    return () => window.removeEventListener('storage', handleStorageSync);
+  }, []);
+
+  // Global Institutional Hotkey Manager Dispatcher
+  useEffect(() => {
+    const handleGlobalHotkey = (e: KeyboardEvent) => {
+      // Never flood market orders or popout windows on key-hold auto-repeat
+      if (e.repeat) return;
+
+      const gate = hotkeyGateRef.current;
+      const st = useAppStore.getState();
+
+      // Block all hotkeys on StartupSplash, AuthScreen, or Web-Auth modal
+      if (
+        gate.webAuthRequired ||
+        (gate.hasAuthBridge && !gate.isPopoutWindow && (!gate.splashFinished || st.authState !== 'AUTHENTICATED'))
+      ) {
+        return;
+      }
+
+      if (st.isHotkeyModalOpen) return;
+      if (!st.hotkeysEnabled) return;
+      const action = matchHotkeyAction(e, st.hotkeyBindings);
+      if (!action) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const activeSym = st.selectedSymbol;
+      const activeInst = st.selectedInstrumentId;
+      const activeInstrument =
+        st.instruments.find((i) => i.id === activeInst) ??
+        st.instruments.find((i) => i.symbol === activeSym) ??
+        null;
+      const pipSize =
+        activeInstrument?.pipSize && activeInstrument.pipSize > 0
+          ? activeInstrument.pipSize
+          : 0.01;
+      const lastCandle = st.candles.length > 0 ? st.candles[st.candles.length - 1] : null;
+      const tickerSnap =
+        st.tickerSnapshots[activeInst] ?? st.tickerSnapshots[activeSym] ?? null;
+      const refPrice =
+        st.latestLiveCandle?.close ??
+        lastCandle?.close ??
+        tickerSnap?.lastPrice ??
+        0;
+      const defaultQty = Math.max(0.0001, st.paperDefaultQty || 0.1);
+
+      if (action === 'ui.openHotkeys') {
+        st.setHotkeyModalOpen(!st.isHotkeyModalOpen);
+        return;
+      }
+      if (action === 'chart.toggleFootprint') {
+        st.toggleFootprintMode();
+        return;
+      }
+      if (action === 'chart.toggleClusterSearch') {
+        st.toggleOrderflowMarkerLayer('clusterSearch');
+        return;
+      }
+      if (action === 'chart.toggleDynamicLevels') {
+        st.toggleOrderflowMarkerLayer('dynamicLevels');
+        return;
+      }
+      if (action === 'chart.toggleIcebergAbsorption') {
+        st.updateOrderflowMarkersSettings({
+          absorptionMarkersEnabled: !st.orderflowMarkersSettings.absorptionMarkersEnabled,
+          icebergMarkersEnabled: false,
+        });
+        return;
+      }
+      if (action === 'chart.toggleVolumeProfile') {
+        st.toggleVolumeProfile();
+        return;
+      }
+      if (action === 'chart.toggleReplay') {
+        if (st.isReplayActive) st.exitReplay();
+        else st.startReplaySelect();
+        return;
+      }
+      if (action === 'trade.toggleAtm') {
+        st.setSmartDomAtmConfig({ enabled: !st.smartDomAtmConfig.enabled });
+        return;
+      }
+      if (action === 'trade.buyMarket' || action === 'trade.sellMarket') {
+        if (refPrice <= 0) return;
+        const side = action === 'trade.buyMarket' ? 'BUY' : 'SELL';
+        const bracket = st.smartDomAtmConfig.enabled
+          ? computeAtmBracketPrices(side, refPrice, pipSize, st.smartDomAtmConfig)
+          : { stopLoss: null, takeProfit: null };
+        st.placeChartRoutedOrder({
+          side,
+          type: 'MARKET',
+          qty: defaultQty,
+          price: refPrice,
+          entryReferencePrice: refPrice,
+          stopLoss: bracket.stopLoss,
+          takeProfit: bracket.takeProfit,
+          symbol: activeSym,
+          instrumentId: activeInst,
+        });
+        return;
+      }
+      if (action === 'trade.cancelAllOrders') {
+        st.paperOrders
+          .filter((o) => o.status === 'OPEN' && (!activeSym || o.symbol === activeSym))
+          .forEach((o) => st.cancelPaperOrder(o.id));
+        st.liveOrders
+          .filter(
+            (o) =>
+              o.status === 'OPEN' &&
+              (!activeSym || o.symbol === activeSym || o.instrumentId === activeInst),
+          )
+          .forEach((o) => st.cancelLiveOrder(o.id));
+        return;
+      }
+      if (action === 'trade.flattenAll') {
+        st.paperOrders
+          .filter((o) => o.status === 'OPEN' && (!activeSym || o.symbol === activeSym))
+          .forEach((o) => st.cancelPaperOrder(o.id));
+        st.paperPositions
+          .filter((p) => !activeSym || p.symbol === activeSym)
+          .forEach((p) => st.closePaperPosition(p.id, refPrice > 0 ? refPrice : p.currentPrice));
+        st.liveOrders
+          .filter(
+            (o) =>
+              o.status === 'OPEN' &&
+              (!activeSym || o.symbol === activeSym || o.instrumentId === activeInst),
+          )
+          .forEach((o) => st.cancelLiveOrder(o.id));
+        st.liveOrders
+          .filter(
+            (o) =>
+              o.status === 'FILLED' &&
+              (!activeSym || o.symbol === activeSym || o.instrumentId === activeInst),
+          )
+          .forEach((o) => st.closeLiveOrder(o.id, refPrice > 0 ? refPrice : undefined));
+        return;
+      }
+      if (action === 'trade.breakeven') {
+        const pos = st.paperPositions.find((p) => !activeSym || p.symbol === activeSym);
+        if (!pos) return;
+        const curPx = refPrice > 0 ? refPrice : pos.currentPrice;
+        const offsetPx = (st.smartDomAtmConfig.breakevenOffsetTicks || 0) * pipSize;
+        const bePrice = pos.side === 'BUY' ? pos.entryPrice + offsetPx : pos.entryPrice - offsetPx;
+        const inProfit = pos.side === 'BUY' ? curPx > bePrice : curPx < bePrice;
+        if (!inProfit) return;
+        st.updatePaperPositionSlTp(pos.id, bePrice, pos.takeProfit ?? null);
+        return;
+      }
+      if (action === 'trade.reversePosition') {
+        const pos = st.paperPositions.find((p) => !activeSym || p.symbol === activeSym);
+        if (!pos) return;
+        const exitPx = refPrice > 0 ? refPrice : pos.currentPrice;
+        const revSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
+        const bracket = st.smartDomAtmConfig.enabled
+          ? computeAtmBracketPrices(revSide, exitPx, pipSize, st.smartDomAtmConfig)
+          : { stopLoss: null, takeProfit: null };
+        st.closePaperPosition(pos.id, exitPx);
+        st.placeChartRoutedOrder({
+          side: revSide,
+          type: 'MARKET',
+          qty: pos.qty,
+          price: exitPx,
+          entryReferencePrice: exitPx,
+          stopLoss: bracket.stopLoss,
+          takeProfit: bracket.takeProfit,
+          symbol: pos.symbol,
+          instrumentId: pos.instrumentId,
+        });
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalHotkey);
+    return () => window.removeEventListener('keydown', handleGlobalHotkey);
+  }, []);
+
   if (hasAuthBridge && !isPopoutWindow) {
     if (!splashFinished) {
       return (
@@ -1092,7 +1454,10 @@ const AppContent: React.FC = () => {
           onSessionResolved={(session) => {
             hasCheckedInitialAuthRef.current = true;
             if (!session.authenticated) {
+              setAuthInitialMode(session.hasRegisteredUsers === false ? 'register' : 'login');
               setSplashFinished(true);
+            } else {
+              setAuthInitialMode('login');
             }
           }}
           onComplete={() => {
@@ -1103,8 +1468,23 @@ const AppContent: React.FC = () => {
       );
     }
     if (authState === 'UNAUTHENTICATED') {
-      return <AuthScreen />;
+      return <AuthScreen initialMode={authInitialMode} />;
     }
+  }
+
+  if (popoutPanelMode) {
+    return (
+      <Suspense
+        fallback={(
+          <div role="status" aria-live="polite" style={{ width: '100vw', height: '100vh', display: 'grid', placeItems: 'center', background: '#0B0E14', color: '#E2E8F0' }}>
+            Loading detached {popoutPanelMode === 'dom' ? 'Smart DOM' : 'Smart Tape'}…
+          </div>
+        )}
+      >
+        <PopoutPanelShell panel={popoutPanelMode} />
+        <HotkeyManagerModal />
+      </Suspense>
+    );
   }
 
   return (
@@ -1122,6 +1502,30 @@ const AppContent: React.FC = () => {
         data-ui-style={uiStyle}
       >
         <TitleBar />
+        {!isOnline && (
+          <div
+            data-testid="web-offline-banner"
+            role="status"
+            aria-live="assertive"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8,
+              padding: '5px 12px',
+              backgroundColor: 'rgba(239, 68, 68, 0.16)',
+              borderBottom: '1px solid rgba(239, 68, 68, 0.42)',
+              color: '#FCA5A5',
+              fontSize: 12,
+              fontWeight: 600,
+              flexShrink: 0,
+              zIndex: 50,
+            }}
+          >
+            <WifiOff size={13} aria-hidden="true" />
+            <span>No internet connection — Live feed &amp; candle countdown paused</span>
+          </div>
+        )}
         <LegacyImportBanner />
         <PanelErrorBoundary panelName="Top Toolbar" variant="strip">
           <TopToolbar />
@@ -1254,33 +1658,69 @@ const AppContent: React.FC = () => {
         <PanelErrorBoundary panelName="Status Bar" variant="strip">
           <StatusBar />
         </PanelErrorBoundary>
-        <PanelErrorBoundary panelName="Create Alert" variant="modal" onDismiss={() => useAppStore.getState().closeCreateAlertModal()}>
-          <CreateAlertDialog />
-        </PanelErrorBoundary>
-        <PanelErrorBoundary panelName="Triggered Alert" variant="modal">
-          <TriggeredAlertModal />
-        </PanelErrorBoundary>
-        <PanelErrorBoundary panelName="Exness Settings" variant="modal" onDismiss={() => useAppStore.getState().setExnessSettingsModalOpen(false)}>
-          <ExnessSettingsModal />
-        </PanelErrorBoundary>
-        <PanelErrorBoundary panelName="FYERS Settings" variant="modal" onDismiss={() => useAppStore.getState().setFyersSettingsModalOpen(false)}>
-          <FyersSettingsModal />
-        </PanelErrorBoundary>
-        <PanelErrorBoundary panelName="App Updater" variant="modal" onDismiss={() => setUpdateModalOpen(false)}>
-          <AppUpdateModal />
-        </PanelErrorBoundary>
-        <PanelErrorBoundary panelName="User Manual" variant="modal" onDismiss={() => useAppStore.getState().setUserManualModalOpen(false)}>
-          <UserManualModal />
-        </PanelErrorBoundary>
-        <PanelErrorBoundary panelName="Python Studio" variant="modal" onDismiss={() => useAppStore.getState().setPythonStudioOpen(false)}>
-          <PythonStudioModal />
-        </PanelErrorBoundary>
-        <PanelErrorBoundary panelName="Gemini AI Assistant" variant="modal" onDismiss={() => useAppStore.getState().setAiAssistantOpen(false)}>
-          <AiAssistantModal />
-        </PanelErrorBoundary>
-        <PanelErrorBoundary panelName="Command Palette" variant="modal" onDismiss={() => useAppStore.getState().setCommandPaletteOpen(false)}>
-          <CommandPaletteModal />
-        </PanelErrorBoundary>
+        {isCreateAlertModalOpen && (
+          <PanelErrorBoundary panelName="Create Alert" variant="modal" onDismiss={() => useAppStore.getState().closeCreateAlertModal()}>
+            <Suspense fallback={null}>
+              <CreateAlertDialog />
+            </Suspense>
+          </PanelErrorBoundary>
+        )}
+        {hasActiveAlertToast && (
+          <PanelErrorBoundary panelName="Triggered Alert" variant="modal">
+            <Suspense fallback={null}>
+              <TriggeredAlertModal />
+            </Suspense>
+          </PanelErrorBoundary>
+        )}
+        {isExnessSettingsModalOpen && (
+          <PanelErrorBoundary panelName="Exness Settings" variant="modal" onDismiss={() => useAppStore.getState().setExnessSettingsModalOpen(false)}>
+            <Suspense fallback={null}>
+              <ExnessSettingsModal />
+            </Suspense>
+          </PanelErrorBoundary>
+        )}
+        {isFyersSettingsModalOpen && (
+          <PanelErrorBoundary panelName="FYERS Settings" variant="modal" onDismiss={() => useAppStore.getState().setFyersSettingsModalOpen(false)}>
+            <Suspense fallback={null}>
+              <FyersSettingsModal />
+            </Suspense>
+          </PanelErrorBoundary>
+        )}
+        {isUpdateModalOpen && (
+          <PanelErrorBoundary panelName="App Updater" variant="modal" onDismiss={() => setUpdateModalOpen(false)}>
+            <Suspense fallback={null}>
+              <AppUpdateModal />
+            </Suspense>
+          </PanelErrorBoundary>
+        )}
+        {isAboutModalOpen && (
+          <PanelErrorBoundary panelName="About Insiderview" variant="modal" onDismiss={() => useAppStore.getState().setAboutModalOpen(false)}>
+            <Suspense fallback={null}>
+              <AboutModal />
+            </Suspense>
+          </PanelErrorBoundary>
+        )}
+        {isPythonStudioOpen && (
+          <PanelErrorBoundary panelName="Python Studio" variant="modal" onDismiss={() => useAppStore.getState().setPythonStudioOpen(false)}>
+            <Suspense fallback={null}>
+              <PythonStudioModal />
+            </Suspense>
+          </PanelErrorBoundary>
+        )}
+        {isAiAssistantOpen && (
+          <PanelErrorBoundary panelName="Gemini AI Assistant" variant="modal" onDismiss={() => useAppStore.getState().setAiAssistantOpen(false)}>
+            <Suspense fallback={null}>
+              <AiAssistantModal />
+            </Suspense>
+          </PanelErrorBoundary>
+        )}
+        {isCommandPaletteOpen && (
+          <PanelErrorBoundary panelName="Command Palette" variant="modal" onDismiss={() => useAppStore.getState().setCommandPaletteOpen(false)}>
+            <Suspense fallback={null}>
+              <CommandPaletteModal />
+            </Suspense>
+          </PanelErrorBoundary>
+        )}
         {isZenMode && (
           <button
             type="button"
@@ -1381,6 +1821,7 @@ const AppContent: React.FC = () => {
             </form>
           </div>
         )}
+        <HotkeyManagerModal />
         {updaterState?.status === 'update-available' &&
           updaterState.candidate?.isNewerThanCurrent &&
           updaterState.candidate?.version &&

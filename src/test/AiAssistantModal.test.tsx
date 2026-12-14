@@ -202,4 +202,53 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
     expect(openSpy).toHaveBeenCalledWith('https://gemini.google.com/app', '_blank', 'noopener,noreferrer');
     expect(await screen.findByTestId('ai-toast-banner')).toHaveTextContent('Prompt copied! Paste into Gemini Web.');
   });
+
+  it('answers ETH/RTH, Compare, Mansfield RS, Color Linking, SMC, MTF, Position Sizer & Telegram Alerts for FREE in Normal Mode', async () => {
+    const r1 = await backendClient.sendAiChat({
+      message: 'eth rth aur compare kya hai',
+      mode: 'normal',
+      chartContext: { symbol: 'BTCUSDT', timeframe: '1D' },
+    });
+    expect(r1.ok).toBe(true);
+    expect(r1.modeUsed).toBe('normal');
+    expect(r1.reply).toContain('Extended Trading Hours');
+    expect(r1.reply).toContain('Mansfield RS');
+
+    const r2 = await backendClient.sendAiChat({
+      message: 'top right unlinked blue green red color kya hai',
+      mode: 'normal',
+    });
+    expect(r2.reply).toContain('Multi-Window');
+
+    const r3 = await backendClient.sendAiChat({
+      message: 'mansfield ka kya kaam hai',
+      mode: 'normal',
+    });
+    expect(r3.reply).toContain('Market Leader');
+
+    const r4 = await backendClient.sendAiChat({
+      message: 'trendline rsi telegram alert kaise lagaye',
+      mode: 'normal',
+    });
+    expect(r4.reply).toContain('Telegram Bot');
+
+    const r5 = await backendClient.sendAiChat({
+      message: 'EMA crossover strategy ka python code do',
+      mode: 'normal',
+    });
+    expect(r5.suggestedMode).toBe('backtest');
+    expect(r5.suggestedCode).toContain('ta.crossover');
+
+    // Website-style greetings, thanks & typo-tolerant matching ("mansfeild")
+    const rHello = await backendClient.sendAiChat({ message: 'hello', mode: 'normal' });
+    expect(rHello.reply).toContain('Insiderview Assistant');
+    expect(rHello.reply).toContain('How can I help you');
+    expect(rHello.followUps && rHello.followUps.length).toBeGreaterThan(2);
+
+    const rTypo = await backendClient.sendAiChat({ message: 'mansfeild kya hai', mode: 'normal' });
+    expect(rTypo.reply).toContain('Mansfield RS');
+
+    const rThanks = await backendClient.sendAiChat({ message: 'thanks', mode: 'normal' });
+    expect(rThanks.reply).toContain("You're welcome");
+  });
 });

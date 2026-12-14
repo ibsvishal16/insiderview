@@ -1,21 +1,105 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import ReactDOM from 'react-dom/client';
-import { App } from './App';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
-import { useAppStore } from './store/useAppStore';
-import { initRendererFrameCap } from './utils/frameRateLimiter';
 import './styles/globals.css';
 import './styles/aura.css';
 
-if (typeof window !== 'undefined') {
-  (window as any).useAppStore = useAppStore;
-  initRendererFrameCap();
+const DesktopEntry = lazy(() => import('./desktopEntry'));
+const MobileWebEntry = lazy(() =>
+  import('./mobile/MobileWebEntry').then((m) => ({ default: m.MobileWebEntry })),
+);
+
+const isWebRuntime =
+  typeof window !== 'undefined' &&
+  !(window as unknown as { insiderview?: unknown }).insiderview;
+
+if (isWebRuntime && typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event) => {
+    event.preventDefault();
+    try {
+      const key = 'insiderview:chunk-reload-ts';
+      const last = Number(window.sessionStorage.getItem(key) || '0');
+      if (!last || Date.now() - last > 15_000) {
+        window.sessionStorage.setItem(key, String(Date.now()));
+        const cacheStorage = typeof caches !== 'undefined' ? caches : null;
+        if (cacheStorage) {
+          cacheStorage.keys().then((keys) => Promise.all(keys.map((k) => cacheStorage.delete(k)))).finally(() => {
+            window.location.reload();
+          });
+          return;
+        }
+        window.location.reload();
+      }
+    } catch {
+      window.location.reload();
+    }
+  });
 }
+
+if (isWebRuntime && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  let swReloadTriggered = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swReloadTriggered) return;
+    try {
+      const key = 'insiderview:sw-update-reload-ts';
+      const last = Number(window.sessionStorage.getItem(key) || '0');
+      if (last && Date.now() - last < 20_000) return;
+      window.sessionStorage.setItem(key, String(Date.now()));
+    } catch {
+      // Ignore storage errors
+    }
+    swReloadTriggered = true;
+    window.location.reload();
+  });
+
+  window.addEventListener('load', () => {
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then((reg) => {
+        // Check for newly deployed Web builds whenever user switches back to tab
+        const checkUpdate = () => {
+          if (!document.hidden) {
+            void reg.update().catch(() => {});
+          }
+        };
+        document.addEventListener('visibilitychange', checkUpdate);
+        window.setInterval(checkUpdate, 15 * 60_000);
+      })
+      .catch(() => {});
+  });
+}
+
+const usePhoneShell =
+  isWebRuntime &&
+  typeof window !== 'undefined' &&
+  window.innerWidth < 768 &&
+  new URLSearchParams(window.location.search).get('mode') !== 'desktop';
+
+const shellFallback = (
+  <div
+    style={{
+      width: '100vw',
+      height: '100dvh',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: '#0B0F19',
+      color: '#93C5FD',
+      fontFamily: 'Inter, system-ui, sans-serif',
+      fontSize: 13,
+      fontWeight: 600,
+    }}
+  >
+    {usePhoneShell ? 'Loading Insiderview Mobile...' : 'Loading Insiderview...'}
+  </div>
+);
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      <Suspense fallback={shellFallback}>
+        {usePhoneShell ? <MobileWebEntry /> : <DesktopEntry />}
+      </Suspense>
     </ErrorBoundary>
   </React.StrictMode>,
 );

@@ -59,14 +59,19 @@ export function setCanvasDash(ctx: CanvasRenderingContext2D, style: LineStyle | 
  * Slim TradingView candlestick body width in device pixels (matches `iv-slim-candle-v3` geometry).
  */
 export function computeOptimalCandleBodyWidthPx(barSpacing: number, dpr: number): number {
-  if (barSpacing >= 2.5 && barSpacing <= 4) {
-    return Math.max(1, Math.floor(3 * dpr));
+  const unitPx = Math.max(1, Math.round(dpr));
+  if (barSpacing < 1.5) {
+    return unitPx;
   }
-  const coeff = 1 - (0.34 * Math.atan(Math.max(4, barSpacing) - 4)) / (0.5 * Math.PI);
-  const res = Math.floor(barSpacing * coeff * dpr);
-  const maxPx = Math.floor(barSpacing * dpr);
-  const optimal = Math.min(res, maxPx);
-  return Math.max(Math.max(1, Math.floor(dpr)), optimal);
+  const ratio =
+    barSpacing <= 4
+      ? 0.625
+      : barSpacing <= 8
+        ? 0.625 + ((barSpacing - 4) / 4) * 0.045
+        : 0.67 + Math.min(0.05, ((barSpacing - 8) / 40) * 0.05);
+  const rawPx = Math.round(barSpacing * ratio * dpr);
+  const maxPx = Math.max(unitPx, Math.floor((barSpacing - 1) * dpr));
+  return Math.max(unitPx, Math.min(rawPx, maxPx));
 }
 
 /**
@@ -692,7 +697,6 @@ function renderSeries(params: {
     const highs = store.highs;
     const lows = store.lows;
     const { bodyWidthPx, wickWidthPx } = computeCandleGeometryPx(barSpacing, dpr);
-    const halfBodyPx = Math.floor(bodyWidthPx / 2);
     const halfWickPx = Math.floor(wickWidthPx / 2);
     const wickVisible = opts.wickVisible !== false;
     const borderVisible = opts.borderVisible !== false && bodyWidthPx >= Math.max(3, Math.round(3 * dpr));
@@ -752,30 +756,38 @@ function renderSeries(params: {
         }
       }
 
-      // 2. Candle body
-      const bx = cxPx - halfBodyPx;
+      // 2. Candle body (supports native WebGL2/Canvas2D Equivolume proportional width scaling)
+      const effBodyWidthPx =
+        override?.widthScale && Number.isFinite(override.widthScale) && override.widthScale > 0
+          ? Math.max(
+              Math.max(1, Math.round(dpr)),
+              Math.min(Math.floor(barSpacing * dpr * 0.94), Math.round(bodyWidthPx * override.widthScale)),
+            )
+          : bodyWidthPx;
+      const effHalfBodyPx = Math.floor(effBodyWidthPx / 2);
+      const bx = cxPx - effHalfBodyPx;
       if (bodyCol !== 'rgba(0, 0, 0, 0)') {
         if (gpuRenderer) {
-          gpuRenderer.pushRectCss(bx, topPx, bodyWidthPx, bodyHeightPx, bodyCol);
+          gpuRenderer.pushRectCss(bx, topPx, effBodyWidthPx, bodyHeightPx, bodyCol);
         } else {
           ctx.fillStyle = bodyCol;
-          ctx.fillRect(bx, topPx, bodyWidthPx, bodyHeightPx);
+          ctx.fillRect(bx, topPx, effBodyWidthPx, bodyHeightPx);
         }
       }
 
       // 3. Inner border (essential for Hollow Candles and crisp edges)
       if (borderVisible && borderCol !== 'rgba(0, 0, 0, 0)' && borderCol !== bodyCol) {
         if (gpuRenderer) {
-          gpuRenderer.pushRectCss(bx, topPx, bodyWidthPx, borderWidthPx, borderCol);
-          gpuRenderer.pushRectCss(bx, topPx + bodyHeightPx - borderWidthPx, bodyWidthPx, borderWidthPx, borderCol);
+          gpuRenderer.pushRectCss(bx, topPx, effBodyWidthPx, borderWidthPx, borderCol);
+          gpuRenderer.pushRectCss(bx, topPx + bodyHeightPx - borderWidthPx, effBodyWidthPx, borderWidthPx, borderCol);
           gpuRenderer.pushRectCss(bx, topPx, borderWidthPx, bodyHeightPx, borderCol);
-          gpuRenderer.pushRectCss(bx + bodyWidthPx - borderWidthPx, topPx, borderWidthPx, bodyHeightPx, borderCol);
+          gpuRenderer.pushRectCss(bx + effBodyWidthPx - borderWidthPx, topPx, borderWidthPx, bodyHeightPx, borderCol);
         } else {
           ctx.fillStyle = borderCol;
-          ctx.fillRect(bx, topPx, bodyWidthPx, borderWidthPx);
-          ctx.fillRect(bx, topPx + bodyHeightPx - borderWidthPx, bodyWidthPx, borderWidthPx);
+          ctx.fillRect(bx, topPx, effBodyWidthPx, borderWidthPx);
+          ctx.fillRect(bx, topPx + bodyHeightPx - borderWidthPx, effBodyWidthPx, borderWidthPx);
           ctx.fillRect(bx, topPx, borderWidthPx, bodyHeightPx);
-          ctx.fillRect(bx + bodyWidthPx - borderWidthPx, topPx, borderWidthPx, bodyHeightPx);
+          ctx.fillRect(bx + effBodyWidthPx - borderWidthPx, topPx, borderWidthPx, bodyHeightPx);
         }
       }
     }
@@ -905,7 +917,14 @@ function renderSeries(params: {
       setCanvasDash(ctx, opts.lineStyle, dpr);
       ctx.beginPath();
       ctx.moveTo(points[0].x, points[0].y);
-      for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+      if (opts.lineType === 1) {
+        for (let i = 1; i < points.length; i += 1) {
+          ctx.lineTo(points[i].x, points[i - 1].y);
+          ctx.lineTo(points[i].x, points[i].y);
+        }
+      } else {
+        for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+      }
       ctx.stroke();
       ctx.restore();
 
@@ -932,7 +951,14 @@ function renderSeries(params: {
       setCanvasDash(ctx, opts.lineStyle, dpr);
       ctx.beginPath();
       ctx.moveTo(points[0].x, points[0].y);
-      for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+      if (opts.lineType === 1) {
+        for (let i = 1; i < points.length; i += 1) {
+          ctx.lineTo(points[i].x, points[i - 1].y);
+          ctx.lineTo(points[i].x, points[i].y);
+        }
+      } else {
+        for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+      }
       ctx.stroke();
       ctx.restore();
     } else {
@@ -944,7 +970,14 @@ function renderSeries(params: {
       setCanvasDash(ctx, opts.lineStyle, dpr);
       ctx.beginPath();
       ctx.moveTo(points[0].x, points[0].y);
-      for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+      if (opts.lineType === 1) {
+        for (let i = 1; i < points.length; i += 1) {
+          ctx.lineTo(points[i].x, points[i - 1].y);
+          ctx.lineTo(points[i].x, points[i].y);
+        }
+      } else {
+        for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+      }
       ctx.stroke();
       ctx.restore();
     }

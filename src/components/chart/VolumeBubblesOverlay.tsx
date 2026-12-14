@@ -1,5 +1,6 @@
 import React, {
   forwardRef,
+  useCallback,
   useEffect,
   useId,
   useImperativeHandle,
@@ -10,7 +11,11 @@ import React, {
 } from 'react';
 import { flushSync } from 'react-dom';
 import { backendClient } from '../../services/backend-client';
-import { computeReplayCutoffTimestampMs } from '../../utils/timeframe';
+import {
+  computeReplayCutoffTimestampMs,
+  getNominalTimeframeDurationSec,
+} from '../../utils/timeframe';
+import { usesLogicalOrderflowTimeMap } from '../../chart-engine/chart-type-switcher';
 import { useAppStore } from '../../store/useAppStore';
 import {
   matchesOrderflowTarget,
@@ -19,6 +24,7 @@ import {
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import type {
   CanonicalCandle,
+  ChartType,
   FootprintCandle,
   Instrument,
   Timeframe,
@@ -40,6 +46,7 @@ import {
   type StoredBubbleTrade,
 } from '../../chart-engine/volume-bubbles';
 import { playBigTradeChime } from '../../utils/bigTradesAudio';
+import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 import { SvgBubbleLayer } from './bubble-layout';
 
 export interface VolumeBubblesOverlayHandle {
@@ -54,7 +61,50 @@ interface VolumeBubblesOverlayProps {
   instrument: Instrument | null;
   selectedSymbol: string;
   timeframe?: Timeframe;
+  activeChartType?: ChartType;
+  footprintVersion?: number;
+  hidden?: boolean;
   svgTick: number;
+}
+
+const sourceTag = (src: PositionedBubble['source']): string => {
+  if (src === 'WHALE_ALERT') return 'WHALE PRINT';
+  if (src === 'LIVE_TRADE') return 'LIVE TAPE';
+  if (src === 'FOOTPRINT_CLUSTER') return 'FOOTPRINT PEAK';
+  return 'VOLUME SPIKE';
+};
+
+function mergeRetainedLiveTrades(
+  prev: StoredBubbleTrade[],
+  additions: StoredBubbleTrade[],
+  seenKeys: Set<string>,
+): StoredBubbleTrade[] {
+  const merged = [...prev, ...additions];
+  let next: StoredBubbleTrade[];
+  if (merged.length <= 400) {
+    next = merged;
+  } else {
+    // Retain top 80 largest notional whale prints + 320 most recent trades so dust never evicts whales
+    const recent = merged.slice(-320);
+    const recentKeys = new Set(recent.map((r) => r.key));
+    const olderWhales = merged
+      .slice(0, -320)
+      .filter((r) => !recentKeys.has(r.key))
+      .sort((a, b) => b.trade.quantity * b.trade.price - a.trade.quantity * a.trade.price)
+      .slice(0, 80);
+    next = [...olderWhales, ...recent].sort((a, b) => a.trade.timestampMs - b.trade.timestampMs);
+  }
+  if (seenKeys.size > 1600) {
+    const retained = new Set<string>();
+    for (let i = 0; i < next.length; i++) {
+      retained.add(next[i].key);
+    }
+    seenKeys.clear();
+    for (const k of retained) {
+      seenKeys.add(k);
+    }
+  }
+  return next;
 }
 
 const getBubbleItemTestId = (b: PositionedBubble): string =>
@@ -77,6 +127,9 @@ export const VolumeBubblesOverlay = React.memo(
       instrument,
       selectedSymbol,
       timeframe = '1m',
+      activeChartType = 'candlestick',
+      footprintVersion = 0,
+      hidden = false,
       svgTick,
     },
     ref,
@@ -104,17 +157,27 @@ export const VolumeBubblesOverlay = React.memo(
     const appTheme = useAppStore((s) => s.appTheme);
     const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
     const isReplayActive = useAppStore((s) => s.isReplayActive);
-    const [hoveredBubble, setHoveredBubble] = useState<PositionedBubble | null>(null);
+    const connectionState = useAppStore((s) => s.connectionState);
+    const [hoveredBubbleKey, setHoveredBubbleKey] = useState<string | null>(null);
+    const handleHoverBubble = useCallback((b: PositionedBubble | null) => {
+      setHoveredBubbleKey(b ? b.key : null);
+    }, []);
     const alertedLiveKeysRef = useRef<Set<string>>(new Set());
     const hasSeededLiveAlertsRef = useRef<boolean>(false);
+    const liveAlertFloorMsRef = useRef<number>(Date.now());
+    const wasReplayActiveRef = useRef<boolean>(isReplayActive);
     const replayCutoffMs = useMemo(
-      () => computeReplayCutoffTimestampMs(candles, isReplayActive),
-      [candles, isReplayActive],
+      () => computeReplayCutoffTimestampMs(candles, isReplayActive, timeframe),
+      [candles, isReplayActive, timeframe],
     );
     const targetInstrumentId = instrument?.id || selectedInstrumentId || selectedSymbol;
     const targetSymbol = instrument?.symbol || selectedSymbol;
     const providerFamily = normalizeOrderflowProvider(instrument?.dataProvider, targetInstrumentId);
-    const isInrMarket = providerFamily === 'FYERS' || instrument?.quoteCurrency === 'INR';
+    const isInrMarket =
+      providerFamily === 'FYERS' ||
+      String(instrument?.quoteCurrency || '').toUpperCase() === 'INR' ||
+      targetSymbol.toUpperCase().endsWith('INR') ||
+      targetInstrumentId.toUpperCase().startsWith('MCX:');
     const currencySymbol = isInrMarket ? '₹' : '$';
     const enabled = showLargeOrderBubbles && !isForexInstrument(instrument, targetInstrumentId);
     const enabledRef = useRef(enabled);
@@ -148,13 +211,16 @@ export const VolumeBubblesOverlay = React.memo(
       [],
     );
 
-    const minQty = Math.max(0, Number(bigTradesMinQty));
-    const maxQty = Math.max(0, Number(bigTradesMaxQty));
-    const minNotional = Math.max(0, Number(bigTradesMinNotional));
-    const lookbackDays = Math.max(MIN_LOOKBACK_DAYS, Number(bigTradesLookbackDays));
-    const aggMs = Math.max(0, Number(bigTradesAggregationMs));
+    const minQty = Math.max(0, Number(bigTradesMinQty) || 0);
+    const maxQty = Math.max(0, Number(bigTradesMaxQty) || 0);
+    const minNotional = Math.max(0, Number(bigTradesMinNotional) || 0);
+    const lookbackDays = Math.max(MIN_LOOKBACK_DAYS, Number(bigTradesLookbackDays) || MIN_LOOKBACK_DAYS);
+    const aggMs = Math.max(0, Number(bigTradesAggregationMs) || 0);
 
     const [liveTrades, setLiveTrades] = useState<StoredBubbleTrade[]>([]);
+    const [bubbleDataRevision, setBubbleDataRevision] = useState(0);
+    const bubbleRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const lastBubbleRefreshAtRef = useRef(Date.now());
     const [persistedLargeOrders, setPersistedLargeOrders] = useState<PersistedLargeOrderBubble[]>([]);
     const [base1mCandles, setBase1mCandles] = useState<CanonicalCandle[]>([]);
     const [history30dCandles, setHistory30dCandles] = useState<CanonicalCandle[]>([]);
@@ -162,13 +228,30 @@ export const VolumeBubblesOverlay = React.memo(
     const seenKeysRef = useRef<Set<string>>(new Set());
     const activeTargetRef = useRef<string>(targetInstrumentId);
 
+    // Clear hover state whenever overlay is disabled
+    useEffect(() => {
+      if (!enabled) {
+        setHoveredBubbleKey(null);
+      }
+    }, [enabled]);
+
+    // Suppress stale replay-exit burst chimes when transitioning out of Replay
+    useEffect(() => {
+      if (wasReplayActiveRef.current && !isReplayActive) {
+        hasSeededLiveAlertsRef.current = false;
+        liveAlertFloorMsRef.current = Date.now();
+      }
+      wasReplayActiveRef.current = isReplayActive;
+    }, [isReplayActive]);
+
     // Immediately clear cached state on instrument switch
     useEffect(() => {
       activeTargetRef.current = targetInstrumentId;
       seenKeysRef.current.clear();
       alertedLiveKeysRef.current.clear();
       hasSeededLiveAlertsRef.current = false;
-      setHoveredBubble(null);
+      liveAlertFloorMsRef.current = Date.now();
+      setHoveredBubbleKey(null);
       setLiveTrades([]);
       setPersistedLargeOrders([]);
       setBase1mCandles([]);
@@ -186,12 +269,12 @@ export const VolumeBubblesOverlay = React.memo(
       if (!enabled) return;
       if (typeof backendClient.fetchLargeOrders !== 'function') return;
 
-      const whaleKey = `${targetInstrumentId}::${lookbackDays}::${minNotional}`;
+      const whaleKey = `${targetInstrumentId}::${lookbackDays}::${minNotional}::${replayCutoffMs ?? 'live'}`;
       if (loadedWhaleKeyRef.current === whaleKey) return;
 
       let cancelled = false;
       const reqInstId = targetInstrumentId;
-      const nowMs = Date.now();
+      const nowMs = replayCutoffMs ?? Date.now();
       const startTimeMs = nowMs - lookbackDays * DAY_MS;
 
       void backendClient
@@ -206,13 +289,18 @@ export const VolumeBubblesOverlay = React.memo(
           if (cancelled || activeTargetRef.current !== reqInstId) return;
           const rows = Array.isArray(res?.events) ? res.events : [];
           const mapped: PersistedLargeOrderBubble[] = [];
+          const seenEvKeys = new Set<string>();
           for (const ev of rows) {
             if (!ev || !Number.isFinite(ev.price) || !Number.isFinite(ev.qty) || ev.qty <= 0 || ev.price <= 0) {
               continue;
             }
+            const side = ev.side === 'SELL' ? 'SELL' : 'BUY';
+            const key = `whale:${ev.eventId || `${ev.timestampMs}:${ev.price}:${ev.qty}:${side}`}`;
+            if (seenEvKeys.has(key)) continue;
+            seenEvKeys.add(key);
             mapped.push({
-              key: `whale:${ev.eventId || `${ev.timestampMs}:${ev.price}:${ev.qty}`}`,
-              side: ev.side === 'SELL' ? 'SELL' : 'BUY',
+              key,
+              side,
               qty: ev.qty,
               price: ev.price,
               notionalValue: Number.isFinite(ev.notionalValue) && ev.notionalValue > 0 ? ev.notionalValue : ev.price * ev.qty,
@@ -220,14 +308,16 @@ export const VolumeBubblesOverlay = React.memo(
             });
           }
           setPersistedLargeOrders(mapped);
-          loadedWhaleKeyRef.current = whaleKey;
+          if (rows.length > 0 || connectionState === 'CONNECTED') {
+            loadedWhaleKeyRef.current = whaleKey;
+          }
         })
         ?.catch(() => {});
 
       return () => {
         cancelled = true;
       };
-    }, [enabled, targetInstrumentId, lookbackDays, minNotional]);
+    }, [enabled, targetInstrumentId, lookbackDays, minNotional, replayCutoffMs, connectionState]);
 
     // 2. Fetch timeframe-independent base 1m candles + 1m Footprint clusters (recent intraday precision)
     //    AND 30-day 1h institutional baseline candles (so bubbles cover >= 30 full days on every timeframe)
@@ -248,7 +338,7 @@ export const VolumeBubblesOverlay = React.memo(
         return;
       }
 
-      const fetchKey = `${targetInstrumentId}::${targetSymbol}::${instrument?.dataProvider ?? ''}`;
+      const fetchKey = `${targetInstrumentId}::${targetSymbol}::${instrument?.dataProvider ?? ''}::${replayCutoffMs ?? 'live'}`;
       if (loaded1mKeyRef.current === fetchKey) {
         return;
       }
@@ -266,6 +356,7 @@ export const VolumeBubblesOverlay = React.memo(
               symbol: reqSymbol,
               timeframe: '1m',
               limit: 500,
+              ...(replayCutoffMs !== null ? { endTimeMs: replayCutoffMs } : {}),
             });
             if (
               !cancelled &&
@@ -290,6 +381,7 @@ export const VolumeBubblesOverlay = React.memo(
               symbol: reqSymbol,
               timeframe: '1m',
               limit: 260,
+              ...(replayCutoffMs !== null ? { endTimeMs: replayCutoffMs } : {}),
             });
             if (
               !cancelled &&
@@ -317,7 +409,7 @@ export const VolumeBubblesOverlay = React.memo(
       return () => {
         cancelled = true;
       };
-    }, [enabled, hasRealCandles, timeframe, targetInstrumentId, targetSymbol, instrument?.dataProvider, providerFamily]);
+    }, [enabled, hasRealCandles, timeframe, targetInstrumentId, targetSymbol, instrument?.dataProvider, providerFamily, replayCutoffMs, connectionState]);
 
     // Fetch 30-day 1h historical baseline whenever chart spans > 6 hours (runs once per symbol/lookback, never on every tick!)
     const latestChartMsRef = useRef<number>(Date.now());
@@ -332,7 +424,7 @@ export const VolumeBubblesOverlay = React.memo(
       }
       if (typeof backendClient.fetchCandles !== 'function') return;
 
-      const key30d = `${targetInstrumentId}::${lookbackDays}`;
+      const key30d = `${targetInstrumentId}::${lookbackDays}::${replayCutoffMs ?? 'live'}`;
       if (loaded30dKeyRef.current === key30d) return;
       loaded30dKeyRef.current = key30d;
 
@@ -340,7 +432,7 @@ export const VolumeBubblesOverlay = React.memo(
       let resolved = false;
       const reqInstId = targetInstrumentId;
       const reqSymbol = targetSymbol;
-      const latestChartMs = latestChartMsRef.current;
+      const latestChartMs = replayCutoffMs ?? latestChartMsRef.current;
       const startTimeMs = latestChartMs - lookbackDays * DAY_MS;
       const barCount = Math.min(2000, Math.max(720, lookbackDays * 24));
 
@@ -378,7 +470,7 @@ export const VolumeBubblesOverlay = React.memo(
           loaded30dKeyRef.current = '';
         }
       };
-    }, [needs30dHistory, targetInstrumentId, targetSymbol, lookbackDays]);
+    }, [needs30dHistory, targetInstrumentId, targetSymbol, lookbackDays, replayCutoffMs, connectionState]);
 
     // 3. Real-time IPC stream listener (`live_large_order_alert` & `live_trade_update`) with 400ms batching
     useEffect(() => {
@@ -393,7 +485,7 @@ export const VolumeBubblesOverlay = React.memo(
         productType: instrument?.productType,
       };
 
-      const pendingTrades: StoredBubbleTrade[] = [];
+      const pendingRawTrades: TimeSalesTradeRecord[] = [];
       const pendingWhales: PersistedLargeOrderBubble[] = [];
       let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -402,37 +494,16 @@ export const VolumeBubblesOverlay = React.memo(
         flushTimer = setTimeout(() => {
           flushTimer = null;
           if (activeTargetRef.current !== reqInstId) {
-            pendingTrades.length = 0;
+            pendingRawTrades.length = 0;
             pendingWhales.length = 0;
             return;
           }
-          if (pendingTrades.length > 0) {
-            const batch = pendingTrades.splice(0, pendingTrades.length);
-            setLiveTrades((prev) => {
-              const merged = [...prev, ...batch];
-              let next: StoredBubbleTrade[];
-              if (merged.length <= 400) {
-                next = merged;
-              } else {
-                // Retain top 80 largest notional whale prints + 320 most recent trades so dust never evicts whales
-                const recent = merged.slice(-320);
-                const recentKeys = new Set(recent.map((r) => r.key));
-                const olderWhales = merged
-                  .slice(0, -320)
-                  .filter((r) => !recentKeys.has(r.key))
-                  .sort((a, b) => b.trade.quantity * b.trade.price - a.trade.quantity * a.trade.price)
-                  .slice(0, 80);
-                next = [...olderWhales, ...recent].sort((a, b) => a.trade.timestampMs - b.trade.timestampMs);
-              }
-              if (seenKeysRef.current.size > 1600) {
-                const retained = new Set<string>();
-                for (let i = 0; i < next.length; i++) {
-                  retained.add(next[i].key);
-                }
-                seenKeysRef.current = retained;
-              }
-              return next;
-            });
+          if (pendingRawTrades.length > 0) {
+            const rawBatch = pendingRawTrades.splice(0, pendingRawTrades.length);
+            const additions = normalizeAndDeduplicateBubbleTrades(rawBatch, seenKeysRef.current);
+            if (additions.length > 0) {
+              setLiveTrades((prev) => mergeRetainedLiveTrades(prev, additions, seenKeysRef.current));
+            }
           }
           if (pendingWhales.length > 0) {
             const wBatch = pendingWhales.splice(0, pendingWhales.length);
@@ -508,10 +579,8 @@ export const VolumeBubblesOverlay = React.memo(
             aggressorSide: rawSide === 'BUY' ? 'BUY' : rawSide === 'SELL' ? 'SELL' : 'UNCLASSIFIED',
             hasExplicitTradeId: Boolean(rawTr.hasExplicitTradeId ?? rawTr.tradeId),
           };
-          const additions = normalizeAndDeduplicateBubbleTrades([tr], seenKeysRef.current);
-          if (additions.length === 0) return;
           lastLiveTradeEventMsRef.current = Date.now();
-          pendingTrades.push(additions[0]);
+          pendingRawTrades.push(tr);
           scheduleFlush();
         }
       });
@@ -575,17 +644,7 @@ export const VolumeBubblesOverlay = React.memo(
           const additions = normalizeAndDeduplicateBubbleTrades(incoming, seenKeysRef.current);
 
           if (additions.length > 0) {
-            setLiveTrades((prev) => {
-              const next = [...prev, ...additions].slice(-400);
-              if (seenKeysRef.current.size > 1600) {
-                const retained = new Set<string>();
-                for (let i = 0; i < next.length; i++) {
-                  retained.add(next[i].key);
-                }
-                seenKeysRef.current = retained;
-              }
-              return next;
-            });
+            setLiveTrades((prev) => mergeRetainedLiveTrades(prev, additions, seenKeysRef.current));
           }
         } catch {
           // Preserve existing rendered bubbles on transient API/network errors
@@ -607,14 +666,57 @@ export const VolumeBubblesOverlay = React.memo(
       };
     }, [enabled, isReplayActive, targetInstrumentId, targetSymbol, providerFamily, instrument?.productType]);
 
-    const chartFpMapSize = footprintCandlesMapRef.current.size;
+    const firstCandleMs = candles.length > 0 ? candles[0].openTimeMs : 0;
+    const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
+    const lastCandleMs = lastCandle ? lastCandle.openTimeMs : 0;
+    const candleStructuralKey = `${candles.length}:${firstCandleMs}:${lastCandleMs}:${candles.length <= 2 && lastCandle ? lastCandle.volume : 0}`;
+    const candlesRef = useRef(candles);
+    candlesRef.current = candles;
+    // Live tape and footprint updates arrive faster than this historical scan needs to run.
+    // Coalesce only the bubble calculation; ingestion and the footprint canvas remain live.
+    const bubbleRefreshIntervalMs =
+      rendererFrameCapController.getHardwareProfile() === 'low-resource'
+        ? 1000
+        : rendererFrameCapController.getHardwareProfile() === 'balanced'
+          ? 500
+          : 250;
+    useEffect(() => {
+      if (!enabled || isReplayActive || bubbleRefreshTimerRef.current !== null) return;
+      const elapsed = Date.now() - lastBubbleRefreshAtRef.current;
+      const refresh = () => {
+        bubbleRefreshTimerRef.current = null;
+        lastBubbleRefreshAtRef.current = Date.now();
+        setBubbleDataRevision((revision) => revision + 1);
+      };
+      if (elapsed >= bubbleRefreshIntervalMs) refresh();
+      else bubbleRefreshTimerRef.current = setTimeout(refresh, bubbleRefreshIntervalMs - elapsed);
+    }, [enabled, isReplayActive, liveTrades, footprintVersion, bubbleRefreshIntervalMs]);
 
-    // STAGE 1: Data-only memo delegated to dedicated Volume Bubbles Engine (NEVER runs on pan/zoom!)
+    useEffect(() => () => {
+      if (bubbleRefreshTimerRef.current !== null) clearTimeout(bubbleRefreshTimerRef.current);
+      bubbleRefreshTimerRef.current = null;
+    }, []);
+
+    const precomputedIntervalMs = useMemo(() => {
+      void candleStructuralKey;
+      const nominalSec = getNominalTimeframeDurationSec(timeframe);
+      if (nominalSec && nominalSec > 0) return nominalSec * 1000;
+      const cur = candlesRef.current;
+      if (cur.length >= 2) {
+        const diff = cur[cur.length - 1].openTimeMs - cur[cur.length - 2].openTimeMs;
+        if (diff > 0) return diff;
+      }
+      return 60_000;
+    }, [candleStructuralKey, timeframe]);
+
+    // STAGE 1: Data-only memo delegated to dedicated Volume Bubbles Engine. High-rate
+    // trade/footprint changes are coalesced by bubbleDataRevision above.
     const bubbleCandidates = useMemo<BubbleCandidate[]>(() => {
       if (!enabled) return [];
-      void chartFpMapSize;
+      void candleStructuralKey;
+      void bubbleDataRevision;
       return computeVolumeBubbles({
-        candles,
+        candles: candlesRef.current,
         timeframe,
         liveTrades,
         persistedLargeOrders,
@@ -636,15 +738,14 @@ export const VolumeBubblesOverlay = React.memo(
       }).candidates;
     }, [
       enabled,
-      liveTrades,
       persistedLargeOrders,
-      candles,
+      candleStructuralKey,
       timeframe,
       base1mCandles,
       history30dCandles,
       base1mFpMap,
       footprintCandlesMapRef,
-      chartFpMapSize,
+      bubbleDataRevision,
       minQty,
       maxQty,
       minNotional,
@@ -658,7 +759,7 @@ export const VolumeBubblesOverlay = React.memo(
       currencySymbol,
     ]);
 
-    // Audio chime on newly arriving live Big Trade / Whale prints (never on initial historical seed)
+    // Audio chime ONLY on truly new live prints occurring after the current live session started (never on async seed or Replay exit)
     useEffect(() => {
       if (!enabled || !bigTradesAudioAlert || isReplayActive) return;
       const liveCandidates = bubbleCandidates.filter((c) => c.isLivePrint);
@@ -669,22 +770,25 @@ export const VolumeBubblesOverlay = React.memo(
         }
         return;
       }
+      const floorMs = liveAlertFloorMsRef.current - 5_000;
       let newestFresh: BubbleCandidate | null = null;
       for (const c of liveCandidates) {
-        if (!alertedLiveKeysRef.current.has(c.key)) {
-          alertedLiveKeysRef.current.add(c.key);
-          if (!newestFresh || (c.notional ?? c.qty * c.price) > (newestFresh.notional ?? newestFresh.qty * newestFresh.price)) {
-            newestFresh = c;
-          }
+        if (alertedLiveKeysRef.current.has(c.key)) continue;
+        alertedLiveKeysRef.current.add(c.key);
+        if (c.timestampMs < floorMs) continue;
+        if (!newestFresh || (c.notional ?? c.qty * c.price) > (newestFresh.notional ?? newestFresh.qty * newestFresh.price)) {
+          newestFresh = c;
         }
       }
       if (alertedLiveKeysRef.current.size > 1000) {
         alertedLiveKeysRef.current = new Set(liveCandidates.map((c) => c.key));
       }
       if (newestFresh) {
-        playBigTradeChime(newestFresh.side, Boolean(newestFresh.isWhale));
+        playBigTradeChime(newestFresh.side, Boolean(newestFresh.isWhale), { channel: 'bubbles' });
       }
     }, [enabled, bigTradesAudioAlert, isReplayActive, bubbleCandidates]);
+
+    const isDerivedChart = usesLogicalOrderflowTimeMap(activeChartType);
 
     // STAGE 2: Ultra-fast projection-only memo (< 0.2ms on 60/120Hz pan/zoom!)
     const displayBubbles = useMemo<PositionedBubble[]>(() => {
@@ -699,6 +803,8 @@ export const VolumeBubblesOverlay = React.memo(
         sizeMode: bigTradesSizeMode,
         minRadius: bigTradesMinRadius,
         maxRadius: bigTradesMaxRadius,
+        isDerivedChart,
+        precomputedIntervalMs,
       });
     }, [
       enabled,
@@ -706,28 +812,31 @@ export const VolumeBubblesOverlay = React.memo(
       candles,
       controllerRef,
       plotBounds,
-      minQty,
       bigTradesSizeMode,
       bigTradesMinRadius,
       bigTradesMaxRadius,
+      isDerivedChart,
+      precomputedIntervalMs,
       svgTick,
       paintTick,
     ]);
 
-    const sourceTag = (src: PositionedBubble['source']): string => {
-      if (src === 'WHALE_ALERT') return 'WHALE PRINT';
-      if (src === 'LIVE_TRADE') return 'LIVE TAPE';
-      if (src === 'FOOTPRINT_CLUSTER') return 'FOOTPRINT PEAK';
-      return 'VOLUME SPIKE';
-    };
+    const hoveredBubble = useMemo(
+      () => (hoveredBubbleKey ? displayBubbles.find((b) => b.key === hoveredBubbleKey) ?? null : null),
+      [displayBubbles, hoveredBubbleKey],
+    );
 
     const isLight = appTheme === 'light';
+    const plotW = plotBounds.width || 600;
+    const preferLeftHud = hoveredBubble ? hoveredBubble.x + hoveredBubble.radius + 210 > plotW : false;
     const hudLeft = hoveredBubble
       ? Math.max(
           (plotBounds.left ?? 0) + 8,
           Math.min(
-            (plotBounds.left ?? 0) + (plotBounds.width || 600) - 210,
-            (plotBounds.left ?? 0) + hoveredBubble.x + hoveredBubble.radius + 10,
+            (plotBounds.left ?? 0) + plotW - 210,
+            preferLeftHud
+              ? (plotBounds.left ?? 0) + hoveredBubble.x - hoveredBubble.radius - 204
+              : (plotBounds.left ?? 0) + hoveredBubble.x + hoveredBubble.radius + 10,
           ),
         )
       : 0;
@@ -746,7 +855,7 @@ export const VolumeBubblesOverlay = React.memo(
         <SvgBubbleLayer
           testId="volume-bubbles-overlay"
           scopeId={scopeId}
-          enabled={enabled}
+          enabled={enabled && !hidden}
           plotBounds={plotBounds}
           bubbles={displayBubbles}
           opacity={bigTradesOpacity}
@@ -755,7 +864,7 @@ export const VolumeBubblesOverlay = React.memo(
           buyColor={bigTradesBuyColor}
           sellColor={bigTradesSellColor}
           getItemTestId={getBubbleItemTestId}
-          onHoverBubble={setHoveredBubble}
+          onHoverBubble={handleHoverBubble}
         />
         {enabled && hoveredBubble && (
           <div
@@ -784,7 +893,7 @@ export const VolumeBubblesOverlay = React.memo(
                 style={{
                   fontWeight: 700,
                   fontSize: 10.5,
-                  color: hoveredBubble.side === 'BUY' ? '#22C55E' : '#F23645',
+                  color: hoveredBubble.side === 'BUY' ? bigTradesBuyColor : bigTradesSellColor,
                 }}
               >
                 {hoveredBubble.side === 'BUY' ? '▲ BIG BUY' : '▼ BIG SELL'}

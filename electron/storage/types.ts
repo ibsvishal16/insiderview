@@ -38,6 +38,28 @@ export interface TimeSalesTick {
   isBuyerMaker?: boolean;
 }
 
+/** Persisted point-in-time L2 book, captured only while the provider reports a synchronized book. */
+export interface StoredDepthSnapshot {
+  instrumentId: string;
+  symbol: string;
+  provider: string;
+  productType: string;
+  timestampMs: number;
+  sequence: number | null;
+  tickSize: number;
+  bestBid: number | null;
+  bestAsk: number | null;
+  bids: Array<{ price: number; quantity: number }>;
+  asks: Array<{ price: number; quantity: number }>;
+}
+
+export interface DepthSnapshotQueryFilter {
+  instrumentId: string;
+  startTimeMs?: number;
+  endTimeMs?: number;
+  limit?: number;
+}
+
 export type LargeOrderType = 'WHALE_TRADE' | 'ICEBERG' | 'LIQUIDITY_WALL';
 
 export interface LargeOrderEvent {

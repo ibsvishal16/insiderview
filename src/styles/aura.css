@@ -22,14 +22,14 @@ body,
 }
 
 .app-shell[data-theme='light'] {
-  --bg-canvas: #f1f5f9;
+  --bg-canvas: #eef2f7;
   --bg-panel: #ffffff;
-  --bg-panel-elevated: #f8fafc;
-  --bg-hover: #e2e8f0;
-  --bg-glass: rgba(255, 255, 255, 0.90);
-  --bg-glass-strong: rgba(255, 255, 255, 0.97);
-  --border-subtle: rgba(15, 23, 42, 0.08);
-  --border-strong: rgba(15, 23, 42, 0.16);
+  --bg-panel-elevated: #f6f8fb;
+  --bg-hover: #e5ebf3;
+  --bg-glass: rgba(255, 255, 255, 0.95);
+  --bg-glass-strong: rgba(255, 255, 255, 0.99);
+  --border-subtle: #d8e0eb;
+  --border-strong: #c2cddc;
   background-image: none;
 }
 
@@ -48,8 +48,8 @@ body,
 }
 
 .app-shell[data-theme='light'] .titlebar {
-  background: var(--bg-panel);
-  border-color: var(--border-subtle);
+  background: linear-gradient(180deg, #f1f5f9 0%, #eaeff6 100%);
+  border-bottom: 1px solid #cfd8e5;
 }
 
 .titlebar-brand {
@@ -83,17 +83,30 @@ body,
 }
 
 .toolbar-profile-btn {
-  height: 30px;
-  padding: 0 6px 0 3px;
-  border-radius: 10px;
-  border: 1px solid var(--border-subtle);
-  background-color: var(--bg-panel-elevated);
+  height: 28px;
+  padding: 0 2px;
+  border-radius: 8px;
+  border: none !important;
+  background-color: transparent !important;
+  box-shadow: none !important;
 }
 
 .titlebar-logo-menu-btn:hover,
 .titlebar-logo-menu-btn.open {
   background-color: var(--bg-hover);
   border-color: var(--border-strong);
+}
+
+.toolbar-profile-btn:hover,
+.toolbar-profile-btn.open {
+  background-color: transparent !important;
+  border-color: transparent !important;
+}
+
+.toolbar-profile-btn:hover .titlebar-user-name-pill,
+.toolbar-profile-btn.open .titlebar-user-name-pill {
+  border-color: var(--border-strong);
+  background-color: var(--bg-hover);
 }
 
 .titlebar-brand-group {
@@ -201,15 +214,22 @@ body,
   font-weight: 600;
 }
 
-.app-shell[data-theme='light'] .titlebar-tab-item,
+.app-shell[data-theme='light'] .titlebar-tab-item {
+  color: #334155;
+  background: transparent;
+  border-color: transparent;
+}
+
 .app-shell[data-theme='light'] .titlebar-tab-item:hover {
   color: #0f172a;
+  background: rgba(255, 255, 255, 0.72);
+  border-color: #cbd5e1;
 }
 
 .app-shell[data-theme='light'] .titlebar-tab-item.active {
-  background: var(--bg-panel-elevated);
-  border-color: var(--border-strong);
-  box-shadow: inset 0 -2px 0 var(--accent-primary), 0 1px 4px rgba(15, 23, 42, 0.08);
+  background: #ffffff;
+  border-color: #cbd5e1;
+  box-shadow: inset 0 -2px 0 #2563eb, 0 1px 3px rgba(15, 23, 42, 0.08);
   color: #020617;
 }
 
@@ -467,9 +487,10 @@ body,
 }
 
 .app-shell[data-theme='light'] .tf-btn.active {
-  color: var(--accent-primary);
-  background: var(--accent-primary-muted);
-  border-color: rgba(79, 70, 229, 0.25);
+  color: #1d4ed8;
+  background: #eff6ff;
+  border-color: #93c5fd;
+  font-weight: 600;
 }
 
 .toolbar-icon-action {
@@ -607,18 +628,21 @@ body,
 /* Left Docked Tool Bar */
 .left-toolbar {
   width: var(--left-toolbar-width, 50px);
+  height: 100%;
+  max-height: 100%;
+  min-height: 0;
   background-color: var(--bg-panel);
   border: none;
   border-right: 1px solid var(--border-subtle);
   border-radius: 0;
-  padding: 6px 0;
-  gap: 2px;
+  padding: 4px 0;
+  gap: clamp(0px, 0.25vh, 2px);
   box-shadow: none;
 }
 
 .app-shell[data-theme='light'] .left-toolbar {
-  background-color: var(--bg-panel);
-  border-color: var(--border-subtle);
+  background-color: #f8fafc;
+  border-color: #d4dde9;
 }
 
 .tool-icon-btn {
@@ -632,6 +656,25 @@ body,
 .app-shell .left-toolbar .tool-icon-btn > svg {
   width: 24px;
   height: 24px;
+}
+
+/* Viewport-adaptive vertical fit so all 16 drawing tools never spill onto the StatusBar on laptop/browser heights */
+.app-shell:not([data-ui-style='bento']) .left-toolbar .tool-icon-btn {
+  width: clamp(30px, 4.8vh, 38px);
+  height: clamp(20px, calc((100vh - 134px) / 17.6), 36px);
+}
+
+.app-shell:not([data-ui-style='bento']) .left-toolbar .tool-icon-btn > svg {
+  width: clamp(15px, calc((100vh - 134px) / 25), 22px);
+  height: clamp(15px, calc((100vh - 134px) / 25), 22px);
+}
+
+.app-shell:not([data-ui-style='bento']) .left-toolbar .tool-sep {
+  margin: clamp(1px, 0.35vh, 4px) 0;
+}
+
+.app-shell:not([data-ui-style='bento']) .left-toolbar .tool-corner-arrow {
+  height: clamp(18px, calc((100vh - 134px) / 19), 30px);
 }
 
 .tool-icon-btn:hover {
@@ -648,9 +691,10 @@ body,
 }
 
 .app-shell[data-theme='light'] .tool-icon-btn.active {
-  background: var(--accent-primary-muted);
-  border-color: rgba(79, 70, 229, 0.35);
-  color: var(--accent-primary);
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.12);
 }
 
 .tool-sep {
@@ -1065,6 +1109,13 @@ body,
   position: relative;
   z-index: 30;
   box-shadow: none;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.statusbar .status-group {
+  min-width: 0;
+  gap: 8px;
 }
 
 .status-chip-btn {
@@ -1086,8 +1137,17 @@ body,
 }
 
 .app-shell[data-theme='light'] .status-chip-btn {
-  border-color: rgba(15, 23, 42, 0.12);
-  background-color: rgba(15, 23, 42, 0.03);
+  border-color: #cbd5e1;
+  background-color: #ffffff;
+  color: #1e293b;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.app-shell[data-theme='light'] .status-chip-btn:hover,
+.app-shell[data-theme='light'] .status-chip-btn.open {
+  border-color: #94a3b8;
+  background-color: #f8fafc;
+  color: #020617;
 }
 
 .status-chip-btn:hover,
@@ -1793,22 +1853,27 @@ body,
   --bg-panel: #ffffff;
   --bg-panel-elevated: #f4f7fc;
   --bg-hover: #e2e8f0;
-  --bg-glass: rgba(255, 255, 255, 0.94);
-  --bg-glass-strong: rgba(255, 255, 255, 0.98);
+  --bg-glass: rgba(255, 255, 255, 0.96);
+  --bg-glass-strong: rgba(255, 255, 255, 0.99);
   --border-subtle: #cbd5e1;
-  --border-strong: rgba(41, 98, 255, 0.45);
+  --border-strong: rgba(37, 99, 235, 0.45);
   background-image: none;
 }
 
 .app-shell[data-ui-style='bento'][data-theme='light'] .titlebar,
+.app-shell[data-ui-style='bento'][data-theme='light'] .statusbar {
+  background: #f1f5f9;
+  border-color: #cfd8e5;
+  box-shadow: none;
+}
+
 .app-shell[data-ui-style='bento'][data-theme='light'] .top-toolbar,
-.app-shell[data-ui-style='bento'][data-theme='light'] .statusbar,
 .app-shell[data-ui-style='bento'][data-theme='light'] .chart-workspace,
 .app-shell[data-ui-style='bento'][data-theme='light'] .left-toolbar,
 .app-shell[data-ui-style='bento'][data-theme='light'] .right-watchlist {
   background: #ffffff;
-  border-color: #dbe3ef;
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
+  border-color: #d4dde9;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
 }
 
 .app-shell[data-ui-style='bento'][data-theme='light'] .symbol-search-btn,
@@ -2049,4 +2114,265 @@ body,
   color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+/* ==========================================================================
+   INSIDERVIEW DAYLIGHT PRO — Institutional Light Theme Polish
+   3-Tier Surface Hierarchy (Alabaster Chrome · Crisp White Stage · Elevated Menus)
+   ========================================================================== */
+.app-shell[data-theme='light'] .top-toolbar {
+  background: #ffffff;
+  border-bottom: 1px solid #d4dde9;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035);
+}
+
+.app-shell[data-theme='light'] .toolbar-icon-action {
+  color: #334155;
+}
+
+.app-shell[data-theme='light'] .toolbar-icon-action:hover {
+  background-color: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+.app-shell[data-theme='light'] .toolbar-icon-action.active {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.app-shell[data-theme='light'] .toolbar-profile-btn {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+.app-shell[data-theme='light'] .toolbar-profile-btn:hover,
+.app-shell[data-theme='light'] .toolbar-profile-btn.open {
+  background: transparent !important;
+  border: none !important;
+}
+
+.app-shell[data-theme='light'] .titlebar-user-name-pill {
+  background-color: #ffffff;
+  border-color: #cbd5e1;
+  color: #0f172a;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.app-shell[data-theme='light'] .toolbar-profile-btn:hover .titlebar-user-name-pill,
+.app-shell[data-theme='light'] .toolbar-profile-btn.open .titlebar-user-name-pill {
+  background-color: #f8fafc;
+  border-color: #94a3b8;
+}
+
+.app-shell[data-theme='light'] .titlebar-add-tab-btn {
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+.app-shell[data-theme='light'] .titlebar-add-tab-btn:hover {
+  background: #ffffff;
+  border-color: #94a3b8;
+  color: #0f172a;
+}
+
+.app-shell[data-theme='light'] .win-btn {
+  color: #334155;
+}
+
+.app-shell[data-theme='light'] .win-btn:hover {
+  background: rgba(15, 23, 42, 0.08);
+  color: #020617;
+}
+
+.app-shell[data-theme='light'] .win-btn.close:hover {
+  background: #ef4444;
+  color: #ffffff;
+}
+
+.app-shell[data-theme='light'] .chart-header-overlay {
+  background: linear-gradient(180deg, #ffffff 0%, #fafcff 100%);
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.app-shell[data-theme='light'] .ohlc-avatar-chip {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #0f172a;
+  font-weight: 700;
+}
+
+.app-shell[data-theme='light'] .chart-stream-badge[data-state='CONNECTED'] {
+  background: #ecfdf5 !important;
+  border: 1px solid #6ee7b7 !important;
+  color: #047857 !important;
+  font-weight: 700;
+}
+
+.app-shell[data-theme='light'] .chart-stream-badge[data-state='RECONNECTING'],
+.app-shell[data-theme='light'] .chart-stream-badge[data-state='CONNECTING'] {
+  background: #fef3c7 !important;
+  border: 1px solid #f59e0b !important;
+  color: #92400e !important;
+  font-weight: 700;
+}
+
+.app-shell[data-theme='light'] .chart-stream-badge[data-state='ERROR'] {
+  background: #fee2e2 !important;
+  border: 1px solid #fca5a5 !important;
+  color: #b91c1c !important;
+  font-weight: 700;
+}
+
+.app-shell[data-theme='light'] .chart-volume-chip {
+  background: #f1f5f9 !important;
+  border: 1px solid #cbd5e1 !important;
+  color: #1e293b !important;
+}
+
+.app-shell[data-theme='light'] .chart-vol-label {
+  color: #64748b !important;
+}
+
+.app-shell[data-theme='light'] .chart-vol-value {
+  color: #0f172a !important;
+  font-weight: 600;
+}
+
+.app-shell[data-theme='light'] .chart-favorites-floating-bar {
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid #cbd5e1;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+  opacity: 0.95;
+}
+
+.app-shell[data-theme='light'] .fav-float-btn {
+  color: #334155;
+}
+
+.app-shell[data-theme='light'] .fav-float-btn:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+.app-shell[data-theme='light'] .fav-float-btn.active {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.app-shell[data-theme='light'] .right-vertical-rail {
+  background-color: #f8fafc;
+  border-left: 1px solid #d4dde9;
+}
+
+.app-shell[data-theme='light'] .right-rail-btn {
+  color: #334155;
+}
+
+.app-shell[data-theme='light'] .right-rail-btn:hover {
+  background-color: #e2e8f0;
+  color: #020617;
+}
+
+.app-shell[data-theme='light'] .right-rail-btn.active {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.app-shell[data-theme='light'] .right-watchlist {
+  border-left: 1px solid #d4dde9;
+  background-color: #ffffff;
+}
+
+.app-shell[data-theme='light'] .watchlist-col-headers {
+  background-color: #f8fafc;
+  border-bottom: 1px solid #dce3ee;
+  color: #475569;
+  font-weight: 600;
+}
+
+.app-shell[data-theme='light'] .search-box {
+  background-color: #f8fafc;
+  border-color: #cbd5e1;
+}
+
+.app-shell[data-theme='light'] .search-box:focus-within {
+  background-color: #ffffff;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+}
+
+.app-shell[data-theme='light'] .statusbar {
+  background: linear-gradient(180deg, #f4f7fb 0%, #eaeff6 100%);
+  border-top: 1px solid #cfd8e5;
+  color: #1e293b;
+}
+
+.app-shell[data-theme='light'] .status-clock-btn {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.app-shell[data-theme='light'] .header-popover,
+.app-shell[data-theme='light'] .symbol-search-modal,
+.app-shell[data-theme='light'] .drawing-flyout-menu,
+.app-shell[data-theme='light'] .layers-popover,
+.app-shell[data-theme='light'] .status-tz-popover,
+.app-shell[data-theme='light'] .status-diagnostics-popover,
+.app-shell[data-theme='light'] .command-palette-card {
+  background-color: #ffffff !important;
+  border: 1px solid #cbd5e1 !important;
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06) !important;
+}
+
+.app-shell[data-theme='light'] .command-palette-backdrop {
+  background: rgba(15, 23, 42, 0.35);
+}
+
+.app-shell[data-theme='light'] .command-palette-item:hover,
+.app-shell[data-theme='light'] .command-palette-item.active {
+  background: #eff6ff;
+  color: #1e3a8a;
+}
+
+.app-shell[data-theme='light'] .status-tz-quick-pill {
+  background-color: #f8fafc;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+.app-shell[data-theme='light'] .status-tz-quick-pill.active {
+  background-color: #eff6ff;
+  border-color: #60a5fa;
+  color: #1d4ed8;
+}
+
+.app-shell[data-theme='light'] .status-tz-row.active {
+  background-color: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1e3a8a;
+}
+
+.app-shell[data-theme='light'] .paper-bottom-collapsed-strip,
+.app-shell[data-theme='light'] .bottom-trading-strip {
+  background: #f6f8fb !important;
+  border-top: 1px solid #cfd8e5 !important;
+}
+
+.app-shell[data-theme='light'] ::-webkit-scrollbar-track {
+  background: #f8fafc;
+}
+
+.app-shell[data-theme='light'] ::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 6px;
+}
+
+.app-shell[data-theme='light'] ::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
 }

@@ -35,6 +35,8 @@ import type {
   RenkoBoxMethod,
   RenkoLockedAnchor,
   RenkoPriceSource,
+  RenkoVariant,
+  TimeSalesTradeRecord,
 } from '../types/market';
 import { extractValidSortedCandles } from './data-transformer';
 
@@ -49,14 +51,28 @@ export interface RenkoBrick {
   /**
    * Per-brick volume is `null` when derived from OHLCV candles because exact
    * per-brick volume attribution requires tick-level trade data.
+   * When built from executed trades (`buildTradeRenkoBricks`), holds exact traded volume.
    */
-  volume: null;
+  volume: number | null;
+  buyVolume?: number;
+  sellVolume?: number;
+  tradeCount?: number;
+  sourceStartMs?: number;
   /**
    * Preserves the aggregate volume of the source canonical candle without duplicating
    * it into per-brick volume histogram bars.
    */
   sourceCandleVolume: number;
   direction: 1 | -1;
+}
+
+export interface RenkoCalculationOptions {
+  alreadyValidated?: boolean;
+  wicks?: boolean;
+  variant?: RenkoVariant;
+  unirenkoTrendStep?: number;
+  unirenkoReversalStep?: number;
+  unirenkoOpenOffsetPct?: number;
 }
 
 export interface RenkoCalculationResult {
@@ -573,16 +589,390 @@ function generateRenkoSegment(
   return bricks;
 }
 
+/**
+ * Generates Mean/Median Renko (`variant = 'mean'`) or Hybrid/UniRenko (`variant = 'unirenko'`) bricks
+ * from canonical OHLCV candles while keeping Classic Renko completely untouched.
+ */
+function generateAdaptiveRenkoSegment(
+  candles: readonly CanonicalCandle[],
+  boxSize: number,
+  initialAnchorPrice: number,
+  initialLogicalSec: number,
+  logicalTimeMap: Map<number, number>,
+  startIndex: number,
+  source: RenkoPriceSource,
+  wicks: boolean,
+  variant: 'mean' | 'unirenko',
+  trendStepMult = 1.0,
+  reversalStepMult = 2.0,
+  openOffsetPct = 50,
+  maxBricksBudget = MAX_TOTAL_RENKO_BRICKS,
+): RenkoBrick[] {
+  const EPSILON = boxSize * 1e-9;
+  const MAX_BRICKS_PER_LEG = 500;
+  const isMean = variant === 'mean';
+  const trendStep = isMean ? boxSize * 0.5 : boxSize * Math.max(0.25, trendStepMult);
+  const reversalStep = isMean ? boxSize * 1.5 : boxSize * Math.max(0.5, reversalStepMult);
+  const offsetFrac = isMean ? 0.5 : Math.max(0, Math.min(1, openOffsetPct / 100));
+
+  const boundedCandles = trimCandlesToBrickBudget(candles, Math.min(boxSize, trendStep), maxBricksBudget);
+  const bricks: RenkoBrick[] = [];
+  let prevOpen = cleanRenkoPrice(initialAnchorPrice);
+  let prevClose = cleanRenkoPrice(initialAnchorPrice);
+  let pendingHigh = prevClose;
+  let pendingLow = prevClose;
+  let lastDirection: 1 | -1 | 0 = 0;
+  let nextLogicalSec =
+    boundedCandles !== candles && boundedCandles.length > 0
+      ? Math.max(initialLogicalSec, Math.floor(boundedCandles[0].openTimeMs / 1000))
+      : initialLogicalSec;
+
+  const emitBrick = (
+    open: number,
+    close: number,
+    direction: 1 | -1,
+    candle: CanonicalCandle,
+  ) => {
+    const cleanOpen = cleanRenkoPrice(open);
+    const cleanClose = cleanRenkoPrice(close);
+    const high = wicks
+      ? cleanRenkoPrice(Math.max(cleanOpen, cleanClose, pendingHigh))
+      : cleanRenkoPrice(Math.max(cleanOpen, cleanClose));
+    const low = wicks
+      ? cleanRenkoPrice(Math.min(cleanOpen, cleanClose, pendingLow))
+      : cleanRenkoPrice(Math.min(cleanOpen, cleanClose));
+    bricks.push({
+      brickIndex: startIndex + bricks.length,
+      logicalTimeSec: nextLogicalSec,
+      sourceTimeMs: candle.openTimeMs,
+      open: cleanOpen,
+      high,
+      low,
+      close: cleanClose,
+      volume: null,
+      sourceCandleVolume: candle.volume,
+      direction,
+    });
+    logicalTimeMap.set(nextLogicalSec, candle.openTimeMs);
+    nextLogicalSec += 1;
+    prevOpen = cleanOpen;
+    prevClose = cleanClose;
+    pendingHigh = cleanClose;
+    pendingLow = cleanClose;
+    lastDirection = direction;
+  };
+
+  for (const candle of boundedCandles) {
+    const baseSec = Math.floor(candle.openTimeMs / 1000);
+    if (baseSec > nextLogicalSec) {
+      nextLogicalSec = baseSec;
+    }
+
+    const traversalPrices =
+      source === 'CLOSE' ? [candle.close] : getDeterministicOhlcTraversalPath(candle);
+
+    for (const price of traversalPrices) {
+      let safetyCounter = 0;
+      let emitted = false;
+
+      while (safetyCounter < MAX_BRICKS_PER_LEG) {
+        if (lastDirection === 0) {
+          const diff = price - prevClose;
+          if (diff >= boxSize - EPSILON) {
+            emitBrick(prevClose, prevClose + boxSize, 1, candle);
+            emitted = true;
+            safetyCounter += 1;
+          } else if (diff <= -(boxSize - EPSILON)) {
+            emitBrick(prevClose, prevClose - boxSize, -1, candle);
+            emitted = true;
+            safetyCounter += 1;
+          } else {
+            break;
+          }
+        } else {
+          const prevBody = Math.abs(prevClose - prevOpen) || boxSize;
+          const nextOpen = cleanRenkoPrice(prevClose - lastDirection * prevBody * offsetFrac);
+          const diff = price - prevClose;
+
+          if (lastDirection === 1) {
+            if (diff >= trendStep - EPSILON) {
+              emitBrick(nextOpen, prevClose + trendStep, 1, candle);
+              emitted = true;
+              safetyCounter += 1;
+            } else if (diff <= -(reversalStep - EPSILON)) {
+              emitBrick(nextOpen, prevClose - reversalStep, -1, candle);
+              emitted = true;
+              safetyCounter += 1;
+            } else {
+              break;
+            }
+          } else {
+            if (diff <= -(trendStep - EPSILON)) {
+              emitBrick(nextOpen, prevClose - trendStep, -1, candle);
+              emitted = true;
+              safetyCounter += 1;
+            } else if (diff >= reversalStep - EPSILON) {
+              emitBrick(nextOpen, prevClose + reversalStep, 1, candle);
+              emitted = true;
+              safetyCounter += 1;
+            } else {
+              break;
+            }
+          }
+        }
+      }
+
+      if (!emitted) {
+        if (price > pendingHigh) pendingHigh = price;
+        if (price < pendingLow) pendingLow = price;
+      }
+
+      if (bricks.length > maxBricksBudget + 2_000) {
+        const dropCount = bricks.length - maxBricksBudget;
+        const dropped = bricks.splice(0, dropCount);
+        for (const d of dropped) logicalTimeMap.delete(d.logicalTimeSec);
+      }
+    }
+  }
+
+  if (bricks.length > maxBricksBudget) {
+    const dropCount = bricks.length - maxBricksBudget;
+    const dropped = bricks.splice(0, dropCount);
+    for (const d of dropped) logicalTimeMap.delete(d.logicalTimeSec);
+    for (let i = 0; i < bricks.length; i += 1) {
+      bricks[i].brickIndex = startIndex + i;
+    }
+  }
+
+  return bricks;
+}
+
+/**
+ * Tick-Exact Renko Brick Builder from real executed trade prints.
+ * Supports Classic, Mean/Median, and Hybrid/UniRenko variants with exact per-brick
+ * executed volume, buyVolume, sellVolume, and tradeCount.
+ */
+export function buildTradeRenkoBricks(
+  trades: readonly TimeSalesTradeRecord[],
+  boxSize: number | null,
+  options?: {
+    wicks?: boolean;
+    variant?: RenkoVariant;
+    unirenkoTrendStep?: number;
+    unirenkoReversalStep?: number;
+    unirenkoOpenOffsetPct?: number;
+    maxBricks?: number;
+  },
+): RenkoCalculationResult {
+  const logicalTimeMap = new Map<number, number>();
+  if (boxSize === null || !Number.isFinite(boxSize) || boxSize <= 0 || trades.length === 0) {
+    return {
+      bricks: [],
+      boxSize,
+      logicalTimeMap,
+      insufficientAtrHistory: boxSize === null,
+      resolvedAnchor: null,
+    };
+  }
+
+  const valid = trades.filter(
+    (t) =>
+      Number.isFinite(t.timestampMs) &&
+      t.timestampMs > 0 &&
+      Number.isFinite(t.price) &&
+      t.price > 0 &&
+      Number.isFinite(t.quantity) &&
+      t.quantity >= 0,
+  );
+  if (valid.length === 0) {
+    return { bricks: [], boxSize, logicalTimeMap, insufficientAtrHistory: false, resolvedAnchor: null };
+  }
+  let sorted = valid;
+  for (let i = 1; i < valid.length; i += 1) {
+    if (valid[i].timestampMs < valid[i - 1].timestampMs) {
+      sorted = valid.slice().sort((a, b) => a.timestampMs - b.timestampMs);
+      break;
+    }
+  }
+
+  const variant: RenkoVariant = options?.variant ?? 'classic';
+  const wicks = options?.wicks !== false;
+  const maxBricks = options?.maxBricks ?? MAX_TOTAL_RENKO_BRICKS;
+  const EPSILON = boxSize * 1e-9;
+
+  const isClassic = variant === 'classic';
+  const isMean = variant === 'mean';
+  const trendStep = isClassic
+    ? boxSize
+    : isMean
+      ? boxSize * 0.5
+      : boxSize * Math.max(0.25, options?.unirenkoTrendStep ?? 1.0);
+  const reversalStep = isClassic
+    ? boxSize * 2
+    : isMean
+      ? boxSize * 1.5
+      : boxSize * Math.max(0.5, options?.unirenkoReversalStep ?? 2.0);
+  const offsetFrac = isClassic
+    ? 0
+    : isMean
+      ? 0.5
+      : Math.max(0, Math.min(1, (options?.unirenkoOpenOffsetPct ?? 50) / 100));
+
+  const seed = sorted[0].price;
+  const gridAnchor = cleanRenkoPrice(Math.floor((seed + EPSILON) / boxSize) * boxSize);
+  const initialAnchor = gridAnchor > 0 ? gridAnchor : cleanRenkoPrice(seed);
+
+  const bricks: RenkoBrick[] = [];
+  let prevOpen = initialAnchor;
+  let prevClose = initialAnchor;
+  let pendingHigh = initialAnchor;
+  let pendingLow = initialAnchor;
+  let pendingVol = 0;
+  let pendingBuy = 0;
+  let pendingSell = 0;
+  let pendingCount = 0;
+  let pendingStartMs = sorted[0].timestampMs;
+  let lastDirection: 1 | -1 | 0 = 0;
+  let nextLogicalSec = Math.floor(sorted[0].timestampMs / 1000);
+
+  const emitTradeBrick = (open: number, close: number, dir: 1 | -1, tsMs: number) => {
+    const cleanOpen = cleanRenkoPrice(open);
+    const cleanClose = cleanRenkoPrice(close);
+    const high = wicks
+      ? cleanRenkoPrice(Math.max(cleanOpen, cleanClose, pendingHigh))
+      : cleanRenkoPrice(Math.max(cleanOpen, cleanClose));
+    const low = wicks
+      ? cleanRenkoPrice(Math.min(cleanOpen, cleanClose, pendingLow))
+      : cleanRenkoPrice(Math.min(cleanOpen, cleanClose));
+    const baseSec = Math.floor(tsMs / 1000);
+    if (baseSec > nextLogicalSec) nextLogicalSec = baseSec;
+    bricks.push({
+      brickIndex: bricks.length,
+      logicalTimeSec: nextLogicalSec,
+      sourceTimeMs: tsMs,
+      sourceStartMs: pendingStartMs,
+      open: cleanOpen,
+      high,
+      low,
+      close: cleanClose,
+      volume: pendingVol,
+      buyVolume: pendingBuy,
+      sellVolume: pendingSell,
+      tradeCount: Math.max(1, pendingCount),
+      sourceCandleVolume: pendingVol,
+      direction: dir,
+    });
+    logicalTimeMap.set(nextLogicalSec, tsMs);
+    nextLogicalSec += 1;
+    prevOpen = cleanOpen;
+    prevClose = cleanClose;
+    pendingHigh = cleanClose;
+    pendingLow = cleanClose;
+    pendingVol = 0;
+    pendingBuy = 0;
+    pendingSell = 0;
+    pendingCount = 0;
+    pendingStartMs = tsMs;
+    lastDirection = dir;
+  };
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const t = sorted[i];
+    const price = t.price;
+    const qty = t.quantity;
+    if (pendingCount === 0) pendingStartMs = t.timestampMs;
+    pendingVol += qty;
+    pendingCount += 1;
+    if (t.aggressorSide === 'BUY') pendingBuy += qty;
+    else if (t.aggressorSide === 'SELL') pendingSell += qty;
+    if (price > pendingHigh) pendingHigh = price;
+    if (price < pendingLow) pendingLow = price;
+
+    let guard = 0;
+    while (guard < 200) {
+      const diff = price - prevClose;
+      if (lastDirection === 0) {
+        if (diff >= boxSize - EPSILON) {
+          emitTradeBrick(prevClose, prevClose + boxSize, 1, t.timestampMs);
+          guard += 1;
+        } else if (diff <= -(boxSize - EPSILON)) {
+          emitTradeBrick(prevClose, prevClose - boxSize, -1, t.timestampMs);
+          guard += 1;
+        } else {
+          break;
+        }
+      } else if (lastDirection === 1) {
+        if (diff >= trendStep - EPSILON) {
+          const prevBody = Math.abs(prevClose - prevOpen) || boxSize;
+          const nextOpen = isClassic ? prevClose : prevClose - prevBody * offsetFrac;
+          emitTradeBrick(nextOpen, prevClose + trendStep, 1, t.timestampMs);
+          guard += 1;
+        } else if (diff <= -(reversalStep - EPSILON)) {
+          const prevBody = Math.abs(prevClose - prevOpen) || boxSize;
+          const nextOpen = isClassic ? prevClose - boxSize : prevClose - prevBody * offsetFrac;
+          const nextClose = isClassic ? nextOpen - boxSize : prevClose - reversalStep;
+          emitTradeBrick(nextOpen, nextClose, -1, t.timestampMs);
+          guard += 1;
+        } else {
+          break;
+        }
+      } else {
+        if (diff <= -(trendStep - EPSILON)) {
+          const prevBody = Math.abs(prevClose - prevOpen) || boxSize;
+          const nextOpen = isClassic ? prevClose : prevClose + prevBody * offsetFrac;
+          emitTradeBrick(nextOpen, prevClose - trendStep, -1, t.timestampMs);
+          guard += 1;
+        } else if (diff >= reversalStep - EPSILON) {
+          const prevBody = Math.abs(prevClose - prevOpen) || boxSize;
+          const nextOpen = isClassic ? prevClose + boxSize : prevClose + prevBody * offsetFrac;
+          const nextClose = isClassic ? nextOpen + boxSize : prevClose + reversalStep;
+          emitTradeBrick(nextOpen, nextClose, 1, t.timestampMs);
+          guard += 1;
+        } else {
+          break;
+        }
+      }
+    }
+
+    // If an extreme flash spike hit the per-trade brick guard, resnap cleanly near `price`
+    if (guard >= 200) {
+      const snapped = cleanRenkoPrice(Math.round(price / boxSize) * boxSize);
+      if (Number.isFinite(snapped) && snapped > 0) {
+        prevOpen = snapped;
+        prevClose = snapped;
+        pendingHigh = snapped;
+        pendingLow = snapped;
+      }
+    }
+  }
+
+  if (bricks.length > maxBricks) {
+    const drop = bricks.length - maxBricks;
+    for (let i = 0; i < drop; i += 1) logicalTimeMap.delete(bricks[i].logicalTimeSec);
+    bricks.splice(0, drop);
+    for (let i = 0; i < bricks.length; i += 1) bricks[i].brickIndex = i;
+  }
+
+  return {
+    bricks,
+    boxSize,
+    logicalTimeMap,
+    insufficientAtrHistory: false,
+    resolvedAnchor: { anchorTimeMs: sorted[0].timestampMs, anchorPrice: initialAnchor },
+  };
+}
+
 export function calculateRenkoBricks(
   rawCandles: readonly unknown[],
   boxSize: number | null,
   lockedAnchor?: RenkoLockedAnchor | null,
   source: RenkoPriceSource = 'OHLC',
-  options?: { alreadyValidated?: boolean; wicks?: boolean },
+  options?: RenkoCalculationOptions,
 ): RenkoCalculationResult {
   const logicalTimeMap = new Map<number, number>();
   const { validCandles } = extractValidSortedCandles(rawCandles, options?.alreadyValidated);
   const wicks = Boolean(options?.wicks);
+  const variant: RenkoVariant = options?.variant ?? 'classic';
 
   if (boxSize === null || !Number.isFinite(boxSize) || boxSize <= 0) {
     return {
@@ -605,6 +995,108 @@ export function calculateRenkoBricks(
   }
 
   const EPSILON = boxSize * 1e-9;
+
+  if (variant === 'mean' || variant === 'unirenko') {
+    const trendStepMult = options?.unirenkoTrendStep ?? 1.0;
+    const revStepMult = options?.unirenkoReversalStep ?? 2.0;
+    const openOffsetPct = options?.unirenkoOpenOffsetPct ?? 50;
+
+    if (
+      lockedAnchor &&
+      Number.isFinite(lockedAnchor.anchorTimeMs) &&
+      Number.isFinite(lockedAnchor.anchorPrice) &&
+      lockedAnchor.anchorPrice >= 0
+    ) {
+      const forwardCandles = validCandles.filter((c) => c.openTimeMs >= lockedAnchor.anchorTimeMs);
+      if (forwardCandles.length > 0) {
+        const olderCandles = validCandles.filter((c) => c.openTimeMs < lockedAnchor.anchorTimeMs);
+        const olderBricks =
+          olderCandles.length > 0
+            ? generateAdaptiveRenkoSegment(
+                olderCandles,
+                boxSize,
+                cleanRenkoPrice(
+                  Math.floor(
+                    ((source === 'CLOSE' ? olderCandles[0].close : olderCandles[0].open) + EPSILON) /
+                      boxSize,
+                  ) * boxSize,
+                ) || cleanRenkoPrice(olderCandles[0].open),
+                Math.floor(olderCandles[0].openTimeMs / 1000),
+                logicalTimeMap,
+                0,
+                source,
+                wicks,
+                variant,
+                trendStepMult,
+                revStepMult,
+                openOffsetPct,
+              )
+            : [];
+        const minForwardLogicalSec =
+          olderBricks.length > 0
+            ? olderBricks[olderBricks.length - 1].logicalTimeSec + 1
+            : Math.floor(forwardCandles[0].openTimeMs / 1000);
+        const forwardLogicalSec = Math.max(
+          Math.floor(forwardCandles[0].openTimeMs / 1000),
+          minForwardLogicalSec,
+        );
+        const forwardBricks = generateAdaptiveRenkoSegment(
+          forwardCandles,
+          boxSize,
+          lockedAnchor.anchorPrice,
+          forwardLogicalSec,
+          logicalTimeMap,
+          olderBricks.length,
+          source,
+          wicks,
+          variant,
+          trendStepMult,
+          revStepMult,
+          openOffsetPct,
+        );
+        let combined = [...olderBricks, ...forwardBricks];
+        if (combined.length > MAX_TOTAL_RENKO_BRICKS) {
+          const dropCount = combined.length - MAX_TOTAL_RENKO_BRICKS;
+          for (let i = 0; i < dropCount; i += 1) {
+            logicalTimeMap.delete(combined[i].logicalTimeSec);
+          }
+          combined = combined.slice(dropCount).map((b, idx) => ({ ...b, brickIndex: idx }));
+        }
+        return {
+          bricks: combined,
+          boxSize,
+          logicalTimeMap,
+          insufficientAtrHistory: false,
+          resolvedAnchor: lockedAnchor,
+        };
+      }
+    }
+
+    const anchorSeedPrice = source === 'CLOSE' ? validCandles[0].close : validCandles[0].open;
+    const gridAnchor = cleanRenkoPrice(Math.floor((anchorSeedPrice + EPSILON) / boxSize) * boxSize);
+    const initialAnchorPrice = gridAnchor > 0 ? gridAnchor : cleanRenkoPrice(anchorSeedPrice);
+    const bricks = generateAdaptiveRenkoSegment(
+      validCandles,
+      boxSize,
+      initialAnchorPrice,
+      Math.floor(validCandles[0].openTimeMs / 1000),
+      logicalTimeMap,
+      0,
+      source,
+      wicks,
+      variant,
+      trendStepMult,
+      revStepMult,
+      openOffsetPct,
+    );
+    return {
+      bricks,
+      boxSize,
+      logicalTimeMap,
+      insufficientAtrHistory: false,
+      resolvedAnchor: { anchorTimeMs: validCandles[0].openTimeMs, anchorPrice: initialAnchorPrice },
+    };
+  }
 
   if (
     lockedAnchor &&

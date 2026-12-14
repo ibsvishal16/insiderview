@@ -250,7 +250,17 @@ export class LiveEventBatcher {
     };
 
     if (this.pendingTrades.length >= this.maxTradesPerFlush) {
-      this.pendingTrades.shift();
+      // Preserve institutional block/whale prints over small retail prints when queue saturates
+      const dropIdx = this.pendingTrades.findIndex((item) => {
+        const p = Number(item.price);
+        const q = Number(item.quantity);
+        return !Number.isFinite(p) || !Number.isFinite(q) || p * q < 25_000;
+      });
+      if (dropIdx >= 0) {
+        this.pendingTrades.splice(dropIdx, 1);
+      } else {
+        this.pendingTrades.shift();
+      }
       this.totalCoalescedDrops += 1;
     }
     this.pendingTrades.push(record);
@@ -260,7 +270,22 @@ export class LiveEventBatcher {
   public pushLargeOrderAlert(event: LargeOrderEvent): void {
     if (this.stopped) return;
     if (this.pendingLargeOrders.length >= 50) {
-      this.pendingLargeOrders.shift();
+      // Evict smallest-notional whale alert first so mega-prints survive bursts
+      let smallestIdx = 0;
+      let smallestNotional = this.pendingLargeOrders[0]?.notionalValue ?? Number.POSITIVE_INFINITY;
+      for (let i = 1; i < this.pendingLargeOrders.length; i += 1) {
+        const val = this.pendingLargeOrders[i]?.notionalValue ?? Number.POSITIVE_INFINITY;
+        if (val < smallestNotional) {
+          smallestNotional = val;
+          smallestIdx = i;
+        }
+      }
+      const incomingVal = Number(event.notionalValue) || 0;
+      if (incomingVal <= smallestNotional) {
+        this.totalCoalescedDrops += 1;
+        return;
+      }
+      this.pendingLargeOrders.splice(smallestIdx, 1);
       this.totalCoalescedDrops += 1;
     }
     this.pendingLargeOrders.push(event);

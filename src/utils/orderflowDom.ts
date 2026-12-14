@@ -230,24 +230,39 @@ export function aggregateTapeSweeps(
   const blockMinQty = options?.blockMinQty && options.blockMinQty > 0 ? options.blockMinQty : 1.0;
   const blockMinNotional = options?.blockMinNotional && options.blockMinNotional > 0 ? options.blockMinNotional : 25_000;
   const whaleMinNotional = options?.whaleMinNotional && options.whaleMinNotional > 0 ? options.whaleMinNotional : 100_000;
+  // Prevent sub-dollar coins (e.g. DOGE) or 1-share equities from triggering block alerts on raw quantity alone
+  const minQtyNotionalSanity = Math.min(5_000, blockMinNotional * 0.25);
+  const safeWindowMs = Number.isFinite(windowMs) && windowMs >= 0 ? windowMs : 75;
+  const keyCounts = new Map<string, number>();
+
+  const makeStableKey = (prefix: string, idPart: string | number): string => {
+    const base = `${prefix}-${idPart}`;
+    const count = keyCounts.get(base) ?? 0;
+    keyCounts.set(base, count + 1);
+    return count === 0 ? base : `${base}#${count}`;
+  };
 
   if (!enabled) {
-    return trades.map((t, idx) => {
+    return trades.map((t) => {
       const price = Number.isFinite(Number(t.price)) ? Number(t.price) : 0;
       const rawQty = (t as unknown as { quantity?: number; qty?: number }).quantity ?? (t as unknown as { qty?: number }).qty;
       const quantity = Number.isFinite(Number(rawQty)) ? Number(rawQty) : 0;
       const notional = quantity * price;
+      const ts = Number.isFinite(Number(t.timestampMs)) ? Number(t.timestampMs) : 0;
       const isWhale = notional >= whaleMinNotional;
-      const isBlockOrder = isWhale || quantity >= blockMinQty || notional >= blockMinNotional;
+      const isBlockOrder =
+        isWhale ||
+        notional >= blockMinNotional ||
+        (quantity >= blockMinQty && notional >= minQtyNotionalSanity);
       return {
-        rowKey: `trade-${t.tradeId || t.timestampMs}-${idx}`,
+        rowKey: makeStableKey('trade', t.tradeId || `${ts}-${price}-${quantity}`),
         price,
         minPrice: price,
         maxPrice: price,
         priceLevelsSwept: 1,
         quantity,
         notional,
-        timestampMs: Number.isFinite(Number(t.timestampMs)) ? Number(t.timestampMs) : 0,
+        timestampMs: ts,
         aggressorSide: t.aggressorSide,
         fillCount: 1,
         isSweep: false,
@@ -270,8 +285,10 @@ export function aggregateTapeSweeps(
     let fillCount = 1;
     let minPrice = headPrice;
     let maxPrice = headPrice;
-    const distinctPrices = new Set<number>([headPrice]);
-    let minTs = Number.isFinite(Number(head.timestampMs)) ? Number(head.timestampMs) : 0;
+    let distinctPrices: Set<number> | null = null;
+    const headTs = Number.isFinite(Number(head.timestampMs)) ? Number(head.timestampMs) : 0;
+    let minTs = headTs;
+    let maxTs = headTs;
 
     if (side === 'BUY' || side === 'SELL') {
       let j = i + 1;
@@ -279,7 +296,10 @@ export function aggregateTapeSweeps(
         const next = trades[j];
         if (next.aggressorSide !== side) break;
         const nextTs = Number.isFinite(Number(next.timestampMs)) ? Number(next.timestampMs) : 0;
-        if (Math.abs(minTs - nextTs) > windowMs) break;
+        // Enforce total fixed span <= windowMs (prevents chaining drift across multi-second sequences!)
+        const nextMinTs = Math.min(minTs, nextTs);
+        const nextMaxTs = Math.max(maxTs, nextTs);
+        if (nextMaxTs - nextMinTs > safeWindowMs) break;
         const nextPrice = Number.isFinite(Number(next.price)) ? Number(next.price) : 0;
         if (groupByPrice && Math.abs(nextPrice - headPrice) > 1e-9) break;
         const nextRawQty = (next as unknown as { quantity?: number; qty?: number }).quantity ?? (next as unknown as { qty?: number }).qty;
@@ -289,8 +309,15 @@ export function aggregateTapeSweeps(
         fillCount += 1;
         if (nextPrice < minPrice) minPrice = nextPrice;
         if (nextPrice > maxPrice) maxPrice = nextPrice;
-        distinctPrices.add(nextPrice);
-        minTs = Math.min(minTs, nextTs);
+        if (Math.abs(nextPrice - headPrice) > 1e-9) {
+          if (!distinctPrices) {
+            distinctPrices = new Set<number>([headPrice, nextPrice]);
+          } else {
+            distinctPrices.add(nextPrice);
+          }
+        }
+        minTs = nextMinTs;
+        maxTs = nextMaxTs;
         j += 1;
       }
       i = j;
@@ -299,20 +326,23 @@ export function aggregateTapeSweeps(
     }
 
     const vwapPrice = totalQty > 0 ? totalNotional / totalQty : headPrice;
-    const priceLevelsSwept = distinctPrices.size;
+    const priceLevelsSwept = distinctPrices ? distinctPrices.size : 1;
     // Hidden Iceberg / Reload signature: >= 3 fills stacked at the exact same resting price level
     const isIceberg = fillCount >= 3 && priceLevelsSwept === 1;
     const isWhale = totalNotional >= whaleMinNotional;
-    const isBlockOrder = isWhale || totalQty >= blockMinQty || totalNotional >= blockMinNotional;
+    const isBlockOrder =
+      isWhale ||
+      totalNotional >= blockMinNotional ||
+      (totalQty >= blockMinQty && totalNotional >= minQtyNotionalSanity);
     rows.push({
-      rowKey: `sweep-${head.tradeId || head.timestampMs}-${i}`,
+      rowKey: makeStableKey('sweep', head.tradeId || `${headTs}-${headPrice}`),
       price: vwapPrice,
       minPrice,
       maxPrice,
       priceLevelsSwept,
       quantity: totalQty,
       notional: totalNotional,
-      timestampMs: head.timestampMs,
+      timestampMs: headTs,
       aggressorSide: side,
       fillCount,
       isSweep: fillCount >= 2,
@@ -337,10 +367,8 @@ export function computeTapeVelocity(
     return { tradesPerSec: 0, volumePerSec: 0, notionalPerSec: 0, recentCount: 0, buyVelocityRatio: 0.5 };
   }
   const latestTradeTs = trades[0]?.timestampMs ?? 0;
-  const refMs =
-    nowMs && latestTradeTs > 0 && nowMs - latestTradeTs <= windowMs * 2
-      ? nowMs
-      : latestTradeTs;
+  // When explicit `nowMs` is supplied, anchor strictly to `nowMs` so velocity decays smoothly to 0.0/s when idle!
+  const refMs = typeof nowMs === 'number' && Number.isFinite(nowMs) && nowMs > 0 ? nowMs : latestTradeTs;
   const cutoffMs = refMs - windowMs;
 
   let count = 0;
@@ -349,6 +377,7 @@ export function computeTapeVelocity(
   let buyVol = 0;
   let sellVol = 0;
   for (const t of trades) {
+    if (t.timestampMs > refMs + 1000) continue;
     if (t.timestampMs >= cutoffMs) {
       count += 1;
       const rawQty = (t as unknown as { quantity?: number; qty?: number }).quantity ?? (t as unknown as { qty?: number }).qty;

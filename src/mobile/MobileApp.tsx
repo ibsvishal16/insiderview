@@ -1,0 +1,6956 @@
+import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  BarChart3,
+  Bell,
+  Briefcase,
+  CheckCircle2,
+  ChevronsRight,
+  Cloud,
+  CloudOff,
+  Eye,
+  EyeOff,
+  Flame,
+  History,
+  Layers,
+  List,
+  Lock,
+  LogOut,
+  Maximize2,
+  Menu,
+  Minimize2,
+  Moon,
+  PanelRight,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  Sun,
+  Trash2,
+  TrendingUp,
+  Undo2,
+  Unlock,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { CandlestickChartController } from '../chart-engine/CandlestickChartController';
+import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../chart-engine/chart-settings';
+import type { ChartDrawingObject } from '../chart-engine/drawing-tools';
+import {
+  DEFAULT_CLOUD_SYNC_URL,
+  isSameInstrumentId,
+  normalizeInstrumentIdForSync,
+  sharedCloudSyncClient,
+  type CloudSyncLocalSnapshot,
+  type CloudSyncState,
+} from '../services/cloudSyncClient';
+import {
+  checkConditionTriggered,
+  evaluateIndicatorAlertCondition,
+} from '../utils/alertEngine';
+import {
+  alignMobileCandleBucketOpenMs,
+  formatMobileCandleCountdown,
+  getMobileCandleCloseTimeMs,
+  isMobileLiveTickPlausible,
+  isMobileMarketOpen,
+  sanitizeAndAlignMobileCandles,
+  timeframeToMobileMs,
+} from './mobileTimeframeAlign';
+import {
+  AVPToolIcon,
+  AVWAPToolIcon,
+  BrushToolIcon,
+  CrosshairToolIcon,
+  CursorToolIcon,
+  DateRangeToolIcon,
+  FibBarsToolIcon,
+  FRVPToolIcon,
+  HideDrawingsToolIcon,
+  HLineToolIcon,
+  HRayToolIcon,
+  LongPositionToolIcon,
+  PathToolIcon,
+  PriceRangeToolIcon,
+  RayToolIcon,
+  RectangleToolIcon,
+  ShortPositionToolIcon,
+  TextToolIcon,
+  TrendLineToolIcon,
+  VLineToolIcon,
+} from '../components/layout/DrawingToolIcons';
+import type {
+  AlertSourceKind,
+  CanonicalCandle,
+  ChartSettings,
+  ChartType,
+  CrosshairLegendData,
+  IndicatorConfig,
+  IndicatorMtfTimeframe,
+  IndicatorTypeId,
+  PriceAlertCondition,
+  PriceAlertItem,
+  PriceAlertTriggerMode,
+  Timeframe,
+  UserWatchlistCollection,
+} from '../types/market';
+import {
+  MOBILE_DEFAULT_SYMBOLS,
+  fetchMobileOhlcCandles,
+  fetchWatchlistLiveQuotes,
+  subscribeMobileLiveCandle,
+  type MobileSymbolEntry,
+  type WatchlistQuoteItem,
+} from './mobileMarketFeed';
+import { MobileDrawingOverlay, type MobileDrawingToolId } from './MobileDrawingOverlay';
+import {
+  MobileCandleSettingsModal,
+  MobileDrawingAlertModal,
+  MobileDrawingSettingsModal,
+} from './MobileSettingsModals';
+import {
+  DEFAULT_MOBILE_VP_CONFIG,
+  type MobileVolumeProfileConfig,
+} from './mobileVolumeProfileConfig';
+const LazyMobileVolumeProfileOverlay = lazy(() =>
+  import('./MobileVolumeProfileOverlay').then((m) => ({
+    default: m.MobileVolumeProfileOverlay,
+  })),
+);
+const LazyMobileOptionChainScreen = lazy(() =>
+  import('./MobileOptionChainScreen').then((m) => ({
+    default: m.MobileOptionChainScreen,
+  })),
+);
+import { MobileAuthGate, isMobileJwtExpired } from './MobileAuthGate';
+import {
+  MobileMenuScreen,
+  MobileScannerScreen,
+  MobileTradeAlertsScreen,
+  MobileWatchlistScreen,
+  type MobileClosedTrade,
+  type MobilePrimaryTab,
+  type MobileThemeMode,
+} from './MobileScreens';
+import {
+  getNativeRuntimeDiagnostics,
+  isNativeCapacitorApp,
+  openNativeExternalBrowser,
+  registerAndroidHardwareBack,
+  registerMobileAppStateChange,
+  registerNativePushTokenListener,
+  requestMobileNotificationPermission,
+  runMobileGoogleOAuthFlow,
+  setMobileLandscapeFullscreen,
+  showMobileAlertNotification,
+  syncMobileStatusBarTheme,
+  triggerMobileHaptic,
+} from './mobileNativeBridge';
+import {
+  checkForMobileAppUpdate,
+  triggerWebAppReloadForUpdate,
+  type MobileUpdateCheckResult,
+} from './mobileAppUpdater';
+import {
+  getMobileTelemetrySnapshot,
+  markMobileChartFirstRender,
+  registerPushDeviceTokenWithCloud,
+} from './mobileTelemetry';
+import {
+  loadCachedWebCandles,
+  mergeAndDedupeCandles,
+  saveCachedWebCandles,
+} from './webHistoryCache';
+
+type BottomSheetTab = 'none' | 'draw' | 'indicators' | 'alerts';
+type RightDockTab = 'watchlist' | 'alerts' | 'objects';
+type WebTheme = MobileThemeMode;
+
+interface WebPaperPosition {
+  id: string;
+  instrumentId: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  qty: number;
+  entryPrice: number;
+  openedAtMs: number;
+  pricePrecision?: number;
+}
+
+const MOBILE_TIMEFRAMES: readonly Timeframe[] = [
+  '1m',
+  '3m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '2h',
+  '4h',
+  '8h',
+  '12h',
+  '1D',
+  '1W',
+  '1M',
+  '12M',
+];
+
+const MOBILE_CATALOG_CACHE_KEY = 'insiderview_mobile_catalog_v4';
+const MOBILE_CATALOG_CACHE_TTL_MS = 30 * 60_000;
+
+const ChartTypeGlyph: React.FC<{ type: ChartType; size?: number; color?: string }> = ({
+  type,
+  size = 15,
+  color = 'currentColor',
+}) => {
+  if (type === 'hollow-candles') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <line x1="5.5" y1="2" x2="5.5" y2="5" stroke={color} strokeWidth="1.5" strokeLinecap="round" />
+        <rect x="3.5" y="5" width="4" height="7" rx="0.8" stroke={color} strokeWidth="1.5" />
+        <line x1="5.5" y1="12" x2="5.5" y2="16" stroke={color} strokeWidth="1.5" strokeLinecap="round" />
+        <line x1="12.5" y1="3" x2="12.5" y2="6.5" stroke={color} strokeWidth="1.5" strokeLinecap="round" />
+        <rect x="10.5" y="6.5" width="4" height="6" rx="0.8" stroke={color} strokeWidth="1.5" />
+        <line x1="12.5" y1="12.5" x2="12.5" y2="15.5" stroke={color} strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (type === 'bar') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <path d="M5.5 3v12M3 7h2.5M5.5 11H8M12.5 2v13M10 10h2.5M12.5 5H15" stroke={color} strokeWidth="1.6" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (type === 'heikin-ashi') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <line x1="4.5" y1="7" x2="4.5" y2="15" stroke={color} strokeWidth="1.4" strokeLinecap="round" />
+        <rect x="3" y="9" width="3" height="4.5" rx="0.7" fill={color} />
+        <line x1="9" y1="4.5" x2="9" y2="12.5" stroke={color} strokeWidth="1.4" strokeLinecap="round" />
+        <rect x="7.5" y="6" width="3" height="5" rx="0.7" fill={color} />
+        <line x1="13.5" y1="2.5" x2="13.5" y2="10" stroke={color} strokeWidth="1.4" strokeLinecap="round" />
+        <rect x="12" y="3.5" width="3" height="5" rx="0.7" fill={color} />
+      </svg>
+    );
+  }
+  if (type === 'renko') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <rect x="2.5" y="11" width="4" height="4" rx="0.6" stroke={color} strokeWidth="1.5" />
+        <rect x="7" y="7" width="4" height="4" rx="0.6" fill={color} />
+        <rect x="11.5" y="3" width="4" height="4" rx="0.6" stroke={color} strokeWidth="1.5" />
+      </svg>
+    );
+  }
+  if (type === 'line') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <path d="M2 13L6.5 8.5L10.5 11L16 4.5" stroke={color} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  if (type === 'area') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <path d="M2 13L6.5 8.5L10.5 11L16 4.5V15H2V13Z" fill={color} fillOpacity="0.25" />
+        <path d="M2 13L6.5 8.5L10.5 11L16 4.5" stroke={color} strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  // Default: Candlesticks
+  return (
+    <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <line x1="5.5" y1="2.5" x2="5.5" y2="15.5" stroke="#10B981" strokeWidth="1.5" strokeLinecap="round" />
+      <rect x="3.7" y="5.5" width="3.6" height="6.8" rx="0.7" fill="#10B981" />
+      <line x1="12.5" y1="3" x2="12.5" y2="15" stroke="#F43F5E" strokeWidth="1.5" strokeLinecap="round" />
+      <rect x="10.7" y="6.5" width="3.6" height="5.5" rx="0.7" fill="#F43F5E" />
+    </svg>
+  );
+};
+
+const DEFAULT_MOBILE_FAVORITES: readonly string[] = [
+  'BINANCE_SPOT:BTCUSDT',
+  'BINANCE_SPOT:ETHUSDT',
+  'BINANCE_SPOT:SOLUSDT',
+  'EXNESS:FOREX:XAUUSD',
+  'EXNESS:FOREX:EURUSD',
+];
+
+const MOBILE_CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string }> = [
+  { id: 'candlestick', label: 'Candles' },
+  { id: 'hollow-candles', label: 'Hollow Candles' },
+  { id: 'bar', label: 'OHLC Bars' },
+  { id: 'heikin-ashi', label: 'Heikin-Ashi' },
+  { id: 'renko', label: 'Renko' },
+  { id: 'line', label: 'Line' },
+  { id: 'area', label: 'Area' },
+];
+
+const MOBILE_INDICATOR_TEMPLATES: ReadonlyArray<{
+  typeId: IndicatorTypeId;
+  name: string;
+  category: 'Trend' | 'Momentum' | 'Volatility' | 'Volume';
+  defaultParams: Record<string, number>;
+  color: string;
+}> = [
+  // Trend
+  { typeId: 'ema', name: 'EMA (Exponential MA)', category: 'Trend', defaultParams: { period: 20 }, color: '#38BDF8' },
+  { typeId: 'sma', name: 'SMA (Simple MA)', category: 'Trend', defaultParams: { period: 50 }, color: '#F59E0B' },
+  { typeId: 'wma', name: 'WMA (Weighted MA)', category: 'Trend', defaultParams: { period: 20 }, color: '#34D399' },
+  { typeId: 'hma', name: 'HMA (Hull MA)', category: 'Trend', defaultParams: { period: 20 }, color: '#818CF8' },
+  { typeId: 'supertrend', name: 'Supertrend', category: 'Trend', defaultParams: { period: 10, multiplier: 3 }, color: '#10B981' },
+  { typeId: 'ichimoku', name: 'Ichimoku Cloud', category: 'Trend', defaultParams: { conversionPeriod: 9, basePeriod: 26, spanBPeriod: 52, displacement: 26 }, color: '#14B8A6' },
+  { typeId: 'adx', name: 'ADX (Directional Index)', category: 'Trend', defaultParams: { period: 14 }, color: '#EAB308' },
+  { typeId: 'pivot', name: 'Floor Pivot Points', category: 'Trend', defaultParams: {}, color: '#F97316' },
+  // Momentum
+  { typeId: 'rsi', name: 'RSI (Relative Strength)', category: 'Momentum', defaultParams: { period: 14 }, color: '#A855F7' },
+  { typeId: 'macd', name: 'MACD (12, 26, 9)', category: 'Momentum', defaultParams: { fastPeriod: 12, slowPeriod: 26, signalPeriod: 9 }, color: '#22C55E' },
+  { typeId: 'stoch', name: 'Stochastic Oscillator', category: 'Momentum', defaultParams: { kPeriod: 14, dPeriod: 3, smooth: 3 }, color: '#EC4899' },
+  // Volatility
+  { typeId: 'bb', name: 'Bollinger Bands (20, 2)', category: 'Volatility', defaultParams: { period: 20, stdDev: 2 }, color: '#60A5FA' },
+  { typeId: 'atr', name: 'ATR (Average True Range)', category: 'Volatility', defaultParams: { period: 14 }, color: '#FB923C' },
+  // Volume (100% OHLC-native working indicators — Desktop-only tick-footprint tools excluded)
+  { typeId: 'vwap', name: 'Session VWAP', category: 'Volume', defaultParams: {}, color: '#F472B6' },
+  { typeId: 'volume', name: 'Volume Histogram', category: 'Volume', defaultParams: { maPeriod: 20 }, color: '#38BDF8' },
+  { typeId: 'obv', name: 'OBV (On-Balance Volume)', category: 'Volume', defaultParams: {}, color: '#06B6D4' },
+];
+
+const MOBILE_VP_INDICATORS: ReadonlyArray<{
+  id: string;
+  name: string;
+  subtitle: string;
+  color: string;
+  toggleKey?: keyof MobileVolumeProfileConfig;
+  drawingTool?: MobileDrawingToolId;
+}> = [
+  { id: 'vrvp', name: 'Visible Range Volume Profile (VRVP)', subtitle: 'Synced to visible bars · POC + VAH/VAL', color: '#F59E0B', toggleKey: 'vrvp' },
+  { id: 'svp', name: 'Session Volume Profile (SVP)', subtitle: 'Per-day trading session profile · POC + VA', color: '#38BDF8', toggleKey: 'svp' },
+  { id: 'pvp', name: 'Periodic Volume Profile (PVP)', subtitle: 'Weekly multi-session volume profile', color: '#818CF8', toggleKey: 'pvp' },
+  { id: 'vdp', name: 'Visible Range Delta Profile (VDP)', subtitle: 'Net Buy/Sell Delta histogram · Δ-POC', color: '#10B981', toggleKey: 'vdp' },
+  { id: 'dev_poc', name: 'Developing POC / VAH / VAL', subtitle: 'Dynamic session developing value levels', color: '#FBBF24', toggleKey: 'developingLevels' },
+  { id: 'tpo', name: 'Market Profile (TPO Profile)', subtitle: 'Session TPO distribution · POC + 70% VA', color: '#14B8A6', toggleKey: 'tpo' },
+  { id: 'frvp', name: 'Fixed Range Volume Profile (FRVP)', subtitle: 'Tap 2 points on chart to draw range profile', color: '#60A5FA', drawingTool: 'frvp' },
+  { id: 'avp', name: 'Anchored Volume Profile (AVP)', subtitle: 'Tap any bar to anchor profile forward', color: '#34D399', drawingTool: 'avp' },
+  { id: 'frdp', name: 'Fixed Range Delta Profile (FRDP)', subtitle: 'Tap 2 points for net Delta range profile', color: '#A855F7', drawingTool: 'frdp' },
+  { id: 'adp', name: 'Anchored Delta Profile (ADP)', subtitle: 'Tap any bar for anchored Delta profile', color: '#EC4899', drawingTool: 'adp' },
+];
+
+const MOBILE_UNSUPPORTED_INDICATOR_IDS = new Set<string>([
+  'bar_statistics',
+  'pace_of_tape',
+  'bar_delta',
+  'cvd',
+]);
+
+const DRAWING_RAIL_ITEMS: ReadonlyArray<{
+  id: MobileDrawingToolId;
+  label: string;
+  icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
+}> = [
+  { id: 'crosshair', label: 'Crosshair', icon: CrosshairToolIcon },
+  { id: 'cursor', label: 'Pointer / Cursor', icon: CursorToolIcon },
+  { id: 'trendline', label: 'Trend Line', icon: TrendLineToolIcon },
+  { id: 'ray', label: 'Ray', icon: RayToolIcon },
+  { id: 'hray', label: 'Horizontal Ray', icon: HRayToolIcon },
+  { id: 'hline', label: 'Horizontal Line', icon: HLineToolIcon },
+  { id: 'vline', label: 'Vertical Line', icon: VLineToolIcon },
+  { id: 'fibRetracement', label: 'Fib Retracement', icon: FibBarsToolIcon },
+  { id: 'rectangle', label: 'Rectangle / Zone', icon: RectangleToolIcon },
+  { id: 'path', label: 'Multi-Point Path', icon: PathToolIcon },
+  { id: 'longPosition', label: 'Long Position (R:R)', icon: LongPositionToolIcon },
+  { id: 'shortPosition', label: 'Short Position (R:R)', icon: ShortPositionToolIcon },
+  { id: 'measure', label: 'Price Range Ruler', icon: PriceRangeToolIcon },
+  { id: 'dateRange', label: 'Date Range', icon: DateRangeToolIcon },
+  { id: 'brush', label: 'Freehand Brush', icon: BrushToolIcon },
+  { id: 'text', label: 'Text Note', icon: TextToolIcon },
+  { id: 'frvp', label: 'Fixed Range Volume Profile', icon: FRVPToolIcon },
+  { id: 'avp', label: 'Anchored Volume Profile', icon: AVPToolIcon },
+  { id: 'avwap', label: 'Anchored VWAP', icon: AVWAPToolIcon },
+  { id: 'frdp', label: 'Fixed Range Delta Profile', icon: FRVPToolIcon },
+  { id: 'adp', label: 'Anchored Delta Profile', icon: AVPToolIcon },
+];
+
+const LOCAL_MOBILE_STATE_KEY = 'insiderview_mobile_workspace_v1';
+const DESKTOP_BREAKPOINT_PX = 960;
+const INITIAL_CANDLE_LIMIT = 500;
+const BACKFILL_CHUNK_LIMIT = 500;
+const MAX_LOADED_CANDLES = 8_000;
+
+interface LocalMobileWorkspace {
+  instrumentId: string;
+  timeframe: Timeframe;
+  chartType: ChartType;
+  theme: WebTheme;
+  drawings: ChartDrawingObject[];
+  indicators: IndicatorConfig[];
+  alerts: PriceAlertItem[];
+  paperEquity: number;
+  paperPositions: WebPaperPosition[];
+  closedTrades: MobileClosedTrade[];
+  favorites: string[];
+  favoritesUpdatedAtMs: number;
+  showMobileVolumeProfile: boolean;
+  vpConfig: MobileVolumeProfileConfig;
+  showMobileQuickTrade: boolean;
+  hapticsEnabled: boolean;
+  chartSettings: ChartSettings;
+}
+
+function normalizeAlertSourceKind(rawKind: unknown): AlertSourceKind {
+  switch (rawKind) {
+    case 'rsi':
+    case 'indicator_rsi':
+      return 'indicator_rsi';
+    case 'ema':
+    case 'indicator_ema':
+      return 'indicator_ema';
+    case 'supertrend':
+    case 'indicator_supertrend':
+      return 'indicator_supertrend';
+    case 'indicator_vwap':
+      return 'indicator_vwap';
+    case 'indicator_macd':
+      return 'indicator_macd';
+    case 'drawing_trendline':
+      return 'drawing_trendline';
+    default:
+      return 'price';
+  }
+}
+
+function loadLocalMobileWorkspace(): LocalMobileWorkspace {
+  const fallback: LocalMobileWorkspace = {
+    instrumentId: MOBILE_DEFAULT_SYMBOLS[0].id,
+    timeframe: '15m',
+    chartType: 'candlestick',
+    theme: 'dark',
+    drawings: [],
+    indicators: [
+      {
+        id: 'ind_ema_20',
+        typeId: 'ema',
+        name: 'EMA 20',
+        enabled: true,
+        updatedAtMs: 1,
+        params: { period: 20 },
+        color: '#38BDF8',
+      },
+    ],
+    alerts: [],
+    paperEquity: 100_000,
+    paperPositions: [],
+    closedTrades: [],
+    favorites: [...DEFAULT_MOBILE_FAVORITES],
+    favoritesUpdatedAtMs: 0,
+    showMobileVolumeProfile: false,
+    vpConfig: { ...DEFAULT_MOBILE_VP_CONFIG },
+    showMobileQuickTrade: true,
+    hapticsEnabled: true,
+    chartSettings: { ...DEFAULT_CHART_SETTINGS },
+  };
+  try {
+    const raw = localStorage.getItem(LOCAL_MOBILE_STATE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<LocalMobileWorkspace>;
+    const savedVp = parsed.vpConfig;
+    const vpConfig: MobileVolumeProfileConfig = {
+      vrvp: savedVp ? Boolean(savedVp.vrvp) : Boolean(parsed.showMobileVolumeProfile),
+      svp: Boolean(savedVp?.svp),
+      pvp: Boolean(savedVp?.pvp),
+      vdp: Boolean(savedVp?.vdp),
+      developingLevels: Boolean(savedVp?.developingLevels),
+      tpo: Boolean(savedVp?.tpo),
+    };
+    const cleanedIndicators = Array.isArray(parsed.indicators)
+      ? parsed.indicators.filter((i) => !MOBILE_UNSUPPORTED_INDICATOR_IDS.has(String(i.typeId)))
+      : fallback.indicators;
+    const normalizedAlerts = Array.isArray(parsed.alerts)
+      ? parsed.alerts.map((al) => ({
+          ...al,
+          sourceKind: normalizeAlertSourceKind(al.sourceKind),
+        }))
+      : [];
+    return {
+      instrumentId: parsed.instrumentId || fallback.instrumentId,
+      timeframe: parsed.timeframe || fallback.timeframe,
+      chartType: parsed.chartType || fallback.chartType,
+      theme: parsed.theme === 'light' || parsed.theme === 'midnight' ? parsed.theme : 'dark',
+      drawings: Array.isArray(parsed.drawings) ? parsed.drawings : [],
+      indicators: cleanedIndicators,
+      alerts: normalizedAlerts,
+      paperEquity: typeof parsed.paperEquity === 'number' && Number.isFinite(parsed.paperEquity) ? parsed.paperEquity : 100_000,
+      paperPositions: Array.isArray(parsed.paperPositions) ? parsed.paperPositions : [],
+      closedTrades: Array.isArray(parsed.closedTrades) ? parsed.closedTrades : [],
+      favorites: Array.isArray(parsed.favorites) ? parsed.favorites : fallback.favorites,
+      favoritesUpdatedAtMs:
+        typeof parsed.favoritesUpdatedAtMs === 'number' && Number.isFinite(parsed.favoritesUpdatedAtMs)
+          ? parsed.favoritesUpdatedAtMs
+          : 0,
+      showMobileVolumeProfile: vpConfig.vrvp,
+      vpConfig,
+      showMobileQuickTrade: parsed.showMobileQuickTrade !== false,
+      hapticsEnabled: parsed.hapticsEnabled !== false,
+      chartSettings: sanitizeChartSettings(parsed.chartSettings, DEFAULT_CHART_SETTINGS),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function formatHistoryDate(ms: number): string {
+  try {
+    return new Date(ms).toLocaleDateString('en-US', {
+      day: '2-digit',
+      month: 'short',
+      year: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+function formatIstClock(now: Date): string {
+  try {
+    return now.toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return now.toTimeString().slice(0, 8);
+  }
+}
+
+const DesktopIstClock: React.FC<{ color: string }> = memo(({ color }) => {
+  const [istTimeStr, setIstTimeStr] = useState<string>(() => formatIstClock(new Date()));
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (!document.hidden) setIstTimeStr(formatIstClock(new Date()));
+    }, 1_000);
+    return () => window.clearInterval(id);
+  }, []);
+  return (
+    <span style={{ fontVariantNumeric: 'tabular-nums', color, fontWeight: 600 }}>
+      {istTimeStr} IST (UTC+5:30)
+    </span>
+  );
+});
+
+const MobileCandleCountdownBadge: React.FC<{
+  controller: CandlestickChartController | null;
+  timeframe: Timeframe;
+  symbol: MobileSymbolEntry;
+  latestBar: CanonicalCandle | null;
+  liveQuotePrice: number | null;
+  chartType: ChartType;
+  isOnline: boolean;
+  chartHostRef: React.RefObject<HTMLDivElement | null>;
+  green: string;
+  red: string;
+}> = memo(({ controller, timeframe, symbol, latestBar, liveQuotePrice, chartType, isOnline, chartHostRef, green, red }) => {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [, setRangeTick] = useState(0);
+
+  useEffect(() => {
+    if (!isOnline) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now());
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [isOnline]);
+
+  useEffect(() => {
+    if (!controller) return;
+    return controller.subscribeVisibleRangeChange(() => {
+      setRangeTick((t) => (t + 1) % 1_000_000);
+    });
+  }, [controller]);
+
+  if (!isOnline || !latestBar || chartType === 'renko') return null;
+  const countdownText = formatMobileCandleCountdown(timeframe, latestBar.openTimeMs, symbol, nowMs, {
+    includeSeconds: false,
+  });
+  if (!countdownText) return null;
+  const bounds = controller?.getPlotAreaBounds() ?? { left: 0, top: 0, width: 300, height: 320 };
+  const liveClosePx = liveQuotePrice ?? latestBar.close;
+  const priceY = controller ? controller.priceToCoordinate(liveClosePx) : null;
+  const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 62;
+  const hostH = chartHostRef.current?.clientHeight || bounds.height || 320;
+  const plotH = bounds.height || hostH;
+  if (priceY === null || !Number.isFinite(priceY) || priceY < -4 || priceY > plotH - 6) {
+    return null;
+  }
+  const rightAxisX = bounds.left + bounds.width;
+  const rightAxisW = Math.max(42, hostW - rightAxisX);
+  const topPx = Math.min(
+    Math.max(4, bounds.top + plotH - 18),
+    Math.max(4, Math.round(bounds.top + priceY + 10)),
+  );
+  const badgeBg = latestBar.close >= latestBar.open ? green : red;
+  return (
+    <div
+      data-testid="mobile-candle-countdown"
+      title={`Candle closes in ${countdownText} (${timeframe})`}
+      style={{
+        position: 'absolute',
+        top: `${topPx}px`,
+        left: `${rightAxisX + 1}px`,
+        width: `${Math.max(40, rightAxisW - 2)}px`,
+        boxSizing: 'border-box',
+        zIndex: 14,
+        pointerEvents: 'none',
+        backgroundColor: badgeBg,
+        color: '#FFFFFF',
+        fontSize: 9.5,
+        fontWeight: 700,
+        lineHeight: '16px',
+        padding: '0 2px',
+        borderRadius: '0 0 4px 4px',
+        borderTop: '1px solid rgba(255,255,255,0.28)',
+        textAlign: 'center',
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+        textOverflow: 'clip',
+        fontVariantNumeric: 'tabular-nums',
+        letterSpacing: '0.01em',
+        boxShadow: '0 2px 5px rgba(0,0,0,0.28)',
+      }}
+    >
+      {countdownText}
+    </div>
+  );
+});
+
+const MobileScrollToLatestButton: React.FC<{
+  controller: CandlestickChartController | null;
+  candlesCount: number;
+  instrumentId: string;
+  timeframe: Timeframe;
+  chartHostRef: React.RefObject<HTMLDivElement | null>;
+  hapticsEnabled: boolean;
+  surface: string;
+  borderStrong: string;
+  textStrong: string;
+}> = memo(
+  ({
+    controller,
+    candlesCount,
+    instrumentId,
+    timeframe,
+    chartHostRef,
+    hapticsEnabled,
+    surface,
+    borderStrong,
+    textStrong,
+  }) => {
+    const [showJump, setShowJump] = useState(false);
+    const candlesCountRef = useRef(candlesCount);
+    candlesCountRef.current = candlesCount;
+
+    useEffect(() => {
+      setShowJump(false);
+    }, [instrumentId, timeframe]);
+
+    useEffect(() => {
+      if (!controller) return;
+      const checkRange = (range?: { from: number; to: number } | null) => {
+        const total = candlesCountRef.current;
+        if (!range || total < 16) {
+          setShowJump(false);
+          return;
+        }
+        const lastIdx = total - 1;
+        setShowJump((prev) => {
+          // Show arrow once user has scrolled >12 bars back into history; hide when back within 5 bars of live price
+          if (range.to < lastIdx - 12) return true;
+          if (range.to >= lastIdx - 5) return false;
+          return prev;
+        });
+      };
+      return controller.subscribeVisibleRangeChange(checkRange);
+    }, [controller]);
+
+    if (!showJump || !controller || candlesCount <= 0) return null;
+
+    const bounds = controller.getPlotAreaBounds();
+    const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 62;
+    const rightAxisW = Math.max(52, hostW - (bounds.left + bounds.width));
+
+    const handleJumpToCurrent = () => {
+      const total = candlesCountRef.current;
+      if (!controller || total <= 0) return;
+      triggerMobileHaptic('light', hapticsEnabled);
+      const diag = controller.getTimeScaleDiagnostics();
+      const visibleSpan =
+        diag && diag.from !== null && diag.to !== null && diag.to > diag.from
+          ? Math.max(20, Math.min(200, diag.to - diag.from))
+          : 60;
+      const rightOffset = Math.max(4, diag?.rightOffset ?? 8);
+      const to = total - 1 + rightOffset;
+      const from = to - visibleSpan;
+      controller.setVisibleLogicalRange({ from, to });
+      controller.resetPriceScale(0);
+      setShowJump(false);
+    };
+
+    return (
+      <button
+        type="button"
+        data-testid="mobile-jump-to-latest-btn"
+        aria-label="Jump to Current Price"
+        title="Jump to Current Price"
+        onPointerDown={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
+        onClick={handleJumpToCurrent}
+        style={{
+          position: 'absolute',
+          bottom: 34,
+          right: rightAxisW + 10,
+          zIndex: 20,
+          width: 36,
+          height: 36,
+          borderRadius: 999,
+          backgroundColor: surface,
+          border: `1px solid ${borderStrong}`,
+          color: textStrong,
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          cursor: 'pointer',
+          boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
+          backdropFilter: 'blur(6px)',
+        }}
+      >
+        <ChevronsRight size={17} />
+      </button>
+    );
+  },
+);
+
+export const MobileApp: React.FC = () => {
+  const initial = useMemo(() => loadLocalMobileWorkspace(), []);
+  const [selectedInstrumentId, setSelectedInstrumentId] = useState(initial.instrumentId);
+  const [timeframe, setTimeframe] = useState<Timeframe>(initial.timeframe);
+  const [chartType, setChartType] = useState<ChartType>(initial.chartType);
+  const [appTheme, setAppTheme] = useState<WebTheme>(initial.theme);
+  const [drawings, setDrawings] = useState<ChartDrawingObject[]>(initial.drawings);
+  const [drawingsHidden, setDrawingsHidden] = useState(false);
+  const [indicators, setIndicators] = useState<IndicatorConfig[]>(initial.indicators);
+  const [alerts, setAlerts] = useState<PriceAlertItem[]>(initial.alerts);
+
+  // Responsive viewport mode (Desktop Pro Terminal >= 960px, Mobile Touch UI < 960px)
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280,
+  );
+  const isDesktopWeb = viewportWidth >= DESKTOP_BREAKPOINT_PX;
+  const isDesktopWebRef = useRef(isDesktopWeb);
+  isDesktopWebRef.current = isDesktopWeb;
+  const [rightDockOpen, setRightDockOpen] = useState(true);
+  const [rightDockTab, setRightDockTab] = useState<RightDockTab>('watchlist');
+  const [watchlistCategory, setWatchlistCategory] = useState<'ALL' | 'CRYPTO' | 'FOREX' | 'METALS'>('ALL');
+  const [watchlistQuery, setWatchlistQuery] = useState('');
+  const [watchlistQuotes, setWatchlistQuotes] = useState<Record<string, WatchlistQuoteItem>>({});
+  const [liveActiveQuote, setLiveActiveQuote] = useState<WatchlistQuoteItem | null>(null);
+  const [indicatorsModalOpen, setIndicatorsModalOpen] = useState(false);
+  const [indicatorSearch, setIndicatorSearch] = useState('');
+  const [cloudModalOpen, setCloudModalOpen] = useState(false);
+
+  // Simulated Paper Trading Drawer (Desktop Bottom Bar) & Mobile Pro Tabs
+  const [paperDrawerOpen, setPaperDrawerOpen] = useState(false);
+  const [paperEquity, setPaperEquity] = useState<number>(initial.paperEquity);
+  const [paperPositions, setPaperPositions] = useState<WebPaperPosition[]>(initial.paperPositions);
+  const [closedTrades, setClosedTrades] = useState<MobileClosedTrade[]>(initial.closedTrades);
+  const [paperQtyInput, setPaperQtyInput] = useState('0.1');
+  const [mobilePrimaryTab, setMobilePrimaryTab] = useState<MobilePrimaryTab>('chart');
+  const mobilePrimaryTabRef = useRef<MobilePrimaryTab>(mobilePrimaryTab);
+  mobilePrimaryTabRef.current = mobilePrimaryTab;
+  const [mobileFullscreen, setMobileFullscreen] = useState(false);
+  const mobileFullscreenRef = useRef(mobileFullscreen);
+  mobileFullscreenRef.current = mobileFullscreen;
+  const [favorites, setFavorites] = useState<string[]>(initial.favorites);
+  const [vpConfig, setVpConfig] = useState<MobileVolumeProfileConfig>(initial.vpConfig);
+  const showMobileVolumeProfile = vpConfig.vrvp;
+  const setShowMobileVolumeProfile = useCallback(
+    (updater: boolean | ((prev: boolean) => boolean)) => {
+      setVpConfig((prev) => ({
+        ...prev,
+        vrvp: typeof updater === 'function' ? updater(prev.vrvp) : updater,
+      }));
+    },
+    [],
+  );
+  const [showMobileQuickTrade, setShowMobileQuickTrade] = useState(initial.showMobileQuickTrade);
+  const [hapticsEnabled, setHapticsEnabled] = useState(initial.hapticsEnabled);
+
+  // Candles + Infinite Left-Scroll History Backfill state
+  const [candles, setCandles] = useState<CanonicalCandle[]>([]);
+  const [loadingCandles, setLoadingCandles] = useState(false);
+  const [backfillingHistory, setBackfillingHistory] = useState(false);
+  const [hasMoreHistory, setHasMoreHistory] = useState(true);
+  const [feedError, setFeedError] = useState<string | null>(null);
+  const [feedSource, setFeedSource] = useState<string>('');
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
+  );
+  const isOnlineRef = useRef<boolean>(isOnline);
+  isOnlineRef.current = isOnline;
+  const [marketClockTick, setMarketClockTick] = useState(0);
+  const [onlineReconnectTick, setOnlineReconnectTick] = useState(0);
+  const streamFailStreakRef = useRef(0);
+  const [legend, setLegend] = useState<CrosshairLegendData | null>(null);
+
+  const [activeSheet, setActiveSheet] = useState<BottomSheetTab>('none');
+  const [symbolPickerOpen, setSymbolPickerOpen] = useState(false);
+  const [symbolQuery, setSymbolQuery] = useState('');
+  const [symbolExchangeFilter, setSymbolExchangeFilter] = useState<'ALL' | 'BINANCE' | 'COINDCX' | 'FOREX' | 'FYERS'>('ALL');
+  const [symbolPickerLimit, setSymbolPickerLimit] = useState(150);
+  const [timeframeDropdownOpen, setTimeframeDropdownOpen] = useState(false);
+  const [chartTypeDropdownOpen, setChartTypeDropdownOpen] = useState(false);
+  const [indicatorsDropdownOpen, setIndicatorsDropdownOpen] = useState(false);
+  const [indicatorCatFilter, setIndicatorCatFilter] = useState<
+    'ALL' | 'ACTIVE' | 'VolumeProfile' | 'Trend' | 'Momentum' | 'Volatility' | 'Volume'
+  >('ALL');
+  const [catalogRefreshing, setCatalogRefreshing] = useState(false);
+  const [mobileCatalog, setMobileCatalog] = useState<readonly MobileSymbolEntry[]>(() => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(MOBILE_CATALOG_CACHE_KEY) : null;
+      if (raw) {
+        const parsed = JSON.parse(raw) as { savedAtMs?: number; items?: MobileSymbolEntry[] };
+        if (
+          parsed &&
+          typeof parsed.savedAtMs === 'number' &&
+          Date.now() - parsed.savedAtMs < MOBILE_CATALOG_CACHE_TTL_MS &&
+          Array.isArray(parsed.items) &&
+          parsed.items.length > MOBILE_DEFAULT_SYMBOLS.length
+        ) {
+          return parsed.items;
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return MOBILE_DEFAULT_SYMBOLS;
+  });
+  const [activeTool, setActiveTool] = useState<MobileDrawingToolId>('cursor');
+  const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
+  const [drawingSettingsOpen, setDrawingSettingsOpen] = useState(false);
+  const [drawingAlertModalOpen, setDrawingAlertModalOpen] = useState(false);
+  const [candleSettingsOpen, setCandleSettingsOpen] = useState(false);
+  const [chartSettings, setChartSettings] = useState<ChartSettings>(initial.chartSettings);
+  const [triggeredToast, setTriggeredToast] = useState<string | null>(null);
+
+  // Alert creation form
+  const [alertSourceKind, setAlertSourceKind] = useState<AlertSourceKind>('price');
+  const [alertCondition, setAlertCondition] = useState<PriceAlertCondition>('crossing_up');
+  const [alertTargetPrice, setAlertTargetPrice] = useState('');
+  const [alertPeriod, setAlertPeriod] = useState('14');
+  const [alertThreshold, setAlertThreshold] = useState('70');
+
+  // Cloud Sync state
+  const [cloudState, setCloudState] = useState<CloudSyncState>(() => sharedCloudSyncClient.getState());
+  const [workerUrlInput, setWorkerUrlInput] = useState(cloudState.serverUrl);
+  const [authMode, setAuthMode] = useState<'login' | 'register' | 'otp' | 'reset'>('login');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpSent, setOtpSent] = useState(false);
+  const [googlePending, setGooglePending] = useState(false);
+  const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
+  const [mobileAppUpdate, setMobileAppUpdate] = useState<MobileUpdateCheckResult | null>(null);
+  const [isCheckingMobileUpdate, setIsCheckingMobileUpdate] = useState(false);
+  const nativeVersionRef = useRef<string | undefined>(undefined);
+
+  // Track live network connectivity cleanly across Android WebView, Mobile Web & Desktop Web
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOffline = () => {
+      setIsOnline(false);
+      setFeedError(null);
+    };
+    const handleOnline = () => {
+      streamFailStreakRef.current = 0;
+      setIsOnline(true);
+      setFeedError(null);
+      setOnlineReconnectTick((t) => t + 1);
+    };
+    const handleVisCheck = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setIsOnline(false);
+      } else if (typeof navigator !== 'undefined' && navigator.onLine === true) {
+        setIsOnline((prev) => {
+          if (!prev) setOnlineReconnectTick((t) => t + 1);
+          return true;
+        });
+      }
+    };
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisCheck);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisCheck);
+    };
+  }, []);
+
+  // Hydrate notification status & run silent background release check on native APK
+  useEffect(() => {
+    let active = true;
+    let updateTimer: ReturnType<typeof setTimeout> | null = null;
+    void getNativeRuntimeDiagnostics()
+      .then((diag) => {
+        if (!active) return;
+        setNotificationsEnabled(diag.notificationsEnabled);
+        nativeVersionRef.current = diag.versionName;
+        if (diag.isNative) {
+          updateTimer = setTimeout(() => {
+            void checkForMobileAppUpdate({
+              currentVersion: diag.versionName,
+              serverUrl: cloudState.serverUrl,
+            })
+              .then((res) => {
+                if (active) setMobileAppUpdate(res);
+              })
+              .catch(() => {});
+          }, 3_500);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (updateTimer) clearTimeout(updateTimer);
+    };
+  }, [cloudState.serverUrl]);
+
+  useEffect(() => {
+    if (!cloudState.token || !cloudState.user) return;
+    const token = cloudState.token;
+    const serverUrl = cloudState.serverUrl;
+    const deviceId = cloudState.deviceId;
+    return registerNativePushTokenListener((pushToken, platform) => {
+      void registerPushDeviceTokenWithCloud({
+        serverUrl,
+        authToken: token,
+        deviceId,
+        pushToken,
+        platform,
+      });
+    });
+  }, [cloudState.token, cloudState.user, cloudState.serverUrl, cloudState.deviceId]);
+
+  const chartHostRef = useRef<HTMLDivElement | null>(null);
+  const controllerRef = useRef<CandlestickChartController | null>(null);
+  const [chartController, setChartController] = useState<CandlestickChartController | null>(null);
+  const chartTouchTapRef = useRef<{
+    startX: number;
+    startY: number;
+    moved: boolean;
+    lastTapMs: number;
+    lastTapX: number;
+    lastTapY: number;
+    lastOpenedMs: number;
+    dismissedDrawingAtMs: number;
+  }>({
+    startX: 0,
+    startY: 0,
+    moved: false,
+    lastTapMs: 0,
+    lastTapX: 0,
+    lastTapY: 0,
+    lastOpenedMs: 0,
+    dismissedDrawingAtMs: 0,
+  });
+  const livePriceSpanRef = useRef<HTMLSpanElement | null>(null);
+  const liveTickDotRef = useRef<HTMLSpanElement | null>(null);
+  const candlesRef = useRef<CanonicalCandle[]>([]);
+  candlesRef.current = candles;
+  const drawingsRef = useRef<ChartDrawingObject[]>(drawings);
+  drawingsRef.current = drawings;
+  const indicatorsRef = useRef<IndicatorConfig[]>(indicators);
+  indicatorsRef.current = indicators;
+  const alertsRef = useRef<PriceAlertItem[]>(alerts);
+  alertsRef.current = alerts;
+  const favoritesRef = useRef<string[]>(favorites);
+  favoritesRef.current = favorites;
+  const favoritesUpdatedAtRef = useRef<number>(initial.favoritesUpdatedAtMs);
+  const remoteWatchlistsRef = useRef<UserWatchlistCollection[]>([]);
+  const mobileCatalogRef = useRef<readonly MobileSymbolEntry[]>(mobileCatalog);
+  mobileCatalogRef.current = mobileCatalog;
+  const selectedInstrumentIdRef = useRef<string>(selectedInstrumentId);
+  selectedInstrumentIdRef.current = selectedInstrumentId;
+  const timeframeRef = useRef<Timeframe>(timeframe);
+  timeframeRef.current = timeframe;
+  const chartTypeRef = useRef<ChartType>(chartType);
+  chartTypeRef.current = chartType;
+  const prevCloseRef = useRef<number | null>(null);
+  const prevQuotePricesRef = useRef<Record<string, number>>({});
+  const lastTriggeredAlertBarRef = useRef<Map<string, number>>(new Map());
+  const toastTimerRef = useRef<number | null>(null);
+  const oauthAbortRef = useRef(false);
+  const quotesInFlightRef = useRef(false);
+  const lastQuotesFetchMsRef = useRef(0);
+  const backfillInFlightRef = useRef(false);
+  const hasMoreHistoryRef = useRef(true);
+  const activeSeriesKeyRef = useRef('');
+  const isChartHydratedRef = useRef(false);
+  const lastPrefChangeMsRef = useRef(1);
+  const lastPrefSigRef = useRef('');
+  const isApplyingRemoteCloudRef = useRef(false);
+  const remoteApplySeqRef = useRef(0);
+  const hasLocalDirtyRef = useRef(false);
+  const pendingResyncRef = useRef(false);
+  const lastAutoSyncAttemptMsRef = useRef(0);
+  const hasMountedSyncWatchRef = useRef(false);
+  const backHandlerRef = useRef<() => boolean>(() => false);
+
+  // Auto-clear expired Cloud JWT immediately so unauthenticated mobile browsers always show Login Screen
+  const isAuthenticated = Boolean(
+    cloudState.token && cloudState.user && !isMobileJwtExpired(cloudState.token),
+  );
+
+  useEffect(() => {
+    if (cloudState.token && isMobileJwtExpired(cloudState.token)) {
+      sharedCloudSyncClient.logout();
+    }
+  }, [cloudState.token]);
+
+  const effectiveWorkerUrl = useMemo(
+    () => (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim().replace(/\/+$/, ''),
+    [cloudState.serverUrl],
+  );
+
+  const loadFullMobileCatalog = useCallback(
+    async (forceRefresh = false) => {
+      if (!effectiveWorkerUrl || typeof fetch !== 'function') return;
+      if (forceRefresh) setCatalogRefreshing(true);
+      try {
+        const qs = forceRefresh ? '?refresh=true' : '';
+        const r = await fetch(`${effectiveWorkerUrl}/api/market/instruments${qs}`, {
+          cache: forceRefresh ? 'no-store' : 'default',
+        });
+        if (!r.ok) return;
+        const json = (await r.json()) as { ok?: boolean; instruments?: Array<Record<string, unknown>> };
+        if (!json?.ok || !Array.isArray(json.instruments) || json.instruments.length === 0) return;
+        const seen = new Set<string>(MOBILE_DEFAULT_SYMBOLS.map((s) => s.id));
+        const merged: MobileSymbolEntry[] = [...MOBILE_DEFAULT_SYMBOLS];
+        for (const it of json.instruments) {
+          const id = String(it.id || '');
+          const symbol = String(it.symbol || '').toUpperCase();
+          if (!id || !symbol || seen.has(id)) continue;
+          const dp = String(it.dataProvider || 'BINANCE').toUpperCase();
+          const pt = String(it.productType || 'SPOT').toUpperCase();
+          const provider: MobileSymbolEntry['provider'] =
+            dp === 'FYERS' || dp === 'NSE'
+              ? 'FYERS'
+              : dp === 'EXNESS_API'
+                ? 'EXNESS_API'
+                : dp === 'COINDCX'
+                  ? pt === 'FUTURES'
+                    ? 'COINDCX_FUTURES'
+                    : 'COINDCX_SPOT'
+                  : pt === 'FUTURES'
+                    ? 'BINANCE_FUTURES'
+                    : 'BINANCE_SPOT';
+          const aliasKey = `${provider}:${symbol}`;
+          if (seen.has(aliasKey)) continue;
+          seen.add(id);
+          seen.add(aliasKey);
+          const category: MobileSymbolEntry['category'] =
+            provider === 'FYERS'
+              ? 'INDIAN'
+              : symbol === 'XAUUSD' || symbol === 'XAGUSD' || symbol === 'USOIL'
+                ? 'METALS'
+                : provider === 'EXNESS_API'
+                  ? 'FOREX'
+                  : 'CRYPTO';
+          merged.push({
+            id,
+            symbol,
+            displayName: String(it.displayName || symbol),
+            provider,
+            productType: (pt as MobileSymbolEntry['productType']) || 'SPOT',
+            category,
+            pricePrecision: Number(it.pricePrecision ?? 2),
+            pipSize: Number(it.pipSize ?? 0.01),
+            providerPair: typeof it.providerPair === 'string' ? it.providerPair : undefined,
+          });
+        }
+        setMobileCatalog(merged);
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(
+              MOBILE_CATALOG_CACHE_KEY,
+              JSON.stringify({ savedAtMs: Date.now(), items: merged }),
+            );
+          }
+        } catch {
+          // Ignore quota errors
+        }
+      } catch {
+        // Silent retry on next open
+      } finally {
+        if (forceRefresh) setCatalogRefreshing(false);
+      }
+    },
+    [effectiveWorkerUrl],
+  );
+
+  useEffect(() => {
+    void loadFullMobileCatalog(false);
+  }, [loadFullMobileCatalog]);
+
+  const activeSymbol: MobileSymbolEntry = useMemo(
+    () =>
+      mobileCatalog.find((s) => s.id === selectedInstrumentId || isSameInstrumentId(s.id, selectedInstrumentId)) ??
+      MOBILE_DEFAULT_SYMBOLS[0],
+    [mobileCatalog, selectedInstrumentId],
+  );
+  const activeSymbolRef = useRef<MobileSymbolEntry>(activeSymbol);
+  activeSymbolRef.current = activeSymbol;
+
+  const isMarketOpen = useMemo(
+    () => isMobileMarketOpen(activeSymbol),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeSymbol, marketClockTick],
+  );
+  const isMarketOpenRef = useRef<boolean>(isMarketOpen);
+  isMarketOpenRef.current = isMarketOpen;
+
+  useEffect(() => {
+    const id = window.setInterval(() => setMarketClockTick((n) => n + 1), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Reset any imperative tick color/glow immediately when symbol, market-session, or online state changes
+  useEffect(() => {
+    const span = livePriceSpanRef.current;
+    const dot = liveTickDotRef.current;
+    if (!isOnline || !isMarketOpen) {
+      if (span) {
+        span.style.color = appTheme === 'light' ? '#64748B' : '#94A3B8';
+        span.style.textShadow = 'none';
+      }
+      if (dot) {
+        dot.style.backgroundColor = '#64748B';
+        dot.style.boxShadow = 'none';
+      }
+    } else if (span) {
+      span.style.textShadow = 'none';
+    }
+  }, [activeSymbol.id, isMarketOpen, isOnline, appTheme]);
+
+  useEffect(() => {
+    setSymbolPickerLimit(150);
+  }, [symbolQuery, symbolExchangeFilter, symbolPickerOpen]);
+
+  // Theme palette tokens (exact Insiderview Dark, Light & Midnight OLED themes)
+  const isLight = appTheme === 'light';
+  const isMidnight = appTheme === 'midnight';
+  const P = useMemo(
+    () => ({
+      bg: isLight ? '#F8FAFC' : isMidnight ? '#05070B' : '#0B0F19',
+      surface: isLight ? '#FFFFFF' : isMidnight ? '#0B0E14' : '#131722',
+      surfaceAlt: isLight ? '#F1F5F9' : isMidnight ? '#131823' : '#1A2030',
+      inputBg: isLight ? '#FFFFFF' : isMidnight ? '#070A10' : '#0B0F19',
+      border: isLight ? '#E2E8F0' : isMidnight ? '#181E2B' : '#1E2536',
+      borderStrong: isLight ? '#CBD5E1' : isMidnight ? '#242D40' : '#2A3245',
+      text: isLight ? '#0F172A' : '#E5E7EB',
+      textStrong: isLight ? '#020617' : '#F8FAFC',
+      muted: isLight ? '#64748B' : '#94A3B8',
+      accent: '#2962FF',
+      accentSoft: isLight ? 'rgba(41, 98, 255, 0.10)' : 'rgba(41, 98, 255, 0.18)',
+      accentText: isLight ? '#1D4ED8' : '#93C5FD',
+      green: isLight ? '#059669' : '#26A69A',
+      red: isLight ? '#DC2626' : '#EF5350',
+      legendBg: isLight ? 'rgba(255, 255, 255, 0.88)' : isMidnight ? 'rgba(5, 7, 11, 0.82)' : 'rgba(11, 15, 25, 0.78)',
+    }),
+    [isLight, isMidnight],
+  );
+
+  // Responsive viewport listener + orientation/keyboard resize + Ctrl+K / Escape shortcuts
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    vv?.addEventListener('resize', onResize);
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+        ev.preventDefault();
+        setSymbolPickerOpen((o) => !o);
+      } else if (ev.key === 'Escape') {
+        setSymbolPickerOpen(false);
+        setIndicatorsModalOpen(false);
+        setCloudModalOpen(false);
+        setActiveTool('cursor');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+      vv?.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onKeyDown);
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      oauthAbortRef.current = true;
+    };
+  }, []);
+
+  const showToast = useCallback((msg: string, durationMs = 5_000) => {
+    setTriggeredToast(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setTriggeredToast((curr) => (curr === msg ? null : curr));
+    }, durationMs);
+  }, []);
+
+  // Debounced workspace persistence (400ms) with flush on pagehide/beforeunload/background
+  const workspaceSnapshotForPersist = useMemo(
+    () => ({
+      instrumentId: selectedInstrumentId,
+      timeframe,
+      chartType,
+      theme: appTheme,
+      drawings,
+      indicators,
+      alerts,
+      paperEquity,
+      paperPositions,
+      closedTrades,
+      favorites,
+      favoritesUpdatedAtMs: favoritesUpdatedAtRef.current,
+      showMobileVolumeProfile,
+      vpConfig,
+      showMobileQuickTrade,
+      hapticsEnabled,
+      chartSettings,
+    }),
+    [
+      selectedInstrumentId,
+      timeframe,
+      chartType,
+      appTheme,
+      drawings,
+      indicators,
+      alerts,
+      paperEquity,
+      paperPositions,
+      closedTrades,
+      favorites,
+      showMobileVolumeProfile,
+      vpConfig,
+      showMobileQuickTrade,
+      hapticsEnabled,
+      chartSettings,
+    ],
+  );
+  const workspacePersistRef = useRef(workspaceSnapshotForPersist);
+  workspacePersistRef.current = workspaceSnapshotForPersist;
+
+  useEffect(() => {
+    const flushNow = () => {
+      try {
+        localStorage.setItem(LOCAL_MOBILE_STATE_KEY, JSON.stringify(workspacePersistRef.current));
+      } catch {
+        // Non-fatal
+      }
+    };
+    const timer = window.setTimeout(flushNow, 400);
+    const onHide = () => {
+      window.clearTimeout(timer);
+      flushNow();
+    };
+    window.addEventListener('pagehide', onHide);
+    window.addEventListener('beforeunload', onHide);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pagehide', onHide);
+      window.removeEventListener('beforeunload', onHide);
+    };
+  }, [workspaceSnapshotForPersist]);
+
+  // Sync Android/PWA status bar color with active theme
+  useEffect(() => {
+    syncMobileStatusBarTheme(appTheme);
+  }, [appTheme]);
+
+  // Handle Android hardware Back button cleanly via ref-backed single listener
+  backHandlerRef.current = () => {
+    if (drawingAlertModalOpen) {
+      setDrawingAlertModalOpen(false);
+      return true;
+    }
+    if (drawingSettingsOpen) {
+      setDrawingSettingsOpen(false);
+      return true;
+    }
+    if (candleSettingsOpen) {
+      setCandleSettingsOpen(false);
+      return true;
+    }
+    if (indicatorsModalOpen) {
+      setIndicatorsModalOpen(false);
+      return true;
+    }
+    if (cloudModalOpen) {
+      setCloudModalOpen(false);
+      return true;
+    }
+    if (paperDrawerOpen) {
+      setPaperDrawerOpen(false);
+      return true;
+    }
+    if (timeframeDropdownOpen) {
+      setTimeframeDropdownOpen(false);
+      return true;
+    }
+    if (chartTypeDropdownOpen) {
+      setChartTypeDropdownOpen(false);
+      return true;
+    }
+    if (indicatorsDropdownOpen) {
+      setIndicatorsDropdownOpen(false);
+      return true;
+    }
+    if (symbolPickerOpen) {
+      setSymbolPickerOpen(false);
+      return true;
+    }
+    if (activeSheet !== 'none') {
+      setActiveSheet('none');
+      return true;
+    }
+    if (mobileFullscreen) {
+      setMobileFullscreen(false);
+      void setMobileLandscapeFullscreen(false);
+      return true;
+    }
+    if (mobilePrimaryTab !== 'chart') {
+      setMobilePrimaryTab('chart');
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    return registerAndroidHardwareBack(() => backHandlerRef.current());
+  }, []);
+
+  // Re-measure chart container cleanly when returning to Chart tab or toggling Landscape Fullscreen
+  useEffect(() => {
+    if (isDesktopWeb || mobilePrimaryTab !== 'chart') return;
+    const rafId = window.requestAnimationFrame(() => {
+      const el = chartHostRef.current;
+      if (el && controllerRef.current) {
+        const w = Math.floor(el.clientWidth);
+        const h = Math.floor(el.clientHeight);
+        if (w > 20 && h > 20) controllerRef.current.resize(w, h);
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isDesktopWeb, mobilePrimaryTab, mobileFullscreen]);
+
+  // Always keep TradingView-style silent automatic 3-platform Cloud Sync enabled
+  useEffect(() => {
+    if (!sharedCloudSyncClient.getState().autoSyncEnabled) {
+      sharedCloudSyncClient.setAutoSyncEnabled(true);
+    }
+    return sharedCloudSyncClient.subscribe((next) => {
+      setCloudState(next);
+      setWorkerUrlInput(next.serverUrl);
+    });
+  }, []);
+
+  // Pre-fill email when opened from Desktop Mobile QR Code (`?email=...`)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const qrEmail = (params.get('email') || '').trim().toLowerCase();
+      if (qrEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(qrEmail)) {
+        const currentCloudEmail = sharedCloudSyncClient.getState().user?.email?.trim().toLowerCase();
+        if (currentCloudEmail !== qrEmail) {
+          setEmail(qrEmail);
+          if (window.innerWidth >= DESKTOP_BREAKPOINT_PX) {
+            setCloudModalOpen(true);
+          }
+        }
+        params.delete('email');
+        const cleanQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState(null, '', nextUrl);
+      }
+    } catch {
+      // Non-fatal query parsing fallback
+    }
+  }, []);
+
+  // Refresh Watchlist live quotes immediately on launch + every 5s when Watchlist/Scanner/Trade is open
+  // Uses bulk `/api/market/tickers` so ALL symbols have live Last + % Change without clicking!
+  const buildLiveQuoteTargets = useCallback((): readonly MobileSymbolEntry[] => {
+    return mobileCatalog.length > 0 ? mobileCatalog : MOBILE_DEFAULT_SYMBOLS;
+  }, [mobileCatalog]);
+
+  const buildVisibleQuoteOptions = useCallback(() => {
+    const isListScreen = isDesktopWebRef.current
+      ? rightDockOpen
+      : mobilePrimaryTabRef.current === 'watchlist' ||
+        mobilePrimaryTabRef.current === 'scanner' ||
+        mobilePrimaryTabRef.current === 'trade';
+    const visibleIds = Array.from(
+      new Set<string>([
+        activeSymbolRef.current.id,
+        ...favoritesRef.current,
+        ...paperPositions.map((p) => p.instrumentId),
+      ]),
+    );
+    return isListScreen
+      ? { visibleEntryIds: visibleIds }
+      : { visibleEntryIds: visibleIds, scopes: ['CRYPTO'] as ('CRYPTO' | 'FOREX' | 'NSE')[] };
+  }, [rightDockOpen, paperPositions]);
+
+  const refreshWatchlistQuotesNow = useCallback(
+    async (force = false) => {
+      if (quotesInFlightRef.current) return;
+      const now = Date.now();
+      if (!force && now - lastQuotesFetchMsRef.current < 4_000) return;
+      quotesInFlightRef.current = true;
+      lastQuotesFetchMsRef.current = now;
+      try {
+        const q = await fetchWatchlistLiveQuotes(
+          buildLiveQuoteTargets(),
+          effectiveWorkerUrl,
+          undefined,
+          buildVisibleQuoteOptions(),
+        );
+        if (Object.keys(q).length > 0) {
+          setWatchlistQuotes((prev) => ({ ...prev, ...q }));
+        }
+      } catch {
+        // Silent retry
+      } finally {
+        quotesInFlightRef.current = false;
+      }
+    },
+    [buildLiveQuoteTargets, buildVisibleQuoteOptions, effectiveWorkerUrl],
+  );
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let cancelled = false;
+    const isWatchlistVisible = isDesktopWeb
+      ? rightDockOpen
+      : mobilePrimaryTab === 'watchlist' ||
+        mobilePrimaryTab === 'scanner' ||
+        mobilePrimaryTab === 'trade';
+    const run = async () => {
+      if (quotesInFlightRef.current) return;
+      const now = Date.now();
+      if (now - lastQuotesFetchMsRef.current < 4_000) return;
+      quotesInFlightRef.current = true;
+      lastQuotesFetchMsRef.current = now;
+      try {
+        const q = await fetchWatchlistLiveQuotes(
+          buildLiveQuoteTargets(),
+          effectiveWorkerUrl,
+          undefined,
+          buildVisibleQuoteOptions(),
+        );
+        if (!cancelled && Object.keys(q).length > 0) {
+          setWatchlistQuotes((prev) => ({ ...prev, ...q }));
+        }
+      } catch {
+        // Silent retry
+      } finally {
+        quotesInFlightRef.current = false;
+      }
+    };
+    void run();
+    const pollMs = isWatchlistVisible ? 5_000 : 25_000;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void run();
+    }, pollMs);
+    const stopAppState = registerMobileAppStateChange((isActive) => {
+      if (isActive && !cancelled) void run();
+    });
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      stopAppState();
+    };
+  }, [isAuthenticated, isDesktopWeb, rightDockOpen, mobilePrimaryTab, buildLiveQuoteTargets, buildVisibleQuoteOptions, effectiveWorkerUrl]);
+
+  // Infinite Left-Scroll Historical Candle Backfill (zero viewport jump!)
+  const loadOlderHistory = useCallback(async () => {
+    if (backfillInFlightRef.current || !hasMoreHistoryRef.current) return;
+    const current = candlesRef.current;
+    if (current.length === 0 || current.length >= MAX_LOADED_CANDLES) return;
+
+    const earliest = current[0];
+    const requestKey = activeSeriesKeyRef.current;
+    backfillInFlightRef.current = true;
+    setBackfillingHistory(true);
+
+    try {
+      const olderRes = await fetchMobileOhlcCandles(
+        activeSymbol,
+        timeframe,
+        effectiveWorkerUrl,
+        BACKFILL_CHUNK_LIMIT,
+        undefined,
+        earliest.openTimeMs - 1,
+      );
+      // Guard against stale async completion after user switched symbol/timeframe
+      if (activeSeriesKeyRef.current !== requestKey) return;
+
+      const latestCurrent = candlesRef.current;
+      const { merged: rawMerged, prependedCount } = mergeAndDedupeCandles(
+        olderRes.candles,
+        latestCurrent,
+        MAX_LOADED_CANDLES,
+        { timeframe, instrumentId: activeSymbol.id },
+      );
+      const merged = sanitizeAndAlignMobileCandles(rawMerged, activeSymbol, timeframe);
+
+      if (prependedCount <= 0) {
+        hasMoreHistoryRef.current = false;
+        setHasMoreHistory(false);
+        return;
+      }
+
+      const ctrl = controllerRef.current;
+      const prevRange = ctrl?.getVisibleLogicalRange() ?? null;
+      candlesRef.current = merged;
+      setCandles(merged);
+      ctrl?.setCandles(merged, {
+        pricePrecision: activeSymbol.pricePrecision,
+        pipSize: activeSymbol.pipSize,
+        chartType: chartTypeRef.current,
+        initialLogicalRange: prevRange
+          ? { from: prevRange.from + prependedCount, to: prevRange.to + prependedCount }
+          : null,
+      });
+      ctrl?.setIndicators(indicatorsRef.current, activeSymbol.provider);
+      void saveCachedWebCandles(activeSymbol.id, timeframe, merged);
+    } catch {
+      // Non-fatal backfill retry on next scroll
+    } finally {
+      backfillInFlightRef.current = false;
+      setBackfillingHistory(false);
+    }
+  }, [activeSymbol, timeframe, effectiveWorkerUrl]);
+
+  const loadOlderHistoryRef = useRef(loadOlderHistory);
+  loadOlderHistoryRef.current = loadOlderHistory;
+
+  // Mount production CandlestickChartController ONCE per authenticated session (never recreated on precision changes!)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const el = chartHostRef.current;
+    if (!el) return;
+    const sym = activeSymbolRef.current;
+    const ctrl = new CandlestickChartController({
+      container: el,
+      chartType: chartTypeRef.current,
+      appTheme,
+      pricePrecision: sym.pricePrecision,
+      pipSize: sym.pipSize,
+      settings: chartSettings,
+      onCrosshairMove: (l) => {
+        if (isDesktopWebRef.current) setLegend(l);
+      },
+    });
+    controllerRef.current = ctrl;
+    setChartController(ctrl);
+
+    // Trigger infinite left-scroll historical backfill ONLY after initial chart view settles and user pans near bar 0
+    const unsubRange = ctrl.subscribeVisibleRangeChange((range) => {
+      if (
+        isChartHydratedRef.current &&
+        range &&
+        Number.isFinite(range.from) &&
+        range.from < 15 &&
+        range.from > -40 &&
+        candlesRef.current.length >= 60
+      ) {
+        void loadOlderHistoryRef.current();
+      }
+    });
+
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.floor(entry.contentRect.width);
+        const h = Math.floor(entry.contentRect.height);
+        if (w > 20 && h > 20) ctrl.resize(w, h);
+      }
+    });
+    ro.observe(el);
+
+    return () => {
+      unsubRange();
+      ro.disconnect();
+      ctrl.destroy();
+      controllerRef.current = null;
+      setChartController(null);
+    };
+  }, [isAuthenticated]);
+
+  // Sync theme, chartType & indicators to controller
+  useEffect(() => {
+    controllerRef.current?.setAppTheme(appTheme);
+  }, [appTheme]);
+
+  useEffect(() => {
+    controllerRef.current?.setChartType(chartType);
+  }, [chartType]);
+
+  useEffect(() => {
+    controllerRef.current?.setIndicators(indicators, activeSymbol.provider);
+  }, [indicators, activeSymbol.provider]);
+
+  useEffect(() => {
+    controllerRef.current?.applySettings(chartSettings);
+  }, [chartSettings]);
+
+  useEffect(() => {
+    if (!selectedDrawingId) {
+      setDrawingSettingsOpen(false);
+      setDrawingAlertModalOpen(false);
+    }
+  }, [selectedDrawingId]);
+
+  useEffect(() => {
+    setSelectedDrawingId(null);
+    setDrawingSettingsOpen(false);
+    setDrawingAlertModalOpen(false);
+  }, [selectedInstrumentId]);
+
+  useEffect(() => {
+    if (activeTool !== 'cursor' && activeTool !== 'crosshair') {
+      setSelectedDrawingId(null);
+      setDrawingSettingsOpen(false);
+      setDrawingAlertModalOpen(false);
+    }
+  }, [activeTool]);
+
+  // Evaluate active price & indicator alerts on every live candle update (pure & StrictMode-safe)
+  const evaluateActiveAlerts = useCallback(
+    (latest: CanonicalCandle, series: CanonicalCandle[]) => {
+      const prevPx = prevCloseRef.current;
+      prevCloseRef.current = latest.close;
+      if (prevPx === null || !Number.isFinite(latest.close)) return;
+
+      const curr = alertsRef.current;
+      if (curr.length === 0) return;
+
+      let changed = false;
+      const toasts: string[] = [];
+      const nowMs = Date.now();
+      const next = curr.map((al) => {
+        if (al.status !== 'ACTIVE' || !isSameInstrumentId(al.instrumentId, activeSymbol.id)) return al;
+        const barKey = lastTriggeredAlertBarRef.current.get(al.id);
+        if (al.triggerMode === 'every_time' && barKey === latest.openTimeMs) return al;
+
+        let hit = false;
+        let evalVal: number | undefined = al.lastEvaluatedIndicatorValue;
+        const kind = normalizeAlertSourceKind(al.sourceKind);
+        if (kind === 'price' || kind === 'drawing_trendline') {
+          hit = checkConditionTriggered(al.condition, prevPx, latest.close, al.targetPrice);
+        } else {
+          const evalRes = evaluateIndicatorAlertCondition({ ...al, sourceKind: kind }, series);
+          hit = evalRes.triggered;
+          if (evalRes.currentValue !== null && Number.isFinite(evalRes.currentValue)) {
+            evalVal = evalRes.currentValue;
+          }
+        }
+        if (!hit) {
+          if (evalVal !== undefined && evalVal !== al.lastEvaluatedIndicatorValue) {
+            changed = true;
+            return { ...al, lastEvaluatedIndicatorValue: evalVal };
+          }
+          return al;
+        }
+        changed = true;
+        lastTriggeredAlertBarRef.current.set(al.id, latest.openTimeMs);
+        toasts.push(
+          al.message
+            ? `${al.symbol}: ${al.message} @ ${latest.close.toFixed(activeSymbol.pricePrecision)}`
+            : `${al.symbol} alert triggered @ ${latest.close.toFixed(activeSymbol.pricePrecision)}`,
+        );
+        return {
+          ...al,
+          status: al.triggerMode === 'every_time' ? ('ACTIVE' as const) : ('TRIGGERED' as const),
+          triggeredAtMs: nowMs,
+          triggeredPrice: latest.close,
+          updatedAtMs: nowMs,
+          lastEvaluatedIndicatorValue: evalVal,
+        };
+      });
+
+      if (changed) {
+        setAlerts(next);
+      }
+      if (toasts.length > 0) {
+        triggerMobileHaptic('success', hapticsEnabled);
+        showToast(toasts[0], 6_000);
+        void showMobileAlertNotification({
+          title: `${activeSymbol.symbol} Alert Triggered`,
+          body: toasts[0],
+          symbol: activeSymbol.symbol,
+        });
+      }
+    },
+    [activeSymbol.id, activeSymbol.symbol, activeSymbol.pricePrecision, hapticsEnabled, showToast],
+  );
+
+  // Also evaluate active price alerts for non-active symbols whenever bulk watchlistQuotes update
+  useEffect(() => {
+    const curr = alertsRef.current;
+    if (curr.length === 0) return;
+    let changed = false;
+    const toasts: string[] = [];
+    const nowMs = Date.now();
+    const next = curr.map((al) => {
+      if (
+        al.status !== 'ACTIVE' ||
+        isSameInstrumentId(al.instrumentId, activeSymbol.id) ||
+        (al.sourceKind && normalizeAlertSourceKind(al.sourceKind) !== 'price')
+      ) {
+        return al;
+      }
+      const normId = normalizeInstrumentIdForSync(al.instrumentId);
+      let livePx: number | null = watchlistQuotes[al.instrumentId]?.price ?? null;
+      if (livePx === null) {
+        for (const [k, q] of Object.entries(watchlistQuotes)) {
+          if (isSameInstrumentId(k, normId)) {
+            livePx = q.price;
+            break;
+          }
+        }
+      }
+      if (livePx === null || !Number.isFinite(livePx) || livePx <= 0) return al;
+      const prevPx = prevQuotePricesRef.current[normId] ?? null;
+      prevQuotePricesRef.current[normId] = livePx;
+      if (prevPx === null) return al;
+      if (!checkConditionTriggered(al.condition, prevPx, livePx, al.targetPrice)) return al;
+      changed = true;
+      toasts.push(`${al.symbol} alert triggered @ ${livePx.toFixed(2)}`);
+      return {
+        ...al,
+        status: al.triggerMode === 'every_time' ? ('ACTIVE' as const) : ('TRIGGERED' as const),
+        triggeredAtMs: nowMs,
+        triggeredPrice: livePx,
+        updatedAtMs: nowMs,
+      };
+    });
+    if (changed) setAlerts(next);
+    if (toasts.length > 0) {
+      triggerMobileHaptic('success', hapticsEnabled);
+      showToast(toasts[0], 6_000);
+      void showMobileAlertNotification({
+        title: 'Insiderview Price Alert',
+        body: toasts[0],
+      });
+    }
+  }, [watchlistQuotes, activeSymbol.id, hapticsEnabled, showToast]);
+
+  // Hydrate IndexedDB cache -> fetch fresh 500 bars -> open live WS/Edge stream
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let cancelled = false;
+    let hydrateUnlockTimer: number | null = null;
+    const seriesKey = `${activeSymbol.id}::${timeframe}`;
+    activeSeriesKeyRef.current = seriesKey;
+    isChartHydratedRef.current = false;
+    hasMoreHistoryRef.current = true;
+    backfillInFlightRef.current = false;
+    // Synchronously purge previous symbol/timeframe candles so live ticks can never contaminate a new series
+    const abortController = new AbortController();
+    candlesRef.current = [];
+    setCandles([]);
+    setLiveActiveQuote(null);
+    setLegend(null);
+    setHasMoreHistory(true);
+    setBackfillingHistory(false);
+    setLoadingCandles(true);
+    setFeedError(null);
+    prevCloseRef.current = null;
+
+    const latestViewportRange = (len: number) => {
+      const visibleCount = Math.min(Math.max(len, 24), 58);
+      const rightPad = Math.max(4, Math.min(8, Math.round(visibleCount * 0.1)));
+      return {
+        from: Math.max(0, len - visibleCount),
+        to: len - 1 + rightPad,
+      };
+    };
+
+    // 60-FPS smooth live candle animator + decoupled React state throttle:
+    //  - Canvas & header live price update at full 60 FPS with zero React re-render jank
+    //  - React `candles` / `watchlistQuotes` state syncs at 4Hz (or immediately on bar rollover)
+    let animRafId: number | null = null;
+    let reactSyncTimer: number | null = null;
+    let pendingReactBar: CanonicalCandle | null = null;
+    let pendingQuoteTick: { price: number; bid: number | null; ask: number | null } | null = null;
+    let targetBar: CanonicalCandle | null = null;
+    let paintedOpenTimeMs: number | null = null;
+    let visualClose: number | null = null;
+    let animFromClose: number | null = null;
+    let animStartMs = 0;
+    let animDurationMs = 70;
+    let lastRealPrice: number | null = null;
+    let lastTickArrivedMs = 0;
+
+    const updateHeaderPriceDom = (price: number, dir: 'up' | 'down' | 'flat') => {
+      const span = livePriceSpanRef.current;
+      const dot = liveTickDotRef.current;
+      const showLiveColor = isOnlineRef.current && isMarketOpenRef.current;
+      if (span) {
+        span.textContent = price.toFixed(activeSymbol.pricePrecision);
+        if (!showLiveColor) {
+          span.style.color = isLight ? '#64748B' : '#94A3B8';
+          span.style.textShadow = 'none';
+        } else if (dir === 'up') {
+          span.style.color = '#10B981';
+          span.style.textShadow = '0 0 10px rgba(16,185,129,0.55)';
+        } else if (dir === 'down') {
+          span.style.color = '#F43F5E';
+          span.style.textShadow = '0 0 10px rgba(244,63,94,0.55)';
+        }
+      }
+      if (dot) {
+        if (!showLiveColor) {
+          dot.style.backgroundColor = '#64748B';
+          dot.style.boxShadow = 'none';
+        } else {
+          dot.style.backgroundColor = dir === 'down' ? '#F43F5E' : '#10B981';
+          dot.style.boxShadow =
+            dir === 'down' ? '0 0 8px rgba(244,63,94,0.85)' : '0 0 8px rgba(16,185,129,0.85)';
+        }
+      }
+    };
+
+    const flushReactState = () => {
+      reactSyncTimer = null;
+      if (cancelled) return;
+      const bar = pendingReactBar;
+      const qTick = pendingQuoteTick;
+      pendingReactBar = null;
+      pendingQuoteTick = null;
+      if (bar) {
+        setCandles((prev) => {
+          if (prev.length === 0) return [bar];
+          const last = prev[prev.length - 1];
+          const updated =
+            last.openTimeMs === bar.openTimeMs
+              ? [...prev.slice(0, -1), bar]
+              : [...prev, bar].slice(-MAX_LOADED_CANDLES);
+          evaluateActiveAlerts(bar, updated);
+          return updated;
+        });
+      }
+      const latestPx = qTick?.price ?? bar?.close ?? null;
+      if (latestPx !== null && Number.isFinite(latestPx) && latestPx > 0) {
+        setLiveActiveQuote((prev) => ({
+          price: latestPx,
+          bid: qTick?.bid ?? prev?.bid ?? null,
+          ask: qTick?.ask ?? prev?.ask ?? null,
+          changePct: prev?.changePct ?? null,
+        }));
+      }
+    };
+
+    const scheduleReactFlush = (immediate = false) => {
+      if (immediate) {
+        if (reactSyncTimer !== null) {
+          window.clearTimeout(reactSyncTimer);
+          reactSyncTimer = null;
+        }
+        flushReactState();
+        return;
+      }
+      if (reactSyncTimer === null && typeof window !== 'undefined') {
+        reactSyncTimer = window.setTimeout(flushReactState, 220);
+      }
+    };
+
+    const isChartVisibleNow = () =>
+      isDesktopWebRef.current || mobileFullscreenRef.current || mobilePrimaryTabRef.current === 'chart';
+
+    const runCandleAnimFrame = (nowPerf: number) => {
+      animRafId = null;
+      if (cancelled || !targetBar) return;
+      if (typeof document !== 'undefined' && (document.hidden || !isChartVisibleNow())) {
+        return;
+      }
+      const ctrl = controllerRef.current;
+      if (!ctrl) return;
+
+      const t =
+        animDurationMs > 0 && animFromClose !== null
+          ? Math.min(1, Math.max(0, (nowPerf - animStartMs) / animDurationMs))
+          : 1;
+      // Smooth cubic ease-out between two consecutive real exchange prices
+      const eased = 1 - Math.pow(1 - t, 3);
+      const rawInterp =
+        animFromClose !== null
+          ? animFromClose + (targetBar.close - animFromClose) * eased
+          : targetBar.close;
+      const clampedClose = Math.min(targetBar.high, Math.max(targetBar.low, rawInterp));
+      visualClose = t >= 1 ? targetBar.close : clampedClose;
+      paintedOpenTimeMs = targetBar.openTimeMs;
+
+      ctrl.updateCandle(
+        t >= 1
+          ? targetBar
+          : {
+              ...targetBar,
+              close: visualClose,
+            },
+        t < 1 ? { skipIndicatorSync: true } : undefined,
+      );
+
+      if (t < 1 && typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        animRafId = window.requestAnimationFrame(runCandleAnimFrame);
+      }
+    };
+
+    const scheduleCanvasCandlePaint = (liveBar: CanonicalCandle) => {
+      targetBar = liveBar;
+      if (typeof document !== 'undefined' && (document.hidden || !isChartVisibleNow())) {
+        return;
+      }
+      const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const sameBar = paintedOpenTimeMs === liveBar.openTimeMs && visualClose !== null;
+      const tickGapMs = lastTickArrivedMs > 0 ? nowPerf - lastTickArrivedMs : 400;
+      lastTickArrivedMs = nowPerf;
+
+      const isHighFreqWs =
+        liveBar.source === 'binance_ws' ||
+        liveBar.source === 'bybit_ws' ||
+        liveBar.source === 'coindcx_ws' ||
+        liveBar.source === 'okx_ws';
+
+      if (!sameBar || typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+        animFromClose = null;
+        animDurationMs = 0;
+        visualClose = liveBar.close;
+        paintedOpenTimeMs = liveBar.openTimeMs;
+        controllerRef.current?.updateCandle(liveBar);
+        return;
+      }
+
+      // Fast WS bursts (<120ms apart): crisp 45ms micro-glide; Forex/SSE ticks (~400ms): smooth 140ms glide
+      animFromClose = visualClose;
+      animStartMs = nowPerf;
+      animDurationMs = isHighFreqWs ? (tickGapMs < 90 ? 40 : 65) : 145;
+      if (animRafId === null) {
+        animRafId = window.requestAnimationFrame(runCandleAnimFrame);
+      }
+    };
+
+    let gapHealInFlight = false;
+    let lastGapHealMs = 0;
+
+    let stopLive = subscribeMobileLiveCandle(
+      activeSymbol,
+      timeframe,
+      effectiveWorkerUrl,
+      () => {
+        const arr = candlesRef.current;
+        if (arr.length === 0) return null;
+        const last = arr[arr.length - 1];
+        return last.instrumentId === activeSymbol.id && last.timeframe === timeframe ? last : null;
+      },
+      (liveBar) => {
+        if (cancelled || liveBar.instrumentId !== activeSymbol.id || liveBar.timeframe !== timeframe) return;
+        const curr = candlesRef.current;
+        const currLast = curr.length > 0 ? curr[curr.length - 1] : null;
+        if (currLast && !isMobileLiveTickPlausible(currLast.close, liveBar.close, activeSymbol)) {
+          return;
+        }
+        const dir: 'up' | 'down' | 'flat' =
+          lastRealPrice === null
+            ? 'flat'
+            : liveBar.close > lastRealPrice
+              ? 'up'
+              : liveBar.close < lastRealPrice
+                ? 'down'
+                : 'flat';
+        lastRealPrice = liveBar.close;
+        updateHeaderPriceDom(liveBar.close, dir);
+
+        // Keep candlesRef 100% up-to-date immediately (zero stale reads by next tick!)
+        let isRollover = false;
+        if (curr.length === 0) {
+          candlesRef.current = [liveBar];
+          isRollover = true;
+        } else {
+          const last = curr[curr.length - 1];
+          if (last.openTimeMs === liveBar.openTimeMs) {
+            curr[curr.length - 1] = liveBar;
+          } else if (liveBar.openTimeMs > last.openTimeMs) {
+            candlesRef.current = [...curr, liveBar].slice(-MAX_LOADED_CANDLES);
+            isRollover = true;
+          }
+        }
+
+        scheduleCanvasCandlePaint(liveBar);
+        pendingReactBar = liveBar;
+        scheduleReactFlush(isRollover);
+      },
+      {
+        onQuoteTick: (tick) => {
+          if (cancelled || !Number.isFinite(tick.price) || tick.price <= 0) return;
+          const tailClose = candlesRef.current.length > 0 ? candlesRef.current[candlesRef.current.length - 1].close : null;
+          if (tailClose !== null && !isMobileLiveTickPlausible(tailClose, tick.price, activeSymbol)) {
+            return;
+          }
+          const dir: 'up' | 'down' | 'flat' =
+            lastRealPrice === null
+              ? 'flat'
+              : tick.price > lastRealPrice
+                ? 'up'
+                : tick.price < lastRealPrice
+                  ? 'down'
+                  : 'flat';
+          lastRealPrice = tick.price;
+          updateHeaderPriceDom(tick.price, dir);
+          pendingQuoteTick = { price: tick.price, bid: tick.bid, ask: tick.ask };
+          scheduleReactFlush(false);
+        },
+        onStateChange: (state, transport) => {
+          if (cancelled) return;
+          if (state === 'CONNECTED') {
+            streamFailStreakRef.current = 0;
+            setIsOnline(true);
+            setFeedSource(transport === 'WEBSOCKET' ? 'Live Push WS' : 'Cloudflare Live');
+          } else {
+            streamFailStreakRef.current += 1;
+            if (
+              (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+              streamFailStreakRef.current >= 2
+            ) {
+              setIsOnline(false);
+            }
+          }
+        },
+        onGapDetected: () => {
+          if (cancelled || gapHealInFlight) return;
+          const nowTs = Date.now();
+          if (nowTs - lastGapHealMs < 8_000) return;
+          lastGapHealMs = nowTs;
+          gapHealInFlight = true;
+          void fetchMobileOhlcCandles(
+            activeSymbol,
+            timeframe,
+            effectiveWorkerUrl,
+            INITIAL_CANDLE_LIMIT,
+            undefined,
+            undefined,
+            abortController.signal,
+          )
+            .then((freshRes) => {
+              if (cancelled || freshRes.candles.length === 0) return;
+              const existing = candlesRef.current;
+              const older = existing.filter((b) => b.openTimeMs < freshRes.candles[0].openTimeMs);
+              const { merged: healedRaw } = mergeAndDedupeCandles(older, freshRes.candles, MAX_LOADED_CANDLES, {
+                timeframe,
+                instrumentId: activeSymbol.id,
+              });
+              const healed = sanitizeAndAlignMobileCandles(healedRaw, activeSymbol, timeframe);
+              if (healed.length === 0) return;
+              candlesRef.current = healed;
+              const tail = healed[healed.length - 1];
+              paintedOpenTimeMs = tail.openTimeMs;
+              visualClose = tail.close;
+              setCandles(healed);
+              controllerRef.current?.setCandles(healed, {
+                pricePrecision: activeSymbol.pricePrecision,
+                pipSize: activeSymbol.pipSize,
+                chartType: chartTypeRef.current,
+              });
+              controllerRef.current?.setIndicators(indicatorsRef.current, activeSymbol.provider);
+              void saveCachedWebCandles(activeSymbol.id, timeframe, healed);
+            })
+            .catch(() => {
+              // Non-fatal silent gap heal
+            })
+            .finally(() => {
+              gapHealInFlight = false;
+            });
+        },
+      },
+    );
+
+    void (async () => {
+      // 1. Start IndexedDB cache & fresh network fetch IN PARALLEL (eliminates IDB-before-network waterfall!)
+      const cachePromise = loadCachedWebCandles(activeSymbol.id, timeframe).catch(() => []);
+      const networkPromise = fetchMobileOhlcCandles(
+        activeSymbol,
+        timeframe,
+        effectiveWorkerUrl,
+        INITIAL_CANDLE_LIMIT,
+        undefined,
+        undefined,
+        abortController.signal,
+      );
+
+      let cachedBars: CanonicalCandle[] = [];
+      try {
+        const rawCached = await cachePromise;
+        cachedBars = sanitizeAndAlignMobileCandles(rawCached, activeSymbol, timeframe);
+        if (!cancelled && cachedBars.length > 0) {
+          candlesRef.current = cachedBars;
+          setCandles(cachedBars);
+          controllerRef.current?.setCandles(cachedBars, {
+            pricePrecision: activeSymbol.pricePrecision,
+            pipSize: activeSymbol.pipSize,
+            chartType: chartTypeRef.current,
+            initialLogicalRange: latestViewportRange(cachedBars.length),
+            forceInitialLogicalRange: true,
+          });
+          controllerRef.current?.setIndicators(indicatorsRef.current, activeSymbol.provider);
+          setLoadingCandles(false);
+          markMobileChartFirstRender(activeSymbol.symbol, cachedBars.length);
+        }
+      } catch {
+        // Non-fatal cache miss
+      }
+
+      // 2. Await fresh latest candles from Cloudflare Edge / Binance
+      try {
+        const res = await networkPromise;
+        if (cancelled) return;
+        const olderCached =
+          res.candles.length > 0
+            ? cachedBars.filter((b) => b.openTimeMs < res.candles[0].openTimeMs)
+            : cachedBars;
+        const { merged: rawMerged } = mergeAndDedupeCandles(olderCached, res.candles, MAX_LOADED_CANDLES, {
+          timeframe,
+          instrumentId: activeSymbol.id,
+        });
+        const merged = sanitizeAndAlignMobileCandles(rawMerged, activeSymbol, timeframe);
+        if (
+          merged.length > 0 &&
+          lastRealPrice !== null &&
+          Number.isFinite(lastRealPrice) &&
+          lastRealPrice > 0 &&
+          isMobileMarketOpen(activeSymbol)
+        ) {
+          const tail = merged[merged.length - 1];
+          if (isMobileLiveTickPlausible(tail.close, lastRealPrice, activeSymbol)) {
+            const activeBucketMs = alignMobileCandleBucketOpenMs(Date.now(), timeframe, activeSymbol);
+            const tailAligned = alignMobileCandleBucketOpenMs(tail.openTimeMs, timeframe, activeSymbol);
+            const tailCloseBoundary = getMobileCandleCloseTimeMs(tailAligned, timeframe, activeSymbol);
+            const tfMs = timeframeToMobileMs(timeframe);
+            if (activeBucketMs > tailAligned) {
+              // Only append a new live bar when contiguous with tail (never stitch across a multi-bar hole!)
+              if (activeBucketMs <= tailCloseBoundary + Math.max(tfMs * 0.5, 60_000)) {
+                const openPx = tail.close > 0 ? tail.close : lastRealPrice;
+                merged.push({
+                  ...tail,
+                  openTimeMs: activeBucketMs,
+                  open: openPx,
+                  high: Math.max(openPx, lastRealPrice),
+                  low: Math.min(openPx, lastRealPrice),
+                  close: lastRealPrice,
+                  volume: 0,
+                  isComplete: false,
+                });
+              }
+            } else {
+              merged[merged.length - 1] = {
+                ...tail,
+                openTimeMs: tailAligned,
+                high: Math.max(tail.high, lastRealPrice),
+                low: Math.min(tail.low, lastRealPrice),
+                close: lastRealPrice,
+              };
+            }
+          }
+        }
+        candlesRef.current = merged;
+        if (merged.length > 0) {
+          const tail = merged[merged.length - 1];
+          paintedOpenTimeMs = tail.openTimeMs;
+          visualClose = tail.close;
+        }
+        setCandles(merged);
+        setFeedSource(res.source === 'cloudflare_proxy' ? 'Cloudflare Edge' : 'Binance Live');
+        controllerRef.current?.setCandles(merged, {
+          pricePrecision: activeSymbol.pricePrecision,
+          pipSize: activeSymbol.pipSize,
+          chartType: chartTypeRef.current,
+          initialLogicalRange: latestViewportRange(merged.length),
+          forceInitialLogicalRange: true,
+        });
+        controllerRef.current?.resetPriceScale();
+        controllerRef.current?.setIndicators(indicatorsRef.current, activeSymbol.provider);
+        if (merged.length > 0) {
+          markMobileChartFirstRender(activeSymbol.symbol, merged.length);
+        }
+        void saveCachedWebCandles(activeSymbol.id, timeframe, merged);
+        hydrateUnlockTimer = window.setTimeout(() => {
+          if (!cancelled && activeSeriesKeyRef.current === seriesKey) {
+            isChartHydratedRef.current = true;
+          }
+        }, 450);
+
+        if (merged.length > 0) {
+          const last = merged[merged.length - 1];
+          prevCloseRef.current = last.close;
+          setAlertTargetPrice(last.close.toFixed(activeSymbol.pricePrecision));
+          setLiveActiveQuote((prev) => ({
+            price: prev?.price ?? last.close,
+            bid: prev?.bid ?? null,
+            ask: prev?.ask ?? null,
+            changePct: prev?.changePct ?? watchlistQuotes[activeSymbol.id]?.changePct ?? null,
+          }));
+        }
+      } catch (err) {
+        if (!cancelled && !(err instanceof DOMException && err.name === 'AbortError')) {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            setIsOnline(false);
+            setFeedError(null);
+          } else {
+            setFeedError(err instanceof Error ? err.message : 'Unable to load OHLC candles');
+          }
+        }
+      } finally {
+        if (!cancelled) setLoadingCandles(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      abortController.abort();
+      if (hydrateUnlockTimer !== null) window.clearTimeout(hydrateUnlockTimer);
+      if (animRafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(animRafId);
+      }
+      if (reactSyncTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(reactSyncTimer);
+      }
+      stopLive();
+    };
+  }, [isAuthenticated, activeSymbol, timeframe, effectiveWorkerUrl, onlineReconnectTick]);
+
+  // Build live snapshot dynamically at push time & run delta Two-Way Cloud Sync across Desktop, Web & Mobile
+  const buildCloudSnapshot = useCallback((): CloudSyncLocalSnapshot => {
+    const curInstrumentId = selectedInstrumentIdRef.current;
+    const curSymbol = activeSymbolRef.current.symbol;
+    const curTf = timeframeRef.current;
+    const curChartType = chartTypeRef.current;
+    const prefSig = `${curInstrumentId}|${curSymbol}|${curTf}|${curChartType}`;
+    if (lastPrefSigRef.current && lastPrefSigRef.current !== prefSig) {
+      lastPrefChangeMsRef.current = Date.now();
+    }
+    lastPrefSigRef.current = prefSig;
+
+    const watchlistsPayload: UserWatchlistCollection[] = [
+      ...remoteWatchlistsRef.current.filter((w) => w.id !== 'default'),
+    ];
+    if (favoritesUpdatedAtRef.current > 0) {
+      watchlistsPayload.unshift({
+        id: 'default',
+        name: 'Default Watchlist',
+        symbols: favoritesRef.current.map((id) => normalizeInstrumentIdForSync(id)),
+        updatedAtMs: favoritesUpdatedAtRef.current,
+      });
+    }
+
+    return {
+      drawings: drawingsRef.current,
+      indicators: indicatorsRef.current,
+      alerts: alertsRef.current,
+      watchlists: watchlistsPayload,
+      preferences: {
+        selectedInstrumentId: normalizeInstrumentIdForSync(curInstrumentId),
+        selectedSymbol: curSymbol,
+        activeTimeframe: curTf,
+        activeChartType: curChartType,
+        updatedAtMs: lastPrefChangeMsRef.current,
+      },
+    };
+  }, []);
+
+  const runCloudSync = useCallback(async () => {
+    const cs = sharedCloudSyncClient.getState();
+    if (!cs.token) return null;
+    if (cs.syncing) {
+      pendingResyncRef.current = true;
+      return null;
+    }
+    lastAutoSyncAttemptMsRef.current = Date.now();
+    const skipPush = !hasLocalDirtyRef.current && cs.lastSyncedAtMs !== null;
+    const res = await sharedCloudSyncClient.syncNow(() => buildCloudSnapshot(), {
+      deltaOnly: true,
+      skipPushIfClean: skipPush,
+    });
+    hasLocalDirtyRef.current = false;
+    const seq = ++remoteApplySeqRef.current;
+    isApplyingRemoteCloudRef.current = true;
+    try {
+      if (JSON.stringify(drawingsRef.current) !== JSON.stringify(res.merged.drawings)) {
+        setDrawings(res.merged.drawings);
+      }
+      const nextIndicators = res.merged.indicators.filter(
+        (i) => !MOBILE_UNSUPPORTED_INDICATOR_IDS.has(String(i.typeId)),
+      );
+      if (
+        (res.pulledCount > 0 || nextIndicators.length > 0) &&
+        JSON.stringify(indicatorsRef.current) !== JSON.stringify(nextIndicators)
+      ) {
+        setIndicators(nextIndicators);
+      }
+      const normalizedMergedAlerts = res.merged.alerts.map((al) => ({
+        ...al,
+        sourceKind: normalizeAlertSourceKind(al.sourceKind),
+      }));
+      if (JSON.stringify(alertsRef.current) !== JSON.stringify(normalizedMergedAlerts)) {
+        setAlerts(normalizedMergedAlerts);
+      }
+      if (res.merged.watchlists.length > 0) {
+        remoteWatchlistsRef.current = res.merged.watchlists;
+        const catalog = mobileCatalogRef.current;
+        const byNormId = new Map<string, string>();
+        const bySymbol = new Map<string, string>();
+        for (const s of catalog) {
+          byNormId.set(normalizeInstrumentIdForSync(s.id), s.id);
+          const symKey = s.symbol.toUpperCase();
+          if (!bySymbol.has(symKey)) bySymbol.set(symKey, s.id);
+        }
+        const remoteFavs: string[] = [];
+        let maxRemoteWlUpdatedMs = 0;
+        for (const wl of res.merged.watchlists) {
+          if (typeof wl.updatedAtMs === 'number' && wl.updatedAtMs > maxRemoteWlUpdatedMs) {
+            maxRemoteWlUpdatedMs = wl.updatedAtMs;
+          }
+          for (const entry of wl.symbols || []) {
+            const norm = normalizeInstrumentIdForSync(entry);
+            const exact = byNormId.get(norm);
+            if (exact) {
+              remoteFavs.push(exact);
+            } else {
+              const tail = entry.split(':').pop()?.toUpperCase() || '';
+              const matched = bySymbol.get(tail);
+              if (matched) remoteFavs.push(matched);
+            }
+          }
+        }
+        if (remoteFavs.length > 0 || maxRemoteWlUpdatedMs > favoritesUpdatedAtRef.current) {
+          const deduped = Array.from(new Set(remoteFavs));
+          const remoteIsNewer =
+            favoritesUpdatedAtRef.current === 0 || maxRemoteWlUpdatedMs >= favoritesUpdatedAtRef.current;
+          const mergedFavs = remoteIsNewer
+            ? deduped
+            : Array.from(new Set([...favoritesRef.current, ...deduped]));
+          if (remoteIsNewer && maxRemoteWlUpdatedMs > favoritesUpdatedAtRef.current) {
+            favoritesUpdatedAtRef.current = maxRemoteWlUpdatedMs;
+          }
+          if (JSON.stringify(favoritesRef.current) !== JSON.stringify(mergedFavs)) {
+            setFavorites(mergedFavs);
+          }
+        }
+      }
+    } finally {
+      if (remoteApplySeqRef.current === seq) {
+        isApplyingRemoteCloudRef.current = false;
+      }
+    }
+    if (pendingResyncRef.current) {
+      pendingResyncRef.current = false;
+      window.setTimeout(() => void runCloudSync().catch(() => {}), 50);
+    }
+    return res;
+  }, [buildCloudSnapshot]);
+
+  // Always-on automatic background cloud sync (startup + focus/visibility/online + appState + 15s poll)
+  useEffect(() => {
+    if (!isAuthenticated || !cloudState.token) return;
+    const initTimer = window.setTimeout(() => {
+      void runCloudSync().catch(() => {});
+    }, 800);
+    const handleReturnFocusSync = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (Date.now() - lastAutoSyncAttemptMsRef.current < 4_000) return;
+      void runCloudSync().catch(() => {});
+    };
+    window.addEventListener('focus', handleReturnFocusSync);
+    window.addEventListener('online', handleReturnFocusSync);
+    document.addEventListener('visibilitychange', handleReturnFocusSync);
+    const stopAppState = registerMobileAppStateChange((isActive) => {
+      if (isActive) handleReturnFocusSync();
+    });
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      void runCloudSync().catch(() => {});
+    }, 15_000);
+    return () => {
+      window.clearTimeout(initTimer);
+      window.removeEventListener('focus', handleReturnFocusSync);
+      window.removeEventListener('online', handleReturnFocusSync);
+      document.removeEventListener('visibilitychange', handleReturnFocusSync);
+      stopAppState();
+      window.clearInterval(id);
+    };
+  }, [isAuthenticated, cloudState.token, runCloudSync]);
+
+  // Debounced auto-push whenever user locally edits drawings, indicators, alerts or watchlist favorites
+  useEffect(() => {
+    if (!hasMountedSyncWatchRef.current) {
+      hasMountedSyncWatchRef.current = true;
+      return;
+    }
+    if (!isAuthenticated || !cloudState.token || isApplyingRemoteCloudRef.current) return;
+    hasLocalDirtyRef.current = true;
+    const timer = window.setTimeout(() => {
+      void runCloudSync().catch(() => {});
+    }, 1_500);
+    return () => window.clearTimeout(timer);
+  }, [isAuthenticated, cloudState.token, drawings, indicators, alerts, favorites, runCloudSync]);
+
+  const handleSignOut = useCallback(() => {
+    sharedCloudSyncClient.logout({ preserveTombstones: false });
+    hasLocalDirtyRef.current = false;
+    pendingResyncRef.current = false;
+    favoritesUpdatedAtRef.current = 0;
+    remoteWatchlistsRef.current = [];
+    lastTriggeredAlertBarRef.current.clear();
+    prevQuotePricesRef.current = {};
+    try {
+      localStorage.removeItem(LOCAL_MOBILE_STATE_KEY);
+    } catch {
+      // Non-fatal
+    }
+    setDrawings([]);
+    setSelectedDrawingId(null);
+    setAlerts([]);
+    setPaperPositions([]);
+    setClosedTrades([]);
+    setPaperEquity(100_000);
+    setFavorites([...DEFAULT_MOBILE_FAVORITES]);
+    setCloudModalOpen(false);
+    setActiveSheet('none');
+  }, []);
+
+  const handleAddDrawing = (d: ChartDrawingObject) => {
+    const stamped: ChartDrawingObject = {
+      ...d,
+      instrumentId: normalizeInstrumentIdForSync(d.instrumentId),
+      updatedAtMs: d.updatedAtMs ?? Date.now(),
+    };
+    setDrawings((prev) => [...prev, stamped]);
+    setActiveTool('cursor');
+  };
+
+  const handleUpdateDrawing = (updated: ChartDrawingObject) => {
+    const nowMs = Date.now();
+    const stamped: ChartDrawingObject = {
+      ...updated,
+      instrumentId: normalizeInstrumentIdForSync(updated.instrumentId),
+      updatedAtMs: nowMs,
+    };
+    setDrawings((prev) => prev.map((d) => (d.id === stamped.id ? stamped : d)));
+    // Keep any alert attached to a moved Horizontal Ray / Horizontal Line synced to its new price!
+    if ((stamped.tool === 'hray' || stamped.tool === 'hline') && stamped.points[0]) {
+      const nextPrice = stamped.points[0].price;
+      if (Number.isFinite(nextPrice) && nextPrice > 0) {
+        setAlerts((prev) => {
+          let changed = false;
+          const next = prev.map((al) => {
+            if (al.drawingId !== stamped.id || al.targetPrice === nextPrice) return al;
+            changed = true;
+            return { ...al, targetPrice: nextPrice, updatedAtMs: nowMs };
+          });
+          return changed ? next : prev;
+        });
+      }
+    }
+  };
+
+  const handleDeleteDrawing = (id: string) => {
+    sharedCloudSyncClient.recordLocalDeletion('drawing', id);
+    setDrawings((prev) => prev.filter((d) => d.id !== id));
+    // Also clean up any alert linked to this drawing
+    const linkedAlertIds = alertsRef.current.filter((a) => a.drawingId === id).map((a) => a.id);
+    if (linkedAlertIds.length > 0) {
+      sharedCloudSyncClient.recordLocalDeletions(
+        linkedAlertIds.map((entityKey) => ({ entityType: 'alert' as const, entityKey })),
+      );
+      setAlerts((prev) => prev.filter((a) => a.drawingId !== id));
+    }
+    if (selectedDrawingId === id) {
+      setSelectedDrawingId(null);
+      setDrawingAlertModalOpen(false);
+    }
+  };
+
+  const handleClearSymbolDrawings = () => {
+    const removedIds = drawings
+      .filter((d) => isSameInstrumentId(d.instrumentId, activeSymbol.id))
+      .map((d) => d.id);
+    if (removedIds.length > 0) {
+      const removedSet = new Set(removedIds);
+      const linkedAlertIds = alertsRef.current
+        .filter((a) => a.drawingId && removedSet.has(a.drawingId))
+        .map((a) => a.id);
+      sharedCloudSyncClient.recordLocalDeletions([
+        ...removedIds.map((entityKey) => ({ entityType: 'drawing' as const, entityKey })),
+        ...linkedAlertIds.map((entityKey) => ({ entityType: 'alert' as const, entityKey })),
+      ]);
+      if (linkedAlertIds.length > 0) {
+        setAlerts((prev) => prev.filter((a) => !a.drawingId || !removedSet.has(a.drawingId)));
+      }
+    }
+    setDrawings((prev) => prev.filter((d) => !isSameInstrumentId(d.instrumentId, activeSymbol.id)));
+    setSelectedDrawingId(null);
+    setDrawingAlertModalOpen(false);
+  };
+
+  const handleAddIndicator = (tpl: (typeof MOBILE_INDICATOR_TEMPLATES)[number]) => {
+    const nowMs = Date.now();
+    const next: IndicatorConfig = {
+      id: `ind_${tpl.typeId}_${nowMs.toString(36)}`,
+      typeId: tpl.typeId,
+      name:
+        tpl.defaultParams.period !== undefined
+          ? `${tpl.name.split(' ')[0]} ${tpl.defaultParams.period}`
+          : tpl.name,
+      enabled: true,
+      updatedAtMs: nowMs,
+      params: { ...tpl.defaultParams },
+      color: tpl.color,
+      mtfTimeframe: 'chart',
+    };
+    setIndicators((prev) => [...prev, next]);
+  };
+
+  const handleDeleteIndicator = (id: string) => {
+    sharedCloudSyncClient.recordLocalDeletion('indicator', id);
+    setIndicators((prev) => prev.filter((ind) => ind.id !== id));
+  };
+
+  const handleToggleIndicatorVisible = (id: string) => {
+    setIndicators((prev) =>
+      prev.map((ind) => (ind.id === id ? { ...ind, enabled: !ind.enabled, updatedAtMs: Date.now() } : ind)),
+    );
+  };
+
+  const handleCreateAlert = (e: React.FormEvent) => {
+    e.preventDefault();
+    const kind = normalizeAlertSourceKind(alertSourceKind);
+    const target = Number(alertTargetPrice);
+    const threshold = Number(alertThreshold);
+    const period = Math.max(2, Math.min(300, Math.round(Number(alertPeriod) || 14)));
+    if (kind === 'price' && (!Number.isFinite(target) || target <= 0)) return;
+    if (kind === 'indicator_rsi' && (!Number.isFinite(threshold) || threshold < 0 || threshold > 100)) return;
+    if (kind !== 'price' && !Number.isFinite(threshold)) return;
+    const nowMs = Date.now();
+    const item: PriceAlertItem = {
+      id: `al_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      instrumentId: normalizeInstrumentIdForSync(activeSymbol.id),
+      symbol: activeSymbol.symbol,
+      displayName: activeSymbol.displayName,
+      targetPrice: kind === 'price' ? target : threshold,
+      condition: alertCondition,
+      triggerMode: 'once',
+      status: 'ACTIVE',
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      sourceKind: kind,
+      indicatorPeriod: kind !== 'price' ? period : undefined,
+      indicatorThreshold: kind !== 'price' ? threshold : undefined,
+      playSound: true,
+      showToast: true,
+    };
+    setAlerts((prev) => [item, ...prev]);
+    if (!notificationsEnabled) {
+      void requestMobileNotificationPermission().then((res) => {
+        if (res.granted) setNotificationsEnabled(true);
+      });
+    }
+  };
+
+  const handleSaveDrawingAlert = (payload: {
+    drawing: ChartDrawingObject;
+    condition: PriceAlertCondition;
+    triggerMode: PriceAlertTriggerMode;
+    message: string;
+  }) => {
+    const target = payload.drawing.points[0]?.price;
+    if (!Number.isFinite(target) || (target ?? 0) <= 0) return;
+    const nowMs = Date.now();
+    const existing = alertsRef.current.find((a) => a.drawingId === payload.drawing.id) ?? null;
+    if (existing) {
+      setAlerts((prev) =>
+        prev.map((a) =>
+          a.id === existing.id
+            ? {
+                ...a,
+                targetPrice: target!,
+                condition: payload.condition,
+                triggerMode: payload.triggerMode,
+                message: payload.message || undefined,
+                status: 'ACTIVE',
+                updatedAtMs: nowMs,
+              }
+            : a,
+        ),
+      );
+    } else {
+      const item: PriceAlertItem = {
+        id: `al_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        instrumentId: normalizeInstrumentIdForSync(activeSymbol.id),
+        symbol: activeSymbol.symbol,
+        displayName: activeSymbol.displayName,
+        targetPrice: target!,
+        condition: payload.condition,
+        triggerMode: payload.triggerMode,
+        message: payload.message || undefined,
+        drawingId: payload.drawing.id,
+        status: 'ACTIVE',
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        sourceKind: 'price',
+        playSound: true,
+        showToast: true,
+      };
+      setAlerts((prev) => [item, ...prev]);
+    }
+    setDrawingAlertModalOpen(false);
+    triggerMobileHaptic('success', hapticsEnabled);
+    const label = payload.drawing.tool === 'hray' ? 'Horizontal Ray' : 'Horizontal Line';
+    showToast(`${label} alert set @ ${target!.toFixed(activeSymbol.pricePrecision)}`, 3_000);
+    if (!notificationsEnabled) {
+      void requestMobileNotificationPermission().then((res) => {
+        if (res.granted) setNotificationsEnabled(true);
+      });
+    }
+  };
+
+  const handleDeleteAlert = (id: string) => {
+    sharedCloudSyncClient.recordLocalDeletion('alert', id);
+    setAlerts((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const resolveOptionUnderlyingInstrument = useCallback(
+    (optProvider: 'NSE' | 'COINDCX', underlyingRaw: string): MobileSymbolEntry | null => {
+      const und = underlyingRaw.trim().toUpperCase();
+      if (optProvider === 'NSE') {
+        const candidates =
+          und === 'NIFTY'
+            ? ['NIFTY50', 'NIFTY', 'NIFTY 50']
+            : und === 'BANKNIFTY'
+              ? ['BANKNIFTY', 'NIFTYBANK']
+              : [und];
+        const match = mobileCatalog.find(
+          (s) =>
+            (s.provider === 'FYERS' || s.provider === 'NSE' || s.category === 'INDIAN') &&
+            candidates.includes(s.symbol.toUpperCase().replace(/\s+/g, '')),
+        );
+        if (match) return match;
+        const isIdx = und === 'NIFTY' || und === 'BANKNIFTY' || und === 'FINNIFTY' || und === 'MIDCPNIFTY' || und === 'NIFTYNXT50';
+        const normSym = und === 'NIFTY' ? 'NIFTY50' : und;
+        const synthetic: MobileSymbolEntry = {
+          id: `FYERS:${isIdx ? 'INDEX' : 'STOCK'}:${normSym}`,
+          symbol: normSym,
+          displayName: `${normSym} (NSE)`,
+          category: 'INDIAN',
+          provider: 'FYERS',
+          productType: isIdx ? 'INDEX' : 'STOCK',
+          providerPair: `NSE:${normSym}${isIdx ? '-INDEX' : '-EQ'}`,
+          pricePrecision: 2,
+          pipSize: 0.05,
+        };
+        setMobileCatalog((prev) => (prev.some((x) => x.id === synthetic.id) ? prev : [...prev, synthetic]));
+        return synthetic;
+      }
+
+      const targetSym = `${und}USDT`;
+      const cdxMatch =
+        mobileCatalog.find(
+          (s) =>
+            s.provider.startsWith('COINDCX') &&
+            s.symbol.toUpperCase() === targetSym,
+        ) ??
+        mobileCatalog.find(
+          (s) =>
+            s.provider.startsWith('BINANCE') &&
+            s.symbol.toUpperCase() === targetSym,
+        );
+      if (cdxMatch) return cdxMatch;
+      const synthetic: MobileSymbolEntry = {
+        id: `COINDCX:FUTURES:${targetSym}`,
+        symbol: targetSym,
+        displayName: `${und} / USDT Perp (CoinDCX)`,
+        category: 'CRYPTO',
+        provider: 'COINDCX_FUTURES',
+        productType: 'FUTURES',
+        providerPair: `B-${und}_USDT`,
+        pricePrecision: und === 'BTC' || und === 'ETH' ? 2 : 4,
+        pipSize: und === 'BTC' || und === 'ETH' ? 0.01 : 0.0001,
+      };
+      setMobileCatalog((prev) => (prev.some((x) => x.id === synthetic.id) ? prev : [...prev, synthetic]));
+      return synthetic;
+    },
+    [mobileCatalog],
+  );
+
+  const handleOpenOptionUnderlyingChart = useCallback(
+    (optProvider: 'NSE' | 'COINDCX', underlyingRaw: string) => {
+      const target = resolveOptionUnderlyingInstrument(optProvider, underlyingRaw);
+      if (target) {
+        setSelectedInstrumentId(target.id);
+      }
+      setMobilePrimaryTab('chart');
+    },
+    [resolveOptionUnderlyingInstrument],
+  );
+
+  const handleCreateOptionStrikeAlert = useCallback(
+    (payload: { provider: 'NSE' | 'COINDCX'; underlying: string; strike: number; spotPrice: number }) => {
+      if (!Number.isFinite(payload.strike) || payload.strike <= 0) return;
+      const inst = resolveOptionUnderlyingInstrument(payload.provider, payload.underlying);
+      const nowMs = Date.now();
+      const condition: PriceAlertCondition =
+        payload.spotPrice > 0 && payload.strike < payload.spotPrice ? 'crossing_down' : 'crossing_up';
+      const item: PriceAlertItem = {
+        id: `al_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        instrumentId: normalizeInstrumentIdForSync(inst?.id || `${payload.provider}:${payload.underlying}`),
+        symbol: inst?.symbol || payload.underlying,
+        displayName: inst?.displayName || `${payload.underlying} (${payload.provider})`,
+        targetPrice: payload.strike,
+        condition,
+        triggerMode: 'once',
+        message: `${payload.provider} ${payload.underlying} Option Strike ${payload.strike}`,
+        status: 'ACTIVE',
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        sourceKind: 'price',
+        playSound: true,
+        showToast: true,
+      };
+      setAlerts((prev) => [item, ...prev]);
+      showToast(`${payload.underlying} strike alert set @ ${payload.strike}`, 3_000);
+      if (!notificationsEnabled) {
+        void requestMobileNotificationPermission().then((res) => {
+          if (res.granted) setNotificationsEnabled(true);
+        });
+      }
+    },
+    [resolveOptionUnderlyingInstrument, notificationsEnabled, showToast],
+  );
+
+  // Simulated Paper Trade handlers + Favorites & Fullscreen helpers
+  const handleToggleFavorite = useCallback(
+    (instrumentId: string) => {
+      triggerMobileHaptic('light', hapticsEnabled);
+      favoritesUpdatedAtRef.current = Date.now();
+      setFavorites((prev) =>
+        prev.includes(instrumentId) ? prev.filter((id) => id !== instrumentId) : [instrumentId, ...prev],
+      );
+    },
+    [hapticsEnabled],
+  );
+
+  const handleToggleMobileFullscreen = useCallback(() => {
+    triggerMobileHaptic('medium', hapticsEnabled);
+    setMobileFullscreen((prev) => {
+      const next = !prev;
+      if (next) setActiveSheet('none');
+      void setMobileLandscapeFullscreen(next);
+      return next;
+    });
+  }, [hapticsEnabled]);
+
+  const handlePlacePaperTrade = (side: 'LONG' | 'SHORT') => {
+    const px = liveQuotePrice ?? latestBar?.close ?? null;
+    const qty = Number(paperQtyInput);
+    if (px === null || !Number.isFinite(px) || px <= 0 || !Number.isFinite(qty) || qty <= 0) return;
+    const notional = px * qty;
+    if (notional > Math.max(0, paperEquity)) {
+      triggerMobileHaptic('medium', hapticsEnabled);
+      showToast(`Insufficient paper balance ($${paperEquity.toFixed(0)} available)`, 3_500);
+      return;
+    }
+    triggerMobileHaptic('success', hapticsEnabled);
+    const pos: WebPaperPosition = {
+      id: `pos_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      instrumentId: activeSymbol.id,
+      symbol: activeSymbol.symbol,
+      side,
+      qty,
+      entryPrice: px,
+      openedAtMs: Date.now(),
+      pricePrecision: activeSymbol.pricePrecision,
+    };
+    setPaperPositions((prev) => [pos, ...prev]);
+    const toast = `${side === 'LONG' ? 'Bought' : 'Sold'} ${qty} ${activeSymbol.symbol} @ ${px.toFixed(activeSymbol.pricePrecision)}`;
+    showToast(toast, 3_500);
+  };
+
+  const handleClosePaperPosition = (pos: WebPaperPosition) => {
+    triggerMobileHaptic('medium', hapticsEnabled);
+    let currentPx: number | undefined;
+    if (isSameInstrumentId(pos.instrumentId, activeSymbol.id)) {
+      currentPx = liveQuotePrice ?? latestBar?.close;
+    } else {
+      currentPx = watchlistQuotes[pos.instrumentId]?.price;
+      if (currentPx === undefined) {
+        for (const [k, q] of Object.entries(watchlistQuotes)) {
+          if (isSameInstrumentId(k, pos.instrumentId)) {
+            currentPx = q.price;
+            break;
+          }
+        }
+      }
+    }
+    const exitPx = currentPx !== undefined && Number.isFinite(currentPx) && currentPx > 0 ? currentPx : pos.entryPrice;
+    const pnl =
+      pos.side === 'LONG'
+        ? (exitPx - pos.entryPrice) * pos.qty
+        : (pos.entryPrice - exitPx) * pos.qty;
+    setPaperEquity((eq) => Math.round((eq + pnl) * 100) / 100);
+    setPaperPositions((prev) => prev.filter((p) => p.id !== pos.id));
+    setClosedTrades((prev) => [
+      {
+        id: `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        symbol: pos.symbol,
+        side: pos.side,
+        qty: pos.qty,
+        entryPrice: pos.entryPrice,
+        exitPrice: exitPx,
+        pnl: Math.round(pnl * 100) / 100,
+        closedAtMs: Date.now(),
+      },
+      ...prev.slice(0, 29),
+    ]);
+  };
+
+  const handleResetPaperAccount = () => {
+    triggerMobileHaptic('medium', hapticsEnabled);
+    setPaperEquity(100_000);
+    setPaperPositions([]);
+    setClosedTrades([]);
+  };
+
+  const handleCloudAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSyncMsg(null);
+    sharedCloudSyncClient.setServerUrl(workerUrlInput);
+    try {
+      if (authMode === 'reset') {
+        if (!otpSent || otpCode.replace(/\D/g, '').length < 6) {
+          const sent = await sharedCloudSyncClient.requestEmailOtp(email, 'reset');
+          setOtpSent(true);
+          setSyncMsg({
+            ok: true,
+            text: sent.devPreviewCode
+              ? `Reset code sent (Dev: ${sent.devPreviewCode})`
+              : `6-digit reset code sent to ${sent.email}. Enter code + new password below.`,
+          });
+          return;
+        }
+        await sharedCloudSyncClient.resetPasswordWithOtp(email, otpCode.replace(/\D/g, ''), password);
+        const res = await runCloudSync();
+        setSyncMsg({
+          ok: true,
+          text: res ? `Password reset & Synced (${res.pushedCount} up / ${res.pulledCount} down)` : 'Password reset & Auto-Sync ON',
+        });
+        setPassword('');
+        setOtpCode('');
+        setOtpSent(false);
+        return;
+      }
+      if (authMode === 'otp') {
+        if (!otpSent || otpCode.replace(/\D/g, '').length < 6) {
+          const sent = await sharedCloudSyncClient.requestEmailOtp(email, 'login');
+          setOtpSent(true);
+          setSyncMsg({
+            ok: true,
+            text: sent.devPreviewCode
+              ? `Code sent (Dev: ${sent.devPreviewCode})`
+              : `6-digit code sent to ${sent.email}. Enter it below.`,
+          });
+          return;
+        }
+        await sharedCloudSyncClient.verifyEmailOtp(email, otpCode.replace(/\D/g, ''));
+        const res = await runCloudSync();
+        setSyncMsg({
+          ok: true,
+          text: res ? `Verified & Synced (${res.pushedCount} up / ${res.pulledCount} down)` : 'Verified & Auto-Sync ON',
+        });
+        setOtpCode('');
+        setOtpSent(false);
+        return;
+      }
+      if (authMode === 'register') {
+        await sharedCloudSyncClient.register(email, password);
+      } else {
+        await sharedCloudSyncClient.login(email, password);
+      }
+      const res = await runCloudSync();
+      setSyncMsg({
+        ok: true,
+        text: res ? `Synced (${res.pushedCount} up / ${res.pulledCount} down)` : 'Signed in · Auto-Sync ON',
+      });
+      setPassword('');
+    } catch (err) {
+      setSyncMsg({ ok: false, text: err instanceof Error ? err.message : 'Auth failed' });
+    }
+  };
+
+  const handleMobileGoogleLogin = async () => {
+    setSyncMsg(null);
+    sharedCloudSyncClient.setServerUrl(workerUrlInput);
+    setGooglePending(true);
+    oauthAbortRef.current = false;
+    try {
+      await runMobileGoogleOAuthFlow({
+        cloudClient: sharedCloudSyncClient,
+        abortRef: oauthAbortRef,
+        onInfo: (msg) => setSyncMsg(msg ? { ok: true, text: msg } : null),
+        onError: (msg) => setSyncMsg(msg ? { ok: false, text: msg } : null),
+        onAuthenticated: () => {
+          void runCloudSync()
+            .then((res) =>
+              setSyncMsg({
+                ok: true,
+                text: res
+                  ? `Google Synced (${res.pushedCount} up / ${res.pulledCount} down)`
+                  : 'Google Signed In · Auto-Sync ON',
+              }),
+            )
+            .catch((err) =>
+              setSyncMsg({ ok: false, text: err instanceof Error ? err.message : 'Sync failed' }),
+            );
+        },
+      });
+    } catch (err) {
+      setSyncMsg({ ok: false, text: err instanceof Error ? err.message : 'Google Sign-In failed' });
+    } finally {
+      setGooglePending(false);
+    }
+  };
+
+  const latestBar = candles.length > 0 ? candles[candles.length - 1] : null;
+  const earliestBar = candles.length > 0 ? candles[0] : null;
+  const liveQuotePrice = liveActiveQuote?.price ?? watchlistQuotes[activeSymbol.id]?.price ?? null;
+  const displayOpen = legend?.open ?? latestBar?.open ?? null;
+  const displayPrice = legend?.close ?? liveQuotePrice ?? latestBar?.close ?? null;
+  const barDelta = displayOpen !== null && displayPrice !== null ? displayPrice - displayOpen : null;
+  const barDeltaPct =
+    barDelta !== null && displayOpen && displayOpen > 0 ? (barDelta / displayOpen) * 100 : null;
+  const isBullBar = (barDelta ?? 0) >= 0;
+
+  const nseCatalogCount = useMemo(
+    () => mobileCatalog.filter((s) => s.provider === 'FYERS' || s.provider === 'NSE').length,
+    [mobileCatalog],
+  );
+
+  const filteredSymbolsAll = useMemo(() => {
+    const q = symbolQuery.trim().toUpperCase();
+    return mobileCatalog.filter((s) => {
+      if (symbolExchangeFilter === 'BINANCE' && !s.provider.startsWith('BINANCE')) return false;
+      if (symbolExchangeFilter === 'COINDCX' && !s.provider.startsWith('COINDCX')) return false;
+      if (symbolExchangeFilter === 'FOREX' && s.provider !== 'EXNESS_API') return false;
+      if (symbolExchangeFilter === 'FYERS' && s.provider !== 'FYERS' && s.provider !== 'NSE') return false;
+      if (!q) return true;
+      return (
+        s.symbol.includes(q) ||
+        s.displayName.toUpperCase().includes(q) ||
+        s.category.includes(q) ||
+        s.provider.includes(q) ||
+        ((s.provider === 'FYERS' || s.provider === 'NSE') && 'NSE'.includes(q)) ||
+        (s.provider === 'EXNESS_API' && 'SWISSQUOTE'.includes(q))
+      );
+    });
+  }, [mobileCatalog, symbolQuery, symbolExchangeFilter]);
+
+  const filteredSymbols = useMemo(
+    () => filteredSymbolsAll.slice(0, symbolPickerLimit),
+    [filteredSymbolsAll, symbolPickerLimit],
+  );
+
+  const dockWatchlistSymbols = useMemo(() => {
+    const q = watchlistQuery.trim().toUpperCase();
+    return mobileCatalog
+      .filter((s) => {
+        if (watchlistCategory !== 'ALL' && s.category !== watchlistCategory) return false;
+        if (!q) return true;
+        return s.symbol.includes(q) || s.displayName.toUpperCase().includes(q);
+      })
+      .slice(0, 100);
+  }, [mobileCatalog, watchlistCategory, watchlistQuery]);
+
+  const filteredIndicatorTemplates = useMemo(() => {
+    const q = indicatorSearch.trim().toLowerCase();
+    if (!q) return MOBILE_INDICATOR_TEMPLATES;
+    return MOBILE_INDICATOR_TEMPLATES.filter(
+      (t) => t.name.toLowerCase().includes(q) || t.category.toLowerCase().includes(q),
+    );
+  }, [indicatorSearch]);
+
+  const activeAlertsForSymbol = alerts.filter((a) => isSameInstrumentId(a.instrumentId, activeSymbol.id));
+  const symbolDrawings = drawings.filter((d) => isSameInstrumentId(d.instrumentId, activeSymbol.id));
+  const selectedDrawing = useMemo(() => {
+    if (!selectedDrawingId || drawingsHidden) return null;
+    const found = drawings.find((d) => d.id === selectedDrawingId) ?? null;
+    if (!found) return null;
+    const matchesActive =
+      isSameInstrumentId(found.instrumentId, activeSymbol.id) ||
+      found.instrumentId === `SYM:${activeSymbol.id.split(':').pop() || ''}`;
+    return matchesActive ? found : null;
+  }, [drawings, selectedDrawingId, drawingsHidden, activeSymbol.id]);
+
+  const alertDrawingIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const al of alerts) {
+      if (al.drawingId && al.status === 'ACTIVE' && isSameInstrumentId(al.instrumentId, activeSymbol.id)) {
+        ids.add(al.drawingId);
+      }
+    }
+    return ids;
+  }, [alerts, activeSymbol.id]);
+
+  const selectedDrawingAlert = useMemo(
+    () => (selectedDrawing ? alerts.find((a) => a.drawingId === selectedDrawing.id) ?? null : null),
+    [alerts, selectedDrawing],
+  );
+  const activeVpCount =
+    (vpConfig.vrvp ? 1 : 0) +
+    (vpConfig.svp ? 1 : 0) +
+    (vpConfig.pvp ? 1 : 0) +
+    (vpConfig.vdp ? 1 : 0) +
+    (vpConfig.developingLevels ? 1 : 0) +
+    (vpConfig.tpo ? 1 : 0);
+  const enabledIndicatorCount = indicators.filter((i) => i.enabled).length + activeVpCount;
+  const filteredVpIndicators = useMemo(() => {
+    const q = indicatorSearch.trim().toLowerCase();
+    if (!q) return MOBILE_VP_INDICATORS;
+    return MOBILE_VP_INDICATORS.filter(
+      (vp) =>
+        vp.name.toLowerCase().includes(q) ||
+        vp.subtitle.toLowerCase().includes(q) ||
+        'volume profile delta tpo'.includes(q),
+    );
+  }, [indicatorSearch]);
+
+  const openUnrealizedPnl = useMemo(() => {
+    let total = 0;
+    for (const pos of paperPositions) {
+      let px: number | undefined;
+      if (isSameInstrumentId(pos.instrumentId, activeSymbol.id)) {
+        px = liveQuotePrice ?? latestBar?.close;
+      } else {
+        px = watchlistQuotes[pos.instrumentId]?.price;
+        if (px === undefined) {
+          for (const [k, q] of Object.entries(watchlistQuotes)) {
+            if (isSameInstrumentId(k, pos.instrumentId)) {
+              px = q.price;
+              break;
+            }
+          }
+        }
+      }
+      const mark = px !== undefined && Number.isFinite(px) && px > 0 ? px : pos.entryPrice;
+      total += pos.side === 'LONG' ? (mark - pos.entryPrice) * pos.qty : (pos.entryPrice - mark) * pos.qty;
+    }
+    return total;
+  }, [paperPositions, activeSymbol.id, liveQuotePrice, latestBar?.close, watchlistQuotes]);
+
+  const historySpanLabel = earliestBar
+    ? `${candles.length.toLocaleString()} bars · since ${formatHistoryDate(earliestBar.openTimeMs)}`
+    : '';
+
+  // Reusable Cloud Sync Auth/Connected Panel (used inside Desktop Modal & Mobile Bottom Sheet)
+  const renderCloudSyncBody = () => (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <input
+        type="text"
+        value={workerUrlInput}
+        onChange={(e) => setWorkerUrlInput(e.target.value)}
+        placeholder="Cloudflare Worker URL (https://insiderview-cloud-sync...workers.dev)"
+        style={{
+          backgroundColor: P.inputBg,
+          border: `1px solid ${P.borderStrong}`,
+          borderRadius: 7,
+          padding: '7px 10px',
+          color: P.text,
+          fontSize: 11.5,
+        }}
+      />
+      {!cloudState.user ? (
+        <form onSubmit={handleCloudAuth} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <button
+            type="button"
+            disabled={googlePending}
+            onClick={() => void handleMobileGoogleLogin()}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8,
+              padding: '9px 12px',
+              borderRadius: 7,
+              border: `1px solid ${P.borderStrong}`,
+              backgroundColor: P.surfaceAlt,
+              color: P.textStrong,
+              fontSize: 12.5,
+              fontWeight: 600,
+              cursor: googlePending ? 'wait' : 'pointer',
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="#EA4335" d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.7-2.6C16.9 3.3 14.7 2.4 12 2.4 6.7 2.4 2.4 6.7 2.4 12s4.3 9.6 9.6 9.6c5.5 0 9.2-3.9 9.2-9.4 0-.6-.1-1.1-.2-1.6H12z" />
+            </svg>
+            <span>{googlePending ? 'Waiting for Google Sign-In...' : 'Continue with Google'}</span>
+          </button>
+
+          <div style={{ display: 'flex', gap: 5 }}>
+            {(['login', 'otp', 'register', 'reset'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => {
+                  setAuthMode(m);
+                  setOtpSent(false);
+                  setSyncMsg(null);
+                }}
+                style={{
+                  flex: 1,
+                  padding: '6px 0',
+                  borderRadius: 6,
+                  border: `1px solid ${authMode === m ? P.accent : P.borderStrong}`,
+                  backgroundColor: authMode === m ? P.accentSoft : P.inputBg,
+                  color: authMode === m ? P.accentText : P.muted,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {m === 'login' ? 'Password' : m === 'otp' ? 'Email OTP' : m === 'register' ? 'Register' : 'Reset'}
+              </button>
+            ))}
+          </div>
+          <input
+            type="email"
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="Email address"
+            style={{
+              backgroundColor: P.inputBg,
+              border: `1px solid ${P.borderStrong}`,
+              borderRadius: 7,
+              padding: '8px 10px',
+              color: P.text,
+              fontSize: 12,
+            }}
+          />
+          {authMode === 'otp' || authMode === 'reset' ? (
+            otpSent && (
+              <>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder={authMode === 'reset' ? 'Enter 6-digit reset code' : 'Enter 6-digit email code'}
+                  style={{
+                    backgroundColor: P.inputBg,
+                    border: `1px solid ${P.accent}`,
+                    borderRadius: 7,
+                    padding: '8px 10px',
+                    color: '#38BDF8',
+                    fontSize: 14,
+                    fontWeight: 700,
+                    letterSpacing: 6,
+                    textAlign: 'center',
+                  }}
+                />
+                {authMode === 'reset' && (
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="New Password (min 8 chars)"
+                    style={{
+                      backgroundColor: P.inputBg,
+                      border: `1px solid ${P.borderStrong}`,
+                      borderRadius: 7,
+                      padding: '8px 10px',
+                      color: P.text,
+                      fontSize: 12,
+                    }}
+                  />
+                )}
+              </>
+            )
+          ) : (
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Password (min 8 chars)"
+              style={{
+                backgroundColor: P.inputBg,
+                border: `1px solid ${P.borderStrong}`,
+                borderRadius: 7,
+                padding: '8px 10px',
+                color: P.text,
+                fontSize: 12,
+              }}
+            />
+          )}
+          <button
+            type="submit"
+            style={{
+              padding: '9px 12px',
+              borderRadius: 7,
+              border: 'none',
+              backgroundColor: P.accent,
+              color: '#FFFFFF',
+              fontSize: 12.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            {authMode === 'reset'
+              ? otpSent && otpCode.length === 6
+                ? 'Reset Password & Sync'
+                : 'Send 6-Digit Reset Code'
+              : authMode === 'otp'
+                ? otpSent && otpCode.length === 6
+                  ? 'Verify 6-Digit Code & Sync'
+                  : 'Send 6-Digit Email Code'
+                : authMode === 'login'
+                  ? 'Sign In & Sync With Desktop'
+                  : 'Create Account & Sync'}
+          </button>
+        </form>
+      ) : (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            padding: '10px 12px',
+            borderRadius: 8,
+            backgroundColor: isLight ? '#ECFDF5' : 'rgba(16, 185, 129, 0.1)',
+            border: `1px solid ${isLight ? '#6EE7B7' : 'rgba(16, 185, 129, 0.35)'}`,
+          }}
+        >
+          <div style={{ fontSize: 12 }}>
+            <div style={{ color: isLight ? '#047857' : '#34D399', fontWeight: 700 }}>{cloudState.user.email}</div>
+            <div style={{ fontSize: 11, color: P.muted }}>
+              {drawings.length} drawings · {indicators.length} indicators · {alerts.length} alerts
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '5px 9px',
+                borderRadius: 999,
+                border: '1px solid rgba(16,185,129,0.4)',
+                backgroundColor: 'rgba(16,185,129,0.14)',
+                color: isLight ? '#047857' : '#34D399',
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              <CheckCircle2 size={12} />
+              Auto-Sync ON
+            </span>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              title="Sign Out"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '6px 9px',
+                borderRadius: 6,
+                border: '1px solid rgba(239,68,68,0.45)',
+                backgroundColor: 'rgba(239,68,68,0.12)',
+                color: '#FCA5A5',
+                fontSize: 11.5,
+                cursor: 'pointer',
+              }}
+            >
+              <LogOut size={12} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {syncMsg && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            fontSize: 11.5,
+            color: syncMsg.ok ? (isLight ? '#047857' : '#34D399') : '#FCA5A5',
+          }}
+        >
+          {syncMsg.ok ? <CheckCircle2 size={13} /> : <CloudOff size={13} />}
+          <span>{syncMsg.text}</span>
+        </div>
+      )}
+    </div>
+  );
+
+  // Reusable Alerts Panel (used inside Desktop Right Dock & Mobile Alerts Sheet)
+  const renderAlertsBody = () => (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <form onSubmit={handleCreateAlert} style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+          <select
+            value={normalizeAlertSourceKind(alertSourceKind)}
+            onChange={(e) => {
+              const nextKind = e.target.value as AlertSourceKind;
+              setAlertSourceKind(nextKind);
+              if (nextKind === 'indicator_rsi') {
+                setAlertPeriod('14');
+                setAlertThreshold('70');
+              } else if (nextKind === 'indicator_ema') {
+                setAlertPeriod('20');
+                setAlertThreshold('0');
+              } else if (nextKind === 'indicator_supertrend') {
+                setAlertPeriod('10');
+                setAlertThreshold('0');
+              } else {
+                setAlertThreshold('0');
+              }
+            }}
+            style={{
+              backgroundColor: P.inputBg,
+              border: `1px solid ${P.borderStrong}`,
+              borderRadius: 6,
+              padding: '6px 8px',
+              color: P.text,
+              fontSize: 11.5,
+            }}
+          >
+            <option value="price">Price Alert</option>
+            <option value="indicator_rsi">RSI Alert</option>
+            <option value="indicator_ema">EMA Cross</option>
+            <option value="indicator_supertrend">Supertrend</option>
+            <option value="indicator_vwap">VWAP Cross</option>
+            <option value="indicator_macd">MACD Cross</option>
+          </select>
+          <select
+            value={alertCondition}
+            onChange={(e) => setAlertCondition(e.target.value as PriceAlertCondition)}
+            style={{
+              backgroundColor: P.inputBg,
+              border: `1px solid ${P.borderStrong}`,
+              borderRadius: 6,
+              padding: '6px 8px',
+              color: P.text,
+              fontSize: 11.5,
+            }}
+          >
+            <option value="crossing_up">Crossing Up</option>
+            <option value="crossing_down">Crossing Down</option>
+            <option value="crossing">Crossing Either</option>
+            <option value="greater_than">Greater Than</option>
+            <option value="less_than">Less Than</option>
+          </select>
+        </div>
+
+        {alertSourceKind === 'price' ? (
+          <input
+            type="number"
+            step="any"
+            value={alertTargetPrice}
+            onChange={(e) => setAlertTargetPrice(e.target.value)}
+            placeholder={`Target price (${activeSymbol.symbol})`}
+            style={{
+              backgroundColor: P.inputBg,
+              border: `1px solid ${P.borderStrong}`,
+              borderRadius: 6,
+              padding: '7px 9px',
+              color: P.text,
+              fontSize: 12,
+            }}
+          />
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+            <input
+              type="number"
+              value={alertPeriod}
+              onChange={(e) => setAlertPeriod(e.target.value)}
+              placeholder="Period"
+              style={{
+                backgroundColor: P.inputBg,
+                border: `1px solid ${P.borderStrong}`,
+                borderRadius: 6,
+                padding: '6px 8px',
+                color: P.text,
+                fontSize: 12,
+              }}
+            />
+            <input
+              type="number"
+              step="any"
+              value={alertThreshold}
+              onChange={(e) => setAlertThreshold(e.target.value)}
+              placeholder="Level"
+              style={{
+                backgroundColor: P.inputBg,
+                border: `1px solid ${P.borderStrong}`,
+                borderRadius: 6,
+                padding: '6px 8px',
+                color: P.text,
+                fontSize: 12,
+              }}
+            />
+          </div>
+        )}
+
+        <button
+          type="submit"
+          style={{
+            padding: '7px 10px',
+            borderRadius: 6,
+            border: 'none',
+            backgroundColor: P.accent,
+            color: '#FFFFFF',
+            fontSize: 12,
+            fontWeight: 600,
+            cursor: 'pointer',
+          }}
+        >
+          + Create Alert ({activeSymbol.symbol})
+        </button>
+      </form>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {alerts.length === 0 ? (
+          <div style={{ fontSize: 11.5, color: P.muted, textAlign: 'center', padding: '14px 6px' }}>
+            No active alerts yet. Create one above — alerts sync with Desktop automatically.
+          </div>
+        ) : (
+          alerts.map((al) => (
+            <div
+              key={al.id}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+                padding: '7px 9px',
+                borderRadius: 7,
+                backgroundColor: P.inputBg,
+                border: `1px solid ${al.status === 'TRIGGERED' ? 'rgba(16,185,129,0.5)' : P.borderStrong}`,
+                fontSize: 11.5,
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 700, color: P.textStrong }}>
+                  {al.symbol} · {al.drawingId ? 'H-RAY ALERT' : (al.sourceKind || 'price').toUpperCase()}
+                </div>
+                <div style={{ fontSize: 10.5, color: P.muted }}>
+                  {al.condition.replace('_', ' ')} @ {al.targetPrice}
+                  {al.message ? ` · ${al.message}` : ''}
+                  {al.status === 'TRIGGERED' ? ' · Triggered' : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleDeleteAlert(al.id)}
+                style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 3 }}
+                aria-label="Delete Alert"
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+
+  // Require authentication before opening Mobile/Web charts (matches Insiderview Desktop AuthScreen!)
+  if (!isAuthenticated) {
+    return <MobileAuthGate onAuthenticated={() => void runCloudSync().catch(() => {})} />;
+  }
+
+  return (
+    <div
+      data-testid="mobile-companion-app"
+      data-layout-mode={isDesktopWeb ? 'desktop-web' : 'mobile'}
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        width: '100%',
+        height: '100%',
+        backgroundColor: P.bg,
+        color: P.text,
+        userSelect: 'none',
+      }}
+    >
+      {triggeredToast && (
+        <div
+          data-testid="mobile-triggered-toast"
+          style={{
+            position: 'fixed',
+            top: 'calc(12px + env(safe-area-inset-top, 0px))',
+            right: 14,
+            zIndex: 90,
+            maxWidth: 'calc(100vw - 28px)',
+            padding: '8px 12px',
+            borderRadius: 8,
+            backgroundColor: 'rgba(16, 185, 129, 0.94)',
+            color: '#06281E',
+            fontSize: 12,
+            fontWeight: 700,
+            boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+            pointerEvents: 'none',
+          }}
+        >
+          🔔 {triggeredToast}
+        </div>
+      )}
+      {/* ==================== TOP HEADER BAR (Desktop Pro Toolbar / Mobile Compact Bar) ==================== */}
+      {(isDesktopWeb || (!mobileFullscreen && mobilePrimaryTab === 'chart')) && (
+      <header
+        data-testid={isDesktopWeb ? 'web-desktop-shell' : 'web-mobile-header'}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: isDesktopWeb ? 8 : 6,
+          padding: isDesktopWeb ? '0 10px' : '7px 8px',
+          paddingTop: isDesktopWeb ? 0 : 'calc(7px + env(safe-area-inset-top, 0px))',
+          height: isDesktopWeb ? 44 : 'auto',
+          minHeight: 44,
+          backgroundColor: P.surface,
+          borderBottom: `1px solid ${P.border}`,
+          flexWrap: isDesktopWeb ? 'nowrap' : 'wrap',
+          zIndex: 30,
+        }}
+      >
+        {/* Brand Logo (Desktop Web) */}
+        {isDesktopWeb && (
+          <div
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 7,
+              paddingRight: 8,
+              borderRight: `1px solid ${P.border}`,
+              flexShrink: 0,
+            }}
+          >
+            <div
+              style={{
+                width: 24,
+                height: 24,
+                borderRadius: 6,
+                background: 'linear-gradient(135deg, #2962FF 0%, #3B82F6 100%)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#FFFFFF',
+                boxShadow: '0 2px 8px rgba(41,98,255,0.35)',
+              }}
+            >
+              <Activity size={14} strokeWidth={2.5} />
+            </div>
+            <span style={{ fontSize: 13.5, fontWeight: 800, color: P.textStrong, letterSpacing: '-0.02em' }}>
+              Insiderview
+            </span>
+            <span
+              style={{
+                fontSize: 9.5,
+                fontWeight: 700,
+                padding: '1px 5px',
+                borderRadius: 4,
+                backgroundColor: P.accentSoft,
+                color: P.accentText,
+                letterSpacing: '0.04em',
+              }}
+            >
+              WEB
+            </span>
+          </div>
+        )}
+
+        {/* Symbol Picker Button */}
+        <button
+          type="button"
+          data-testid="mobile-symbol-btn"
+          onClick={() => setSymbolPickerOpen(true)}
+          title="Search Symbol (Ctrl+K)"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '5px 10px',
+            borderRadius: 7,
+            border: `1px solid ${P.borderStrong}`,
+            backgroundColor: P.surfaceAlt,
+            color: P.textStrong,
+            fontSize: 12.5,
+            fontWeight: 700,
+            cursor: 'pointer',
+            flexShrink: 0,
+          }}
+        >
+          <Search size={13} color="#38BDF8" />
+          <span>{activeSymbol.symbol}</span>
+          {isDesktopWeb && (
+            <span style={{ fontSize: 10, color: P.muted, fontWeight: 600 }}>
+              {activeSymbol.category}
+            </span>
+          )}
+        </button>
+
+        {/* Timeframe Compact Dropdown (Desktop Web Top Bar — shifted to Bottom Bar on Mobile!) */}
+        {isDesktopWeb && (
+        <div style={{ position: 'relative', flexShrink: 0 }}>
+          <button
+            type="button"
+            data-testid="mobile-timeframe-btn"
+            aria-label="Select Timeframe"
+            onClick={() => {
+              setTimeframeDropdownOpen((o) => !o);
+              setChartTypeDropdownOpen(false);
+              setIndicatorsDropdownOpen(false);
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: '5px 9px',
+              borderRadius: 7,
+              border: `1px solid ${timeframeDropdownOpen ? P.accent : P.borderStrong}`,
+              backgroundColor: timeframeDropdownOpen ? P.accentSoft : P.surfaceAlt,
+              color: timeframeDropdownOpen ? P.accentText : P.textStrong,
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            <span>{timeframe}</span>
+            <span style={{ fontSize: 9, opacity: 0.75 }}>▾</span>
+          </button>
+
+          {timeframeDropdownOpen && (
+            <>
+              <div
+                onClick={() => setTimeframeDropdownOpen(false)}
+                style={{ position: 'fixed', inset: 0, zIndex: 54 }}
+              />
+              <div
+                data-testid="mobile-timeframe-menu"
+                style={{
+                  position: 'absolute',
+                  top: 'calc(100% + 6px)',
+                  left: 0,
+                  zIndex: 55,
+                  width: 210,
+                  padding: 8,
+                  borderRadius: 10,
+                  backgroundColor: P.surface,
+                  border: `1px solid ${P.borderStrong}`,
+                  boxShadow: '0 14px 36px rgba(0,0,0,0.48)',
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(3, 1fr)',
+                  gap: 5,
+                }}
+              >
+                {MOBILE_TIMEFRAMES.map((tf) => {
+                  const active = timeframe === tf;
+                  return (
+                    <button
+                      key={tf}
+                      type="button"
+                      data-testid={`mobile-tf-opt-${tf}`}
+                      onClick={() => {
+                        triggerMobileHaptic('light', hapticsEnabled);
+                        setTimeframe(tf);
+                        setTimeframeDropdownOpen(false);
+                      }}
+                      style={{
+                        padding: '7px 4px',
+                        borderRadius: 7,
+                        border: `1px solid ${active ? P.accent : P.border}`,
+                        backgroundColor: active ? P.accent : P.surfaceAlt,
+                        color: active ? '#FFFFFF' : P.text,
+                        fontSize: 12,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {tf}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+        )}
+
+        {/* Chart / Candle Type Icon Button + Dropdown */}
+        <div style={{ position: 'relative', flexShrink: 0 }}>
+          <button
+            type="button"
+            data-testid="mobile-chart-type-btn"
+            aria-label="Chart Type"
+            title={MOBILE_CHART_TYPES.find((c) => c.id === chartType)?.label || 'Candles'}
+            onClick={() => {
+              setChartTypeDropdownOpen((o) => !o);
+              setTimeframeDropdownOpen(false);
+              setIndicatorsDropdownOpen(false);
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 3,
+              padding: '5px 8px',
+              borderRadius: 7,
+              border: `1px solid ${chartTypeDropdownOpen ? P.accent : P.borderStrong}`,
+              backgroundColor: chartTypeDropdownOpen ? P.accentSoft : P.surfaceAlt,
+              color: P.textStrong,
+              cursor: 'pointer',
+            }}
+          >
+            <ChartTypeGlyph type={chartType} size={15} color={P.textStrong} />
+            <span style={{ fontSize: 9, opacity: 0.75 }}>▾</span>
+          </button>
+
+          {chartTypeDropdownOpen && (
+            <>
+              <div
+                onClick={() => setChartTypeDropdownOpen(false)}
+                style={{ position: 'fixed', inset: 0, zIndex: 54 }}
+              />
+              <div
+                data-testid="mobile-chart-type-menu"
+                style={{
+                  position: 'absolute',
+                  top: 'calc(100% + 6px)',
+                  left: 0,
+                  zIndex: 55,
+                  minWidth: 168,
+                  padding: 6,
+                  borderRadius: 10,
+                  backgroundColor: P.surface,
+                  border: `1px solid ${P.borderStrong}`,
+                  boxShadow: '0 14px 36px rgba(0,0,0,0.48)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 3,
+                }}
+              >
+                {MOBILE_CHART_TYPES.map((ct) => {
+                  const active = chartType === ct.id;
+                  return (
+                    <button
+                      key={ct.id}
+                      type="button"
+                      data-testid={`mobile-ct-opt-${ct.id}`}
+                      onClick={() => {
+                        triggerMobileHaptic('light', hapticsEnabled);
+                        setChartType(ct.id);
+                        setChartTypeDropdownOpen(false);
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 9,
+                        padding: '7px 10px',
+                        borderRadius: 7,
+                        border: 'none',
+                        backgroundColor: active ? P.accentSoft : 'transparent',
+                        color: active ? P.accentText : P.text,
+                        fontSize: 12,
+                        fontWeight: active ? 700 : 600,
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <ChartTypeGlyph type={ct.id} size={15} color={active ? P.accentText : P.text} />
+                      <span>{ct.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Mobile Indicators & Timeframe moved cleanly to Bottom Chart Bar */}
+
+        {/* Desktop Pro Action Controls: Indicators · Load History · Fit View · Theme */}
+        {isDesktopWeb && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 5,
+              paddingLeft: 8,
+              borderLeft: `1px solid ${P.border}`,
+              flexShrink: 0,
+            }}
+          >
+            <button
+              type="button"
+              data-testid="web-indicators-btn"
+              onClick={() => setIndicatorsModalOpen(true)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '5px 9px',
+                borderRadius: 7,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: P.text,
+                fontSize: 11.5,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <SlidersHorizontal size={12} color="#38BDF8" />
+              <span>Indicators</span>
+              {enabledIndicatorCount > 0 && (
+                <span
+                  style={{
+                    fontSize: 10,
+                    padding: '0 5px',
+                    borderRadius: 999,
+                    backgroundColor: P.accentSoft,
+                    color: P.accentText,
+                    fontWeight: 700,
+                  }}
+                >
+                  {enabledIndicatorCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="web-load-history-btn"
+              disabled={backfillingHistory || !hasMoreHistory}
+              onClick={() => void loadOlderHistory()}
+              title={
+                hasMoreHistory
+                  ? 'Load 500 older historical candles (also auto-loads as you scroll left)'
+                  : 'All available historical candles loaded'
+              }
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '5px 9px',
+                borderRadius: 7,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: hasMoreHistory ? P.text : P.muted,
+                fontSize: 11.5,
+                fontWeight: 600,
+                cursor: backfillingHistory || !hasMoreHistory ? 'default' : 'pointer',
+                opacity: hasMoreHistory ? 1 : 0.6,
+              }}
+            >
+              <History size={12} color={backfillingHistory ? '#FBBF24' : '#38BDF8'} />
+              <span>{backfillingHistory ? 'Loading...' : hasMoreHistory ? '+History' : 'Full History'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => controllerRef.current?.fitContent()}
+              title="Reset / Fit Chart View"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 28,
+                height: 28,
+                borderRadius: 7,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: P.muted,
+                cursor: 'pointer',
+              }}
+            >
+              <Maximize2 size={13} />
+            </button>
+
+            <button
+              type="button"
+              data-testid="web-theme-toggle-btn"
+              onClick={() => setAppTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title={`Switch to ${isLight ? 'Dark' : 'Light'} Theme`}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 28,
+                height: 28,
+                borderRadius: 7,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: isLight ? '#D97706' : '#FBBF24',
+                cursor: 'pointer',
+              }}
+            >
+              {isLight ? <Moon size={13} /> : <Sun size={13} />}
+            </button>
+          </div>
+        )}
+
+        {/* Right Side: Live Price + Market Closed Badge + Cloud Sync Badge + Right Dock Toggle */}
+        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 7, flexShrink: 0 }}>
+          {displayPrice !== null && (() => {
+            const showLivePriceColor = isOnline && isMarketOpen;
+            const headerPriceColor = !showLivePriceColor ? P.muted : isBullBar ? P.green : P.red;
+            return (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span
+                  ref={liveTickDotRef}
+                  data-testid="mobile-header-price-dot"
+                  aria-hidden="true"
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 999,
+                    backgroundColor: !showLivePriceColor ? '#64748B' : isBullBar ? P.green : P.red,
+                    boxShadow: !showLivePriceColor
+                      ? 'none'
+                      : isBullBar
+                        ? '0 0 7px rgba(16,185,129,0.75)'
+                        : '0 0 7px rgba(244,63,94,0.75)',
+                    transition: 'background-color 120ms ease, box-shadow 120ms ease',
+                    flexShrink: 0,
+                  }}
+                />
+                <span
+                  ref={livePriceSpanRef}
+                  data-testid="mobile-header-price"
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 700,
+                    color: headerPriceColor,
+                    textShadow: 'none',
+                    fontVariantNumeric: 'tabular-nums',
+                    transition: 'color 90ms ease',
+                  }}
+                >
+                  {displayPrice.toFixed(activeSymbol.pricePrecision)}
+                </span>
+                {!isMarketOpen && (
+                  <span
+                    data-testid="mobile-market-closed-badge"
+                    style={{
+                      fontSize: 9,
+                      fontWeight: 800,
+                      letterSpacing: '0.03em',
+                      padding: '1.5px 5px',
+                      borderRadius: 4,
+                      backgroundColor: isLight ? '#E2E8F0' : 'rgba(100, 116, 139, 0.24)',
+                      color: isLight ? '#475569' : '#94A3B8',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    CLOSED
+                  </span>
+                )}
+                {isDesktopWeb && barDeltaPct !== null && (
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      color: headerPriceColor,
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {barDeltaPct >= 0 ? '+' : ''}
+                    {barDeltaPct.toFixed(2)}%
+                  </span>
+                )}
+              </div>
+            );
+          })()}
+
+          {isDesktopWeb && (
+            <button
+              type="button"
+              data-testid="mobile-cloud-badge"
+              onClick={() => setCloudModalOpen((o) => !o)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '5px 10px',
+                borderRadius: 999,
+                border: `1px solid ${cloudState.user ? 'rgba(16,185,129,0.5)' : P.borderStrong}`,
+                backgroundColor: cloudState.user
+                  ? isLight
+                    ? '#ECFDF5'
+                    : 'rgba(16,185,129,0.14)'
+                  : P.surfaceAlt,
+                color: cloudState.user ? (isLight ? '#047857' : '#6EE7B7') : P.muted,
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <Cloud size={12} />
+              <span>
+                {cloudState.user
+                  ? cloudState.user.displayName || 'Synced'
+                  : 'Sign In · Sync'}
+              </span>
+            </button>
+          )}
+
+          {!isDesktopWeb && (
+            <button
+              type="button"
+              data-testid="mobile-header-fullscreen-btn"
+              title="Landscape Fullscreen Chart"
+              aria-label="Landscape Fullscreen Chart"
+              onClick={handleToggleMobileFullscreen}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 28,
+                height: 28,
+                borderRadius: 999,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: P.text,
+                cursor: 'pointer',
+              }}
+            >
+              <Maximize2 size={12} />
+            </button>
+          )}
+
+          {!isDesktopWeb && cloudState.user && (
+            <button
+              type="button"
+              data-testid="mobile-header-logout-btn"
+              title="Sign Out"
+              aria-label="Sign Out"
+              onClick={handleSignOut}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 28,
+                height: 28,
+                borderRadius: 999,
+                border: '1px solid rgba(239,68,68,0.4)',
+                backgroundColor: 'rgba(239,68,68,0.1)',
+                color: '#FCA5A5',
+                cursor: 'pointer',
+              }}
+            >
+              <LogOut size={12} />
+            </button>
+          )}
+
+          {isDesktopWeb && (
+            <button
+              type="button"
+              data-testid="web-toggle-dock-btn"
+              onClick={() => setRightDockOpen((o) => !o)}
+              title={rightDockOpen ? 'Collapse Right Watchlist Dock' : 'Expand Right Watchlist Dock'}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 28,
+                height: 28,
+                borderRadius: 7,
+                border: `1px solid ${rightDockOpen ? P.accent : P.borderStrong}`,
+                backgroundColor: rightDockOpen ? P.accentSoft : P.surfaceAlt,
+                color: rightDockOpen ? P.accentText : P.muted,
+                cursor: 'pointer',
+              }}
+            >
+              <PanelRight size={14} />
+            </button>
+          )}
+        </div>
+      </header>
+      )}
+
+      {/* Offline / No Internet Connection Banner */}
+      {!isOnline && (
+        <div
+          data-testid="mobile-offline-banner"
+          role="status"
+          aria-live="assertive"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 7,
+            padding: '6px 12px',
+            backgroundColor: 'rgba(239, 68, 68, 0.16)',
+            borderBottom: '1px solid rgba(239, 68, 68, 0.42)',
+            color: isLight ? '#B91C1C' : '#FCA5A5',
+            fontSize: 11.5,
+            fontWeight: 700,
+            letterSpacing: '0.01em',
+            flexShrink: 0,
+            zIndex: 35,
+          }}
+        >
+          <WifiOff size={13} aria-hidden="true" />
+          <span>No internet connection</span>
+        </div>
+      )}
+
+      {/* ==================== MIDDLE WORKSPACE ROW (Left Rail + Chart + Right Dock OR Mobile Primary Tabs) ==================== */}
+      <div style={{ flex: 1, display: 'flex', minHeight: 0, overflow: 'hidden', position: 'relative' }}>
+        {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'watchlist' && (
+          <MobileWatchlistScreen
+            palette={P}
+            symbols={mobileCatalog}
+            activeInstrumentId={activeSymbol.id}
+            quotes={watchlistQuotes}
+            favorites={favorites}
+            onToggleFavorite={handleToggleFavorite}
+            onSelectSymbol={(id) => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setSelectedInstrumentId(id);
+              setMobilePrimaryTab('chart');
+            }}
+            onRefreshQuotes={() => {
+              void loadFullMobileCatalog(true);
+              void refreshWatchlistQuotesNow(true);
+            }}
+          />
+        )}
+
+        {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'options' && (
+          <Suspense
+            fallback={
+              <div
+                style={{
+                  flex: 1,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: P.bg,
+                  color: P.muted,
+                  fontSize: 12.5,
+                }}
+              >
+                Loading Options…
+              </div>
+            }
+          >
+            <LazyMobileOptionChainScreen
+              palette={P}
+              workerBaseUrl={effectiveWorkerUrl}
+              activeSymbol={activeSymbol}
+              activeSpotPrice={displayPrice}
+              isOnline={isOnline}
+              hapticsEnabled={hapticsEnabled}
+              onOpenUnderlyingChart={handleOpenOptionUnderlyingChart}
+              onCreateStrikeAlert={handleCreateOptionStrikeAlert}
+            />
+          </Suspense>
+        )}
+
+        {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'scanner' && (
+          <MobileScannerScreen
+            palette={P}
+            symbols={mobileCatalog}
+            quotes={watchlistQuotes}
+            favorites={favorites}
+            onToggleFavorite={handleToggleFavorite}
+            onSelectSymbol={(id) => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setSelectedInstrumentId(id);
+              setMobilePrimaryTab('chart');
+            }}
+          />
+        )}
+
+        {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'trade' && (
+          <MobileTradeAlertsScreen
+            palette={P}
+            activeSymbol={activeSymbol}
+            livePrice={displayPrice}
+            paperEquity={paperEquity}
+            openUnrealizedPnl={openUnrealizedPnl}
+            positions={paperPositions}
+            closedTrades={closedTrades}
+            quotes={watchlistQuotes}
+            qtyInput={paperQtyInput}
+            onQtyInputChange={setPaperQtyInput}
+            onPlaceOrder={handlePlacePaperTrade}
+            onClosePosition={handleClosePaperPosition}
+            onResetPaperAccount={handleResetPaperAccount}
+            onOpenChartSymbol={(id) => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setSelectedInstrumentId(id);
+              setMobilePrimaryTab('chart');
+            }}
+            alertsCount={alerts.length}
+            renderAlertsBody={renderAlertsBody}
+          />
+        )}
+
+        {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'menu' && (
+          <MobileMenuScreen
+            palette={P}
+            cloudState={cloudState}
+            theme={appTheme}
+            onChangeTheme={(nextTheme) => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setAppTheme(nextTheme);
+            }}
+            showQuickTradeOverlay={showMobileQuickTrade}
+            onToggleQuickTradeOverlay={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setShowMobileQuickTrade((v) => !v);
+            }}
+            showVolumeProfile={showMobileVolumeProfile}
+            onToggleVolumeProfile={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setShowMobileVolumeProfile((v) => !v);
+            }}
+            hapticsEnabled={hapticsEnabled}
+            onToggleHaptics={() => setHapticsEnabled((v) => !v)}
+            notificationsEnabled={notificationsEnabled}
+            onRequestNotifications={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              void requestMobileNotificationPermission().then((res) => {
+                setNotificationsEnabled(res.granted);
+                showToast(
+                  res.granted
+                    ? 'System price alert notifications enabled.'
+                    : 'Enable notifications in Android Settings for alert banners.',
+                  3_500,
+                );
+              });
+            }}
+            onTestAlertNotification={() => {
+              triggerMobileHaptic('success', hapticsEnabled);
+              void showMobileAlertNotification({
+                title: `Insiderview Test Alert · ${activeSymbol.symbol}`,
+                body: `Alert channel active on ${activeSymbol.symbol} (${timeframe}).`,
+                symbol: activeSymbol.symbol,
+              }).then((ok) => {
+                showToast(
+                  ok
+                    ? 'Test system notification dispatched.'
+                    : 'Allow notification permission first to receive tray alerts.',
+                  3_000,
+                );
+              });
+            }}
+            telemetrySnapshot={getMobileTelemetrySnapshot()}
+            appUpdate={mobileAppUpdate}
+            isCheckingUpdate={isCheckingMobileUpdate}
+            onCheckForUpdates={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setIsCheckingMobileUpdate(true);
+              void checkForMobileAppUpdate({
+                currentVersion: nativeVersionRef.current,
+                serverUrl: cloudState.serverUrl,
+              })
+                .then((res) => {
+                  setMobileAppUpdate(res);
+                  if (res.status === 'update-available' && res.latestVersion) {
+                    showToast(`Update v${res.latestVersion} is ready to install!`, 4_000);
+                  } else if (res.status === 'up-to-date') {
+                    showToast(`You are on the latest version (v${res.currentVersion}).`, 2_800);
+                  } else if (res.error) {
+                    showToast(`Update check failed: ${res.error}`, 3_500);
+                  }
+                })
+                .finally(() => setIsCheckingMobileUpdate(false));
+            }}
+            onInstallAppUpdate={() => {
+              triggerMobileHaptic('success', hapticsEnabled);
+              if (isNativeCapacitorApp()) {
+                const targetUrl = mobileAppUpdate?.apkDownloadUrl || mobileAppUpdate?.releaseUrl;
+                if (targetUrl) {
+                  void openNativeExternalBrowser(targetUrl);
+                  showToast('Downloading signed APK update in browser — tap to install in-place.', 4_500);
+                }
+              } else {
+                void triggerWebAppReloadForUpdate();
+              }
+            }}
+            drawingsCount={drawings.length}
+            indicatorsCount={indicators.length}
+            alertsCount={alerts.length}
+            favoritesCount={favorites.length}
+            onSignOut={handleSignOut}
+          />
+        )}
+        {/* 1. LEFT VERTICAL DRAWING TOOLS RAIL (Desktop Web >= 960px) */}
+        {isDesktopWeb && (
+          <aside
+            data-testid="web-left-drawing-rail"
+            style={{
+              width: 44,
+              flexShrink: 0,
+              backgroundColor: P.surface,
+              borderRight: `1px solid ${P.border}`,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              padding: '8px 0',
+              gap: 4,
+              zIndex: 25,
+            }}
+          >
+            {DRAWING_RAIL_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTool === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={item.label}
+                  onClick={() => setActiveTool(item.id)}
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: 7,
+                    border: `1px solid ${isActive ? P.accent : 'transparent'}`,
+                    backgroundColor: isActive ? P.accentSoft : 'transparent',
+                    color: isActive ? P.accentText : P.muted,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Icon size={15} />
+                </button>
+              );
+            })}
+
+            <div style={{ width: 22, height: 1, backgroundColor: P.border, margin: '4px 0' }} />
+
+            <button
+              type="button"
+              title={drawingsHidden ? 'Show All Drawings' : 'Hide All Drawings'}
+              onClick={() => setDrawingsHidden((h) => !h)}
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: 7,
+                border: 'none',
+                backgroundColor: drawingsHidden ? P.accentSoft : 'transparent',
+                color: drawingsHidden ? P.accentText : P.muted,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+              }}
+            >
+              {drawingsHidden ? <EyeOff size={15} /> : <Eye size={15} />}
+            </button>
+
+            <button
+              type="button"
+              title="Undo Last Drawing"
+              onClick={() => {
+                const last = symbolDrawings[symbolDrawings.length - 1];
+                if (last) handleDeleteDrawing(last.id);
+              }}
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: 7,
+                border: 'none',
+                backgroundColor: 'transparent',
+                color: P.muted,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+              }}
+            >
+              <Undo2 size={15} />
+            </button>
+
+            <button
+              type="button"
+              title="Clear Drawings on Symbol"
+              onClick={handleClearSymbolDrawings}
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: 7,
+                border: 'none',
+                backgroundColor: 'transparent',
+                color: '#F87171',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+              }}
+            >
+              <Trash2 size={15} />
+            </button>
+          </aside>
+        )}
+
+        {/* 2. CENTER FULL-BLEED 60 FPS CHART STAGE + PAPER TRADING DRAWER */}
+        <div
+          style={{
+            flex: 1,
+            display: isDesktopWeb || mobileFullscreen || mobilePrimaryTab === 'chart' ? 'flex' : 'none',
+            flexDirection: 'column',
+            minWidth: 0,
+            overflow: 'hidden',
+          }}
+        >
+          <main style={{ flex: 1, position: 'relative', overflow: 'hidden', minHeight: 220 }}>
+            {/* Clean Chart Top-Left: Quick Buy / Sell Bar + Drawing Hint (when drawing) + Active Indicator Chips */}
+            {((!isDesktopWeb && showMobileQuickTrade && !mobileFullscreen && displayPrice !== null) ||
+              (activeTool !== 'cursor' && activeTool !== 'crosshair') ||
+              indicators.length > 0) && (
+              <div
+                style={{
+                  position: 'absolute',
+                  top: 8,
+                  left: 10,
+                  zIndex: 18,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'flex-start',
+                  gap: 5,
+                  maxWidth: 'calc(100% - 88px)',
+                  pointerEvents: 'none',
+                }}
+              >
+                {/* Mobile TradingView-Style Left-Top Quick Sell / Buy Buttons */}
+                {!isDesktopWeb && showMobileQuickTrade && !mobileFullscreen && displayPrice !== null && (
+                  <div
+                    data-testid="mobile-quick-trade-bar"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onTouchStart={(e) => e.stopPropagation()}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      padding: 2.5,
+                      borderRadius: 8,
+                      backgroundColor: P.legendBg,
+                      border: `1px solid ${P.borderStrong}`,
+                      backdropFilter: 'blur(6px)',
+                      pointerEvents: 'auto',
+                      boxShadow: '0 4px 12px rgba(0,0,0,0.28)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      data-testid="mobile-quick-sell-btn"
+                      onClick={() => {
+                        setSelectedDrawingId(null);
+                        setDrawingSettingsOpen(false);
+                        handlePlacePaperTrade('SHORT');
+                      }}
+                      style={{
+                        display: 'inline-flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        minWidth: 62,
+                        padding: '3px 8px',
+                        borderRadius: 6,
+                        border: 'none',
+                        backgroundColor: '#F23645',
+                        color: '#FFFFFF',
+                        cursor: 'pointer',
+                        lineHeight: 1.15,
+                      }}
+                    >
+                      <span style={{ fontSize: 8.5, fontWeight: 700, opacity: 0.92, letterSpacing: '0.04em' }}>
+                        SELL
+                      </span>
+                      <span style={{ fontSize: 10.5, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
+                        {displayPrice.toFixed(activeSymbol.pricePrecision)}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="mobile-quick-buy-btn"
+                      onClick={() => {
+                        setSelectedDrawingId(null);
+                        setDrawingSettingsOpen(false);
+                        handlePlacePaperTrade('LONG');
+                      }}
+                      style={{
+                        display: 'inline-flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        minWidth: 62,
+                        padding: '3px 8px',
+                        borderRadius: 6,
+                        border: 'none',
+                        backgroundColor: '#2962FF',
+                        color: '#FFFFFF',
+                        cursor: 'pointer',
+                        lineHeight: 1.15,
+                      }}
+                    >
+                      <span style={{ fontSize: 8.5, fontWeight: 700, opacity: 0.92, letterSpacing: '0.04em' }}>
+                        BUY
+                      </span>
+                      <span style={{ fontSize: 10.5, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
+                        {displayPrice.toFixed(activeSymbol.pricePrecision)}
+                      </span>
+                    </button>
+                  </div>
+                )}
+                {activeTool !== 'cursor' && activeTool !== 'crosshair' && (
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      fontSize: 11,
+                      color: '#FBBF24',
+                      fontWeight: 700,
+                      backgroundColor: P.legendBg,
+                      padding: '4px 9px',
+                      borderRadius: 6,
+                      border: `1px solid ${P.border}`,
+                      backdropFilter: 'blur(4px)',
+                      pointerEvents: 'auto',
+                    }}
+                  >
+                    <span>
+                      {activeTool === 'brush'
+                        ? 'Drag on chart to draw'
+                        : `Tap chart to place ${DRAWING_RAIL_ITEMS.find((t) => t.id === activeTool)?.label || activeTool}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTool('cursor')}
+                      aria-label="Cancel drawing tool"
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        color: P.muted,
+                        padding: 0,
+                        display: 'inline-flex',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
+
+                {/* Active Indicators with 1-Click Hide/Show Eye + Remove */}
+                {indicators.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, pointerEvents: 'auto' }}>
+                    {indicators.map((ind) => (
+                      <div
+                        key={ind.id}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                          padding: '2px 7px',
+                          borderRadius: 5,
+                          backgroundColor: P.legendBg,
+                          border: `1px solid ${P.border}`,
+                          fontSize: 10.5,
+                          color: ind.enabled ? P.text : P.muted,
+                          opacity: ind.enabled ? 1 : 0.62,
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 999,
+                            backgroundColor: ind.color || '#38BDF8',
+                            display: 'inline-block',
+                          }}
+                        />
+                        <span style={{ fontWeight: 600 }}>{ind.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleIndicatorVisible(ind.id)}
+                          title={ind.enabled ? 'Hide indicator from chart' : 'Show indicator on chart'}
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            color: P.muted,
+                            cursor: 'pointer',
+                            padding: 1,
+                            display: 'inline-flex',
+                          }}
+                        >
+                          {ind.enabled ? <Eye size={11} /> : <EyeOff size={11} />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteIndicator(ind.id)}
+                          title="Remove indicator"
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            color: P.muted,
+                            cursor: 'pointer',
+                            padding: 1,
+                            display: 'inline-flex',
+                          }}
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Silent TradingView-style left-scroll historical backfill (no intrusive banner) */}
+            {void backfillingHistory}
+            {void loadingCandles}
+
+            {/* Subtle Desktop-Style Bottom-Left Insiderview Watermark */}
+            <div
+              style={{
+                position: 'absolute',
+                bottom: 34,
+                left: 12,
+                zIndex: 8,
+                pointerEvents: 'none',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                opacity: 0.36,
+                fontSize: 11.5,
+                fontWeight: 700,
+                color: P.muted,
+              }}
+            >
+              <Activity size={13} color={P.accent} />
+              <span>Insiderview</span>
+            </div>
+
+            {feedError && isOnline && (
+              <div
+                style={{
+                  position: 'absolute',
+                  top: 60,
+                  left: 10,
+                  right: 10,
+                  zIndex: 25,
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  backgroundColor: 'rgba(239, 68, 68, 0.16)',
+                  border: '1px solid rgba(239, 68, 68, 0.45)',
+                  color: isLight ? '#B91C1C' : '#FCA5A5',
+                  fontSize: 12,
+                }}
+              >
+                {feedError}
+              </div>
+            )}
+
+            {selectedDrawing && (
+              <div
+                data-testid="mobile-selected-drawing-bar"
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                style={{
+                  position: 'absolute',
+                  bottom: 84,
+                  left: '50%',
+                  transform: 'translateX(-50%)',
+                  zIndex: 25,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '4px 6px',
+                  borderRadius: 11,
+                  backgroundColor: P.surface,
+                  border: `1px solid ${P.borderStrong}`,
+                  boxShadow: '0 8px 24px rgba(0,0,0,0.48)',
+                }}
+              >
+                {/* Color Swatch Icon */}
+                <button
+                  type="button"
+                  data-testid="mobile-drawing-quick-color-btn"
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    setDrawingSettingsOpen(true);
+                  }}
+                  aria-label="Drawing Color"
+                  title="Drawing Color"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: 32,
+                    height: 32,
+                    borderRadius: 8,
+                    border: `1px solid ${P.borderStrong}`,
+                    backgroundColor: P.surfaceAlt,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 14,
+                      height: 14,
+                      borderRadius: 999,
+                      backgroundColor: selectedDrawing.color || '#38BDF8',
+                      border: '1.8px solid rgba(255,255,255,0.6)',
+                    }}
+                  />
+                </button>
+
+                {/* Line Width Quick Cycle Icon (1px -> 2px -> 3px -> 4px) */}
+                <button
+                  type="button"
+                  data-testid="mobile-drawing-quick-width-btn"
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    const curW = selectedDrawing.lineWidth || 2;
+                    const nextW = ((curW % 4) + 1) as 1 | 2 | 3 | 4;
+                    handleUpdateDrawing({ ...selectedDrawing, lineWidth: nextW });
+                  }}
+                  aria-label="Line Width"
+                  title={`Line Width (${selectedDrawing.lineWidth || 2}px)`}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: 32,
+                    height: 32,
+                    borderRadius: 8,
+                    border: `1px solid ${P.borderStrong}`,
+                    backgroundColor: P.surfaceAlt,
+                    color: P.textStrong,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 16,
+                      height: Math.max(1, Math.min(4, selectedDrawing.lineWidth || 2)),
+                      borderRadius: 2,
+                      backgroundColor: 'currentColor',
+                    }}
+                  />
+                </button>
+
+                {/* Line Style Quick Cycle Icon (Solid -> Dashed -> Dotted) */}
+                <button
+                  type="button"
+                  data-testid="mobile-drawing-quick-style-btn"
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    const curS = selectedDrawing.lineStyle || 'solid';
+                    const nextS = curS === 'solid' ? 'dashed' : curS === 'dashed' ? 'dotted' : 'solid';
+                    handleUpdateDrawing({ ...selectedDrawing, lineStyle: nextS });
+                  }}
+                  aria-label="Line Style"
+                  title={`Line Style (${selectedDrawing.lineStyle || 'solid'})`}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: 32,
+                    height: 32,
+                    borderRadius: 8,
+                    border: `1px solid ${P.borderStrong}`,
+                    backgroundColor: P.surfaceAlt,
+                    color: P.textStrong,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <svg width="18" height="6" viewBox="0 0 18 6" aria-hidden="true">
+                    <line
+                      x1="1"
+                      y1="3"
+                      x2="17"
+                      y2="3"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeDasharray={
+                        selectedDrawing.lineStyle === 'dashed'
+                          ? '5 3'
+                          : selectedDrawing.lineStyle === 'dotted'
+                            ? '2 2.5'
+                            : undefined
+                      }
+                    />
+                  </svg>
+                </button>
+
+                {/* Full Drawing Settings Icon */}
+                <button
+                  type="button"
+                  data-testid="mobile-drawing-settings-btn"
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    setDrawingSettingsOpen(true);
+                  }}
+                  aria-label="Drawing Settings"
+                  title="Drawing Settings"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: 32,
+                    height: 32,
+                    borderRadius: 8,
+                    border: `1px solid ${P.accent}`,
+                    backgroundColor: P.accentSoft,
+                    color: P.accentText,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Settings size={15} />
+                </button>
+
+                {/* Alert Bell Icon (Horizontal Ray & Horizontal Line) */}
+                {(selectedDrawing.tool === 'hray' || selectedDrawing.tool === 'hline') && (
+                  <button
+                    type="button"
+                    data-testid="mobile-drawing-alert-btn"
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setDrawingAlertModalOpen(true);
+                    }}
+                    aria-label={selectedDrawingAlert ? 'Edit Horizontal Ray Alert' : 'Set Horizontal Ray Alert'}
+                    title={selectedDrawingAlert ? 'Edit Alert on Ray' : 'Set Alert on Ray'}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      width: 32,
+                      height: 32,
+                      borderRadius: 8,
+                      border: `1px solid ${selectedDrawingAlert?.status === 'ACTIVE' ? '#F59E0B' : P.borderStrong}`,
+                      backgroundColor:
+                        selectedDrawingAlert?.status === 'ACTIVE' ? 'rgba(245,158,11,0.18)' : P.surfaceAlt,
+                      color: selectedDrawingAlert?.status === 'ACTIVE' ? '#FBBF24' : P.textStrong,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Bell size={14} />
+                  </button>
+                )}
+
+                {/* Lock / Unlock Icon */}
+                <button
+                  type="button"
+                  data-testid="mobile-drawing-lock-btn"
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    handleUpdateDrawing({
+                      ...selectedDrawing,
+                      locked: !selectedDrawing.locked,
+                    });
+                  }}
+                  aria-label={selectedDrawing.locked ? 'Unlock Drawing' : 'Lock Drawing'}
+                  title={selectedDrawing.locked ? 'Unlock Drawing' : 'Lock Drawing'}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: 32,
+                    height: 32,
+                    borderRadius: 8,
+                    border: `1px solid ${selectedDrawing.locked ? '#F59E0B' : P.borderStrong}`,
+                    backgroundColor: selectedDrawing.locked ? 'rgba(245,158,11,0.16)' : P.surfaceAlt,
+                    color: selectedDrawing.locked ? '#FBBF24' : P.muted,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {selectedDrawing.locked ? <Lock size={14} /> : <Unlock size={14} />}
+                </button>
+
+                {/* Delete Icon */}
+                <button
+                  type="button"
+                  data-testid="mobile-drawing-delete-btn"
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    handleDeleteDrawing(selectedDrawing.id);
+                  }}
+                  aria-label="Delete Drawing"
+                  title="Delete Drawing"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: 32,
+                    height: 32,
+                    borderRadius: 8,
+                    border: '1px solid rgba(239,68,68,0.55)',
+                    backgroundColor: 'rgba(239,68,68,0.18)',
+                    color: isLight ? '#B91C1C' : '#FCA5A5',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            )}
+
+            <div
+              ref={chartHostRef}
+              data-testid="mobile-chart-host"
+              onPointerDown={() => {
+                if (selectedDrawingId !== null || drawingSettingsOpen || drawingAlertModalOpen) {
+                  setSelectedDrawingId(null);
+                  setDrawingSettingsOpen(false);
+                  setDrawingAlertModalOpen(false);
+                  chartTouchTapRef.current.lastTapMs = 0;
+                  chartTouchTapRef.current.dismissedDrawingAtMs = Date.now();
+                }
+              }}
+              onMouseDown={() => {
+                if (selectedDrawingId !== null || drawingSettingsOpen || drawingAlertModalOpen) {
+                  setSelectedDrawingId(null);
+                  setDrawingSettingsOpen(false);
+                  setDrawingAlertModalOpen(false);
+                  chartTouchTapRef.current.lastTapMs = 0;
+                  chartTouchTapRef.current.dismissedDrawingAtMs = Date.now();
+                }
+              }}
+              onTouchStart={(e) => {
+                if (selectedDrawingId !== null || drawingSettingsOpen || drawingAlertModalOpen) {
+                  setSelectedDrawingId(null);
+                  setDrawingSettingsOpen(false);
+                  setDrawingAlertModalOpen(false);
+                  chartTouchTapRef.current.moved = true;
+                  chartTouchTapRef.current.lastTapMs = 0;
+                  chartTouchTapRef.current.dismissedDrawingAtMs = Date.now();
+                  return;
+                }
+                if (e.touches.length !== 1 || (activeTool !== 'cursor' && activeTool !== 'crosshair')) {
+                  chartTouchTapRef.current.moved = true;
+                  chartTouchTapRef.current.lastTapMs = 0;
+                  return;
+                }
+                const t = e.touches[0];
+                chartTouchTapRef.current.startX = t.clientX;
+                chartTouchTapRef.current.startY = t.clientY;
+                chartTouchTapRef.current.moved = false;
+              }}
+              onTouchMove={(e) => {
+                if (e.touches.length !== 1) {
+                  chartTouchTapRef.current.moved = true;
+                  chartTouchTapRef.current.lastTapMs = 0;
+                  return;
+                }
+                const t = e.touches[0];
+                if (
+                  Math.hypot(t.clientX - chartTouchTapRef.current.startX, t.clientY - chartTouchTapRef.current.startY) >
+                  14
+                ) {
+                  chartTouchTapRef.current.moved = true;
+                }
+              }}
+              onTouchCancel={() => {
+                chartTouchTapRef.current.moved = true;
+                chartTouchTapRef.current.lastTapMs = 0;
+              }}
+              onTouchEnd={() => {
+                const st = chartTouchTapRef.current;
+                if (st.moved || (activeTool !== 'cursor' && activeTool !== 'crosshair')) return;
+                if (Date.now() - st.dismissedDrawingAtMs < 380) {
+                  st.lastTapMs = 0;
+                  return;
+                }
+                const host = chartHostRef.current;
+                const ctrl = controllerRef.current;
+                if (host && ctrl) {
+                  const rect = host.getBoundingClientRect();
+                  const bounds = ctrl.getPlotAreaBounds();
+                  const relX = st.startX - rect.left;
+                  const relY = st.startY - rect.top;
+                  const onPriceScale =
+                    bounds.width > 60 &&
+                    (relX >= bounds.left + bounds.width - 14 || (bounds.left > 14 && relX <= bounds.left + 14));
+                  const belowTimeAxis = bounds.height > 40 && relY >= bounds.top + bounds.height;
+                  if (onPriceScale || belowTimeAxis) {
+                    st.lastTapMs = 0;
+                    return;
+                  }
+                }
+                const now = Date.now();
+                if (
+                  st.lastTapMs > 0 &&
+                  now - st.lastTapMs < 340 &&
+                  Math.hypot(st.startX - st.lastTapX, st.startY - st.lastTapY) < 34
+                ) {
+                  st.lastTapMs = 0;
+                  st.lastOpenedMs = now;
+                  triggerMobileHaptic('light', hapticsEnabled);
+                  setCandleSettingsOpen(true);
+                } else {
+                  st.lastTapMs = now;
+                  st.lastTapX = st.startX;
+                  st.lastTapY = st.startY;
+                }
+              }}
+              onDoubleClick={(e) => {
+                if (activeTool !== 'cursor' && activeTool !== 'crosshair') return;
+                if (Date.now() - chartTouchTapRef.current.lastOpenedMs < 380) return;
+                if (Date.now() - chartTouchTapRef.current.dismissedDrawingAtMs < 380) return;
+                const host = chartHostRef.current;
+                const ctrl = controllerRef.current;
+                if (host && ctrl) {
+                  const rect = host.getBoundingClientRect();
+                  const bounds = ctrl.getPlotAreaBounds();
+                  const relX = e.clientX - rect.left;
+                  const relY = e.clientY - rect.top;
+                  const onPriceScale =
+                    rect.width > 60 &&
+                    bounds.width > 60 &&
+                    (relX >= bounds.left + bounds.width - 14 || (bounds.left > 14 && relX <= bounds.left + 14));
+                  const belowTimeAxis = rect.height > 40 && bounds.height > 40 && relY >= bounds.top + bounds.height;
+                  if (onPriceScale || belowTimeAxis) return;
+                }
+                triggerMobileHaptic('light', hapticsEnabled);
+                setCandleSettingsOpen(true);
+              }}
+              style={{ width: '100%', height: '100%', touchAction: 'none' }}
+            />
+
+            {/* Isolated Live Candle Closure Countdown Timer Badge (no seconds, pinned strictly inside Right Price Scale border, paused offline) */}
+            <MobileCandleCountdownBadge
+              controller={chartController}
+              timeframe={timeframe}
+              symbol={activeSymbol}
+              latestBar={latestBar}
+              liveQuotePrice={liveQuotePrice}
+              chartType={chartType}
+              isOnline={isOnline}
+              chartHostRef={chartHostRef}
+              green={P.green}
+              red={P.red}
+            />
+
+            {/* Floating Bottom Arrow to Jump Back to Current Price when Scrolled Far into History */}
+            <MobileScrollToLatestButton
+              controller={chartController}
+              candlesCount={candles.length}
+              instrumentId={activeSymbol.id}
+              timeframe={timeframe}
+              chartHostRef={chartHostRef}
+              hapticsEnabled={hapticsEnabled}
+              surface={P.surface}
+              borderStrong={P.borderStrong}
+              textStrong={P.textStrong}
+            />
+
+            {/* Chart-Synchronized 60-FPS Volume Profile Suite (Lazy-mounted when any VP mode is enabled) */}
+            {activeVpCount > 0 && (
+              <Suspense fallback={null}>
+                <LazyMobileVolumeProfileOverlay
+                  controller={chartController}
+                  candles={candles}
+                  config={vpConfig}
+                  pricePrecision={activeSymbol.pricePrecision}
+                  provider={activeSymbol.provider}
+                />
+              </Suspense>
+            )}
+
+            {/* Quick Buy / Sell bar moved to chart top-left overlay stack */}
+
+            {/* Mobile Landscape Fullscreen Floating Exit & Timeframe Strip */}
+            {!isDesktopWeb && mobileFullscreen && (
+              <div
+                data-testid="mobile-fullscreen-controls"
+                style={{
+                  position: 'absolute',
+                  top: 8,
+                  right: 10,
+                  zIndex: 30,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '4px 6px',
+                  borderRadius: 9,
+                  backgroundColor: P.legendBg,
+                  border: `1px solid ${P.borderStrong}`,
+                  backdropFilter: 'blur(6px)',
+                }}
+              >
+                {(['1m', '5m', '15m', '1h', '4h', '8h', '12h', '1D', '12M'] as const).map((tf) => (
+                  <button
+                    key={tf}
+                    type="button"
+                    onClick={() => setTimeframe(tf)}
+                    style={{
+                      padding: '4px 7px',
+                      borderRadius: 6,
+                      border: 'none',
+                      backgroundColor: timeframe === tf ? P.accent : 'transparent',
+                      color: timeframe === tf ? '#FFFFFF' : P.text,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {tf}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  data-testid="mobile-exit-fullscreen-btn"
+                  onClick={handleToggleMobileFullscreen}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '4px 8px',
+                    borderRadius: 6,
+                    border: `1px solid ${P.borderStrong}`,
+                    backgroundColor: P.surfaceAlt,
+                    color: P.textStrong,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Minimize2 size={12} />
+                  Exit
+                </button>
+              </div>
+            )}
+
+            <MobileDrawingOverlay
+              controller={chartController}
+              instrumentId={activeSymbol.id}
+              drawings={drawingsHidden ? [] : drawings}
+              candles={candles}
+              timeframe={timeframe}
+              activeTool={activeTool}
+              pricePrecision={activeSymbol.pricePrecision}
+              onAddDrawing={handleAddDrawing}
+              onUpdateDrawing={handleUpdateDrawing}
+              onSelectDrawing={setSelectedDrawingId}
+              onOpenDrawingSettings={(id) => {
+                setSelectedDrawingId(id);
+                setDrawingSettingsOpen(true);
+              }}
+              selectedDrawingId={selectedDrawingId}
+              alertDrawingIds={alertDrawingIds}
+            />
+          </main>
+
+          {/* Optional Simulated Paper Trading Bottom Drawer (Desktop Web) */}
+          {isDesktopWeb && paperDrawerOpen && (
+            <section
+              data-testid="web-paper-trading-drawer"
+              style={{
+                height: 175,
+                flexShrink: 0,
+                backgroundColor: P.surface,
+                borderTop: `1px solid ${P.borderStrong}`,
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '6px 12px',
+                  borderBottom: `1px solid ${P.border}`,
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
+                  <strong style={{ color: P.textStrong }}>Paper Trading · {activeSymbol.symbol}</strong>
+                  <span style={{ color: P.muted }}>
+                    Equity: <b style={{ color: P.textStrong }}>${(paperEquity + openUnrealizedPnl).toLocaleString(undefined, { maximumFractionDigits: 2 })}</b>
+                  </span>
+                  <span style={{ color: openUnrealizedPnl >= 0 ? P.green : P.red, fontWeight: 600 }}>
+                    Open P&amp;L: {openUnrealizedPnl >= 0 ? '+' : ''}${openUnrealizedPnl.toFixed(2)}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0.001"
+                    value={paperQtyInput}
+                    onChange={(e) => setPaperQtyInput(e.target.value)}
+                    aria-label="Order Quantity"
+                    style={{
+                      width: 72,
+                      backgroundColor: P.inputBg,
+                      border: `1px solid ${P.borderStrong}`,
+                      borderRadius: 6,
+                      padding: '4px 7px',
+                      color: P.text,
+                      fontSize: 11.5,
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handlePlacePaperTrade('LONG')}
+                    style={{
+                      padding: '4px 10px',
+                      borderRadius: 6,
+                      border: 'none',
+                      backgroundColor: '#089981',
+                      color: '#FFFFFF',
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Buy / Long
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePlacePaperTrade('SHORT')}
+                    style={{
+                      padding: '4px 10px',
+                      borderRadius: 6,
+                      border: 'none',
+                      backgroundColor: '#F23645',
+                      color: '#FFFFFF',
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Sell / Short
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaperDrawerOpen(false)}
+                    style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer' }}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+              <div style={{ flex: 1, overflowY: 'auto', padding: '6px 12px' }}>
+                {paperPositions.length === 0 ? (
+                  <div style={{ fontSize: 11.5, color: P.muted, padding: '20px 0', textAlign: 'center' }}>
+                    No open paper positions. Place a simulated Buy or Sell order above.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                    {paperPositions.map((pos) => {
+                      let markPx: number | undefined;
+                      if (isSameInstrumentId(pos.instrumentId, activeSymbol.id)) {
+                        markPx = liveQuotePrice ?? latestBar?.close;
+                      } else {
+                        markPx = watchlistQuotes[pos.instrumentId]?.price;
+                        if (markPx === undefined) {
+                          for (const [k, q] of Object.entries(watchlistQuotes)) {
+                            if (isSameInstrumentId(k, pos.instrumentId)) {
+                              markPx = q.price;
+                              break;
+                            }
+                          }
+                        }
+                      }
+                      const mark =
+                        markPx !== undefined && Number.isFinite(markPx) && markPx > 0
+                          ? markPx
+                          : pos.entryPrice;
+                      const dec = pos.pricePrecision ?? 2;
+                      const pnl =
+                        pos.side === 'LONG'
+                          ? (mark - pos.entryPrice) * pos.qty
+                          : (pos.entryPrice - mark) * pos.qty;
+                      return (
+                        <div
+                          key={pos.id}
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns: '110px 70px 90px 100px 100px 1fr auto',
+                            alignItems: 'center',
+                            gap: 8,
+                            padding: '5px 8px',
+                            borderRadius: 6,
+                            backgroundColor: P.inputBg,
+                            border: `1px solid ${P.border}`,
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <strong style={{ color: P.textStrong }}>{pos.symbol}</strong>
+                          <span style={{ color: pos.side === 'LONG' ? P.green : P.red, fontWeight: 700 }}>
+                            {pos.side}
+                          </span>
+                          <span>Qty {pos.qty}</span>
+                          <span>Entry {pos.entryPrice.toFixed(dec)}</span>
+                          <span>Mark {mark.toFixed(dec)}</span>
+                          <span style={{ color: pnl >= 0 ? P.green : P.red, fontWeight: 700 }}>
+                            {pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleClosePaperPosition(pos)}
+                            style={{
+                              padding: '3px 8px',
+                              borderRadius: 5,
+                              border: `1px solid ${P.borderStrong}`,
+                              backgroundColor: P.surfaceAlt,
+                              color: P.text,
+                              fontSize: 11,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Close
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+        </div>
+
+        {/* 3. RIGHT COLLAPSIBLE PRO DOCK (Watchlist · Alerts · Objects — Desktop Web >= 960px) */}
+        {isDesktopWeb && rightDockOpen && (
+          <aside
+            data-testid="web-right-dock"
+            style={{
+              width: 284,
+              flexShrink: 0,
+              backgroundColor: P.surface,
+              borderLeft: `1px solid ${P.border}`,
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              zIndex: 24,
+            }}
+          >
+            {/* Dock Tabs */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, 1fr)',
+                borderBottom: `1px solid ${P.border}`,
+              }}
+            >
+              {(
+                [
+                  { id: 'watchlist', label: 'Watchlist', icon: TrendingUp },
+                  { id: 'alerts', label: `Alerts (${alerts.length})`, icon: Bell },
+                  { id: 'objects', label: 'Objects', icon: Layers },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = rightDockTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setRightDockTab(tab.id)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 4,
+                      padding: '9px 4px',
+                      border: 'none',
+                      borderBottom: `2px solid ${active ? P.accent : 'transparent'}`,
+                      backgroundColor: 'transparent',
+                      color: active ? P.accentText : P.muted,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Icon size={12} />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* TAB 1: WATCHLIST */}
+            {rightDockTab === 'watchlist' && (
+              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                <div style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 6, borderBottom: `1px solid ${P.border}` }}>
+                  <input
+                    type="text"
+                    value={watchlistQuery}
+                    onChange={(e) => setWatchlistQuery(e.target.value)}
+                    placeholder="Filter Crypto, Forex, Gold..."
+                    style={{
+                      backgroundColor: P.inputBg,
+                      border: `1px solid ${P.borderStrong}`,
+                      borderRadius: 6,
+                      padding: '6px 8px',
+                      color: P.text,
+                      fontSize: 11.5,
+                    }}
+                  />
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    {(['ALL', 'CRYPTO', 'FOREX', 'METALS'] as const).map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setWatchlistCategory(cat)}
+                        style={{
+                          flex: 1,
+                          padding: '4px 0',
+                          borderRadius: 5,
+                          border: `1px solid ${watchlistCategory === cat ? P.accent : P.border}`,
+                          backgroundColor: watchlistCategory === cat ? P.accentSoft : 'transparent',
+                          color: watchlistCategory === cat ? P.accentText : P.muted,
+                          fontSize: 10,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div style={{ flex: 1, overflowY: 'auto', padding: '4px 6px', display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  {dockWatchlistSymbols.map((s) => {
+                    const isSelected = s.id === activeSymbol.id;
+                    const q = watchlistQuotes[s.id];
+                    const pct = q?.changePct ?? null;
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => setSelectedInstrumentId(s.id)}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          padding: '7px 8px',
+                          borderRadius: 7,
+                          border: `1px solid ${isSelected ? P.accent : 'transparent'}`,
+                          backgroundColor: isSelected ? P.accentSoft : 'transparent',
+                          color: P.text,
+                          textAlign: 'left',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12, fontWeight: 700, color: P.textStrong, display: 'flex', alignItems: 'center', gap: 5 }}>
+                            <span>{s.symbol}</span>
+                            {s.productType === 'FUTURES' && (
+                              <span style={{ fontSize: 9, padding: '1px 4px', borderRadius: 3, backgroundColor: P.surfaceAlt, color: '#F59E0B' }}>
+                                PERP
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ fontSize: 10, color: P.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {s.displayName}
+                          </div>
+                        </div>
+                        <div style={{ textAlign: 'right', flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                          <div style={{ fontSize: 11.5, fontWeight: 700, color: P.textStrong }}>
+                            {q ? q.price.toFixed(s.pricePrecision) : '—'}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 600,
+                              color: pct === null ? P.muted : pct >= 0 ? P.green : P.red,
+                            }}
+                          >
+                            {pct !== null ? `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%` : s.category}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 2: ALERTS */}
+            {rightDockTab === 'alerts' && (
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+                {renderAlertsBody()}
+              </div>
+            )}
+
+            {/* TAB 3: OBJECTS (Indicators + Drawings) */}
+            {rightDockTab === 'objects' && (
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                    <span style={{ fontSize: 11, fontWeight: 700, color: P.muted }}>ACTIVE INDICATORS ({indicators.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setIndicatorsModalOpen(true)}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        color: P.accentText,
+                        fontSize: 11,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      + Add
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                    {indicators.map((ind) => (
+                      <div
+                        key={ind.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          backgroundColor: P.inputBg,
+                          border: `1px solid ${P.borderStrong}`,
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                          <span style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: ind.color || '#38BDF8', flexShrink: 0 }} />
+                          <span style={{ fontWeight: 600, color: ind.enabled ? P.textStrong : P.muted }}>{ind.name}</span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <select
+                            aria-label={`MTF for ${ind.name}`}
+                            value={ind.mtfTimeframe || 'chart'}
+                            onChange={(e) => {
+                              const nextTf = e.target.value as IndicatorMtfTimeframe;
+                              const nowMs = Date.now();
+                              setIndicators((prev) =>
+                                prev.map((it) => (it.id === ind.id ? { ...it, mtfTimeframe: nextTf, updatedAtMs: nowMs } : it)),
+                              );
+                            }}
+                            style={{
+                              backgroundColor: P.surfaceAlt,
+                              border: `1px solid ${P.borderStrong}`,
+                              borderRadius: 4,
+                              color: P.text,
+                              fontSize: 10,
+                              padding: '2px 4px',
+                            }}
+                          >
+                            <option value="chart">Chart</option>
+                            <option value="15m">15m</option>
+                            <option value="1h">1h</option>
+                            <option value="4h">4h</option>
+                            <option value="1D">1D</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleIndicatorVisible(ind.id)}
+                            style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer', padding: 2 }}
+                          >
+                            {ind.enabled ? <Eye size={12} /> : <EyeOff size={12} />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteIndicator(ind.id)}
+                            style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 2 }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                    <span style={{ fontSize: 11, fontWeight: 700, color: P.muted }}>DRAWINGS ({symbolDrawings.length})</span>
+                    {symbolDrawings.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleClearSymbolDrawings}
+                        style={{ border: 'none', background: 'transparent', color: '#F87171', fontSize: 11, cursor: 'pointer' }}
+                      >
+                        Clear All
+                      </button>
+                    )}
+                  </div>
+                  {symbolDrawings.length === 0 ? (
+                    <div style={{ fontSize: 11, color: P.muted }}>
+                      Pick any tool from the left rail to draw on {activeSymbol.symbol}.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      {symbolDrawings.map((d) => (
+                        <div
+                          key={d.id}
+                          onClick={() => setSelectedDrawingId(d.id)}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            backgroundColor: selectedDrawingId === d.id ? P.accentSoft : P.inputBg,
+                            border: `1px solid ${selectedDrawingId === d.id ? P.accent : P.borderStrong}`,
+                            fontSize: 11.5,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <span style={{ fontWeight: 600, textTransform: 'capitalize' }}>{d.tool}</span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteDrawing(d.id);
+                            }}
+                            style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer' }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </aside>
+        )}
+      </div>
+
+      {/* ==================== BOTTOM BAR: DESKTOP PRO STATUS BAR vs MOBILE 4-TAB DOCK ==================== */}
+      {isDesktopWeb ? (
+        <footer
+          data-testid="web-desktop-status-bar"
+          style={{
+            height: 28,
+            flexShrink: 0,
+            backgroundColor: P.surface,
+            borderTop: `1px solid ${P.border}`,
+            padding: '0 10px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            fontSize: 11,
+            color: P.muted,
+            zIndex: 30,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: P.green, fontWeight: 600 }}>
+              <span style={{ width: 6, height: 6, borderRadius: 999, backgroundColor: P.green }} />
+              Connected · {feedSource || 'Live'}
+            </span>
+            <span data-testid="web-history-span" style={{ color: P.muted }}>
+              {historySpanLabel}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPaperDrawerOpen((o) => !o)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                border: 'none',
+                backgroundColor: paperDrawerOpen ? P.accentSoft : 'transparent',
+                color: paperDrawerOpen ? P.accentText : P.text,
+                borderRadius: 4,
+                padding: '2px 7px',
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <Briefcase size={11} />
+              <span>Paper Trading</span>
+              {paperPositions.length > 0 && (
+                <span style={{ color: openUnrealizedPnl >= 0 ? P.green : P.red }}>
+                  ({openUnrealizedPnl >= 0 ? '+' : ''}${openUnrealizedPnl.toFixed(0)})
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <button
+              type="button"
+              onClick={() => setCloudModalOpen(true)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                border: 'none',
+                background: 'transparent',
+                color: cloudState.user ? P.green : P.muted,
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <Cloud size={11} />
+              <span>{cloudState.user ? `Cloud Synced · ${cloudState.user.email}` : 'Cloud Sync'}</span>
+            </button>
+            <DesktopIstClock color={P.text} />
+          </div>
+        </footer>
+      ) : (
+        <>
+          {/* Mobile Expandable Fixed Bottom Overlay Drawer */}
+          {activeSheet !== 'none' && !mobileFullscreen && mobilePrimaryTab === 'chart' && (
+            <>
+              <div
+                onClick={() => setActiveSheet('none')}
+                style={{ position: 'fixed', inset: 0, zIndex: 53, backgroundColor: 'rgba(2, 6, 23, 0.36)' }}
+              />
+              <section
+                data-testid={`mobile-sheet-${activeSheet}`}
+                style={{
+                  position: 'fixed',
+                  bottom: 'calc(94px + env(safe-area-inset-bottom, 0px))',
+                  left: 0,
+                  right: 0,
+                  maxHeight: '78dvh',
+                  overflowY: 'auto',
+                  overscrollBehavior: 'contain',
+                  backgroundColor: P.surface,
+                  borderTop: `1px solid ${P.borderStrong}`,
+                  borderRadius: '14px 14px 0 0',
+                  boxShadow: '0 -12px 36px rgba(0,0,0,0.48)',
+                  padding: '12px 14px',
+                  zIndex: 55,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                  <strong style={{ fontSize: 13, color: P.textStrong }}>
+                    {activeSheet === 'draw'
+                      ? 'Drawing Tools'
+                      : `Alerts (${activeAlertsForSymbol.length})`}
+                  </strong>
+                  <button
+                    type="button"
+                    onClick={() => setActiveSheet('none')}
+                    style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer' }}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+
+                {activeSheet === 'draw' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {/* All Desktop Drawing Tools — Compact Icon-Only Grid */}
+                    <div
+                      data-testid="mobile-drawing-icons-grid"
+                      style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 7 }}
+                    >
+                      {DRAWING_RAIL_ITEMS.map((tool) => {
+                        const ToolIcon = tool.icon;
+                        const isActive = activeTool === tool.id;
+                        return (
+                          <button
+                            key={tool.id}
+                            type="button"
+                            data-testid={`mobile-draw-tool-${tool.id}`}
+                            aria-label={tool.label}
+                            title={tool.label}
+                            onClick={() => {
+                              triggerMobileHaptic('light', hapticsEnabled);
+                              setActiveTool(tool.id);
+                              if (tool.id !== 'cursor' && tool.id !== 'crosshair') setActiveSheet('none');
+                            }}
+                            style={{
+                              height: 40,
+                              borderRadius: 9,
+                              border: `1px solid ${isActive ? P.accent : P.borderStrong}`,
+                              backgroundColor: isActive ? P.accentSoft : P.inputBg,
+                              color: isActive ? P.accentText : P.textStrong,
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <ToolIcon size={19} strokeWidth={1.35} />
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Icon-Only Drawing Utility Row: Hide/Show · Undo · Load History · Clear All */}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 7 }}>
+                      <button
+                        type="button"
+                        aria-label={drawingsHidden ? 'Show Drawings' : 'Hide Drawings'}
+                        title={drawingsHidden ? 'Show Drawings' : 'Hide Drawings'}
+                        onClick={() => setDrawingsHidden((h) => !h)}
+                        style={{
+                          height: 36,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          borderRadius: 8,
+                          border: `1px solid ${drawingsHidden ? P.accent : P.borderStrong}`,
+                          backgroundColor: drawingsHidden ? P.accentSoft : P.surfaceAlt,
+                          color: drawingsHidden ? P.accentText : P.text,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <HideDrawingsToolIcon size={18} strokeWidth={1.4} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Undo Last Drawing"
+                        title="Undo Last Drawing"
+                        onClick={() => {
+                          const last = symbolDrawings[symbolDrawings.length - 1];
+                          if (last) handleDeleteDrawing(last.id);
+                        }}
+                        style={{
+                          height: 36,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          borderRadius: 8,
+                          border: `1px solid ${P.borderStrong}`,
+                          backgroundColor: P.surfaceAlt,
+                          color: P.text,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <Undo2 size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Load Older History"
+                        title="Load Older History"
+                        onClick={() => void loadOlderHistory()}
+                        disabled={backfillingHistory || !hasMoreHistory}
+                        style={{
+                          height: 36,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          borderRadius: 8,
+                          border: `1px solid ${P.borderStrong}`,
+                          backgroundColor: P.surfaceAlt,
+                          color: P.accentText,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <History size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Clear All Drawings"
+                        title="Clear All Drawings"
+                        onClick={handleClearSymbolDrawings}
+                        style={{
+                          height: 36,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          borderRadius: 8,
+                          border: '1px solid rgba(239,68,68,0.45)',
+                          backgroundColor: 'rgba(239,68,68,0.12)',
+                          color: '#FCA5A5',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <Trash2 size={16} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {activeSheet === 'alerts' && renderAlertsBody()}
+              </section>
+            </>
+          )}
+
+          {/* Mobile Searchable Indicators + Volume Profile Popover (Anchored cleanly above Bottom Bar) */}
+          {!mobileFullscreen && mobilePrimaryTab === 'chart' && indicatorsDropdownOpen && (
+            <>
+              <div
+                onClick={() => setIndicatorsDropdownOpen(false)}
+                style={{ position: 'fixed', inset: 0, zIndex: 54 }}
+              />
+              <div
+                data-testid="mobile-indicators-menu"
+                style={{
+                  position: 'fixed',
+                  bottom: 'calc(98px + env(safe-area-inset-bottom, 0px))',
+                  left: 8,
+                  right: 8,
+                  maxWidth: 390,
+                  margin: '0 auto',
+                  maxHeight: '64vh',
+                  zIndex: 56,
+                  borderRadius: 12,
+                  backgroundColor: P.surface,
+                  border: `1px solid ${P.borderStrong}`,
+                  boxShadow: '0 -12px 36px rgba(0,0,0,0.55)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  overflow: 'hidden',
+                }}
+              >
+                <div style={{ padding: '10px 10px 8px', borderBottom: `1px solid ${P.border}`, display: 'flex', flexDirection: 'column', gap: 7 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div
+                      style={{
+                        flex: 1,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        padding: '6px 9px',
+                        borderRadius: 8,
+                        backgroundColor: P.inputBg,
+                        border: `1px solid ${P.borderStrong}`,
+                      }}
+                    >
+                      <Search size={13} color={P.muted} />
+                      <input
+                        type="text"
+                        value={indicatorSearch}
+                        onChange={(e) => setIndicatorSearch(e.target.value)}
+                        placeholder="Search indicators & Volume Profiles..."
+                        style={{
+                          flex: 1,
+                          background: 'transparent',
+                          border: 'none',
+                          outline: 'none',
+                          color: P.textStrong,
+                          fontSize: 12,
+                        }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIndicatorsDropdownOpen(false)}
+                      aria-label="Close Indicators"
+                      style={{ background: 'transparent', border: 'none', color: P.muted, padding: 4, cursor: 'pointer' }}
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', gap: 5, overflowX: 'auto', paddingBottom: 1 }}>
+                    {(
+                      [
+                        { id: 'ALL', label: `All (${MOBILE_INDICATOR_TEMPLATES.length + MOBILE_VP_INDICATORS.length})` },
+                        { id: 'VolumeProfile', label: `Volume Profile (${MOBILE_VP_INDICATORS.length})` },
+                        { id: 'ACTIVE', label: `Active (${indicators.length + activeVpCount})` },
+                        { id: 'Trend', label: 'Trend' },
+                        { id: 'Momentum', label: 'Momentum' },
+                        { id: 'Volatility', label: 'Volatility' },
+                        { id: 'Volume', label: 'Volume' },
+                      ] as const
+                    ).map((cat) => {
+                      const active = indicatorCatFilter === cat.id;
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => setIndicatorCatFilter(cat.id)}
+                          style={{
+                            padding: '4px 9px',
+                            borderRadius: 999,
+                            border: `1px solid ${active ? P.accent : P.border}`,
+                            backgroundColor: active ? P.accentSoft : P.surfaceAlt,
+                            color: active ? P.accentText : P.muted,
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                            whiteSpace: 'nowrap',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {cat.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div style={{ flex: 1, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  {(indicatorCatFilter === 'ALL' || indicatorCatFilter === 'VolumeProfile' || indicatorCatFilter === 'Volume') &&
+                    filteredVpIndicators.map((vp) => {
+                      const isOn = vp.toggleKey ? vpConfig[vp.toggleKey] : activeTool === vp.drawingTool;
+                      return (
+                        <button
+                          key={vp.id}
+                          type="button"
+                          data-testid={`mobile-vp-opt-${vp.id}`}
+                          onClick={() => {
+                            triggerMobileHaptic('light', hapticsEnabled);
+                            if (vp.toggleKey) {
+                              const k = vp.toggleKey;
+                              setVpConfig((prev) => ({ ...prev, [k]: !prev[k] }));
+                            } else if (vp.drawingTool) {
+                              setActiveTool(vp.drawingTool);
+                              setIndicatorsDropdownOpen(false);
+                            }
+                          }}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            padding: '8px 10px',
+                            borderRadius: 8,
+                            border: `1px solid ${isOn ? P.accent : P.border}`,
+                            backgroundColor: isOn ? P.accentSoft : P.inputBg,
+                            color: P.textStrong,
+                            fontSize: 12,
+                            fontWeight: 600,
+                            textAlign: 'left',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                            <BarChart3 size={14} color={vp.color} style={{ flexShrink: 0 }} />
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 700, fontSize: 12, color: P.textStrong }}>{vp.name}</div>
+                              <div style={{ fontSize: 10, color: P.muted }}>{vp.subtitle}</div>
+                            </div>
+                          </div>
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 700,
+                              padding: '2px 7px',
+                              borderRadius: 999,
+                              flexShrink: 0,
+                              backgroundColor: isOn ? 'rgba(16,185,129,0.2)' : P.surfaceAlt,
+                              color: isOn ? P.green : P.muted,
+                            }}
+                          >
+                            {vp.toggleKey ? (isOn ? 'ON ✓' : 'OFF') : 'Draw'}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                  {indicatorCatFilter === 'ACTIVE' ? (
+                    indicators.length === 0 && activeVpCount === 0 ? (
+                      <div style={{ padding: 20, textAlign: 'center', color: P.muted, fontSize: 12 }}>
+                        No active indicators yet. Switch to All or Volume Profile to add.
+                      </div>
+                    ) : (
+                      <>
+                        {MOBILE_VP_INDICATORS.filter((vp) => vp.toggleKey && vpConfig[vp.toggleKey]).map((vp) => (
+                          <div
+                            key={vp.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '7px 10px',
+                              borderRadius: 8,
+                              backgroundColor: P.inputBg,
+                              border: `1px solid ${P.accent}`,
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 700, color: P.textStrong }}>
+                              <BarChart3 size={13} color={vp.color} />
+                              {vp.name}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (vp.toggleKey) {
+                                  const k = vp.toggleKey;
+                                  setVpConfig((prev) => ({ ...prev, [k]: false }));
+                                }
+                              }}
+                              style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 3 }}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        ))}
+                        {indicators.map((ind) => (
+                          <div
+                            key={ind.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '7px 10px',
+                              borderRadius: 8,
+                              backgroundColor: P.inputBg,
+                              border: `1px solid ${P.border}`,
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 700, color: P.textStrong }}>
+                              <span style={{ width: 8, height: 8, borderRadius: 999, backgroundColor: ind.color || '#38BDF8' }} />
+                              {ind.name}
+                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleIndicatorVisible(ind.id)}
+                                style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer', padding: 3 }}
+                              >
+                                {ind.enabled ? <Eye size={14} /> : <EyeOff size={14} />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteIndicator(ind.id)}
+                                style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 3 }}
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </>
+                    )
+                  ) : indicatorCatFilter !== 'VolumeProfile' ? (
+                    filteredIndicatorTemplates
+                      .filter((t) => indicatorCatFilter === 'ALL' || t.category === indicatorCatFilter)
+                      .map((tpl) => {
+                        const existing = indicators.find((i) => i.typeId === tpl.typeId);
+                        return (
+                          <button
+                            key={tpl.typeId}
+                            type="button"
+                            data-testid={`mobile-ind-opt-${tpl.typeId}`}
+                            onClick={() => {
+                              triggerMobileHaptic('light', hapticsEnabled);
+                              if (existing) {
+                                handleDeleteIndicator(existing.id);
+                              } else {
+                                handleAddIndicator(tpl);
+                              }
+                            }}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '8px 10px',
+                              borderRadius: 8,
+                              border: `1px solid ${existing ? P.accent : P.border}`,
+                              backgroundColor: existing ? P.accentSoft : P.inputBg,
+                              color: P.textStrong,
+                              fontSize: 12,
+                              fontWeight: 600,
+                              textAlign: 'left',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                              <span style={{ width: 8, height: 8, borderRadius: 999, backgroundColor: tpl.color, flexShrink: 0 }} />
+                              <span>{tpl.name}</span>
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: '2px 7px',
+                                borderRadius: 999,
+                                backgroundColor: existing ? 'rgba(16,185,129,0.2)' : P.surfaceAlt,
+                                color: existing ? P.green : P.muted,
+                              }}
+                            >
+                              {existing ? 'Active ✓' : '+ Add'}
+                            </span>
+                          </button>
+                        );
+                      })
+                  ) : null}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Mobile Chart Quick Action Strip: Timeframe · Indicators (Icon) · Draw · Alerts · VP (Zero manual Sync — Auto-Sync always ON!) */}
+          {!mobileFullscreen && mobilePrimaryTab === 'chart' && (
+            <div
+              data-testid="mobile-chart-tools-strip"
+              style={{
+                position: 'relative',
+                display: 'grid',
+                gridTemplateColumns: 'repeat(5, 1fr)',
+                backgroundColor: P.surfaceAlt,
+                borderTop: `1px solid ${P.border}`,
+                zIndex: 39,
+              }}
+            >
+              {/* 1. Bottom Timeframe Selector (opens upward with 1m..12M including 8h, 12h, 12M) */}
+              <div style={{ position: 'relative', display: 'flex' }}>
+                <button
+                  type="button"
+                  data-testid="mobile-timeframe-btn"
+                  aria-label="Select Timeframe"
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    setActiveSheet('none');
+                    setIndicatorsDropdownOpen(false);
+                    setChartTypeDropdownOpen(false);
+                    setTimeframeDropdownOpen((o) => !o);
+                  }}
+                  style={{
+                    flex: 1,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 3,
+                    padding: '8px 2px',
+                    border: 'none',
+                    backgroundColor: timeframeDropdownOpen ? P.accentSoft : 'transparent',
+                    color: timeframeDropdownOpen ? P.accentText : P.textStrong,
+                    fontSize: 11.5,
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <span>{timeframe}</span>
+                  <span style={{ fontSize: 8.5, opacity: 0.75 }}>▴</span>
+                </button>
+
+                {timeframeDropdownOpen && (
+                  <>
+                    <div
+                      onClick={() => setTimeframeDropdownOpen(false)}
+                      style={{ position: 'fixed', inset: 0, zIndex: 54 }}
+                    />
+                    <div
+                      data-testid="mobile-timeframe-menu"
+                      style={{
+                        position: 'absolute',
+                        bottom: 'calc(100% + 8px)',
+                        left: 6,
+                        zIndex: 56,
+                        width: 220,
+                        padding: 8,
+                        borderRadius: 11,
+                        backgroundColor: P.surface,
+                        border: `1px solid ${P.borderStrong}`,
+                        boxShadow: '0 -12px 32px rgba(0,0,0,0.5)',
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(3, 1fr)',
+                        gap: 5,
+                      }}
+                    >
+                      {MOBILE_TIMEFRAMES.map((tf) => {
+                        const active = timeframe === tf;
+                        return (
+                          <button
+                            key={tf}
+                            type="button"
+                            data-testid={`mobile-tf-opt-${tf}`}
+                            onClick={() => {
+                              triggerMobileHaptic('light', hapticsEnabled);
+                              setTimeframe(tf);
+                              setTimeframeDropdownOpen(false);
+                            }}
+                            style={{
+                              padding: '7px 4px',
+                              borderRadius: 7,
+                              border: `1px solid ${active ? P.accent : P.border}`,
+                              backgroundColor: active ? P.accent : P.surfaceAlt,
+                              color: active ? '#FFFFFF' : P.text,
+                              fontSize: 12,
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {tf}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* 2. Bottom Indicators Icon Button (Previous Top-Bar SlidersHorizontal Icon + active badge) */}
+              <button
+                type="button"
+                data-testid="mobile-nav-indicators"
+                aria-label="Indicators"
+                title="Indicators & Volume Profile"
+                onClick={() => {
+                  triggerMobileHaptic('light', hapticsEnabled);
+                  setActiveSheet('none');
+                  setTimeframeDropdownOpen(false);
+                  setChartTypeDropdownOpen(false);
+                  setIndicatorsDropdownOpen((o) => !o);
+                }}
+                style={{
+                  position: 'relative',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '8px 2px',
+                  border: 'none',
+                  backgroundColor: indicatorsDropdownOpen ? P.accentSoft : 'transparent',
+                  color: indicatorsDropdownOpen ? P.accentText : '#38BDF8',
+                  cursor: 'pointer',
+                }}
+              >
+                <SlidersHorizontal size={16} color={indicatorsDropdownOpen ? P.accentText : '#38BDF8'} />
+                {enabledIndicatorCount > 0 && (
+                  <span
+                    style={{
+                      position: 'absolute',
+                      top: 3,
+                      right: '20%',
+                      minWidth: 14,
+                      height: 14,
+                      padding: '0 3.5px',
+                      borderRadius: 999,
+                      backgroundColor: P.accent,
+                      color: '#FFFFFF',
+                      fontSize: 9,
+                      fontWeight: 800,
+                      display: 'grid',
+                      placeItems: 'center',
+                      lineHeight: 1,
+                    }}
+                  >
+                    {enabledIndicatorCount}
+                  </span>
+                )}
+              </button>
+
+              {/* 3. Draw · 4. Alerts */}
+              {(
+                [
+                  { id: 'draw', label: 'Draw', icon: Pencil },
+                  { id: 'alerts', label: 'Alerts', icon: Bell },
+                ] as const
+              ).map((tool) => {
+                const Icon = tool.icon;
+                const active = activeSheet === tool.id;
+                return (
+                  <button
+                    key={tool.id}
+                    type="button"
+                    data-testid={`mobile-nav-${tool.id}`}
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setIndicatorsDropdownOpen(false);
+                      setTimeframeDropdownOpen(false);
+                      setChartTypeDropdownOpen(false);
+                      setActiveSheet((prev) => (prev === tool.id ? 'none' : tool.id));
+                    }}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 4,
+                      padding: '8px 2px',
+                      border: 'none',
+                      backgroundColor: active ? P.accentSoft : 'transparent',
+                      color: active ? P.accentText : P.muted,
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Icon size={13} />
+                    <span>{tool.label}</span>
+                  </button>
+                );
+              })}
+
+              {/* 5. Quick Volume Profile (VRVP) Toggle */}
+              <button
+                type="button"
+                data-testid="mobile-nav-vp"
+                onClick={() => {
+                  triggerMobileHaptic('light', hapticsEnabled);
+                  setShowMobileVolumeProfile((v) => !v);
+                }}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 4,
+                  padding: '8px 2px',
+                  border: 'none',
+                  backgroundColor: showMobileVolumeProfile ? P.accentSoft : 'transparent',
+                  color: showMobileVolumeProfile ? P.accentText : P.muted,
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                <BarChart3 size={13} />
+                <span>VP</span>
+              </button>
+            </div>
+          )}
+
+          {/* TradingView-Style 6-Tab Primary Bottom Navigation Bar */}
+          {!mobileFullscreen && (
+            <nav
+              data-testid="mobile-tv-tabbar"
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(6, 1fr)',
+                backgroundColor: P.surface,
+                borderTop: `1px solid ${P.border}`,
+                paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+                zIndex: 40,
+              }}
+            >
+              {(
+                [
+                  { id: 'watchlist', label: 'Watchlist', icon: List, badge: 0 },
+                  { id: 'chart', label: 'Chart', icon: Activity, badge: 0 },
+                  { id: 'options', label: 'Options', icon: Layers, badge: 0 },
+                  { id: 'scanner', label: 'Scanner', icon: Flame, badge: 0 },
+                  { id: 'trade', label: 'Trade', icon: Briefcase, badge: paperPositions.length },
+                  { id: 'menu', label: 'Menu', icon: Menu, badge: mobileAppUpdate?.status === 'update-available' ? 1 : 0 },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = mobilePrimaryTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`mobile-tab-${tab.id}`}
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setActiveSheet('none');
+                      setIndicatorsDropdownOpen(false);
+                      setTimeframeDropdownOpen(false);
+                      setChartTypeDropdownOpen(false);
+                      setSymbolPickerOpen(false);
+                      setMobilePrimaryTab(tab.id);
+                    }}
+                    style={{
+                      position: 'relative',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 3,
+                      padding: '8px 1px',
+                      border: 'none',
+                      borderTop: `2px solid ${active ? P.accent : 'transparent'}`,
+                      backgroundColor: 'transparent',
+                      color: active ? P.accentText : P.muted,
+                      fontSize: 9.5,
+                      fontWeight: active ? 700 : 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Icon size={16} />
+                    <span>{tab.label}</span>
+                    {tab.badge > 0 && (
+                      <span
+                        style={{
+                          position: 'absolute',
+                          top: 4,
+                          right: '22%',
+                          minWidth: 15,
+                          height: 15,
+                          padding: '0 4px',
+                          borderRadius: 999,
+                          backgroundColor: P.accent,
+                          color: '#FFFFFF',
+                          fontSize: 9.5,
+                          fontWeight: 800,
+                          display: 'grid',
+                          placeItems: 'center',
+                        }}
+                      >
+                        {tab.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
+        </>
+      )}
+
+      {/* ==================== DESKTOP INDICATORS CATALOG MODAL ==================== */}
+      {indicatorsModalOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 60,
+            backgroundColor: 'rgba(6, 10, 18, 0.72)',
+            backdropFilter: 'blur(3px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+          onClick={() => setIndicatorsModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: 460,
+              maxHeight: '78vh',
+              backgroundColor: P.surface,
+              border: `1px solid ${P.borderStrong}`,
+              borderRadius: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              boxShadow: '0 24px 64px rgba(0,0,0,0.55)',
+            }}
+          >
+            <div
+              style={{
+                padding: '12px 14px',
+                borderBottom: `1px solid ${P.border}`,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
+              <strong style={{ fontSize: 14, color: P.textStrong }}>Indicators &amp; Overlays</strong>
+              <button
+                type="button"
+                onClick={() => setIndicatorsModalOpen(false)}
+                style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer' }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ padding: '10px 14px', borderBottom: `1px solid ${P.border}` }}>
+              <input
+                type="text"
+                autoFocus
+                value={indicatorSearch}
+                onChange={(e) => setIndicatorSearch(e.target.value)}
+                placeholder="Search EMA, VWAP, RSI, Supertrend, Ichimoku..."
+                style={{
+                  width: '100%',
+                  backgroundColor: P.inputBg,
+                  border: `1px solid ${P.borderStrong}`,
+                  borderRadius: 7,
+                  padding: '8px 10px',
+                  color: P.text,
+                  fontSize: 12.5,
+                }}
+              />
+            </div>
+            <div style={{ overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {filteredIndicatorTemplates.map((tpl) => (
+                <button
+                  key={tpl.typeId}
+                  type="button"
+                  onClick={() => handleAddIndicator(tpl)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '9px 12px',
+                    borderRadius: 8,
+                    border: `1px solid ${P.border}`,
+                    backgroundColor: P.inputBg,
+                    color: P.textStrong,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ width: 8, height: 8, borderRadius: 999, backgroundColor: tpl.color }} />
+                    <span style={{ fontSize: 12.5, fontWeight: 600 }}>{tpl.name}</span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 10, color: P.muted }}>{tpl.category}</span>
+                    <Plus size={14} color={P.accentText} />
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== DESKTOP CLOUD SYNC & ACCOUNT MODAL ==================== */}
+      {cloudModalOpen && (
+        <div
+          data-testid="web-cloud-sync-modal"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 62,
+            backgroundColor: 'rgba(6, 10, 18, 0.72)',
+            backdropFilter: 'blur(3px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+          onClick={() => setCloudModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: 420,
+              backgroundColor: P.surface,
+              border: `1px solid ${P.borderStrong}`,
+              borderRadius: 12,
+              overflow: 'hidden',
+              boxShadow: '0 24px 64px rgba(0,0,0,0.55)',
+            }}
+          >
+            <div
+              style={{
+                padding: '12px 16px',
+                borderBottom: `1px solid ${P.border}`,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Cloud size={16} color="#38BDF8" />
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 700, color: P.textStrong }}>
+                    Insiderview Cloud Sync
+                  </div>
+                  <div style={{ fontSize: 10.5, color: P.muted }}>
+                    Sync Drawings, Indicators &amp; Alerts with Insiderview Desktop
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCloudModalOpen(false)}
+                style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer' }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ padding: 16 }}>{renderCloudSyncBody()}</div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== SYMBOL SEARCH MODAL ==================== */}
+      {symbolPickerOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 65,
+            backgroundColor: 'rgba(6, 10, 18, 0.78)',
+            backdropFilter: 'blur(3px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 14,
+          }}
+          onClick={() => setSymbolPickerOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: 460,
+              maxHeight: '78vh',
+              backgroundColor: P.surface,
+              border: `1px solid ${P.borderStrong}`,
+              borderRadius: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              boxShadow: '0 24px 64px rgba(0,0,0,0.55)',
+            }}
+          >
+            <div style={{ padding: 12, borderBottom: `1px solid ${P.border}`, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <input
+                  type="text"
+                  autoFocus
+                  value={symbolQuery}
+                  onChange={(e) => setSymbolQuery(e.target.value)}
+                  placeholder={`Search ${mobileCatalog.length.toLocaleString()} scripts (Binance, CoinDCX, Forex, NSE)...`}
+                  style={{
+                    flex: 1,
+                    backgroundColor: P.inputBg,
+                    border: `1px solid ${P.borderStrong}`,
+                    borderRadius: 8,
+                    padding: '8px 10px',
+                    color: P.textStrong,
+                    fontSize: 13,
+                  }}
+                />
+                <button
+                  type="button"
+                  title="Refresh Full Catalog"
+                  onClick={() => void loadFullMobileCatalog(true)}
+                  style={{
+                    background: P.surfaceAlt,
+                    border: `1px solid ${P.borderStrong}`,
+                    borderRadius: 7,
+                    width: 32,
+                    height: 32,
+                    display: 'grid',
+                    placeItems: 'center',
+                    color: catalogRefreshing ? P.accentText : P.muted,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <RefreshCw size={14} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSymbolPickerOpen(false)}
+                  style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer' }}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 5, overflowX: 'auto', alignItems: 'center' }}>
+                {(
+                  [
+                    { id: 'ALL', label: `All (${mobileCatalog.length})` },
+                    { id: 'BINANCE', label: 'Binance' },
+                    { id: 'COINDCX', label: 'CoinDCX' },
+                    { id: 'FOREX', label: 'Forex' },
+                    { id: 'FYERS', label: `NSE (${nseCatalogCount})` },
+                  ] as const
+                ).map((ex) => {
+                  const active = symbolExchangeFilter === ex.id;
+                  return (
+                    <button
+                      key={ex.id}
+                      type="button"
+                      onClick={() => setSymbolExchangeFilter(ex.id)}
+                      style={{
+                        padding: '4px 9px',
+                        borderRadius: 999,
+                        border: `1px solid ${active ? P.accent : P.border}`,
+                        backgroundColor: active ? P.accent : P.surfaceAlt,
+                        color: active ? '#FFFFFF' : P.text,
+                        fontSize: 11,
+                        fontWeight: 700,
+                        whiteSpace: 'nowrap',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {ex.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div style={{ overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {filteredSymbols.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedInstrumentId(s.id);
+                    setSymbolPickerOpen(false);
+                    setSymbolQuery('');
+                  }}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '9px 12px',
+                    borderRadius: 8,
+                    border: `1px solid ${s.id === activeSymbol.id ? P.accent : 'transparent'}`,
+                    backgroundColor: s.id === activeSymbol.id ? P.accentSoft : P.inputBg,
+                    color: P.textStrong,
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>{s.symbol}</div>
+                    <div style={{ fontSize: 11, color: P.muted }}>{s.displayName}</div>
+                  </div>
+                  <span
+                    style={{
+                      fontSize: 10,
+                      padding: '2px 6px',
+                      borderRadius: 4,
+                      backgroundColor: P.surfaceAlt,
+                      color: '#38BDF8',
+                      fontWeight: 600,
+                    }}
+                  >
+                    {s.provider === 'EXNESS_API'
+                      ? 'SWISSQUOTE'
+                      : s.provider === 'FYERS' || s.provider === 'NSE'
+                        ? 'NSE'
+                        : s.provider.replace('_API', '').replace('_', ' ')}
+                  </span>
+                </button>
+              ))}
+              {filteredSymbolsAll.length > filteredSymbols.length && (
+                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, padding: '8px 4px' }}>
+                  <div style={{ fontSize: 11, color: P.muted }}>
+                    Showing {filteredSymbols.length} of {filteredSymbolsAll.length.toLocaleString()} scripts — type above to search any script
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="mobile-symbol-load-more-btn"
+                    onClick={() => setSymbolPickerLimit((n) => n + 200)}
+                    style={{
+                      padding: '6px 14px',
+                      borderRadius: 7,
+                      border: `1px solid ${P.borderStrong}`,
+                      backgroundColor: P.surfaceAlt,
+                      color: P.textStrong,
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Load More ({(filteredSymbolsAll.length - filteredSymbols.length).toLocaleString()} remaining)
+                  </button>
+                </div>
+              )}
+              {(() => {
+                const cleanQ = symbolQuery.trim().toUpperCase();
+                const hasExact = filteredSymbolsAll.some((x) => x.symbol.toUpperCase() === cleanQ);
+                if (
+                  (symbolExchangeFilter === 'FYERS' || symbolExchangeFilter === 'ALL') &&
+                  /^[A-Z0-9&-]{2,20}$/.test(cleanQ) &&
+                  !hasExact
+                ) {
+                  return (
+                    <button
+                      type="button"
+                      data-testid="mobile-symbol-direct-nse-btn"
+                      onClick={() => {
+                        const target = resolveOptionUnderlyingInstrument('NSE', cleanQ);
+                        if (target) setSelectedInstrumentId(target.id);
+                        setSymbolPickerOpen(false);
+                        setSymbolQuery('');
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '9px 12px',
+                        borderRadius: 8,
+                        border: `1px dashed ${P.accent}`,
+                        backgroundColor: P.accentSoft,
+                        color: P.accentText,
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 12.5, fontWeight: 800 }}>Open {cleanQ} on NSE</div>
+                        <div style={{ fontSize: 10.5, color: P.muted }}>Load NSE equity directly</div>
+                      </div>
+                      <span style={{ fontSize: 10, fontWeight: 800 }}>NSE →</span>
+                    </button>
+                  );
+                }
+                return null;
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+      <MobileDrawingSettingsModal
+        open={drawingSettingsOpen}
+        drawing={selectedDrawing}
+        palette={P}
+        onUpdate={handleUpdateDrawing}
+        onDelete={(id) => {
+          handleDeleteDrawing(id);
+          setDrawingSettingsOpen(false);
+        }}
+        onClose={() => setDrawingSettingsOpen(false)}
+        onBackdropClose={() => {
+          setDrawingSettingsOpen(false);
+          setSelectedDrawingId(null);
+        }}
+        hasLinkedAlert={selectedDrawingAlert?.status === 'ACTIVE'}
+        onOpenAlert={() => {
+          setDrawingSettingsOpen(false);
+          setDrawingAlertModalOpen(true);
+        }}
+      />
+
+      <MobileDrawingAlertModal
+        open={drawingAlertModalOpen}
+        drawing={selectedDrawing}
+        symbol={activeSymbol.symbol}
+        pricePrecision={activeSymbol.pricePrecision}
+        livePrice={displayPrice}
+        existingAlert={selectedDrawingAlert}
+        palette={P}
+        onSave={handleSaveDrawingAlert}
+        onDeleteAlert={handleDeleteAlert}
+        onClose={() => setDrawingAlertModalOpen(false)}
+        onBackdropClose={() => {
+          setDrawingAlertModalOpen(false);
+          setSelectedDrawingId(null);
+        }}
+      />
+
+      <MobileCandleSettingsModal
+        open={candleSettingsOpen}
+        settings={chartSettings}
+        palette={P}
+        onChange={(partial) =>
+          setChartSettings((prev) => sanitizeChartSettings(partial, prev))
+        }
+        onReset={() => setChartSettings({ ...DEFAULT_CHART_SETTINGS })}
+        onClose={() => setCandleSettingsOpen(false)}
+      />
+    </div>
+  );
+};

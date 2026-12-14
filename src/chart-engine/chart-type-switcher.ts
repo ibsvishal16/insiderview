@@ -25,6 +25,7 @@ import type {
   ChartType,
   CrosshairLegendData,
   RenkoLockedAnchor,
+  TimeSalesTradeRecord,
 } from '../types/market';
 import { DEFAULT_CHART_SETTINGS, hexToRgba } from './chart-settings';
 import { computeOhlcLegendFromCandle, extractValidSortedCandles } from './data-transformer';
@@ -33,6 +34,7 @@ import { buildLineBreakBars } from './line-break';
 import { buildLineSeriesData } from './line-series';
 import {
   buildRenkoAtrLockKey,
+  buildTradeRenkoBricks,
   calculateRenkoBricks,
   resolveEffectiveRenkoBoxSize,
 } from './renko';
@@ -43,8 +45,14 @@ import {
   buildRangeBars,
   buildReversalBars,
   buildTickBars,
+  buildTradeOrderflowBars,
+  buildTradeRangeBars,
+  buildTradeReversalBars,
   buildVolumeBars,
+  computeNonTimeBarProgress,
+  filterCandlesBySessionMode,
   type DerivedOrderflowBar,
+  type NonTimeBarProgressInfo,
 } from './orderflow-bars';
 import { buildVolumeHistogramData, isValidVolumeValue } from './volume-series';
 
@@ -81,6 +89,7 @@ export interface ChartPipelineOutput {
   derivedOrderflowBars?: DerivedOrderflowBar[];
   effectiveOrderflowThreshold?: number | null;
   effectiveOrderflowSecondaryThreshold?: number | null;
+  nonTimeBarProgress?: NonTimeBarProgressInfo | null;
   legendsByTimeSec: Map<number, CrosshairLegendData>;
   renkoTimeMap: Map<number, number>;
   effectiveRenkoBoxSize: number | null;
@@ -92,6 +101,7 @@ export interface ChartPipelineOutput {
 
 export function buildChartSeriesForType(params: {
   candles: readonly CanonicalCandle[];
+  timeSalesTrades?: readonly TimeSalesTradeRecord[];
   chartType: ChartType;
   settings?: Partial<ChartSettings>;
   pipSize?: number;
@@ -102,7 +112,12 @@ export function buildChartSeriesForType(params: {
     ...DEFAULT_CHART_SETTINGS,
     ...params.settings,
   };
-  const { validCandles } = extractValidSortedCandles(params.candles, params.alreadyValidated);
+  const { validCandles: rawValidCandles } = extractValidSortedCandles(params.candles, params.alreadyValidated);
+  const validCandles = filterCandlesBySessionMode(
+    rawValidCandles,
+    settings.sessionFilterMode,
+    rawValidCandles[0]?.provider,
+  );
 
   const candleData: CandlestickData<UTCTimestamp>[] = [];
   let lineData: LineData<UTCTimestamp>[] = [];
@@ -139,6 +154,7 @@ export function buildChartSeriesForType(params: {
     params.chartType === 'candlestick' ||
     params.chartType === 'hollow-candles' ||
     params.chartType === 'bar' ||
+    params.chartType === 'hlc-bars' ||
     params.chartType === 'volume-candles' ||
     params.chartType === 'footprint'
   ) {
@@ -180,7 +196,7 @@ export function buildChartSeriesForType(params: {
         barItem.color = isHollow ? 'rgba(0, 0, 0, 0)' : isUp ? bullBodyColor : bearBodyColor;
         barItem.borderColor = isUp ? bullBorderColor : bearBorderColor;
         barItem.wickColor = isUp ? bullWickColor : bearWickColor;
-      } else if (params.chartType === 'bar') {
+      } else if (params.chartType === 'bar' || params.chartType === 'hlc-bars') {
         barItem.color = isUp ? settings.bullishColor : settings.bearishColor;
       } else if (params.chartType === 'volume-candles') {
         const volRatio =
@@ -195,6 +211,9 @@ export function buildChartSeriesForType(params: {
         barItem.color = settings.candleBodyVisible
           ? hexToRgba(bodyHex, volAlpha * (isUp ? settings.bullishColorOpacity : settings.bearishColorOpacity))
           : 'rgba(0, 0, 0, 0)';
+        if (settings.volumeCandlesProportionalWidth !== false) {
+          barItem.widthScale = Math.max(0.35, Math.min(1.45, 0.4 + Math.sqrt(volRatio) * 0.55));
+        }
         barItem.borderColor = isUp ? bullBorderColor : bearBorderColor;
         barItem.wickColor = isUp ? bullWickColor : bearWickColor;
       } else if (settings.colorBarsBasedOnPreviousClose) {
@@ -208,11 +227,22 @@ export function buildChartSeriesForType(params: {
     volumeData = buildVolumeHistogramData(validCandles, volOptions).bars;
   } else if (
     params.chartType === 'line' ||
+    params.chartType === 'step-line' ||
+    params.chartType === 'price-histogram' ||
     params.chartType === 'area' ||
     params.chartType === 'baseline'
   ) {
     const lineBuilt = buildLineSeriesData(validCandles, { alreadyValidated: true });
-    lineData = lineBuilt.points;
+    lineData =
+      params.chartType === 'price-histogram'
+        ? lineBuilt.points.map((pt, idx) => {
+            const isUp = idx === 0 ? true : pt.value >= lineBuilt.points[idx - 1].value;
+            return {
+              ...pt,
+              color: hexToRgba(isUp ? settings.bullishColor : settings.bearishColor, 0.72),
+            };
+          })
+        : lineBuilt.points;
     for (const [k, v] of lineBuilt.legendsByTimeSec.entries()) {
       legendsByTimeSec.set(k, v);
     }
@@ -369,13 +399,32 @@ export function buildChartSeriesForType(params: {
       renkoAtrLockKey = `${baseKey}|FIXED|${effectiveRenkoBoxSize}`;
     }
     const lockedAnchor = renkoAtrLockKey ? settings.renkoLockedAnchors?.[renkoAtrLockKey] : null;
-    const renkoResult = calculateRenkoBricks(
-      validCandles,
-      effectiveRenkoBoxSize,
-      lockedAnchor,
-      settings.renkoSource,
-      { alreadyValidated: true, wicks: settings.renkoWicks !== false },
-    );
+    const renkoVariant = settings.renkoVariant ?? 'classic';
+    const useTickExactRenko =
+      Boolean(settings.tickExactNonTimeBars) &&
+      Boolean(params.timeSalesTrades && params.timeSalesTrades.length > 0);
+    const renkoResult = useTickExactRenko
+      ? buildTradeRenkoBricks(params.timeSalesTrades!, effectiveRenkoBoxSize, {
+          wicks: settings.renkoWicks !== false,
+          variant: renkoVariant,
+          unirenkoTrendStep: settings.unirenkoTrendStep ?? 1.0,
+          unirenkoReversalStep: settings.unirenkoReversalStep ?? 2.0,
+          unirenkoOpenOffsetPct: settings.unirenkoOpenOffsetPct ?? 50,
+        })
+      : calculateRenkoBricks(
+          validCandles,
+          effectiveRenkoBoxSize,
+          lockedAnchor,
+          settings.renkoSource,
+          {
+            alreadyValidated: true,
+            wicks: settings.renkoWicks !== false,
+            variant: renkoVariant,
+            unirenkoTrendStep: settings.unirenkoTrendStep ?? 1.0,
+            unirenkoReversalStep: settings.unirenkoReversalStep ?? 2.0,
+            unirenkoOpenOffsetPct: settings.unirenkoOpenOffsetPct ?? 50,
+          },
+        );
     renkoTimeMap = renkoResult.logicalTimeMap;
     renkoAnchor = renkoResult.resolvedAnchor ?? null;
     insufficientAtrHistory = renkoResult.insufficientAtrHistory;
@@ -483,26 +532,47 @@ export function buildChartSeriesForType(params: {
         ? settings.reversalBarReversalSize
         : undefined;
 
+    const useTickExact =
+      Boolean(settings.tickExactNonTimeBars) &&
+      Boolean(params.timeSalesTrades && params.timeSalesTrades.length > 0);
     const barRes =
       params.chartType === 'range-bars'
-        ? buildRangeBars(
-            validCandles,
-            configuredRange,
-            params.pipSize,
-            isRangeWickless,
-            true,
-            rangeVariant,
-            settings.rangeBarReversalMultiplier ?? 2.0,
-            settings.rangeBarMinVolume && settings.rangeBarMinVolume > 0
-              ? settings.rangeBarMinVolume
-              : undefined,
-          )
+        ? useTickExact
+          ? buildTradeRangeBars(
+              params.timeSalesTrades!,
+              configuredRange,
+              params.pipSize,
+              isRangeWickless,
+              rangeVariant,
+              settings.rangeBarReversalMultiplier ?? 2.0,
+              settings.rangeBarMinVolume && settings.rangeBarMinVolume > 0
+                ? settings.rangeBarMinVolume
+                : undefined,
+            )
+          : buildRangeBars(
+              validCandles,
+              configuredRange,
+              params.pipSize,
+              isRangeWickless,
+              true,
+              rangeVariant,
+              settings.rangeBarReversalMultiplier ?? 2.0,
+              settings.rangeBarMinVolume && settings.rangeBarMinVolume > 0
+                ? settings.rangeBarMinVolume
+                : undefined,
+            )
         : params.chartType === 'volume-bars'
-          ? buildVolumeBars(validCandles, configuredVol)
+          ? params.timeSalesTrades?.length
+            ? buildTradeOrderflowBars(params.timeSalesTrades, 'VOLUME', configuredVol)
+            : buildVolumeBars(validCandles, configuredVol)
           : params.chartType === 'delta-bars'
-            ? buildDeltaBars(validCandles, configuredDelta)
+            ? params.timeSalesTrades && params.timeSalesTrades.some((trade) => trade.aggressorSide === 'BUY' || trade.aggressorSide === 'SELL')
+              ? buildTradeOrderflowBars(params.timeSalesTrades, 'DELTA', configuredDelta)
+              : buildDeltaBars(validCandles, configuredDelta)
             : params.chartType === 'tick-bars'
-              ? buildTickBars(validCandles, configuredTick)
+              ? params.timeSalesTrades?.length
+                ? buildTradeOrderflowBars(params.timeSalesTrades, 'TICK', configuredTick)
+                : buildTickBars(validCandles, configuredTick)
               : params.chartType === 'point-and-figure'
                 ? buildPointAndFigureBars(validCandles, {
                     boxMethod: settings.pnfBoxMethod ?? 'ATR',
@@ -519,7 +589,14 @@ export function buildChartSeriesForType(params: {
                       pipSize: params.pipSize,
                       alreadyValidated: true,
                     })
-                  : buildReversalBars(validCandles, configuredRevMin, configuredRevSize, params.pipSize, true);
+                  : useTickExact
+                    ? buildTradeReversalBars(
+                        params.timeSalesTrades!,
+                        configuredRevMin,
+                        configuredRevSize,
+                        params.pipSize,
+                      )
+                    : buildReversalBars(validCandles, configuredRevMin, configuredRevSize, params.pipSize, true);
 
     renkoTimeMap = barRes.timeMap;
     derivedOrderflowBars = barRes.bars;
@@ -621,9 +698,26 @@ export function buildChartSeriesForType(params: {
 
   const isLineGroup =
     params.chartType === 'line' ||
+    params.chartType === 'step-line' ||
+    params.chartType === 'price-histogram' ||
     params.chartType === 'area' ||
     params.chartType === 'baseline';
   const renderedCount = isLineGroup ? lineData.length : candleData.length;
+
+  const lastDerivedBar =
+    derivedOrderflowBars && derivedOrderflowBars.length > 0
+      ? derivedOrderflowBars[derivedOrderflowBars.length - 1]
+      : null;
+  const lastRawClose = validCandles.length > 0 ? validCandles[validCandles.length - 1].close : null;
+  const nonTimeBarProgress = computeNonTimeBarProgress({
+    chartType: params.chartType,
+    lastBar: lastDerivedBar,
+    threshold: effectiveOrderflowThreshold,
+    secondaryThreshold: effectiveOrderflowSecondaryThreshold,
+    livePrice: lastRawClose,
+    renkoBoxSize: effectiveRenkoBoxSize,
+    renkoVariant: settings.renkoVariant ?? 'classic',
+  });
 
   return {
     chartType: params.chartType,
@@ -634,6 +728,7 @@ export function buildChartSeriesForType(params: {
     derivedOrderflowBars,
     effectiveOrderflowThreshold,
     effectiveOrderflowSecondaryThreshold,
+    nonTimeBarProgress,
     legendsByTimeSec,
     renkoTimeMap,
     effectiveRenkoBoxSize,

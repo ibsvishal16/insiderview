@@ -70,6 +70,7 @@ import type {
   IndicatorConfig,
   PriceScaleModeId,
   RenkoLockedAnchor,
+  TimeSalesTradeRecord,
 } from '../types/market';
 import {
   DEFAULT_CHART_SETTINGS,
@@ -84,7 +85,12 @@ import {
   supportsOrderflowFootprintOverlay,
   usesLogicalOrderflowTimeMap,
 } from './chart-type-switcher';
-import type { DerivedOrderflowBar } from './orderflow-bars';
+import {
+  computeNonTimeBarProgress,
+  isTimestampInRthSession,
+  type DerivedOrderflowBar,
+  type NonTimeBarProgressInfo,
+} from './orderflow-bars';
 import {
   SUPPORTED_PRICE_SCALE_MODES,
   createSharedPriceCoordinateMapper,
@@ -103,7 +109,13 @@ import {
   isValidCanonicalCandle,
 } from './data-transformer';
 import { computeIndicatorSeries } from './indicators';
-import type { PythonScriptMarker, PythonScriptPlotSeries } from '../types/market';
+import { computeCompareOverlaySeries, computeMansfieldRsSeries } from './compareAndRs';
+import type {
+  CompareOverlayConfig,
+  MansfieldRsConfig,
+  PythonScriptMarker,
+  PythonScriptPlotSeries,
+} from '../types/market';
 import { createLineSeriesOptions } from './line-series';
 import {
   VOLUME_PRICE_SCALE_MARGINS,
@@ -129,14 +141,14 @@ export const TRADINGVIEW_DARK_THEME = Object.freeze({
 
 export const TRADINGVIEW_LIGHT_THEME = Object.freeze({
   backgroundColor: '#FFFFFF',
-  panelColor: '#F0F3FA',
-  gridBaseHex: '#D1D4DC',
-  gridColor: 'rgba(209, 212, 220, 0.7)',
-  borderColor: '#D1D4DC',
-  textColor: '#131722',
-  accentBlue: '#2962FF',
-  crosshairColor: '#2962FF',
-  crosshairLabelBg: '#2962FF',
+  panelColor: '#F6F8FB',
+  gridBaseHex: '#DDE4EE',
+  gridColor: 'rgba(203, 213, 225, 0.55)',
+  borderColor: '#CBD5E1',
+  textColor: '#1E293B',
+  accentBlue: '#2563EB',
+  crosshairColor: '#2563EB',
+  crosshairLabelBg: '#2563EB',
 });
 
 export const TRADINGVIEW_MIDNIGHT_THEME = Object.freeze({
@@ -147,8 +159,8 @@ export const TRADINGVIEW_MIDNIGHT_THEME = Object.freeze({
   textColor: '#8B95A7',
 });
 
-export const DEFAULT_VISIBLE_BARS = 220;
-export const DEFAULT_RIGHT_OFFSET_BARS = 38;
+export const DEFAULT_VISIBLE_BARS = 210;
+export const DEFAULT_RIGHT_OFFSET_BARS = 10;
 
 const WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
@@ -416,6 +428,7 @@ export class CandlestickChartController {
   private lineSeries: ISeriesApi<'Line', Time> | null = null;
   private areaSeries: ISeriesApi<'Area', Time> | null = null;
   private baselineSeries: ISeriesApi<'Baseline', Time> | null = null;
+  private priceHistogramSeries: ISeriesApi<'Histogram', Time> | null = null;
   private anchorSeries: ISeriesApi<'Line', Time> | null = null;
   private volumeSeries: ISeriesApi<'Histogram', Time> | null = null;
   private prevClosePriceLine: IPriceLine | null = null;
@@ -425,8 +438,6 @@ export class CandlestickChartController {
   private visibleHighPriceLine: IPriceLine | null = null;
   private visibleLowPriceLine: IPriceLine | null = null;
   private visibleHighLowSeriesOwner: ISeriesApi<SeriesType, Time> | null = null;
-  private lastVisibleHighPrice: number | null = null;
-  private lastVisibleLowPrice: number | null = null;
 
   // Native Open Interest (OI) Price Lines (BUG-CHART-OI-001 / Option A)
   private oiResistancePriceLine: IPriceLine | null = null;
@@ -459,10 +470,11 @@ export class CandlestickChartController {
   }
 
   public getActivePrimarySeries(): ISeriesApi<SeriesType, Time> | null {
-    if (this.activeChartType === 'line') return this.lineSeries;
+    if (this.activeChartType === 'line' || this.activeChartType === 'step-line') return this.lineSeries;
+    if (this.activeChartType === 'price-histogram') return this.priceHistogramSeries;
     if (this.activeChartType === 'area') return this.areaSeries;
     if (this.activeChartType === 'baseline') return this.baselineSeries;
-    if (this.activeChartType === 'bar') return this.barSeries;
+    if (this.activeChartType === 'bar' || this.activeChartType === 'hlc-bars') return this.barSeries;
     return this.candleSeries;
   }
   private secondsVisibleFromTimeframe = false;
@@ -472,6 +484,7 @@ export class CandlestickChartController {
       series: ISeriesApi<'Line' | 'Candlestick' | 'Histogram', Time>;
       seriesType: 'line' | 'candlestick' | 'histogram';
       paneIndex: number;
+      priceScaleId?: string;
       lastLen?: number;
       lastFirstTime?: number;
       lastTime?: number;
@@ -490,6 +503,9 @@ export class CandlestickChartController {
   private activeIndicators: IndicatorConfig[] = [];
   private activePythonOverlays: Array<{ scriptId: string; scriptName: string; plots: PythonScriptPlotSeries[] }> = [];
   private activePythonMarkers: PythonScriptMarker[] = [];
+  private compareBenchmarkCandles: CanonicalCandle[] = [];
+  private compareOverlayConfig: CompareOverlayConfig | null = null;
+  private mansfieldRsConfig: MansfieldRsConfig | null = null;
   private instrumentProvider: string | undefined;
   private exchangeTimezone = 'UTC';
   private currentSettings: ChartSettings = { ...DEFAULT_CHART_SETTINGS };
@@ -498,6 +514,7 @@ export class CandlestickChartController {
   private pipSize = 0.01;
 
   private validCandles: CanonicalCandle[] = [];
+  private timeSalesTrades: TimeSalesTradeRecord[] = [];
   private renderedTimeSecs: number[] = [];
   private renderedHighLows: Array<{ low: number; high: number }> = [];
   private activeResetGen = 0;
@@ -519,6 +536,7 @@ export class CandlestickChartController {
   private lastDerivedOrderflowBars: DerivedOrderflowBar[] = [];
   private lastOrderflowThreshold: number | null = null;
   private lastOrderflowSecondaryThreshold: number | null = null;
+  private lastNonTimeBarProgress: NonTimeBarProgressInfo | null = null;
   private lastAutoBaselinePrice: number | null = null;
   private lastEffectiveRenkoBoxSize: number | null = null;
   private lastInsufficientAtrHistory = false;
@@ -557,6 +575,14 @@ export class CandlestickChartController {
   ) => void;
   private wheelHost: HTMLElement | null = null;
   private pendingIndicatorRafId = 0;
+  private lastIndicatorSyncAtMs = 0;
+  private pendingIndicatorDebounceTimer: number | null = null;
+  private cachedDragSpanBounds: { minBound: number; maxBound: number; baseSpan: number; candleMin: number; candleMax: number } | null = null;
+  private pendingTouchPanRafId = 0;
+  private pendingTouchPanDy = 0;
+  private pendingAxisZoomRafId = 0;
+  private pendingAxisZoomDy = 0;
+  private priceAxisAutoScaleDisabledOnDrag = false;
   private isDisposed = false;
   private emittedRenkoLockSignatures = new Set<string>();
   private visibleRangeListeners = new Set<(range?: { from: number; to: number } | null) => void>();
@@ -569,6 +595,11 @@ export class CandlestickChartController {
   private priceAxisDragStartY = 0;
   private priceAxisDragStartRange: { minPrice: number; maxPrice: number; inverted: boolean } | null = null;
   private priceAxisDragPlotHeight = 0;
+  private activePriceAxisTouchId: number | null = null;
+  private activeChartPanTouchId: number | null = null;
+  private touchPriceAxisMoved = false;
+  private lastPriceAxisTapMs = 0;
+  private lastPriceAxisTapPane = 0;
   private panCandidate = false;
   private panTargetPane = 0;
   private panStartX = 0;
@@ -596,6 +627,18 @@ export class CandlestickChartController {
 
   private readonly boundMouseUpHandler = (event: MouseEvent): void => {
     this.handlePointerUp(event);
+  };
+
+  private readonly boundTouchStartHandler = (event: TouchEvent): void => {
+    this.handleTouchStart(event);
+  };
+
+  private readonly boundTouchMoveHandler = (event: TouchEvent): void => {
+    this.handleTouchMove(event);
+  };
+
+  private readonly boundTouchEndHandler = (event: TouchEvent): void => {
+    this.handleTouchEnd(event);
   };
 
   private readonly boundDebugRangeChangeHandler = (
@@ -744,7 +787,7 @@ export class CandlestickChartController {
         timeVisible: true,
         secondsVisible: this.secondsVisibleFromTimeframe || this.currentSettings.showSecondsOnAxis,
         rightOffset: DEFAULT_RIGHT_OFFSET_BARS,
-        barSpacing: 5.5,
+        barSpacing: 6,
         minBarSpacing: 0.05,
         shiftVisibleRangeOnNewBar: false,
         tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
@@ -834,6 +877,18 @@ export class CandlestickChartController {
       },
     });
 
+    this.priceHistogramSeries = this.chart.addSeries(HistogramSeries, {
+      color: hexToRgba(this.currentSettings.bullishColor, 0.72),
+      visible: false,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      priceFormat: {
+        type: 'price',
+        precision: this.getEffectivePrecision(),
+        minMove: this.pipSize,
+      },
+    });
+
     this.areaSeries = this.chart.addSeries(AreaSeries, {
       topColor: hexToRgba(TRADINGVIEW_DARK_THEME.accentBlue, 0.35),
       bottomColor: hexToRgba(TRADINGVIEW_DARK_THEME.accentBlue, 0.0),
@@ -887,10 +942,14 @@ export class CandlestickChartController {
     this.wheelHost = options.wheelContainer ?? options.container;
     this.wheelHost.addEventListener('wheel', this.boundWheelHandler, { passive: false });
     this.wheelHost.addEventListener('mousedown', this.boundMouseDownHandler);
+    this.wheelHost.addEventListener('touchstart', this.boundTouchStartHandler, { passive: false, capture: true });
 
     if (typeof window !== 'undefined') {
       window.addEventListener('mousemove', this.boundMouseMoveHandler, { passive: true });
       window.addEventListener('mouseup', this.boundMouseUpHandler, { passive: true });
+      window.addEventListener('touchmove', this.boundTouchMoveHandler, { passive: false });
+      window.addEventListener('touchend', this.boundTouchEndHandler, { passive: true });
+      window.addEventListener('touchcancel', this.boundTouchEndHandler, { passive: true });
     }
 
     this.chart.subscribeCrosshairMove(this.boundCrosshairHandler);
@@ -1040,6 +1099,10 @@ export class CandlestickChartController {
     (this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor = undefined;
     const isLogicalTimeTransition =
       usesLogicalOrderflowTimeMap(prevType) || usesLogicalOrderflowTimeMap(chartType);
+    if (isLogicalTimeTransition) {
+      // Never apply a saved candlestick logical range onto a derived Renko/non-time brick axis
+      this.pendingInitialLogicalRange = null;
+    }
     this.renderCurrentSeries(isLogicalTimeTransition);
     // When leaving Footprint (wide 56px+ cluster spacing) back to normal candlestick/line/HA,
     // restore crisp TradingView candle width (~8.5px spacing) so candles don't appear oversized.
@@ -1047,7 +1110,7 @@ export class CandlestickChartController {
       chartType === 'footprint' ||
       (supportsOrderflowFootprintOverlay(chartType) && Boolean(this.currentSettings.orderflowBarFootprintOverlay));
     if (prevType === 'footprint' && !targetHasFootprintClusters && this.getBarSpacing() > 14) {
-      this.zoomToBarSpacing(5.5);
+      this.zoomToBarSpacing(6);
       if (this.chart && this.currentSettings.autoScale) {
         this.chart.priceScale('right').applyOptions({ autoScale: true });
       }
@@ -1056,6 +1119,25 @@ export class CandlestickChartController {
 
   public getChartType(): ChartType {
     return this.activeChartType;
+  }
+
+  public setTimeSalesTrades(trades: readonly TimeSalesTradeRecord[]): void {
+    if (this.isDisposed) return;
+    const hadTrades = this.timeSalesTrades.length > 0;
+    this.timeSalesTrades = trades.length > 100_000 ? trades.slice(-100_000) : trades.slice();
+    if (!hadTrades && this.timeSalesTrades.length === 0) return;
+    const tickExact = Boolean(this.currentSettings.tickExactNonTimeBars);
+    const shouldRender =
+      this.activeChartType === 'volume-bars' ||
+      this.activeChartType === 'delta-bars' ||
+      this.activeChartType === 'tick-bars' ||
+      (tickExact &&
+        (this.activeChartType === 'range-bars' ||
+          this.activeChartType === 'reversal-bars' ||
+          this.activeChartType === 'renko'));
+    if (shouldRender) {
+      this.renderCurrentSeries(false, true);
+    }
   }
 
   public getEffectiveRenkoBoxSize(): number | null {
@@ -1081,6 +1163,7 @@ export class CandlestickChartController {
       pipSize?: number;
       chartType?: ChartType;
       initialLogicalRange?: { from: number; to: number } | null;
+      forceInitialLogicalRange?: boolean;
     },
   ): { renderedCount: number; rejectedCount: number } {
     if (this.isDisposed || !this.chart) {
@@ -1172,13 +1255,20 @@ export class CandlestickChartController {
     this.validCandles = validCandles;
     this.lastDatasetKey = nextDatasetKey;
 
-    const renderedCount = this.renderCurrentSeries(isDatasetSwitch, isSameSymbolTimeframeSwitch);
+    const preserveSameSymbolAnchor =
+      isSameSymbolTimeframeSwitch && !formatOptions?.forceInitialLogicalRange;
+    const renderedCount = this.renderCurrentSeries(
+      isDatasetSwitch,
+      preserveSameSymbolAnchor,
+      Boolean(formatOptions?.forceInitialLogicalRange),
+    );
     return { renderedCount, rejectedCount };
   }
 
   private renderCurrentSeries(
     applyDefaultViewport = false,
     preserveLiveHorizontalAnchor = false,
+    forceInitialLogicalRange = false,
   ): number {
     if (
       this.isDisposed ||
@@ -1191,6 +1281,7 @@ export class CandlestickChartController {
 
     const pipeline = buildChartSeriesForType({
       candles: this.validCandles,
+      timeSalesTrades: this.timeSalesTrades,
       chartType: this.activeChartType,
       settings: this.currentSettings,
       pipSize: this.pipSize,
@@ -1206,6 +1297,7 @@ export class CandlestickChartController {
     this.lastOrderflowSecondaryThreshold = pipeline.effectiveOrderflowSecondaryThreshold ?? null;
     this.lastEffectiveRenkoBoxSize = pipeline.effectiveRenkoBoxSize;
     this.lastInsufficientAtrHistory = pipeline.insufficientAtrHistory;
+    this.lastNonTimeBarProgress = pipeline.nonTimeBarProgress ?? null;
     this.lastRenderedRenkoBricks =
       this.activeChartType === 'renko'
         ? pipeline.candleData.map((b) => ({
@@ -1299,13 +1391,17 @@ export class CandlestickChartController {
       minMove,
     };
 
-    const isLineMode = this.activeChartType === 'line';
+    const isLineMode = this.activeChartType === 'line' || this.activeChartType === 'step-line';
+    const isStepLineMode = this.activeChartType === 'step-line';
+    const isPriceHistogramMode = this.activeChartType === 'price-histogram';
     const isAreaMode = this.activeChartType === 'area';
     const isBaselineMode = this.activeChartType === 'baseline';
-    const isBarMode = this.activeChartType === 'bar';
-    const isCandleMode = !isLineMode && !isAreaMode && !isBaselineMode && !isBarMode;
+    const isBarMode = this.activeChartType === 'bar' || this.activeChartType === 'hlc-bars';
+    const isHlcBarMode = this.activeChartType === 'hlc-bars';
+    const isCandleMode =
+      !isLineMode && !isPriceHistogramMode && !isAreaMode && !isBaselineMode && !isBarMode;
 
-    const isLineSeriesGroup = isLineMode || isAreaMode || isBaselineMode;
+    const isLineSeriesGroup = isLineMode || isPriceHistogramMode || isAreaMode || isBaselineMode;
     const hasCandleData = !isLineSeriesGroup && pipeline.candleData.length > 0;
     const hasLineData = isLineSeriesGroup && pipeline.lineData.length > 0;
     const renderedCount = pipeline.renderedCount;
@@ -1378,7 +1474,7 @@ export class CandlestickChartController {
       upColor: this.currentSettings.bullishColor,
       downColor: this.currentSettings.bearishColor,
       thinBars: Boolean(this.currentSettings.barThinBars),
-      openVisible: this.currentSettings.barOpenVisible !== false,
+      openVisible: isHlcBarMode ? false : this.currentSettings.barOpenVisible !== false,
       priceLineVisible: hasCandleData && this.currentSettings.showCurrentPriceLine,
       lastValueVisible: hasCandleData && this.currentSettings.showCurrentPriceLine,
       priceLineColor: candlePriceLineColor,
@@ -1419,6 +1515,15 @@ export class CandlestickChartController {
         hasData: hasLineData && this.currentSettings.showCurrentPriceLine,
       }),
       lineWidth,
+      lineType: isStepLineMode ? 1 : 0,
+    });
+
+    this.priceHistogramSeries?.applyOptions({
+      visible: this.isPrimarySeriesVisible && isPriceHistogramMode,
+      color: hexToRgba(this.currentSettings.bullishColor, 0.72),
+      priceLineVisible: hasLineData && this.currentSettings.showCurrentPriceLine,
+      lastValueVisible: hasLineData && this.currentSettings.showCurrentPriceLine,
+      priceFormat,
     });
 
     this.syncPreviousCloseLine();
@@ -1441,6 +1546,8 @@ export class CandlestickChartController {
         : -1;
     const prevAnchorTime =
       prevAnchorIdx >= 0 ? this.renderedTimeSecs[prevAnchorIdx] : undefined;
+    const prevAnchorHighLow =
+      prevAnchorIdx >= 0 ? this.renderedHighLows[prevAnchorIdx] : undefined;
 
     this.runTrackedRangeMutation('renderCurrentSeries.setData', () => {
       const primarySeriesData = isLineSeriesGroup ? pipeline.lineData : pipeline.candleData;
@@ -1451,10 +1558,26 @@ export class CandlestickChartController {
         this.lineSeries!.setData([]);
         this.areaSeries?.setData([]);
         this.baselineSeries?.setData([]);
+        this.priceHistogramSeries?.setData([]);
       } else if (isLineMode) {
         this.lineSeries!.setData(pipeline.lineData);
         this.candleSeries!.setData([]);
         this.barSeries?.setData([]);
+        this.areaSeries?.setData([]);
+        this.baselineSeries?.setData([]);
+        this.priceHistogramSeries?.setData([]);
+        this.anchorSeries?.setData([{ time: pipeline.lineData[0].time, value: 0 }]);
+      } else if (isPriceHistogramMode) {
+        let minPrice = Infinity;
+        for (let k = 0; k < pipeline.lineData.length; k += 1) {
+          if (pipeline.lineData[k].value < minPrice) minPrice = pipeline.lineData[k].value;
+        }
+        const histBase = Number.isFinite(minPrice) ? minPrice * 0.995 : 0;
+        this.priceHistogramSeries?.applyOptions({ base: histBase });
+        this.priceHistogramSeries?.setData(pipeline.lineData);
+        this.candleSeries!.setData([]);
+        this.barSeries?.setData([]);
+        this.lineSeries!.setData([]);
         this.areaSeries?.setData([]);
         this.baselineSeries?.setData([]);
         this.anchorSeries?.setData([{ time: pipeline.lineData[0].time, value: 0 }]);
@@ -1464,6 +1587,7 @@ export class CandlestickChartController {
         this.barSeries?.setData([]);
         this.lineSeries!.setData([]);
         this.baselineSeries?.setData([]);
+        this.priceHistogramSeries?.setData([]);
         this.anchorSeries?.setData([{ time: pipeline.lineData[0].time, value: 0 }]);
       } else if (isBaselineMode) {
         const configuredBase = this.currentSettings.baselineBasePrice ?? 0;
@@ -1476,6 +1600,7 @@ export class CandlestickChartController {
         this.barSeries?.setData([]);
         this.lineSeries!.setData([]);
         this.areaSeries?.setData([]);
+        this.priceHistogramSeries?.setData([]);
         this.anchorSeries?.setData([{ time: pipeline.lineData[0].time, value: 0 }]);
       } else if (isBarMode) {
         this.barSeries?.setData(pipeline.candleData);
@@ -1483,6 +1608,7 @@ export class CandlestickChartController {
         this.lineSeries!.setData([]);
         this.areaSeries?.setData([]);
         this.baselineSeries?.setData([]);
+        this.priceHistogramSeries?.setData([]);
         this.anchorSeries?.setData([{ time: pipeline.candleData[0].time, value: 0 }]);
       } else {
         this.candleSeries!.setData(pipeline.candleData);
@@ -1490,6 +1616,7 @@ export class CandlestickChartController {
         this.lineSeries!.setData([]);
         this.areaSeries?.setData([]);
         this.baselineSeries?.setData([]);
+        this.priceHistogramSeries?.setData([]);
         this.anchorSeries?.setData([{ time: pipeline.candleData[0].time, value: 0 }]);
       }
 
@@ -1563,21 +1690,26 @@ export class CandlestickChartController {
         ) {
           const initRange = this.pendingInitialLogicalRange;
           this.pendingInitialLogicalRange = null;
-          const span = initRange.to - initRange.from;
-          // Valid range must have at least 5 bars, intersect current data, and align with the current
-          // dataset's live tail (prevents stale pre-pagination logical indices from teleporting the chart
-          // months into the past when switching timeframes after older history is prepended).
-          const isSpanValid = span >= 5 && span <= Math.max(DEFAULT_VISIBLE_BARS * 2, 500);
-          const intersectsData =
-            initRange.to >= 0 && initRange.from <= renderedCount + DEFAULT_RIGHT_OFFSET_BARS;
-          const alignedWithLiveTail =
-            renderedCount < 50 ||
-            (initRange.to >= renderedCount - 5 &&
-              initRange.to <= renderedCount + Math.max(DEFAULT_RIGHT_OFFSET_BARS + 8, span * 0.5));
-
-          if (isSpanValid && intersectsData && alignedWithLiveTail) {
+          if (forceInitialLogicalRange) {
             this.chart!.timeScale().setVisibleLogicalRange(initRange);
             appliedRange = initRange;
+          } else {
+            const span = initRange.to - initRange.from;
+            // Valid range must have at least 5 bars, intersect current data, and align with the current
+            // dataset's live tail (prevents stale pre-pagination logical indices from teleporting the chart
+            // months into the past when switching timeframes after older history is prepended).
+            const isSpanValid = span >= 5 && span <= Math.max(DEFAULT_VISIBLE_BARS * 2, 500);
+            const intersectsData =
+              initRange.to >= 0 && initRange.from <= renderedCount + DEFAULT_RIGHT_OFFSET_BARS;
+            const alignedWithLiveTail =
+              renderedCount < 50 ||
+              (initRange.to >= renderedCount - 5 &&
+                initRange.to <= renderedCount + Math.max(DEFAULT_RIGHT_OFFSET_BARS + 8, span * 0.5));
+
+            if (isSpanValid && intersectsData && alignedWithLiveTail) {
+              this.chart!.timeScale().setVisibleLogicalRange(initRange);
+              appliedRange = initRange;
+            }
           }
         }
         if (!appliedRange) {
@@ -1593,6 +1725,7 @@ export class CandlestickChartController {
         if (appliedRange && !this.currentSettings.autoScale) {
           this.applyDeterministicPriceRange(appliedRange.from, appliedRange.to);
         } else if (this.currentSettings.autoScale) {
+          this.isResetPriceLocked = false;
           this.chart!.priceScale('right').applyOptions({ autoScale: true });
           const primarySeries = this.getActivePrimarySeries();
           primarySeries?.priceScale().applyOptions({ autoScale: true });
@@ -1624,10 +1757,30 @@ export class CandlestickChartController {
             }
           }
           nextAnchorIdx = found;
+          // When one volatile source candle produced multiple Renko/derived bricks with identical
+          // sourceTimeMs, match the exact brick by its (low, high) so viewport preservation has 0 drift.
+          if (prevAnchorHighLow) {
+            let bestIdx = found;
+            let bestErr = Number.POSITIVE_INFINITY;
+            for (let k = found; k < this.renderedTimeSecs.length; k += 1) {
+              const tSec = this.renderedTimeSecs[k];
+              const srcMs = this.renkoTimeMap.get(tSec) ?? tSec * 1000;
+              if (srcMs !== prevSourceMs) break;
+              const hl = this.renderedHighLows[k];
+              if (!hl) continue;
+              const err = Math.abs(hl.low - prevAnchorHighLow.low) + Math.abs(hl.high - prevAnchorHighLow.high);
+              if (err < bestErr) {
+                bestErr = err;
+                bestIdx = k;
+                if (err === 0) break;
+              }
+            }
+            nextAnchorIdx = bestIdx;
+          }
         }
       }
       const delta = nextAnchorIdx - prevAnchorIdx;
-      if (delta !== 0) {
+      if (delta !== 0 || renderedCount !== prevRenderedCount) {
         this.runTrackedRangeMutation('renderCurrentSeries.preserveViewport', () => {
           this.chart!.timeScale().setVisibleLogicalRange({
             from: prevRange.from + delta,
@@ -1872,123 +2025,27 @@ export class CandlestickChartController {
   }
 
   private syncVisibleHighLowPriceLines(
-    rangeOverride?: { from: number; to: number } | null,
-    force = false,
+    _rangeOverride?: { from: number; to: number } | null,
+    _force = false,
   ): void {
-    const clearExisting = () => {
-      if (this.visibleHighPriceLine) {
-        try {
-          this.visibleHighLowSeriesOwner?.removePriceLine(this.visibleHighPriceLine);
-        } catch {
-          // ignore
-        }
-        this.visibleHighPriceLine = null;
-      }
-      if (this.visibleLowPriceLine) {
-        try {
-          this.visibleHighLowSeriesOwner?.removePriceLine(this.visibleLowPriceLine);
-        } catch {
-          // ignore
-        }
-        this.visibleLowPriceLine = null;
-      }
-      this.visibleHighLowSeriesOwner = null;
-      this.lastVisibleHighPrice = null;
-      this.lastVisibleLowPrice = null;
-    };
-
-    if (
-      this.isDisposed ||
-      !this.chart ||
-      !this.isPrimarySeriesVisible ||
-      this.currentSettings.showHighLowPriceLabels === false ||
-      this.currentSettings.priceScalePosition === 'none' ||
-      this.activeChartType === 'footprint' ||
-      this.renderedHighLows.length < 2
-    ) {
-      clearExisting();
-      return;
-    }
-
-    const targetSeries = this.getActivePrimarySeries();
-    if (!targetSeries || typeof targetSeries.createPriceLine !== 'function') {
-      clearExisting();
-      return;
-    }
-    if (this.visibleHighLowSeriesOwner && this.visibleHighLowSeriesOwner !== targetSeries) {
-      clearExisting();
-    }
-
-    const range =
-      rangeOverride !== undefined ? rangeOverride : this.chart.timeScale().getVisibleLogicalRange();
-    const maxIdx = this.renderedHighLows.length - 1;
-    const startIdx =
-      range && Number.isFinite(range.from)
-        ? Math.max(0, Math.min(maxIdx, Math.floor(range.from)))
-        : Math.max(0, maxIdx - DEFAULT_VISIBLE_BARS);
-    const endIdx =
-      range && Number.isFinite(range.to)
-        ? Math.max(startIdx, Math.min(maxIdx, Math.ceil(range.to)))
-        : maxIdx;
-
-    let maxHigh = -Infinity;
-    let minLow = Infinity;
-    for (let i = startIdx; i <= endIdx; i++) {
-      const hl = this.renderedHighLows[i];
-      if (!hl) continue;
-      if (hl.high > maxHigh) maxHigh = hl.high;
-      if (hl.low < minLow) minLow = hl.low;
-    }
-
-    if (!Number.isFinite(maxHigh) || !Number.isFinite(minLow) || maxHigh <= minLow) {
-      clearExisting();
-      return;
-    }
-
-    if (
-      !force &&
-      this.visibleHighPriceLine &&
-      this.visibleLowPriceLine &&
-      this.lastVisibleHighPrice === maxHigh &&
-      this.lastVisibleLowPrice === minLow
-    ) {
-      return;
-    }
-
-    this.lastVisibleHighPrice = maxHigh;
-    this.lastVisibleLowPrice = minLow;
-    this.visibleHighLowSeriesOwner = targetSeries;
-
-    const hlBadgeColor = this.appTheme === 'light' ? '#475569' : '#334155';
-    const highOpts = {
-      price: maxHigh,
-      color: hlBadgeColor,
-      lineWidth: 1 as const,
-      lineStyle: LineStyle.Dotted,
-      lineVisible: false,
-      axisLabelVisible: true,
-      title: 'High',
-    };
-    const lowOpts = {
-      price: minLow,
-      color: hlBadgeColor,
-      lineWidth: 1 as const,
-      lineStyle: LineStyle.Dotted,
-      lineVisible: false,
-      axisLabelVisible: true,
-      title: 'Low',
-    };
-
+    // High/Low price labels removed across Desktop, Web & Mobile for clean uncluttered charts
     if (this.visibleHighPriceLine) {
-      this.visibleHighPriceLine.applyOptions(highOpts);
-    } else {
-      this.visibleHighPriceLine = targetSeries.createPriceLine(highOpts);
+      try {
+        this.visibleHighLowSeriesOwner?.removePriceLine(this.visibleHighPriceLine);
+      } catch {
+        // ignore
+      }
+      this.visibleHighPriceLine = null;
     }
     if (this.visibleLowPriceLine) {
-      this.visibleLowPriceLine.applyOptions(lowOpts);
-    } else {
-      this.visibleLowPriceLine = targetSeries.createPriceLine(lowOpts);
+      try {
+        this.visibleHighLowSeriesOwner?.removePriceLine(this.visibleLowPriceLine);
+      } catch {
+        // ignore
+      }
+      this.visibleLowPriceLine = null;
     }
+    this.visibleHighLowSeriesOwner = null;
   }
 
   /**
@@ -2278,6 +2335,7 @@ export class CandlestickChartController {
         nextVol && this.validCandles.length > 0
           ? buildChartSeriesForType({
               candles: this.validCandles,
+              timeSalesTrades: this.timeSalesTrades,
               chartType: this.activeChartType,
               settings: this.currentSettings,
               pipSize: this.pipSize,
@@ -2290,6 +2348,17 @@ export class CandlestickChartController {
         );
       });
     }
+    this.renderIndicators();
+  }
+
+  public setCompareAndRsData(
+    benchmarkCandles: CanonicalCandle[],
+    compareConfig: CompareOverlayConfig,
+    mansfieldConfig: MansfieldRsConfig,
+  ): void {
+    this.compareBenchmarkCandles = Array.isArray(benchmarkCandles) ? benchmarkCandles : [];
+    this.compareOverlayConfig = compareConfig ? { ...compareConfig } : null;
+    this.mansfieldRsConfig = mansfieldConfig ? { ...mansfieldConfig } : null;
     this.renderIndicators();
   }
 
@@ -2419,7 +2488,14 @@ export class CandlestickChartController {
     this.scheduleIndicatorSync();
   }
 
-  private scheduleIndicatorSync(): void {
+  private hasActiveCompareOrRs(): boolean {
+    return Boolean(
+      (this.compareOverlayConfig?.enabled && this.compareOverlayConfig.hidden !== true) ||
+        (this.mansfieldRsConfig?.enabled && this.mansfieldRsConfig.hidden !== true),
+    );
+  }
+
+  private scheduleIndicatorSync(throttledForLiveTick = false): void {
     if (this.isDisposed || !this.chart) {
       return;
     }
@@ -2427,9 +2503,24 @@ export class CandlestickChartController {
       this.indicatorSeriesMap.size === 0 &&
       !this.activeIndicators.some((ind) => ind.enabled) &&
       this.activePythonOverlays.length === 0 &&
-      this.activePythonMarkers.length === 0
+      this.activePythonMarkers.length === 0 &&
+      !this.hasActiveCompareOrRs()
     ) {
       return;
+    }
+    if (throttledForLiveTick && typeof window !== 'undefined') {
+      const now = Date.now();
+      if (now - this.lastIndicatorSyncAtMs < 240) {
+        if (this.pendingIndicatorDebounceTimer === null) {
+          this.pendingIndicatorDebounceTimer = window.setTimeout(() => {
+            this.pendingIndicatorDebounceTimer = null;
+            if (!this.isDisposed) {
+              this.scheduleIndicatorSync(false);
+            }
+          }, 240);
+        }
+        return;
+      }
     }
     if (this.pendingIndicatorRafId !== 0) {
       return;
@@ -2438,10 +2529,12 @@ export class CandlestickChartController {
       this.pendingIndicatorRafId = window.requestAnimationFrame(() => {
         this.pendingIndicatorRafId = 0;
         if (!this.isDisposed) {
+          this.lastIndicatorSyncAtMs = Date.now();
           this.renderIndicators();
         }
       });
     } else {
+      this.lastIndicatorSyncAtMs = Date.now();
       this.renderIndicators();
     }
   }
@@ -2454,7 +2547,8 @@ export class CandlestickChartController {
       this.indicatorSeriesMap.size === 0 &&
       !this.activeIndicators.some((ind) => ind.enabled) &&
       this.activePythonOverlays.length === 0 &&
-      this.activePythonMarkers.length === 0
+      this.activePythonMarkers.length === 0 &&
+      !this.hasActiveCompareOrRs()
     ) {
       return;
     }
@@ -2471,6 +2565,7 @@ export class CandlestickChartController {
           isPrimary: boolean;
           calcSig: string;
           sourceLen: number;
+          priceScaleId?: string;
           forceFullOnLengthChange?: boolean;
           data: Array<{ time: UTCTimestamp; value: number }>;
         }
@@ -2518,6 +2613,7 @@ export class CandlestickChartController {
           ind.typeId ?? ind.id,
           ind.source ?? '',
           ind.period ?? '',
+          ind.mtfTimeframe ?? 'chart',
           ind.resetTimezone ?? '',
           ind.plotType ?? '',
           ind.params ?? null,
@@ -2541,8 +2637,10 @@ export class CandlestickChartController {
         // When dataset gen & indicator calculation params are unchanged (pure live tick / bar rollover),
         // bounded/convergent/session indicators only need the recent 3200-bar tail for exact latest values.
         const resolvedType = ind.typeId ?? 'ema';
+        const isMtfActive = Boolean(ind.mtfTimeframe && ind.mtfTimeframe !== 'chart');
         const supportsTailWindow =
-          resolvedType === 'sma' ||
+          !isMtfActive &&
+          (resolvedType === 'sma' ||
           resolvedType === 'ema' ||
           resolvedType === 'wma' ||
           resolvedType === 'hma' ||
@@ -2553,10 +2651,11 @@ export class CandlestickChartController {
           resolvedType === 'supertrend' ||
           resolvedType === 'stoch' ||
           resolvedType === 'adx' ||
+          resolvedType === 'bar_delta' ||
           resolvedType === 'pace_of_tape' ||
           resolvedType === 'pivot' ||
           (resolvedType === 'vwap' && (!ind.period || ind.period === 'Session' || ind.period === 'Daily')) ||
-          (resolvedType === 'cvd' && (ind.params?.resetSession ?? 1) === 1 && (ind.params?.detectDivergence ?? 0) === 0);
+          (resolvedType === 'cvd' && (ind.params?.resetSession ?? 1) === 1 && (ind.params?.detectDivergence ?? 0) === 0));
 
         let hasWarmIncrementalState = false;
         if (sourceLen > 3500 && supportsTailWindow) {
@@ -2600,7 +2699,12 @@ export class CandlestickChartController {
           }
         }
         const compactCvdLineTitle = computed.typeId === 'cvd' ? 'CVD' : computed.label;
-        const compactCvdCandleTitle = computed.typeId === 'cvd' ? 'CVD Candles' : computed.label;
+        const compactCvdCandleTitle =
+          computed.typeId === 'cvd'
+            ? 'CVD Candles'
+            : computed.typeId === 'bar_delta'
+              ? 'Delta (Max/Min)'
+              : computed.label;
         for (const hist of computed.histograms ?? []) {
           if (hist.data.length === 0) continue;
           desiredOutputs.push({
@@ -2704,6 +2808,117 @@ export class CandlestickChartController {
           }
         }
       }
+
+      // Compare Symbol Overlay (Rebased or % scale) + Mansfield Relative Strength (RS Line)
+      if (this.compareBenchmarkCandles.length >= 2) {
+        const benchLen = this.compareBenchmarkCandles.length;
+        const benchLast = this.compareBenchmarkCandles[benchLen - 1];
+        const benchSig = `${benchLen}:${benchLast?.openTimeMs ?? 0}:${benchLast?.close ?? 0}`;
+
+        if (
+          this.compareOverlayConfig?.enabled &&
+          this.compareOverlayConfig.hidden !== true
+        ) {
+          const cmpRes = computeCompareOverlaySeries(
+            indicatorSourceCandles,
+            this.compareBenchmarkCandles,
+            this.compareOverlayConfig.mode,
+          );
+          if (cmpRes && cmpRes.points.length > 0) {
+            const cmpCalcSig = `cmp:${this.compareOverlayConfig.benchmarkSymbol}:${this.compareOverlayConfig.mode}:${benchSig}:${this.indicatorDatasetGen}`;
+            desiredOutputs.push({
+              kind: 'line',
+              seriesKey: '__compare__:main',
+              paneIndex: 0,
+              priceScaleId: this.compareOverlayConfig.mode === 'percent' ? 'compare-pct' : undefined,
+              color: this.compareOverlayConfig.color || '#F59E0B',
+              lineWidth: 2,
+              lineStyle: 'solid',
+              title: `${this.compareOverlayConfig.benchmarkSymbol}${this.compareOverlayConfig.mode === 'percent' ? ' (%)' : ''}`,
+              showLastValue: true,
+              isPrimary: true,
+              calcSig: cmpCalcSig,
+              sourceLen,
+              forceFullOnLengthChange: true,
+              data: cmpRes.points,
+            });
+          }
+        }
+
+        if (
+          this.mansfieldRsConfig?.enabled &&
+          this.mansfieldRsConfig.hidden !== true
+        ) {
+          const rsRes = computeMansfieldRsSeries(
+            indicatorSourceCandles,
+            this.compareBenchmarkCandles,
+            this.mansfieldRsConfig.maPeriod,
+            this.mansfieldRsConfig.signalPeriod,
+          );
+          if (rsRes && rsRes.rsLine.length > 0) {
+            const rsPane = nextOscillatorPaneIndex++;
+            nextPaneOwners.set(rsPane, '__mansfield_rs__');
+            const rsCalcSig = `mrs:${this.mansfieldRsConfig.benchmarkSymbol}:${this.mansfieldRsConfig.maPeriod}:${this.mansfieldRsConfig.signalPeriod}:${benchSig}:${this.indicatorDatasetGen}`;
+            desiredOutputs.push({
+              kind: 'histogram',
+              seriesKey: '__mansfield_rs__:hist',
+              paneIndex: rsPane,
+              color: 'rgba(16, 185, 129, 0.35)',
+              title: '',
+              showLastValue: false,
+              calcSig: rsCalcSig,
+              sourceLen,
+              data: rsRes.rsHistogram,
+            });
+            desiredOutputs.push({
+              kind: 'line',
+              seriesKey: '__mansfield_rs__:main',
+              paneIndex: rsPane,
+              color: this.mansfieldRsConfig.color || '#22D3EE',
+              lineWidth: 2,
+              lineStyle: 'solid',
+              title: `RS vs ${this.mansfieldRsConfig.benchmarkSymbol} (${rsRes.effectiveMaPeriod})`,
+              showLastValue: true,
+              isPrimary: true,
+              calcSig: rsCalcSig,
+              sourceLen,
+              forceFullOnLengthChange: true,
+              data: rsRes.rsLine,
+            });
+            if (rsRes.signalLine.length > 0) {
+              desiredOutputs.push({
+                kind: 'line',
+                seriesKey: '__mansfield_rs__:signal',
+                paneIndex: rsPane,
+                color: '#F59E0B',
+                lineWidth: 1,
+                lineStyle: 'solid',
+                title: '',
+                showLastValue: false,
+                isPrimary: false,
+                calcSig: rsCalcSig,
+                sourceLen,
+                forceFullOnLengthChange: true,
+                data: rsRes.signalLine,
+              });
+            }
+            desiredOutputs.push({
+              kind: 'line',
+              seriesKey: '__mansfield_rs__:zero',
+              paneIndex: rsPane,
+              color: 'rgba(148, 163, 184, 0.45)',
+              lineWidth: 1,
+              lineStyle: 'dashed',
+              title: '',
+              showLastValue: false,
+              isPrimary: false,
+              calcSig: rsCalcSig,
+              sourceLen,
+              data: rsRes.zeroLine,
+            });
+          }
+        }
+      }
     }
 
     // Reset manual oscillator price ranges whenever an oscillator pane changes indicator ownership
@@ -2739,7 +2954,13 @@ export class CandlestickChartController {
 
     for (const output of desiredOutputs) {
       let existing = this.indicatorSeriesMap.get(output.seriesKey);
-      if (existing && (existing.paneIndex !== output.paneIndex || existing.seriesType !== output.kind)) {
+      const desiredPriceScaleId = output.kind === 'line' ? output.priceScaleId : undefined;
+      if (
+        existing &&
+        (existing.paneIndex !== output.paneIndex ||
+          existing.seriesType !== output.kind ||
+          existing.priceScaleId !== desiredPriceScaleId)
+      ) {
         try {
           this.chart.removeSeries(existing.series);
         } catch {
@@ -2866,7 +3087,7 @@ export class CandlestickChartController {
         }
       } else {
         const showLastVal = output.showLastValue && !isZeroBaseline && output.isPrimary;
-        const optSig = `l:${output.color}:${output.lineWidth}:${output.lineStyle}:${showLastVal}:${output.title}:${isZeroBaseline}`;
+        const optSig = `l:${output.color}:${output.lineWidth}:${output.lineStyle}:${showLastVal}:${output.title}:${isZeroBaseline}:${output.priceScaleId ?? ''}`;
         if (!existing) {
           const series = this.chart.addSeries(
             LineSeries,
@@ -2877,11 +3098,25 @@ export class CandlestickChartController {
               priceLineVisible: false,
               lastValueVisible: showLastVal,
               title: output.title,
+              ...(output.priceScaleId
+                ? {
+                    priceScaleId: output.priceScaleId,
+                    ...(output.priceScaleId === 'compare-pct'
+                      ? { priceFormat: { type: 'percent' as const } }
+                      : {}),
+                  }
+                : {}),
               autoscaleInfoProvider: isZeroBaseline ? () => null : undefined,
             },
             output.paneIndex,
           );
-          existing = { series, seriesType: 'line', paneIndex: output.paneIndex, lastOptionsSig: optSig };
+          existing = {
+            series,
+            seriesType: 'line',
+            paneIndex: output.paneIndex,
+            priceScaleId: output.priceScaleId,
+            lastOptionsSig: optSig,
+          };
           this.indicatorSeriesMap.set(output.seriesKey, existing);
         } else if (existing.lastOptionsSig !== optSig) {
           (existing.series as ISeriesApi<'Line', Time>).applyOptions({
@@ -3420,6 +3655,8 @@ export class CandlestickChartController {
 
       const isLineLike =
         this.activeChartType === 'line' ||
+        this.activeChartType === 'step-line' ||
+        this.activeChartType === 'price-histogram' ||
         this.activeChartType === 'area' ||
         this.activeChartType === 'baseline';
       if (isLineLike && yClose !== null) {
@@ -3501,16 +3738,19 @@ export class CandlestickChartController {
   public setPrimarySeriesVisible(visible: boolean): void {
     if (this.isDisposed) return;
     this.isPrimarySeriesVisible = visible;
-    const isLineMode = this.activeChartType === 'line';
+    const isLineMode = this.activeChartType === 'line' || this.activeChartType === 'step-line';
+    const isPriceHistogramMode = this.activeChartType === 'price-histogram';
     const isAreaMode = this.activeChartType === 'area';
     const isBaselineMode = this.activeChartType === 'baseline';
-    const isBarMode = this.activeChartType === 'bar';
-    const isCandleMode = !isLineMode && !isAreaMode && !isBaselineMode && !isBarMode;
+    const isBarMode = this.activeChartType === 'bar' || this.activeChartType === 'hlc-bars';
+    const isCandleMode =
+      !isLineMode && !isPriceHistogramMode && !isAreaMode && !isBaselineMode && !isBarMode;
     this.candleSeries?.applyOptions({ visible: visible && isCandleMode });
     this.barSeries?.applyOptions({ visible: visible && isBarMode });
     this.lineSeries?.applyOptions({ visible: visible && isLineMode });
     this.areaSeries?.applyOptions({ visible: visible && isAreaMode });
     this.baselineSeries?.applyOptions({ visible: visible && isBaselineMode });
+    this.priceHistogramSeries?.applyOptions({ visible: visible && isPriceHistogramMode });
     this.syncLiveMarketPriceLine();
     this.syncVisibleHighLowPriceLines();
   }
@@ -3846,7 +4086,7 @@ export class CandlestickChartController {
     const xr = this.chart.timeScale().getVisibleLogicalRange();
     const pr = this.getVisiblePriceRange();
     const ps = this.getPriceScaleState();
-    return `${bounds.left}:${bounds.top}:${bounds.width}:${bounds.height}|${x0 !== null ? x0.toFixed(2) : 'n'}|${y0 !== null ? y0.toFixed(2) : 'n'}|${xr ? `${xr.from.toFixed(3)}:${xr.to.toFixed(3)}` : 'n'}|${pr ? `${pr.minPrice.toPrecision(8)}:${pr.maxPrice.toPrecision(8)}:${pr.inverted ? 1 : 0}:${ps.scaleMode}:${ps.autoScale ? 1 : 0}` : 'n'}`;
+    return `${this.activeChartType}:${this.renderedTimeSecs.length}|${bounds.left}:${bounds.top}:${bounds.width}:${bounds.height}|${x0 !== null ? x0.toFixed(2) : 'n'}|${y0 !== null ? y0.toFixed(2) : 'n'}|${xr ? `${xr.from.toFixed(3)}:${xr.to.toFixed(3)}` : 'n'}|${pr ? `${pr.minPrice.toPrecision(8)}:${pr.maxPrice.toPrecision(8)}:${pr.inverted ? 1 : 0}:${ps.scaleMode}:${ps.autoScale ? 1 : 0}` : 'n'}`;
   }
 
   public pointToCoordinate(timeSec: number, price: number): { x: number; y: number } | null {
@@ -4152,19 +4392,19 @@ export class CandlestickChartController {
     const maxDataBars = Math.max(1, DEFAULT_VISIBLE_BARS - DEFAULT_RIGHT_OFFSET_BARS);
     const dataBarsToShow = Math.min(renderedCount, maxDataBars);
     const rightRatio = DEFAULT_RIGHT_OFFSET_BARS / DEFAULT_VISIBLE_BARS;
-    // Keep sleek TradingView-slim candlestick width (~5.5px barSpacing) even on shorter datasets
-    // while keeping the latest candle consistently anchored at ~83% horizontally on reset & initial load.
+    // Keep TradingView-default candlestick spacing (~6px barSpacing) even on shorter datasets
+    // while keeping the latest candle consistently anchored near the right edge on reset & initial load.
     const plotWidth = this.getEffectivePlotWidth();
-    const minBarsForTvWidth = plotWidth > 0 ? Math.max(25, Math.min(240, Math.round(plotWidth / 5.5))) : 25;
+    const minBarsForTvWidth = plotWidth > 0 ? Math.max(25, Math.min(240, Math.round(plotWidth / 6))) : 25;
     const provisionalRight =
       renderedCount >= maxDataBars
         ? DEFAULT_RIGHT_OFFSET_BARS
-        : Math.max(10, Math.round(dataBarsToShow * (DEFAULT_RIGHT_OFFSET_BARS / maxDataBars)));
+        : Math.max(5, Math.round(dataBarsToShow * (DEFAULT_RIGHT_OFFSET_BARS / maxDataBars)));
     const visibleBars = Math.max(minBarsForTvWidth, dataBarsToShow + provisionalRight);
     const effectiveRightOffset =
       renderedCount >= maxDataBars
         ? DEFAULT_RIGHT_OFFSET_BARS
-        : Math.max(10, Math.round(visibleBars * rightRatio));
+        : Math.max(5, Math.round(visibleBars * rightRatio));
     const rightBar = renderedCount - 1 + effectiveRightOffset;
     const leftBar = rightBar - (visibleBars - 1);
     return { from: leftBar, to: rightBar };
@@ -4189,11 +4429,11 @@ export class CandlestickChartController {
       return;
     }
     const priceSpan = maxHigh - minLow;
-    const rawTop = this.currentSettings.scaleMarginTop ?? 0.16;
-    const rawBottom = this.currentSettings.scaleMarginBottom ?? 0.18;
-    const topFrac = Math.max(0.16, Math.min(0.35, rawTop > 1 ? rawTop / 100 : rawTop));
+    const rawTop = this.currentSettings.scaleMarginTop ?? 0.10;
+    const rawBottom = this.currentSettings.scaleMarginBottom ?? 0.08;
+    const topFrac = Math.max(0.06, Math.min(0.35, rawTop > 1 ? rawTop / 100 : rawTop));
     const bottomFrac = Math.max(
-      this.isVolumeActive() ? 0.22 : 0.18,
+      this.isVolumeActive() ? 0.18 : 0.06,
       Math.min(0.4, rawBottom > 1 ? rawBottom / 100 : rawBottom),
     );
     const topPad =
@@ -4238,6 +4478,12 @@ export class CandlestickChartController {
     this.panCandidate = false;
     this.isVerticalPanning = false;
     this.panStartPriceRange = null;
+    this.activeChartPanTouchId = null;
+    if (disabled) {
+      this.activePriceAxisTouchId = null;
+      this.isPriceAxisDragging = false;
+      this.priceAxisDragStartRange = null;
+    }
     if (this.chart) {
       this.chart.applyOptions({
         handleScroll: {
@@ -4398,6 +4644,527 @@ export class CandlestickChartController {
     }
   }
 
+  private isLogScaleActive(): boolean {
+    return Boolean(this.currentSettings.logScale || this.currentSettings.priceScaleMode === 'logarithmic');
+  }
+
+  private applyPriceAxisDragScale(totalDy: number): void {
+    if (!this.priceAxisDragStartRange) return;
+    const h = this.priceAxisDragPlotHeight > 0 ? this.priceAxisDragPlotHeight : 500;
+    const startMin = this.priceAxisDragStartRange.minPrice;
+    const startMax = this.priceAxisDragStartRange.maxPrice;
+    const startSpan = startMax - startMin;
+    if (startSpan <= 0 || h <= 0) {
+      return;
+    }
+
+    const scaleMultiplier = Math.exp((totalDy / h) * 2.8);
+
+    if (this.priceAxisDragTargetPane === 0) {
+      let newMin = 0;
+      let newMax = 0;
+      if (this.isLogScaleActive() && startMin > 0 && startMax > 0) {
+        const logMin = Math.log10(startMin);
+        const logMax = Math.log10(startMax);
+        const logCenter = (logMin + logMax) * 0.5;
+        const logSpan = Math.max(1e-6, Math.min(12, (logMax - logMin) * scaleMultiplier));
+        newMin = Math.pow(10, Math.max(-12, logCenter - logSpan * 0.5));
+        newMax = Math.pow(10, Math.min(12, logCenter + logSpan * 0.5));
+      } else {
+        // Symmetrical TradingView-style price axis scaling: never slam candles to 0 when zooming out
+        const { baseSpan, candleMin, candleMax } =
+          this.cachedDragSpanBounds ?? this.getCandlePriceSpanBounds();
+        const headroom = Math.max(baseSpan * 35.0, (this.pipSize || 0.01) * 200);
+        const symMinBound = candleMin - headroom;
+        const symMaxBound = candleMax + headroom;
+        const minSpan = Math.max(1e-9, (this.pipSize || 0.0001) * 2);
+        const maxSpan = Math.max(minSpan, Math.min(symMaxBound - symMinBound, baseSpan * 50.0));
+        const targetSpan = Math.max(minSpan, Math.min(maxSpan, startSpan * scaleMultiplier));
+
+        const centerPrice = (startMin + startMax) * 0.5;
+        newMin = centerPrice - targetSpan * 0.5;
+        newMax = centerPrice + targetSpan * 0.5;
+
+        if (newMin < symMinBound) {
+          const underflow = symMinBound - newMin;
+          newMin = symMinBound;
+          newMax = Math.min(symMaxBound, newMax + underflow);
+        }
+        if (newMax > symMaxBound) {
+          const overflow = newMax - symMaxBound;
+          newMax = symMaxBound;
+          newMin = Math.max(symMinBound, newMin - overflow);
+        }
+      }
+
+      if (!Number.isFinite(newMin) || !Number.isFinite(newMax) || newMax <= newMin) {
+        return;
+      }
+
+      const series = this.getActivePrimarySeries();
+      if (!this.priceAxisAutoScaleDisabledOnDrag) {
+        if (series) {
+          series.priceScale().applyOptions({ autoScale: false });
+        }
+        this.chart?.priceScale('right').applyOptions({ autoScale: false });
+        this.chart?.priceScale('left').applyOptions({ autoScale: false });
+        this.priceAxisAutoScaleDisabledOnDrag = true;
+      }
+      this.isResetPriceLocked = true;
+
+      series?.priceScale().setVisibleRange({ from: newMin, to: newMax });
+      try {
+        this.chart?.priceScale('right').setVisibleRange({ from: newMin, to: newMax });
+      } catch {
+        // In case right scale is not attached
+      }
+    } else {
+      // Dragging vertical scale of an oscillator pane (e.g. Pane 1 CVD):
+      const targetSpan = startSpan * scaleMultiplier;
+      const center = (startMin + startMax) * 0.5;
+      this.applyManualOscillatorPriceRange(
+        this.priceAxisDragTargetPane,
+        center - targetSpan * 0.5,
+        center + targetSpan * 0.5,
+      );
+    }
+
+    this.notifyVisibleRangeListeners();
+  }
+
+  private applyVerticalPanOffset(totalDy: number): void {
+    if (!this.panStartPriceRange || this.isDisposed || !this.chart) {
+      return;
+    }
+    const startMin = this.panStartPriceRange.minPrice;
+    const startMax = this.panStartPriceRange.maxPrice;
+    const span = startMax - startMin;
+    if (span <= 0 || this.panPlotHeight <= 0) {
+      return;
+    }
+
+    const factor = this.panStartPriceRange.inverted ? -1 : 1;
+
+    if (this.panTargetPane > 0) {
+      const deltaPrice = (totalDy / this.panPlotHeight) * span * factor;
+      this.applyManualOscillatorPriceRange(this.panTargetPane, startMin + deltaPrice, startMax + deltaPrice);
+      return;
+    }
+
+    let newMin = 0;
+    let newMax = 0;
+    if (this.isLogScaleActive() && startMin > 0 && startMax > 0) {
+      const logMin = Math.log10(startMin);
+      const logMax = Math.log10(startMax);
+      const logSpan = logMax - logMin;
+      const deltaLog = (totalDy / this.panPlotHeight) * logSpan * factor;
+      const nextLogMin = Math.max(-12, Math.min(12 - logSpan, logMin + deltaLog));
+      newMin = Math.pow(10, nextLogMin);
+      newMax = Math.pow(10, nextLogMin + logSpan);
+    } else {
+      // Dragging down (totalDy > 0): chart moves down, so visible price range moves up (higher prices enter at top)
+      const deltaPrice = (totalDy / this.panPlotHeight) * span * factor;
+      newMin = startMin + deltaPrice;
+      newMax = startMax + deltaPrice;
+
+      const { baseSpan, candleMin, candleMax } =
+        this.cachedDragSpanBounds ?? this.getCandlePriceSpanBounds();
+      const panMargin = Math.max(span * 2.0, baseSpan * 35.0, (this.pipSize || 0.01) * 200);
+      const symMinBound = candleMin - panMargin;
+      const symMaxBound = candleMax + panMargin;
+      if (newMin < symMinBound) {
+        newMax = symMinBound + span;
+        newMin = symMinBound;
+      } else if (newMax > symMaxBound) {
+        newMin = symMaxBound - span;
+        newMax = symMaxBound;
+      }
+    }
+
+    if (!Number.isFinite(newMin) || !Number.isFinite(newMax) || newMax <= newMin) {
+      return;
+    }
+
+    const series = this.getActivePrimarySeries();
+    if (!series) {
+      return;
+    }
+
+    series.priceScale().setVisibleRange({ from: newMin, to: newMax });
+    try {
+      this.chart.priceScale('right').setVisibleRange({ from: newMin, to: newMax });
+    } catch {
+      // In case right scale is not attached
+    }
+
+    this.notifyVisibleRangeListeners();
+  }
+
+  private handleTouchStart(event: TouchEvent): void {
+    if (this.isDisposed || !this.chart || this.isScrollAndPanDisabled || this.currentSettings.lockPriceScale) {
+      return;
+    }
+    if (event.touches.length !== 1) {
+      // Allow 2-finger pinch zoom cleanly without fighting price-axis drag or vertical pan
+      this.activePriceAxisTouchId = null;
+      this.isPriceAxisDragging = false;
+      this.priceAxisDragStartRange = null;
+      this.activeChartPanTouchId = null;
+      this.panCandidate = false;
+      this.isVerticalPanning = false;
+      this.panStartPriceRange = null;
+      return;
+    }
+    const target = event.target as Element | null;
+    if (
+      target?.closest?.(
+        '.custom-range-orderbook-overlay, .chart-drawings-svg, .drawing-quick-toolbar, .chart-favorites-floating-bar, .chart-floating-toolbar, .chart-trading-overlay, [data-interactive-overlay="true"]',
+      )
+    ) {
+      return;
+    }
+    const host = this.wheelHost;
+    if (!host) return;
+    const touch = event.touches[0];
+    const hostRect = host.getBoundingClientRect();
+    const relX = touch.clientX - hostRect.left;
+    const relY = touch.clientY - hostRect.top;
+    const bounds = this.getPlotAreaBounds();
+
+    // Generous 14px touch-friendly hit margin into the right/left price scale on phones
+    const isOverRightPriceScale =
+      bounds.width > 0 && relX >= bounds.left + bounds.width - 14;
+    const isOverLeftPriceScale =
+      bounds.left > 0 && relX <= bounds.left + 14;
+
+    if (!isOverRightPriceScale && !isOverLeftPriceScale) {
+      // Touch inside chart plot area: arm smooth 2D vertical + horizontal chart panning!
+      // Do NOT preventDefault on touchstart so Lightweight Charts native horizontal drag & tap still fire.
+      const plotTargetPane = this.getPaneIndexAtY(relY);
+      if (plotTargetPane === 0) {
+        if (bounds.width > 0 && bounds.height > 0) {
+          if (
+            relX < bounds.left ||
+            relX > bounds.left + bounds.width ||
+            relY < bounds.top ||
+            relY > bounds.top + bounds.height
+          ) {
+            return;
+          }
+        }
+        const pr = this.getVisiblePriceRange();
+        if (!pr || !(pr.maxPrice > pr.minPrice)) {
+          return;
+        }
+        this.activeResetWatchId = null;
+        this.activeChartPanTouchId = touch.identifier;
+        this.panCandidate = true;
+        this.panTargetPane = 0;
+        this.isVerticalPanning = false;
+        this.panStartX = touch.clientX;
+        this.panStartY = touch.clientY;
+        this.panStartPriceRange = {
+          minPrice: pr.minPrice,
+          maxPrice: pr.maxPrice,
+          inverted: pr.inverted,
+        };
+        this.panPlotHeight = bounds.height > 0 ? bounds.height : host.clientHeight || 400;
+      } else {
+        if (bounds.width > 0 && (relX < bounds.left || relX > bounds.left + bounds.width)) {
+          return;
+        }
+        const oscRange = this.getOscillatorPaneInitialRange(plotTargetPane);
+        if (!oscRange) {
+          return;
+        }
+        let paneH = 150;
+        try {
+          paneH = this.chart.panes()[plotTargetPane]?.getHeight() || 150;
+        } catch {
+          paneH = 150;
+        }
+        this.activeResetWatchId = null;
+        this.activeChartPanTouchId = touch.identifier;
+        this.panCandidate = true;
+        this.panTargetPane = plotTargetPane;
+        this.isVerticalPanning = false;
+        this.panStartX = touch.clientX;
+        this.panStartY = touch.clientY;
+        this.panStartPriceRange = {
+          minPrice: oscRange.from,
+          maxPrice: oscRange.to,
+          inverted: false,
+        };
+        this.panPlotHeight = paneH;
+      }
+      return;
+    }
+
+    const targetPane = this.getPaneIndexAtY(relY);
+    const now = Date.now();
+    // Double-tap on price axis resets vertical auto-scale (TradingView Mobile behavior)
+    if (
+      !this.touchPriceAxisMoved &&
+      this.lastPriceAxisTapMs > 0 &&
+      now - this.lastPriceAxisTapMs < 340 &&
+      this.lastPriceAxisTapPane === targetPane
+    ) {
+      this.lastPriceAxisTapMs = 0;
+      if (targetPane === 0) {
+        const series = this.getActivePrimarySeries();
+        series?.priceScale().applyOptions({ autoScale: true });
+        this.chart.priceScale('right').applyOptions({ autoScale: true });
+        this.chart.priceScale('left').applyOptions({ autoScale: true });
+        this.isResetPriceLocked = false;
+      } else {
+        this.manualOscillatorPriceRanges.delete(targetPane);
+        try {
+          this.chart.panes()[targetPane]?.priceScale('right')?.applyOptions({ autoScale: true });
+        } catch {
+          // Ignore
+        }
+      }
+      this.notifyVisibleRangeListeners();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+
+    this.activeResetWatchId = null;
+    if (targetPane === 0) {
+      const pr = this.getVisiblePriceRange();
+      if (!pr || !(pr.maxPrice > pr.minPrice)) return;
+      this.cachedDragSpanBounds = this.getCandlePriceSpanBounds();
+      this.priceAxisAutoScaleDisabledOnDrag = false;
+      this.activePriceAxisTouchId = touch.identifier;
+      this.touchPriceAxisMoved = false;
+      this.isPriceAxisDragging = true;
+      this.priceAxisDragTargetPane = 0;
+      this.priceAxisDragStartY = touch.clientY;
+      this.priceAxisDragStartRange = {
+        minPrice: pr.minPrice,
+        maxPrice: pr.maxPrice,
+        inverted: pr.inverted,
+      };
+      this.priceAxisDragPlotHeight = bounds.height > 0 ? bounds.height : host.clientHeight || 400;
+      this.lastCrosshairState = null;
+      if (typeof this.chart.clearCrosshairPosition === 'function') {
+        this.chart.clearCrosshairPosition();
+      }
+      this.onCrosshairMove?.(null);
+      event.preventDefault();
+      event.stopPropagation();
+    } else {
+      const initialRange = this.getOscillatorPaneInitialRange(targetPane);
+      if (!initialRange) return;
+      let paneH = 150;
+      try {
+        paneH = this.chart.panes()[targetPane]?.getHeight() || 150;
+      } catch {
+        paneH = 150;
+      }
+      this.activePriceAxisTouchId = touch.identifier;
+      this.touchPriceAxisMoved = false;
+      this.isPriceAxisDragging = true;
+      this.priceAxisDragTargetPane = targetPane;
+      this.priceAxisDragStartY = touch.clientY;
+      this.priceAxisDragStartRange = {
+        minPrice: initialRange.from,
+        maxPrice: initialRange.to,
+        inverted: false,
+      };
+      this.priceAxisDragPlotHeight = paneH;
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }
+
+  private handleTouchMove(event: TouchEvent): void {
+    // 1. Right/Left Price Axis vertical zoom touch drag
+    if (this.isPriceAxisDragging && this.activePriceAxisTouchId !== null && this.priceAxisDragStartRange) {
+      let matched: Touch | null = null;
+      for (let i = 0; i < event.touches.length; i += 1) {
+        if (event.touches[i].identifier === this.activePriceAxisTouchId) {
+          matched = event.touches[i];
+          break;
+        }
+      }
+      if (!matched) return;
+      event.preventDefault();
+      const totalDy = matched.clientY - this.priceAxisDragStartY;
+      if (Math.abs(totalDy) > 4) {
+        this.touchPriceAxisMoved = true;
+      }
+      this.pendingAxisZoomDy = totalDy;
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        if (this.pendingAxisZoomRafId === 0) {
+          this.pendingAxisZoomRafId = window.requestAnimationFrame(() => {
+            this.pendingAxisZoomRafId = 0;
+            if (!this.isDisposed && this.isPriceAxisDragging) {
+              this.applyPriceAxisDragScale(this.pendingAxisZoomDy);
+            }
+          });
+        }
+      } else {
+        this.applyPriceAxisDragScale(totalDy);
+      }
+      return;
+    }
+
+    // 2. Main Chart Plot Area smooth 2D vertical + horizontal touch panning
+    if (
+      this.isScrollAndPanDisabled ||
+      this.activeChartPanTouchId === null ||
+      !this.panCandidate ||
+      !this.panStartPriceRange ||
+      this.isDisposed ||
+      !this.chart
+    ) {
+      return;
+    }
+
+    if (event.touches.length !== 1) {
+      // Transition cleanly into 2-finger pinch zoom
+      this.activeChartPanTouchId = null;
+      this.panCandidate = false;
+      this.isVerticalPanning = false;
+      this.panStartPriceRange = null;
+      return;
+    }
+
+    let matched: Touch | null = null;
+    for (let i = 0; i < event.touches.length; i += 1) {
+      if (event.touches[i].identifier === this.activeChartPanTouchId) {
+        matched = event.touches[i];
+        break;
+      }
+    }
+    if (!matched) return;
+
+    const totalDx = matched.clientX - this.panStartX;
+    const totalDy = matched.clientY - this.panStartY;
+
+    if (!this.isVerticalPanning) {
+      const alreadyManualScale =
+        this.panTargetPane === 0
+          ? this.isResetPriceLocked
+          : this.manualOscillatorPriceRanges.has(this.panTargetPane);
+      const shouldEngageVertical = alreadyManualScale
+        ? Math.abs(totalDy) >= 3
+        : (Math.abs(totalDy) >= 8 && Math.abs(totalDy) > Math.abs(totalDx) * 0.5) ||
+          Math.abs(totalDy) >= 18;
+
+      if (!shouldEngageVertical) {
+        return;
+      }
+
+      // Re-anchor start price range right when engaging vertical pan so there is zero jump
+      if (this.panTargetPane === 0) {
+        this.cachedDragSpanBounds = this.getCandlePriceSpanBounds();
+        const freshPr = this.getVisiblePriceRange();
+        if (freshPr && freshPr.maxPrice > freshPr.minPrice) {
+          this.panStartPriceRange = {
+            minPrice: freshPr.minPrice,
+            maxPrice: freshPr.maxPrice,
+            inverted: freshPr.inverted,
+          };
+          this.panStartY = matched.clientY;
+        }
+        const series = this.getActivePrimarySeries();
+        if (series) {
+          series.priceScale().applyOptions({ autoScale: false });
+        }
+        this.chart.priceScale('right').applyOptions({ autoScale: false });
+        this.chart.priceScale('left').applyOptions({ autoScale: false });
+        this.isResetPriceLocked = true;
+      } else {
+        const freshOsc = this.getOscillatorPaneInitialRange(this.panTargetPane);
+        if (freshOsc && freshOsc.to > freshOsc.from) {
+          this.panStartPriceRange = {
+            minPrice: freshOsc.from,
+            maxPrice: freshOsc.to,
+            inverted: false,
+          };
+          this.panStartY = matched.clientY;
+        }
+      }
+      this.lastCrosshairState = null;
+      if (typeof this.chart.clearCrosshairPosition === 'function') {
+        this.chart.clearCrosshairPosition();
+      }
+      this.onCrosshairMove?.(null);
+      this.isVerticalPanning = true;
+    }
+
+    event.preventDefault();
+    const panDy = matched.clientY - this.panStartY;
+    this.pendingTouchPanDy = panDy;
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      if (this.pendingTouchPanRafId === 0) {
+        this.pendingTouchPanRafId = window.requestAnimationFrame(() => {
+          this.pendingTouchPanRafId = 0;
+          if (!this.isDisposed && this.isVerticalPanning) {
+            this.applyVerticalPanOffset(this.pendingTouchPanDy);
+          }
+        });
+      }
+    } else {
+      this.applyVerticalPanOffset(panDy);
+    }
+  }
+
+  private handleTouchEnd(event: TouchEvent): void {
+    if (this.activePriceAxisTouchId !== null) {
+      let stillActive = false;
+      for (let i = 0; i < event.touches.length; i += 1) {
+        if (event.touches[i].identifier === this.activePriceAxisTouchId) {
+          stillActive = true;
+          break;
+        }
+      }
+      if (!stillActive) {
+        if (!this.touchPriceAxisMoved) {
+          this.lastPriceAxisTapMs = Date.now();
+          this.lastPriceAxisTapPane = this.priceAxisDragTargetPane;
+        } else {
+          this.lastPriceAxisTapMs = 0;
+        }
+        this.activePriceAxisTouchId = null;
+        this.isPriceAxisDragging = false;
+        this.priceAxisDragStartRange = null;
+        this.priceAxisDragTargetPane = 0;
+        this.priceAxisAutoScaleDisabledOnDrag = false;
+        this.cachedDragSpanBounds = null;
+        if (this.pendingAxisZoomRafId !== 0 && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(this.pendingAxisZoomRafId);
+          this.pendingAxisZoomRafId = 0;
+        }
+      }
+    }
+
+    if (this.activeChartPanTouchId !== null) {
+      let panStillActive = false;
+      for (let i = 0; i < event.touches.length; i += 1) {
+        if (event.touches[i].identifier === this.activeChartPanTouchId) {
+          panStillActive = true;
+          break;
+        }
+      }
+      if (!panStillActive) {
+        this.activeChartPanTouchId = null;
+        this.panCandidate = false;
+        this.isVerticalPanning = false;
+        this.panStartPriceRange = null;
+        this.panTargetPane = 0;
+        this.cachedDragSpanBounds = null;
+        if (this.pendingTouchPanRafId !== 0 && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(this.pendingTouchPanRafId);
+          this.pendingTouchPanRafId = 0;
+        }
+      }
+    }
+  }
+
   private handlePointerMove(event: MouseEvent): void {
     if (this.isPriceAxisDragging && this.priceAxisDragStartRange) {
       if ((event.buttons & 1) === 0) {
@@ -4408,68 +5175,7 @@ export class CandlestickChartController {
       }
 
       const totalDy = event.clientY - this.priceAxisDragStartY;
-      const h = this.priceAxisDragPlotHeight > 0 ? this.priceAxisDragPlotHeight : 500;
-      const startSpan = this.priceAxisDragStartRange.maxPrice - this.priceAxisDragStartRange.minPrice;
-      if (startSpan <= 0 || h <= 0) {
-        return;
-      }
-
-      const scaleMultiplier = Math.exp((totalDy / h) * 2.8);
-
-      if (this.priceAxisDragTargetPane === 0) {
-        // Smooth, bounded scaling when dragging the vertical price axis of the main candle chart:
-        const { minBound, maxBound, baseSpan } = this.getCandlePriceSpanBounds();
-        const minSpan = Math.max(1e-9, (this.pipSize || 0.0001) * 2);
-        // Allow scaling out up to 50x baseSpan so large structures can be viewed comfortably
-        const maxSpan = Math.max(minSpan, Math.min(maxBound - minBound, baseSpan * 50.0));
-        const targetSpan = Math.max(minSpan, Math.min(maxSpan, startSpan * scaleMultiplier));
-
-        const centerPrice = (this.priceAxisDragStartRange.minPrice + this.priceAxisDragStartRange.maxPrice) * 0.5;
-        let newMin = centerPrice - targetSpan * 0.5;
-        let newMax = centerPrice + targetSpan * 0.5;
-
-        // If bottom hits minBound (e.g. 0 for crypto), push remaining expansion upwards into newMax
-        if (newMin < minBound) {
-          const underflow = minBound - newMin;
-          newMin = minBound;
-          newMax = Math.min(maxBound, newMax + underflow);
-        }
-        if (newMax > maxBound) {
-          const overflow = newMax - maxBound;
-          newMax = maxBound;
-          newMin = Math.max(minBound, newMin - overflow);
-        }
-
-        if (!Number.isFinite(newMin) || !Number.isFinite(newMax) || newMax <= newMin) {
-          return;
-        }
-
-        const series = this.getActivePrimarySeries();
-        if (series) {
-          series.priceScale().applyOptions({ autoScale: false });
-        }
-        this.chart?.priceScale('right').applyOptions({ autoScale: false });
-        this.chart?.priceScale('left').applyOptions({ autoScale: false });
-        this.isResetPriceLocked = true;
-
-        series?.priceScale().setVisibleRange({ from: newMin, to: newMax });
-        try {
-          this.chart?.priceScale('right').setVisibleRange({ from: newMin, to: newMax });
-        } catch {
-          // In case right scale is not attached
-        }
-      } else {
-        // Dragging vertical scale of an oscillator pane (e.g. Pane 1 CVD):
-        const targetSpan = startSpan * scaleMultiplier;
-        const center = (this.priceAxisDragStartRange.minPrice + this.priceAxisDragStartRange.maxPrice) * 0.5;
-        this.applyManualOscillatorPriceRange(
-          this.priceAxisDragTargetPane,
-          center - targetSpan * 0.5,
-          center + targetSpan * 0.5,
-        );
-      }
-
-      this.notifyVisibleRangeListeners();
+      this.applyPriceAxisDragScale(totalDy);
       return;
     }
 
@@ -4498,9 +5204,26 @@ export class CandlestickChartController {
 
     const totalDx = event.clientX - this.panStartX;
     const totalDy = event.clientY - this.panStartY;
-    if (!this.isVerticalPanning && Math.abs(totalDy) >= 6 && Math.abs(totalDy) > Math.abs(totalDx) * 1.2) {
-      this.isVerticalPanning = true;
+    const alreadyManualScale =
+      this.panTargetPane === 0
+        ? this.isResetPriceLocked
+        : this.manualOscillatorPriceRanges.has(this.panTargetPane);
+    const shouldEngageVertical = alreadyManualScale
+      ? Math.abs(totalDy) >= 4
+      : (Math.abs(totalDy) >= 6 && Math.abs(totalDy) > Math.abs(totalDx) * 0.85) ||
+        Math.abs(totalDy) >= 18;
+
+    if (!this.isVerticalPanning && shouldEngageVertical) {
       if (this.panTargetPane === 0) {
+        const freshPr = this.getVisiblePriceRange();
+        if (freshPr && freshPr.maxPrice > freshPr.minPrice) {
+          this.panStartPriceRange = {
+            minPrice: freshPr.minPrice,
+            maxPrice: freshPr.maxPrice,
+            inverted: freshPr.inverted,
+          };
+          this.panStartY = event.clientY;
+        }
         const series = this.getActivePrimarySeries();
         if (series) {
           series.priceScale().applyOptions({ autoScale: false });
@@ -4509,55 +5232,19 @@ export class CandlestickChartController {
         this.chart.priceScale('left').applyOptions({ autoScale: false });
         this.isResetPriceLocked = true;
       }
+      this.lastCrosshairState = null;
+      if (typeof this.chart.clearCrosshairPosition === 'function') {
+        this.chart.clearCrosshairPosition();
+      }
+      this.onCrosshairMove?.(null);
+      this.isVerticalPanning = true;
     }
 
     if (!this.isVerticalPanning) {
       return;
     }
 
-    const span = this.panStartPriceRange.maxPrice - this.panStartPriceRange.minPrice;
-    if (span <= 0 || this.panPlotHeight <= 0) {
-      return;
-    }
-
-    const factor = this.panStartPriceRange.inverted ? -1 : 1;
-    // Dragging down (totalDy > 0): chart moves down, so visible price range moves up (higher prices enter at top)
-    const deltaPrice = (totalDy / this.panPlotHeight) * span * factor;
-
-    let newMin = this.panStartPriceRange.minPrice + deltaPrice;
-    let newMax = this.panStartPriceRange.maxPrice + deltaPrice;
-
-    if (this.panTargetPane > 0) {
-      this.applyManualOscillatorPriceRange(this.panTargetPane, newMin, newMax);
-      return;
-    }
-
-    const { minBound, maxBound } = this.getCandlePriceSpanBounds();
-    if (newMin < minBound) {
-      newMax = minBound + span;
-      newMin = minBound;
-    } else if (newMax > maxBound) {
-      newMin = maxBound - span;
-      newMax = maxBound;
-    }
-
-    if (!Number.isFinite(newMin) || !Number.isFinite(newMax) || newMax <= newMin) {
-      return;
-    }
-
-    const series = this.getActivePrimarySeries();
-    if (!series) {
-      return;
-    }
-
-        series.priceScale().setVisibleRange({ from: newMin, to: newMax });
-    try {
-      this.chart.priceScale('right').setVisibleRange({ from: newMin, to: newMax });
-    } catch {
-      // In case right scale is not attached
-    }
-
-    this.notifyVisibleRangeListeners();
+    this.applyVerticalPanOffset(event.clientY - this.panStartY);
   }
 
   private handlePointerUp(_event: MouseEvent): void {
@@ -5391,7 +6078,7 @@ export class CandlestickChartController {
     };
   }
 
-  public updateCandle(candle: CanonicalCandle): boolean {
+  public updateCandle(candle: CanonicalCandle, options?: { skipIndicatorSync?: boolean }): boolean {
     if (this.isDisposed || !this.candleSeries || !isValidCanonicalCandle(candle)) {
       return false;
     }
@@ -5401,16 +6088,25 @@ export class CandlestickChartController {
       return false;
     }
 
+    const nCandles = this.validCandles.length;
     const prevLastTimeSec =
-      this.validCandles.length > 0
-        ? Math.floor(this.validCandles[this.validCandles.length - 1].openTimeMs / 1000)
+      nCandles > 0
+        ? Math.floor(this.validCandles[nCandles - 1].openTimeMs / 1000)
         : null;
     const isHistoricalOrOutOfOrder =
       prevLastTimeSec !== null && timeSec < prevLastTimeSec;
 
-    const existingIdx = this.validCandles.findIndex(
-      (c) => Math.floor(c.openTimeMs / 1000) === timeSec,
-    );
+    // O(1) fast-path check at tail before falling back to linear search across 8,000+ bars
+    let existingIdx = -1;
+    if (nCandles > 0 && Math.floor(this.validCandles[nCandles - 1].openTimeMs / 1000) === timeSec) {
+      existingIdx = nCandles - 1;
+    } else if (nCandles > 1 && Math.floor(this.validCandles[nCandles - 2].openTimeMs / 1000) === timeSec) {
+      existingIdx = nCandles - 2;
+    } else {
+      existingIdx = this.validCandles.findIndex(
+        (c) => Math.floor(c.openTimeMs / 1000) === timeSec,
+      );
+    }
     if (existingIdx >= 0) {
       const prevCandle = this.validCandles[existingIdx];
       if (prevCandle.isComplete && !prevCandle.hasIncompleteVolume && candle.hasIncompleteVolume) {
@@ -5424,12 +6120,18 @@ export class CandlestickChartController {
       ) {
         const isLineGroup =
           this.activeChartType === 'line' ||
+          this.activeChartType === 'step-line' ||
+          this.activeChartType === 'price-histogram' ||
           this.activeChartType === 'area' ||
           this.activeChartType === 'baseline';
         const hl = isLineGroup
           ? { low: candle.close, high: candle.close }
           : { low: candle.low, high: candle.high };
-        const renderedIdx = this.renderedTimeSecs.indexOf(timeSec);
+        const nRendered = this.renderedTimeSecs.length;
+        const renderedIdx =
+          nRendered > 0 && this.renderedTimeSecs[nRendered - 1] === timeSec
+            ? nRendered - 1
+            : this.renderedTimeSecs.indexOf(timeSec);
         if (renderedIdx >= 0) {
           this.renderedHighLows[renderedIdx] = hl;
         }
@@ -5441,6 +6143,8 @@ export class CandlestickChartController {
       } else if (!usesLogicalOrderflowTimeMap(this.activeChartType) && this.activeChartType !== 'heikin-ashi') {
         const isLineGroup =
           this.activeChartType === 'line' ||
+          this.activeChartType === 'step-line' ||
+          this.activeChartType === 'price-histogram' ||
           this.activeChartType === 'area' ||
           this.activeChartType === 'baseline';
         this.renderedTimeSecs.push(timeSec);
@@ -5457,8 +6161,17 @@ export class CandlestickChartController {
         this.renderCurrentSeries(false);
       });
       this.syncLiveMarketPriceLine(candle.close);
-    this.syncVisibleHighLowPriceLines();
-    this.scheduleIndicatorSync();
+      this.syncVisibleHighLowPriceLines();
+      this.scheduleIndicatorSync();
+      return true;
+    }
+
+    // Respect active RTH session filter on live intraday ticks (still retained in validCandles for instant ETH toggle)
+    if (
+      this.currentSettings.sessionFilterMode === 'RTH' &&
+      !isTimestampInRthSession(candle.openTimeMs, candle.provider ?? this.instrumentProvider, candle.timeframe)
+    ) {
+      this.syncLiveMarketPriceLine(candle.close);
       return true;
     }
 
@@ -5488,6 +6201,7 @@ export class CandlestickChartController {
         ? hexToRgba(this.currentSettings.bearishColor, this.currentSettings.bearishColorOpacity)
         : 'rgba(0, 0, 0, 0)';
       let liveVolColor: string | undefined;
+      let liveWidthScale: number | undefined;
       if (isFootprintMode) {
         liveVolColor = 'rgba(0, 0, 0, 0)';
       } else if (this.activeChartType === 'hollow-candles') {
@@ -5521,6 +6235,9 @@ export class CandlestickChartController {
         liveVolColor = this.currentSettings.candleBodyVisible
           ? hexToRgba(baseHex, alpha * baseOpacity)
           : 'rgba(0, 0, 0, 0)';
+        if (this.currentSettings.volumeCandlesProportionalWidth !== false) {
+          liveWidthScale = Math.max(0.35, Math.min(1.45, 0.4 + Math.sqrt(ratio) * 0.55));
+        }
       } else if (this.currentSettings.colorBarsBasedOnPreviousClose) {
         liveVolColor = isBullish ? bullBodyColor : bearBodyColor;
       }
@@ -5559,6 +6276,7 @@ export class CandlestickChartController {
                       : this.currentSettings.bearishWickColor || this.currentSettings.bearishColor,
                 }
               : {}),
+            ...(liveWidthScale !== undefined ? { widthScale: liveWidthScale } : {}),
           });
           if (this.renderedTimeSecs.length === 1) {
             this.anchorSeries?.setData([{ time: timeSec as UTCTimestamp, value: 0 }]);
@@ -5578,12 +6296,14 @@ export class CandlestickChartController {
         },
       );
       this.syncLiveMarketPriceLine(candle.close);
-    this.syncVisibleHighLowPriceLines();
-    this.scheduleIndicatorSync();
+      this.syncVisibleHighLowPriceLines();
+      if (!options?.skipIndicatorSync) {
+        this.scheduleIndicatorSync(existingIdx >= 0);
+      }
       return true;
     }
 
-    if (this.activeChartType === 'bar' && this.barSeries) {
+    if ((this.activeChartType === 'bar' || this.activeChartType === 'hlc-bars') && this.barSeries) {
       const isBullish =
         this.currentSettings.colorBarsBasedOnPreviousClose && prevCandleForColor
           ? candle.close >= prevCandleForColor.close
@@ -5629,23 +6349,29 @@ export class CandlestickChartController {
         },
       );
       this.syncLiveMarketPriceLine(candle.close);
-    this.syncVisibleHighLowPriceLines();
-    this.scheduleIndicatorSync();
+      this.syncVisibleHighLowPriceLines();
+      if (!options?.skipIndicatorSync) {
+        this.scheduleIndicatorSync(existingIdx >= 0);
+      }
       return true;
     }
 
     if (
       (this.activeChartType === 'line' ||
+        this.activeChartType === 'step-line' ||
+        this.activeChartType === 'price-histogram' ||
         this.activeChartType === 'area' ||
         this.activeChartType === 'baseline') &&
-      (this.lineSeries || this.areaSeries || this.baselineSeries)
+      (this.lineSeries || this.areaSeries || this.baselineSeries || this.priceHistogramSeries)
     ) {
       const activeLineSeries =
         this.activeChartType === 'area'
           ? this.areaSeries
           : this.activeChartType === 'baseline'
             ? this.baselineSeries
-            : this.lineSeries;
+            : this.activeChartType === 'price-histogram'
+              ? this.priceHistogramSeries
+              : this.lineSeries;
       const isBullish =
         this.currentSettings.colorBarsBasedOnPreviousClose && prevCandleForColor
           ? candle.close >= prevCandleForColor.close
@@ -5662,9 +6388,21 @@ export class CandlestickChartController {
           } else if (this.activeChartType === 'baseline' && (this.currentSettings.baselineBasePrice ?? 0) <= 0) {
             this.syncDynamicBaselineBasePrice(this.chart?.timeScale().getVisibleLogicalRange() ?? null);
           }
+          const histPointColor =
+            this.activeChartType === 'price-histogram'
+              ? hexToRgba(
+                  prevCandleForColor
+                    ? candle.close >= prevCandleForColor.close
+                      ? this.currentSettings.bullishColor
+                      : this.currentSettings.bearishColor
+                    : this.currentSettings.bullishColor,
+                  0.72,
+                )
+              : undefined;
           activeLineSeries?.update({
             time: timeSec as UTCTimestamp,
             value: candle.close,
+            ...(histPointColor ? { color: histPointColor } : {}),
           });
           if (this.renderedTimeSecs.length === 1) {
             this.anchorSeries?.setData([{ time: timeSec as UTCTimestamp, value: 0 }]);
@@ -5684,8 +6422,10 @@ export class CandlestickChartController {
         },
       );
       this.syncLiveMarketPriceLine(candle.close);
-    this.syncVisibleHighLowPriceLines();
-    this.scheduleIndicatorSync();
+      this.syncVisibleHighLowPriceLines();
+      if (!options?.skipIndicatorSync) {
+        this.scheduleIndicatorSync(existingIdx >= 0);
+      }
       return true;
     }
 
@@ -5859,10 +6599,12 @@ export class CandlestickChartController {
       return false;
     }
 
-    // O(1) Renko live-tick fast path: if the forming candle opened strictly after the last confirmed brick
-    // and its price range stays inside the brick continuation/reversal thresholds, no brick can change.
+    // O(1) Renko live-tick fast path (Classic, Mean/Median, and UniRenko):
+    // When the live tick stays inside the active variant's continuation/reversal thresholds,
+    // ZERO bricks can change — skip full O(N) Renko recomputation & update progress gauge in O(1)!
     if (
       this.activeChartType === 'renko' &&
+      !Boolean(this.currentSettings.tickExactNonTimeBars && this.timeSalesTrades.length > 0) &&
       isUpdatingFormingTail &&
       incomingCandle &&
       this.lastEffectiveRenkoBoxSize !== null &&
@@ -5870,18 +6612,42 @@ export class CandlestickChartController {
       this.lastRenderedRenkoBricks.length > 0
     ) {
       const lastBrick = this.lastRenderedRenkoBricks[this.lastRenderedRenkoBricks.length - 1];
-      if (incomingCandle.openTimeMs > lastBrick.sourceTimeMs) {
+      if (incomingCandle.openTimeMs >= lastBrick.sourceTimeMs) {
         const box = this.lastEffectiveRenkoBoxSize;
         const eps = box * 1e-6;
+        const variant = this.currentSettings.renkoVariant ?? 'classic';
+        const trendStep =
+          variant === 'mean'
+            ? box * 0.5
+            : variant === 'unirenko'
+              ? box * Math.max(0.25, this.currentSettings.unirenkoTrendStep ?? 1.0)
+              : box;
+        const revStep =
+          variant === 'mean'
+            ? box * 1.5
+            : variant === 'unirenko'
+              ? box * Math.max(0.5, this.currentSettings.unirenkoReversalStep ?? 2.0)
+              : box * 2;
         const useCloseOnly = this.currentSettings.renkoSource === 'CLOSE';
         const hi = useCloseOnly ? incomingCandle.close : incomingCandle.high;
         const lo = useCloseOnly ? incomingCandle.close : incomingCandle.low;
         const withinThreshold =
           lastBrick.direction === 1
-            ? hi < lastBrick.close + box - eps && lo > lastBrick.close - 2 * box + eps
-            : lo > lastBrick.close - box + eps && hi < lastBrick.close + 2 * box - eps;
+            ? hi < lastBrick.close + trendStep - eps && lo > lastBrick.close - revStep + eps
+            : lo > lastBrick.close - trendStep + eps && hi < lastBrick.close + revStep - eps;
         if (withinThreshold) {
           this.syncLiveMarketPriceLine(incomingCandle.close);
+          const lastDerived =
+            this.lastDerivedOrderflowBars.length > 0
+              ? this.lastDerivedOrderflowBars[this.lastDerivedOrderflowBars.length - 1]
+              : null;
+          this.lastNonTimeBarProgress = computeNonTimeBarProgress({
+            chartType: 'renko',
+            lastBar: lastDerived,
+            livePrice: incomingCandle.close,
+            renkoBoxSize: box,
+            renkoVariant: variant,
+          });
           return true;
         }
       }
@@ -5889,6 +6655,7 @@ export class CandlestickChartController {
 
     const pipeline = buildChartSeriesForType({
       candles: this.validCandles,
+      timeSalesTrades: this.timeSalesTrades,
       chartType: this.activeChartType,
       settings: this.currentSettings,
       pipSize: this.pipSize,
@@ -5951,7 +6718,8 @@ export class CandlestickChartController {
     }
 
     if (this.activeChartType === 'renko') {
-      this.lastRenderedRenkoBricks = nextData.map((b) => ({
+      this.lastNonTimeBarProgress = pipeline.nonTimeBarProgress ?? null;
+    this.lastRenderedRenkoBricks = nextData.map((b) => ({
         timeSec: Number(b.time),
         sourceTimeMs: pipeline.renkoTimeMap.get(Number(b.time)) ?? Number(b.time) * 1000,
         open: b.open,
@@ -6175,10 +6943,19 @@ export class CandlestickChartController {
       prevSettings.baselineBottomLineColor !== this.currentSettings.baselineBottomLineColor ||
       prevSettings.barThinBars !== this.currentSettings.barThinBars ||
       prevSettings.barOpenVisible !== this.currentSettings.barOpenVisible ||
+      prevSettings.sessionFilterMode !== this.currentSettings.sessionFilterMode ||
+      prevSettings.tickExactNonTimeBars !== this.currentSettings.tickExactNonTimeBars ||
+      (this.activeChartType === 'volume-candles' &&
+        prevSettings.volumeCandlesProportionalWidth !==
+          this.currentSettings.volumeCandlesProportionalWidth) ||
       (this.activeChartType === 'line-break' &&
         prevSettings.lineBreakCount !== this.currentSettings.lineBreakCount) ||
       (this.activeChartType === 'renko' &&
         (prevSettings.renkoMethod !== this.currentSettings.renkoMethod ||
+          prevSettings.renkoVariant !== this.currentSettings.renkoVariant ||
+          prevSettings.unirenkoTrendStep !== this.currentSettings.unirenkoTrendStep ||
+          prevSettings.unirenkoReversalStep !== this.currentSettings.unirenkoReversalStep ||
+          prevSettings.unirenkoOpenOffsetPct !== this.currentSettings.unirenkoOpenOffsetPct ||
           prevSettings.renkoSource !== this.currentSettings.renkoSource ||
           prevSettings.renkoWicks !== this.currentSettings.renkoWicks ||
           prevSettings.renkoBoxSize !== this.currentSettings.renkoBoxSize ||
@@ -6298,6 +7075,10 @@ export class CandlestickChartController {
     return this.lastDerivedOrderflowBars;
   }
 
+  public getNonTimeBarProgress(): NonTimeBarProgressInfo | null {
+    return this.lastNonTimeBarProgress;
+  }
+
   public getEffectiveOrderflowBarThreshold(): { threshold: number | null; secondaryThreshold: number | null } {
     return {
       threshold: this.lastOrderflowThreshold,
@@ -6324,6 +7105,107 @@ export class CandlestickChartController {
     this.destroy();
   }
 
+  public setExternalCrosshairPosition(timeSec: number, price: number | null): void {
+    if (this.isDisposed || !this.chart || typeof this.chart.setCrosshairPosition !== 'function') return;
+    const activeSeries =
+      this.activeChartType === 'line' || this.activeChartType === 'step-line'
+        ? this.lineSeries
+        : this.activeChartType === 'price-histogram'
+          ? this.priceHistogramSeries
+          : this.activeChartType === 'area'
+            ? this.areaSeries
+            : this.activeChartType === 'baseline'
+              ? this.baselineSeries
+              : this.activeChartType === 'bar' || this.activeChartType === 'hlc-bars'
+                ? this.barSeries
+                : this.candleSeries;
+    if (!activeSeries) return;
+
+    // Support logical-time-mapped chart types (Renko / Range / Volume / Delta / Kagi / P&F / Line-Break)
+    if (usesLogicalOrderflowTimeMap(this.activeChartType) && this.renkoTimeMap.size > 0) {
+      let bestKey: number | null = null;
+      let bestRealSec = -Infinity;
+      let minRealSec = Infinity;
+      let maxRealSec = -Infinity;
+      this.renkoTimeMap.forEach((realSec, logicalKey) => {
+        if (realSec < minRealSec) minRealSec = realSec;
+        if (realSec > maxRealSec) maxRealSec = realSec;
+        if (realSec <= timeSec && realSec >= bestRealSec) {
+          bestRealSec = realSec;
+          bestKey = logicalKey;
+        }
+      });
+      if (bestKey === null || timeSec < minRealSec || timeSec > maxRealSec + 7200) {
+        this.clearExternalCrosshairPosition();
+        return;
+      }
+      const fallbackClose =
+        this.validCandles.length > 0 ? this.validCandles[this.validCandles.length - 1].close : 0;
+      const resolvedPrice = price !== null && Number.isFinite(price) ? price : fallbackClose;
+      try {
+        this.chart.setCrosshairPosition(resolvedPrice, bestKey as Time, activeSeries);
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    const n = this.validCandles.length;
+    if (n === 0) return;
+    const firstSec = Math.floor(this.validCandles[0].openTimeMs / 1000);
+    const lastSec = Math.floor(this.validCandles[n - 1].openTimeMs / 1000);
+    const stepSec = n >= 2 ? Math.max(1, lastSec - Math.floor(this.validCandles[n - 2].openTimeMs / 1000)) : 60;
+    if (timeSec < firstSec || timeSec > lastSec + stepSec * 2) {
+      this.clearExternalCrosshairPosition();
+      return;
+    }
+
+    let lo = 0;
+    let hi = n - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const barSec = Math.floor(this.validCandles[mid].openTimeMs / 1000);
+      if (barSec <= timeSec) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const bar = this.validCandles[best];
+    const barSec = Math.floor(bar.openTimeMs / 1000);
+    const resolvedPrice = price !== null && Number.isFinite(price) ? price : bar.close;
+    try {
+      this.chart.setCrosshairPosition(resolvedPrice, barSec as Time, activeSeries);
+    } catch {
+      // Ignore if series has no matching coordinate
+    }
+  }
+
+  public formatChartAxisTimestamp(timeSec: number, timeframe?: string): string {
+    const ms = timeSec * 1000;
+    if (!Number.isFinite(ms)) return '';
+    const p = getZonedDateParts(ms, this.currentSettings.timezone, this.exchangeTimezone);
+    const dd = String(p.day).padStart(2, '0');
+    const mon = MONTHS_SHORT[p.month] || '';
+    const yr = String(p.year).slice(-2);
+    const isHigherTf = timeframe === '1D' || timeframe === '1W' || timeframe === '1M' || timeframe === '12M';
+    if (isHigherTf) {
+      return `${dd} ${mon} '${yr}`;
+    }
+    return `${dd} ${mon} ${p.hh}:${p.mm}`;
+  }
+
+  public clearExternalCrosshairPosition(): void {
+    if (this.isDisposed || !this.chart || typeof this.chart.clearCrosshairPosition !== 'function') return;
+    try {
+      this.chart.clearCrosshairPosition();
+    } catch {
+      // Ignore
+    }
+  }
+
   public destroy(): void {
     if (this.isDisposed) {
       return;
@@ -6331,22 +7213,36 @@ export class CandlestickChartController {
     this.isDisposed = true;
     this.activeResetGen += 1;
     this.pendingResetPromise = null;
-    if (
-      this.pendingIndicatorRafId !== 0 &&
-      typeof window !== 'undefined' &&
-      typeof window.cancelAnimationFrame === 'function'
-    ) {
-      window.cancelAnimationFrame(this.pendingIndicatorRafId);
-      this.pendingIndicatorRafId = 0;
+    if (typeof window !== 'undefined') {
+      if (this.pendingIndicatorRafId !== 0 && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(this.pendingIndicatorRafId);
+        this.pendingIndicatorRafId = 0;
+      }
+      if (this.pendingTouchPanRafId !== 0 && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(this.pendingTouchPanRafId);
+        this.pendingTouchPanRafId = 0;
+      }
+      if (this.pendingAxisZoomRafId !== 0 && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(this.pendingAxisZoomRafId);
+        this.pendingAxisZoomRafId = 0;
+      }
+      if (this.pendingIndicatorDebounceTimer !== null) {
+        window.clearTimeout(this.pendingIndicatorDebounceTimer);
+        this.pendingIndicatorDebounceTimer = null;
+      }
     }
     if (this.wheelHost) {
       this.wheelHost.removeEventListener('wheel', this.boundWheelHandler);
       this.wheelHost.removeEventListener('mousedown', this.boundMouseDownHandler);
+      this.wheelHost.removeEventListener('touchstart', this.boundTouchStartHandler, { capture: true });
       this.wheelHost = null;
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('mousemove', this.boundMouseMoveHandler);
       window.removeEventListener('mouseup', this.boundMouseUpHandler);
+      window.removeEventListener('touchmove', this.boundTouchMoveHandler);
+      window.removeEventListener('touchend', this.boundTouchEndHandler);
+      window.removeEventListener('touchcancel', this.boundTouchEndHandler);
     }
     if (this.chart) {
       this.chart.unsubscribeCrosshairMove(this.boundCrosshairHandler);
@@ -6362,6 +7258,7 @@ export class CandlestickChartController {
     this.lineSeries = null;
     this.areaSeries = null;
     this.baselineSeries = null;
+    this.priceHistogramSeries = null;
     this.anchorSeries = null;
     this.volumeSeries = null;
     if (this.candlestickMarkersPlugin) {
@@ -6386,8 +7283,6 @@ export class CandlestickChartController {
     this.visibleHighPriceLine = null;
     this.visibleLowPriceLine = null;
     this.visibleHighLowSeriesOwner = null;
-    this.lastVisibleHighPrice = null;
-    this.lastVisibleLowPrice = null;
     this.legendMapBySec.clear();
     this.renkoTimeMap.clear();
     this.visibleRangeListeners.clear();

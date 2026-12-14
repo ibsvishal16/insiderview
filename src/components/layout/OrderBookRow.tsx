@@ -29,8 +29,10 @@ export interface OrderBookRowProps {
     id: string;
     side: 'BUY' | 'SELL';
     qty: number;
+    queueAhead?: number | null;
+    orderType?: string;
   } | null;
-  onRowClick?: (price: number, side: 'bid' | 'ask') => void;
+  onRowClick?: (price: number, side: 'bid' | 'ask', event?: React.MouseEvent) => void;
   onCancelOrder?: (orderId: string) => void;
 }
 
@@ -98,9 +100,12 @@ export function areOrderBookRowPropsEqual(
     (prev.maxTradedVolume ?? 1) === (next.maxTradedVolume ?? 1) &&
     Boolean(prev.icebergInfo?.isActive) === Boolean(next.icebergInfo?.isActive) &&
     (prev.icebergInfo?.reloadCount ?? 0) === (next.icebergInfo?.reloadCount ?? 0) &&
+    (prev.icebergInfo?.executedQty ?? 0) === (next.icebergInfo?.executedQty ?? 0) &&
     prev.workingOrder?.id === next.workingOrder?.id &&
     prev.workingOrder?.qty === next.workingOrder?.qty &&
     prev.workingOrder?.side === next.workingOrder?.side &&
+    prev.workingOrder?.orderType === next.workingOrder?.orderType &&
+    (prev.workingOrder?.queueAhead ?? -1) === (next.workingOrder?.queueAhead ?? -1) &&
     prev.onRowClick === next.onRowClick &&
     prev.onCancelOrder === next.onCancelOrder
   );
@@ -167,10 +172,10 @@ const OrderBookRowComponent: React.FC<OrderBookRowProps> = ({
         cursor: onRowClick ? 'pointer' : 'default',
         userSelect: 'none',
       }}
-      onClick={() => onRowClick?.(price, side)}
+      onClick={(e) => onRowClick?.(price, side, e)}
       title={
         onRowClick
-          ? `Click to place Limit ${side === 'bid' ? 'BUY' : 'SELL'} @ ${formatOrderBookNumber(price, pricePrecision)}`
+          ? `Click: Limit ${side === 'bid' ? 'BUY' : 'SELL'} · Shift+Click: Stop ${side === 'ask' ? 'BUY' : 'SELL'} @ ${formatOrderBookNumber(price, pricePrecision)}`
           : undefined
       }
     >
@@ -235,9 +240,18 @@ const OrderBookRowComponent: React.FC<OrderBookRowProps> = ({
               e.stopPropagation();
               onCancelOrder?.(workingOrder.id);
             }}
-            title="Click to cancel working order"
+            title={
+              workingOrder.queueAhead !== null && workingOrder.queueAhead !== undefined
+                ? `Click to cancel · Est. Queue Ahead: ${formatOrderBookNumber(workingOrder.queueAhead, Math.min(2, qtyPrecision))}`
+                : 'Click to cancel working order'
+            }
           >
-            {workingOrder.qty} ✕
+            {workingOrder.orderType === 'STOP' ? 'STP ' : ''}
+            {workingOrder.qty}
+            {workingOrder.queueAhead !== null && workingOrder.queueAhead !== undefined && workingOrder.queueAhead > 0
+              ? ` · Q:${formatOrderBookNumber(workingOrder.queueAhead, Math.min(1, qtyPrecision))}`
+              : ''}{' '}
+            ✕
           </span>
         )}
       </span>

@@ -235,7 +235,22 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
       workspace: {},
     });
 
+    // Clicking Terms checkbox before reading opens Scroll-to-Bottom Terms & Conditions modal
     fireEvent.click(screen.getByTestId('register-terms-checkbox'));
+    expect(screen.getByTestId('auth-terms-modal')).toBeInTheDocument();
+    const acceptTermsBtn = screen.getByTestId('auth-terms-accept-btn') as HTMLButtonElement;
+    expect(acceptTermsBtn.disabled).toBe(true); // Greyed out until scrolled to bottom!
+
+    const termsScrollBody = screen.getByTestId('auth-terms-scroll-body');
+    Object.defineProperty(termsScrollBody, 'scrollHeight', { value: 900, configurable: true });
+    Object.defineProperty(termsScrollBody, 'clientHeight', { value: 300, configurable: true });
+    Object.defineProperty(termsScrollBody, 'scrollTop', { value: 600, configurable: true });
+    fireEvent.scroll(termsScrollBody);
+
+    expect(acceptTermsBtn.disabled).toBe(false);
+    fireEvent.click(acceptTermsBtn);
+    expect(screen.queryByTestId('auth-terms-modal')).not.toBeInTheDocument();
+
     fireEvent.click(screen.getByTestId('register-submit-btn'));
 
     await waitFor(() => {

@@ -88,6 +88,12 @@ export const LeftDrawingBar: React.FC = () => {
   const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
   const pvpSettings = useAppStore((s) => s.pvpSettings);
+  const vdpSettings = useAppStore((s) => s.vdpSettings);
+  const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
+  const orderflowMarkersSettings = useAppStore((s) => s.orderflowMarkersSettings);
+  const keyLevelsEnabled = useAppStore((s) => s.keyLevelsSettings.enabled);
+  const smcEnabled = useAppStore((s) => s.smcSettings.enabled);
+  const showLargeOrderBubbles = useAppStore((s) => Boolean(s.chartSettings.showLargeOrderBubbles));
 
   const currentInstrumentKey = selectedInstrumentId || (selectedSymbol ? `SYM:${selectedSymbol}` : undefined);
 
@@ -109,13 +115,25 @@ export const LeftDrawingBar: React.FC = () => {
     });
   }, [drawings, currentInstrumentKey, selectedSymbol, selectedInstrumentId]);
 
+  const hasAnyOrderflowOrProfileIndicator =
+    volumeProfileSettings.enabled ||
+    svpSettings.enabled ||
+    pvpSettings.enabled ||
+    vdpSettings.enabled ||
+    isMarketProfileActive ||
+    showLargeOrderBubbles ||
+    orderflowMarkersSettings.clusterSearchEnabled ||
+    orderflowMarkersSettings.dynamicLevelsEnabled ||
+    orderflowMarkersSettings.absorptionMarkersEnabled ||
+    orderflowMarkersSettings.divergenceMarkersEnabled ||
+    keyLevelsEnabled ||
+    smcEnabled;
+
   const hasDeletableItems =
     activeChartDrawings.length > 0 ||
     drawings.length > 0 ||
     indicators.length > 0 ||
-    volumeProfileSettings.enabled ||
-    svpSettings.enabled ||
-    pvpSettings.enabled;
+    hasAnyOrderflowOrProfileIndicator;
 
   const setActiveDrawingTool = useAppStore((s) => s.setActiveDrawingTool);
   const toggleFavoriteDrawingTool = useAppStore((s) => s.toggleFavoriteDrawingTool);

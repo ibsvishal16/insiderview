@@ -1,7 +1,24 @@
 import { create } from 'zustand';
 import { backendClient } from '../services/backend-client';
+import { sharedCloudSyncClient } from '../services/cloudSyncClient';
 import { getCategoryTabsForExchange } from '../utils/instrument-discovery';
 import { alertAudioManager } from '../utils/alert-audio';
+import {
+  ATM_PRESETS,
+  DEFAULT_ATM_CONFIG,
+  DEFAULT_RISK_MANAGER_CONFIG,
+  createInitialRiskManagerState,
+  evaluateAtmPositionUpdate,
+  evaluateRiskManager,
+  getUtcTradingDayKey,
+  sanitizeAtmConfig,
+  sanitizeRiskManagerConfig,
+  type AtmPositionRuntime,
+  type AtmPresetId,
+  type AtmStrategyConfig,
+  type RiskManagerConfig,
+  type RiskManagerState,
+} from '../utils/smartDomAtm';
 import {
   VALID_CHART_TIMEZONES,
   resolveExchangeIanaTimezone,
@@ -139,7 +156,65 @@ import {
   DeltaProfileSettings,
   DEFAULT_MARKET_PROFILE_SETTINGS,
   MarketProfileSettings,
+  DEFAULT_ORDERFLOW_MARKERS_SETTINGS,
+  type OrderflowMarkersSettings,
+  DEFAULT_KEY_LEVELS_SETTINGS,
+  type KeyLevelsSettings,
+  DEFAULT_SMC_SETTINGS,
+  type SmcSettings,
+  DEFAULT_COMPARE_OVERLAY_CONFIG,
+  type CompareOverlayConfig,
+  DEFAULT_MANSFIELD_RS_CONFIG,
+  type MansfieldRsConfig,
+  DEFAULT_TELEGRAM_ALERT_CONFIG,
+  type TelegramAlertConfig,
+  type AlertSourceKind,
+  type AlertTrendlineAnchor,
+  type ChartIcebergMarker,
+  type ChartSweepMarker,
 } from '../types/market';
+import {
+  sanitizeOrderflowMarkersSettings,
+  upsertChartIcebergMarker,
+  upsertChartSweepMarker,
+} from '../utils/orderflowChartMarkers';
+import { sanitizeKeyLevelsSettings } from '../utils/structuralLevelsEngine';
+import { sanitizeSmcSettings } from '../utils/smcEngine';
+import {
+  checkConditionTriggered,
+  dispatchAlertNotifications,
+  evaluateIndicatorAlertCondition,
+  interpolateTrendlinePriceAtTime,
+} from '../utils/alertEngine';
+import {
+  buildIntraBarTicks,
+  type ReplayGranularity,
+  type ReplayMicroTick,
+} from '../utils/tickReplayEngine';
+import { multiChartSyncBus } from '../utils/multiChartSyncBus';
+import {
+  DEFAULT_HOTKEY_BINDINGS,
+  normalizeComboString,
+  sanitizeHotkeyBindings,
+  type HotkeyActionId,
+  type HotkeyBindingMap,
+} from '../utils/hotkeyManager';
+import {
+  multiWindowLinkBus,
+  type WindowLinkGroup,
+} from '../utils/multiWindowLinkBus';
+
+export interface MultiChartSyncConfig {
+  crosshair: boolean;
+  symbol: boolean;
+  timeframe: boolean;
+}
+
+export const DEFAULT_MULTI_CHART_SYNC: MultiChartSyncConfig = {
+  crosshair: true,
+  symbol: false,
+  timeframe: false,
+};
 import {
   snapshotsNearlyEqual,
   type PriceCoordinateSnapshot,
@@ -167,11 +242,15 @@ import {
   areChartSettingsEqual,
   sanitizeChartSettings,
 } from '../chart-engine/chart-settings';
+
+const smartDomAtmRuntimeMap = new Map<string, AtmPositionRuntime>();
 import {
   DEFAULT_FOOTPRINT_SETTINGS,
   sanitizeFootprintSettings,
 } from '../chart-engine/footprint';
 import {
+  isSecondsTimeframe,
+  isTickTimeframe,
   isValidCanonicalTimeframe,
   parseTimeframeInput,
   sortTimeframesAscending,
@@ -1260,7 +1339,6 @@ const ALLOWED_CHART_TYPES_SET = new Set<ChartType>([
   'range-bars',
   'volume-bars',
   'delta-bars',
-  'tick-bars',
   'reversal-bars',
   'point-and-figure',
   'kagi',
@@ -1271,8 +1349,6 @@ const VALID_RIGHT_DOCK_TABS = new Set<RightDockTab>([
   'watchlist',
   'alerts',
   'indicators',
-  'orderbook',
-  'timesales',
   'papertrading',
   'profile',
 ]);
@@ -1296,6 +1372,7 @@ function inferIndicatorTypeId(rawId: unknown, rawTypeId: unknown): IndicatorType
     'pivot',
     'volume',
     'cvd',
+    'bar_delta',
     'pace_of_tape',
     'bar_statistics',
   ];
@@ -1319,6 +1396,7 @@ function inferIndicatorTypeId(rawId: unknown, rawTypeId: unknown): IndicatorType
   if (s.startsWith('pivot')) return 'pivot';
   if (s.startsWith('volume')) return 'volume';
   if (s.startsWith('cvd')) return 'cvd';
+  if (s.startsWith('bar_delta')) return 'bar_delta';
   if (s.startsWith('pace_of_tape')) return 'pace_of_tape';
   if (s.startsWith('bar_statistics')) return 'bar_statistics';
   return 'ema';
@@ -1717,9 +1795,12 @@ export function sanitizeUserWorkspacePreferences(
   const activeChartType: ChartType = ALLOWED_CHART_TYPES_SET.has(rawChartType as ChartType)
     ? (rawChartType as ChartType)
     : d.activeChartType;
-  const activeTimeframe: Timeframe = isValidCanonicalTimeframe(raw.activeTimeframe)
-    ? (raw.activeTimeframe.trim() as Timeframe)
-    : d.activeTimeframe;
+  const activeTimeframe: Timeframe =
+    isValidCanonicalTimeframe(raw.activeTimeframe) &&
+    !isSecondsTimeframe(raw.activeTimeframe) &&
+    !isTickTimeframe(raw.activeTimeframe)
+      ? (raw.activeTimeframe.trim() as Timeframe)
+      : d.activeTimeframe;
 
   const watchlistsRaw = Array.isArray(raw.watchlists) ? raw.watchlists : d.watchlists;
   const watchlists: UserWatchlistCollection[] = watchlistsRaw
@@ -1747,7 +1828,10 @@ export function sanitizeUserWorkspacePreferences(
     Array.isArray(raw.favoriteTimeframes)
       ? Array.from(
           new Set(
-            raw.favoriteTimeframes.filter((t): t is Timeframe => isValidCanonicalTimeframe(t)),
+            raw.favoriteTimeframes.filter(
+              (t): t is Timeframe =>
+                isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+            ),
           ),
         )
       : [...d.favoriteTimeframes],
@@ -1758,7 +1842,10 @@ export function sanitizeUserWorkspacePreferences(
   const customTimeframes = Array.isArray(raw.customTimeframes)
     ? Array.from(
         new Set(
-          raw.customTimeframes.filter((t): t is string => isValidCanonicalTimeframe(t)),
+          raw.customTimeframes.filter(
+            (t): t is string =>
+              isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+          ),
         ),
       ).slice(0, 12)
     : [];
@@ -1795,6 +1882,16 @@ export function sanitizeUserWorkspacePreferences(
               : {}),
             ...(typeof ind.source === 'string' && ind.source.trim()
               ? { source: ind.source as IndicatorConfig['source'] }
+              : {}),
+            ...(ind.mtfTimeframe === 'chart' ||
+            ind.mtfTimeframe === '5m' ||
+            ind.mtfTimeframe === '15m' ||
+            ind.mtfTimeframe === '30m' ||
+            ind.mtfTimeframe === '1h' ||
+            ind.mtfTimeframe === '4h' ||
+            ind.mtfTimeframe === '1D' ||
+            ind.mtfTimeframe === '1W'
+              ? { mtfTimeframe: ind.mtfTimeframe }
               : {}),
             ...(typeof ind.period === 'string' && ind.period.trim()
               ? { period: ind.period as IndicatorConfig['period'] }
@@ -2007,8 +2104,8 @@ export function sanitizeUserWorkspacePreferences(
       raw.paperDefaultQty > 0
         ? raw.paperDefaultQty
         : 0.1,
-    isOrderBookEnabled: typeof raw.isOrderBookEnabled === 'boolean' ? raw.isOrderBookEnabled : true,
-    isTimeSalesEnabled: typeof raw.isTimeSalesEnabled === 'boolean' ? raw.isTimeSalesEnabled : true,
+    isOrderBookEnabled: false,
+    isTimeSalesEnabled: false,
     optionChainUnderlying:
       typeof raw.optionChainUnderlying === 'string' && raw.optionChainUnderlying.trim()
         ? raw.optionChainUnderlying.trim().toUpperCase()
@@ -2100,6 +2197,7 @@ function hydrateChartAndLayoutWithBuySellPersistence(
       },
     ),
     showVolume: false,
+    orderflowBarFootprintOverlay: false,
     tradingShowExecutedTrades: fallbackHistoricalLevels,
     tradingShowExecutionMarkers: fallbackHistoricalLevels,
   };
@@ -2282,8 +2380,8 @@ interface AppState {
   setUpdaterState: (state: AppUpdaterState | null) => void;
   dismissedUpdateVersion: string | null;
   dismissUpdateBanner: (version: string) => void;
-  isUserManualModalOpen: boolean;
-  setUserManualModalOpen: (open: boolean) => void;
+  isAboutModalOpen: boolean;
+  setAboutModalOpen: (open: boolean) => void;
   isPythonStudioOpen: boolean;
   pythonStudioInitialMode: 'indicator' | 'backtest';
   setPythonStudioOpen: (open: boolean, mode?: 'indicator' | 'backtest') => void;
@@ -2312,13 +2410,17 @@ interface AppState {
   chartTabs: ChartTabItem[];
   activeTabId: string;
 
-  // Historical Bar Replay State & Actions
+  // Historical Bar / Tick Replay State & Actions
   isReplayActive: boolean;
   isReplaySelecting: boolean;
   replayCutIndex: number;
   replaySpeedMs: number;
   isReplayPlaying: boolean;
   replayFullCandles: CanonicalCandle[];
+  replayGranularity: ReplayGranularity;
+  replayTicksPerBar: number;
+  replayTickIndex: number;
+  replayCurrentTicks: ReplayMicroTick[];
 
   startReplaySelect: () => void;
   cancelReplaySelect: () => void;
@@ -2327,6 +2429,8 @@ interface AppState {
   stepReplayBackward: () => void;
   toggleReplayPlay: () => void;
   setReplaySpeed: (ms: number) => void;
+  setReplayGranularity: (mode: ReplayGranularity) => void;
+  setReplayTicksPerBar: (ticksPerBar: number) => void;
   exitReplay: () => void;
 
   // Paper Trading State & Actions
@@ -2374,15 +2478,67 @@ interface AppState {
     type: PaperOrderType;
     qty: number;
     price?: number;
-    stopLoss?: number;
-    takeProfit?: number;
+    stopLoss?: number | null;
+    takeProfit?: number | null;
     entryReferencePrice?: number;
     symbol?: string;
     instrumentId?: string;
     currency?: string;
   }) => { ok: boolean; routedTo: ConnectedTradingAccount | 'BLOCKED'; reason?: string };
+  smartDomAtmConfig: AtmStrategyConfig;
+  riskManagerConfig: RiskManagerConfig;
+  riskManagerState: RiskManagerState;
+  setSmartDomAtmConfig: (patch: Partial<AtmStrategyConfig>) => void;
+  applySmartDomAtmPreset: (preset: Exclude<AtmPresetId, 'CUSTOM'>) => void;
+  setRiskManagerConfig: (patch: Partial<RiskManagerConfig>) => void;
+  unlockRiskManager: () => void;
+  resetDailyRiskStats: () => void;
+  orderflowMarkersSettings: OrderflowMarkersSettings;
+  chartIcebergMarkers: ChartIcebergMarker[];
+  chartSweepMarkers: ChartSweepMarker[];
+  depthHeatmapEnabled: boolean;
+  isOrderflowMarkersSettingsModalOpen: boolean;
+  updateOrderflowMarkersSettings: (patch: Partial<OrderflowMarkersSettings>) => void;
+  toggleOrderflowMarkerLayer: (
+    layer:
+      | 'clusterSearch'
+      | 'dynamicLevels'
+      | 'absorption'
+      | 'iceberg'
+      | 'sweep'
+      | 'divergence'
+      | 'speedBurst',
+  ) => void;
+  recordChartIcebergMarker: (marker: Omit<ChartIcebergMarker, 'id'>) => void;
+  clearChartIcebergMarkers: (instrumentId?: string) => void;
+  recordChartSweepMarker: (marker: Omit<ChartSweepMarker, 'id'>) => void;
+  clearChartSweepMarkers: (instrumentId?: string) => void;
+  toggleDepthHeatmap: () => void;
+  setDepthHeatmapEnabled: (enabled: boolean) => void;
+  setOrderflowMarkersSettingsModalOpen: (open: boolean) => void;
+  keyLevelsSettings: KeyLevelsSettings;
+  smcSettings: SmcSettings;
+  isStructuralSmcSettingsModalOpen: boolean;
+  structuralSmcSettingsTab: 'levels' | 'smc';
+  compareOverlayConfig: CompareOverlayConfig;
+  mansfieldRsConfig: MansfieldRsConfig;
+  isCompareModalOpen: boolean;
+  telegramAlertConfig: TelegramAlertConfig;
+  updateKeyLevelsSettings: (patch: Partial<KeyLevelsSettings>) => void;
+  toggleKeyLevelsEnabled: () => void;
+  updateSmcSettings: (patch: Partial<SmcSettings>) => void;
+  toggleSmcEnabled: () => void;
+  setStructuralSmcSettingsModalOpen: (open: boolean, tab?: 'levels' | 'smc') => void;
+  updateCompareOverlayConfig: (patch: Partial<CompareOverlayConfig>) => void;
+  updateMansfieldRsConfig: (patch: Partial<MansfieldRsConfig>) => void;
+  setCompareModalOpen: (open: boolean) => void;
+  updateTelegramAlertConfig: (patch: Partial<TelegramAlertConfig>) => void;
   setPaperBottomPanelHeight: (height: number) => void;
   recordLiveOrder: (order: Omit<LiveOrderRecord, 'id' | 'createdAtMs'>) => string;
+  updateLiveOrderExecution: (
+    id: string,
+    patch: Partial<Pick<LiveOrderRecord, 'executionState' | 'brokerOrderId' | 'note' | 'status'>>,
+  ) => void;
   cancelLiveOrder: (id: string) => void;
   closeLiveOrder: (id: string, exitPriceOverride?: number) => void;
   addJournalEntry: (entry: Omit<JournalTradeEntry, 'id' | 'createdAt'>) => string;
@@ -2453,6 +2609,8 @@ interface AppState {
     instrumentId: string;
     price: number;
     drawingId?: string;
+    sourceKind?: AlertSourceKind;
+    trendlineAnchor?: AlertTrendlineAnchor;
   } | null;
   activeTriggeredAlertToast: PriceAlertItem | null;
 
@@ -2476,6 +2634,18 @@ interface AppState {
   workspaceLayout: WorkspaceLayoutSettings;
   multiChartLayout: MultiChartLayoutMode;
   setMultiChartLayout: (layout: MultiChartLayoutMode) => void;
+  multiChartSync: MultiChartSyncConfig;
+  setMultiChartSync: (patch: Partial<MultiChartSyncConfig>) => void;
+  windowLinkGroup: WindowLinkGroup;
+  setWindowLinkGroup: (group: WindowLinkGroup) => void;
+  applyRemoteLinkedSymbol: (instrumentId: string, symbol: string) => void;
+  hotkeysEnabled: boolean;
+  hotkeyBindings: HotkeyBindingMap;
+  isHotkeyModalOpen: boolean;
+  setHotkeysEnabled: (enabled: boolean) => void;
+  setHotkeyBinding: (actionId: HotkeyActionId, combo: string) => void;
+  resetHotkeyBindings: () => void;
+  setHotkeyModalOpen: (open: boolean) => void;
 
   // Actions
   setV2FeedStatus: (status: FeedStatusBadgeState | null) => void;
@@ -2613,6 +2783,8 @@ interface AppState {
     instrumentId?: string;
     price?: number;
     drawingId?: string;
+    sourceKind?: AlertSourceKind;
+    trendlineAnchor?: AlertTrendlineAnchor;
   }) => void;
   closeCreateAlertModal: () => void;
   addPriceAlert: (alert: Omit<PriceAlertItem, 'id' | 'createdAtMs'> & { id?: string }) => PriceAlertItem;
@@ -2620,7 +2792,8 @@ interface AppState {
   deletePriceAlert: (id: string) => void;
   togglePriceAlertStatus: (id: string) => void;
   dismissAlertToast: () => void;
-  evaluatePriceAlerts: (instrumentId: string, currentPrice: number) => void;
+  evaluatePriceAlerts: (instrumentId: string, currentPrice: number, currentTimeSec?: number) => void;
+  evaluateIndicatorAlerts: (instrumentId: string, candles: readonly CanonicalCandle[]) => void;
 
   // Unified Alert Actions (ISTS-6.4)
   addUnifiedAlert: (alert: UnifiedAlertEvent) => void;
@@ -3158,7 +3331,7 @@ export const useAppStore = create<AppState>((set) => {
   isUpdateModalOpen: false,
   updaterState: null,
   dismissedUpdateVersion: null,
-  isUserManualModalOpen: false,
+  isAboutModalOpen: false,
   isPythonStudioOpen: false,
   pythonStudioInitialMode: 'indicator',
   pythonStudioDraft: null,
@@ -3191,13 +3364,58 @@ export const useAppStore = create<AppState>((set) => {
   },
   multiChartLayout: initialMultiChartLayout,
 
-  // Bar Replay Initial State
+  // Bar / Tick Replay Initial State
   isReplayActive: false,
   isReplaySelecting: false,
   replayCutIndex: 0,
   replaySpeedMs: 1000,
   isReplayPlaying: false,
   replayFullCandles: [],
+  replayGranularity: 'bar',
+  replayTicksPerBar: 12,
+  replayTickIndex: 0,
+  replayCurrentTicks: [],
+  multiChartSync: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_multichart_sync_v1') : null;
+      if (raw) {
+        return { ...DEFAULT_MULTI_CHART_SYNC, ...(JSON.parse(raw) as Partial<MultiChartSyncConfig>) };
+      }
+    } catch {
+      // Ignore corrupt localStorage
+    }
+    return { ...DEFAULT_MULTI_CHART_SYNC };
+  })(),
+  windowLinkGroup: (() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const q = new URLSearchParams(window.location.search).get('linkGroup');
+        if (q === 'NONE' || q === 'RED' || q === 'BLUE' || q === 'GREEN' || q === 'AMBER') {
+          return q as WindowLinkGroup;
+        }
+      }
+    } catch {
+      // Ignore URL parse errors
+    }
+    return 'BLUE' as WindowLinkGroup;
+  })(),
+  hotkeysEnabled: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_hotkeys_enabled_v1') : null;
+      return raw === 'false' ? false : true;
+    } catch {
+      return true;
+    }
+  })(),
+  hotkeyBindings: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_hotkeys_v1') : null;
+      return raw ? sanitizeHotkeyBindings(JSON.parse(raw)) : { ...DEFAULT_HOTKEY_BINDINGS };
+    } catch {
+      return { ...DEFAULT_HOTKEY_BINDINGS };
+    }
+  })(),
+  isHotkeyModalOpen: false,
 
   // Paper Trading Initial State
   paperAccount: (() => loadInitialPaperTrading().account)(),
@@ -3210,8 +3428,116 @@ export const useAppStore = create<AppState>((set) => {
   isPaperBottomPanelOpen: initialUiSnapshot?.isPaperBottomPanelOpen ?? false,
   bottomTradingMode: initialUiSnapshot?.bottomTradingMode ?? 'paper',
   paperBottomPanelHeight: initialUiSnapshot?.paperBottomPanelHeight ?? 250,
-  isOrderBookEnabled: initialUiSnapshot?.isOrderBookEnabled ?? true,
-  isTimeSalesEnabled: initialUiSnapshot?.isTimeSalesEnabled ?? true,
+  isOrderBookEnabled: false,
+  isTimeSalesEnabled: false,
+  smartDomAtmConfig: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_smartdom_atm_v1') : null;
+      return raw ? sanitizeAtmConfig(JSON.parse(raw)) : { ...DEFAULT_ATM_CONFIG };
+    } catch {
+      return { ...DEFAULT_ATM_CONFIG };
+    }
+  })(),
+  riskManagerConfig: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_risk_mgr_cfg_v1') : null;
+      return raw ? sanitizeRiskManagerConfig(JSON.parse(raw)) : { ...DEFAULT_RISK_MANAGER_CONFIG };
+    } catch {
+      return { ...DEFAULT_RISK_MANAGER_CONFIG };
+    }
+  })(),
+  riskManagerState: (() => {
+    const today = getUtcTradingDayKey();
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_risk_mgr_state_v1') : null;
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<RiskManagerState>;
+        if (parsed.tradingDayUtc === today) {
+          return {
+            ...createInitialRiskManagerState(),
+            ...parsed,
+            tradingDayUtc: today,
+          };
+        }
+      }
+    } catch {
+      // Ignore corrupt localStorage state
+    }
+    return createInitialRiskManagerState();
+  })(),
+  orderflowMarkersSettings: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_orderflow_markers_v1') : null;
+      if (raw) {
+        return sanitizeOrderflowMarkersSettings(JSON.parse(raw) as Partial<OrderflowMarkersSettings>);
+      }
+    } catch {
+      // Ignore corrupt localStorage state
+    }
+    return { ...DEFAULT_ORDERFLOW_MARKERS_SETTINGS };
+  })(),
+  chartIcebergMarkers: [],
+  chartSweepMarkers: [],
+  depthHeatmapEnabled: false,
+  isOrderflowMarkersSettingsModalOpen: false,
+  keyLevelsSettings: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_key_levels_v1') : null;
+      if (raw) {
+        return sanitizeKeyLevelsSettings(JSON.parse(raw) as Partial<KeyLevelsSettings>);
+      }
+    } catch {
+      // Ignore corrupt localStorage state
+    }
+    return { ...DEFAULT_KEY_LEVELS_SETTINGS };
+  })(),
+  smcSettings: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_smc_v1') : null;
+      if (raw) {
+        return sanitizeSmcSettings(JSON.parse(raw) as Partial<SmcSettings>);
+      }
+    } catch {
+      // Ignore corrupt localStorage state
+    }
+    return { ...DEFAULT_SMC_SETTINGS };
+  })(),
+  isStructuralSmcSettingsModalOpen: false,
+  structuralSmcSettingsTab: 'levels',
+  compareOverlayConfig: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_compare_overlay_v1') : null;
+      if (raw) {
+        return { ...DEFAULT_COMPARE_OVERLAY_CONFIG, ...(JSON.parse(raw) as Partial<CompareOverlayConfig>) };
+      }
+    } catch {
+      // Ignore corrupt localStorage
+    }
+    return { ...DEFAULT_COMPARE_OVERLAY_CONFIG };
+  })(),
+  mansfieldRsConfig: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_mansfield_rs_v1') : null;
+      if (raw) {
+        return { ...DEFAULT_MANSFIELD_RS_CONFIG, ...(JSON.parse(raw) as Partial<MansfieldRsConfig>) };
+      }
+    } catch {
+      // Ignore corrupt localStorage
+    }
+    return { ...DEFAULT_MANSFIELD_RS_CONFIG };
+  })(),
+  isCompareModalOpen: false,
+  telegramAlertConfig: (() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_telegram_alerts_v1') : null;
+      if (raw) {
+        return { ...DEFAULT_TELEGRAM_ALERT_CONFIG, ...(JSON.parse(raw) as Partial<TelegramAlertConfig>) };
+      }
+    } catch {
+      // Ignore corrupt localStorage
+    }
+    return { ...DEFAULT_TELEGRAM_ALERT_CONFIG };
+  })(),
   connectedTradingAccount: (() => {
     try {
       const raw =
@@ -3422,8 +3748,12 @@ export const useAppStore = create<AppState>((set) => {
                   ? 'FYERS'
                   : prev.selectedExchange;
 
-      const updatedTabs = prev.chartTabs.map((t) =>
-        t.id === prev.activeTabId && t.tabType !== 'option-chain' && t.tabType !== 'scanner'
+      const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
+      const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.symbol;
+      const updatedTabs = prev.chartTabs.map((t, idx) =>
+        (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
+        t.tabType !== 'option-chain' &&
+        t.tabType !== 'scanner'
           ? {
               ...t,
               instrumentId: instId,
@@ -3435,6 +3765,13 @@ export const useAppStore = create<AppState>((set) => {
       );
       persistChartTabs(updatedTabs, prev.activeTabId);
       const instrumentChanged = prev.selectedInstrumentId !== instId;
+      if (instrumentChanged && prev.windowLinkGroup !== 'NONE') {
+        multiWindowLinkBus.publishSymbolChange({
+          linkGroup: prev.windowLinkGroup,
+          instrumentId: instId,
+          symbol: symb,
+        });
+      }
       const shouldRegisterInstrument = !prev.instruments.some(
         (i) => i.id === instId || i.symbol === symb,
       );
@@ -3466,6 +3803,8 @@ export const useAppStore = create<AppState>((set) => {
         isReplaySelecting: false,
         isReplayPlaying: false,
         replayCutIndex: 0,
+        replayTickIndex: 0,
+        replayCurrentTicks: [],
         replayFullCandles: [],
       };
     }),
@@ -3484,8 +3823,12 @@ export const useAppStore = create<AppState>((set) => {
         prev.instruments.find((i) => i.symbol.toUpperCase() === normalized);
       const nextInstId = matched ? (matched.id ?? matched.symbol) : normalized;
       const nextSymb = matched ? matched.symbol : normalized;
-      const updatedTabs = prev.chartTabs.map((t) =>
-        t.id === prev.activeTabId && t.tabType !== 'option-chain' && t.tabType !== 'scanner'
+      const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
+      const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.symbol;
+      const updatedTabs = prev.chartTabs.map((t, idx) =>
+        (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
+        t.tabType !== 'option-chain' &&
+        t.tabType !== 'scanner'
           ? {
               ...t,
               instrumentId: nextInstId,
@@ -3495,6 +3838,13 @@ export const useAppStore = create<AppState>((set) => {
           : t,
       );
       persistChartTabs(updatedTabs, prev.activeTabId);
+      if (prev.selectedInstrumentId !== nextInstId && prev.windowLinkGroup !== 'NONE') {
+        multiWindowLinkBus.publishSymbolChange({
+          linkGroup: prev.windowLinkGroup,
+          instrumentId: nextInstId,
+          symbol: nextSymb,
+        });
+      }
       const exchangeTzSync =
         prev.chartSettings.timezone === 'EXCHANGE'
           ? {
@@ -3520,6 +3870,8 @@ export const useAppStore = create<AppState>((set) => {
         isReplayPlaying: false,
         replayCutIndex: 0,
         replayFullCandles: [],
+        replayTickIndex: 0,
+        replayCurrentTicks: [],
       };
     }),
 
@@ -3528,8 +3880,12 @@ export const useAppStore = create<AppState>((set) => {
   setIsRefreshingCatalog: (isRefreshingCatalog) => set({ isRefreshingCatalog }),
   setActiveTimeframe: (activeTimeframe) =>
     set((prev) => {
-      const updatedTabs = prev.chartTabs.map((t) =>
-        t.id === prev.activeTabId && t.tabType !== 'option-chain' && t.tabType !== 'scanner'
+      const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
+      const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.timeframe;
+      const updatedTabs = prev.chartTabs.map((t, idx) =>
+        (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
+        t.tabType !== 'option-chain' &&
+        t.tabType !== 'scanner'
           ? {
               ...t,
               timeframe: activeTimeframe,
@@ -3549,6 +3905,8 @@ export const useAppStore = create<AppState>((set) => {
         isReplayPlaying: false,
         replayCutIndex: 0,
         replayFullCandles: [],
+        replayTickIndex: 0,
+        replayCurrentTicks: [],
       };
     }),
   setActiveChartType: (activeChartType) =>
@@ -3633,9 +3991,12 @@ export const useAppStore = create<AppState>((set) => {
       const clamped = Math.max(0, Math.min(full.length - 1, Math.floor(index)));
       const sliced = full.slice(0, clamped + 1);
       const currentCandle = full[clamped];
+      const expectedInstId = prev.selectedInstrumentId;
       if (currentCandle && (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN'))) {
         setTimeout(() => {
-          useAppStore.getState().evaluatePaperOrdersAndPositions(currentCandle, currentCandle.openTimeMs);
+          const s = useAppStore.getState();
+          if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
+          s.evaluatePaperOrdersAndPositions(currentCandle, currentCandle.openTimeMs);
         }, 0);
       }
       return {
@@ -3643,6 +4004,8 @@ export const useAppStore = create<AppState>((set) => {
         isReplaySelecting: false,
         replayCutIndex: clamped,
         replayFullCandles: full,
+        replayTickIndex: 0,
+        replayCurrentTicks: [],
         candles: sliced,
       };
     }),
@@ -3651,6 +4014,63 @@ export const useAppStore = create<AppState>((set) => {
     set((prev) => {
       const full = prev.replayFullCandles;
       if (!prev.isReplayActive || full.length === 0) return {};
+      const expectedInstId = prev.selectedInstrumentId;
+
+      if (prev.replayGranularity === 'tick') {
+        // Continue within current bar's micro-tick sequence if ticks remain
+        if (prev.replayCurrentTicks.length > 0 && prev.replayTickIndex < prev.replayCurrentTicks.length - 1) {
+          const nextTickIdx = prev.replayTickIndex + 1;
+          const tick = prev.replayCurrentTicks[nextTickIdx];
+          const updatedCandles = prev.candles.slice();
+          if (updatedCandles.length > 0) {
+            updatedCandles[updatedCandles.length - 1] = tick.formingCandle;
+          } else {
+            updatedCandles.push(tick.formingCandle);
+          }
+          if (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN')) {
+            setTimeout(() => {
+              const s = useAppStore.getState();
+              if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
+              s.evaluatePaperOrdersAndPositions(tick.formingCandle, tick.timestampMs);
+            }, 0);
+          }
+          const isEndOfSeries =
+            prev.replayCutIndex >= full.length - 1 && nextTickIdx >= prev.replayCurrentTicks.length - 1;
+          return {
+            replayTickIndex: nextTickIdx,
+            candles: updatedCandles,
+            isReplayPlaying: isEndOfSeries ? false : prev.isReplayPlaying,
+          };
+        }
+
+        // Advance to next bar and start its micro-tick sequence at tick 0
+        const nextIdx = prev.replayCutIndex + 1;
+        if (nextIdx >= full.length) {
+          return { isReplayPlaying: false };
+        }
+        const nextBar = full[nextIdx];
+        const prevBar = nextIdx > 0 ? full[nextIdx - 1] : null;
+        const barDurMs = prevBar ? Math.max(1_000, nextBar.openTimeMs - prevBar.openTimeMs) : 60_000;
+        const ticks = buildIntraBarTicks(nextBar, prev.replayTicksPerBar, barDurMs);
+        const firstTick = ticks[0];
+        const sliced = full.slice(0, nextIdx);
+        sliced.push(firstTick.formingCandle);
+        if (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN')) {
+          setTimeout(() => {
+            const s = useAppStore.getState();
+            if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
+            s.evaluatePaperOrdersAndPositions(firstTick.formingCandle, firstTick.timestampMs);
+          }, 0);
+        }
+        return {
+          replayCutIndex: nextIdx,
+          replayTickIndex: 0,
+          replayCurrentTicks: ticks,
+          candles: sliced,
+        };
+      }
+
+      // Standard Bar-by-Bar stepping
       const nextIdx = prev.replayCutIndex + 1;
       if (nextIdx >= full.length) {
         return { isReplayPlaying: false };
@@ -3658,11 +4078,15 @@ export const useAppStore = create<AppState>((set) => {
       const nextCandle = full[nextIdx];
       if (nextCandle && (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN'))) {
         setTimeout(() => {
-          useAppStore.getState().evaluatePaperOrdersAndPositions(nextCandle, nextCandle.openTimeMs);
+          const s = useAppStore.getState();
+          if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
+          s.evaluatePaperOrdersAndPositions(nextCandle, nextCandle.openTimeMs);
         }, 0);
       }
       return {
         replayCutIndex: nextIdx,
+        replayTickIndex: 0,
+        replayCurrentTicks: [],
         candles: full.slice(0, nextIdx + 1),
         isReplayPlaying: nextIdx >= full.length - 1 ? false : prev.isReplayPlaying,
       };
@@ -3672,16 +4096,43 @@ export const useAppStore = create<AppState>((set) => {
     set((prev) => {
       const full = prev.replayFullCandles;
       if (!prev.isReplayActive || full.length === 0) return {};
+      const expectedInstId = prev.selectedInstrumentId;
+
+      // In tick mode, step back 1 micro-tick within the current bar before stepping to previous bar
+      if (prev.replayGranularity === 'tick' && prev.replayCurrentTicks.length > 0 && prev.replayTickIndex > 0) {
+        const prevTickIdx = prev.replayTickIndex - 1;
+        const tick = prev.replayCurrentTicks[prevTickIdx];
+        const updatedCandles = prev.candles.slice();
+        if (updatedCandles.length > 0) {
+          updatedCandles[updatedCandles.length - 1] = tick.formingCandle;
+        }
+        if (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN')) {
+          setTimeout(() => {
+            const s = useAppStore.getState();
+            if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
+            s.evaluatePaperOrdersAndPositions(tick.formingCandle, tick.timestampMs);
+          }, 0);
+        }
+        return {
+          replayTickIndex: prevTickIdx,
+          candles: updatedCandles,
+        };
+      }
+
       const prevIdx = prev.replayCutIndex - 1;
       if (prevIdx < 0) return {};
       const prevCandle = full[prevIdx];
       if (prevCandle && (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN'))) {
         setTimeout(() => {
-          useAppStore.getState().evaluatePaperOrdersAndPositions(prevCandle, prevCandle.openTimeMs);
+          const s = useAppStore.getState();
+          if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
+          s.evaluatePaperOrdersAndPositions(prevCandle, prevCandle.openTimeMs);
         }, 0);
       }
       return {
         replayCutIndex: prevIdx,
+        replayTickIndex: 0,
+        replayCurrentTicks: [],
         candles: full.slice(0, prevIdx + 1),
       };
     }),
@@ -3689,10 +4140,29 @@ export const useAppStore = create<AppState>((set) => {
   toggleReplayPlay: () =>
     set((prev) => {
       if (!prev.isReplayActive) return {};
-      if (!prev.isReplayPlaying && prev.replayCutIndex >= prev.replayFullCandles.length - 1) {
+      const hasRemainingTicks =
+        prev.replayGranularity === 'tick' &&
+        prev.replayCurrentTicks.length > 0 &&
+        prev.replayTickIndex < prev.replayCurrentTicks.length - 1;
+      if (!prev.isReplayPlaying && prev.replayCutIndex >= prev.replayFullCandles.length - 1 && !hasRemainingTicks) {
+        if (prev.replayGranularity === 'tick' && prev.replayFullCandles.length > 0) {
+          const firstBar = prev.replayFullCandles[0];
+          const nextBar = prev.replayFullCandles[1];
+          const barDurMs = nextBar ? Math.max(1_000, nextBar.openTimeMs - firstBar.openTimeMs) : 60_000;
+          const ticks = buildIntraBarTicks(firstBar, prev.replayTicksPerBar, barDurMs);
+          return {
+            isReplayPlaying: true,
+            replayCutIndex: 0,
+            replayTickIndex: 0,
+            replayCurrentTicks: ticks,
+            candles: [ticks[0].formingCandle],
+          };
+        }
         return {
           isReplayPlaying: true,
           replayCutIndex: 0,
+          replayTickIndex: 0,
+          replayCurrentTicks: [],
           candles: prev.replayFullCandles.slice(0, 1),
         };
       }
@@ -3702,6 +4172,26 @@ export const useAppStore = create<AppState>((set) => {
   setReplaySpeed: (ms: number) =>
     set({ replaySpeedMs: Math.max(50, Math.min(10000, ms)) }),
 
+  setReplayGranularity: (mode: ReplayGranularity) =>
+    set((prev) => ({
+      replayGranularity: mode,
+      replayTickIndex: 0,
+      replayCurrentTicks: [],
+      ...(prev.isReplayActive && prev.replayFullCandles.length > 0
+        ? { candles: prev.replayFullCandles.slice(0, prev.replayCutIndex + 1) }
+        : {}),
+    })),
+
+  setReplayTicksPerBar: (ticksPerBar: number) =>
+    set((prev) => ({
+      replayTicksPerBar: Math.max(4, Math.min(60, Math.round(ticksPerBar))),
+      replayTickIndex: 0,
+      replayCurrentTicks: [],
+      ...(prev.isReplayActive && prev.replayFullCandles.length > 0
+        ? { candles: prev.replayFullCandles.slice(0, prev.replayCutIndex + 1) }
+        : {}),
+    })),
+
   exitReplay: () =>
     set((prev) => {
       const restored = prev.replayFullCandles.length > 0 ? prev.replayFullCandles : prev.candles;
@@ -3710,10 +4200,167 @@ export const useAppStore = create<AppState>((set) => {
         isReplaySelecting: false,
         isReplayPlaying: false,
         replayCutIndex: 0,
+        replayTickIndex: 0,
+        replayCurrentTicks: [],
         replayFullCandles: [],
         candles: restored,
       };
     }),
+
+  setMultiChartSync: (patch) =>
+    set((prev) => {
+      const next: MultiChartSyncConfig = { ...prev.multiChartSync, ...patch };
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_multichart_sync_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      if (patch.crosshair === false) {
+        multiChartSyncBus.clearAll();
+      }
+      // Immediately align visible multi-chart tabs if symbol or timeframe sync was just enabled
+      const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
+      if (prev.multiChartLayout !== '1x' && (patch.symbol === true || patch.timeframe === true)) {
+        const updatedTabs = prev.chartTabs.map((t, idx) => {
+          if (idx >= slotCount || t.tabType === 'option-chain' || t.tabType === 'scanner') return t;
+          const nextSym = patch.symbol === true ? prev.selectedSymbol : t.symbol;
+          const nextInst = patch.symbol === true ? prev.selectedInstrumentId : t.instrumentId;
+          const nextTf = patch.timeframe === true ? prev.activeTimeframe : t.timeframe;
+          return {
+            ...t,
+            instrumentId: nextInst,
+            symbol: nextSym,
+            timeframe: nextTf,
+            title: `${nextSym} · ${nextTf}`,
+          };
+        });
+        persistChartTabs(updatedTabs, prev.activeTabId);
+        return { multiChartSync: next, chartTabs: updatedTabs };
+      }
+      return { multiChartSync: next };
+    }),
+
+  setWindowLinkGroup: (group) => set({ windowLinkGroup: group }),
+
+  applyRemoteLinkedSymbol: (instrumentId, symbol) =>
+    set((prev) => {
+      if (prev.selectedInstrumentId === instrumentId && prev.selectedSymbol === symbol) {
+        return {};
+      }
+      const normalizedId = (instrumentId || symbol || '').trim().toUpperCase();
+      const normalizedSym = (symbol || instrumentId || '').trim().toUpperCase();
+      const matched =
+        prev.instruments.find((i) => (i.id ?? '').toUpperCase() === normalizedId) ||
+        prev.instruments.find((i) => i.symbol.toUpperCase() === normalizedSym);
+      const nextInstId = matched ? (matched.id ?? matched.symbol) : instrumentId || symbol;
+      const nextSymb = matched ? matched.symbol : symbol || instrumentId;
+      const instrumentChanged = prev.selectedInstrumentId !== nextInstId;
+
+      const rawProvider = (matched?.dataProvider || '').toUpperCase();
+      const mappedExchange =
+        rawProvider === 'BINANCE'
+          ? 'BINANCE'
+          : rawProvider === 'COINDCX'
+            ? 'COINDCX'
+            : rawProvider === 'DERIBIT'
+              ? 'DERIBIT'
+              : rawProvider === 'EXNESS' || rawProvider === 'EXNESS_API'
+                ? 'EXNESS_API'
+                : rawProvider === 'FYERS'
+                  ? 'FYERS'
+                  : prev.selectedExchange;
+
+      const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
+      const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.symbol;
+      const updatedTabs = prev.chartTabs.map((t, idx) =>
+        (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
+        t.tabType !== 'option-chain' &&
+        t.tabType !== 'scanner'
+          ? {
+              ...t,
+              instrumentId: nextInstId,
+              symbol: nextSymb,
+              exchange: mappedExchange,
+              title: `${nextSymb} · ${t.timeframe}`,
+            }
+          : t,
+      );
+      const exchangeTzSync =
+        prev.chartSettings.timezone === 'EXCHANGE'
+          ? {
+              v2TimezoneSelection: toV2TimezoneSelection(
+                'EXCHANGE',
+                new Date(),
+                resolveExchangeIanaTimezone(matched ?? { id: nextInstId }),
+              ),
+            }
+          : {};
+      return {
+        selectedInstrumentId: nextInstId,
+        selectedSymbol: nextSymb,
+        selectedExchange: mappedExchange !== 'ALL' ? mappedExchange : prev.selectedExchange,
+        chartTabs: updatedTabs,
+        ...exchangeTzSync,
+        candles: instrumentChanged ? [] : prev.candles,
+        candleLoadError: null,
+        crosshairData: null,
+        latestLiveCandle: null,
+        chartVisiblePriceRange: null,
+        chartVisibleLogicalRange: null,
+        chartPriceCoordinateSnapshot: null,
+        isReplayActive: false,
+        isReplaySelecting: false,
+        isReplayPlaying: false,
+        replayCutIndex: 0,
+        replayTickIndex: 0,
+        replayCurrentTicks: [],
+        replayFullCandles: [],
+      };
+    }),
+
+  setHotkeysEnabled: (enabled) => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('insiderview_hotkeys_enabled_v1', String(enabled));
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+    set({ hotkeysEnabled: enabled });
+  },
+
+  setHotkeyBinding: (actionId, combo) =>
+    set((prev) => {
+      const normalized = combo === '' ? '' : normalizeComboString(combo);
+      const next: HotkeyBindingMap = {
+        ...prev.hotkeyBindings,
+        [actionId]: normalized,
+      };
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_hotkeys_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { hotkeyBindings: next };
+    }),
+
+  resetHotkeyBindings: () => {
+    const next = { ...DEFAULT_HOTKEY_BINDINGS };
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('insiderview_hotkeys_v1', JSON.stringify(next));
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+    set({ hotkeyBindings: next });
+  },
+
+  setHotkeyModalOpen: (open) => set({ isHotkeyModalOpen: open }),
 
   // Paper Trading actions
   setPaperDefaultQty: (paperDefaultQty) =>
@@ -3879,9 +4526,367 @@ export const useAppStore = create<AppState>((set) => {
   bumpTradingBrokerVaultVersion: () =>
     set((prev) => ({ tradingBrokerVaultVersion: prev.tradingBrokerVaultVersion + 1 })),
 
+  setSmartDomAtmConfig: (patch) =>
+    set((prev) => {
+      const next = sanitizeAtmConfig({
+        ...prev.smartDomAtmConfig,
+        ...patch,
+        preset: patch.preset ?? 'CUSTOM',
+      });
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_smartdom_atm_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { smartDomAtmConfig: next };
+    }),
+  applySmartDomAtmPreset: (preset) =>
+    set((prev) => {
+      const next = sanitizeAtmConfig({
+        ...ATM_PRESETS[preset],
+        enabled: prev.smartDomAtmConfig.enabled,
+        preset,
+      });
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_smartdom_atm_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { smartDomAtmConfig: next };
+    }),
+  setRiskManagerConfig: (patch) =>
+    set((prev) => {
+      const next = sanitizeRiskManagerConfig({ ...prev.riskManagerConfig, ...patch });
+      const clearOverride = prev.riskManagerState.manualUnlockOverride && (patch.enabled === true || patch.maxDailyLoss !== undefined || patch.maxDailyTrades !== undefined || patch.maxConsecutiveLosses !== undefined);
+      const nextRiskState = clearOverride
+        ? { ...prev.riskManagerState, manualUnlockOverride: false }
+        : prev.riskManagerState;
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_risk_mgr_cfg_v1', JSON.stringify(next));
+          if (clearOverride) {
+            window.localStorage.setItem('insiderview_risk_mgr_state_v1', JSON.stringify(nextRiskState));
+          }
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return clearOverride
+        ? { riskManagerConfig: next, riskManagerState: nextRiskState }
+        : { riskManagerConfig: next };
+    }),
+  updateOrderflowMarkersSettings: (patch) =>
+    set((prev) => {
+      const next: OrderflowMarkersSettings = sanitizeOrderflowMarkersSettings({
+        ...prev.orderflowMarkersSettings,
+        ...patch,
+      });
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_orderflow_markers_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { orderflowMarkersSettings: next };
+    }),
+  toggleOrderflowMarkerLayer: (layer) =>
+    set((prev) => {
+      const cur = prev.orderflowMarkersSettings;
+      let patch: Partial<OrderflowMarkersSettings>;
+      if (layer === 'clusterSearch') {
+        patch = { clusterSearchEnabled: !cur.clusterSearchEnabled };
+      } else if (layer === 'dynamicLevels') {
+        patch = { dynamicLevelsEnabled: !cur.dynamicLevelsEnabled };
+      } else if (layer === 'absorption') {
+        patch = { absorptionMarkersEnabled: !cur.absorptionMarkersEnabled };
+      } else if (layer === 'iceberg') {
+        patch = { icebergMarkersEnabled: !cur.icebergMarkersEnabled };
+      } else if (layer === 'sweep') {
+        patch = { sweepMarkersEnabled: !cur.sweepMarkersEnabled };
+      } else if (layer === 'divergence') {
+        patch = { divergenceMarkersEnabled: !cur.divergenceMarkersEnabled };
+      } else {
+        patch = { speedBurstEnabled: !cur.speedBurstEnabled };
+      }
+      const next: OrderflowMarkersSettings = { ...cur, ...patch };
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_orderflow_markers_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { orderflowMarkersSettings: next };
+    }),
+  recordChartIcebergMarker: (marker) =>
+    set((prev) => ({
+      chartIcebergMarkers: upsertChartIcebergMarker(prev.chartIcebergMarkers, marker, 200),
+    })),
+  clearChartIcebergMarkers: (instrumentId) =>
+    set((prev) => ({
+      chartIcebergMarkers: instrumentId
+        ? prev.chartIcebergMarkers.filter((m) => m.instrumentId !== instrumentId)
+        : [],
+    })),
+  recordChartSweepMarker: (marker) =>
+    set((prev) => ({
+      chartSweepMarkers: upsertChartSweepMarker(prev.chartSweepMarkers, marker, 200),
+    })),
+  clearChartSweepMarkers: (instrumentId) =>
+    set((prev) => ({
+      chartSweepMarkers: instrumentId
+        ? prev.chartSweepMarkers.filter((m) => m.instrumentId !== instrumentId)
+        : [],
+    })),
+  toggleDepthHeatmap: () =>
+    set((prev) => ({ depthHeatmapEnabled: !prev.depthHeatmapEnabled })),
+  setDepthHeatmapEnabled: (enabled) => set({ depthHeatmapEnabled: Boolean(enabled) }),
+  setOrderflowMarkersSettingsModalOpen: (open) =>
+    set({ isOrderflowMarkersSettingsModalOpen: Boolean(open) }),
+  updateKeyLevelsSettings: (patch) =>
+    set((prev) => {
+      const next = sanitizeKeyLevelsSettings({ ...prev.keyLevelsSettings, ...patch });
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_key_levels_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { keyLevelsSettings: next };
+    }),
+  toggleKeyLevelsEnabled: () =>
+    set((prev) => {
+      const next = sanitizeKeyLevelsSettings({
+        ...prev.keyLevelsSettings,
+        enabled: !prev.keyLevelsSettings.enabled,
+      });
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_key_levels_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { keyLevelsSettings: next };
+    }),
+  updateSmcSettings: (patch) =>
+    set((prev) => {
+      const next = sanitizeSmcSettings({ ...prev.smcSettings, ...patch });
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_smc_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { smcSettings: next };
+    }),
+  toggleSmcEnabled: () =>
+    set((prev) => {
+      const next = sanitizeSmcSettings({
+        ...prev.smcSettings,
+        enabled: !prev.smcSettings.enabled,
+      });
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_smc_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return { smcSettings: next };
+    }),
+  setStructuralSmcSettingsModalOpen: (open, tab) =>
+    set((prev) => ({
+      isStructuralSmcSettingsModalOpen: Boolean(open),
+      structuralSmcSettingsTab: tab ?? prev.structuralSmcSettingsTab,
+    })),
+  updateCompareOverlayConfig: (patch) =>
+    set((prev) => {
+      const next: CompareOverlayConfig = { ...prev.compareOverlayConfig, ...patch };
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_compare_overlay_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      return { compareOverlayConfig: next };
+    }),
+  updateMansfieldRsConfig: (patch) =>
+    set((prev) => {
+      const next: MansfieldRsConfig = {
+        ...prev.mansfieldRsConfig,
+        ...patch,
+        maPeriod: Math.max(5, Math.min(250, Math.round(patch.maPeriod ?? prev.mansfieldRsConfig.maPeriod ?? 52))),
+        signalPeriod: Math.max(2, Math.min(50, Math.round(patch.signalPeriod ?? prev.mansfieldRsConfig.signalPeriod ?? 10))),
+      };
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_mansfield_rs_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      return { mansfieldRsConfig: next };
+    }),
+  setCompareModalOpen: (open) => set({ isCompareModalOpen: Boolean(open) }),
+  updateTelegramAlertConfig: (patch) =>
+    set((prev) => {
+      const next: TelegramAlertConfig = {
+        enabled: patch.enabled ?? prev.telegramAlertConfig.enabled,
+        botToken: (patch.botToken ?? prev.telegramAlertConfig.botToken).trim(),
+        chatId: (patch.chatId ?? prev.telegramAlertConfig.chatId).trim(),
+      };
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_telegram_alerts_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      return { telegramAlertConfig: next };
+    }),
+  unlockRiskManager: () =>
+    set((prev) => {
+      const next: RiskManagerState = {
+        ...prev.riskManagerState,
+        locked: false,
+        manualUnlockOverride: true,
+        breachCode: null,
+        reason: null,
+        lockedAtMs: null,
+      };
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_risk_mgr_state_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore
+      }
+      return { riskManagerState: next };
+    }),
+  resetDailyRiskStats: () =>
+    set(() => {
+      const next = createInitialRiskManagerState();
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_risk_mgr_state_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Ignore
+      }
+      return { riskManagerState: next };
+    }),
+
   placeChartRoutedOrder: (order): { ok: boolean; routedTo: ConnectedTradingAccount | 'BLOCKED'; reason?: string } => {
     const state: AppState = useAppStore.getState();
     const acct: ConnectedTradingAccount = state.connectedTradingAccount;
+
+    // Prop-Firm Risk Manager Pre-Trade Guard
+    if (state.riskManagerConfig.enabled) {
+      const todayUtc = getUtcTradingDayKey();
+      const dayRiskState =
+        state.riskManagerState.tradingDayUtc === todayUtc
+          ? state.riskManagerState
+          : createInitialRiskManagerState();
+      const acctCurr = state.paperAccount.currency || 'USD';
+      const openUnreal = sumPositionsUnrealizedInAccountCurrency(
+        state.paperPositions,
+        acctCurr,
+        state.tickerSnapshots,
+      );
+      const currSym = acctCurr === 'INR' ? '₹' : '$';
+      const check = evaluateRiskManager(state.riskManagerConfig, dayRiskState, openUnreal, currSym);
+      if (check.breached) {
+        if (!dayRiskState.locked) {
+          const nowMs = Date.now();
+          let lockedState: RiskManagerState = {
+            ...dayRiskState,
+            locked: true,
+            breachCode: check.code,
+            reason: check.reason,
+            lockedAtMs: nowMs,
+          };
+          if (check.shouldAutoFlatten && state.paperPositions.length > 0) {
+            let nextBalance = state.paperAccount.balance;
+            let flattenedPnlAcct = 0;
+            let streak = lockedState.consecutiveLosses;
+            const flatHistory: PaperTradeRecord[] = [];
+            for (const fp of state.paperPositions) {
+              const posCurr = fp.currency ?? acctCurr;
+              const pnlAcct = convertAmountToAccountCurrency(fp.unrealizedPnl, posCurr, acctCurr, state.tickerSnapshots);
+              nextBalance += pnlAcct;
+              flattenedPnlAcct += pnlAcct;
+              streak = pnlAcct < 0 ? streak + 1 : 0;
+              flatHistory.push({
+                id: `trd-risk-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
+                instrumentId: fp.instrumentId,
+                symbol: fp.symbol,
+                side: fp.side,
+                qty: fp.qty,
+                entryPrice: fp.entryPrice,
+                exitPrice: fp.currentPrice,
+                entryTimeMs: fp.entryTimeMs,
+                exitTimeMs: nowMs,
+                realizedPnl: fp.unrealizedPnl,
+                realizedPnlPercent: fp.unrealizedPnlPercent,
+                reason: 'STOP_LOSS',
+                multiplier: fp.multiplier ?? 1,
+                isReplay: fp.isReplay ?? state.isReplayActive,
+                currency: posCurr,
+                exchange: fp.exchange,
+                feesPaid: fp.feesPaid ?? 0,
+              });
+              smartDomAtmRuntimeMap.delete(fp.id);
+            }
+            const cancelledOrders = state.paperOrders.map((o) =>
+              o.status === 'OPEN' ? { ...o, status: 'CANCELLED' as const } : o,
+            );
+            const nextHistory = [...flatHistory, ...state.paperTradeHistory];
+            const nextAccount: PaperAccount = {
+              ...state.paperAccount,
+              balance: nextBalance,
+              equity: nextBalance,
+            };
+            lockedState = {
+              ...lockedState,
+              dailyRealizedPnl: Number((lockedState.dailyRealizedPnl + flattenedPnlAcct).toFixed(2)),
+              dailyTradeCount: lockedState.dailyTradeCount + flatHistory.length,
+              consecutiveLosses: streak,
+            };
+            persistPaperTrading(nextAccount, [], cancelledOrders, nextHistory);
+            set({
+              paperPositions: [],
+              paperOrders: cancelledOrders,
+              paperTradeHistory: nextHistory,
+              paperAccount: nextAccount,
+              riskManagerState: lockedState,
+            });
+          } else {
+            set({ riskManagerState: lockedState });
+          }
+          try {
+            if (typeof window !== 'undefined') {
+              window.localStorage.setItem('insiderview_risk_mgr_state_v1', JSON.stringify(lockedState));
+            }
+          } catch {
+            // Ignore
+          }
+        }
+        return {
+          ok: false,
+          routedTo: 'BLOCKED',
+          reason: check.reason || 'Risk Manager trading lock is active.',
+        };
+      }
+    }
 
     if (acct === 'NONE') {
       state.openBrokerConnectPanel();
@@ -3900,6 +4905,9 @@ export const useAppStore = create<AppState>((set) => {
         price: order.price,
         stopLoss: order.stopLoss,
         takeProfit: order.takeProfit,
+        symbol: order.symbol,
+        instrumentId: order.instrumentId,
+        currency: order.currency,
       });
       return { ok: true, routedTo: 'PAPER' };
     }
@@ -3940,7 +4948,7 @@ export const useAppStore = create<AppState>((set) => {
           ? 'INR'
           : state.paperAccount.currency || 'USD');
 
-    state.recordLiveOrder({
+    const liveOrderId = state.recordLiveOrder({
       broker: acct,
       symbol: resolvedSymbol,
       instrumentId: resolvedInstrumentId,
@@ -3950,7 +4958,8 @@ export const useAppStore = create<AppState>((set) => {
       price: execPrice,
       stopLoss: order.stopLoss ?? null,
       takeProfit: order.takeProfit ?? null,
-      status: order.type === 'MARKET' ? 'FILLED' : 'OPEN',
+      status: 'OPEN',
+      executionState: 'SUBMITTING',
       currency: resolvedCurrency,
     });
 
@@ -3968,9 +4977,30 @@ export const useAppStore = create<AppState>((set) => {
           stopLoss: order.stopLoss ?? null,
           takeProfit: order.takeProfit ?? null,
         })
-        .catch(() => {
-          // Broker dispatch failures never crash the UI; local Live Desk keeps order record
+        .then((result) => {
+          state.updateLiveOrderExecution(liveOrderId, {
+            executionState: !result.ok
+              ? 'REJECTED'
+              : result.executionMode === 'LOCAL_DESK'
+                ? 'LOCAL_DESK'
+                : 'ACCEPTED',
+            brokerOrderId: result.brokerOrderId,
+            note: result.message,
+            status: result.ok ? 'OPEN' : 'CANCELLED',
+          });
+        })
+        .catch((err) => {
+          state.updateLiveOrderExecution(liveOrderId, {
+            executionState: 'REJECTED',
+            note: err instanceof Error ? err.message : String(err),
+            status: 'CANCELLED',
+          });
         });
+    } else {
+      state.updateLiveOrderExecution(liveOrderId, {
+        executionState: 'LOCAL_DESK',
+        note: 'Trading broker IPC is unavailable; order was recorded locally only.',
+      });
     }
 
     return { ok: true, routedTo: acct };
@@ -4037,11 +5067,60 @@ export const useAppStore = create<AppState>((set) => {
     return id;
   },
 
+  updateLiveOrderExecution: (id, patch) =>
+    set((prev) => {
+      const next = prev.liveOrders.map((order) => order.id === id ? { ...order, ...patch } : order);
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_live_orders_v1', JSON.stringify(next));
+        }
+      } catch {
+        // Keep the current session state if persistence is unavailable.
+      }
+      return { liveOrders: next };
+    }),
+
   cancelLiveOrder: (id) =>
     set((prev) => {
       const target = prev.liveOrders.find((o) => o.id === id && o.status === 'OPEN');
-      if (target && typeof window !== 'undefined' && window.insiderview?.tradingBroker?.cancelOrder) {
-        void window.insiderview.tradingBroker.cancelOrder(target.broker, target.id).catch(() => {});
+      if (target?.executionState === 'ACCEPTED') {
+        if (
+          target.brokerOrderId &&
+          typeof window !== 'undefined' &&
+          window.insiderview?.tradingBroker?.cancelOrder
+        ) {
+          void window.insiderview.tradingBroker.cancelOrder(target.broker, target.brokerOrderId).then((result) => {
+            useAppStore.getState().updateLiveOrderExecution(id, result.ok
+              ? { executionState: 'CANCELLED', status: 'CANCELLED', note: result.message }
+              : { executionState: 'ACCEPTED', note: result.message });
+          }).catch((err) => {
+            useAppStore.getState().updateLiveOrderExecution(id, {
+              executionState: 'ACCEPTED',
+              note: err instanceof Error ? err.message : String(err),
+            });
+          });
+          const pending = prev.liveOrders.map((o) => o.id === id ? { ...o, executionState: 'CANCEL_PENDING' as const } : o);
+          try {
+            if (typeof window !== 'undefined') {
+              window.localStorage.setItem('insiderview_live_orders_v1', JSON.stringify(pending));
+            }
+          } catch {
+            // Keep the current session state if persistence is unavailable.
+          }
+          return { liveOrders: pending };
+        }
+        const note = target.brokerOrderId
+          ? 'Broker cancellation is unavailable in this session.'
+          : 'Broker did not return an order ID; remote cancellation is unavailable.';
+        const unchanged = prev.liveOrders.map((o) => o.id === id ? { ...o, note } : o);
+        try {
+          if (typeof window !== 'undefined') {
+            window.localStorage.setItem('insiderview_live_orders_v1', JSON.stringify(unchanged));
+          }
+        } catch {
+          // Keep the current session state if persistence is unavailable.
+        }
+        return { liveOrders: unchanged };
       }
       const next = prev.liveOrders.map((o) =>
         o.id === id && o.status === 'OPEN' ? { ...o, status: 'CANCELLED' as const } : o,
@@ -4793,11 +5872,95 @@ export const useAppStore = create<AppState>((set) => {
       };
 
       persistPaperTrading(nextAccount, nextPositions, prev.paperOrders, nextHistory);
+      smartDomAtmRuntimeMap.delete(positionId);
+
+      // Update Prop-Firm Risk Manager daily realized PnL, trade count, and loss streak
+      const todayUtc = getUtcTradingDayKey(now);
+      const baseRisk =
+        prev.riskManagerState.tradingDayUtc === todayUtc
+          ? prev.riskManagerState
+          : createInitialRiskManagerState(now);
+      let nextRiskState: RiskManagerState = {
+        ...baseRisk,
+        dailyRealizedPnl: Number((baseRisk.dailyRealizedPnl + realizedInAcctCurr).toFixed(2)),
+        dailyTradeCount: baseRisk.dailyTradeCount + 1,
+        consecutiveLosses: realizedInAcctCurr < 0 ? baseRisk.consecutiveLosses + 1 : 0,
+      };
+      let finalPositions = nextPositions;
+      let finalOrders = prev.paperOrders;
+      let finalHistory = nextHistory;
+      let finalAccount = nextAccount;
+      if (prev.riskManagerConfig.enabled && !nextRiskState.locked) {
+        const currSym = acctCurr === 'INR' ? '₹' : '$';
+        const riskCheck = evaluateRiskManager(prev.riskManagerConfig, nextRiskState, totalUnrealized, currSym);
+        if (riskCheck.breached) {
+          nextRiskState = {
+            ...nextRiskState,
+            locked: true,
+            breachCode: riskCheck.code,
+            reason: riskCheck.reason,
+            lockedAtMs: now,
+          };
+          if (riskCheck.shouldAutoFlatten && finalPositions.length > 0) {
+            let flatBal = finalAccount.balance;
+            let flatPnlAcct = 0;
+            let streak = nextRiskState.consecutiveLosses;
+            const flatRecords: PaperTradeRecord[] = [];
+            for (const fp of finalPositions) {
+              const fpCurr = fp.currency ?? acctCurr;
+              const pnlAcct = convertAmountToAccountCurrency(fp.unrealizedPnl, fpCurr, acctCurr, prev.tickerSnapshots);
+              flatBal += pnlAcct;
+              flatPnlAcct += pnlAcct;
+              streak = pnlAcct < 0 ? streak + 1 : 0;
+              flatRecords.push({
+                id: `trd-risk-${now}-${Math.random().toString(36).slice(2, 7)}`,
+                instrumentId: fp.instrumentId,
+                symbol: fp.symbol,
+                side: fp.side,
+                qty: fp.qty,
+                entryPrice: fp.entryPrice,
+                exitPrice: fp.currentPrice,
+                entryTimeMs: fp.entryTimeMs,
+                exitTimeMs: now,
+                realizedPnl: fp.unrealizedPnl,
+                realizedPnlPercent: fp.unrealizedPnlPercent,
+                reason: 'STOP_LOSS',
+                multiplier: fp.multiplier ?? 1,
+                isReplay: fp.isReplay ?? prev.isReplayActive,
+                currency: fpCurr,
+                exchange: fp.exchange,
+                feesPaid: fp.feesPaid ?? 0,
+              });
+              smartDomAtmRuntimeMap.delete(fp.id);
+            }
+            finalPositions = [];
+            finalOrders = finalOrders.map((o) => (o.status === 'OPEN' ? { ...o, status: 'CANCELLED' as const } : o));
+            finalHistory = [...flatRecords, ...finalHistory];
+            finalAccount = { ...finalAccount, balance: flatBal, equity: flatBal };
+            nextRiskState = {
+              ...nextRiskState,
+              dailyRealizedPnl: Number((nextRiskState.dailyRealizedPnl + flatPnlAcct).toFixed(2)),
+              dailyTradeCount: nextRiskState.dailyTradeCount + flatRecords.length,
+              consecutiveLosses: streak,
+            };
+            persistPaperTrading(finalAccount, finalPositions, finalOrders, finalHistory);
+          }
+        }
+      }
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem('insiderview_risk_mgr_state_v1', JSON.stringify(nextRiskState));
+        }
+      } catch {
+        // Ignore
+      }
 
       return {
-        paperPositions: nextPositions,
-        paperTradeHistory: nextHistory,
-        paperAccount: nextAccount,
+        paperPositions: finalPositions,
+        paperOrders: finalOrders,
+        paperTradeHistory: finalHistory,
+        paperAccount: finalAccount,
+        riskManagerState: nextRiskState,
       };
     }),
 
@@ -4852,6 +6015,7 @@ export const useAppStore = create<AppState>((set) => {
 
   resetPaperAccount: (initialBalance = 100000) =>
     set(() => {
+      smartDomAtmRuntimeMap.clear();
       const nextAccount: PaperAccount = {
         initialBalance,
         balance: initialBalance,
@@ -5254,6 +6418,7 @@ export const useAppStore = create<AppState>((set) => {
 
         if (closedReason) {
           positionsChanged = true;
+          smartDomAtmRuntimeMap.delete(pos.id);
           const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
           const exitFee = calculateOrderFees(spec, exitSide, exitPrice, pos.qty, pos.symbol);
           const totalFees = (pos.feesPaid ?? 0) + exitFee;
@@ -5293,22 +6458,107 @@ export const useAppStore = create<AppState>((set) => {
             optionDetails: pos.optionDetails,
           });
         } else {
+          // Run ATAS Smart DOM ATM Strategy (Auto-Breakeven, Trailing Stop, Partial Take-Profit)
+          let effectivePos = pos;
+          if (prev.smartDomAtmConfig.enabled && !pos.optionDetails) {
+            const instForAtm = prev.instruments.find(
+              (ins) => ins.id === pos.instrumentId || ins.symbol === pos.symbol,
+            );
+            const atmPipSize =
+              instForAtm?.pipSize && instForAtm.pipSize > 0
+                ? instForAtm.pipSize
+                : pos.symbol.toUpperCase().includes('BTC')
+                  ? 0.5
+                  : pos.entryPrice >= 100
+                    ? 0.05
+                    : 0.0001;
+            const atmEval = evaluateAtmPositionUpdate(
+              {
+                side: pos.side,
+                entryPrice: pos.entryPrice,
+                qty: pos.qty,
+                stopLoss: pos.stopLoss ?? null,
+              },
+              closePrice,
+              atmPipSize,
+              prev.smartDomAtmConfig,
+              smartDomAtmRuntimeMap.get(pos.id) ?? null,
+            );
+            smartDomAtmRuntimeMap.set(pos.id, atmEval.nextRuntime);
+
+            if (atmEval.slChanged && atmEval.nextStopLoss !== null) {
+              effectivePos = { ...effectivePos, stopLoss: atmEval.nextStopLoss };
+              positionsChanged = true;
+            }
+            if (atmEval.partialCloseQty > 0 && atmEval.partialCloseQty < effectivePos.qty) {
+              const exitSide = effectivePos.side === 'BUY' ? 'SELL' : 'BUY';
+              const partialFee = calculateOrderFees(spec, exitSide, closePrice, atmEval.partialCloseQty, effectivePos.symbol);
+              const partialMetrics = computePositionPnLMetrics(
+                spec,
+                effectivePos.symbol,
+                effectivePos.side,
+                atmEval.partialCloseQty,
+                mult,
+                effectivePos.entryPrice,
+                closePrice,
+                partialFee,
+                prev.tickerSnapshots,
+              );
+              const posCurr = effectivePos.currency ?? spec.currency;
+              accountBalance += convertAmountToAccountCurrency(partialMetrics.netPnl, posCurr, acctCurr, prev.tickerSnapshots);
+              addedFeesInAcctCurr += convertAmountToAccountCurrency(partialFee, posCurr, acctCurr, prev.tickerSnapshots);
+              newHistory.push({
+                id: `trd-ptp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                instrumentId: effectivePos.instrumentId,
+                symbol: effectivePos.symbol,
+                side: effectivePos.side,
+                qty: atmEval.partialCloseQty,
+                entryPrice: effectivePos.entryPrice,
+                exitPrice: closePrice,
+                entryTimeMs: effectivePos.entryTimeMs,
+                exitTimeMs: now,
+                realizedPnl: partialMetrics.netPnl,
+                realizedPnlPercent: partialMetrics.pnlPercent,
+                reason: 'TAKE_PROFIT',
+                multiplier: mult,
+                isReplay: effectivePos.isReplay ?? prev.isReplayActive,
+                currency: posCurr,
+                exchange: effectivePos.exchange ?? spec.exchangeType,
+                feesPaid: partialFee,
+              });
+              const prevQty = effectivePos.qty;
+              const remainingQty = Number((prevQty - atmEval.partialCloseQty).toFixed(6));
+              const proratedFees =
+                prevQty > 0 ? Number(((effectivePos.feesPaid ?? 0) * (remainingQty / prevQty)).toFixed(4)) : 0;
+              effectivePos = {
+                ...effectivePos,
+                qty: remainingQty,
+                feesPaid: proratedFees,
+              };
+              positionsChanged = true;
+            }
+          }
+
           const openMetrics = computePositionPnLMetrics(
             spec,
-            pos.symbol,
-            pos.side,
-            pos.qty,
+            effectivePos.symbol,
+            effectivePos.side,
+            effectivePos.qty,
             mult,
-            pos.entryPrice,
+            effectivePos.entryPrice,
             closePrice,
-            pos.feesPaid ?? 0,
+            effectivePos.feesPaid ?? 0,
             prev.tickerSnapshots,
           );
-          if (pos.currentPrice !== closePrice || pos.unrealizedPnl !== openMetrics.netPnl || pos.multiplier !== mult) {
+          if (
+            effectivePos.currentPrice !== closePrice ||
+            effectivePos.unrealizedPnl !== openMetrics.netPnl ||
+            effectivePos.multiplier !== mult
+          ) {
             positionsChanged = true;
           }
           remainingPositions.push({
-            ...pos,
+            ...effectivePos,
             currentPrice: closePrice,
             unrealizedPnl: openMetrics.netPnl,
             unrealizedPnlPercent: openMetrics.pnlPercent,
@@ -5481,11 +6731,119 @@ export const useAppStore = create<AppState>((set) => {
         return { liveOrders: nextLiveOrders };
       }
 
-      const totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
+      let totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
         remainingPositions,
         acctCurr,
         prev.tickerSnapshots,
       );
+
+      // Update Prop-Firm Risk Manager on closed trades + live unrealized drawdown (with optional Auto-Flatten)
+      let nextRiskState = prev.riskManagerState;
+      let riskStateChanged = false;
+      const todayUtc = getUtcTradingDayKey(now);
+      if (nextRiskState.tradingDayUtc !== todayUtc) {
+        nextRiskState = createInitialRiskManagerState(now);
+        riskStateChanged = true;
+      }
+      if (newHistory.length > 0) {
+        let realizedDelta = 0;
+        let fullCloseCount = 0;
+        let streak = nextRiskState.consecutiveLosses;
+        for (const rec of newHistory) {
+          const pnlAcct = convertAmountToAccountCurrency(
+            rec.realizedPnl,
+            rec.currency ?? acctCurr,
+            acctCurr,
+            prev.tickerSnapshots,
+          );
+          realizedDelta += pnlAcct;
+          const isPartialTp = rec.id.startsWith('trd-ptp-');
+          if (!isPartialTp) {
+            fullCloseCount += 1;
+            streak = pnlAcct < 0 ? streak + 1 : 0;
+          }
+        }
+        nextRiskState = {
+          ...nextRiskState,
+          dailyRealizedPnl: Number((nextRiskState.dailyRealizedPnl + realizedDelta).toFixed(2)),
+          dailyTradeCount: nextRiskState.dailyTradeCount + fullCloseCount,
+          consecutiveLosses: streak,
+        };
+        riskStateChanged = true;
+      }
+      if (prev.riskManagerConfig.enabled && !nextRiskState.locked) {
+        const currSym = acctCurr === 'INR' ? '₹' : '$';
+        const rCheck = evaluateRiskManager(prev.riskManagerConfig, nextRiskState, totalUnrealized, currSym);
+        if (rCheck.breached) {
+          nextRiskState = {
+            ...nextRiskState,
+            locked: true,
+            breachCode: rCheck.code,
+            reason: rCheck.reason,
+            lockedAtMs: now,
+          };
+          riskStateChanged = true;
+          if (rCheck.shouldAutoFlatten && remainingPositions.length > 0) {
+            // Auto-flatten all open paper positions & cancel open orders on daily loss breach
+            let flattenedPnlAcct = 0;
+            let flattenedCount = 0;
+            let flattenedStreak = nextRiskState.consecutiveLosses;
+            for (const fp of remainingPositions) {
+              const posCurr = fp.currency ?? acctCurr;
+              const pnlAcct = convertAmountToAccountCurrency(fp.unrealizedPnl, posCurr, acctCurr, prev.tickerSnapshots);
+              accountBalance += pnlAcct;
+              flattenedPnlAcct += pnlAcct;
+              flattenedCount += 1;
+              flattenedStreak = pnlAcct < 0 ? flattenedStreak + 1 : 0;
+              newHistory.push({
+                id: `trd-risk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                instrumentId: fp.instrumentId,
+                symbol: fp.symbol,
+                side: fp.side,
+                qty: fp.qty,
+                entryPrice: fp.entryPrice,
+                exitPrice: fp.currentPrice,
+                entryTimeMs: fp.entryTimeMs,
+                exitTimeMs: now,
+                realizedPnl: fp.unrealizedPnl,
+                realizedPnlPercent: fp.unrealizedPnlPercent,
+                reason: 'STOP_LOSS',
+                multiplier: fp.multiplier ?? 1,
+                isReplay: fp.isReplay ?? prev.isReplayActive,
+                currency: posCurr,
+                exchange: fp.exchange,
+                feesPaid: fp.feesPaid ?? 0,
+              });
+              smartDomAtmRuntimeMap.delete(fp.id);
+            }
+            remainingPositions.length = 0;
+            for (let oi = 0; oi < updatedOrders.length; oi += 1) {
+              if (updatedOrders[oi].status === 'OPEN') {
+                updatedOrders[oi] = { ...updatedOrders[oi], status: 'CANCELLED' };
+                ordersChanged = true;
+              }
+            }
+            positionsChanged = true;
+            totalUnrealized = 0;
+            nextRiskState = {
+              ...nextRiskState,
+              dailyRealizedPnl: Number((nextRiskState.dailyRealizedPnl + flattenedPnlAcct).toFixed(2)),
+              dailyTradeCount: nextRiskState.dailyTradeCount + flattenedCount,
+              consecutiveLosses: flattenedStreak,
+            };
+          }
+        }
+      }
+      if (riskStateChanged) {
+        try {
+          if (typeof window !== 'undefined') {
+            window.localStorage.setItem('insiderview_risk_mgr_state_v1', JSON.stringify(nextRiskState));
+          }
+        } catch {
+          // Ignore
+        }
+      }
+
       const nextHistory =
         newHistory.length > 0 ? [...newHistory, ...prev.paperTradeHistory] : prev.paperTradeHistory;
       const nextAccount: PaperAccount = {
@@ -5506,6 +6864,7 @@ export const useAppStore = create<AppState>((set) => {
         paperOrders: updatedOrders,
         paperTradeHistory: nextHistory,
         paperAccount: nextAccount,
+        ...(riskStateChanged ? { riskManagerState: nextRiskState } : {}),
         ...(liveOrdersChanged ? { liveOrders: nextLiveOrders } : {}),
       };
     }),
@@ -6196,7 +7555,7 @@ export const useAppStore = create<AppState>((set) => {
   setUpdateModalOpen: (isUpdateModalOpen) => set({ isUpdateModalOpen }),
   setUpdaterState: (updaterState) => set({ updaterState }),
   dismissUpdateBanner: (version) => set({ dismissedUpdateVersion: version }),
-  setUserManualModalOpen: (isUserManualModalOpen) => set({ isUserManualModalOpen }),
+  setAboutModalOpen: (isAboutModalOpen) => set({ isAboutModalOpen }),
   setPythonStudioOpen: (isPythonStudioOpen, mode) =>
     set((prev) => ({
       isPythonStudioOpen,
@@ -6281,11 +7640,16 @@ export const useAppStore = create<AppState>((set) => {
           : {}),
       };
     });
-    // Immediately evaluate price alerts for this candle
+    // Immediately evaluate price, trendline & indicator alerts for this candle
     const targetKey = matchedActiveKey || candle.instrumentId || candle.symbol;
     if (targetKey && candle.close > 0) {
-      useAppStore.getState().evaluatePriceAlerts(targetKey, candle.close);
-      useAppStore.getState().evaluatePaperOrdersAndPositions(candle, candle.openTimeMs, targetKey);
+      const storeState = useAppStore.getState();
+      const candleSec = Number.isFinite(candle.openTimeMs) ? Math.floor(candle.openTimeMs / 1000) : undefined;
+      storeState.evaluatePriceAlerts(targetKey, candle.close, candleSec);
+      if (storeState.candles.length >= 3) {
+        storeState.evaluateIndicatorAlerts(targetKey, storeState.candles);
+      }
+      storeState.evaluatePaperOrdersAndPositions(candle, candle.openTimeMs, targetKey);
     }
   },
   setTickerSnapshot: (key, snapshot) => {
@@ -6491,6 +7855,23 @@ export const useAppStore = create<AppState>((set) => {
         }
       }
 
+      if (layout !== '1x' && (prev.multiChartSync.symbol || prev.multiChartSync.timeframe)) {
+        const slotCount = layout === '4x' ? 4 : 2;
+        nextTabs = nextTabs.map((t, idx) => {
+          if (idx >= slotCount || t.tabType === 'option-chain' || t.tabType === 'scanner') return t;
+          const nextSym = prev.multiChartSync.symbol ? prev.selectedSymbol : t.symbol;
+          const nextInst = prev.multiChartSync.symbol ? prev.selectedInstrumentId : t.instrumentId;
+          const nextTf = prev.multiChartSync.timeframe ? prev.activeTimeframe : t.timeframe;
+          return {
+            ...t,
+            instrumentId: nextInst,
+            symbol: nextSym,
+            timeframe: nextTf,
+            title: `${nextSym} · ${nextTf}`,
+          };
+        });
+      }
+
       const nextLayout: WorkspaceLayoutSettings = {
         ...prev.workspaceLayout,
         multiChartLayout: layout,
@@ -6601,7 +7982,7 @@ export const useAppStore = create<AppState>((set) => {
         editingDrawingId: null,
         indicators: profile.indicators,
         chartSettings,
-        footprintSettings: profile.footprintSettings ?? { ...DEFAULT_FOOTPRINT_SETTINGS },
+        footprintSettings: sanitizeFootprintSettings(profile.footprintSettings, DEFAULT_FOOTPRINT_SETTINGS),
         isMarketProfileActive: Boolean(profile.isMarketProfileActive),
         marketProfileSettings: profile.marketProfileSettings ?? { ...DEFAULT_MARKET_PROFILE_SETTINGS },
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
@@ -6628,8 +8009,8 @@ export const useAppStore = create<AppState>((set) => {
         bottomTradingMode: profile.bottomTradingMode ?? 'paper',
         paperBottomPanelHeight: profile.paperBottomPanelHeight ?? 250,
         paperDefaultQty: profile.paperDefaultQty ?? 0.1,
-        isOrderBookEnabled: profile.isOrderBookEnabled !== false,
-        isTimeSalesEnabled: profile.isTimeSalesEnabled !== false,
+        isOrderBookEnabled: false,
+        isTimeSalesEnabled: false,
         optionChainUnderlying: profile.optionChainUnderlying || 'BTC',
         optionChainExpiry: profile.optionChainExpiry || '',
         optionChainProvider: profile.optionChainProvider || 'DERIBIT',
@@ -6734,7 +8115,7 @@ export const useAppStore = create<AppState>((set) => {
         editingDrawingId: null,
         indicators: profile.indicators,
         chartSettings,
-        footprintSettings: profile.footprintSettings ?? { ...DEFAULT_FOOTPRINT_SETTINGS },
+        footprintSettings: sanitizeFootprintSettings(profile.footprintSettings, DEFAULT_FOOTPRINT_SETTINGS),
         isMarketProfileActive: Boolean(profile.isMarketProfileActive),
         marketProfileSettings: profile.marketProfileSettings ?? { ...DEFAULT_MARKET_PROFILE_SETTINGS },
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
@@ -6761,8 +8142,8 @@ export const useAppStore = create<AppState>((set) => {
         bottomTradingMode: profile.bottomTradingMode ?? 'paper',
         paperBottomPanelHeight: profile.paperBottomPanelHeight ?? 250,
         paperDefaultQty: profile.paperDefaultQty ?? 0.1,
-        isOrderBookEnabled: profile.isOrderBookEnabled !== false,
-        isTimeSalesEnabled: profile.isTimeSalesEnabled !== false,
+        isOrderBookEnabled: false,
+        isTimeSalesEnabled: false,
         optionChainUnderlying: profile.optionChainUnderlying || 'BTC',
         optionChainExpiry: profile.optionChainExpiry || '',
         optionChainProvider: profile.optionChainProvider || 'DERIBIT',
@@ -6785,6 +8166,7 @@ export const useAppStore = create<AppState>((set) => {
   setLegacyImportAvailable: (legacyImportAvailable) => set({ legacyImportAvailable }),
 
   clearAuthSessionAndResetWorkspace: () => {
+    sharedCloudSyncClient.logout();
     clearUserScopedBoolPref(PAPER_BUYSELL_WIDGET_STORAGE_KEY);
     clearUserScopedBoolPref(PAPER_HISTORICAL_LEVELS_STORAGE_KEY);
     clearUserScopedBoolPref(TRADING_SHOW_BUYSELL_STORAGE_KEY);
@@ -6866,7 +8248,7 @@ export const useAppStore = create<AppState>((set) => {
       isExnessSettingsModalOpen: false,
       isFyersSettingsModalOpen: false,
       isUpdateModalOpen: false,
-      isUserManualModalOpen: false,
+      isAboutModalOpen: false,
       isPythonStudioOpen: false,
       isAiAssistantOpen: false,
       pythonStudioDraft: null,
@@ -6893,7 +8275,15 @@ export const useAppStore = create<AppState>((set) => {
     } catch {}
     set({ uiStyle });
   },
-  setRightDockTab: (rightDockTab) => set({ rightDockTab }),
+  setRightDockTab: (rightDockTab) =>
+    set({
+      rightDockTab:
+        rightDockTab === 'orderbook' ||
+        rightDockTab === 'timesales' ||
+        String(rightDockTab) === 'custom_orderbook'
+          ? 'watchlist'
+          : rightDockTab,
+    }),
   setSelectedExchange: (selectedExchange) =>
     set((prev) => {
       const allowed = getCategoryTabsForExchange(selectedExchange).map((t) => t.id);
@@ -6914,7 +8304,7 @@ export const useAppStore = create<AppState>((set) => {
       if (!clean) return prev;
       const id = `wl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       return {
-        watchlists: [...prev.watchlists, { id, name: clean, symbols: [...initialSymbols] }],
+        watchlists: [...prev.watchlists, { id, name: clean, symbols: [...initialSymbols], updatedAtMs: Date.now() }],
         activeWatchlistId: id,
       };
     }),
@@ -6924,7 +8314,7 @@ export const useAppStore = create<AppState>((set) => {
       if (!clean) return prev;
       return {
         watchlists: prev.watchlists.map((wl) =>
-          wl.id === watchlistId ? { ...wl, name: clean } : wl,
+          wl.id === watchlistId ? { ...wl, name: clean, updatedAtMs: Date.now() } : wl,
         ),
       };
     }),
@@ -6950,6 +8340,7 @@ export const useAppStore = create<AppState>((set) => {
         return {
           ...wl,
           symbols: [...wl.symbols, instrumentId],
+          updatedAtMs: Date.now(),
         };
       }),
     }));
@@ -6961,6 +8352,7 @@ export const useAppStore = create<AppState>((set) => {
         return {
           ...wl,
           symbols: wl.symbols.filter((s) => s !== instrumentId),
+          updatedAtMs: Date.now(),
         };
       }),
     })),
@@ -6974,6 +8366,7 @@ export const useAppStore = create<AppState>((set) => {
           symbols: exists
             ? wl.symbols.filter((s) => s !== instrumentId)
             : [...wl.symbols, instrumentId],
+          updatedAtMs: Date.now(),
         };
       }),
     }));
@@ -7348,6 +8741,18 @@ export const useAppStore = create<AppState>((set) => {
             }
           : {};
 
+      if (
+        prev.selectedInstrumentId !== targetTab.instrumentId &&
+        prev.windowLinkGroup !== 'NONE'
+      ) {
+        multiWindowLinkBus.publishSymbolChange({
+          linkGroup: prev.windowLinkGroup,
+          instrumentId: targetTab.instrumentId,
+          symbol: targetTab.symbol,
+          timeframe: targetTab.timeframe,
+        });
+      }
+
       return {
         instruments: updatedInstruments,
         activeTabId: tabId,
@@ -7420,6 +8825,8 @@ export const useAppStore = create<AppState>((set) => {
           instrumentId,
           price,
           drawingId: target?.drawingId,
+          sourceKind: target?.sourceKind,
+          trendlineAnchor: target?.trendlineAnchor,
         },
       };
     });
@@ -7492,15 +8899,24 @@ export const useAppStore = create<AppState>((set) => {
     set({ activeTriggeredAlertToast: null });
   },
 
-  evaluatePriceAlerts: (instrumentId, currentPrice) => {
+  evaluatePriceAlerts: (instrumentId, currentPrice, currentTimeSec) => {
     if (!Number.isFinite(currentPrice) || currentPrice <= 0) return;
     const normInst = instrumentId.trim().toUpperCase();
+    const evalSec =
+      typeof currentTimeSec === 'number' && Number.isFinite(currentTimeSec)
+        ? currentTimeSec
+        : Math.floor(Date.now() / 1000);
+    const triggeredDispatches: Array<{ alert: PriceAlertItem; detail?: string }> = [];
 
     set((prev) => {
       let changed = false;
       let toastToTrigger: PriceAlertItem | null = null;
 
       const nextAlerts = prev.alerts.map((alert) => {
+        // Indicator alerts are evaluated on candle arrays by evaluateIndicatorAlerts
+        if (alert.sourceKind && alert.sourceKind.startsWith('indicator_')) {
+          return alert;
+        }
         const alertInstUpper = alert.instrumentId.toUpperCase();
         const alertSymUpper = alert.symbol.toUpperCase();
         const isIncomingOption = normInst.startsWith('OPTION:');
@@ -7516,34 +8932,19 @@ export const useAppStore = create<AppState>((set) => {
         }
 
         const prevPrice = alert.lastEvaluatedPrice ?? currentPrice;
-        const target = alert.targetPrice;
-        let isTriggered = false;
+        const target =
+          alert.sourceKind === 'drawing_trendline' && alert.trendlineAnchor
+            ? interpolateTrendlinePriceAtTime(alert.trendlineAnchor, evalSec) ?? alert.targetPrice
+            : alert.targetPrice;
 
-        switch (alert.condition) {
-          case 'crossing':
-            isTriggered =
-              (prevPrice < target && currentPrice >= target) ||
-              (prevPrice > target && currentPrice <= target);
-            break;
-          case 'crossing_up':
-            isTriggered = prevPrice < target && currentPrice >= target;
-            break;
-          case 'crossing_down':
-            isTriggered = prevPrice > target && currentPrice <= target;
-            break;
-          case 'greater_than':
-            isTriggered = currentPrice >= target;
-            break;
-          case 'less_than':
-            isTriggered = currentPrice <= target;
-            break;
-        }
+        const isTriggered = checkConditionTriggered(alert.condition, prevPrice, currentPrice, target);
 
         if (isTriggered) {
           changed = true;
           const nextStatus = alert.triggerMode === 'once' ? 'TRIGGERED' : 'ACTIVE';
           const triggeredAlert: PriceAlertItem = {
             ...alert,
+            targetPrice: target,
             status: nextStatus,
             triggeredAtMs: Date.now(),
             lastEvaluatedPrice: currentPrice,
@@ -7551,6 +8952,13 @@ export const useAppStore = create<AppState>((set) => {
           if (!toastToTrigger) {
             toastToTrigger = triggeredAlert;
           }
+          triggeredDispatches.push({
+            alert: triggeredAlert,
+            detail:
+              alert.sourceKind === 'drawing_trendline'
+                ? `Trendline @ ${target.toFixed(2)}`
+                : undefined,
+          });
           // Play continuous audio cue in background (up to 1 minute or until dismissed/removed)
           if (alert.playSound) {
             try {
@@ -7580,6 +8988,113 @@ export const useAppStore = create<AppState>((set) => {
         activeTriggeredAlertToast: toastToTrigger ?? prev.activeTriggeredAlertToast,
       };
     });
+
+    if (triggeredDispatches.length > 0) {
+      const tgConfig = useAppStore.getState().telegramAlertConfig;
+      for (const item of triggeredDispatches) {
+        void dispatchAlertNotifications(item.alert, currentPrice, tgConfig, item.detail);
+      }
+    }
+  },
+
+  evaluateIndicatorAlerts: (instrumentId, candles) => {
+    if (!Array.isArray(candles) || candles.length < 3) return;
+    const state = useAppStore.getState();
+    // O(1) fast bailout when no active indicator alerts exist
+    const hasActiveIndicatorAlert = state.alerts.some(
+      (a) => a.status === 'ACTIVE' && Boolean(a.sourceKind?.startsWith('indicator_')),
+    );
+    if (!hasActiveIndicatorAlert) return;
+
+    const normInst = instrumentId.trim().toUpperCase();
+    const lastCandle = candles[candles.length - 1];
+    const barMs = lastCandle.openTimeMs;
+    const currentPrice = lastCandle.close;
+    const triggeredDispatches: Array<{ alert: PriceAlertItem; detail?: string }> = [];
+
+    set((prev) => {
+      let changed = false;
+      let toastToTrigger: PriceAlertItem | null = null;
+
+      const nextAlerts = prev.alerts.map((alert) => {
+        if (alert.status !== 'ACTIVE' || !alert.sourceKind?.startsWith('indicator_')) {
+          return alert;
+        }
+        const alertInstUpper = alert.instrumentId.toUpperCase();
+        const alertSymUpper = alert.symbol.toUpperCase();
+        const matchesSymbol =
+          alertInstUpper === normInst ||
+          alertSymUpper === normInst ||
+          normInst.endsWith(`:${alertSymUpper}`) ||
+          normInst.includes(alertSymUpper);
+        if (!matchesSymbol) return alert;
+
+        // Bar-level dedup prevents intra-bar alert spam on `every_time` mode
+        if (alert.lastEvaluatedBarMs === barMs && alert.triggeredAtMs && alert.triggeredAtMs >= barMs) {
+          return alert;
+        }
+
+        const evaluation = evaluateIndicatorAlertCondition(alert, candles);
+        if (evaluation.currentValue === null) return alert;
+
+        if (evaluation.triggered) {
+          changed = true;
+          const nextStatus = alert.triggerMode === 'once' ? 'TRIGGERED' : 'ACTIVE';
+          const triggeredAlert: PriceAlertItem = {
+            ...alert,
+            status: nextStatus,
+            triggeredAtMs: Date.now(),
+            lastEvaluatedPrice: currentPrice,
+            lastEvaluatedBarMs: barMs,
+            lastEvaluatedIndicatorValue: evaluation.currentValue,
+            message: alert.message || `${alert.displayName}: ${evaluation.detail}`,
+          };
+          if (!toastToTrigger) {
+            toastToTrigger = triggeredAlert;
+          }
+          triggeredDispatches.push({ alert: triggeredAlert, detail: evaluation.detail });
+          if (alert.playSound) {
+            try {
+              alertAudioManager.startContinuousAlarm(alert.soundType || 'bell', 60000);
+            } catch {}
+          }
+          return triggeredAlert;
+        }
+
+        if (
+          alert.lastEvaluatedIndicatorValue !== evaluation.currentValue ||
+          alert.lastEvaluatedBarMs !== barMs
+        ) {
+          changed = true;
+          return {
+            ...alert,
+            lastEvaluatedPrice: currentPrice,
+            lastEvaluatedBarMs: barMs,
+            lastEvaluatedIndicatorValue: evaluation.currentValue,
+          };
+        }
+        return alert;
+      });
+
+      if (!changed) return prev;
+      if (toastToTrigger) {
+        persistPriceAlerts(nextAlerts);
+      } else {
+        schedulePersistPriceAlerts(nextAlerts);
+      }
+
+      return {
+        alerts: nextAlerts,
+        activeTriggeredAlertToast: toastToTrigger ?? prev.activeTriggeredAlertToast,
+      };
+    });
+
+    if (triggeredDispatches.length > 0) {
+      const tgConfig = useAppStore.getState().telegramAlertConfig;
+      for (const item of triggeredDispatches) {
+        void dispatchAlertNotifications(item.alert, currentPrice, tgConfig, item.detail);
+      }
+    }
   },
 
   addUnifiedAlert: (alert) => {
@@ -7828,7 +9343,9 @@ export const useAppStore = create<AppState>((set) => {
   setEditingDrawingId: (editingDrawingId) => set({ editingDrawingId }),
   updateDrawing: (drawingId, points) =>
     set((prev) => ({
-      drawings: prev.drawings.map((d) => (d.id === drawingId ? { ...d, points } : d)),
+      drawings: prev.drawings.map((d) =>
+        d.id === drawingId ? { ...d, points, updatedAtMs: Date.now() } : d,
+      ),
     })),
   updateDrawingObject: (drawingId, partial) =>
     set((prev) => {
@@ -7846,6 +9363,7 @@ export const useAppStore = create<AppState>((set) => {
             ...sanitizeDrawingStyleSettings({ ...d, ...partial }, nextTool),
             tool: nextTool,
             ...(Array.isArray(partial.points) ? { points: partial.points } : {}),
+            updatedAtMs: Date.now(),
           };
         }),
       };
@@ -7944,7 +9462,7 @@ export const useAppStore = create<AppState>((set) => {
   toggleIndicator: (indicatorId) =>
     set((prev) => ({
       indicators: prev.indicators.map((ind) =>
-        ind.id === indicatorId ? { ...ind, enabled: !ind.enabled } : ind,
+        ind.id === indicatorId ? { ...ind, enabled: !ind.enabled, updatedAtMs: Date.now() } : ind,
       ),
     })),
   setSelectedIndicatorId: (selectedIndicatorId) => set({ selectedIndicatorId }),
@@ -8015,7 +9533,66 @@ export const useAppStore = create<AppState>((set) => {
       selectedIndicatorId:
         prev.selectedIndicatorId === indicatorId ? null : prev.selectedIndicatorId,
     })),
-  clearAllIndicators: () => set({ indicators: [], selectedIndicatorId: null }),
+  clearAllIndicators: () =>
+    set((prev) => {
+      const nextOrderflowMarkers: OrderflowMarkersSettings = {
+        ...prev.orderflowMarkersSettings,
+        clusterSearchEnabled: false,
+        dynamicLevelsEnabled: false,
+        absorptionMarkersEnabled: false,
+        icebergMarkersEnabled: false,
+        sweepMarkersEnabled: false,
+        divergenceMarkersEnabled: false,
+        speedBurstEnabled: false,
+      };
+      const nextKeyLevels: KeyLevelsSettings = {
+        ...prev.keyLevelsSettings,
+        enabled: false,
+      };
+      const nextSmc: SmcSettings = {
+        ...prev.smcSettings,
+        enabled: false,
+      };
+      const nextCompare: CompareOverlayConfig = {
+        ...prev.compareOverlayConfig,
+        enabled: false,
+      };
+      const nextMansfieldRs: MansfieldRsConfig = {
+        ...prev.mansfieldRsConfig,
+        enabled: false,
+      };
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(
+            'insiderview_orderflow_markers_v1',
+            JSON.stringify(nextOrderflowMarkers),
+          );
+          window.localStorage.setItem('insiderview_key_levels_v1', JSON.stringify(nextKeyLevels));
+          window.localStorage.setItem('insiderview_smc_v1', JSON.stringify(nextSmc));
+          window.localStorage.setItem('insiderview_compare_overlay_v1', JSON.stringify(nextCompare));
+          window.localStorage.setItem('insiderview_mansfield_rs_v1', JSON.stringify(nextMansfieldRs));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+      return {
+        indicators: [],
+        selectedIndicatorId: null,
+        selectedVolumeProfileId: null,
+        orderflowMarkersSettings: nextOrderflowMarkers,
+        keyLevelsSettings: nextKeyLevels,
+        smcSettings: nextSmc,
+        compareOverlayConfig: nextCompare,
+        mansfieldRsConfig: nextMansfieldRs,
+        depthHeatmapEnabled: false,
+        volumeProfileSettings: { ...prev.volumeProfileSettings, enabled: false },
+        svpSettings: { ...prev.svpSettings, enabled: false },
+        pvpSettings: { ...prev.pvpSettings, enabled: false },
+        vdpSettings: { ...prev.vdpSettings, enabled: false },
+        isMarketProfileActive: false,
+        chartSettings: { ...prev.chartSettings, showLargeOrderBubbles: false },
+      };
+    }),
   updateIndicatorParams: (indicatorId, params) =>
     set((prev) => ({
       indicators: prev.indicators.map((ind) => {
@@ -8050,7 +9627,7 @@ export const useAppStore = create<AppState>((set) => {
     set((prev) => ({
       indicators: prev.indicators.map((ind) => {
         if (ind.id !== indicatorId) return ind;
-        const merged = { ...ind, ...updates };
+        const merged = { ...ind, ...updates, updatedAtMs: Date.now() };
         if (updates.params && (!updates.name || updates.name === ind.name)) {
           const typeId = merged.typeId ?? inferIndicatorTypeId(merged.id, merged.typeId);
           const meta = getIndicatorMeta(typeId);

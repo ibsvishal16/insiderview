@@ -1,0 +1,1127 @@
+/**
+ * Insiderview Cloud Sync & OHLC Edge Worker (Cloudflare Workers + D1 SQLite).
+ *
+ * Endpoints:
+ *  - GET  /api/health
+ *  - POST /api/auth/register        (Email + Password -> PBKDF2-SHA256 + HS256 JWT)
+ *  - POST /api/auth/login           (Email + Password -> HS256 JWT)
+ *  - GET  /api/auth/me              (Verify JWT)
+ *  - GET  /api/sync/pull?sinceMs=0  (Fetch LWW synced drawings, indicators, alerts, watchlists, prefs)
+ *  - POST /api/sync/push            (Upsert LWW synced entities with conflict-free updatedAtMs guard)
+ *  - GET  /api/market/symbols       (Curated Crypto + Forex/Metals catalog for Web/Mobile)
+ *  - GET  /api/market/candles       (CORS-free Edge-cached OHLC proxy)
+ *  - GET  /api/market/quote         (CORS-free Live Quote / Swissquote BBO proxy)
+ */
+
+import {
+  generateUserId,
+  hashPassword,
+  isValidEmail,
+  normalizeEmail,
+  signJwt,
+  verifyJwt,
+  verifyPassword,
+} from './auth';
+import {
+  getAuthProvidersInfo,
+  handleEmailOtpRequest,
+  handleEmailOtpVerify,
+  handleGoogleOAuthCallback,
+  handleGoogleOAuthInit,
+  handleGoogleOAuthPoll,
+  handlePasswordResetWithOtp,
+  pruneExpiredAuthArtifacts,
+} from './authOAuthOtp';
+import {
+  CLOUD_MARKET_CATALOG,
+  fetchCloudBulkTickers,
+  fetchCloudCandles,
+  fetchCloudFullInstruments,
+  fetchCloudQuote,
+  type FetchLike,
+} from './marketProxy';
+import {
+  getEdgeCacheTtlSec,
+  getHotOhlcBufferStats,
+  getOrRefreshHotOhlcBuffer,
+  OHLC_HOT_RETENTION_HOURS,
+  pruneExpiredOhlcBuffer,
+} from './ohlcBuffer';
+import {
+  fetchEdgeDelivery,
+  fetchEdgeEvents,
+  fetchEdgeFiiDii,
+  fetchEdgeFoBan,
+  fetchEdgeFoBuildup,
+  fetchEdgeNseMovers,
+  fetchEdgeOptionChain,
+  fetchEdgeOptionWalls,
+  fetchEdgeOrderflow,
+  fetchEdgeSectorRotation,
+} from './optionsScannerProxy';
+import {
+  getTelemetryHealthSummary,
+  ingestTelemetryBatch,
+  pruneExpiredTelemetryEvents,
+  registerPushDeviceToken,
+  unregisterPushDeviceToken,
+} from './telemetryPush';
+import type {
+  SyncEntityRecord,
+  SyncEntityType,
+  SyncPushPayload,
+  WorkerEnv,
+} from './types';
+
+const VALID_ENTITY_TYPES = new Set<SyncEntityType>([
+  'drawing',
+  'indicator',
+  'alert',
+  'watchlist',
+  'preference',
+]);
+
+const DEFAULT_DEV_JWT_SECRET = 'insiderview-local-dev-jwt-secret-change-in-production';
+
+function buildCorsHeaders(env: WorkerEnv, request: Request): Record<string, string> {
+  const configured = (env.ALLOWED_ORIGINS || '*').trim();
+  const reqOrigin = request.headers.get('Origin') || '*';
+  const allowOrigin =
+    configured === '*'
+      ? '*'
+      : configured
+          .split(',')
+          .map((o) => o.trim())
+          .includes(reqOrigin)
+        ? reqOrigin
+        : configured.split(',')[0].trim();
+
+  return {
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Device-Id',
+    'Access-Control-Max-Age': '86400',
+  };
+}
+
+function jsonResponse(
+  body: unknown,
+  status: number,
+  corsHeaders: Record<string, string>,
+  extraHeaders: Record<string, string> = {},
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...corsHeaders,
+      ...extraHeaders,
+    },
+  });
+}
+
+async function readJsonBody<T>(request: Request): Promise<T | null> {
+  try {
+    return (await request.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+function getJwtSecret(env: WorkerEnv): string {
+  return (env.JWT_SECRET && env.JWT_SECRET.trim().length >= 16)
+    ? env.JWT_SECRET.trim()
+    : DEFAULT_DEV_JWT_SECRET;
+}
+
+function getJwtIssuer(env: WorkerEnv): string {
+  return (env.JWT_ISSUER || 'insiderview-cloud').trim();
+}
+
+async function authenticateRequest(request: Request, env: WorkerEnv) {
+  const authHeader = request.headers.get('Authorization') || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) return null;
+  return verifyJwt(match[1], getJwtSecret(env), getJwtIssuer(env));
+}
+
+export async function handleWorkerRequest(
+  request: Request,
+  env: WorkerEnv,
+  fetchFn: FetchLike = (input, init) => fetch(input, init),
+): Promise<Response> {
+  const cors = buildCorsHeaders(env, request);
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: cors });
+  }
+
+  const url = new URL(request.url);
+  const pathname = url.pathname.replace(/\/+$/, '') || '/';
+
+  // 1. Health Check
+  if (pathname === '/api/health' && request.method === 'GET') {
+    return jsonResponse(
+      {
+        ok: true,
+        service: 'insiderview-cloud-sync',
+        timestampMs: Date.now(),
+      },
+      200,
+      cors,
+    );
+  }
+
+  // 2. Auth: Register
+  if (pathname === '/api/auth/register' && request.method === 'POST') {
+    const body = await readJsonBody<{ email?: string; password?: string; displayName?: string }>(request);
+    const email = normalizeEmail(body?.email || '');
+    const password = String(body?.password || '');
+    const displayName = String(body?.displayName || email.split('@')[0] || 'Trader').trim().slice(0, 64);
+
+    if (!isValidEmail(email)) {
+      return jsonResponse({ ok: false, error: 'Please enter a valid email address.' }, 400, cors);
+    }
+    if (password.length < 8 || password.length > 128) {
+      return jsonResponse({ ok: false, error: 'Password must be between 8 and 128 characters.' }, 400, cors);
+    }
+
+    const existing = await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(email).first<{ id: string }>();
+    if (existing) {
+      return jsonResponse({ ok: false, error: 'An account with this email already exists. Please sign in.' }, 409, cors);
+    }
+
+    const userId = generateUserId();
+    const passwordHash = await hashPassword(password);
+    const nowMs = Date.now();
+    await env.DB.prepare(
+      'INSERT INTO users (id, email, password_hash, display_name, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+      .bind(userId, email, passwordHash, displayName, nowMs, nowMs)
+      .run();
+
+    const token = await signJwt(
+      { sub: userId, email, name: displayName, iss: getJwtIssuer(env) },
+      getJwtSecret(env),
+    );
+    return jsonResponse(
+      {
+        ok: true,
+        token,
+        user: { id: userId, email, displayName },
+      },
+      201,
+      cors,
+    );
+  }
+
+  // 3. Auth: Login
+  if (pathname === '/api/auth/login' && request.method === 'POST') {
+    const body = await readJsonBody<{ email?: string; password?: string }>(request);
+    const email = normalizeEmail(body?.email || '');
+    const password = String(body?.password || '');
+    if (!email || !password) {
+      return jsonResponse({ ok: false, error: 'Email and password are required.' }, 400, cors);
+    }
+
+    const user = await env.DB.prepare(
+      'SELECT id, email, password_hash, display_name FROM users WHERE email = ?',
+    )
+      .bind(email)
+      .first<{ id: string; email: string; password_hash: string; display_name: string }>();
+
+    if (!user || !(await verifyPassword(password, user.password_hash))) {
+      return jsonResponse({ ok: false, error: 'Invalid email or password.' }, 401, cors);
+    }
+
+    const token = await signJwt(
+      { sub: user.id, email: user.email, name: user.display_name, iss: getJwtIssuer(env) },
+      getJwtSecret(env),
+    );
+    return jsonResponse(
+      {
+        ok: true,
+        token,
+        user: { id: user.id, email: user.email, displayName: user.display_name },
+      },
+      200,
+      cors,
+    );
+  }
+
+  // 4. Auth: Current User
+  if (pathname === '/api/auth/me' && request.method === 'GET') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    return jsonResponse(
+      {
+        ok: true,
+        user: { id: claims.sub, email: claims.email, displayName: claims.name },
+      },
+      200,
+      cors,
+    );
+  }
+
+  // 4b. Auth Providers Discovery (Google OAuth + 6-Digit Email OTP status)
+  if (pathname === '/api/auth/providers' && request.method === 'GET') {
+    return jsonResponse(
+      { ok: true, ...getAuthProvidersInfo(env, url.origin) },
+      200,
+      cors,
+      { 'Cache-Control': 'public, max-age=60' },
+    );
+  }
+
+  // 4c. Auth: 6-Digit Email OTP Request & Verify
+  if (pathname === '/api/auth/otp/request' && request.method === 'POST') {
+    const body = await readJsonBody<{ email?: string; purpose?: string }>(request);
+    const out = await handleEmailOtpRequest(env, body, fetchFn);
+    return jsonResponse(out.payload, out.status, cors);
+  }
+
+  if (pathname === '/api/auth/otp/verify' && request.method === 'POST') {
+    const body = await readJsonBody<{ email?: string; code?: string; displayName?: string }>(request);
+    const out = await handleEmailOtpVerify(env, body, getJwtSecret(env), getJwtIssuer(env));
+    return jsonResponse(out.payload, out.status, cors);
+  }
+
+  if (pathname === '/api/auth/password/reset' && request.method === 'POST') {
+    const body = await readJsonBody<{ email?: string; code?: string; newPassword?: string }>(request);
+    const out = await handlePasswordResetWithOtp(env, body, getJwtSecret(env), getJwtIssuer(env));
+    return jsonResponse(out.payload, out.status, cors);
+  }
+
+  // 4d. Auth: Direct Google OAuth 2.0 + PKCE (Desktop system browser + Web PWA popup + Mobile APK)
+  if (pathname === '/api/auth/google/init' && request.method === 'POST') {
+    const body = await readJsonBody<{ clientType?: string; returnOrigin?: string }>(request);
+    const out = await handleGoogleOAuthInit(env, url.origin, body, Date.now(), getJwtSecret(env));
+    return jsonResponse(out.payload, out.status, cors);
+  }
+
+  if (pathname === '/api/auth/google/callback' && request.method === 'GET') {
+    return handleGoogleOAuthCallback(env, url, getJwtSecret(env), getJwtIssuer(env), fetchFn);
+  }
+
+  if (pathname === '/api/auth/google/poll' && request.method === 'GET') {
+    const state = url.searchParams.get('state') || '';
+    const out = await handleGoogleOAuthPoll(env, state, Date.now(), getJwtSecret(env));
+    return jsonResponse(out.payload, out.status, cors, { 'Cache-Control': 'no-store' });
+  }
+
+  // 5. Cloud Sync: Pull (Full or Delta by sinceMs)
+  if (pathname === '/api/sync/pull' && request.method === 'GET') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const sinceMs = Math.max(0, Number(url.searchParams.get('sinceMs') || '0') || 0);
+    const typeFilter = url.searchParams.get('entityType') as SyncEntityType | null;
+
+    const query =
+      typeFilter && VALID_ENTITY_TYPES.has(typeFilter)
+        ? env.DB.prepare(
+            'SELECT entity_type, entity_key, payload_json, deleted, updated_at_ms, device_id FROM sync_entities WHERE user_id = ? AND entity_type = ? AND updated_at_ms >= ? ORDER BY updated_at_ms ASC',
+          ).bind(claims.sub, typeFilter, sinceMs)
+        : env.DB.prepare(
+            'SELECT entity_type, entity_key, payload_json, deleted, updated_at_ms, device_id FROM sync_entities WHERE user_id = ? AND updated_at_ms >= ? ORDER BY updated_at_ms ASC',
+          ).bind(claims.sub, sinceMs);
+
+    const rows = await query.all<{
+      entity_type: SyncEntityType;
+      entity_key: string;
+      payload_json: string;
+      deleted: number;
+      updated_at_ms: number;
+      device_id: string;
+    }>();
+
+    const entities: SyncEntityRecord[] = (rows.results || []).map((r) => {
+      let payload: Record<string, unknown> = {};
+      try {
+        payload = JSON.parse(r.payload_json) as Record<string, unknown>;
+      } catch {
+        payload = {};
+      }
+      return {
+        entityType: r.entity_type,
+        entityKey: r.entity_key,
+        payload,
+        deleted: Boolean(r.deleted),
+        updatedAtMs: Number(r.updated_at_ms),
+        deviceId: r.device_id || undefined,
+      };
+    });
+
+    return jsonResponse(
+      {
+        ok: true,
+        serverTimeMs: Date.now(),
+        sinceMs,
+        entities,
+      },
+      200,
+      cors,
+    );
+  }
+
+  // 6. Cloud Sync: Push (Per-Entity Last-Write-Wins Upsert)
+  if (pathname === '/api/sync/push' && request.method === 'POST') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<SyncPushPayload>(request);
+    if (!body || !Array.isArray(body.entities)) {
+      return jsonResponse({ ok: false, error: 'Expected { entities: [...] } payload.' }, 400, cors);
+    }
+    if (body.entities.length > 500) {
+      return jsonResponse({ ok: false, error: 'Max 500 entities per push batch.' }, 413, cors);
+    }
+
+    const deviceId = String(body.deviceId || request.headers.get('X-Device-Id') || '').slice(0, 64);
+    const nowMs = Date.now();
+    const statements = [];
+
+    for (const item of body.entities) {
+      if (!item || !VALID_ENTITY_TYPES.has(item.entityType)) continue;
+      const entityKey = String(item.entityKey || '').trim().slice(0, 160);
+      if (!entityKey) continue;
+      const payloadJson = JSON.stringify(item.payload && typeof item.payload === 'object' ? item.payload : {});
+      if (payloadJson.length > 100_000) continue; // Bound individual entity size
+      const updatedAtMs =
+        typeof item.updatedAtMs === 'number' && Number.isFinite(item.updatedAtMs) && item.updatedAtMs > 0
+          ? Math.min(nowMs + 60_000, Math.floor(item.updatedAtMs))
+          : nowMs;
+      const deletedFlag = item.deleted ? 1 : 0;
+
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO sync_entities (user_id, entity_type, entity_key, payload_json, deleted, updated_at_ms, device_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(user_id, entity_type, entity_key) DO UPDATE SET
+             payload_json = excluded.payload_json,
+             deleted = excluded.deleted,
+             updated_at_ms = excluded.updated_at_ms,
+             device_id = excluded.device_id
+           WHERE excluded.updated_at_ms > sync_entities.updated_at_ms
+              OR excluded.deleted != sync_entities.deleted`,
+        ).bind(claims.sub, item.entityType, entityKey, payloadJson, deletedFlag, updatedAtMs, deviceId),
+      );
+    }
+
+    if (statements.length > 0) {
+      try {
+        await env.DB.batch(statements);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || '');
+        if (msg.includes('7500') || msg.toLowerCase().includes('daily row write limit')) {
+          return jsonResponse(
+            {
+              ok: true,
+              accepted: 0,
+              deferred: true,
+              serverTimeMs: Date.now(),
+            },
+            202,
+            cors,
+          );
+        }
+        throw err;
+      }
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        accepted: statements.length,
+        serverTimeMs: Date.now(),
+      },
+      200,
+      cors,
+    );
+  }
+
+  // 7. Public Market Data Edge Proxy (OHLC Candles, Live Quotes, Full Live Catalog)
+  if (pathname === '/api/market/symbols' && request.method === 'GET') {
+    return jsonResponse(
+      { ok: true, instruments: CLOUD_MARKET_CATALOG },
+      200,
+      cors,
+      { 'Cache-Control': 'public, max-age=300' },
+    );
+  }
+
+  if (pathname === '/api/market/instruments' && request.method === 'GET') {
+    try {
+      const catalog = await fetchCloudFullInstruments(fetchFn);
+      return jsonResponse(catalog, 200, cors, {
+        'Cache-Control': 'public, max-age=1800',
+      });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Instrument catalog fetch failed' },
+        502,
+        cors,
+      );
+    }
+  }
+
+  if (pathname === '/api/market/candles' && request.method === 'GET') {
+    const provider = url.searchParams.get('provider') || 'BINANCE_SPOT';
+    const symbol = url.searchParams.get('symbol') || 'BTCUSDT';
+    const pair = url.searchParams.get('pair') || undefined;
+    const timeframe = url.searchParams.get('timeframe') || '1h';
+    const limit = Number(url.searchParams.get('limit') || '300');
+    const sinceMsParam = Number(url.searchParams.get('sinceMs') || '0');
+    const sinceMs = Number.isFinite(sinceMsParam) && sinceMsParam > 0 ? sinceMsParam : undefined;
+    const endTimeMsParam = Number(url.searchParams.get('endTimeMs') || '0');
+    const endTimeMs =
+      Number.isFinite(endTimeMsParam) && endTimeMsParam > 0 ? Math.floor(endTimeMsParam) : undefined;
+    const windowMode = (url.searchParams.get('window') || '').trim().toLowerCase();
+    const alignMode: 'default' | 'mobile' =
+      (url.searchParams.get('align') || '').trim().toLowerCase() === 'mobile' ? 'mobile' : 'default';
+    const isIntradayTf =
+      timeframe === '1m' ||
+      timeframe === '3m' ||
+      timeframe === '5m' ||
+      timeframe === '15m' ||
+      timeframe === '30m';
+    const upperProv = provider.trim().toUpperCase();
+    const use48hHotBuffer =
+      alignMode !== 'mobile' &&
+      !endTimeMs &&
+      !pair &&
+      upperProv !== 'COINDCX_FUTURES' &&
+      (windowMode === '48h' || (windowMode !== 'full' && isIntradayTf));
+
+    try {
+      const cacheSec = getEdgeCacheTtlSec(timeframe);
+
+      if (use48hHotBuffer) {
+        const hot = await getOrRefreshHotOhlcBuffer(
+          env.DB,
+          { provider, symbol, timeframe, limit, sinceMs },
+          fetchFn,
+        );
+        // If weekend-closed symbol has 0 bars inside strict 48h and caller did not demand strict 48h-only,
+        // return edge-cached upstream candles without polluting D1 past the 48h retention window.
+        if (hot.candles.length === 0 && windowMode !== '48h') {
+          const fallbackCandles = await fetchCloudCandles({ provider, symbol, pair, timeframe, limit }, fetchFn);
+          return jsonResponse(
+            {
+              ok: true,
+              provider: provider.toUpperCase(),
+              symbol: symbol.toUpperCase(),
+              timeframe,
+              window: 'edge_fallback',
+              retentionHours: OHLC_HOT_RETENTION_HOURS,
+              count: fallbackCandles.length,
+              candles: fallbackCandles,
+            },
+            200,
+            cors,
+            { 'Cache-Control': `public, max-age=${cacheSec}`, 'X-OHLC-Cache': 'EDGE_FALLBACK' },
+          );
+        }
+
+        return jsonResponse(
+          {
+            ok: true,
+            provider: provider.toUpperCase(),
+            symbol: symbol.toUpperCase(),
+            timeframe,
+            window: '48h',
+            retentionHours: hot.retentionHours,
+            cutoffMs: hot.cutoffMs,
+            expiresAtMs: hot.expiresAtMs,
+            cacheStatus: hot.cacheStatus,
+            count: hot.candles.length,
+            candles: hot.candles,
+          },
+          200,
+          cors,
+          { 'Cache-Control': `public, max-age=${cacheSec}`, 'X-OHLC-Cache': hot.cacheStatus },
+        );
+      }
+
+      const candles = await fetchCloudCandles(
+        { provider, symbol, pair, timeframe, limit, endTimeMs, alignMode },
+        fetchFn,
+      );
+      const histCacheSec = endTimeMs && endTimeMs < Date.now() - 3_600_000 ? 3_600 : cacheSec;
+      return jsonResponse(
+        {
+          ok: true,
+          provider: provider.toUpperCase(),
+          symbol: symbol.toUpperCase(),
+          timeframe,
+          align: alignMode,
+          window: endTimeMs ? 'history' : 'full',
+          endTimeMs: endTimeMs ?? null,
+          count: candles.length,
+          candles,
+        },
+        200,
+        cors,
+        {
+          'Cache-Control': `public, max-age=${histCacheSec}`,
+          'X-OHLC-Cache': endTimeMs ? 'HISTORY_EDGE' : 'EDGE_FULL',
+        },
+      );
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Market proxy fetch failed' },
+        502,
+        cors,
+      );
+    }
+  }
+
+  if (pathname === '/api/market/buffer-stats' && request.method === 'GET') {
+    try {
+      const stats = await getHotOhlcBufferStats(env.DB);
+      return jsonResponse({ ok: true, ...stats }, 200, cors);
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Buffer stats unavailable' },
+        500,
+        cors,
+      );
+    }
+  }
+
+  if (pathname === '/api/market/buffer/prune' && request.method === 'POST') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    try {
+      const report = await pruneExpiredOhlcBuffer(env.DB);
+      return jsonResponse({ ok: true, ...report }, 200, cors);
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Buffer prune failed' },
+        500,
+        cors,
+      );
+    }
+  }
+
+  if (pathname === '/api/market/tickers' && request.method === 'GET') {
+    const scope = (url.searchParams.get('scope') || 'CRYPTO').trim().toUpperCase();
+    try {
+      const data = await fetchCloudBulkTickers(scope, fetchFn);
+      const maxAge = scope === 'NSE' ? 20 : scope === 'FOREX' ? 10 : 8;
+      return jsonResponse(data, 200, cors, { 'Cache-Control': `public, max-age=${maxAge}` });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Bulk tickers fetch failed' },
+        502,
+        cors,
+      );
+    }
+  }
+
+  if (pathname === '/api/market/quote' && request.method === 'GET') {
+    const provider = url.searchParams.get('provider') || 'BINANCE_SPOT';
+    const symbol = url.searchParams.get('symbol') || 'BTCUSDT';
+    const pair = url.searchParams.get('pair') || undefined;
+    const isLiveBypass = url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
+    try {
+      const quote = await fetchCloudQuote({ provider, symbol, pair }, fetchFn);
+      return jsonResponse(quote, 200, cors, {
+        'Cache-Control': isLiveBypass ? 'no-store, no-cache, max-age=0' : 'public, max-age=1',
+      });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Quote proxy fetch failed' },
+        502,
+        cors,
+      );
+    }
+  }
+
+  // Live Server-Sent Events (SSE) real-time quote push stream (packs ~36 ticks into 1 Worker request = ultra-fast & Free-Tier safe!)
+  if (pathname === '/api/market/stream' && request.method === 'GET') {
+    const provider = (url.searchParams.get('provider') || 'EXNESS_API').trim().toUpperCase();
+    const symbol = (url.searchParams.get('symbol') || 'XAUUSD').trim().toUpperCase();
+    const pair = url.searchParams.get('pair') || undefined;
+    const isNse = provider === 'FYERS' || provider === 'NSE';
+    const requestedInterval = Number(url.searchParams.get('intervalMs') || (isNse ? '1500' : '400'));
+    const baseIntervalMs = Math.max(isNse ? 1_200 : 350, Math.min(3_000, Number.isFinite(requestedInterval) ? requestedInterval : 400));
+    // Stay safely inside Cloudflare Free Tier 50-subrequest limit per invocation (each quote = 1 subrequest for Swissquote/Yahoo)
+    const maxTicks = isNse ? 18 : 36;
+    const encoder = new TextEncoder();
+
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        let aborted = false;
+        const onAbort = () => {
+          aborted = true;
+          try {
+            controller.close();
+          } catch {
+            // Already closed
+          }
+        };
+        if (request.signal) {
+          if (request.signal.aborted) {
+            onAbort();
+            return;
+          }
+          request.signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        const enqueueText = (txt: string) => {
+          if (aborted) return false;
+          try {
+            controller.enqueue(encoder.encode(txt));
+            return true;
+          } catch {
+            aborted = true;
+            return false;
+          }
+        };
+
+        enqueueText('retry: 350\n\n');
+        let delayMs = baseIntervalMs;
+        let consecutiveErrors = 0;
+
+        for (let i = 0; i < maxTicks && !aborted; i += 1) {
+          const tickStart = Date.now();
+          try {
+            const quote = await fetchCloudQuote({ provider, symbol, pair }, fetchFn);
+            consecutiveErrors = 0;
+            delayMs = baseIntervalMs;
+            if (!enqueueText(`data: ${JSON.stringify(quote)}\n\n`)) break;
+          } catch (err) {
+            consecutiveErrors += 1;
+            const msg = err instanceof Error ? err.message : '';
+            if (msg.includes('429')) {
+              delayMs = Math.min(2_500, Math.max(1_500, delayMs * 2));
+            } else {
+              delayMs = Math.min(2_000, baseIntervalMs + consecutiveErrors * 350);
+            }
+            if (consecutiveErrors >= 4) break;
+          }
+          if (i < maxTicks - 1 && !aborted) {
+            const spent = Date.now() - tickStart;
+            const sleepMs = Math.max(120, delayMs - spent);
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, sleepMs);
+              if (request.signal) {
+                request.signal.addEventListener(
+                  'abort',
+                  () => {
+                    clearTimeout(timer);
+                    resolve();
+                  },
+                  { once: true },
+                );
+              }
+            });
+          }
+        }
+
+        if (!aborted) {
+          enqueueText('event: rollover\ndata: {"reconnect":true}\n\n');
+          try {
+            controller.close();
+          } catch {
+            // Already closed
+          }
+        }
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        ...cors,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, no-transform',
+        'X-Accel-Buffering': 'no',
+      },
+    });
+  }
+
+  // 8. Real-Time Option Chain & Institutional Scanner Edge Endpoints (0 D1 reads/writes)
+  if (pathname === '/api/options/chain' && request.method === 'GET') {
+    const underlying = url.searchParams.get('underlying') || 'BTC';
+    const provider = url.searchParams.get('provider') || 'DERIBIT';
+    const expiry = url.searchParams.get('expiry') || '';
+    const spotRaw = Number(url.searchParams.get('spot_price') || url.searchParams.get('spotPrice') || '0');
+    const spotPrice = Number.isFinite(spotRaw) && spotRaw > 0 ? spotRaw : undefined;
+    const snap = await fetchEdgeOptionChain({ underlying, provider, expiry, spotPrice }, fetchFn);
+    const maxAge = snap.status === 'UNAVAILABLE' ? 5 : 4;
+    return jsonResponse(snap, 200, cors, { 'Cache-Control': `public, max-age=${maxAge}` });
+  }
+
+  if (pathname === '/api/scanner/option-walls' && request.method === 'GET') {
+    const market = url.searchParams.get('market') || 'ALL';
+    const thresholdPct = Number(url.searchParams.get('thresholdPct') || '1.0');
+    const wallFilter = url.searchParams.get('wallFilter') || 'ALL';
+    const data = await fetchEdgeOptionWalls({ market, thresholdPct, wallFilter }, fetchFn);
+    const hasRows = Array.isArray(data.results) && data.results.length > 0;
+    return jsonResponse(data, 200, cors, { 'Cache-Control': `public, max-age=${hasRows ? 15 : 5}` });
+  }
+
+  if (pathname === '/api/scanner/nse-movers' && request.method === 'GET') {
+    const universe = url.searchParams.get('universe') || 'NIFTY';
+    const limit = Number(url.searchParams.get('limit') || '10');
+    const data = await fetchEdgeNseMovers({ universe, limit }, fetchFn);
+    return jsonResponse(data, 200, cors, { 'Cache-Control': `public, max-age=${data.status === 'LIVE' ? 30 : 5}` });
+  }
+
+  if (pathname === '/api/scanner/sector-rotation' && request.method === 'GET') {
+    const timeframe = url.searchParams.get('timeframe') || '1D';
+    const data = await fetchEdgeSectorRotation({ timeframe }, fetchFn);
+    return jsonResponse(data, 200, cors, {
+      'Cache-Control': `public, max-age=${data.dataProvenance === 'EXCHANGE_REAL' ? 30 : 5}`,
+    });
+  }
+
+  if (pathname === '/api/scanner/fii-dii' && request.method === 'GET') {
+    const days = Number(url.searchParams.get('days') || '10');
+    const data = await fetchEdgeFiiDii({ days }, fetchFn);
+    return jsonResponse(data, 200, cors, {
+      'Cache-Control': `public, max-age=${data.dataProvenance === 'EXCHANGE_REAL' ? 300 : 15}`,
+    });
+  }
+
+  if (pathname === '/api/scanner/fo-buildup' && request.method === 'GET') {
+    const horizon = url.searchParams.get('horizon') || '1D';
+    const bucketFilter = url.searchParams.get('bucketFilter') || 'ALL';
+    const scope = url.searchParams.get('scope') || 'ALL';
+    const data = await fetchEdgeFoBuildup({ horizon, bucketFilter, scope }, fetchFn);
+    return jsonResponse(data, 200, cors, {
+      'Cache-Control': `public, max-age=${data.dataProvenance === 'EXCHANGE_REAL' ? 30 : 10}`,
+    });
+  }
+
+  if (pathname === '/api/scanner/delivery' && request.method === 'GET') {
+    const universe = url.searchParams.get('universe') || 'FO';
+    const minDelivPct = Number(url.searchParams.get('minDelivPct') || '50');
+    const minVolRatio = Number(url.searchParams.get('minVolRatio') || '1.0');
+    const signalFilter = url.searchParams.get('signalFilter') || 'ALL';
+    const data = await fetchEdgeDelivery({ universe, minDelivPct, minVolRatio, signalFilter }, fetchFn);
+    return jsonResponse(data, 200, cors, {
+      'Cache-Control': `public, max-age=${data.dataProvenance === 'EXCHANGE_REAL' ? 600 : 15}`,
+    });
+  }
+
+  if (pathname === '/api/scanner/fo-ban' && request.method === 'GET') {
+    const viewFilter = url.searchParams.get('viewFilter') || 'ALL_WATCHLIST';
+    const sortBy = url.searchParams.get('sortBy') || 'MWPL_PCT';
+    const data = await fetchEdgeFoBan({ viewFilter, sortBy }, fetchFn);
+    return jsonResponse(data, 200, cors, {
+      'Cache-Control': `public, max-age=${data.dataProvenance === 'EXCHANGE_REAL' ? 45 : 15}`,
+    });
+  }
+
+  if (pathname === '/api/scanner/events' && request.method === 'GET') {
+    const windowDays = Number(url.searchParams.get('windowDays') || '30');
+    const universe = url.searchParams.get('universe') || 'ALL';
+    const categoryFilter = url.searchParams.get('categoryFilter') || 'ALL';
+    const data = await fetchEdgeEvents({ windowDays, universe, categoryFilter }, fetchFn);
+    return jsonResponse(data, 200, cors, {
+      'Cache-Control': `public, max-age=${data.dataProvenance === 'EXCHANGE_REAL' ? 300 : 15}`,
+    });
+  }
+
+  if (pathname === '/api/scanner/orderflow' && request.method === 'GET') {
+    const market = url.searchParams.get('market') || 'CRYPTO';
+    const signalFilter = url.searchParams.get('signalFilter') || 'ALL';
+    const data = await fetchEdgeOrderflow({ market, signalFilter }, fetchFn);
+    return jsonResponse(data, 200, cors, { 'Cache-Control': 'public, max-age=10' });
+  }
+
+  // 9. Production Crash/Vitals Telemetry & Background Alert Push Token Registry
+  if (pathname === '/api/telemetry/report' && request.method === 'POST') {
+    try {
+      const rawText = await request.text();
+      const res = await ingestTelemetryBatch(env.DB, rawText);
+      return jsonResponse(res.body, res.status, cors);
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, accepted: 0, error: err instanceof Error ? err.message : 'Telemetry ingest error' },
+        500,
+        cors,
+      );
+    }
+  }
+
+  if (pathname === '/api/telemetry/summary' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const windowHours = Number(url.searchParams.get('hours') || '24');
+    try {
+      const summary = await getTelemetryHealthSummary(env.DB, windowHours);
+      return jsonResponse(summary, 200, cors);
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Telemetry summary error' },
+        500,
+        cors,
+      );
+    }
+  }
+
+  if (pathname === '/api/push/register' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{
+      deviceId?: string;
+      platform?: string;
+      token?: string;
+      appVersion?: string;
+    }>(request);
+    try {
+      const res = await registerPushDeviceToken(env, session.sub, body);
+      return jsonResponse(res.body, res.status, cors);
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Push token registration error' },
+        500,
+        cors,
+      );
+    }
+  }
+
+  if (pathname === '/api/push/register' && request.method === 'DELETE') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const deviceId = url.searchParams.get('deviceId') || request.headers.get('X-Device-Id') || '';
+    try {
+      const res = await unregisterPushDeviceToken(env, session.sub, deviceId);
+      return jsonResponse(res.body, res.status, cors);
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Push token deletion error' },
+        500,
+        cors,
+      );
+    }
+  }
+
+  // 10. Unified Multi-Platform Latest Release Metadata (Web + Windows Desktop + Android APK, 0 D1 reads)
+  if (pathname === '/api/app/latest-release' && request.method === 'GET') {
+    const owner = 'ibsvishal16';
+    const repo = 'insiderview';
+    try {
+      const ghHeaders = {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'Insiderview-Cloud-Worker/1.0',
+        'X-GitHub-Api-Version': '2022-11-28',
+      };
+      let ghRes = await fetchFn(
+        `https://api.github.com/repos/${owner}/${repo}/releases?per_page=8`,
+        { headers: ghHeaders },
+      );
+      if (!ghRes.ok) {
+        ghRes = await fetchFn(
+          `https://api.github.com/repos/${owner}/${repo}/releases/latest`,
+          { headers: ghHeaders },
+        );
+      }
+      if (!ghRes.ok) {
+        return jsonResponse(
+          { ok: false, error: `GitHub Releases API returned HTTP ${ghRes.status}` },
+          502,
+          cors,
+          { 'Cache-Control': 'public, max-age=30' },
+        );
+      }
+      const raw = (await ghRes.json()) as
+        | Array<{
+            tag_name?: string;
+            name?: string | null;
+            body?: string | null;
+            published_at?: string | null;
+            html_url?: string | null;
+            draft?: boolean;
+            prerelease?: boolean;
+            assets?: Array<{ name?: string; size?: number; browser_download_url?: string }>;
+          }>
+        | {
+            tag_name?: string;
+            name?: string | null;
+            body?: string | null;
+            published_at?: string | null;
+            html_url?: string | null;
+            draft?: boolean;
+            prerelease?: boolean;
+            assets?: Array<{ name?: string; size?: number; browser_download_url?: string }>;
+          };
+
+      const list = Array.isArray(raw) ? raw : [raw];
+      const rel = list.find((r) => r && !r.draft && typeof r.tag_name === 'string') ?? null;
+      if (!rel || !rel.tag_name) {
+        return jsonResponse(
+          { ok: false, error: 'No published release found' },
+          404,
+          cors,
+          { 'Cache-Control': 'public, max-age=60' },
+        );
+      }
+
+      const assets = Array.isArray(rel.assets) ? rel.assets : [];
+      const winExe = assets.find(
+        (a) =>
+          typeof a.name === 'string' &&
+          a.name.toLowerCase().endsWith('.exe') &&
+          !a.name.toLowerCase().includes('blockmap'),
+      );
+      const winLatestYml = assets.find(
+        (a) => typeof a.name === 'string' && a.name.toLowerCase() === 'latest.yml',
+      );
+      const androidApk = assets.find(
+        (a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk'),
+      );
+      const sha256Asset = assets.find(
+        (a) => typeof a.name === 'string' && a.name.toLowerCase().includes('sha256'),
+      );
+
+      const version = rel.tag_name.replace(/^v/i, '').trim();
+      const webOrigin = (env.WEB_APP_ORIGIN || 'https://insiderview-web.pages.dev').trim();
+
+      return jsonResponse(
+        {
+          ok: true,
+          repo: `${owner}/${repo}`,
+          tagName: rel.tag_name,
+          version,
+          prerelease: Boolean(rel.prerelease),
+          publishedAt: rel.published_at ?? null,
+          releaseUrl: rel.html_url ?? `https://github.com/${owner}/${repo}/releases/tag/${rel.tag_name}`,
+          releaseNotes: (rel.body || rel.name || '').trim() || null,
+          web: {
+            url: webOrigin,
+            version,
+          },
+          windows: winExe?.browser_download_url
+            ? {
+                fileName: winExe.name || `Insiderview-Desktop-${version}.exe`,
+                downloadUrl: winExe.browser_download_url,
+                sizeBytes: Number(winExe.size) || 0,
+                latestYmlUrl: winLatestYml?.browser_download_url ?? null,
+              }
+            : null,
+          android: androidApk?.browser_download_url
+            ? {
+                fileName: androidApk.name || `Insiderview-Mobile-${version}.apk`,
+                downloadUrl: androidApk.browser_download_url,
+                sizeBytes: Number(androidApk.size) || 0,
+                sha256Url: sha256Asset?.browser_download_url ?? null,
+              }
+            : null,
+        },
+        200,
+        cors,
+        { 'Cache-Control': 'public, max-age=300' },
+      );
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Release metadata unavailable' },
+        502,
+        cors,
+        { 'Cache-Control': 'public, max-age=30' },
+      );
+    }
+  }
+
+  return jsonResponse({ ok: false, error: `Route not found: ${pathname}` }, 404, cors);
+}
+
+export default {
+  async fetch(
+    request: Request,
+    env: WorkerEnv,
+    ctx?: { waitUntil?: (promise: Promise<unknown>) => void },
+  ): Promise<Response> {
+    // Cloudflare Edge Cache (L1) in front of D1 & upstream APIs for public GET market/options/scanner endpoints:
+    // Absorbs repeated polls with 0 D1 row reads & 0 upstream calls so Free Tier stays virtually untouched!
+    const url = new URL(request.url);
+    const isLiveBypass =
+      url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
+    const isCacheableMarketGet =
+      request.method === 'GET' &&
+      !isLiveBypass &&
+      (url.pathname === '/api/market/candles' ||
+        url.pathname === '/api/market/quote' ||
+        url.pathname === '/api/market/tickers' ||
+        url.pathname === '/api/market/symbols' ||
+        url.pathname === '/api/market/instruments' ||
+        url.pathname === '/api/options/chain' ||
+        url.pathname.startsWith('/api/scanner/'));
+
+    const edgeCache =
+      isCacheableMarketGet &&
+      typeof caches !== 'undefined' &&
+      (caches as unknown as { default?: Cache }).default
+        ? (caches as unknown as { default: Cache }).default
+        : null;
+
+    if (edgeCache) {
+      const bypassRead =
+        url.searchParams.get('refresh') === 'true' || url.searchParams.get('forceRefresh') === 'true';
+      const cacheUrl = new URL(url.toString());
+      cacheUrl.searchParams.delete('refresh');
+      cacheUrl.searchParams.delete('forceRefresh');
+      const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
+      if (!bypassRead) {
+        const cached = await edgeCache.match(cacheKey);
+        if (cached) {
+          return cached;
+        }
+      }
+      const fresh = await handleWorkerRequest(request, env);
+      if (fresh.status === 200) {
+        const putPromise = edgeCache.put(cacheKey, fresh.clone()).catch(() => undefined);
+        if (ctx?.waitUntil) {
+          ctx.waitUntil(putPromise);
+        } else {
+          await putPromise;
+        }
+      }
+      return fresh;
+    }
+
+    try {
+      return await handleWorkerRequest(request, env);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Internal Worker error';
+      return jsonResponse({ ok: false, error: msg }, 500, buildCorsHeaders(env, request));
+    }
+  },
+
+  /**
+   * Cloudflare Cron Trigger (`0 *\/6 * * *` — every 6 hours):
+   * Automatically purges OHLC candles older than 48 hours from Cloudflare D1 so
+   * historical data lives permanently in each user's local Desktop DuckDB while Cloudflare stays tiny & Free-Tier safe!
+   */
+  async scheduled(
+    _controller: { scheduledTime: number; cron: string },
+    env: WorkerEnv,
+    ctx?: { waitUntil?: (promise: Promise<unknown>) => void },
+  ): Promise<void> {
+    const task = Promise.allSettled([
+      pruneExpiredOhlcBuffer(env.DB),
+      pruneExpiredAuthArtifacts(env.DB),
+      pruneExpiredTelemetryEvents(env.DB),
+    ]);
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(task);
+    } else {
+      await task;
+    }
+  },
+};

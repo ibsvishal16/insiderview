@@ -69,3 +69,12 @@ certs/
 
 # Experimental prototype directory
 tauri_terminal/
+
+# Android Play Store signing secrets & local builds
+android/keystore.properties
+android/*.jks
+android/*.keystore
+*.jks
+*.keystore
+android/app/google-services.json
+dist-mobile/

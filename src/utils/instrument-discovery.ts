@@ -348,14 +348,15 @@ const EXNESS_PRIORITY_SYMBOLS: Readonly<Record<string, number>> = {
   CADJPY: 21,
   CHFJPY: 22,
   AUDJPY: 23,
-  EURCHF: 24,
-  CADCHF: 25,
-  GBPCHF: 26,
-  AUDCHF: 27,
-  NZDCHF: 28,
-  GBPNZD: 29,
-  EURNZD: 30,
-  AUDNZD: 31,
+  USDCHF: 24,
+  EURCHF: 25,
+  CADCHF: 26,
+  GBPCHF: 27,
+  AUDCHF: 28,
+  NZDCHF: 29,
+  GBPNZD: 30,
+  EURNZD: 31,
+  AUDNZD: 32,
 };
 
 /**

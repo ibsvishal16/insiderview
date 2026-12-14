@@ -5,19 +5,30 @@ import {
   ChevronUp,
   Clock,
   Database,
+  Download,
   Globe,
   HardDrive,
   Maximize2,
+  MessageCircle,
   Search,
   ShieldCheck,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { DataStorageManagerModal } from '../settings/DataStorageManagerModal';
+import {
+  applyMergedCloudSnapshotToDesktopStore,
+  buildDesktopSyncSnapshot,
+} from '../settings/CloudSyncModal';
+import { sharedCloudSyncClient, type CloudSyncState } from '../../services/cloudSyncClient';
 import { getGpuRendererTelemetry } from '../../tv-engine';
 import { orderflowWorkerClient } from '../../workers/orderflowWorkerClient';
 import { backendClient } from '../../services/backend-client';
 import { isPlatformV2Enabled } from '../../services/v2-bridge';
 import { resolveStatusBarFeedLabel } from '../../utils/liveDataSource';
+import {
+  buildSanitizedDiagnosticReport,
+  downloadDiagnosticReportJson,
+} from '../../utils/diagnosticsExport';
 import {
   QUICK_TIMEZONE_IDS,
   TRADINGVIEW_TIMEZONES,
@@ -319,6 +330,11 @@ export const StatusBar: React.FC = () => {
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
+  const isAiAssistantOpen = useAppStore((s) => s.isAiAssistantOpen);
+  const setAiAssistantOpen = useAppStore((s) => s.setAiAssistantOpen);
+  const appTheme = useAppStore((s) => s.appTheme);
+  const currentUser = useAppStore((s) => s.currentUser);
+  const isLightTheme = appTheme === 'light';
 
   const hasAvailableUpdate =
     (updaterState?.status === 'update-available' || updaterState?.status === 'downloading') &&
@@ -326,6 +342,175 @@ export const StatusBar: React.FC = () => {
 
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [storageManagerOpen, setStorageManagerOpen] = useState(false);
+  const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>(() =>
+    sharedCloudSyncClient.getState(),
+  );
+  const isApplyingRemoteCloudRef = useRef(false);
+
+  // Ensure TradingView-style silent automatic background cloud sync is always active
+  useEffect(() => {
+    if (!sharedCloudSyncClient.getState().autoSyncEnabled) {
+      sharedCloudSyncClient.setAutoSyncEnabled(true);
+    }
+  }, []);
+
+  // Guard against cross-account Cloud Sync bleed when switching Desktop accounts
+  useEffect(() => {
+    const desktopEmail = currentUser?.email?.trim().toLowerCase();
+    const cloudEmail = cloudSyncState.user?.email?.trim().toLowerCase();
+    if (desktopEmail && cloudEmail && desktopEmail !== cloudEmail) {
+      sharedCloudSyncClient.logout();
+    }
+  }, [currentUser?.email, cloudSyncState.user?.email]);
+
+  // Subscribe to Cloud Sync state & run automatic initial + debounced + focus-return two-way sync when signed in
+  useEffect(() => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let initialTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastAutoSyncAttemptMs = 0;
+    let lastObservedToken = sharedCloudSyncClient.getState().token;
+    let prevDrawingIds = new Set(useAppStore.getState().drawings.map((d) => d.id));
+    let prevIndicatorIds = new Set(useAppStore.getState().indicators.map((i) => i.id));
+    let prevAlertIds = new Set(useAppStore.getState().alerts.map((a) => a.id));
+    let prevWatchlistIds = new Set(useAppStore.getState().watchlists.map((w) => w.id));
+
+    const runAutoSync = async () => {
+      const cs = sharedCloudSyncClient.getState();
+      if (!cs.token || !cs.autoSyncEnabled || cs.syncing) return;
+      const desktopEmail = useAppStore.getState().currentUser?.email?.trim().toLowerCase();
+      const cloudEmail = cs.user?.email?.trim().toLowerCase();
+      if (desktopEmail && cloudEmail && desktopEmail !== cloudEmail) {
+        sharedCloudSyncClient.logout();
+        return;
+      }
+      lastAutoSyncAttemptMs = Date.now();
+      try {
+        const res = await sharedCloudSyncClient.syncNow(buildDesktopSyncSnapshot());
+        isApplyingRemoteCloudRef.current = true;
+        try {
+          applyMergedCloudSnapshotToDesktopStore(res.merged);
+          prevDrawingIds = new Set(res.merged.drawings.map((d) => d.id));
+          prevIndicatorIds = new Set(res.merged.indicators.map((i) => i.id));
+          prevAlertIds = new Set(res.merged.alerts.map((a) => a.id));
+          prevWatchlistIds = new Set(res.merged.watchlists.map((w) => w.id));
+        } finally {
+          isApplyingRemoteCloudRef.current = false;
+        }
+      } catch {
+        // Non-fatal background sync retry on next interval
+      }
+    };
+
+    const scheduleImmediateSync = (delayMs = 1_000) => {
+      const cs = sharedCloudSyncClient.getState();
+      if (!cs.token || !cs.autoSyncEnabled) return;
+      if (initialTimer) clearTimeout(initialTimer);
+      initialTimer = setTimeout(() => {
+        initialTimer = null;
+        void runAutoSync();
+      }, delayMs);
+    };
+
+    const unsubClient = sharedCloudSyncClient.subscribe((next) => {
+      setCloudSyncState(next);
+      if (next.token && next.token !== lastObservedToken && next.autoSyncEnabled) {
+        lastObservedToken = next.token;
+        scheduleImmediateSync(800);
+      } else if (!next.token) {
+        const hadToken = Boolean(lastObservedToken);
+        lastObservedToken = null;
+        // On Web runtime, if the Cloud JWT expires (401 -> logout), cleanly sign out the workspace
+        // so edits are never orphaned under a 'web_guest' storage key.
+        if (
+          hadToken &&
+          typeof window !== 'undefined' &&
+          window.insiderview?.__isWebRuntime &&
+          useAppStore.getState().authState === 'AUTHENTICATED'
+        ) {
+          useAppStore.getState().clearAuthSessionAndResetWorkspace();
+        }
+      }
+    });
+
+    // Pull latest cloud edits immediately after Desktop workspace hydrates (~1s after mount)
+    if (lastObservedToken && sharedCloudSyncClient.getState().autoSyncEnabled) {
+      scheduleImmediateSync(1_000);
+    }
+
+    const unsubStore = useAppStore.subscribe((state, prev) => {
+      if (isApplyingRemoteCloudRef.current) return;
+      const changed =
+        state.drawings !== prev.drawings ||
+        state.indicators !== prev.indicators ||
+        state.alerts !== prev.alerts ||
+        state.watchlists !== prev.watchlists;
+      if (!changed) return;
+
+      // Record tombstones for deleted items so deletions propagate to Web & Mobile
+      const nowMs = Date.now();
+      if (state.drawings !== prev.drawings) {
+        const nextIds = new Set(state.drawings.map((d) => d.id));
+        for (const oldId of prevDrawingIds) {
+          if (!nextIds.has(oldId)) sharedCloudSyncClient.recordLocalDeletion('drawing', oldId, nowMs);
+        }
+        prevDrawingIds = nextIds;
+      }
+      if (state.indicators !== prev.indicators) {
+        const nextIds = new Set(state.indicators.map((i) => i.id));
+        for (const oldId of prevIndicatorIds) {
+          if (!nextIds.has(oldId)) sharedCloudSyncClient.recordLocalDeletion('indicator', oldId, nowMs);
+        }
+        prevIndicatorIds = nextIds;
+      }
+      if (state.alerts !== prev.alerts) {
+        const nextIds = new Set(state.alerts.map((a) => a.id));
+        for (const oldId of prevAlertIds) {
+          if (!nextIds.has(oldId)) sharedCloudSyncClient.recordLocalDeletion('alert', oldId, nowMs);
+        }
+        prevAlertIds = nextIds;
+      }
+      if (state.watchlists !== prev.watchlists) {
+        const nextIds = new Set(state.watchlists.map((w) => w.id));
+        for (const oldId of prevWatchlistIds) {
+          if (!nextIds.has(oldId)) sharedCloudSyncClient.recordLocalDeletion('watchlist', oldId, nowMs);
+        }
+        prevWatchlistIds = nextIds;
+      }
+
+      const cs = sharedCloudSyncClient.getState();
+      if (!cs.token || !cs.autoSyncEnabled) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        void runAutoSync();
+      }, 2_000);
+    });
+
+    const handleReturnFocusSync = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (Date.now() - lastAutoSyncAttemptMs < 4_000) return;
+      void runAutoSync();
+    };
+    window.addEventListener('focus', handleReturnFocusSync);
+    window.addEventListener('online', handleReturnFocusSync);
+    document.addEventListener('visibilitychange', handleReturnFocusSync);
+
+    const intervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void runAutoSync();
+    }, 15_000);
+
+    return () => {
+      unsubClient();
+      unsubStore();
+      window.removeEventListener('focus', handleReturnFocusSync);
+      window.removeEventListener('online', handleReturnFocusSync);
+      document.removeEventListener('visibilitychange', handleReturnFocusSync);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (initialTimer) clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, []);
   const [forexSyncStatus, setForexSyncStatus] = useState<ForexBootstrapSyncStatus | null>(null);
   const [healthTelemetry, setHealthTelemetry] = useState<SystemHealthTelemetry | null>(null);
   const [wsTransportStatus, setWsTransportStatus] = useState<{
@@ -339,7 +524,35 @@ export const StatusBar: React.FC = () => {
   const [diagActionMsg, setDiagActionMsg] = useState<{ text: string; isError: boolean } | null>(null);
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagRefreshNonce, setDiagRefreshNonce] = useState(0);
+  const [liveFpsSample, setLiveFpsSample] = useState<{ fps: number; frameMs: number } | null>(null);
   const diagWrapRef = useRef<HTMLDivElement | null>(null);
+
+  // Sample real RAF frame rate ONLY while the diagnostics popover is open (zero cost when closed)
+  useEffect(() => {
+    if (!diagnosticsOpen || typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      setLiveFpsSample(null);
+      return;
+    }
+    let rafId = 0;
+    let frames = 0;
+    let windowStart = performance.now();
+    const tick = (now: number) => {
+      frames += 1;
+      const elapsed = now - windowStart;
+      if (elapsed >= 500) {
+        const fps = Math.round((frames * 1000) / elapsed);
+        const frameMs = Math.round((elapsed / frames) * 10) / 10;
+        setLiveFpsSample({ fps, frameMs });
+        frames = 0;
+        windowStart = now;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [diagnosticsOpen]);
 
   useEffect(() => {
     if (!diagnosticsOpen) return;
@@ -512,9 +725,11 @@ export const StatusBar: React.FC = () => {
           className="status-indicator"
           data-testid="backend-connection-status"
           title={
-            backendStatus?.port
-              ? `Backend Core listening on 127.0.0.1:${backendStatus.port} (Uptime: ${backendStatus.uptimeSeconds ?? 0}s)`
-              : `Local 3-Tier Storage + HTTP REST Engine (Uptime: ${backendStatus?.uptimeSeconds ?? 0}s)`
+            window.insiderview?.__isWebRuntime
+              ? `Cloudflare Edge + Browser IndexedDB (Uptime: ${backendStatus?.uptimeSeconds ?? 0}s)`
+              : backendStatus?.port
+                ? `Backend Core listening on 127.0.0.1:${backendStatus.port} (Uptime: ${backendStatus.uptimeSeconds ?? 0}s)`
+                : `Local 3-Tier Storage + HTTP REST Engine (Uptime: ${backendStatus?.uptimeSeconds ?? 0}s)`
           }
         >
           <span className={`status-dot ${dotClass}`} />
@@ -575,20 +790,38 @@ export const StatusBar: React.FC = () => {
               }}
               style={{
                 backgroundColor: forexSyncStatus.paused
-                  ? 'rgba(245, 158, 11, 0.12)'
+                  ? isLightTheme
+                    ? '#FEF3C7'
+                    : 'rgba(245, 158, 11, 0.12)'
                   : forexSyncStatus.lastError && /cooldown|429/i.test(forexSyncStatus.lastError)
-                    ? 'rgba(245, 158, 11, 0.1)'
-                    : 'rgba(59, 130, 246, 0.14)',
+                    ? isLightTheme
+                      ? '#FEF3C7'
+                      : 'rgba(245, 158, 11, 0.1)'
+                    : isLightTheme
+                      ? '#EFF6FF'
+                      : 'rgba(59, 130, 246, 0.14)',
                 borderColor: forexSyncStatus.paused
-                  ? 'rgba(245, 158, 11, 0.4)'
+                  ? isLightTheme
+                    ? '#F59E0B'
+                    : 'rgba(245, 158, 11, 0.4)'
                   : forexSyncStatus.lastError && /cooldown|429/i.test(forexSyncStatus.lastError)
-                    ? 'rgba(245, 158, 11, 0.36)'
-                    : 'rgba(59, 130, 246, 0.45)',
+                    ? isLightTheme
+                      ? '#F59E0B'
+                      : 'rgba(245, 158, 11, 0.36)'
+                    : isLightTheme
+                      ? '#93C5FD'
+                      : 'rgba(59, 130, 246, 0.45)',
                 color: forexSyncStatus.paused
-                  ? '#FBBF24'
+                  ? isLightTheme
+                    ? '#B45309'
+                    : '#FBBF24'
                   : forexSyncStatus.lastError && /cooldown|429/i.test(forexSyncStatus.lastError)
-                    ? '#FCD34D'
-                    : '#93C5FD',
+                    ? isLightTheme
+                      ? '#B45309'
+                      : '#FCD34D'
+                    : isLightTheme
+                      ? '#1D4ED8'
+                      : '#93C5FD',
                 fontWeight: 600,
               }}
             >
@@ -596,8 +829,12 @@ export const StatusBar: React.FC = () => {
                 size={10}
                 color={
                   forexSyncStatus.paused || (forexSyncStatus.lastError && /cooldown|429/i.test(forexSyncStatus.lastError))
-                    ? '#FBBF24'
-                    : '#60A5FA'
+                    ? isLightTheme
+                      ? '#D97706'
+                      : '#FBBF24'
+                    : isLightTheme
+                      ? '#2563EB'
+                      : '#60A5FA'
                 }
               />
               <span>
@@ -618,13 +855,13 @@ export const StatusBar: React.FC = () => {
             title={`New update v${updaterState.candidate.version} available — click to download & update`}
             onClick={() => setUpdateModalOpen(true)}
             style={{
-              backgroundColor: 'rgba(16, 185, 129, 0.14)',
-              borderColor: 'rgba(16, 185, 129, 0.45)',
-              color: '#34D399',
+              backgroundColor: isLightTheme ? '#ECFDF5' : 'rgba(16, 185, 129, 0.14)',
+              borderColor: isLightTheme ? '#6EE7B7' : 'rgba(16, 185, 129, 0.45)',
+              color: isLightTheme ? '#047857' : '#34D399',
               fontWeight: 600,
             }}
           >
-            <ArrowUpCircle size={11} color="#34D399" />
+            <ArrowUpCircle size={11} color={isLightTheme ? '#059669' : '#34D399'} />
             <span>
               {updaterState.status === 'downloading'
                 ? `Downloading v${updaterState.candidate.version}...`
@@ -653,6 +890,39 @@ export const StatusBar: React.FC = () => {
         >
           <Maximize2 size={10} color="var(--text-secondary)" />
           <span>Focus</span>
+        </button>
+
+        <button
+          type="button"
+          className={`status-chip-btn ${isAiAssistantOpen ? 'open' : ''}`}
+          data-testid="statusbar-ai-assistant-btn"
+          title="Open Insiderview Assistant (Free Built-in Help & Software Guide)"
+          onClick={() => setAiAssistantOpen(!isAiAssistantOpen)}
+          style={{
+            borderColor: isAiAssistantOpen
+              ? isLightTheme
+                ? '#38BDF8'
+                : 'rgba(56, 189, 248, 0.65)'
+              : undefined,
+            backgroundColor: isAiAssistantOpen && isLightTheme ? '#E0F2FE' : undefined,
+            color: isAiAssistantOpen
+              ? isLightTheme
+                ? '#0369A1'
+                : '#7DD3FC'
+              : undefined,
+          }}
+        >
+          <span
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: '50%',
+              backgroundColor: '#10B981',
+              display: 'inline-block',
+            }}
+          />
+          <MessageCircle size={10} color={isLightTheme ? '#0284C7' : '#38BDF8'} />
+          <span>Assistant</span>
         </button>
 
         {/* Clean Engine Diagnostics Popover (keeps technical details accessible without noise) */}
@@ -791,10 +1061,25 @@ export const StatusBar: React.FC = () => {
                       {workerTel.workerActive ? 'Thread Active' : 'Sync Ready'} · {workerTel.jobsCompleted} jobs
                     </span>
                   </div>
+                  <div className="diag-row" data-testid="diag-live-fps">
+                    <span>Render Rate (Live)</span>
+                    <span
+                      className="diag-val"
+                      style={{
+                        color:
+                          liveFpsSample && liveFpsSample.fps < 45
+                            ? 'var(--color-warning)'
+                            : 'var(--color-bullish)',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      {liveFpsSample ? `${liveFpsSample.fps} FPS · ${liveFpsSample.frameMs}ms` : 'Measuring...'}
+                    </span>
+                  </div>
                 </>
               );
             })()}
-            {healthTelemetry?.watchdog && (
+            {healthTelemetry?.watchdog && !window.insiderview?.__isWebRuntime && (
               <>
                 <div className="diag-row" data-testid="diag-eventloop-lag">
                   <span>Event-Loop Lag (p95)</span>
@@ -848,10 +1133,10 @@ export const StatusBar: React.FC = () => {
               </div>
             )}
             <div className="diag-row">
-              <span>Electron Security</span>
+              <span>{window.insiderview?.__isWebRuntime ? 'Web Security' : 'Electron Security'}</span>
               <span className="diag-val" style={{ color: 'var(--color-bullish)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                 <ShieldCheck size={12} />
-                IPC ContextBridge Isolated
+                {window.insiderview?.__isWebRuntime ? 'HTTPS + Cloudflare Edge JWT' : 'IPC ContextBridge Isolated'}
               </span>
             </div>
 
@@ -896,99 +1181,157 @@ export const StatusBar: React.FC = () => {
               >
                 Reconnect WS
               </button>
+              {!window.insiderview?.__isWebRuntime && (
+                <>
+                  <button
+                    type="button"
+                    disabled={diagBusy}
+                    data-testid="diag-compact-db-btn"
+                    onClick={() => {
+                      if (!window.insiderview?.system?.compactAndArchive) return;
+                      setDiagBusy(true);
+                      setDiagActionMsg(null);
+                      void window.insiderview.system
+                        .compactAndArchive({ pruneOlderThanDays: 14 })
+                        .then((res) => {
+                          setDiagActionMsg({
+                            text: `Compacted (${res.exportedFiles} parquet · ${formatStorageBytes(res.totalBytesAfter)})`,
+                            isError: false,
+                          });
+                          setDiagRefreshNonce((n) => n + 1);
+                        })
+                        .catch(() => setDiagActionMsg({ text: 'Compact failed', isError: true }))
+                        .finally(() => setDiagBusy(false));
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '4px 6px',
+                      fontSize: 10.5,
+                      borderRadius: 4,
+                      background: 'rgba(16, 185, 129, 0.14)',
+                      border: '1px solid rgba(16, 185, 129, 0.35)',
+                      color: '#34D399',
+                      cursor: diagBusy ? 'wait' : 'pointer',
+                      fontWeight: 600,
+                    }}
+                  >
+                    Compact DB
+                  </button>
+                  <button
+                    type="button"
+                    disabled={diagBusy}
+                    data-testid="diag-clear-fp-cache-btn"
+                    onClick={() => {
+                      if (!window.insiderview?.system?.clearFootprintClusters) return;
+                      setDiagBusy(true);
+                      setDiagActionMsg(null);
+                      void window.insiderview.system
+                        .clearFootprintClusters()
+                        .then((res) => {
+                          setDiagActionMsg({ text: `Cleared ${res.deletedRows} FP clusters`, isError: false });
+                          setDiagRefreshNonce((n) => n + 1);
+                        })
+                        .catch(() => setDiagActionMsg({ text: 'Clear failed', isError: true }))
+                        .finally(() => setDiagBusy(false));
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '4px 6px',
+                      fontSize: 10.5,
+                      borderRadius: 4,
+                      background: 'rgba(245, 158, 11, 0.12)',
+                      border: '1px solid rgba(245, 158, 11, 0.35)',
+                      color: '#FBBF24',
+                      cursor: diagBusy ? 'wait' : 'pointer',
+                      fontWeight: 600,
+                    }}
+                  >
+                    Clear FP
+                  </button>
+                </>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+              {!window.insiderview?.__isWebRuntime && (
+                <button
+                  type="button"
+                  data-testid="diag-open-data-manager-btn"
+                  onClick={() => {
+                    setDiagnosticsOpen(false);
+                    setStorageManagerOpen(true);
+                  }}
+                  style={{
+                    flex: 1,
+                    padding: '5px 8px',
+                    fontSize: 11,
+                    borderRadius: 4,
+                    background: 'rgba(99, 102, 241, 0.16)',
+                    border: '1px solid rgba(99, 102, 241, 0.42)',
+                    color: '#C7D2FE',
+                    cursor: 'pointer',
+                    fontWeight: 600,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 5,
+                  }}
+                >
+                  <HardDrive size={12} />
+                  Data &amp; Storage
+                </button>
+              )}
               <button
                 type="button"
-                disabled={diagBusy}
-                data-testid="diag-compact-db-btn"
+                data-testid="diag-export-report-btn"
+                title="Export sanitized diagnostic JSON report (no API keys or secrets included)"
                 onClick={() => {
-                  if (!window.insiderview?.system?.compactAndArchive) return;
-                  setDiagBusy(true);
-                  setDiagActionMsg(null);
-                  void window.insiderview.system
-                    .compactAndArchive({ pruneOlderThanDays: 14 })
-                    .then((res) => {
-                      setDiagActionMsg({
-                        text: `Compacted (${res.exportedFiles} parquet · ${formatStorageBytes(res.totalBytesAfter)})`,
-                        isError: false,
-                      });
-                      setDiagRefreshNonce((n) => n + 1);
-                    })
-                    .catch(() => setDiagActionMsg({ text: 'Compact failed', isError: true }))
-                    .finally(() => setDiagBusy(false));
+                  const st = useAppStore.getState();
+                  const report = buildSanitizedDiagnosticReport({
+                    connectionState: st.connectionState,
+                    streamState: st.streamState,
+                    streamChannel: st.streamChannel,
+                    selectedSymbol: st.selectedSymbol,
+                    selectedInstrumentId: st.selectedInstrumentId,
+                    activeTimeframe: st.activeTimeframe,
+                    activeChartType: st.activeChartType,
+                    candleCount: st.candles.length,
+                    indicatorCount: st.indicators.length,
+                    activeAlertCount: st.alerts.filter((a) => a.status === 'ACTIVE').length,
+                    compareEnabled: st.compareOverlayConfig.enabled,
+                    mansfieldRsEnabled: st.mansfieldRsConfig.enabled,
+                    liveFps: liveFpsSample?.fps ?? null,
+                    liveFrameMs: liveFpsSample?.frameMs ?? null,
+                    gpuTelemetry: getGpuRendererTelemetry(),
+                    workerTelemetry: orderflowWorkerClient.getStats(),
+                    wsTransportStatus,
+                    healthTelemetry,
+                  });
+                  const { filename, jsonBytes } = downloadDiagnosticReportJson(report);
+                  setDiagActionMsg({
+                    text: `Exported ${filename} (${Math.round(jsonBytes / 1024 * 10) / 10} KB)`,
+                    isError: false,
+                  });
                 }}
                 style={{
                   flex: 1,
-                  padding: '4px 6px',
-                  fontSize: 10.5,
+                  padding: '5px 8px',
+                  fontSize: 11,
                   borderRadius: 4,
-                  background: 'rgba(16, 185, 129, 0.14)',
-                  border: '1px solid rgba(16, 185, 129, 0.35)',
-                  color: '#34D399',
-                  cursor: diagBusy ? 'wait' : 'pointer',
+                  background: 'rgba(14, 165, 233, 0.14)',
+                  border: '1px solid rgba(14, 165, 233, 0.42)',
+                  color: '#7DD3FC',
+                  cursor: 'pointer',
                   fontWeight: 600,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 5,
                 }}
               >
-                Compact DB
-              </button>
-              <button
-                type="button"
-                disabled={diagBusy}
-                data-testid="diag-clear-fp-cache-btn"
-                onClick={() => {
-                  if (!window.insiderview?.system?.clearFootprintClusters) return;
-                  setDiagBusy(true);
-                  setDiagActionMsg(null);
-                  void window.insiderview.system
-                    .clearFootprintClusters()
-                    .then((res) => {
-                      setDiagActionMsg({ text: `Cleared ${res.deletedRows} FP clusters`, isError: false });
-                      setDiagRefreshNonce((n) => n + 1);
-                    })
-                    .catch(() => setDiagActionMsg({ text: 'Clear failed', isError: true }))
-                    .finally(() => setDiagBusy(false));
-                }}
-                style={{
-                  flex: 1,
-                  padding: '4px 6px',
-                  fontSize: 10.5,
-                  borderRadius: 4,
-                  background: 'rgba(245, 158, 11, 0.12)',
-                  border: '1px solid rgba(245, 158, 11, 0.35)',
-                  color: '#FBBF24',
-                  cursor: diagBusy ? 'wait' : 'pointer',
-                  fontWeight: 600,
-                }}
-              >
-                Clear FP
+                <Download size={12} />
+                Export Diagnostics
               </button>
             </div>
-            <button
-              type="button"
-              data-testid="diag-open-data-manager-btn"
-              onClick={() => {
-                setDiagnosticsOpen(false);
-                setStorageManagerOpen(true);
-              }}
-              style={{
-                width: '100%',
-                marginTop: 6,
-                padding: '5px 8px',
-                fontSize: 11,
-                borderRadius: 4,
-                background: 'rgba(99, 102, 241, 0.16)',
-                border: '1px solid rgba(99, 102, 241, 0.42)',
-                color: '#C7D2FE',
-                cursor: 'pointer',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 6,
-              }}
-            >
-              <HardDrive size={12} />
-              Data &amp; Storage Manager
-            </button>
             {diagActionMsg && (
               <div
                 style={{

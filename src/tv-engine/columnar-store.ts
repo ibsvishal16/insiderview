@@ -12,6 +12,7 @@ export interface BarStyleOverride {
   color?: string;
   borderColor?: string;
   wickColor?: string;
+  widthScale?: number;
 }
 
 export function normalizeTimeToSec(time: Time): number {
@@ -119,11 +120,17 @@ export class ColumnarSeriesStore {
         this.highs[targetIdx] = c.high;
         this.lows[targetIdx] = c.low;
         this.closes[targetIdx] = c.close;
-        if (c.color !== undefined || c.borderColor !== undefined || c.wickColor !== undefined) {
+        if (
+          c.color !== undefined ||
+          c.borderColor !== undefined ||
+          c.wickColor !== undefined ||
+          c.widthScale !== undefined
+        ) {
           this.styles.set(targetIdx, {
             color: c.color,
             borderColor: c.borderColor,
             wickColor: c.wickColor,
+            widthScale: c.widthScale,
           });
         } else if (this.styles.has(targetIdx)) {
           this.styles.delete(targetIdx);
@@ -210,11 +217,17 @@ export class ColumnarSeriesStore {
       this.highs[idx] = c.high;
       this.lows[idx] = c.low;
       this.closes[idx] = c.close;
-      if (c.color !== undefined || c.borderColor !== undefined || c.wickColor !== undefined) {
+      if (
+        c.color !== undefined ||
+        c.borderColor !== undefined ||
+        c.wickColor !== undefined ||
+        c.widthScale !== undefined
+      ) {
         this.styles.set(idx, {
           color: c.color,
           borderColor: c.borderColor,
           wickColor: c.wickColor,
+          widthScale: c.widthScale,
         });
       } else {
         this.styles.delete(idx);

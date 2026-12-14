@@ -82,6 +82,8 @@ export interface CandlestickData<TTime = Time> {
   color?: string;
   borderColor?: string;
   wickColor?: string;
+  /** Optional Equivolume proportional body width multiplier (e.g., 0.35 .. 1.45) */
+  widthScale?: number;
 }
 
 export type BarData<TTime = Time> = CandlestickData<TTime>;

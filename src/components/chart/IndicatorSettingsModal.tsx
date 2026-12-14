@@ -37,6 +37,17 @@ const TIMEZONES: Array<{ id: string; label: string }> = [
   { id: 'Europe/London', label: 'Europe/London (GMT, UTC+0)' },
 ];
 
+const MTF_TIMEFRAMES: Array<{ id: NonNullable<IndicatorConfig['mtfTimeframe']>; label: string }> = [
+  { id: 'chart', label: 'Same as chart' },
+  { id: '5m', label: '5 Minutes (5m)' },
+  { id: '15m', label: '15 Minutes (15m)' },
+  { id: '30m', label: '30 Minutes (30m)' },
+  { id: '1h', label: '1 Hour (1h)' },
+  { id: '4h', label: '4 Hours (4h)' },
+  { id: '1D', label: '1 Day (1D)' },
+  { id: '1W', label: '1 Week (1W)' },
+];
+
 const LINE_WIDTHS = [1, 2, 3, 4] as const;
 const LINE_STYLES = [
   { id: 'solid', label: 'Solid' },
@@ -158,6 +169,27 @@ export function getDefaultIndicatorConfig(typeId: string): Partial<IndicatorConf
       showLastValue: true,
       showName: true,
       params: { resetSession: 1, detectDivergence: 0, detectHidden: 1, lookback: 5 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'bar_delta') {
+    return {
+      color: '#089981',
+      upColor: '#089981',
+      downColor: '#F23645',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'candles',
+      showLastValue: true,
+      showName: true,
+      params: {},
       visibility: {
         seconds: true,
         minutes: { enabled: true, min: 1, max: 59 },
@@ -347,6 +379,7 @@ export const IndicatorSettingsModal: React.FC = () => {
         indicator.typeId === 'vwap' || indicator.id.toLowerCase().includes('vwap');
       setDraft({
         ...indicator,
+        mtfTimeframe: indicator.mtfTimeframe ?? 'chart',
         lineWidth: indicator.lineWidth ?? 2,
         lineStyle: indicator.lineStyle ?? 'solid',
         plotType: indicator.plotType ?? 'line',
@@ -483,6 +516,7 @@ export const IndicatorSettingsModal: React.FC = () => {
     const updated: IndicatorConfig = {
       ...draft,
       ...defaults,
+      mtfTimeframe: 'chart',
       id: draft.id,
       name: draft.name,
       enabled: draft.enabled,
@@ -656,6 +690,43 @@ export const IndicatorSettingsModal: React.FC = () => {
           {/* TAB 1: OPTIONS */}
           {activeTab === 'options' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* Universal Multi-Timeframe (MTF) Selector */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <label
+                  htmlFor="indicator-mtf-timeframe-select"
+                  style={{ color: themeColors.text, fontWeight: 600 }}
+                >
+                  Timeframe (MTF)
+                </label>
+                <select
+                  id="indicator-mtf-timeframe-select"
+                  data-testid="indicator-mtf-timeframe-select"
+                  value={draft.mtfTimeframe ?? 'chart'}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      mtfTimeframe: e.target.value as NonNullable<IndicatorConfig['mtfTimeframe']>,
+                    })
+                  }
+                  style={{
+                    width: 220,
+                    padding: '6px 10px',
+                    borderRadius: 4,
+                    background: themeColors.inputBg,
+                    border: `1px solid ${themeColors.inputBorder}`,
+                    color: themeColors.inputText,
+                    fontSize: 13,
+                    outline: 'none',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {MTF_TIMEFRAMES.map((tf) => (
+                    <option key={tf.id} value={tf.id}>
+                      {tf.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
               {isVwap ? (
                 <>
                   {/* Source Dropdown */}
@@ -1256,7 +1327,18 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                     </>
-                  ) : draft.typeId === 'cvd' ? null : draft.typeId === 'pace_of_tape' ? (
+                  ) : draft.typeId === 'cvd' ? null : draft.typeId === 'bar_delta' ? (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: themeColors.subText,
+                        lineHeight: 1.5,
+                        padding: '6px 0',
+                      }}
+                    >
+                      ATAS-style Per-Bar Delta anchored at 0 with intra-bar Max/Min Delta exhaustion wicks. Customize positive &amp; negative bar colors in the Appearance tab.
+                    </div>
+                  ) : draft.typeId === 'pace_of_tape' ? (
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                       <label style={{ color: themeColors.text, fontWeight: 600 }}>Lookback Window</label>
                       <input
@@ -1567,7 +1649,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                 </div>
               )}
 
-              {draft.typeId === 'cvd' && draft.plotType === 'candles' ? (
+              {(draft.typeId === 'cvd' && draft.plotType === 'candles') || draft.typeId === 'bar_delta' ? (
                 <div
                   style={{
                     display: 'flex',

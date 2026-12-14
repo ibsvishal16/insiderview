@@ -6,8 +6,8 @@
  *
  * High-Throughput Micro-Batched Flush + Atomic Rotation Protocol:
  *  1. Incoming live ticks buffer into `pendingLines[]` and flush to `<walDir>/tick_tape_wal.ndjson`
- *     in batched writes (every `flushIntervalMs` = 75ms OR `>= 64` ticks OR immediately on
- *     `flushNow()` / `rotateForCheckpoint()`), avoiding 4 synchronous Windows NTFS syscalls per tick.
+ *     in asynchronous batched writes (every `flushIntervalMs` = 75ms OR `>= 64` ticks). Explicit
+ *     lifecycle/checkpoint operations retain a synchronous compatibility path where required.
  *  2. Before DuckDB checkpoint truncation, `rotateForCheckpoint()` flushes any buffered lines and
  *     atomically renames the active file to `tick_tape_wal.inflight.<ts>.<seq>.ndjson` (with
  *     Windows EPERM/EBUSY retry + copy-and-truncate fallback).
@@ -69,6 +69,13 @@ export class TickTapeJournal {
   private lastFlushedAtMs = 0;
   private pendingLines: string[] = [];
   private flushTimer: NodeJS.Timeout | null = null;
+  private asyncFlushInFlight: Promise<number> | null = null;
+  /**
+   * Lines spliced out of `pendingLines` by `flushPendingAsync` whose async append has not landed yet.
+   * `flushNow` drains them synchronously first so `rotateForCheckpoint` / `readAllPendingTicks` never
+   * miss ticks that are neither buffered nor on disk.
+   */
+  private inFlightLines: string[] | null = null;
   private readonly maxPendingLines = 25_000;
 
   private rotationSeq = 0;
@@ -114,9 +121,21 @@ export class TickTapeJournal {
     this.dirEnsured = true;
   }
 
+  private async syncActiveFile(): Promise<void> {
+    try {
+      const handle = await fs.promises.open(this.activeFilePath, 'a');
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      // No active file is a valid state when the journal has no buffered ticks.
+    }
+  }
+
   /**
-   * Queue ticks into the WAL write buffer and flush cleanly in micro-batches (or immediately
-   * when `sync === true` or batch size reaches `flushBatchThreshold`).
+   * Queue ticks into the WAL write buffer and flush cleanly in asynchronous micro-batches.
    */
   public appendTicks(ticks: readonly TimeSalesTick[], options?: { sync?: boolean }): number {
     if (!this.enabled || ticks.length === 0) return 0;
@@ -133,16 +152,17 @@ export class TickTapeJournal {
     const now = Date.now();
     // Leading + trailing micro-batching: flush immediately when idle (> flushIntervalMs) for 0ms
     // crash durability on single/low-rate ticks, while batching high-frequency WS bursts into 1 write/75ms!
-    if (
-      options?.sync ||
+    if (options?.sync) {
+      this.flushNow();
+    } else if (
       this.pendingLines.length >= this.flushBatchThreshold ||
       (!this.flushTimer && now - this.lastFlushedAtMs >= this.flushIntervalMs)
     ) {
-      this.flushNow();
+      void this.flushPendingAsync();
     } else if (!this.flushTimer) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = null;
-        this.flushNow();
+        void this.flushPendingAsync();
       }, this.flushIntervalMs);
       if (typeof (this.flushTimer as { unref?: () => void }).unref === 'function') {
         (this.flushTimer as { unref: () => void }).unref();
@@ -157,14 +177,21 @@ export class TickTapeJournal {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    if (!this.enabled || this.pendingLines.length === 0) return 0;
+    if (!this.enabled) return 0;
+    // Older in-flight async lines must reach disk before newer pending lines (and before any rotation)
+    if (this.inFlightLines && this.inFlightLines.length > 0) {
+      this.pendingLines = [...this.inFlightLines, ...this.pendingLines];
+      this.inFlightLines = null;
+    }
+    if (this.pendingLines.length === 0) return 0;
     const lines = this.pendingLines.splice(0, this.pendingLines.length);
     this.pendingBytes = 0;
     if (this.activeSizeBytes >= this.maxFileBytes) return 0;
 
     try {
       this.ensureDir();
-      const chunk = `${lines.join('\n')}\n`;
+      // Leading newline terminates any torn trailing line left by a crash/power loss so the first new record never fuses with garbage (blank lines are skipped on read)
+      const chunk = `\n${lines.join('\n')}\n`;
       const chunkBytes = Buffer.byteLength(chunk, 'utf8');
       if (options?.fsync) {
         const fd = fs.openSync(this.activeFilePath, 'a');
@@ -203,6 +230,103 @@ export class TickTapeJournal {
       }
       return 0;
     }
+  }
+
+  /**
+   * Non-blocking ordered WAL flush for live ingestion. Explicit lifecycle/checkpoint calls
+   * may request fsync; regular market ticks never perform synchronous disk I/O on Electron's main thread.
+   */
+  public async flushPendingAsync(options?: { fsync?: boolean; maxPasses?: number }): Promise<number> {
+    if (!this.enabled) return 0;
+    const maxPasses = Math.max(1, options?.maxPasses ?? 2);
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (this.asyncFlushInFlight) {
+      const written = await this.asyncFlushInFlight;
+      if (maxPasses > 1 && written > 0 && this.pendingLines.length > 0) {
+        return written + (await this.flushPendingAsync({ fsync: options?.fsync, maxPasses: maxPasses - 1 }));
+      }
+      if (options?.fsync && this.pendingLines.length === 0) await this.syncActiveFile();
+      return written;
+    }
+    if (this.pendingLines.length === 0) {
+      if (options?.fsync) await this.syncActiveFile();
+      return 0;
+    }
+    if (this.activeSizeBytes >= this.maxFileBytes) return 0;
+
+    const lines = this.pendingLines.splice(0, this.pendingLines.length);
+    this.pendingBytes = 0;
+    this.inFlightLines = lines;
+    // Leading newline terminates any torn trailing line left by a crash/power loss so the first new record never fuses with garbage (blank lines are skipped on read)
+    const chunk = `\n${lines.join('\n')}\n`;
+    const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+    const write = (async () => {
+      let writeStarted = false;
+      try {
+        await fs.promises.mkdir(this.walDir, { recursive: true });
+        this.dirEnsured = true;
+        // A synchronous flushNow (rotation / recovery) already wrote these lines to disk
+        if (this.inFlightLines !== lines) {
+          return lines.length;
+        }
+        writeStarted = true;
+        if (options?.fsync) {
+          const handle = await fs.promises.open(this.activeFilePath, 'a');
+          try {
+            await handle.writeFile(chunk, 'utf8');
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+        } else {
+          await fs.promises.appendFile(this.activeFilePath, chunk, 'utf8');
+        }
+        if (this.inFlightLines === lines) {
+          this.inFlightLines = null;
+        }
+        this.activeSizeBytes += chunkBytes;
+        this.lastFlushedAtMs = Date.now();
+        return lines.length;
+      } catch {
+        this.dirEnsured = false;
+        if (!writeStarted && this.inFlightLines !== lines) {
+          // flushNow already drained these lines synchronously; re-queuing would duplicate them
+          return 0;
+        }
+        if (this.inFlightLines === lines) this.inFlightLines = null;
+        const merged = [...lines, ...this.pendingLines];
+        this.pendingLines =
+          merged.length > this.maxPendingLines
+            ? merged.slice(merged.length - this.maxPendingLines)
+            : merged;
+        this.pendingBytes = this.pendingLines.reduce(
+          (total, line) => total + Buffer.byteLength(line, 'utf8') + 1,
+          0,
+        );
+        if (!this.flushTimer && this.pendingLines.length > 0) {
+          this.flushTimer = setTimeout(() => {
+            this.flushTimer = null;
+            void this.flushPendingAsync();
+          }, Math.max(250, this.flushIntervalMs));
+          this.flushTimer.unref?.();
+        }
+        return 0;
+      }
+    })();
+    this.asyncFlushInFlight = write;
+    const written = await write.finally(() => {
+      if (this.asyncFlushInFlight === write) {
+        this.asyncFlushInFlight = null;
+      }
+    });
+    // Bounded drain: flush at most `maxPasses` rounds so continuous live ticks never starve shutdown/checkpoint
+    if (maxPasses > 1 && written > 0 && this.pendingLines.length > 0) {
+      return written + (await this.flushPendingAsync({ fsync: options?.fsync, maxPasses: maxPasses - 1 }));
+    }
+    return written;
   }
 
   /**
@@ -343,6 +467,11 @@ export class TickTapeJournal {
     return { ticks: recovered, files };
   }
 
+  public async readAllPendingTicksAsync(): Promise<{ ticks: TimeSalesTick[]; files: string[] }> {
+    await this.flushPendingAsync();
+    return this.readAllPendingTicks();
+  }
+
   /**
    * Atomically flush buffered ticks and rotate the active journal file into an inflight segment
    * so concurrent writes go to a brand-new active file while DuckDB checkpoints the rotated segment.
@@ -392,6 +521,14 @@ export class TickTapeJournal {
     }
   }
 
+  public async rotateForCheckpointAsync(): Promise<string | null> {
+    if (this.asyncFlushInFlight) {
+      await this.asyncFlushInFlight.catch(() => {});
+    }
+    await this.flushPendingAsync({ fsync: true, maxPasses: 1 });
+    return this.rotateForCheckpoint();
+  }
+
   /** Delete specific rotated/replayed journal segments after DuckDB checkpoint confirms durability. */
   public commitFiles(filePaths: readonly string[]): void {
     if (!this.enabled) return;
@@ -434,6 +571,17 @@ export class TickTapeJournal {
     };
 
     let removed = 0;
+    if (this.inFlightLines && this.inFlightLines.length > 0) {
+      const keptInFlight: string[] = [];
+      for (const l of this.inFlightLines) {
+        if (lineMatchesInstrument(l)) {
+          removed += 1;
+        } else {
+          keptInFlight.push(l);
+        }
+      }
+      this.inFlightLines = keptInFlight.length > 0 ? keptInFlight : null;
+    }
     if (this.pendingLines.length > 0) {
       const kept: string[] = [];
       let keptBytes = 0;
@@ -493,6 +641,11 @@ export class TickTapeJournal {
     }
 
     return removed;
+  }
+
+  public async purgeInstrumentAsync(instrumentId: string): Promise<number> {
+    await this.flushPendingAsync();
+    return this.purgeInstrument(instrumentId);
   }
 
   public getStats(): TickTapeJournalStats {

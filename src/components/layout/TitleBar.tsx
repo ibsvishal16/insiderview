@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Activity, Minus, Plus, Square, X } from 'lucide-react';
+import { Activity, Keyboard, Minus, Plus, Square, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import type { ChartTabItem } from '../../types/market';
+import { WINDOW_LINK_GROUPS, type WindowLinkGroup } from '../../utils/multiWindowLinkBus';
 
 export interface TitleBarProps {
   showTabs?: boolean;
@@ -16,6 +17,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
   const setActiveChartTab = useAppStore((s) => s.setActiveChartTab);
   const reorderChartTabs = useAppStore((s) => s.reorderChartTabs);
   const authState = useAppStore((s) => s.authState);
+  const windowLinkGroup = useAppStore((s) => s.windowLinkGroup);
+  const setWindowLinkGroup = useAppStore((s) => s.setWindowLinkGroup);
+  const setHotkeyModalOpen = useAppStore((s) => s.setHotkeyModalOpen);
+  const appTheme = useAppStore((s) => s.appTheme);
+  const isLight = appTheme === 'light';
+  const activeLinkGroupObj =
+    WINDOW_LINK_GROUPS.find((g) => g.id === windowLinkGroup) ?? WINDOW_LINK_GROUPS[0];
 
   const windowInstanceIdRef = useRef<string>(
     `win-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -98,6 +106,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
       tabType: tab.tabType,
       optionChainUnderlying: tab.optionChainUnderlying,
       optionChainProvider: tab.optionChainProvider,
+      linkGroup: windowLinkGroup,
       x: dropX,
       y: dropY,
     };
@@ -118,6 +127,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
       } else if (tab.tabType === 'scanner') {
         q.set('view', 'scanner');
       }
+      if (windowLinkGroup) q.set('linkGroup', windowLinkGroup);
       q.set('popout', '1');
       window.open(
         `/?${q.toString()}`,
@@ -609,7 +619,99 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
         <div style={{ flex: 1 }} />
       )}
 
-      {typeof window !== 'undefined' && Boolean(window.insiderview) && (
+      {shouldShowTabs && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            marginRight: '6px',
+            WebkitAppRegion: 'no-drag',
+          } as React.CSSProperties}
+        >
+          {/* Multi-Monitor Window Symbol Link Group */}
+          <label
+            title="Multi-Monitor Window Link Group (syncs symbol across popped-out DOM / Tape / Chart windows)"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '2px 7px',
+              borderRadius: '5px',
+              border: isLight ? `1px solid ${activeLinkGroupObj.color}66` : `1px solid ${activeLinkGroupObj.color}55`,
+              background: isLight ? '#FFFFFF' : `${activeLinkGroupObj.color}18`,
+              boxShadow: isLight ? '0 1px 2px rgba(15, 23, 42, 0.05)' : undefined,
+              cursor: 'pointer',
+            }}
+          >
+            <span
+              style={{
+                width: '7px',
+                height: '7px',
+                borderRadius: '50%',
+                background: activeLinkGroupObj.color,
+                display: 'inline-block',
+              }}
+            />
+            <select
+              data-testid="titlebar-link-group-select"
+              value={windowLinkGroup}
+              onChange={(e) => setWindowLinkGroup(e.target.value as WindowLinkGroup)}
+              style={{
+                background: 'transparent',
+                color: isLight ? '#0F172A' : '#cbd5e1',
+                border: 'none',
+                outline: 'none',
+                fontSize: '10.5px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              {WINDOW_LINK_GROUPS.map((g) => (
+                <option
+                  key={g.id}
+                  value={g.id}
+                  style={{
+                    background: isLight ? '#FFFFFF' : '#111622',
+                    color: isLight ? '#0F172A' : '#e2e8f0',
+                  }}
+                >
+                  {g.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {/* Institutional Hotkey Manager Trigger */}
+          <button
+            type="button"
+            data-testid="titlebar-hotkeys-btn"
+            onClick={() => setHotkeyModalOpen(true)}
+            title="Institutional Hotkey Manager (Ctrl+Shift+K)"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '2px 8px',
+              borderRadius: '5px',
+              border: isLight ? '1px solid #CBD5E1' : '1px solid rgba(148, 163, 184, 0.25)',
+              background: isLight ? '#FFFFFF' : 'rgba(148, 163, 184, 0.08)',
+              color: isLight ? '#1E293B' : '#cbd5e1',
+              boxShadow: isLight ? '0 1px 2px rgba(15, 23, 42, 0.05)' : undefined,
+              fontSize: '10.5px',
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            <Keyboard size={12} color={isLight ? '#334155' : undefined} />
+            <span>Hotkeys</span>
+          </button>
+        </div>
+      )}
+
+      {typeof window !== 'undefined' &&
+        Boolean(window.insiderview) &&
+        !window.insiderview?.__isWebRuntime && (
         <div className="titlebar-controls" data-testid="titlebar-controls">
           <button
             type="button"

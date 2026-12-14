@@ -25,6 +25,7 @@ import {
   type DrawingToolType,
 } from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
+import { isSameInstrumentId } from '../../services/cloudSyncClient';
 import {
   CoalescedCandleFlusher,
   CoalescedQuoteFlusher,
@@ -65,10 +66,11 @@ import {
 } from '../../utils/timeframe';
 import { tickAggregator } from '../../chart-engine/tick-aggregator';
 import {
-  supportsOrderflowFootprintOverlay,
   usesLogicalOrderflowTimeMap,
 } from '../../chart-engine/chart-type-switcher';
-import { PnFKagiCanvasOverlay } from './PnFKagiCanvasOverlay';
+const PnFKagiCanvasOverlay = React.lazy(() =>
+  import('./PnFKagiCanvasOverlay').then((m) => ({ default: m.PnFKagiCanvasOverlay })),
+);
 import { buildDerivedBarFootprintCandles } from '../../chart-engine/orderflow-bars';
 import { formatPipMovement } from '../../utils/pip-calculator';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
@@ -77,7 +79,9 @@ import { buildQuoteTickerSnapshot } from '../../utils/live-price';
 const ChartSettingsModal = React.lazy(() =>
   import('./ChartSettingsModal').then((m) => ({ default: m.ChartSettingsModal }))
 );
-import { DrawingToolSettingsModal } from './DrawingToolSettingsModal';
+const DrawingToolSettingsModal = React.lazy(() =>
+  import('./DrawingToolSettingsModal').then((m) => ({ default: m.DrawingToolSettingsModal })),
+);
 const FRVPSettingsModal = React.lazy(() =>
   import('./FRVPSettingsModal').then((m) => ({ default: m.FRVPSettingsModal }))
 );
@@ -87,6 +91,15 @@ const DeltaProfileSettingsModal = React.lazy(() =>
 const IndicatorsModal = React.lazy(() =>
   import('./IndicatorsModal').then((m) => ({ default: m.IndicatorsModal }))
 );
+const OrderflowMarkersSettingsModal = React.lazy(() =>
+  import('./OrderflowMarkersSettingsModal').then((m) => ({ default: m.OrderflowMarkersSettingsModal }))
+);
+const StructuralSmcSettingsModal = React.lazy(() =>
+  import('./StructuralSmcSettingsModal').then((m) => ({ default: m.StructuralSmcSettingsModal }))
+);
+const CompareSymbolModal = React.lazy(() =>
+  import('./CompareSymbolModal').then((m) => ({ default: m.CompareSymbolModal }))
+);
 const IndicatorSettingsModal = React.lazy(() =>
   import('./IndicatorSettingsModal').then((m) => ({ default: m.IndicatorSettingsModal }))
 );
@@ -95,7 +108,10 @@ const MarketProfileSettingsModal = React.lazy(() =>
 );
 import { DrawingQuickToolbar } from './DrawingQuickToolbar';
 import { FavoriteDrawingFloatingBar } from './FavoriteDrawingFloatingBar';
-import { MarketProfileCanvasOverlay, type MarketProfileCanvasHandle } from './MarketProfileCanvasOverlay';
+import type { MarketProfileCanvasHandle } from './MarketProfileCanvasOverlay';
+const MarketProfileCanvasOverlay = React.lazy(() =>
+  import('./MarketProfileCanvasOverlay').then((m) => ({ default: m.MarketProfileCanvasOverlay })),
+);
 import { type FootprintCanvasHandle } from './FootprintCanvasOverlay';
 import {
   BarStatsMatrixHost,
@@ -104,19 +120,28 @@ import {
   FootprintOverlayHost,
   type ComputedIndicatorOutput,
 } from './ChartLiveOverlays';
-import {
-  VolumeProfileCanvasOverlay,
-  type VolumeProfileCanvasHandle,
-} from './VolumeProfileCanvasOverlay';
-import {
-  DeltaProfileCanvasOverlay,
-  type DeltaProfileCanvasHandle,
-} from './DeltaProfileCanvasOverlay';
+import type { VolumeProfileCanvasHandle } from './VolumeProfileCanvasOverlay';
+const VolumeProfileCanvasOverlay = React.lazy(() =>
+  import('./VolumeProfileCanvasOverlay').then((m) => ({ default: m.VolumeProfileCanvasOverlay })),
+);
+import type { OrderflowMarkersCanvasHandle } from './OrderflowMarkersCanvasOverlay';
+const OrderflowMarkersCanvasOverlay = React.lazy(() =>
+  import('./OrderflowMarkersCanvasOverlay').then((m) => ({ default: m.OrderflowMarkersCanvasOverlay })),
+);
+import type { StructuralAndSmcCanvasHandle } from './StructuralAndSmcCanvasOverlay';
+const StructuralAndSmcCanvasOverlay = React.lazy(() =>
+  import('./StructuralAndSmcCanvasOverlay').then((m) => ({ default: m.StructuralAndSmcCanvasOverlay })),
+);
+import { multiChartSyncBus } from '../../utils/multiChartSyncBus';
+import type { DeltaProfileCanvasHandle } from './DeltaProfileCanvasOverlay';
+const DeltaProfileCanvasOverlay = React.lazy(() =>
+  import('./DeltaProfileCanvasOverlay').then((m) => ({ default: m.DeltaProfileCanvasOverlay })),
+);
 import { ChartTradingOverlay } from './ChartTradingOverlay';
-import {
-  MultiSessionVolumeProfileOverlay,
-  type MultiSessionVolumeProfileHandle,
-} from './MultiSessionVolumeProfileOverlay';
+import type { MultiSessionVolumeProfileHandle } from './MultiSessionVolumeProfileOverlay';
+const MultiSessionVolumeProfileOverlay = React.lazy(() =>
+  import('./MultiSessionVolumeProfileOverlay').then((m) => ({ default: m.MultiSessionVolumeProfileOverlay })),
+);
 import {
   computeVolumeProfile,
   type VolumeProfileResult,
@@ -130,17 +155,20 @@ import { IndicatorQuickToolbar } from './IndicatorQuickToolbar';
 import { VolumeProfileQuickToolbar } from './VolumeProfileQuickToolbar';
 import { DeltaProfileQuickToolbar } from './DeltaProfileQuickToolbar';
 import { OhlcHeader } from './OhlcHeader';
-import { ReplayControlBar } from './ReplayControlBar';
+const ReplayControlBar = React.lazy(() =>
+  import('./ReplayControlBar').then((m) => ({ default: m.ReplayControlBar })),
+);
 import { ChartBuySellWidget } from './ChartBuySellWidget';
 import { ChartVisualOrderOverlay } from './ChartVisualOrderOverlay';
 import {
   TradingSessionsOverlay,
   type TradingSessionsOverlayHandle,
 } from './TradingSessionsOverlay';
-import {
-  VolumeBubblesOverlay,
-  type VolumeBubblesOverlayHandle,
-} from './VolumeBubblesOverlay';
+import type { VolumeBubblesOverlayHandle } from './VolumeBubblesOverlay';
+const VolumeBubblesOverlay = React.lazy(() =>
+  import('./VolumeBubblesOverlay').then((m) => ({ default: m.VolumeBubblesOverlay })),
+);
+import { isForexInstrument } from '../../chart-engine/volume-bubbles';
 import { ChartViewportSvgHost, type ChartViewportSvgHostHandle } from './ChartViewportSvgHost';
 
 function countSignificantDecimals(price: number, maxCap = 8): number {
@@ -476,6 +504,7 @@ const StreamReconnectBanner: React.FC = React.memo(() => {
   const streamError = useAppStore((s) => s.streamError);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
+  const appTheme = useAppStore((s) => s.appTheme);
 
   if (streamState !== 'RECONNECTING' && streamState !== 'ERROR') {
     return null;
@@ -483,6 +512,7 @@ const StreamReconnectBanner: React.FC = React.memo(() => {
 
   const friendlyErr = formatFriendlyFeedMessage(streamError);
   const isReconnecting = streamState === 'RECONNECTING';
+  const isLight = appTheme === 'light';
 
   return (
     <div
@@ -490,12 +520,31 @@ const StreamReconnectBanner: React.FC = React.memo(() => {
       role="status"
       style={{
         background: isReconnecting
-          ? 'rgba(245, 158, 11, 0.10)'
-          : 'rgba(242, 54, 69, 0.10)',
-        borderBottom: `1px solid ${isReconnecting ? 'rgba(251, 191, 36, 0.32)' : 'rgba(242, 54, 69, 0.34)'}`,
-        color: isReconnecting ? '#FDE68A' : '#FCA5A5',
+          ? isLight
+            ? '#FEF3C7'
+            : 'rgba(245, 158, 11, 0.14)'
+          : isLight
+            ? '#FEE2E2'
+            : 'rgba(242, 54, 69, 0.14)',
+        borderBottom: `1px solid ${
+          isReconnecting
+            ? isLight
+              ? '#F59E0B'
+              : 'rgba(251, 191, 36, 0.36)'
+            : isLight
+              ? '#EF4444'
+              : 'rgba(242, 54, 69, 0.38)'
+        }`,
+        color: isReconnecting
+          ? isLight
+            ? '#92400E'
+            : '#FCD34D'
+          : isLight
+            ? '#991B1B'
+            : '#FCA5A5',
         backdropFilter: 'blur(8px)',
-        fontSize: 11,
+        fontSize: 11.5,
+        fontWeight: isLight ? 600 : 500,
         fontFamily: 'var(--font-ui)',
         padding: '5px 14px',
         zIndex: 15,
@@ -506,13 +555,23 @@ const StreamReconnectBanner: React.FC = React.memo(() => {
     >
       <span
         style={{
-          width: 6,
-          height: 6,
+          width: 7,
+          height: 7,
           borderRadius: 99,
-          background: isReconnecting ? '#FBBF24' : '#F87171',
+          background: isReconnecting
+            ? isLight
+              ? '#D97706'
+              : '#FBBF24'
+            : isLight
+              ? '#DC2626'
+              : '#F87171',
           boxShadow: isReconnecting
-            ? '0 0 6px rgba(251, 191, 36, 0.65)'
-            : '0 0 6px rgba(248, 113, 113, 0.65)',
+            ? isLight
+              ? '0 0 0 2px rgba(217, 119, 6, 0.18)'
+              : '0 0 6px rgba(251, 191, 36, 0.65)'
+            : isLight
+              ? '0 0 0 2px rgba(220, 38, 38, 0.18)'
+              : '0 0 6px rgba(248, 113, 113, 0.65)',
           flexShrink: 0,
         }}
       />
@@ -690,6 +749,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     hasGap: false,
   });
   const [svgTick, setSvgTick] = useState(0);
+  const [footprintVersion, setFootprintVersion] = useState(0);
   const [periodAnchorOpens, setPeriodAnchorOpens] = useState<PeriodAnchorOpens>({});
   const intrabar1mAttemptedAtRef = useRef<Map<string, number>>(new Map());
   const periodAnchorAttemptAtRef = useRef<Map<string, number>>(new Map());
@@ -699,6 +759,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const volumeBubblesOverlayRef = useRef<VolumeBubblesOverlayHandle | null>(null);
   const tradingSessionsOverlayRef = useRef<TradingSessionsOverlayHandle | null>(null);
   const deltaProfileOverlayRef = useRef<DeltaProfileCanvasHandle | null>(null);
+  const orderflowMarkersOverlayRef = useRef<OrderflowMarkersCanvasHandle | null>(null);
+  const structuralSmcOverlayRef = useRef<StructuralAndSmcCanvasHandle | null>(null);
+  const isApplyingSyncedCrosshairRef = useRef(false);
   const draftDragStartRef = useRef<{ clientX: number; clientY: number; pt: ChartPoint } | null>(null);
   const [isBrushing, setIsBrushing] = useState(false);
   const [isLoadingOlderHistory, setIsLoadingOlderHistory] = useState(false);
@@ -719,6 +782,24 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const isLoadingCandles = useAppStore((s) => s.isLoadingCandles);
   const chartSettings = useAppStore((s) => s.chartSettings);
   const footprintSettings = useAppStore((s) => s.footprintSettings);
+  const orderflowMarkersSettings = useAppStore((s) => s.orderflowMarkersSettings);
+  const updateOrderflowMarkersSettings = useAppStore((s) => s.updateOrderflowMarkersSettings);
+  const setOrderflowMarkersSettingsModalOpen = useAppStore(
+    (s) => s.setOrderflowMarkersSettingsModalOpen,
+  );
+  const keyLevelsSettings = useAppStore((s) => s.keyLevelsSettings);
+  const updateKeyLevelsSettings = useAppStore((s) => s.updateKeyLevelsSettings);
+  const smcSettings = useAppStore((s) => s.smcSettings);
+  const updateSmcSettings = useAppStore((s) => s.updateSmcSettings);
+  const setStructuralSmcSettingsModalOpen = useAppStore(
+    (s) => s.setStructuralSmcSettingsModalOpen,
+  );
+  const compareOverlayConfig = useAppStore((s) => s.compareOverlayConfig);
+  const mansfieldRsConfig = useAppStore((s) => s.mansfieldRsConfig);
+  const compareBenchCandlesRef = useRef<{ key: string; candles: CanonicalCandle[] }>({
+    key: '',
+    candles: [],
+  });
   const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
   const frvpSettings = useAppStore((s) => s.frvpSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
@@ -737,6 +818,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const updateVDPSettings = useAppStore((s) => s.updateVDPSettings);
   const toggleVDP = useAppStore((s) => s.toggleVDP);
   const [leftIndicatorStackEl, setLeftIndicatorStackEl] = useState<HTMLDivElement | null>(null);
+  const [volumeBubblesHidden, setVolumeBubblesHidden] = useState(false);
   const openDeltaProfileSettingsModal = useAppStore((s) => s.openDeltaProfileSettingsModal);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const marketProfileSettings = useAppStore((s) => s.marketProfileSettings);
@@ -816,21 +898,55 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     footprintOverlayRef.current?.setCandles(filtered);
   }, [isReplayActive, candles]);
 
-  // Bar Replay Auto-Playback Timer
+  const replayGranularity = useAppStore((s) => s.replayGranularity);
+  const replayTicksPerBar = useAppStore((s) => s.replayTicksPerBar);
+
+  // Bar / Tick Replay Auto-Playback Timer
   useEffect(() => {
     if (!isReplayActive || !isReplayPlaying) return;
+    const effectiveIntervalMs =
+      replayGranularity === 'tick'
+        ? Math.max(40, Math.round(replaySpeedMs / Math.max(4, Math.min(60, replayTicksPerBar))))
+        : replaySpeedMs;
     const timer = setInterval(() => {
       const state = useAppStore.getState();
       if (!state.isReplayActive || !state.isReplayPlaying) return;
-      if (state.replayCutIndex >= state.replayFullCandles.length - 1) {
+      const hasRemainingTicks =
+        state.replayGranularity === 'tick' &&
+        state.replayCurrentTicks.length > 0 &&
+        state.replayTickIndex < state.replayCurrentTicks.length - 1;
+      if (state.replayCutIndex >= state.replayFullCandles.length - 1 && !hasRemainingTicks) {
         state.toggleReplayPlay();
         return;
       }
       state.stepReplayForward();
-    }, replaySpeedMs);
+    }, effectiveIntervalMs);
 
     return () => clearInterval(timer);
-  }, [isReplayActive, isReplayPlaying, replaySpeedMs]);
+  }, [isReplayActive, isReplayPlaying, replaySpeedMs, replayGranularity, replayTicksPerBar]);
+
+  // Multi-Chart 60Hz Crosshair Sync Listener (mirrors SecondaryChartSlot cursor onto primary chart)
+  useEffect(() => {
+    return multiChartSyncBus.subscribe((ev) => {
+      const st = useAppStore.getState();
+      const mySlotId = st.activeTabId || 'primary';
+      if (ev.sourceSlotId === mySlotId) return;
+      if (ev.sourceSlotId !== '__broadcast__' && (st.multiChartLayout === '1x' || !st.multiChartSync.crosshair)) return;
+      const ctrl = controllerRef.current;
+      if (!ctrl || ctrl.getIsDisposed()) return;
+      isApplyingSyncedCrosshairRef.current = true;
+      try {
+        if (ev.timeSec === null) {
+          ctrl.clearExternalCrosshairPosition();
+        } else {
+          const sameSym = Boolean(ev.symbol && ev.symbol === st.selectedSymbol);
+          ctrl.setExternalCrosshairPosition(ev.timeSec, sameSym ? ev.price : null);
+        }
+      } finally {
+        isApplyingSyncedCrosshairRef.current = false;
+      }
+    });
+  }, []);
 
   const activeInstrument = useMemo(() => {
     const targetId = (selectedInstrumentId || '').trim().toUpperCase();
@@ -863,9 +979,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   }, [instruments, selectedInstrumentId, selectedSymbol, selectedExchange]);
 
   const isTradeFootprintActive = activeChartType === 'footprint';
-  const isOrderflowBarType = supportsOrderflowFootprintOverlay(activeChartType);
-  const isOrderflowBarFootprintActive = isOrderflowBarType && Boolean(chartSettings.orderflowBarFootprintOverlay);
-  const isFootprintActive = isTradeFootprintActive || isOrderflowBarFootprintActive;
+  // Footprint overlay is intentionally disabled on non-Footprint chart types (Renko, Range, PnF, etc.)
+  // so Renko/derived bars always render crisp solid bodies and never trigger Footprint auto-zoom snaps.
+  const isOrderflowBarFootprintActive = false;
+  const isFootprintActive = isTradeFootprintActive;
 
   const isOrderflowBarFootprintActiveRef = useRef(isOrderflowBarFootprintActive);
   isOrderflowBarFootprintActiveRef.current = isOrderflowBarFootprintActive;
@@ -975,7 +1092,21 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       pipSize,
       settings: chartSettings,
       onCrosshairMove: (legend) => {
+        if (isApplyingSyncedCrosshairRef.current) return;
         setCrosshairData(legend);
+        const st = useAppStore.getState();
+        if (st.multiChartLayout !== '1x' && st.multiChartSync.crosshair) {
+          if (legend && Number.isFinite(legend.timeMs)) {
+            multiChartSyncBus.publishCrosshair({
+              sourceSlotId: st.activeTabId || 'primary',
+              timeSec: Math.floor(legend.timeMs / 1000),
+              price: Number.isFinite(legend.close) ? legend.close : null,
+              symbol: st.selectedSymbol,
+            });
+          } else {
+            multiChartSyncBus.clear(st.activeTabId || 'primary');
+          }
+        }
       },
       onRenkoAtrBoxLocked: (lockKey, boxSize, anchor) => {
         if (!lockKey || typeof boxSize !== 'number' || !Number.isFinite(boxSize) || boxSize <= 0) {
@@ -1050,9 +1181,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       lastCoordSigRef.current = nextSig;
       footprintOverlayRef.current?.requestDraw();
       volumeProfileOverlayRef.current?.requestDraw();
+      orderflowMarkersOverlayRef.current?.requestDraw();
+      structuralSmcOverlayRef.current?.requestDraw();
       deltaProfileOverlayRef.current?.requestDraw();
       multiSessionProfileOverlayRef.current?.requestDraw();
       periodicProfileOverlayRef.current?.requestDraw();
+      marketProfileOverlayRef.current?.requestDraw();
       svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       volumeBubblesOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
@@ -1068,9 +1202,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         lastCoordSigRef.current = nextSig;
         footprintOverlayRef.current?.requestDraw();
         volumeProfileOverlayRef.current?.requestDraw();
+        orderflowMarkersOverlayRef.current?.requestDraw();
+        structuralSmcOverlayRef.current?.requestDraw();
         deltaProfileOverlayRef.current?.requestDraw();
         multiSessionProfileOverlayRef.current?.requestDraw();
         periodicProfileOverlayRef.current?.requestDraw();
+        marketProfileOverlayRef.current?.requestDraw();
         svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
         volumeBubblesOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
         tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
@@ -1388,8 +1525,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           state.setSettingsModalOpen(true, 'volume-bars');
         } else if (state.activeChartType === 'delta-bars') {
           state.setSettingsModalOpen(true, 'delta-bars');
-        } else if (state.activeChartType === 'tick-bars') {
-          state.setSettingsModalOpen(true, 'tick-bars');
         } else if (state.activeChartType === 'reversal-bars') {
           state.setSettingsModalOpen(true, 'reversal-bars');
         } else if (state.activeChartType === 'point-and-figure') {
@@ -1595,7 +1730,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       : isHigherCalendarTf
         ? undefined
         : isFootprintActive
-          ? Math.max(profileBudgets.initialCandleLimit, Math.min(3000, computeThirtyDayBarBudget(activeTimeframe)))
+          ? Math.min(
+              profileBudgets.maxActiveCandles,
+              Math.max(
+                profileBudgets.initialCandleLimit,
+                Math.min(profileBudgets.overlayMaxBars, computeThirtyDayBarBudget(activeTimeframe)),
+              ),
+            )
           : isDerivedLogicalChart
             ? Math.max(profileBudgets.initialCandleLimit, 3_000)
             : profileBudgets.initialCandleLimit;
@@ -1865,10 +2006,19 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             const st = useAppStore.getState();
             setCandlesAndGaps(rec.candles, st.dataGaps, st.candleCoverage, null);
           }
+          const isForexForBubbles = isForexInstrument(activeInstrument ?? null, effectiveInstrumentId || selectedSymbol);
+          const ofmRec = useAppStore.getState().orderflowMarkersSettings;
+          const wantsOrderflowMarkersRec =
+            Boolean(
+              ofmRec?.clusterSearchEnabled ||
+                ofmRec?.absorptionMarkersEnabled ||
+                ofmRec?.divergenceMarkersEnabled,
+            ) && !isForexForBubbles;
           const needsFootprintClusters =
             isTradeFootprintActive ||
             isOrderflowBarFootprintActiveRef.current ||
-            Boolean(useAppStore.getState().chartSettings.showLargeOrderBubbles) ||
+            (Boolean(useAppStore.getState().chartSettings.showLargeOrderBubbles) && !isForexForBubbles) ||
+            wantsOrderflowMarkersRec ||
             drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp');
           if (isMatch && needsFootprintClusters) {
             const tfSec = Math.max(1, getNominalTimeframeDurationSec(activeTimeframe) ?? 60);
@@ -1909,6 +2059,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                   latestCandle: sorted[sorted.length - 1] ?? prev.latestCandle,
                   candleCount: sorted.length,
                 }));
+                setFootprintVersion((v) => (v + 1) % 1_000_000_000);
                 setSvgTick((t) => t + 1);
               })
               .catch(() => {});
@@ -2312,9 +2463,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               String(fpEvent?.symbol || '').toUpperCase() === selectedSymbol.toUpperCase()));
 
         const hasDeltaProfile = drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp');
-        const showVolumeBubbles = Boolean(useAppStore.getState().chartSettings.showLargeOrderBubbles);
+        const isForexForBubbles = isForexInstrument(activeInstrument ?? null, effectiveInstrumentId || selectedSymbol);
+        const showVolumeBubbles =
+          Boolean(useAppStore.getState().chartSettings.showLargeOrderBubbles) && !isForexForBubbles;
+        const ofm = useAppStore.getState().orderflowMarkersSettings;
+        const wantsOrderflowMarkersFp = Boolean(
+          ofm?.clusterSearchEnabled ||
+            ofm?.absorptionMarkersEnabled ||
+            ofm?.divergenceMarkersEnabled,
+        );
         const wantsLiveFp = isTradeFootprintActive || isOrderflowBarFootprintActiveRef.current;
-        if ((wantsLiveFp || hasDeltaProfile || showVolumeBubbles) && isActiveFpMatch && fpEvent?.candle) {
+        if ((wantsLiveFp || hasDeltaProfile || showVolumeBubbles || wantsOrderflowMarkersFp) && isActiveFpMatch && fpEvent?.candle) {
           historicalDataManager.applyLiveFootprint(eventInstId, eventTf, fpEvent);
           const merged = mergeLiveFootprintUpdate(footprintCandlesMapRef.current, fpEvent, {
             expectedInstrumentId: effectiveInstrumentId,
@@ -2332,12 +2491,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             } else if (isTradeFootprintActive) {
               footprintOverlayRef.current?.applyLiveUpdate(fpEvent);
             }
-            if (hasDeltaProfile || showVolumeBubbles) {
+            if (hasDeltaProfile || showVolumeBubbles || wantsOrderflowMarkersFp) {
               const now = Date.now();
               if (now - lastSvgTickTimeRef.current >= 80) {
                 lastSvgTickTimeRef.current = now;
                 svgViewportHostRef.current?.syncNow(false);
                 volumeBubblesOverlayRef.current?.syncNow(false);
+                orderflowMarkersOverlayRef.current?.requestDraw();
               }
             }
             if (!footprintSummaryTimerRef.current) {
@@ -2361,6 +2521,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                   candleCount: footprintCandlesMapRef.current.size,
                   hasGap: anyGap,
                 }));
+                setFootprintVersion((v) => (v + 1) % 1_000_000_000);
               }, 160);
             }
           }
@@ -2385,6 +2546,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     selectedSymbol,
     activeTimeframe,
     activeInstrument?.productType,
+    activeInstrument?.dataProvider,
     isTradeFootprintActive,
     recordLiveCandleUpdate,
     setStreamStatus,
@@ -2466,11 +2628,18 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     footprintCandlesSortedRef.current = [];
     footprintOverlayRef.current?.clear();
     const showVolumeBubbles = Boolean(chartSettings.showLargeOrderBubbles);
-    const isForex = activeInstrument?.productType === 'FOREX';
+    const isForex = isForexInstrument(activeInstrument ?? null, effectiveInstrumentId || selectedSymbol);
+    const wantsOrderflowMarkersFp =
+      Boolean(
+        orderflowMarkersSettings.clusterSearchEnabled ||
+          orderflowMarkersSettings.absorptionMarkersEnabled ||
+          orderflowMarkersSettings.divergenceMarkersEnabled,
+      ) && !isForex;
     if (
       !isFootprintActive &&
       !hasDeltaProfileTool &&
-      (!showVolumeBubbles || isForex)
+      (!showVolumeBubbles || isForex) &&
+      !wantsOrderflowMarkersFp
     ) {
       return;
     }
@@ -2480,9 +2649,21 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     let cancelled = false;
     setFootprintMeta((prev) => ({ ...prev, loading: true, error: null }));
 
-    const thirtyDayBars = computeThirtyDayBarBudget(activeTimeframe);
-    const thirtyDaysStartMs = Date.now() - FOOTPRINT_LOOKBACK_MS;
-    const immediateBars = Math.min(thirtyDayBars, 3000);
+    const profileBudgets = rendererFrameCapController.getProfileBudgets();
+    const targetHistoryBars = Math.min(
+      computeThirtyDayBarBudget(activeTimeframe),
+      profileBudgets.maxActiveCandles,
+    );
+    const timeframeMs = Math.max(
+      1_000,
+      (getNominalTimeframeDurationSec(activeTimeframe) ?? 60) * 1_000,
+    );
+    const historyStartMs = Date.now() - Math.min(FOOTPRINT_LOOKBACK_MS, targetHistoryBars * timeframeMs);
+    const immediateBars = Math.min(
+      targetHistoryBars,
+      Math.max(profileBudgets.initialCandleLimit, profileBudgets.overlayMaxBars),
+    );
+    const historyPageSize = Math.max(250, Math.min(3000, profileBudgets.overlayMaxBars * 4));
     const fpIdentity = effectiveInstrumentId || selectedSymbol;
 
     const existingSeries = historicalDataManager.getSeriesWindow(fpIdentity, activeTimeframe);
@@ -2546,6 +2727,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         candleCount: sortedMerged.length,
         hasGap,
       });
+      setFootprintVersion((v) => (v + 1) % 1_000_000_000);
       setSvgTick((t) => t + 1);
       return sortedMerged;
     };
@@ -2555,8 +2737,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       symbol: selectedSymbol,
       timeframe: activeTimeframe,
       limit: immediateBars,
-      ...(immediateBars >= thirtyDayBars ? { startTimeMs: thirtyDaysStartMs } : {}),
-      maxActiveFootprintCandles: Math.max(45_000, thirtyDayBars),
+      ...(immediateBars >= targetHistoryBars ? { startTimeMs: historyStartMs } : {}),
+      maxActiveFootprintCandles: targetHistoryBars,
     });
     void fpLoader
       .then(async (fpWindow) => {
@@ -2567,11 +2749,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           false,
         );
 
-        // For sub-15m dense timeframes (5m/3m/1m), progressively backfill remaining older chunks back to 30 days
-        if (isFootprintActive && thirtyDayBars > immediateBars && fpWindow.hasMoreBefore && sortedMerged.length > 0) {
+        // For dense timeframes, progressively backfill older chunks within the active hardware-profile budget.
+        if (isFootprintActive && targetHistoryBars > immediateBars && fpWindow.hasMoreBefore && sortedMerged.length > 0) {
           let oldestMs = sortedMerged[0].candleOpenMs;
-          const maxBudget = Math.max(50_000, thirtyDayBars);
-          for (let step = 0; step < 20 && !cancelled && oldestMs > thirtyDaysStartMs; step += 1) {
+          const maxBudget = targetHistoryBars;
+          for (let step = 0; step < 20 && !cancelled && oldestMs > historyStartMs; step += 1) {
             await new Promise((r) => setTimeout(r, 10));
             if (cancelled) break;
 
@@ -2583,7 +2765,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 instrumentId: effectiveInstrumentId,
                 symbol: selectedSymbol,
                 timeframe: activeTimeframe,
-                pageSize: 3000,
+                pageSize: historyPageSize,
                 maxActiveCandles: maxBudget,
               }),
               historicalDataManager.loadOlderFootprintPage({
@@ -2591,7 +2773,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 symbol: selectedSymbol,
                 timeframe: activeTimeframe,
                 endTimeMs: oldestMs - 1,
-                limit: 3000,
+                limit: historyPageSize,
                 maxActiveFootprintCandles: maxBudget,
               }),
             ]);
@@ -2638,6 +2820,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     connectionState,
     hasDeltaProfileTool,
     chartSettings.showLargeOrderBubbles,
+    orderflowMarkersSettings.clusterSearchEnabled,
+    orderflowMarkersSettings.absorptionMarkersEnabled,
+    orderflowMarkersSettings.divergenceMarkersEnabled,
     setCandlesAndGaps,
   ]);
 
@@ -2858,6 +3043,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     derivedAutoChainCountRef.current = 0;
     controller.setChartType(activeChartType);
     chartPricePublisherRef.current();
+    volumeBubblesOverlayRef.current?.syncNow(false);
     if (isOrderflowBarFootprintActiveRef.current) {
       syncDerivedBarFootprintsRef.current();
     }
@@ -2928,7 +3114,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     if (!candleLoadError || candles.length > 0) return;
     const match = /(?:rate-limit cooldown:\s*|cooling down\s*)(\d+)s/i.exec(candleLoadError);
     if (!match) return;
-    const waitSec = Math.max(2, Math.min(35, Number(match[1]) + 1));
+    // Dukascopy can return escalating cooldowns (up to 180s via Retry-After).
+    // Retrying every 35s during a longer cooldown only repeats a guaranteed local rejection.
+    const waitSec = Math.max(2, Math.min(180, Number(match[1]) + 1));
     const timer = setTimeout(() => {
       useAppStore.getState().bumpProviderConfigVersion();
     }, waitSec * 1_000);
@@ -2943,6 +3131,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
     controller.applySettings(chartSettings);
     chartPricePublisherRef.current();
+    volumeBubblesOverlayRef.current?.syncNow(false);
   }, [chartSettings]);
 
   // 5A. Sync active instrument's native Exchange timezone for 'EXCHANGE' timezone mode
@@ -2990,20 +3179,20 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     overlay.requestDraw();
   };
 
+  // Auto-heal any legacy persisted or HMR-retained `orderflowBarFootprintOverlay: true`
+  // so Renko / Range / PnF / derived bars always render crisp solid native bodies.
   useEffect(() => {
-    if (isOrderflowBarFootprintActive) {
-      const ctrl = controllerRef.current;
-      // Auto-zoom to readable ATAS cluster width if bars are currently squeezed too narrow
-      if (ctrl && ctrl.getBarSpacing() < 24) {
-        ctrl.zoomToBarSpacing(52);
-      }
-      syncDerivedBarFootprintsRef.current();
-    } else if (isTradeFootprintActive) {
+    if (chartSettings.orderflowBarFootprintOverlay) {
+      updateChartSettings({ orderflowBarFootprintOverlay: false });
+    }
+  }, [chartSettings.orderflowBarFootprintOverlay, updateChartSettings]);
+
+  useEffect(() => {
+    if (isTradeFootprintActive) {
       footprintOverlayRef.current?.setCandles(footprintCandlesSortedRef.current);
       footprintOverlayRef.current?.requestDraw();
     }
   }, [
-    isOrderflowBarFootprintActive,
     isTradeFootprintActive,
     activeChartType,
     candles,
@@ -3011,31 +3200,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     activeTimeframe,
     selectedSymbol,
     effectiveInstrumentId,
-    chartSettings.rangeBarMode,
-    chartSettings.rangeBarVariant,
-    chartSettings.rangeBarSize,
-    chartSettings.rangeBarReversalMultiplier,
-    chartSettings.rangeBarMinVolume,
-    chartSettings.rangeBarWickless,
-    chartSettings.volumeBarSize,
-    chartSettings.deltaBarSize,
-    chartSettings.tickBarSize,
-    chartSettings.reversalBarMinMove,
-    chartSettings.reversalBarReversalSize,
-    chartSettings.pnfBoxMethod,
-    chartSettings.pnfBoxSize,
-    chartSettings.pnfReversalBoxes,
-    chartSettings.pnfSource,
-    chartSettings.kagiReversalMode,
-    chartSettings.kagiReversalAmount,
-    chartSettings.lineBreakCount,
-    chartSettings.renkoMethod,
-    chartSettings.renkoSource,
-    chartSettings.renkoWicks,
-    chartSettings.renkoBoxSize,
-    chartSettings.renkoAtrPeriod,
-    chartSettings.renkoAtrMultiplier,
-    chartSettings.renkoAtrTimeframe,
   ]);
 
   // 6. Sync App Theme, Seconds X-axis mode, Technical Indicators, and Crosshair mode
@@ -3062,6 +3226,100 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   }, [activePythonOverlays, activePythonMarkers]);
 
   useEffect(() => {
+    const applyCompareToController = (benchCandles: CanonicalCandle[]) => {
+      controllerRef.current?.setCompareAndRsData(
+        benchCandles,
+        compareOverlayConfig,
+        mansfieldRsConfig,
+      );
+      const bounds = controllerRef.current?.getPlotAreaBounds();
+      if (bounds && bounds.width > 0 && bounds.height > 0) {
+        lastPlotBoundsRef.current = bounds;
+        setPlotBounds(bounds);
+      }
+      setSvgTick((t) => t + 1);
+    };
+
+    const needsBenchmark =
+      (compareOverlayConfig.enabled && compareOverlayConfig.hidden !== true) ||
+      (mansfieldRsConfig.enabled && mansfieldRsConfig.hidden !== true);
+    if (!needsBenchmark) {
+      applyCompareToController([]);
+      return;
+    }
+    const benchSymbol = (
+      (compareOverlayConfig.enabled ? compareOverlayConfig.benchmarkSymbol : mansfieldRsConfig.benchmarkSymbol) ||
+      'BTCUSDT'
+    ).toUpperCase();
+    const explicitId = compareOverlayConfig.enabled
+      ? compareOverlayConfig.benchmarkInstrumentId
+      : mansfieldRsConfig.benchmarkInstrumentId;
+    const sameSymbolInstruments = instruments.filter((inst) => inst.symbol.toUpperCase() === benchSymbol);
+    const activeProv = activeInstrument?.dataProvider?.toUpperCase() ?? '';
+    const preferredInstrument =
+      (explicitId ? instruments.find((inst) => inst.id === explicitId) : undefined) ||
+      (activeProv
+        ? sameSymbolInstruments.find((inst) => inst.dataProvider?.toUpperCase() === activeProv)
+        : undefined) ||
+      sameSymbolInstruments.find((inst) => inst.productType === 'SPOT') ||
+      sameSymbolInstruments[0];
+    const benchInstrumentId = explicitId || preferredInstrument?.id;
+    const requestedLimit = Math.max(500, Math.min(2000, candles.length + 50));
+    const cacheKey = `${benchInstrumentId || benchSymbol}:${activeTimeframe}:${requestedLimit}`;
+
+    if (compareBenchCandlesRef.current.key === cacheKey && compareBenchCandlesRef.current.candles.length >= 2) {
+      applyCompareToController(compareBenchCandlesRef.current.candles);
+      return;
+    }
+
+    let cancelled = false;
+    const candidateIds: Array<string | undefined> = [];
+    if (benchInstrumentId) candidateIds.push(benchInstrumentId);
+    for (const inst of sameSymbolInstruments) {
+      if (!candidateIds.includes(inst.id)) candidateIds.push(inst.id);
+    }
+    if (candidateIds.length === 0) candidateIds.push(undefined);
+
+    void (async () => {
+      for (const candidateId of candidateIds) {
+        if (cancelled) return;
+        try {
+          const resp = await backendClient.fetchCandles({
+            symbol: benchSymbol,
+            instrumentId: candidateId,
+            timeframe: activeTimeframe,
+            limit: requestedLimit,
+            autoBackfill: true,
+          });
+          if (cancelled) return;
+          const benchCandles = Array.isArray(resp?.candles) ? resp.candles : [];
+          if (benchCandles.length >= 2) {
+            compareBenchCandlesRef.current = { key: cacheKey, candles: benchCandles };
+            applyCompareToController(benchCandles);
+            return;
+          }
+        } catch {
+          // Try next matching instrument provider
+        }
+      }
+      if (!cancelled) {
+        applyCompareToController([]);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    compareOverlayConfig,
+    mansfieldRsConfig,
+    activeTimeframe,
+    activeInstrument?.dataProvider,
+    instruments,
+    candles.length,
+  ]);
+
+  useEffect(() => {
     controllerRef.current?.setCrosshairVisible(activeDrawingTool !== 'cursor');
     setDraftPoints([]);
     setHoverPoint(null);
@@ -3078,7 +3336,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         ? []
         : drawings.filter(
             (d) =>
-              (d.instrumentId === currentInstrumentKey ||
+              (isSameInstrumentId(d.instrumentId, currentInstrumentKey) ||
                 d.instrumentId === selectedSymbol ||
                 d.instrumentId === `SYM:${selectedSymbol}`) &&
               isDrawingVisibleOnTimeframe(d, activeTimeframe),
@@ -3091,7 +3349,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         ? drawings.find(
             (d) =>
               d.id === selectedDrawingId &&
-              (d.instrumentId === currentInstrumentKey ||
+              (isSameInstrumentId(d.instrumentId, currentInstrumentKey) ||
                 d.instrumentId === selectedSymbol ||
                 d.instrumentId === `SYM:${selectedSymbol}`),
           ) ?? null
@@ -3350,11 +3608,19 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         stopPrice = roundPrice(isLong ? hit.pt.price - baseDelta : hit.pt.price + baseDelta);
       }
 
+      const liveEquity = useAppStore.getState().paperAccount.equity;
       const newObj = createDrawingForTool(activeDrawingTool, [
         hit.pt,
         { timeSec: endTimeSec, price: targetPrice },
         { timeSec: endTimeSec, price: stopPrice },
       ]);
+      const savedDefaults = useAppStore.getState().drawingToolDefaults?.[activeDrawingTool];
+      if (!savedDefaults?.accountSize && Number.isFinite(liveEquity) && liveEquity > 0) {
+        newObj.accountSize = Math.round(liveEquity);
+      }
+      if (savedDefaults?.riskValue === undefined) {
+        newObj.riskValue = 0.01; // Institutional 1% default risk per trade
+      }
       addDrawing(newObj);
       setSelectedDrawingId(newObj.id);
       finishActiveDrawing();
@@ -9463,7 +9729,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void fetchOptionsData();
-    }, 2500);
+    }, 15_000);
     return () => {
       isMounted = false;
       clearInterval(interval);
@@ -10249,6 +10515,83 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             );
           })()}
 
+          {chartSettings.showLargeOrderBubbles && (
+            <div
+              className={`chart-indicator-status-row${volumeBubblesHidden ? ' hidden' : ''}`}
+              data-testid="indicator-status-volume-bubbles"
+              style={{ pointerEvents: 'auto' }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                useAppStore.getState().setSettingsModalOpen(true, 'big-trades');
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  backgroundColor: chartSettings.bigTradesBuyColor || '#22C55E',
+                  flexShrink: 0,
+                  opacity: volumeBubblesHidden ? 0.4 : 1,
+                }}
+              />
+              <span
+                style={{
+                  color: volumeBubblesHidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                  fontWeight: 600,
+                  textDecoration: volumeBubblesHidden ? 'line-through' : 'none',
+                }}
+              >
+                Volume Bubbles
+              </span>
+              <div className="indicator-status-actions">
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="volume-bubbles-hide-btn"
+                  title={volumeBubblesHidden ? 'Show Volume Bubbles' : 'Hide Volume Bubbles'}
+                  aria-label={volumeBubblesHidden ? 'Show Volume Bubbles' : 'Hide Volume Bubbles'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setVolumeBubblesHidden((prev) => !prev);
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  {volumeBubblesHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="volume-bubbles-settings-btn"
+                  title="Volume Bubbles Settings"
+                  aria-label="Volume Bubbles Settings"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    useAppStore.getState().setSettingsModalOpen(true, 'big-trades');
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <Settings size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn danger"
+                  data-testid="volume-bubbles-remove-btn"
+                  title="Remove Volume Bubbles"
+                  aria-label="Remove Volume Bubbles"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setVolumeBubblesHidden(false);
+                    updateChartSettings({ showLargeOrderBubbles: false });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Portal slot for Volume Profile (VRVP), Delta Profile (VDP), and Market Profile (TPO) HUD pills */}
           <div
             ref={setLeftIndicatorStackEl}
@@ -10301,98 +10644,140 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           replayMaxTimestampMs={isOrderflowBarFootprintActive ? null : replayMaxTimestampMs}
         />
 
-        <PnFKagiCanvasOverlay
-          activeChartType={activeChartType}
-          controllerRef={controllerRef}
-          plotBounds={plotBounds}
-          chartSettings={chartSettings}
-          isCandleVisible={isCandleVisible}
-          isFootprintOverlayActive={isOrderflowBarFootprintActive}
-          svgTick={svgTick}
-        />
+        <React.Suspense fallback={null}>
+          {(activeChartType === 'point-and-figure' || activeChartType === 'kagi') && (
+            <PnFKagiCanvasOverlay
+              activeChartType={activeChartType}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              chartSettings={chartSettings}
+              isCandleVisible={isCandleVisible}
+              isFootprintOverlayActive={isOrderflowBarFootprintActive}
+              svgTick={svgTick}
+            />
+          )}
 
-        <VolumeProfileCanvasOverlay
-          ref={volumeProfileOverlayRef}
-          controllerRef={controllerRef}
-          plotBounds={plotBounds}
-          candles={candles}
-          footprintCandlesMapRef={footprintCandlesMapRef}
-          instrument={activeInstrument ?? null}
-          settings={volumeProfileSettings}
-          appTheme={appTheme}
-          svgTick={svgTick}
-          onUpdateSettings={updateVolumeProfileSettings}
-          onToggleOff={toggleVolumeProfile}
-          hudPortalContainer={leftIndicatorStackEl}
-        />
+          {volumeProfileSettings.enabled && (
+            <VolumeProfileCanvasOverlay
+              ref={volumeProfileOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              footprintCandlesMapRef={footprintCandlesMapRef}
+              instrument={activeInstrument ?? null}
+              settings={volumeProfileSettings}
+              appTheme={appTheme}
+              svgTick={svgTick}
+              onUpdateSettings={updateVolumeProfileSettings}
+              onToggleOff={toggleVolumeProfile}
+              hudPortalContainer={leftIndicatorStackEl}
+            />
+          )}
 
-        {vdpSettings.enabled && (
-          <DeltaProfileCanvasOverlay
-            ref={deltaProfileOverlayRef}
+          <OrderflowMarkersCanvasOverlay
+            ref={orderflowMarkersOverlayRef}
             controllerRef={controllerRef}
             plotBounds={plotBounds}
             candles={candles}
             footprintCandlesMapRef={footprintCandlesMapRef}
+            footprintVersion={footprintMeta.candleCount}
             instrument={activeInstrument ?? null}
-            settings={vdpSettings}
+            settings={orderflowMarkersSettings}
             appTheme={appTheme}
-            timeframe={activeTimeframe}
             svgTick={svgTick}
-            onUpdateSettings={updateVDPSettings}
-            onToggleOff={toggleVDP}
+            isReplayActive={isReplayActive}
+            replayMaxTimestampMs={replayMaxTimestampMs}
+            onUpdateSettings={updateOrderflowMarkersSettings}
+            onOpenSettings={() => setOrderflowMarkersSettingsModalOpen(true)}
             hudPortalContainer={leftIndicatorStackEl}
           />
-        )}
 
-        <MarketProfileCanvasOverlay
-          ref={marketProfileOverlayRef}
-          controllerRef={controllerRef}
-          plotBounds={plotBounds}
-          active={isMarketProfileActive}
-          candles={candles}
-          instrument={activeInstrument ?? null}
-          settings={marketProfileSettings}
-          appTheme={appTheme}
-          svgTick={svgTick}
-          onUpdateSettings={updateMarketProfileSettings}
-          onToggleOff={toggleMarketProfile}
-          onOpenSettings={openMarketProfileSettingsModal}
-          hudPortalContainer={leftIndicatorStackEl}
-        />
-
-        {svpSettings.enabled && (
-          <MultiSessionVolumeProfileOverlay
-            ref={multiSessionProfileOverlayRef}
+          <StructuralAndSmcCanvasOverlay
+            ref={structuralSmcOverlayRef}
             controllerRef={controllerRef}
             plotBounds={plotBounds}
             candles={candles}
-            footprintCandlesMapRef={footprintCandlesMapRef}
             instrument={activeInstrument ?? null}
-            mode="session"
-            settings={svpSettings}
+            keyLevelsSettings={keyLevelsSettings}
+            smcSettings={smcSettings}
             appTheme={appTheme}
-            timeframe={activeTimeframe}
             svgTick={svgTick}
-            onBoundsCalculated={handleSvpBoundsCalculated}
+            onUpdateKeyLevels={updateKeyLevelsSettings}
+            onUpdateSmc={updateSmcSettings}
+            onOpenSettings={(tab) => setStructuralSmcSettingsModalOpen(true, tab)}
+            hudPortalContainer={leftIndicatorStackEl}
           />
-        )}
 
-        {pvpSettings.enabled && (
-          <MultiSessionVolumeProfileOverlay
-            ref={periodicProfileOverlayRef}
-            controllerRef={controllerRef}
-            plotBounds={plotBounds}
-            candles={candles}
-            footprintCandlesMapRef={footprintCandlesMapRef}
-            instrument={activeInstrument ?? null}
-            mode="periodic"
-            settings={pvpSettings}
-            appTheme={appTheme}
-            timeframe={activeTimeframe}
-            svgTick={svgTick}
-            onBoundsCalculated={handlePvpBoundsCalculated}
-          />
-        )}
+          {vdpSettings.enabled && (
+            <DeltaProfileCanvasOverlay
+              ref={deltaProfileOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              footprintCandlesMapRef={footprintCandlesMapRef}
+              instrument={activeInstrument ?? null}
+              settings={vdpSettings}
+              appTheme={appTheme}
+              timeframe={activeTimeframe}
+              svgTick={svgTick}
+              onUpdateSettings={updateVDPSettings}
+              onToggleOff={toggleVDP}
+              hudPortalContainer={leftIndicatorStackEl}
+            />
+          )}
+
+          {isMarketProfileActive && (
+            <MarketProfileCanvasOverlay
+              ref={marketProfileOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              active={isMarketProfileActive}
+              candles={candles}
+              instrument={activeInstrument ?? null}
+              settings={marketProfileSettings}
+              appTheme={appTheme}
+              svgTick={svgTick}
+              onUpdateSettings={updateMarketProfileSettings}
+              onToggleOff={toggleMarketProfile}
+              onOpenSettings={openMarketProfileSettingsModal}
+              hudPortalContainer={leftIndicatorStackEl}
+            />
+          )}
+
+          {svpSettings.enabled && (
+            <MultiSessionVolumeProfileOverlay
+              ref={multiSessionProfileOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              footprintCandlesMapRef={footprintCandlesMapRef}
+              instrument={activeInstrument ?? null}
+              mode="session"
+              settings={svpSettings}
+              appTheme={appTheme}
+              timeframe={activeTimeframe}
+              svgTick={svgTick}
+              onBoundsCalculated={handleSvpBoundsCalculated}
+            />
+          )}
+
+          {pvpSettings.enabled && (
+            <MultiSessionVolumeProfileOverlay
+              ref={periodicProfileOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              footprintCandlesMapRef={footprintCandlesMapRef}
+              instrument={activeInstrument ?? null}
+              mode="periodic"
+              settings={pvpSettings}
+              appTheme={appTheme}
+              timeframe={activeTimeframe}
+              svgTick={svgTick}
+              onBoundsCalculated={handlePvpBoundsCalculated}
+            />
+          )}
+        </React.Suspense>
 
         <ChartViewportSvgHost
           ref={svgViewportHostRef}
@@ -11135,17 +11520,22 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           candles={candles}
           svgTick={svgTick}
         />
-        <VolumeBubblesOverlay
-          ref={volumeBubblesOverlayRef}
-          controllerRef={controllerRef}
-          plotBounds={plotBounds}
-          candles={candles}
-          footprintCandlesMapRef={footprintCandlesMapRef}
-          instrument={activeInstrument ?? null}
-          selectedSymbol={selectedSymbol}
-          timeframe={activeTimeframe}
-          svgTick={svgTick}
-        />
+        <React.Suspense fallback={null}>
+          <VolumeBubblesOverlay
+            ref={volumeBubblesOverlayRef}
+            controllerRef={controllerRef}
+            plotBounds={plotBounds}
+            candles={candles}
+            footprintCandlesMapRef={footprintCandlesMapRef}
+            instrument={activeInstrument ?? null}
+            selectedSymbol={selectedSymbol}
+            timeframe={activeTimeframe}
+            activeChartType={activeChartType}
+            footprintVersion={footprintVersion}
+            hidden={volumeBubblesHidden}
+            svgTick={svgTick}
+          />
+        </React.Suspense>
 
         {textDraftPoint && (
           <div
@@ -11200,30 +11590,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           </div>
         )}
 
-        {isLoadingOlderHistory && (
-          <div
-            data-testid="historical-loading-pill"
-            role="status"
-            style={{
-              position: 'absolute',
-              top: 40,
-              left: 14,
-              zIndex: 14,
-              pointerEvents: 'none',
-              background: 'rgba(19, 23, 34, 0.85)',
-              border: '1px solid rgba(41, 98, 255, 0.45)',
-              color: '#93C5FD',
-              fontSize: 11,
-              fontFamily: 'var(--font-ui)',
-              padding: '3px 9px',
-              borderRadius: 6,
-            }}
-          >
-            Loading older history…
-          </div>
-        )}
+        {/* Silent TradingView-style left-scroll historical backfill (no intrusive loading pill) */}
+        {void isLoadingOlderHistory}
 
-        {validCandleCount === 0 && (
+        {validCandleCount === 0 && !isLoadingCandles && (
           <div
             data-testid="chart-empty-state"
             style={{
@@ -11474,7 +11844,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             </button>
           </div>
         )}
-        <ReplayControlBar />
+        <React.Suspense fallback={null}>
+          <ReplayControlBar />
+        </React.Suspense>
 
         {/* Insiderview Brand Mark / Watermark Logo on Chart */}
         <div
@@ -11510,12 +11882,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         );
       })()}
 
-      <DrawingToolSettingsModal />
       <React.Suspense fallback={null}>
+        <DrawingToolSettingsModal />
         <ChartSettingsModal />
         <FRVPSettingsModal />
         <DeltaProfileSettingsModal />
         <IndicatorsModal />
+        <OrderflowMarkersSettingsModal />
+        <StructuralSmcSettingsModal />
+        <CompareSymbolModal />
         <IndicatorSettingsModal />
         {isMarketProfileSettingsOpen && <MarketProfileSettingsModal />}
       </React.Suspense>
@@ -11717,53 +12092,70 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             </button>
           )}
 
-          {(selectedIndicatorId || indicators.length > 0) && (
-            <>
-              <div className="context-menu-divider" />
-              <div className="context-menu-group-label">Indicators</div>
-              {selectedIndicatorId &&
-                indicators.some((ind) => ind.id === selectedIndicatorId) && (
+          {(() => {
+            const hasAnyOrderflowOrProfile =
+              orderflowMarkersSettings.dynamicLevelsEnabled ||
+              orderflowMarkersSettings.clusterSearchEnabled ||
+              orderflowMarkersSettings.absorptionMarkersEnabled ||
+              orderflowMarkersSettings.divergenceMarkersEnabled ||
+              keyLevelsSettings.enabled ||
+              smcSettings.enabled ||
+              volumeProfileSettings.enabled ||
+              svpSettings.enabled ||
+              pvpSettings.enabled ||
+              vdpSettings.enabled ||
+              isMarketProfileActive ||
+              Boolean(chartSettings.showLargeOrderBubbles);
+            const hasAnyActiveIndicators = indicators.length > 0 || hasAnyOrderflowOrProfile;
+            if (!selectedIndicatorId && !hasAnyActiveIndicators) return null;
+            return (
+              <>
+                <div className="context-menu-divider" />
+                <div className="context-menu-group-label">Indicators</div>
+                {selectedIndicatorId &&
+                  indicators.some((ind) => ind.id === selectedIndicatorId) && (
+                    <button
+                      type="button"
+                      className="context-menu-item danger"
+                      data-testid="ctx-remove-selected-indicator"
+                      onClick={() => {
+                        removeIndicator(selectedIndicatorId);
+                        setContextMenu(null);
+                      }}
+                    >
+                      Remove Selected Indicator
+                    </button>
+                  )}
+                {hasAnyActiveIndicators && (
                   <button
                     type="button"
                     className="context-menu-item danger"
-                    data-testid="ctx-remove-selected-indicator"
+                    data-testid="ctx-remove-all-indicators"
                     onClick={() => {
-                      removeIndicator(selectedIndicatorId);
+                      clearAllIndicators();
                       setContextMenu(null);
                     }}
                   >
-                    Remove Selected Indicator
+                    Remove All Indicators
                   </button>
                 )}
-              {indicators.length > 0 && (
-                <button
-                  type="button"
-                  className="context-menu-item danger"
-                  data-testid="ctx-remove-all-indicators"
-                  onClick={() => {
-                    clearAllIndicators();
-                    setContextMenu(null);
-                  }}
-                >
-                  Remove All Indicators
-                </button>
-              )}
-              {(visibleDrawings.length > 0 || indicators.length > 0) && (
-                <button
-                  type="button"
-                  className="context-menu-item danger"
-                  data-testid="ctx-remove-both"
-                  onClick={() => {
-                    clearDrawings(currentInstrumentKey);
-                    clearAllIndicators();
-                    setContextMenu(null);
-                  }}
-                >
-                  Remove Drawings & Indicators
-                </button>
-              )}
-            </>
-          )}
+                {(visibleDrawings.length > 0 || hasAnyActiveIndicators) && (
+                  <button
+                    type="button"
+                    className="context-menu-item danger"
+                    data-testid="ctx-remove-both"
+                    onClick={() => {
+                      clearDrawings(currentInstrumentKey);
+                      clearAllIndicators();
+                      setContextMenu(null);
+                    }}
+                  >
+                    Remove Drawings &amp; Indicators
+                  </button>
+                )}
+              </>
+            );
+          })()}
 
           {contextMenu.priceAtCursor !== null && contextMenu.priceAtCursor !== undefined && (
             <>

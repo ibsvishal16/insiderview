@@ -967,13 +967,29 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
               Array<{ id?: string | number; p?: number | string; q?: number | string; T?: number; m?: boolean }>
             >(`${this.futuresMirrorBaseUrl}/market_data/trade_history?${mqs.toString()}`, this.timeoutMs);
             if (Array.isArray(mRows) && mRows.length > 0) {
-              rawTrades = mRows.map((r, idx) => ({
-                a: r.id ?? `${r.T ?? Date.now()}-${idx}`,
-                p: r.p ?? 0,
-                q: r.q ?? 0,
-                T: Number(r.T ?? Date.now()),
-                m: Boolean(r.m),
-              }));
+              // Deterministic synthetic ID when the mirror omits `id`: fingerprint + occurrence count within
+              // this batch. Using the array index made the same trade get a different ID on every poll,
+              // which persisted duplicate ticks and inflated volume / footprint totals.
+              const seenFp = new Map<string, number>();
+              rawTrades = mRows.map((r) => {
+                const ts = Number(r.T ?? Date.now());
+                let id: string | number;
+                if (r.id !== undefined && r.id !== null && r.id !== '') {
+                  id = r.id;
+                } else {
+                  const fp = `${ts}-${r.p ?? 0}-${r.q ?? 0}-${r.m ? 'S' : 'B'}`;
+                  const occ = seenFp.get(fp) ?? 0;
+                  seenFp.set(fp, occ + 1);
+                  id = `${fp}-${occ}`;
+                }
+                return {
+                  a: id,
+                  p: r.p ?? 0,
+                  q: r.q ?? 0,
+                  T: ts,
+                  m: Boolean(r.m),
+                };
+              });
               mirrorSucceeded = true;
               this.activeFuturesEndpoint = this.futuresMirrorBaseUrl;
             }

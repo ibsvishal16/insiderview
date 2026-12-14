@@ -1,0 +1,2039 @@
+import React, { memo, useMemo, useState } from 'react';
+import {
+  Activity,
+  ArrowDownToLine,
+  ArrowDownRight,
+  ArrowUpRight,
+  BarChart3,
+  Bell,
+  Briefcase,
+  CheckCircle2,
+  Cloud,
+  Flame,
+  LogOut,
+  Moon,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Star,
+  Sun,
+  TrendingDown,
+  TrendingUp,
+  Vibrate,
+  X,
+} from 'lucide-react';
+import { isSameInstrumentId, type CloudSyncState } from '../services/cloudSyncClient';
+import { APP_VERSION } from '../utils/appVersion';
+import type { MobileUpdateCheckResult } from './mobileAppUpdater';
+import type { MobileSymbolEntry, WatchlistQuoteItem } from './mobileMarketFeed';
+import { getMobileRuntimeLabel, isNativeCapacitorApp } from './mobileNativeBridge';
+import type { MobileTelemetrySnapshot } from './mobileTelemetry';
+
+export type MobilePrimaryTab = 'watchlist' | 'chart' | 'options' | 'scanner' | 'trade' | 'menu';
+export type MobileThemeMode = 'dark' | 'light' | 'midnight';
+
+export interface MobilePalette {
+  bg: string;
+  surface: string;
+  surfaceAlt: string;
+  inputBg: string;
+  border: string;
+  borderStrong: string;
+  text: string;
+  textStrong: string;
+  muted: string;
+  accent: string;
+  accentSoft: string;
+  accentText: string;
+  green: string;
+  red: string;
+  legendBg: string;
+  dangerText?: string;
+  warningText?: string;
+  infoIcon?: string;
+}
+
+export interface MobilePaperPosition {
+  id: string;
+  instrumentId: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  qty: number;
+  entryPrice: number;
+  openedAtMs: number;
+  pricePrecision?: number;
+}
+
+export interface MobileClosedTrade {
+  id: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  qty: number;
+  entryPrice: number;
+  exitPrice: number;
+  pnl: number;
+  closedAtMs: number;
+}
+
+function formatCompactPrice(val: number, precision: number): string {
+  if (!Number.isFinite(val)) return '—';
+  return val.toFixed(Math.max(0, Math.min(8, precision)));
+}
+
+function formatMobileProviderBadge(s: MobileSymbolEntry): string {
+  if (s.provider === 'EXNESS_API') return 'SWISSQUOTE';
+  if (s.provider === 'FYERS' || s.provider === 'NSE') return 'NSE';
+  if (s.productType === 'FUTURES') return s.provider === 'COINDCX_FUTURES' ? 'COINDCX PERP' : 'PERP';
+  return s.provider.replace('_SPOT', '').replace('_API', '');
+}
+
+function resolveSemanticColors(P: MobilePalette) {
+  const isLight = P.bg.toUpperCase() === '#FFFFFF' || P.bg.toUpperCase() === '#F8FAFC';
+  return {
+    dangerText: P.dangerText ?? (isLight ? '#B91C1C' : '#FCA5A5'),
+    warningText: P.warningText ?? (isLight ? '#B45309' : '#F59E0B'),
+    infoIcon: P.infoIcon ?? (isLight ? '#0284C7' : '#38BDF8'),
+  };
+}
+
+export type MobileWatchlistCategory = 'ALL' | 'FAV' | 'BINANCE' | 'COINDCX' | 'FOREX' | 'INDIAN' | 'METALS';
+export type MobileWatchlistSort = 'default' | 'gainers' | 'losers';
+
+export function filterAndSortWatchlistSymbols(
+  symbols: readonly MobileSymbolEntry[],
+  quotes: Record<string, WatchlistQuoteItem>,
+  favSet: ReadonlySet<string>,
+  category: MobileWatchlistCategory,
+  query: string,
+  sortBy: MobileWatchlistSort,
+): MobileSymbolEntry[] {
+  const q = query.trim().toLowerCase();
+  const filtered = symbols.filter((s) => {
+    if (category === 'FAV' && !favSet.has(s.id)) return false;
+    if (category === 'BINANCE' && !s.provider.startsWith('BINANCE')) return false;
+    if (category === 'COINDCX' && !s.provider.startsWith('COINDCX')) return false;
+    if (category === 'FOREX' && s.category !== 'FOREX') return false;
+    if (category === 'INDIAN' && s.provider !== 'FYERS' && s.provider !== 'NSE') return false;
+    if (category === 'METALS' && s.category !== 'METALS') return false;
+    if (!q) return true;
+    return (
+      s.symbol.toLowerCase().includes(q) ||
+      s.displayName.toLowerCase().includes(q) ||
+      s.category.toLowerCase().includes(q) ||
+      s.provider.toLowerCase().includes(q) ||
+      (s.provider === 'EXNESS_API' && 'swissquote'.includes(q))
+    );
+  });
+  if (sortBy === 'default') return filtered;
+  return [...filtered].sort((a, b) => {
+    const rawA = quotes[a.id]?.changePct;
+    const rawB = quotes[b.id]?.changePct;
+    const hasA = typeof rawA === 'number' && Number.isFinite(rawA);
+    const hasB = typeof rawB === 'number' && Number.isFinite(rawB);
+    if (sortBy === 'gainers') {
+      const pa = hasA ? rawA : Number.NEGATIVE_INFINITY;
+      const pb = hasB ? rawB : Number.NEGATIVE_INFINITY;
+      return pb - pa;
+    }
+    const pa = hasA ? rawA : Number.POSITIVE_INFINITY;
+    const pb = hasB ? rawB : Number.POSITIVE_INFINITY;
+    return pa - pb;
+  });
+}
+
+/* ============================================================================
+ * 1. WATCHLIST SCREEN (TradingView Mobile Signature Watchlist)
+ * ============================================================================ */
+export const MobileWatchlistScreen: React.FC<{
+  palette: MobilePalette;
+  symbols: readonly MobileSymbolEntry[];
+  activeInstrumentId: string;
+  quotes: Record<string, WatchlistQuoteItem>;
+  favorites: string[];
+  onToggleFavorite: (instrumentId: string) => void;
+  onSelectSymbol: (instrumentId: string) => void;
+  onRefreshQuotes: () => void;
+  isRefreshing?: boolean;
+}> = memo(({
+  palette: P,
+  symbols,
+  activeInstrumentId,
+  quotes,
+  favorites,
+  onToggleFavorite,
+  onSelectSymbol,
+  onRefreshQuotes,
+  isRefreshing = false,
+}) => {
+  const [query, setQuery] = useState('');
+  const [category, setCategory] = useState<MobileWatchlistCategory>('ALL');
+  const [sortBy, setSortBy] = useState<MobileWatchlistSort>('default');
+  const [visibleLimit, setVisibleLimit] = useState(120);
+  const sem = resolveSemanticColors(P);
+
+  const favSet = useMemo(() => new Set(favorites), [favorites]);
+
+  const filteredRows = useMemo(
+    () => filterAndSortWatchlistSymbols(symbols, quotes, favSet, category, query, 'default'),
+    [symbols, favSet, category, query, quotes],
+  );
+
+  const rows = useMemo(() => {
+    if (sortBy === 'default') return filteredRows;
+    return filterAndSortWatchlistSymbols(filteredRows, quotes, favSet, 'ALL', '', sortBy);
+  }, [filteredRows, sortBy, quotes, favSet]);
+
+  const visibleRows = useMemo(() => rows.slice(0, visibleLimit), [rows, visibleLimit]);
+
+  return (
+    <div
+      data-testid="mobile-screen-watchlist"
+      style={{
+        flex: 1,
+        display: 'flex',
+        flexDirection: 'column',
+        minHeight: 0,
+        backgroundColor: P.bg,
+        overflow: 'hidden',
+      }}
+    >
+      {/* Top Header */}
+      <div
+        style={{
+          padding: '12px 14px 10px',
+          paddingTop: 'calc(12px + env(safe-area-inset-top, 0px))',
+          backgroundColor: P.surface,
+          borderBottom: `1px solid ${P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 18, fontWeight: 800, color: P.textStrong, letterSpacing: '-0.02em' }}>
+              Watchlist
+            </div>
+            <div style={{ fontSize: 11, color: P.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {rows.length} Markets · Showing {visibleRows.length}
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              onClick={() =>
+                setSortBy((prev) =>
+                  prev === 'default' ? 'gainers' : prev === 'gainers' ? 'losers' : 'default',
+                )
+              }
+              style={{
+                padding: '6px 10px',
+                borderRadius: 8,
+                border: `1px solid ${sortBy !== 'default' ? P.accent : P.borderStrong}`,
+                backgroundColor: sortBy !== 'default' ? P.accentSoft : P.surfaceAlt,
+                color: sortBy !== 'default' ? P.accentText : P.text,
+                fontSize: 11,
+                fontWeight: 700,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {sortBy === 'gainers' ? 'Chg% ▲' : sortBy === 'losers' ? 'Chg% ▼' : 'Sort'}
+            </button>
+            <button
+              type="button"
+              onClick={onRefreshQuotes}
+              disabled={isRefreshing}
+              aria-label="Refresh Quotes"
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: 8,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: isRefreshing ? P.accentText : P.text,
+                display: 'grid',
+                placeItems: 'center',
+                cursor: isRefreshing ? 'wait' : 'pointer',
+              }}
+            >
+              <RefreshCw size={14} style={isRefreshing ? { opacity: 0.65 } : undefined} />
+            </button>
+          </div>
+        </div>
+
+        {/* Search Input */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            backgroundColor: P.inputBg,
+            border: `1px solid ${P.borderStrong}`,
+            borderRadius: 10,
+            padding: '8px 10px',
+          }}
+        >
+          <Search size={14} color={P.muted} style={{ flexShrink: 0 }} />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setVisibleLimit(120);
+            }}
+            placeholder="Search Binance, CoinDCX, Forex, USDCHF, NSE..."
+            style={{
+              flex: 1,
+              minWidth: 0,
+              background: 'transparent',
+              border: 'none',
+              outline: 'none',
+              color: P.textStrong,
+              fontSize: 13,
+            }}
+          />
+          {query && (
+            <button
+              type="button"
+              aria-label="Clear search"
+              onClick={() => setQuery('')}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                padding: 2,
+                color: P.muted,
+                display: 'grid',
+                placeItems: 'center',
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              <X size={14} />
+            </button>
+          )}
+        </div>
+
+        {/* Category Pills */}
+        <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 2 }}>
+          {(
+            [
+              { id: 'ALL', label: 'All' },
+              { id: 'FAV', label: `★ Saved (${favorites.length})` },
+              { id: 'BINANCE', label: 'Binance' },
+              { id: 'COINDCX', label: 'CoinDCX' },
+              { id: 'FOREX', label: 'Forex' },
+              { id: 'INDIAN', label: 'NSE' },
+              { id: 'METALS', label: 'Metals & Oil' },
+            ] as const
+          ).map((tab) => {
+            const active = category === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setCategory(tab.id);
+                  setVisibleLimit(120);
+                }}
+                style={{
+                  padding: '5px 11px',
+                  borderRadius: 999,
+                  border: `1px solid ${active ? P.accent : P.border}`,
+                  backgroundColor: active ? P.accent : P.surfaceAlt,
+                  color: active ? '#FFFFFF' : P.text,
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
+                  cursor: 'pointer',
+                }}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Column Header */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: '1fr auto 74px',
+          gap: 10,
+          padding: '7px 14px',
+          borderBottom: `1px solid ${P.border}`,
+          fontSize: 10.5,
+          fontWeight: 700,
+          color: P.muted,
+          textTransform: 'uppercase',
+          letterSpacing: '0.04em',
+        }}
+      >
+        <span>Symbol</span>
+        <span style={{ textAlign: 'right' }}>Last</span>
+        <span style={{ textAlign: 'right' }}>Chg %</span>
+      </div>
+
+      {/* Scrollable Live Watchlist Rows */}
+      <div style={{ flex: 1, overflowY: 'auto', WebkitOverflowScrolling: 'touch' }}>
+        {visibleRows.length === 0 ? (
+          <div style={{ padding: 36, textAlign: 'center', color: P.muted, fontSize: 13 }}>
+            {category === 'FAV'
+              ? 'Tap the ★ star on any instrument to save it to your Watchlist.'
+              : 'No matching markets found.'}
+          </div>
+        ) : (
+          <>
+            {visibleRows.map((s) => {
+              const q = quotes[s.id];
+              const pct = typeof q?.changePct === 'number' && Number.isFinite(q.changePct) ? q.changePct : null;
+              const isSelected = s.id === activeInstrumentId;
+              const isFav = favSet.has(s.id);
+              const isUp = pct !== null ? pct >= 0 : true;
+              return (
+                <div
+                  key={s.id}
+                  data-testid={`mobile-wl-row-${s.id}`}
+                  onClick={() => onSelectSymbol(s.id)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') onSelectSymbol(s.id);
+                  }}
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: '1fr auto 74px',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '11px 14px',
+                    borderBottom: `1px solid ${P.border}`,
+                    backgroundColor: isSelected ? P.accentSoft : 'transparent',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <button
+                      type="button"
+                      aria-label={isFav ? `Remove ${s.symbol} from favorites` : `Save ${s.symbol} to favorites`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleFavorite(s.id);
+                      }}
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        padding: 2,
+                        color: isFav ? '#F59E0B' : P.muted,
+                        cursor: 'pointer',
+                        flexShrink: 0,
+                        display: 'grid',
+                        placeItems: 'center',
+                      }}
+                    >
+                      <Star size={15} fill={isFav ? '#F59E0B' : 'none'} />
+                    </button>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                        <span
+                          style={{
+                            fontSize: 13.5,
+                            fontWeight: 700,
+                            color: P.textStrong,
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                        >
+                          {s.symbol}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: 9.5,
+                            fontWeight: 700,
+                            padding: '1px 5px',
+                            borderRadius: 4,
+                            backgroundColor: P.surfaceAlt,
+                            color: s.productType === 'FUTURES' ? sem.warningText : P.muted,
+                            whiteSpace: 'nowrap',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {formatMobileProviderBadge(s)}
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: P.muted,
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {s.displayName}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      textAlign: 'right',
+                      fontVariantNumeric: 'tabular-nums',
+                      fontSize: 13.5,
+                      fontWeight: 700,
+                      color: P.textStrong,
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {q ? formatCompactPrice(q.price, s.pricePrecision) : '—'}
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', flexShrink: 0 }}>
+                    <span
+                      style={{
+                        minWidth: 66,
+                        textAlign: 'center',
+                        padding: '5px 7px',
+                        borderRadius: 6,
+                        fontSize: 12,
+                        fontWeight: 700,
+                        fontVariantNumeric: 'tabular-nums',
+                        whiteSpace: 'nowrap',
+                        backgroundColor:
+                          pct === null
+                            ? P.surfaceAlt
+                            : isUp
+                              ? 'rgba(8, 153, 129, 0.18)'
+                              : 'rgba(242, 54, 69, 0.18)',
+                        color: pct === null ? P.muted : isUp ? P.green : P.red,
+                      }}
+                    >
+                      {pct !== null ? `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%` : s.category}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+            {rows.length > visibleRows.length && (
+              <div style={{ padding: '12px 14px', textAlign: 'center' }}>
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((n) => n + 120)}
+                  style={{
+                    padding: '8px 16px',
+                    borderRadius: 8,
+                    border: `1px solid ${P.borderStrong}`,
+                    backgroundColor: P.surfaceAlt,
+                    color: P.textStrong,
+                    fontSize: 12,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Load More ({rows.length - visibleRows.length} remaining)
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+});
+
+/* ============================================================================
+ * 2. MARKET SCANNER / EXPLORE SCREEN (Top Movers + Market Breadth)
+ * ============================================================================ */
+export const MobileScannerScreen: React.FC<{
+  palette: MobilePalette;
+  symbols: readonly MobileSymbolEntry[];
+  quotes: Record<string, WatchlistQuoteItem>;
+  favorites: string[];
+  onToggleFavorite: (instrumentId: string) => void;
+  onSelectSymbol: (instrumentId: string) => void;
+  onRefreshQuotes?: () => void;
+  isRefreshing?: boolean;
+}> = memo(({
+  palette: P,
+  symbols,
+  quotes,
+  favorites,
+  onToggleFavorite,
+  onSelectSymbol,
+  onRefreshQuotes,
+  isRefreshing = false,
+}) => {
+  const [filter, setFilter] = useState<'movers' | 'gainers' | 'losers' | 'forex'>('movers');
+  const [visibleLimit, setVisibleLimit] = useState(60);
+  const favSet = useMemo(() => new Set(favorites), [favorites]);
+
+  const breadth = useMemo(() => {
+    let adv = 0;
+    let dec = 0;
+    for (const s of symbols) {
+      const pct = quotes[s.id]?.changePct;
+      if (typeof pct === 'number' && Number.isFinite(pct)) {
+        if (pct >= 0) adv += 1;
+        else dec += 1;
+      }
+    }
+    const count = adv + dec;
+    return {
+      adv,
+      dec,
+      hasData: count > 0,
+      advPct: count > 0 ? Math.round((adv / count) * 100) : 50,
+    };
+  }, [symbols, quotes]);
+
+  const ranked = useMemo(() => {
+    const pool =
+      filter === 'forex'
+        ? symbols.filter((s) => s.category === 'FOREX' || s.category === 'METALS')
+        : symbols;
+    // Exclude unquoted symbols when sorting momentum/gainers/losers so dead pairs never pollute top ranks
+    const quotedOnly = pool.filter((s) => {
+      const p = quotes[s.id]?.changePct;
+      return typeof p === 'number' && Number.isFinite(p);
+    });
+    const list = quotedOnly.length > 0 ? quotedOnly : [...pool];
+    return [...list].sort((a, b) => {
+      const rawA = quotes[a.id]?.changePct;
+      const rawB = quotes[b.id]?.changePct;
+      const pa = typeof rawA === 'number' && Number.isFinite(rawA) ? rawA : null;
+      const pb = typeof rawB === 'number' && Number.isFinite(rawB) ? rawB : null;
+      if (pa === null && pb === null) return 0;
+      if (pa === null) return 1;
+      if (pb === null) return -1;
+      if (filter === 'gainers') return pb - pa;
+      if (filter === 'losers') return pa - pb;
+      return Math.abs(pb) - Math.abs(pa);
+    });
+  }, [symbols, quotes, filter]);
+
+  const visibleRanked = useMemo(() => ranked.slice(0, visibleLimit), [ranked, visibleLimit]);
+  const hasLiveQuotes = breadth.hasData || Object.keys(quotes).length > 0;
+
+  return (
+    <div
+      data-testid="mobile-screen-scanner"
+      style={{
+        flex: 1,
+        display: 'flex',
+        flexDirection: 'column',
+        minHeight: 0,
+        backgroundColor: P.bg,
+        overflow: 'hidden',
+      }}
+    >
+      <div
+        style={{
+          padding: '12px 14px',
+          paddingTop: 'calc(12px + env(safe-area-inset-top, 0px))',
+          backgroundColor: P.surface,
+          borderBottom: `1px solid ${P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <Flame size={18} color="#F59E0B" style={{ flexShrink: 0 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 17, fontWeight: 800, color: P.textStrong }}>Market Scanner</div>
+              <div style={{ fontSize: 11, color: P.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                Real-time Volatility &amp; Momentum Movers
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 700,
+                padding: '3px 8px',
+                borderRadius: 999,
+                backgroundColor: hasLiveQuotes ? 'rgba(16, 185, 129, 0.14)' : P.surfaceAlt,
+                color: hasLiveQuotes ? P.green : P.muted,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {hasLiveQuotes ? 'LIVE' : 'SYNCING'}
+            </span>
+            {onRefreshQuotes && (
+              <button
+                type="button"
+                aria-label="Refresh Scanner"
+                onClick={onRefreshQuotes}
+                disabled={isRefreshing}
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: 8,
+                  border: `1px solid ${P.borderStrong}`,
+                  backgroundColor: P.surfaceAlt,
+                  color: P.text,
+                  display: 'grid',
+                  placeItems: 'center',
+                  cursor: 'pointer',
+                }}
+              >
+                <RefreshCw size={13} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Market Breadth Bar */}
+        <div
+          style={{
+            padding: '8px 10px',
+            borderRadius: 10,
+            backgroundColor: P.inputBg,
+            border: `1px solid ${P.border}`,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontWeight: 700 }}>
+            <span style={{ color: P.green }}>▲ Advancing: {breadth.adv}</span>
+            <span style={{ color: P.muted }}>
+              {breadth.hasData ? `Breadth ${breadth.advPct}%` : 'Waiting for quotes'}
+            </span>
+            <span style={{ color: P.red }}>▼ Declining: {breadth.dec}</span>
+          </div>
+          <div
+            style={{
+              height: 6,
+              borderRadius: 999,
+              backgroundColor: breadth.hasData ? 'rgba(242, 54, 69, 0.35)' : P.surfaceAlt,
+              overflow: 'hidden',
+            }}
+          >
+            {breadth.hasData && (
+              <div
+                style={{
+                  width: `${breadth.advPct}%`,
+                  height: '100%',
+                  backgroundColor: P.green,
+                  transition: 'width 0.3s ease',
+                }}
+              />
+            )}
+          </div>
+        </div>
+
+        {/* Filter Chips (scrollable cleanly at 360px) */}
+        <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 2 }}>
+          {(
+            [
+              { id: 'movers', label: 'Movers' },
+              { id: 'gainers', label: 'Gainers' },
+              { id: 'losers', label: 'Losers' },
+              { id: 'forex', label: 'FX & Gold' },
+            ] as const
+          ).map((f) => {
+            const active = filter === f.id;
+            return (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => {
+                  setFilter(f.id);
+                  setVisibleLimit(60);
+                }}
+                style={{
+                  flex: 1,
+                  minWidth: 74,
+                  padding: '6px 8px',
+                  borderRadius: 8,
+                  border: `1px solid ${active ? P.accent : P.border}`,
+                  backgroundColor: active ? P.accentSoft : P.surfaceAlt,
+                  color: active ? P.accentText : P.text,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  whiteSpace: 'nowrap',
+                  cursor: 'pointer',
+                }}
+              >
+                {f.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Scanner Cards */}
+      <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {visibleRanked.map((s) => {
+          const q = quotes[s.id];
+          const pct = typeof q?.changePct === 'number' && Number.isFinite(q.changePct) ? q.changePct : null;
+          const isUp = pct !== null ? pct >= 0 : true;
+          const strength = pct !== null ? Math.min(100, Math.max(8, Math.round(Math.abs(pct) * 14))) : 8;
+          const isFav = favSet.has(s.id);
+          return (
+            <div
+              key={s.id}
+              role="button"
+              tabIndex={0}
+              onClick={() => onSelectSymbol(s.id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') onSelectSymbol(s.id);
+              }}
+              style={{
+                padding: '11px 12px',
+                borderRadius: 12,
+                backgroundColor: P.surface,
+                border: `1px solid ${P.border}`,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+                cursor: 'pointer',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+                  <div
+                    style={{
+                      width: 32,
+                      height: 32,
+                      borderRadius: 9,
+                      backgroundColor:
+                        pct === null
+                          ? P.surfaceAlt
+                          : isUp
+                            ? 'rgba(8, 153, 129, 0.14)'
+                            : 'rgba(242, 54, 69, 0.14)',
+                      color: pct === null ? P.muted : isUp ? P.green : P.red,
+                      display: 'grid',
+                      placeItems: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {isUp ? <TrendingUp size={16} /> : <TrendingDown size={16} />}
+                  </div>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        fontSize: 13.5,
+                        fontWeight: 700,
+                        color: P.textStrong,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {s.symbol}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11,
+                        color: P.muted,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {s.displayName}
+                    </div>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                  <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
+                    <div style={{ fontSize: 13.5, fontWeight: 700, color: P.textStrong }}>
+                      {q ? formatCompactPrice(q.price, s.pricePrecision) : '—'}
+                    </div>
+                    <div style={{ fontSize: 11.5, fontWeight: 700, color: pct === null ? P.muted : isUp ? P.green : P.red }}>
+                      {pct !== null ? `${isUp ? '+' : ''}${pct.toFixed(2)}%` : '—'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={isFav ? `Remove ${s.symbol} from favorites` : `Save ${s.symbol} to favorites`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleFavorite(s.id);
+                    }}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      color: isFav ? '#F59E0B' : P.muted,
+                      padding: 4,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Star size={15} fill={isFav ? '#F59E0B' : 'none'} />
+                  </button>
+                </div>
+              </div>
+              {/* Momentum Bar */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div
+                  style={{
+                    flex: 1,
+                    height: 4,
+                    borderRadius: 999,
+                    backgroundColor: P.surfaceAlt,
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${strength}%`,
+                      height: '100%',
+                      backgroundColor: pct === null ? P.borderStrong : isUp ? P.green : P.red,
+                    }}
+                  />
+                </div>
+                <span style={{ fontSize: 10, fontWeight: 600, color: P.muted, whiteSpace: 'nowrap' }}>
+                  {pct === null ? 'No %' : Math.abs(pct) >= 3 ? 'High Momentum' : Math.abs(pct) >= 1 ? 'Active Trend' : 'Range'}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+        {ranked.length > visibleRanked.length && (
+          <div style={{ padding: '8px 0 4px', textAlign: 'center' }}>
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((n) => n + 60)}
+              style={{
+                padding: '8px 16px',
+                borderRadius: 8,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: P.textStrong,
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Show More ({ranked.length - visibleRanked.length} more)
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+/* ============================================================================
+ * 3. TRADE & ALERTS SCREEN (Paper Positions + Quick Order Ticket + Alerts)
+ * ============================================================================ */
+export const MobileTradeAlertsScreen: React.FC<{
+  palette: MobilePalette;
+  activeSymbol: MobileSymbolEntry;
+  livePrice: number | null;
+  paperEquity: number;
+  openUnrealizedPnl: number;
+  positions: MobilePaperPosition[];
+  closedTrades: MobileClosedTrade[];
+  quotes: Record<string, WatchlistQuoteItem>;
+  qtyInput: string;
+  onQtyInputChange: (val: string) => void;
+  onPlaceOrder: (side: 'LONG' | 'SHORT') => void;
+  onClosePosition: (pos: MobilePaperPosition) => void;
+  onResetPaperAccount: () => void;
+  onOpenChartSymbol: (instrumentId: string) => void;
+  alertsCount: number;
+  renderAlertsBody: () => React.ReactNode;
+}> = memo(({
+  palette: P,
+  activeSymbol,
+  livePrice,
+  paperEquity,
+  openUnrealizedPnl,
+  positions,
+  closedTrades,
+  quotes,
+  qtyInput,
+  onQtyInputChange,
+  onPlaceOrder,
+  onClosePosition,
+  onResetPaperAccount,
+  onOpenChartSymbol,
+  alertsCount,
+  renderAlertsBody,
+}) => {
+  const [subTab, setSubTab] = useState<'trade' | 'alerts'>('trade');
+  const [confirmReset, setConfirmReset] = useState(false);
+  const totalEquity = paperEquity + openUnrealizedPnl;
+  const sem = resolveSemanticColors(P);
+  const parsedQty = Number(qtyInput);
+  const canOrder =
+    livePrice !== null && Number.isFinite(livePrice) && livePrice > 0 && Number.isFinite(parsedQty) && parsedQty > 0;
+
+  return (
+    <div
+      data-testid="mobile-screen-trade"
+      style={{
+        flex: 1,
+        display: 'flex',
+        flexDirection: 'column',
+        minHeight: 0,
+        backgroundColor: P.bg,
+        overflow: 'hidden',
+      }}
+    >
+      {/* Header + Sub-tabs */}
+      <div
+        style={{
+          padding: '12px 14px 10px',
+          paddingTop: 'calc(12px + env(safe-area-inset-top, 0px))',
+          backgroundColor: P.surface,
+          borderBottom: `1px solid ${P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <Briefcase size={18} color={P.accent} style={{ flexShrink: 0 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 17, fontWeight: 800, color: P.textStrong }}>Paper Trade &amp; Alerts</div>
+              <div style={{ fontSize: 11, color: P.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                Zero-Risk Practice Desk + Cloud Alerts
+              </div>
+            </div>
+          </div>
+          {subTab === 'trade' && (
+            <button
+              type="button"
+              onClick={() => {
+                if (!confirmReset) {
+                  setConfirmReset(true);
+                  setTimeout(() => setConfirmReset(false), 3000);
+                  return;
+                }
+                setConfirmReset(false);
+                onResetPaperAccount();
+              }}
+              title="Reset Paper Equity to $100,000"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '5px 9px',
+                borderRadius: 7,
+                border: `1px solid ${confirmReset ? 'rgba(239,68,68,0.55)' : P.borderStrong}`,
+                backgroundColor: confirmReset ? 'rgba(239,68,68,0.14)' : P.surfaceAlt,
+                color: confirmReset ? sem.dangerText : P.text,
+                fontSize: 11,
+                fontWeight: 700,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
+              }}
+            >
+              <RotateCcw size={11} />
+              {confirmReset ? 'Tap to Confirm' : 'Reset'}
+            </button>
+          )}
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+          <button
+            type="button"
+            onClick={() => setSubTab('trade')}
+            style={{
+              padding: '8px 10px',
+              borderRadius: 9,
+              border: `1px solid ${subTab === 'trade' ? P.accent : P.border}`,
+              backgroundColor: subTab === 'trade' ? P.accentSoft : P.surfaceAlt,
+              color: subTab === 'trade' ? P.accentText : P.text,
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            Positions ({positions.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('alerts')}
+            style={{
+              padding: '8px 10px',
+              borderRadius: 9,
+              border: `1px solid ${subTab === 'alerts' ? P.accent : P.border}`,
+              backgroundColor: subTab === 'alerts' ? P.accentSoft : P.surfaceAlt,
+              color: subTab === 'alerts' ? P.accentText : P.text,
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 5,
+            }}
+          >
+            <Bell size={13} />
+            Alerts ({alertsCount})
+          </button>
+        </div>
+      </div>
+
+      <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
+        {subTab === 'alerts' ? (
+          renderAlertsBody()
+        ) : (
+          <>
+            {/* Equity Summary Card */}
+            <div
+              style={{
+                padding: 14,
+                borderRadius: 12,
+                background: 'linear-gradient(135deg, rgba(41, 98, 255, 0.16), rgba(16, 185, 129, 0.08))',
+                border: `1px solid ${P.borderStrong}`,
+                display: 'grid',
+                gridTemplateColumns: '1fr 1fr',
+                gap: 10,
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 10.5, color: P.muted, fontWeight: 700, textTransform: 'uppercase' }}>
+                  Account Equity
+                </div>
+                <div style={{ fontSize: 20, fontWeight: 800, color: P.textStrong, fontVariantNumeric: 'tabular-nums' }}>
+                  ${totalEquity.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                </div>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <div style={{ fontSize: 10.5, color: P.muted, fontWeight: 700, textTransform: 'uppercase' }}>
+                  Open P&amp;L
+                </div>
+                <div
+                  style={{
+                    fontSize: 18,
+                    fontWeight: 800,
+                    color: openUnrealizedPnl >= 0 ? P.green : P.red,
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {openUnrealizedPnl >= 0 ? '+' : ''}${openUnrealizedPnl.toFixed(2)}
+                </div>
+              </div>
+            </div>
+
+            {/* Instant Order Ticket for Active Symbol */}
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 12,
+                backgroundColor: P.surface,
+                border: `1px solid ${P.border}`,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <strong style={{ fontSize: 13.5, color: P.textStrong }}>
+                  Quick Order · {activeSymbol.symbol}
+                </strong>
+                <span style={{ fontSize: 13, fontWeight: 700, color: P.accentText, fontVariantNumeric: 'tabular-nums' }}>
+                  {livePrice !== null ? formatCompactPrice(livePrice, activeSymbol.pricePrecision) : '—'}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                <input
+                  type="number"
+                  step="any"
+                  min="0.001"
+                  value={qtyInput}
+                  onChange={(e) => onQtyInputChange(e.target.value)}
+                  aria-label="Order Quantity"
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    backgroundColor: P.inputBg,
+                    border: `1px solid ${P.borderStrong}`,
+                    borderRadius: 8,
+                    padding: '8px 9px',
+                    color: P.textStrong,
+                    fontSize: 13,
+                    fontWeight: 600,
+                  }}
+                />
+                {['0.05', '0.1', '0.5', '1'].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => onQtyInputChange(preset)}
+                    style={{
+                      padding: '8px 7px',
+                      borderRadius: 8,
+                      border: `1px solid ${qtyInput === preset ? P.accent : P.border}`,
+                      backgroundColor: qtyInput === preset ? P.accentSoft : P.surfaceAlt,
+                      color: qtyInput === preset ? P.accentText : P.text,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      flexShrink: 0,
+                    }}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <button
+                  type="button"
+                  data-testid="mobile-trade-sell-btn"
+                  onClick={() => onPlaceOrder('SHORT')}
+                  style={{
+                    padding: '11px 10px',
+                    borderRadius: 9,
+                    border: 'none',
+                    backgroundColor: canOrder ? '#F23645' : 'rgba(242, 54, 69, 0.45)',
+                    color: '#FFFFFF',
+                    fontSize: 13,
+                    fontWeight: 800,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 5,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <ArrowDownRight size={15} />
+                  SELL / SHORT
+                </button>
+                <button
+                  type="button"
+                  data-testid="mobile-trade-buy-btn"
+                  onClick={() => onPlaceOrder('LONG')}
+                  style={{
+                    padding: '11px 10px',
+                    borderRadius: 9,
+                    border: 'none',
+                    backgroundColor: canOrder ? '#089981' : 'rgba(8, 153, 129, 0.45)',
+                    color: '#FFFFFF',
+                    fontSize: 13,
+                    fontWeight: 800,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 5,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <ArrowUpRight size={15} />
+                  BUY / LONG
+                </button>
+              </div>
+              {livePrice === null && (
+                <div style={{ fontSize: 11, color: P.muted, textAlign: 'center' }}>
+                  Waiting for live market price on {activeSymbol.symbol}...
+                </div>
+              )}
+            </div>
+
+            {/* Open Positions List */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, color: P.muted, textTransform: 'uppercase' }}>
+                Open Positions ({positions.length})
+              </div>
+              {positions.length === 0 ? (
+                <div
+                  style={{
+                    padding: 20,
+                    borderRadius: 10,
+                    backgroundColor: P.surface,
+                    border: `1px solid ${P.border}`,
+                    textAlign: 'center',
+                    fontSize: 12,
+                    color: P.muted,
+                  }}
+                >
+                  No open paper positions yet. Tap BUY or SELL above to practice risk-free!
+                </div>
+              ) : (
+                positions.map((pos) => {
+                  const isCurrent = isSameInstrumentId(pos.instrumentId, activeSymbol.id);
+                  const mark = isCurrent
+                    ? livePrice ?? pos.entryPrice
+                    : quotes[pos.instrumentId]?.price ?? pos.entryPrice;
+                  const pnl =
+                    pos.side === 'LONG'
+                      ? (mark - pos.entryPrice) * pos.qty
+                      : (pos.entryPrice - mark) * pos.qty;
+                  const prec =
+                    pos.pricePrecision ??
+                    (isCurrent
+                      ? activeSymbol.pricePrecision
+                      : pos.instrumentId.startsWith('EXNESS_API')
+                        ? 5
+                        : 2);
+                  return (
+                    <div
+                      key={pos.id}
+                      style={{
+                        padding: 11,
+                        borderRadius: 10,
+                        backgroundColor: P.surface,
+                        border: `1px solid ${P.border}`,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <button
+                          type="button"
+                          onClick={() => onOpenChartSymbol(pos.instrumentId)}
+                          style={{
+                            background: 'transparent',
+                            border: 'none',
+                            padding: 0,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            cursor: 'pointer',
+                            minWidth: 0,
+                          }}
+                        >
+                          <strong style={{ fontSize: 14, color: P.textStrong }}>{pos.symbol}</strong>
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 800,
+                              padding: '2px 6px',
+                              borderRadius: 4,
+                              backgroundColor:
+                                pos.side === 'LONG' ? 'rgba(8,153,129,0.18)' : 'rgba(242,54,69,0.18)',
+                              color: pos.side === 'LONG' ? P.green : P.red,
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {pos.side} · {pos.qty}
+                          </span>
+                        </button>
+                        <strong
+                          style={{
+                            fontSize: 14,
+                            color: pnl >= 0 ? P.green : P.red,
+                            fontVariantNumeric: 'tabular-nums',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}
+                        </strong>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: P.muted }}>
+                        <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                          Entry <b style={{ color: P.text }}>{formatCompactPrice(pos.entryPrice, prec)}</b> → Mark{' '}
+                          <b style={{ color: P.text }}>{formatCompactPrice(mark, prec)}</b>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onClosePosition(pos)}
+                          style={{
+                            padding: '5px 12px',
+                            borderRadius: 6,
+                            border: `1px solid ${P.borderStrong}`,
+                            backgroundColor: P.surfaceAlt,
+                            color: P.textStrong,
+                            fontSize: 11.5,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            flexShrink: 0,
+                          }}
+                        >
+                          Close
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Recent Closed Trades */}
+            {closedTrades.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: P.muted, textTransform: 'uppercase' }}>
+                  Recent Closed Trades ({closedTrades.length})
+                </div>
+                {closedTrades.slice(0, 8).map((t) => (
+                  <div
+                    key={t.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      backgroundColor: P.surface,
+                      border: `1px solid ${P.border}`,
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <span>
+                      <b style={{ color: P.textStrong }}>{t.symbol}</b> · {t.side} {t.qty}
+                    </span>
+                    <span style={{ fontWeight: 700, color: t.pnl >= 0 ? P.green : P.red, fontVariantNumeric: 'tabular-nums' }}>
+                      {t.pnl >= 0 ? '+' : ''}${t.pnl.toFixed(2)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+});
+
+/* ============================================================================
+ * 4. MENU / ACCOUNT & SETTINGS SCREEN (Profile, Theme, Sync, Native Controls)
+ * ============================================================================ */
+export const MobileMenuScreen: React.FC<{
+  palette: MobilePalette;
+  cloudState: CloudSyncState;
+  theme: MobileThemeMode;
+  onChangeTheme: (t: MobileThemeMode) => void;
+  showQuickTradeOverlay: boolean;
+  onToggleQuickTradeOverlay: () => void;
+  showVolumeProfile: boolean;
+  onToggleVolumeProfile: () => void;
+  hapticsEnabled: boolean;
+  onToggleHaptics: () => void;
+  notificationsEnabled?: boolean;
+  onRequestNotifications?: () => void;
+  onTestAlertNotification?: () => void;
+  telemetrySnapshot?: MobileTelemetrySnapshot;
+  appUpdate?: MobileUpdateCheckResult | null;
+  isCheckingUpdate?: boolean;
+  onCheckForUpdates?: () => void;
+  onInstallAppUpdate?: () => void;
+  drawingsCount: number;
+  indicatorsCount: number;
+  alertsCount: number;
+  favoritesCount: number;
+  onSignOut: () => void;
+  onManualRetrySync?: () => void;
+}> = memo(({
+  palette: P,
+  cloudState,
+  theme,
+  onChangeTheme,
+  showQuickTradeOverlay,
+  onToggleQuickTradeOverlay,
+  showVolumeProfile,
+  onToggleVolumeProfile,
+  hapticsEnabled,
+  onToggleHaptics,
+  notificationsEnabled = false,
+  onRequestNotifications,
+  onTestAlertNotification,
+  telemetrySnapshot,
+  appUpdate = null,
+  isCheckingUpdate = false,
+  onCheckForUpdates,
+  onInstallAppUpdate,
+  drawingsCount,
+  indicatorsCount,
+  alertsCount,
+  favoritesCount,
+  onSignOut,
+  onManualRetrySync,
+}) => {
+  const runtimeLabel = getMobileRuntimeLabel();
+  const initials = (cloudState.user?.displayName || cloudState.user?.email || 'IV')
+    .slice(0, 2)
+    .toUpperCase();
+  const sem = resolveSemanticColors(P);
+  const hasSyncErr = Boolean(cloudState.lastSyncError);
+
+  return (
+    <div
+      data-testid="mobile-screen-menu"
+      style={{
+        flex: 1,
+        overflowY: 'auto',
+        backgroundColor: P.bg,
+        padding: 14,
+        paddingTop: 'calc(14px + env(safe-area-inset-top, 0px))',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 12,
+      }}
+    >
+      {/* Profile Card */}
+      <div
+        style={{
+          padding: 14,
+          borderRadius: 14,
+          backgroundColor: P.surface,
+          border: `1px solid ${P.border}`,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 12,
+        }}
+      >
+        <div
+          style={{
+            width: 46,
+            height: 46,
+            borderRadius: 14,
+            background: 'linear-gradient(135deg, #2962FF, #38BDF8)',
+            color: '#FFFFFF',
+            fontWeight: 800,
+            fontSize: 16,
+            display: 'grid',
+            placeItems: 'center',
+            flexShrink: 0,
+          }}
+        >
+          {initials}
+        </div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <strong style={{ fontSize: 15, color: P.textStrong, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {cloudState.user?.displayName || 'Insiderview Trader'}
+            </strong>
+            <span
+              style={{
+                fontSize: 9.5,
+                fontWeight: 800,
+                padding: '2px 6px',
+                borderRadius: 999,
+                backgroundColor: 'rgba(245, 158, 11, 0.16)',
+                color: sem.warningText,
+                flexShrink: 0,
+              }}
+            >
+              BETA
+            </span>
+          </div>
+          <div style={{ fontSize: 12, color: P.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {cloudState.user?.email}
+          </div>
+          <div
+            style={{
+              fontSize: 10.5,
+              color: hasSyncErr ? sem.dangerText : P.green,
+              fontWeight: 600,
+              marginTop: 2,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+            }}
+          >
+            <CheckCircle2 size={11} />
+            {hasSyncErr
+              ? `Sync error · ${runtimeLabel}`
+              : cloudState.lastSyncedAtMs
+                ? `Edge Synced ${new Date(cloudState.lastSyncedAtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · ${runtimeLabel}`
+                : `Ready · ${runtimeLabel}`}
+          </div>
+        </div>
+      </div>
+
+      {/* Automatic 3-Platform Cloud Sync Status (Desktop · Web · Mobile) */}
+      <div
+        style={{
+          padding: 12,
+          borderRadius: 12,
+          backgroundColor: P.surface,
+          border: `1px solid ${P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700, color: P.textStrong, minWidth: 0 }}>
+            <Cloud size={15} color={sem.infoIcon} style={{ flexShrink: 0 }} />
+            <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              Desktop · Web · Mobile Sync
+            </span>
+          </div>
+          <span
+            data-testid="mobile-autosync-status"
+            style={{
+              padding: '4px 9px',
+              borderRadius: 999,
+              border: hasSyncErr ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid rgba(16, 185, 129, 0.4)',
+              backgroundColor: hasSyncErr ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.14)',
+              color: hasSyncErr ? sem.dangerText : P.green,
+              fontSize: 10.5,
+              fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              flexShrink: 0,
+            }}
+          >
+            <CheckCircle2 size={11} />
+            {cloudState.syncing ? 'Auto-Syncing...' : hasSyncErr ? 'Sync Retry Needed' : 'Auto-Sync ON'}
+          </span>
+        </div>
+
+        {hasSyncErr && (
+          <div
+            style={{
+              padding: '7px 9px',
+              borderRadius: 8,
+              backgroundColor: 'rgba(239, 68, 68, 0.1)',
+              border: '1px solid rgba(239, 68, 68, 0.3)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              fontSize: 11,
+              color: sem.dangerText,
+            }}
+          >
+            <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {cloudState.lastSyncError}
+            </span>
+            {onManualRetrySync && (
+              <button
+                type="button"
+                onClick={onManualRetrySync}
+                style={{
+                  padding: '4px 8px',
+                  borderRadius: 6,
+                  border: '1px solid rgba(239, 68, 68, 0.45)',
+                  backgroundColor: 'transparent',
+                  color: sem.dangerText,
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  flexShrink: 0,
+                }}
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        )}
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 }}>
+          {[
+            { label: 'Drawings', value: drawingsCount },
+            { label: 'Indicators', value: indicatorsCount },
+            { label: 'Alerts', value: alertsCount },
+            { label: 'Saved ★', value: favoritesCount },
+          ].map((stat) => (
+            <div
+              key={stat.label}
+              style={{
+                padding: '8px 4px',
+                borderRadius: 8,
+                backgroundColor: P.inputBg,
+                border: `1px solid ${P.border}`,
+                textAlign: 'center',
+              }}
+            >
+              <div style={{ fontSize: 15, fontWeight: 800, color: P.textStrong }}>{stat.value}</div>
+              <div style={{ fontSize: 10, color: P.muted }}>{stat.label}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Appearance Theme Switcher */}
+      <div
+        style={{
+          padding: 12,
+          borderRadius: 12,
+          backgroundColor: P.surface,
+          border: `1px solid ${P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+        }}
+      >
+        <div style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>Appearance Theme</div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+          {(
+            [
+              { id: 'dark', label: 'Dark Pro', icon: Moon },
+              { id: 'midnight', label: 'OLED Black', icon: Sparkles },
+              { id: 'light', label: 'Light Day', icon: Sun },
+            ] as const
+          ).map((t) => {
+            const Icon = t.icon;
+            const active = theme === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                data-testid={`mobile-theme-${t.id}`}
+                onClick={() => onChangeTheme(t.id)}
+                style={{
+                  padding: '9px 6px',
+                  borderRadius: 9,
+                  border: `1px solid ${active ? P.accent : P.border}`,
+                  backgroundColor: active ? P.accentSoft : P.inputBg,
+                  color: active ? P.accentText : P.text,
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: 4,
+                  cursor: 'pointer',
+                }}
+              >
+                <Icon size={15} />
+                <span>{t.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Pro Chart & Device Toggles */}
+      <div
+        style={{
+          padding: 12,
+          borderRadius: 12,
+          backgroundColor: P.surface,
+          border: `1px solid ${P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+        }}
+      >
+        <div style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>Chart &amp; Native Preferences</div>
+        {[
+          {
+            id: 'vp',
+            label: 'Volume Profile (VRVP) Overlay',
+            desc: 'Right-edge visible range histogram & POC',
+            icon: BarChart3,
+            active: showVolumeProfile,
+            onToggle: onToggleVolumeProfile,
+          },
+          {
+            id: 'quicktrade',
+            label: 'Chart Quick Buy / Sell Bar',
+            desc: '1-tap simulated Buy & Sell pills on chart',
+            icon: Activity,
+            active: showQuickTradeOverlay,
+            onToggle: onToggleQuickTradeOverlay,
+          },
+          {
+            id: 'haptics',
+            label: 'Haptic Tactile Feedback',
+            desc: 'Subtle vibration on taps, trades & alerts',
+            icon: Vibrate,
+            active: hapticsEnabled,
+            onToggle: onToggleHaptics,
+          },
+        ].map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="switch"
+              aria-checked={item.active}
+              onClick={item.onToggle}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '8px 6px',
+                borderRadius: 8,
+                background: 'transparent',
+                border: 'none',
+                textAlign: 'left',
+                cursor: 'pointer',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <Icon size={16} color={P.accentText} />
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>{item.label}</div>
+                  <div style={{ fontSize: 10.5, color: P.muted }}>{item.desc}</div>
+                </div>
+              </div>
+              <span
+                style={{
+                  width: 38,
+                  height: 22,
+                  borderRadius: 999,
+                  backgroundColor: item.active ? P.accent : P.borderStrong,
+                  padding: 2,
+                  display: 'inline-flex',
+                  justifyContent: item.active ? 'flex-end' : 'flex-start',
+                  alignItems: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <span style={{ width: 18, height: 18, borderRadius: 999, backgroundColor: '#FFFFFF' }} />
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Alert Notifications & Runtime Vitals Card */}
+      <div
+        data-testid="mobile-menu-diagnostics"
+        style={{
+          padding: 12,
+          borderRadius: 12,
+          backgroundColor: P.surface,
+          border: `1px solid ${P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 700, color: P.textStrong }}>
+            <Bell size={14} color={P.accentText} />
+            <span>Alert Notifications &amp; Vitals</span>
+          </div>
+          <span
+            style={{
+              fontSize: 10,
+              fontWeight: 700,
+              padding: '2px 7px',
+              borderRadius: 999,
+              backgroundColor: notificationsEnabled ? 'rgba(16,185,129,0.14)' : 'rgba(245,158,11,0.14)',
+              color: notificationsEnabled ? P.green : sem.warningText,
+            }}
+          >
+            {notificationsEnabled ? 'Alerts Enabled' : 'Permission Needed'}
+          </span>
+        </div>
+
+        <div style={{ display: 'flex', gap: 8 }}>
+          {!notificationsEnabled && onRequestNotifications && (
+            <button
+              type="button"
+              data-testid="mobile-enable-notifications-btn"
+              onClick={onRequestNotifications}
+              style={{
+                flex: 1,
+                padding: '8px 10px',
+                borderRadius: 8,
+                border: `1px solid ${P.accent}`,
+                backgroundColor: P.accentSoft,
+                color: P.accentText,
+                fontSize: 11.5,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Enable System Alerts
+            </button>
+          )}
+          {onTestAlertNotification && (
+            <button
+              type="button"
+              data-testid="mobile-test-notification-btn"
+              onClick={onTestAlertNotification}
+              style={{
+                flex: 1,
+                padding: '8px 10px',
+                borderRadius: 8,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.inputBg,
+                color: P.text,
+                fontSize: 11.5,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Send Test Alert
+            </button>
+          )}
+        </div>
+
+        {telemetrySnapshot && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+            {[
+              {
+                label: 'Cold TTID',
+                value:
+                  telemetrySnapshot.coldStartTtidMs !== null
+                    ? `${telemetrySnapshot.coldStartTtidMs}ms`
+                    : '—',
+              },
+              {
+                label: 'Long Tasks',
+                value: String(telemetrySnapshot.longTaskCount),
+              },
+              {
+                label: 'Crash Guard',
+                value: telemetrySnapshot.errorCount === 0 ? 'Clean' : `${telemetrySnapshot.errorCount} err`,
+              },
+            ].map((m) => (
+              <div
+                key={m.label}
+                style={{
+                  padding: '6px 4px',
+                  borderRadius: 8,
+                  backgroundColor: P.inputBg,
+                  border: `1px solid ${P.border}`,
+                  textAlign: 'center',
+                }}
+              >
+                <div style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong }}>{m.value}</div>
+                <div style={{ fontSize: 9.5, color: P.muted }}>{m.label}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* App Info, Auto-Update + Sign Out */}
+      <div
+        data-testid="mobile-menu-app-update"
+        style={{
+          padding: 12,
+          borderRadius: 12,
+          backgroundColor: P.surface,
+          border: `1px solid ${P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
+          <span style={{ color: P.muted, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Smartphone size={14} /> Insiderview Mobile Pro
+          </span>
+          <strong style={{ color: P.textStrong }}>
+            v{telemetrySnapshot?.diagnostics?.versionName || APP_VERSION}
+          </strong>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
+          <span style={{ color: P.muted, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <ShieldCheck size={14} color={P.green} /> Security
+          </span>
+          <span style={{ color: P.green, fontWeight: 600 }}>HTTPS · JWT Edge Auth</span>
+        </div>
+
+        {/* Unified Multi-Platform App Update Status */}
+        {appUpdate?.status === 'update-available' && appUpdate.latestVersion ? (
+          <div
+            data-testid="mobile-update-available-banner"
+            style={{
+              padding: 10,
+              borderRadius: 10,
+              border: `1px solid ${P.accent}`,
+              backgroundColor: P.accentSoft,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ fontSize: 12, fontWeight: 800, color: P.accentText }}>
+                Update Available · v{appUpdate.latestVersion}
+              </span>
+              {appUpdate.apkSizeBytes > 0 && isNativeCapacitorApp() && (
+                <span style={{ fontSize: 10.5, fontWeight: 600, color: P.muted }}>
+                  {(appUpdate.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              data-testid="mobile-install-update-btn"
+              onClick={onInstallAppUpdate}
+              style={{
+                width: '100%',
+                padding: '9px 12px',
+                borderRadius: 8,
+                border: 'none',
+                backgroundColor: P.accent,
+                color: '#FFFFFF',
+                fontSize: 12.5,
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+                cursor: 'pointer',
+              }}
+            >
+              <ArrowDownToLine size={14} />
+              {isNativeCapacitorApp()
+                ? appUpdate.apkDownloadUrl
+                  ? 'Download & Install APK Update'
+                  : 'Open Release Page'
+                : 'Reload to Latest Web Version'}
+            </button>
+          </div>
+        ) : (
+          onCheckForUpdates && (
+            <button
+              type="button"
+              data-testid="mobile-check-updates-btn"
+              disabled={isCheckingUpdate}
+              onClick={onCheckForUpdates}
+              style={{
+                width: '100%',
+                padding: '8px 10px',
+                borderRadius: 8,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.inputBg,
+                color: P.text,
+                fontSize: 12,
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+                cursor: isCheckingUpdate ? 'wait' : 'pointer',
+                opacity: isCheckingUpdate ? 0.7 : 1,
+              }}
+            >
+              <RefreshCw size={13} />
+              {isCheckingUpdate
+                ? 'Checking for updates...'
+                : appUpdate?.status === 'up-to-date'
+                  ? `Up to date (v${appUpdate.latestVersion || APP_VERSION}) · Check Again`
+                  : 'Check for App Updates'}
+            </button>
+          )
+        )}
+        <button
+          type="button"
+          data-testid="mobile-menu-logout-btn"
+          onClick={onSignOut}
+          style={{
+            marginTop: 4,
+            padding: '10px 12px',
+            borderRadius: 9,
+            border: '1px solid rgba(239, 68, 68, 0.45)',
+            backgroundColor: 'rgba(239, 68, 68, 0.12)',
+            color: sem.dangerText,
+            fontSize: 13,
+            fontWeight: 700,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+            cursor: 'pointer',
+          }}
+        >
+          <LogOut size={15} />
+          Sign Out of Account
+        </button>
+      </div>
+    </div>
+  );
+});

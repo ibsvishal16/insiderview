@@ -1,9 +1,11 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import {
   buildChartSeriesForType,
   computeOhlcLegendFromCandle,
   isValidCanonicalCandle,
+  resolveEffectiveRenkoBoxSize,
+  type ChartPipelineOutput,
 } from '../../chart-engine';
 import { useAppStore } from '../../store/useAppStore';
 import { isMarketSessionOpen } from '../../utils/marketHours';
@@ -124,19 +126,96 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     chartType === 'range-bars' ||
     chartType === 'volume-bars' ||
     chartType === 'delta-bars' ||
-    chartType === 'tick-bars' ||
     chartType === 'reversal-bars' ||
     chartType === 'point-and-figure' ||
     chartType === 'kagi';
 
-  // Skip full derived pipeline rebuild when user is hovering crosshair on non-Renko derived charts
-  // (crosshair readout is already supplied directly by the chart controller).
-  const needsDerivedSummary = isDerivedMode && (!crosshairData || chartType === 'renko');
+  // Compute Renko box size independently of live ticks & crosshair hover so `Box ...` badge stays O(1)
+  const effectiveRenkoBoxSize = useMemo(() => {
+    if (chartType !== 'renko' || candles.length === 0) {
+      return null;
+    }
+    return resolveEffectiveRenkoBoxSize({
+      candles,
+      method: settings?.renkoMethod ?? 'ATR',
+      configuredBoxSize: settings?.renkoBoxSize ?? 10,
+      atrPeriod: settings?.renkoAtrPeriod ?? 14,
+      atrMultiplier: settings?.renkoAtrMultiplier ?? 1,
+      atrTimeframe: settings?.renkoAtrTimeframe ?? 'chart',
+      pipSize,
+      lockedAtrBoxes: settings?.renkoLockedAtrBoxes,
+    });
+  }, [
+    chartType,
+    candles,
+    settings?.renkoMethod,
+    settings?.renkoBoxSize,
+    settings?.renkoAtrPeriod,
+    settings?.renkoAtrMultiplier,
+    settings?.renkoAtrTimeframe,
+    settings?.renkoLockedAtrBoxes,
+    pipSize,
+  ]);
+
+  // Skip full derived pipeline rebuild whenever crosshair readout is supplied directly by chart controller
+  const needsDerivedSummary = isDerivedMode && !crosshairData;
+
+  const derivedCacheRef = useRef<{
+    candlesRef: readonly CanonicalCandle[];
+    chartType: ChartType;
+    settingsRef: Partial<ChartSettings> | undefined;
+    pipSize: number;
+    output: ChartPipelineOutput;
+  } | null>(null);
 
   const derivedSummary = useMemo(() => {
     if (!needsDerivedSummary) {
       return null;
     }
+    // O(1) Renko live-tick fast path in OhlcHeader: when live candle stays inside the active
+    // brick's continuation/reversal threshold, ZERO bricks change — reuse cached summary!
+    const prevCache = derivedCacheRef.current;
+    if (
+      chartType === 'renko' &&
+      prevCache &&
+      prevCache.candlesRef === candles &&
+      prevCache.chartType === chartType &&
+      prevCache.settingsRef === settings &&
+      prevCache.pipSize === pipSize &&
+      prevCache.output.candleData.length > 0 &&
+      effectiveRenkoBoxSize !== null &&
+      effectiveRenkoBoxSize > 0 &&
+      latestLiveCandle &&
+      isValidCanonicalCandle(latestLiveCandle)
+    ) {
+      const lastBar = prevCache.output.candleData[prevCache.output.candleData.length - 1];
+      const box = effectiveRenkoBoxSize;
+      const eps = box * 1e-6;
+      const variant = settings?.renkoVariant ?? 'classic';
+      const trendStep =
+        variant === 'mean'
+          ? box * 0.5
+          : variant === 'unirenko'
+            ? box * Math.max(0.25, settings?.unirenkoTrendStep ?? 1.0)
+            : box;
+      const revStep =
+        variant === 'mean'
+          ? box * 1.5
+          : variant === 'unirenko'
+            ? box * Math.max(0.5, settings?.unirenkoReversalStep ?? 2.0)
+            : box * 2;
+      const useCloseOnly = settings?.renkoSource === 'CLOSE';
+      const hi = useCloseOnly ? latestLiveCandle.close : latestLiveCandle.high;
+      const lo = useCloseOnly ? latestLiveCandle.close : latestLiveCandle.low;
+      const isUp = lastBar.close >= lastBar.open;
+      const withinThreshold = isUp
+        ? hi < lastBar.close + trendStep - eps && lo > lastBar.close - revStep + eps
+        : lo > lastBar.close - trendStep + eps && hi < lastBar.close + revStep - eps;
+      if (withinThreshold) {
+        return prevCache.output;
+      }
+    }
+
     let effective = candles;
     if (latestLiveCandle && isValidCanonicalCandle(latestLiveCandle)) {
       if (candles.length === 0) {
@@ -150,13 +229,21 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
         }
       }
     }
-    return buildChartSeriesForType({
+    const output = buildChartSeriesForType({
       candles: effective,
       chartType,
       settings,
       pipSize,
     });
-  }, [needsDerivedSummary, candles, latestLiveCandle, chartType, settings, pipSize]);
+    derivedCacheRef.current = {
+      candlesRef: candles,
+      chartType,
+      settingsRef: settings,
+      pipSize,
+      output,
+    };
+    return output;
+  }, [needsDerivedSummary, candles, latestLiveCandle, chartType, settings, pipSize, effectiveRenkoBoxSize]);
 
   const activeReadout = useMemo<CrosshairLegendData | null>(() => {
     if (crosshairData) {
@@ -193,10 +280,17 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     if (latestLiveCandle && latestLiveCandle.openTimeMs === activeReadout.timeMs) {
       return latestLiveCandle;
     }
-    for (let i = candles.length - 1; i >= 0; i--) {
-      if (candles[i].openTimeMs === activeReadout.timeMs) {
-        return candles[i];
+    // O(log N) binary search over sorted candles (avoids O(N) scan at 60Hz crosshair hover)
+    let lo = 0;
+    let hi = candles.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const t = candles[mid].openTimeMs;
+      if (t === activeReadout.timeMs) {
+        return candles[mid];
       }
+      if (t < activeReadout.timeMs) lo = mid + 1;
+      else hi = mid - 1;
     }
     return candles.length > 0 ? candles[candles.length - 1] : latestLiveCandle;
   }, [activeReadout, candles, latestLiveCandle]);
@@ -247,9 +341,9 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
   const valueColor = candleColor;
 
   const renkoBadge =
-    chartType === 'renko' && derivedSummary
-      ? typeof derivedSummary.effectiveRenkoBoxSize === 'number' && Number.isFinite(derivedSummary.effectiveRenkoBoxSize)
-        ? `Box ${derivedSummary.effectiveRenkoBoxSize.toFixed(safePrecision)} (${settings?.renkoMethod ?? 'FIXED'})`
+    chartType === 'renko' && candles.length > 0
+      ? typeof effectiveRenkoBoxSize === 'number' && Number.isFinite(effectiveRenkoBoxSize)
+        ? `Box ${effectiveRenkoBoxSize.toFixed(safePrecision)} (${settings?.renkoMethod ?? 'FIXED'})`
         : 'ATR Insufficient History'
       : '';
 
@@ -501,7 +595,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
               }}
               data-testid="ohlc-no-data-label"
             >
-              O — · H — · L — · C — · Syncing history
+              O — · H — · L — · C —
             </div>
           )
         )}
@@ -516,7 +610,14 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
               data-state={streamState}
               title={streamChannel ? `Channel: ${streamChannel}` : undefined}
             >
-              {streamState === 'CONNECTED' ? 'LIVE REST' : streamState}
+              {streamState === 'CONNECTED'
+                ? typeof window !== 'undefined' &&
+                  Boolean(window.insiderview?.__isWebRuntime) &&
+                  (brokerName.toUpperCase().includes('BINANCE') ||
+                    Boolean(streamChannel && streamChannel.includes('@kline_')))
+                  ? 'LIVE WS'
+                  : 'LIVE REST'
+                : streamState}
             </span>
           )}
           {showVolume && !isForexOtcUnavailable && !isPerBrickVolumeDisabled && !isZeroQuoteOnlyVolume && (

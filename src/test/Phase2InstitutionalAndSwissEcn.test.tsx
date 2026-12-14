@@ -439,39 +439,45 @@ describe('Step 3: Dukascopy Swiss ECN .bi5 LZMA1 Decoder & Real-Tick Forex Footp
   });
 
   it('emits Quote-Rule classified Swissquote live BBO ticks from ExnessRestAdapter', async () => {
-    const swissTicks: unknown[] = [];
-    let callNum = 0;
-    const adapter = new ExnessRestAdapter({
-      minPollIntervalMs: 60_000,
-      fetchFn: async (input) => {
-        const url = String(input);
-        if (url.includes('forex-data-feed.swissquote.com')) {
-          callNum += 1;
-          const bid = callNum === 1 ? 1.1050 : 1.1052;
-          const ask = callNum === 1 ? 1.1052 : 1.1054;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2026, 11, 9, 14, 0, 0));
+    try {
+      const swissTicks: unknown[] = [];
+      let callNum = 0;
+      const adapter = new ExnessRestAdapter({
+        minPollIntervalMs: 60_000,
+        fetchFn: async (input) => {
+          const url = String(input);
+          if (url.includes('forex-data-feed.swissquote.com')) {
+            callNum += 1;
+            const bid = callNum === 1 ? 1.1050 : 1.1052;
+            const ask = callNum === 1 ? 1.1052 : 1.1054;
+            return new Response(
+              JSON.stringify([{ ts: Date.now(), spreadProfilePrices: [{ bid, ask }] }]),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          const now = Math.floor(Date.now() / 60_000) * 60_000;
           return new Response(
-            JSON.stringify([{ ts: Date.now(), spreadProfilePrices: [{ bid, ask }] }]),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
+            `cb([[${now}, 1.1050, 1.1055, 1.1048, 1.1051, 25]])`,
+            { status: 200, headers: { 'Content-Type': 'application/javascript' } },
           );
-        }
-        const now = Math.floor(Date.now() / 60_000) * 60_000;
-        return new Response(
-          `cb([[${now}, 1.1050, 1.1055, 1.1048, 1.1051, 25]])`,
-          { status: 200, headers: { 'Content-Type': 'application/javascript' } },
-        );
-      },
-    });
-    adapter.setLiveSwissTickSink((t) => swissTicks.push(t));
+        },
+      });
+      adapter.setLiveSwissTickSink((t) => swissTicks.push(t));
 
-    // Seed poll cache with initial fetch
-    await adapter.fetchCandles({ instrumentId: 'EXNESS:FOREX:EURUSD', symbol: 'EURUSD', timeframe: '1m', limit: 3 });
-    // Second poll hits Swissquote live BBO fast-path -> emits live tick #1
-    await adapter.fetchCandles({ instrumentId: 'EXNESS:FOREX:EURUSD', symbol: 'EURUSD', timeframe: '1m', limit: 3 });
-    // Third poll ticks higher -> emits BUY tick #2
-    await adapter.fetchCandles({ instrumentId: 'EXNESS:FOREX:EURUSD', symbol: 'EURUSD', timeframe: '1m', limit: 3 });
+      // Seed poll cache with initial fetch
+      await adapter.fetchCandles({ instrumentId: 'EXNESS:FOREX:EURUSD', symbol: 'EURUSD', timeframe: '1m', limit: 3 });
+      // Second poll hits Swissquote live BBO fast-path -> emits live tick #1
+      await adapter.fetchCandles({ instrumentId: 'EXNESS:FOREX:EURUSD', symbol: 'EURUSD', timeframe: '1m', limit: 3 });
+      // Third poll ticks higher -> emits BUY tick #2
+      await adapter.fetchCandles({ instrumentId: 'EXNESS:FOREX:EURUSD', symbol: 'EURUSD', timeframe: '1m', limit: 3 });
 
-    expect(swissTicks.length).toBeGreaterThanOrEqual(2);
-    expect((swissTicks[swissTicks.length - 1] as { side: string }).side).toBe('BUY');
+      expect(swissTicks.length).toBeGreaterThanOrEqual(2);
+      expect((swissTicks[swissTicks.length - 1] as { side: string }).side).toBe('BUY');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -970,241 +976,274 @@ describe('Deep Audit Regression Lockdowns', () => {
   });
 
   it('never coalesces a 350-bar Forex chart switch onto a concurrent 2-bar watchlist poll and chunks Dukascopy history cleanly', async () => {
-    const requestedUrls: string[] = [];
-    const nowHourMs = Math.floor(Date.now() / 3_600_000) * 3_600_000;
-
-    const mockFetch = vi.fn(async (input: string | URL): Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }> => {
-      const url = String(input);
-      requestedUrls.push(url);
-      if (url.includes('swissquote.com')) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => [{ spreadProfilePrices: [{ bid: 1.1, ask: 1.1001 }] }],
-          text: async () => '[]',
-        };
-      }
-      const parsedUrl = new URL(url);
-      const lim = Number(parsedUrl.searchParams.get('limit') || '10');
-      const endTs = Number(parsedUrl.searchParams.get('timestamp') || String(nowHourMs));
-      const baseEnd = Math.floor(endTs / 3_600_000) * 3_600_000;
-      // Delay the tiny watchlist poll slightly so the concurrent chart switch overlaps it
-      if (lim <= 12) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      const rows = Array.from({ length: lim }, (_, idx) => {
-        const ts = baseEnd - idx * 3_600_000;
-        const p = 1.1 + idx * 0.0001;
-        return [ts, p, p + 0.0005, p - 0.0005, p + 0.0002, 100];
-      });
-      const body = `cb(${JSON.stringify(rows)});`;
-      return {
-        ok: true,
-        status: 200,
-        json: async () => rows,
-        text: async () => body,
-      };
-    });
-
-    const adapter = new ExnessRestAdapter({
-      fetchFn: mockFetch as unknown as typeof fetch,
-      minPollIntervalMs: 0,
-    });
-
-    // 1. Multi-chunk cursor stepping: 700 bars splits into <= 350-bar Dukascopy chunks
-    const deep = await adapter.fetchCandles({
-      instrumentId: 'EXNESS:FOREX:EURUSD',
-      symbol: 'EURUSD',
-      timeframe: '1h',
-      limit: 700,
-    });
-    expect(deep.length).toBe(700);
-    const dukaLimits = requestedUrls
-      .filter((u) => u.includes('dukascopy.com'))
-      .map((u) => Number(new URL(u).searchParams.get('limit')));
-    expect(dukaLimits.length).toBeGreaterThanOrEqual(2);
-    expect(Math.max(...dukaLimits)).toBeLessThanOrEqual(350);
-
-    // 2. MarketFeedManager must NOT coalesce a 350-bar chart load onto a concurrent 2-bar watchlist poll
-    const baseDir = makeTempDir('iv-forex-coalesce-');
-    const storage = new StorageEngine({
-      baseDir,
-      sqliteDbPath: ':memory:',
-      duckDbPath: ':memory:',
-      enableTickJournal: false,
-      enableBootBackup: false,
-    });
-    await storage.start();
-    const mgr = new MarketFeedManager({
-      storage,
-      adapters: [adapter],
-      enableAutoPoll: false,
-    });
-
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2026, 11, 9, 14, 0, 0));
     try {
-      const [watchlistRes, chartRes] = await Promise.all([
-        mgr.getCandles({
-          instrumentId: 'EXNESS:FOREX:GBPUSD',
-          symbol: 'GBPUSD',
-          timeframe: '1h',
-          limit: 2,
-          autoBackfill: true,
-        }),
-        mgr.getCandles({
-          instrumentId: 'EXNESS:FOREX:GBPUSD',
-          symbol: 'GBPUSD',
-          timeframe: '1h',
-          limit: 350,
-          autoBackfill: true,
-        }),
-      ]);
-      expect(watchlistRes.candles.length).toBe(2);
-      expect(chartRes.candles.length).toBe(350);
-    } finally {
-      mgr.stop();
-      await storage.stop();
-    }
-  });
+      const requestedUrls: string[] = [];
+      const nowHourMs = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+      const isWeekendBar = (ts: number) => {
+        const d = new Date(ts);
+        const day = d.getUTCDay();
+        const hr = d.getUTCHours();
+        return day === 6 || (day === 5 && hr >= 22) || (day === 0 && hr < 22);
+      };
 
-  it('syncs 2Y Forex 1D/1h OHLC + 30D 1m Bid/Ask via ForexBootstrapSyncService, resamples 4h/15m in DuckDB, and falls back to freeserv TICK on .bi5 503', async () => {
-    const nowMs = Math.floor(Date.now() / 3_600_000) * 3_600_000;
-    const mockFetch = vi.fn(
-      async (
-        input: string | URL,
-      ): Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string>; arrayBuffer: () => Promise<ArrayBuffer> }> => {
+      const mockFetch = vi.fn(async (input: string | URL): Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string> }> => {
         const url = String(input);
-        if (url.includes('datafeed.dukascopy.com')) {
-          return {
-            ok: false,
-            status: 503,
-            json: async () => ({}),
-            text: async () => '503 Service Unavailable',
-            arrayBuffer: async () => new ArrayBuffer(0),
-          };
-        }
-        const parsed = new URL(url);
-        const iv = parsed.searchParams.get('interval') || '1HOUR';
-        const side = parsed.searchParams.get('offer_side') || 'B';
-        const endTs = Number(parsed.searchParams.get('timestamp') || String(nowMs));
-        if (iv === 'TICK') {
-          const tickRows = [
-            [endTs - 3_000, 1.1050, 1.1051, 3_000_000, 5_000_000],
-            [endTs - 2_000, 1.1052, 1.1053, 2_000_000, 6_000_000],
-            [endTs - 1_000, 1.1051, 1.1052, 7_000_000, 1_500_000],
-          ];
-          const body = `cb(${JSON.stringify(tickRows)});`;
+        requestedUrls.push(url);
+        if (url.includes('swissquote.com')) {
           return {
             ok: true,
             status: 200,
-            json: async () => tickRows,
-            text: async () => body,
-            arrayBuffer: async () => new TextEncoder().encode(body).buffer,
+            json: async () => [{ spreadProfilePrices: [{ bid: 1.1, ask: 1.1001 }] }],
+            text: async () => '[]',
           };
         }
-        const stepMs = iv === '1DAY' ? 86_400_000 : iv === '1HOUR' ? 3_600_000 : 60_000;
-        const baseEnd = Math.floor(endTs / stepMs) * stepMs;
-        const vol = side === 'A' ? 140 : 100;
-        const rows = Array.from({ length: 120 }, (_, idx) => {
-          const ts = baseEnd - idx * stepMs;
-          const p = 1.1 + (idx % 10) * 0.0005;
-          return [ts, p, p + 0.001, p - 0.001, p + 0.0004, vol];
-        });
+        const parsedUrl = new URL(url);
+        const lim = Number(parsedUrl.searchParams.get('limit') || '10');
+        const endTs = Number(parsedUrl.searchParams.get('timestamp') || String(nowHourMs));
+        let cursor = Math.floor(endTs / 3_600_000) * 3_600_000;
+        // Delay the tiny watchlist poll slightly so the concurrent chart switch overlaps it
+        if (lim <= 12) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const rows: Array<[number, number, number, number, number, number]> = [];
+        while (rows.length < lim) {
+          if (!isWeekendBar(cursor)) {
+            const idx = rows.length;
+            const p = 1.1 + idx * 0.0001;
+            rows.push([cursor, p, p + 0.0005, p - 0.0005, p + 0.0002, 100]);
+          }
+          cursor -= 3_600_000;
+        }
         const body = `cb(${JSON.stringify(rows)});`;
         return {
           ok: true,
           status: 200,
           json: async () => rows,
           text: async () => body,
-          arrayBuffer: async () => new TextEncoder().encode(body).buffer,
         };
-      },
-    );
-
-    const adapter = new ExnessRestAdapter({
-      fetchFn: mockFetch as unknown as typeof fetch,
-      minPollIntervalMs: 0,
-    });
-
-    // 1. Verify freeserv TICK fallback when datafeed .bi5 returns 503
-    const fallbackTicks = await adapter.fetchSwissEcnHistoricalTicks({
-      instrumentId: 'EXNESS:FOREX:EURUSD',
-      symbol: 'EURUSD',
-      startTimeMs: nowMs - 60_000,
-      endTimeMs: nowMs,
-      maxHours: 1,
-    });
-    expect(fallbackTicks.length).toBe(3);
-    expect(fallbackTicks.some((t) => t.side === 'BUY')).toBe(true);
-    expect(fallbackTicks.some((t) => t.side === 'SELL')).toBe(true);
-
-    // 2. Verify resumable ForexBootstrapSyncService + DuckDB 4h/15m resampling with real Bid/Ask volumes
-    const baseDir = makeTempDir('iv-forex-sync-');
-    const storage = new StorageEngine({
-      baseDir,
-      sqliteDbPath: ':memory:',
-      duckDbPath: ':memory:',
-      enableTickJournal: false,
-      enableBootBackup: false,
-    });
-    await storage.start();
-
-    try {
-      const sync = new ForexBootstrapSyncService({
-        storage,
-        exnessAdapter: adapter,
-        symbols: ['EURUSD'],
-        ohlcLookbackDays: 3,
-        bidAskLookbackDays: 1,
-        chunkDelayMs: 0,
-        startupDelayMs: 0,
       });
-      sync.start();
-      await sync.waitUntilIdle();
-      await storage.flushWriteBuffer();
 
-      const status = sync.getStatus();
-      expect(status.stage).toBe('completed');
-      expect(status.percentComplete).toBe(100);
-      expect(status.dailyCompletedSymbols).toBe(1);
-      expect(status.hourlyCompletedSymbols).toBe(1);
-      expect(status.bidAskCompletedSymbols).toBe(1);
-      expect(status.totalBarsDownloaded).toBeGreaterThan(200);
+      const adapter = new ExnessRestAdapter({
+        fetchFn: mockFetch as unknown as typeof fetch,
+        minPollIntervalMs: 0,
+      });
 
-      // DuckDB resamples 4h from stored 1h and 15m (with real Bid/Ask buyVolume/sellVolume) from stored 1m
-      const resampled4h = await storage.getCandles({
+      // 1. Multi-chunk cursor stepping: 700 bars splits into <= 350-bar Dukascopy chunks
+      const deep = await adapter.fetchCandles({
         instrumentId: 'EXNESS:FOREX:EURUSD',
         symbol: 'EURUSD',
-        timeframe: '4h',
-        limit: 50,
+        timeframe: '1h',
+        limit: 700,
       });
-      expect(resampled4h.source).toBe('duckdb_resampled');
-      expect(resampled4h.candles.length).toBeGreaterThan(0);
+      expect(deep.length).toBe(700);
+      const dukaLimits = requestedUrls
+        .filter((u) => u.includes('dukascopy.com'))
+        .map((u) => Number(new URL(u).searchParams.get('limit')));
+      expect(dukaLimits.length).toBeGreaterThanOrEqual(2);
+      expect(Math.max(...dukaLimits)).toBeLessThanOrEqual(350);
 
-      const resampled15m = await storage.getCandles({
-        instrumentId: 'EXNESS:FOREX:EURUSD',
-        symbol: 'EURUSD',
-        timeframe: '15m',
-        limit: 50,
+      // 2. MarketFeedManager must NOT coalesce a 350-bar chart load onto a concurrent 2-bar watchlist poll
+      const baseDir = makeTempDir('iv-forex-coalesce-');
+      const storage = new StorageEngine({
+        baseDir,
+        sqliteDbPath: ':memory:',
+        duckDbPath: ':memory:',
+        enableTickJournal: false,
+        enableBootBackup: false,
       });
-      expect(resampled15m.source).toBe('duckdb_resampled');
-      expect(resampled15m.candles.length).toBeGreaterThan(0);
-      expect(resampled15m.candles[0].buyVolume).toBeGreaterThan(0);
-      expect(resampled15m.candles[0].sellVolume).toBeGreaterThan(0);
-
-      // Restarting service loads SQLite checkpoint -> immediately 100% completed without re-downloading
-      const syncRestarted = new ForexBootstrapSyncService({
+      await storage.start();
+      const mgr = new MarketFeedManager({
         storage,
-        exnessAdapter: adapter,
-        symbols: ['EURUSD'],
-        ohlcLookbackDays: 3,
-        bidAskLookbackDays: 1,
-        chunkDelayMs: 0,
-        startupDelayMs: 0,
+        adapters: [adapter],
+        enableAutoPoll: false,
       });
-      expect(syncRestarted.getStatus().stage).toBe('completed');
-      expect(syncRestarted.getStatus().percentComplete).toBe(100);
+
+      try {
+        const [watchlistRes, chartRes] = await Promise.all([
+          mgr.getCandles({
+            instrumentId: 'EXNESS:FOREX:GBPUSD',
+            symbol: 'GBPUSD',
+            timeframe: '1h',
+            limit: 2,
+            autoBackfill: true,
+          }),
+          mgr.getCandles({
+            instrumentId: 'EXNESS:FOREX:GBPUSD',
+            symbol: 'GBPUSD',
+            timeframe: '1h',
+            limit: 350,
+            autoBackfill: true,
+          }),
+        ]);
+        expect(watchlistRes.candles.length).toBe(2);
+        expect(chartRes.candles.length).toBe(350);
+      } finally {
+        mgr.stop();
+        await storage.stop();
+      }
     } finally {
-      await storage.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('syncs 2Y Forex 1D/1h OHLC + 30D 1m Bid/Ask via ForexBootstrapSyncService, resamples 4h/15m in DuckDB, and falls back to freeserv TICK on .bi5 503', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2026, 11, 9, 14, 0, 0));
+    try {
+      const nowMs = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+      const isWeekendTs = (ts: number, isDaily: boolean) => {
+        const d = new Date(ts);
+        const day = d.getUTCDay();
+        if (isDaily) return day === 0 || day === 6;
+        const hr = d.getUTCHours();
+        return day === 6 || (day === 5 && hr >= 22) || (day === 0 && hr < 22);
+      };
+      const mockFetch = vi.fn(
+        async (
+          input: string | URL,
+        ): Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; text: () => Promise<string>; arrayBuffer: () => Promise<ArrayBuffer> }> => {
+          const url = String(input);
+          if (url.includes('datafeed.dukascopy.com')) {
+            return {
+              ok: false,
+              status: 503,
+              json: async () => ({}),
+              text: async () => '503 Service Unavailable',
+              arrayBuffer: async () => new ArrayBuffer(0),
+            };
+          }
+          const parsed = new URL(url);
+          const iv = parsed.searchParams.get('interval') || '1HOUR';
+          const side = parsed.searchParams.get('offer_side') || 'B';
+          const endTs = Number(parsed.searchParams.get('timestamp') || String(nowMs));
+          if (iv === 'TICK') {
+            const tickRows = [
+              [endTs - 3_000, 1.1050, 1.1051, 3_000_000, 5_000_000],
+              [endTs - 2_000, 1.1052, 1.1053, 2_000_000, 6_000_000],
+              [endTs - 1_000, 1.1051, 1.1052, 7_000_000, 1_500_000],
+            ];
+            const body = `cb(${JSON.stringify(tickRows)});`;
+            return {
+              ok: true,
+              status: 200,
+              json: async () => tickRows,
+              text: async () => body,
+              arrayBuffer: async () => new TextEncoder().encode(body).buffer,
+            };
+          }
+          const stepMs = iv === '1DAY' ? 86_400_000 : iv === '1HOUR' ? 3_600_000 : 60_000;
+          let cursor = Math.floor(endTs / stepMs) * stepMs;
+          const vol = side === 'A' ? 140 : 100;
+          const rows: Array<[number, number, number, number, number, number]> = [];
+          while (rows.length < 120) {
+            if (!isWeekendTs(cursor, iv === '1DAY')) {
+              const idx = rows.length;
+              const p = 1.1 + (idx % 10) * 0.0005;
+              rows.push([cursor, p, p + 0.001, p - 0.001, p + 0.0004, vol]);
+            }
+            cursor -= stepMs;
+          }
+          const body = `cb(${JSON.stringify(rows)});`;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => rows,
+            text: async () => body,
+            arrayBuffer: async () => new TextEncoder().encode(body).buffer,
+          };
+        },
+      );
+
+      const adapter = new ExnessRestAdapter({
+        fetchFn: mockFetch as unknown as typeof fetch,
+        minPollIntervalMs: 0,
+      });
+
+      // 1. Verify freeserv TICK fallback when datafeed .bi5 returns 503
+      const fallbackTicks = await adapter.fetchSwissEcnHistoricalTicks({
+        instrumentId: 'EXNESS:FOREX:EURUSD',
+        symbol: 'EURUSD',
+        startTimeMs: nowMs - 60_000,
+        endTimeMs: nowMs,
+        maxHours: 1,
+      });
+      expect(fallbackTicks.length).toBe(3);
+      expect(fallbackTicks.some((t) => t.side === 'BUY')).toBe(true);
+      expect(fallbackTicks.some((t) => t.side === 'SELL')).toBe(true);
+
+      // 2. Verify resumable ForexBootstrapSyncService + DuckDB 4h/15m resampling with real Bid/Ask volumes
+      const baseDir = makeTempDir('iv-forex-sync-');
+      const storage = new StorageEngine({
+        baseDir,
+        sqliteDbPath: ':memory:',
+        duckDbPath: ':memory:',
+        enableTickJournal: false,
+        enableBootBackup: false,
+      });
+      await storage.start();
+
+      try {
+        const sync = new ForexBootstrapSyncService({
+          storage,
+          exnessAdapter: adapter,
+          symbols: ['EURUSD'],
+          ohlcLookbackDays: 3,
+          bidAskLookbackDays: 1,
+          chunkDelayMs: 0,
+          startupDelayMs: 0,
+        });
+        sync.start();
+        await sync.waitUntilIdle();
+        await storage.flushWriteBuffer();
+
+        const status = sync.getStatus();
+        expect(status.stage).toBe('completed');
+        expect(status.percentComplete).toBe(100);
+        expect(status.dailyCompletedSymbols).toBe(1);
+        expect(status.hourlyCompletedSymbols).toBe(1);
+        expect(status.bidAskCompletedSymbols).toBe(1);
+        expect(status.totalBarsDownloaded).toBeGreaterThan(200);
+
+        // DuckDB resamples 4h from stored 1h and 15m (with real Bid/Ask buyVolume/sellVolume) from stored 1m
+        const resampled4h = await storage.getCandles({
+          instrumentId: 'EXNESS:FOREX:EURUSD',
+          symbol: 'EURUSD',
+          timeframe: '4h',
+          limit: 50,
+        });
+        expect(resampled4h.source).toBe('duckdb_resampled');
+        expect(resampled4h.candles.length).toBeGreaterThan(0);
+
+        const resampled15m = await storage.getCandles({
+          instrumentId: 'EXNESS:FOREX:EURUSD',
+          symbol: 'EURUSD',
+          timeframe: '15m',
+          limit: 50,
+        });
+        expect(resampled15m.source).toBe('duckdb_resampled');
+        expect(resampled15m.candles.length).toBeGreaterThan(0);
+        expect(resampled15m.candles[0].buyVolume).toBeGreaterThan(0);
+        expect(resampled15m.candles[0].sellVolume).toBeGreaterThan(0);
+
+        // Restarting service loads SQLite checkpoint -> immediately 100% completed without re-downloading
+        const syncRestarted = new ForexBootstrapSyncService({
+          storage,
+          exnessAdapter: adapter,
+          symbols: ['EURUSD'],
+          ohlcLookbackDays: 3,
+          bidAskLookbackDays: 1,
+          chunkDelayMs: 0,
+          startupDelayMs: 0,
+        });
+        expect(syncRestarted.getStatus().stage).toBe('completed');
+        expect(syncRestarted.getStatus().percentComplete).toBe(100);
+      } finally {
+        await storage.stop();
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

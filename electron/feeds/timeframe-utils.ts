@@ -109,6 +109,19 @@ export function alignTimeframeBucketOpenMs(
     return Math.floor(dayIndex / parsed.count) * parsed.count * 86_400_000;
   }
 
+  // Indian NSE/BSE intraday alignment (+05:30 IST): anchor intraday m/h buckets to 09:15 IST (03:45 UTC)
+  // without collapsing post-15:30 IST bars (preserves MCX 09:00-23:30 IST & extended sessions cleanly).
+  if (tzOffsetMs === 19_800_000 && parsed && (parsed.unit === 'h' || parsed.unit === 'm')) {
+    const ist = new Date(openTimeMs + tzOffsetMs);
+    const istMid = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate());
+    const openUtc = istMid - tzOffsetMs + (9 * 60 + 15) * 60_000;
+    const step = Math.max(1, bucketMs);
+    if (openTimeMs >= openUtc) {
+      return openUtc + Math.floor((openTimeMs - openUtc) / step) * step;
+    }
+    return openUtc - Math.ceil((openUtc - openTimeMs) / step) * step;
+  }
+
   return Math.floor(openTimeMs / Math.max(1, bucketMs)) * Math.max(1, bucketMs);
 }
 

@@ -14,6 +14,16 @@ interface PanelErrorBoundaryState {
   errorMessage: string;
 }
 
+function isDynamicChunkLoadError(message: string): boolean {
+  const m = (message || '').toLowerCase();
+  return (
+    m.includes('failed to fetch dynamically imported module') ||
+    m.includes('importing a module script failed') ||
+    m.includes('loading chunk') ||
+    m.includes('chunkloaderror')
+  );
+}
+
 /**
  * Isolated per-panel / per-modal React Error Boundary.
  * Prevents a render exception in any individual panel, workspace tab, or modal
@@ -37,6 +47,26 @@ export class PanelErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo): void {
     console.error(`[PanelErrorBoundary:${this.props.panelName}] Isolated panel error:`, error, errorInfo);
+    const msg = error?.message || String(error) || '';
+    if (isDynamicChunkLoadError(msg) && typeof window !== 'undefined') {
+      try {
+        const key = 'insiderview:chunk-reload-ts';
+        const last = Number(window.sessionStorage.getItem(key) || '0');
+        if (!last || Date.now() - last > 15_000) {
+          window.sessionStorage.setItem(key, String(Date.now()));
+          const cacheStorage = typeof caches !== 'undefined' ? caches : null;
+          if (cacheStorage) {
+            cacheStorage.keys().then((keys) => Promise.all(keys.map((k) => cacheStorage.delete(k)))).finally(() => {
+              window.location.reload();
+            });
+            return;
+          }
+          window.location.reload();
+        }
+      } catch {
+        // ignore storage restrictions
+      }
+    }
   }
 
   componentDidUpdate(prevProps: PanelErrorBoundaryProps): void {
@@ -50,6 +80,10 @@ export class PanelErrorBoundary extends React.Component<
   }
 
   private handleRetry = (): void => {
+    if (isDynamicChunkLoadError(this.state.errorMessage) && typeof window !== 'undefined') {
+      window.location.reload();
+      return;
+    }
     this.setState({ hasError: false, errorMessage: '' });
   };
 

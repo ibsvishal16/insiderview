@@ -14,8 +14,6 @@ export const TIMEFRAME_UNIT_OPTIONS: ReadonlyArray<{
   plural: string;
   maxCount: number;
 }> = [
-  { unit: 'T', label: 'Ticks', singular: 'Tick', plural: 'Ticks', maxCount: 100000 },
-  { unit: 's', label: 'Seconds', singular: 'Second', plural: 'Seconds', maxCount: 300 },
   { unit: 'm', label: 'Minutes', singular: 'Minute', plural: 'Minutes', maxCount: 1440 },
   { unit: 'h', label: 'Hours', singular: 'Hour', plural: 'Hours', maxCount: 168 },
   { unit: 'D', label: 'Days', singular: 'Day', plural: 'Days', maxCount: 365 },
@@ -58,6 +56,12 @@ export function isSecondsTimeframe(tf: string): boolean {
   return isValidCanonicalTimeframe(tf) && tf.trim().endsWith('s');
 }
 
+export function parseSecondsIntervalSec(tf: string): number | null {
+  if (!isSecondsTimeframe(tf)) return null;
+  const match = /^([1-9][0-9]{0,4})s$/.exec(tf.trim());
+  return match ? Number(match[1]) : null;
+}
+
 export function isTickTimeframe(tf: string): boolean {
   return isValidCanonicalTimeframe(tf) && tf.trim().endsWith('T');
 }
@@ -72,11 +76,12 @@ export function buildCanonicalTimeframe(
   count: number,
   unit: TimeframeUnit,
 ): ParsedTimeframe | null {
-  if (!Number.isInteger(count) || count < 1 || count > MAX_BY_UNIT[unit]) {
+  const maxForUnit = MAX_BY_UNIT[unit];
+  const names = LABEL_BY_UNIT[unit];
+  if (!names || !maxForUnit || !Number.isInteger(count) || count < 1 || count > maxForUnit) {
     return null;
   }
   const canonical = `${count}${unit}`;
-  const names = LABEL_BY_UNIT[unit];
   const label = `${count} ${count === 1 ? names.singular : names.plural}`;
   return { canonical, count, unit, label };
 }
@@ -378,16 +383,31 @@ function extractBareSymbol(identityKey: string): string {
   return parts[parts.length - 1] || upper;
 }
 
+function getUsDstNyRolloverUtcHour(tsMs: number): 21 | 22 {
+  const dt = new Date(tsMs);
+  const year = dt.getUTCFullYear();
+  const marchFirstDow = new Date(Date.UTC(year, 2, 1)).getUTCDay();
+  const secondSunMarch = 1 + ((7 - marchFirstDow) % 7) + 7;
+  const novFirstDow = new Date(Date.UTC(year, 10, 1)).getUTCDay();
+  const firstSunNov = 1 + ((7 - novFirstDow) % 7);
+  const dstStartUtc = Date.UTC(year, 2, secondSunMarch, 7, 0, 0);
+  const dstEndUtc = Date.UTC(year, 10, firstSunNov, 6, 0, 0);
+  return tsMs >= dstStartUtc && tsMs < dstEndUtc ? 21 : 22;
+}
+
 export function isForexMarketClosedAt(nowMs: number, latestCandleMs: number, identityKey: string): boolean {
   const sym = extractBareSymbol(identityKey);
   if (CRYPTO_247_SYMBOLS.has(sym)) return false;
+  const rolloverHour = getUsDstNyRolloverUtcHour(nowMs);
   const nowDt = new Date(nowMs);
   const latestDt = new Date(latestCandleMs);
   const dow = nowDt.getUTCDay(); // 0=Sun, 5=Fri, 6=Sat
   const hr = nowDt.getUTCHours();
-  const inWeekend = (dow === 5 && hr >= 21) || dow === 6 || (dow === 0 && hr < 22);
+  const inWeekend = (dow === 5 && hr >= rolloverHour) || dow === 6 || (dow === 0 && hr < rolloverHour);
   if (!inWeekend) return false;
-  return latestDt.getUTCDay() === 5 && latestDt.getUTCHours() >= 19 && nowMs - latestCandleMs <= 56 * 3_600_000;
+  const isFridayBar = latestDt.getUTCDay() === 5;
+  const isFridayDailyOrClose = isFridayBar && (latestDt.getUTCHours() === 0 || latestDt.getUTCHours() >= 18);
+  return isFridayDailyOrClose && nowMs - latestCandleMs <= 76 * 3_600_000;
 }
 
 /**
@@ -496,11 +516,13 @@ export function isCandleSeriesContinuous(
 export function computeReplayCutoffTimestampMs(
   candles: readonly { openTimeMs: number }[],
   isReplayActive: boolean,
+  timeframe?: string,
 ): number | null {
   if (!isReplayActive) return null;
   if (candles.length === 0) return 0;
   const last = candles[candles.length - 1];
-  let intervalMs = 60_000;
+  const nominalSec = timeframe ? getNominalTimeframeDurationSec(timeframe) : null;
+  let intervalMs = nominalSec && nominalSec > 0 ? nominalSec * 1000 : 60_000;
   if (candles.length >= 2) {
     // Use 25th-percentile positive diff over recent bars (immune to weekend/session gaps)
     const diffs: number[] = [];

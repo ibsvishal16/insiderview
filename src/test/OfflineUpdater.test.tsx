@@ -163,50 +163,26 @@ releaseNotes: |
     expect(callOrder).toEqual(['stopBackend', 'spawn:Insiderview Desktop Setup-0.3.0.exe', 'exitApp']);
   });
 
-  it('opens AppUpdateModal from UserProfileMenu, shows folder & manual installer options, and launches install', async () => {
-    const baseState: AppUpdaterState = {
-      currentVersion: '0.1.0',
+  it('opens VS Code-style Check for Updates dialog from UserProfileMenu and shows clean no-updates state without manual pickers', async () => {
+    const upToDateState: AppUpdaterState = {
+      currentVersion: '0.2.0-beta.4',
       appName: 'Insiderview Desktop',
       platform: 'win32',
       isPackaged: true,
       configuredFolder: null,
-      lastCheckedAt: null,
-      status: 'idle',
+      lastCheckedAt: '2026-12-13T12:00:00.000Z',
+      status: 'up-to-date',
       candidate: null,
       error: null,
     };
-    const upgradedState: AppUpdaterState = {
-      ...baseState,
-      configuredFolder: 'D:\\InsiderviewUpdates',
-      lastCheckedAt: '2026-11-29T00:00:00.000Z',
-      status: 'update-available',
-      candidate: {
-        version: '0.2.0',
-        fileName: 'Insiderview Desktop Setup-0.2.0.exe',
-        filePath: 'D:\\InsiderviewUpdates\\Insiderview Desktop Setup-0.2.0.exe',
-        fileSizeBytes: 85 * 1024 * 1024,
-        sha512Expected: 'hash==',
-        sha512Verified: true,
-        releaseDate: '2026-11-29T00:00:00.000Z',
-        releaseNotes: 'Orderflow & Binance Futures fixes',
-        source: 'folder-manifest',
-        isNewerThanCurrent: true,
-      },
-    };
 
-    const installSpy = vi.fn(async () => ({
-      started: true,
-      fileName: 'Insiderview Desktop Setup-0.2.0.exe',
-      version: '0.2.0',
-    }));
+    const checkGithubSpy = vi.fn(async () => upToDateState);
 
     (window as any).insiderview = {
       updater: {
-        getInfo: vi.fn(async () => baseState),
-        selectFolder: vi.fn(async () => upgradedState),
-        check: vi.fn(async () => upgradedState),
-        selectInstaller: vi.fn(async () => upgradedState),
-        install: installSpy,
+        getInfo: vi.fn(async () => upToDateState),
+        checkGithub: checkGithubSpy,
+        install: vi.fn(),
       },
     };
 
@@ -218,22 +194,24 @@ releaseNotes: |
     );
 
     fireEvent.click(screen.getByTestId('titlebar-user-badge'));
+    expect(screen.queryByTestId('menu-user-manual-btn')).not.toBeInTheDocument();
+    expect(screen.getByTestId('menu-check-updates-btn')).toHaveTextContent('Check for Updates...');
     fireEvent.click(screen.getByTestId('menu-check-updates-btn'));
 
     expect(await screen.findByTestId('app-update-modal')).toBeInTheDocument();
-    expect(screen.getByTestId('update-current-version-badge')).toHaveTextContent('v0.1.0');
-
-    fireEvent.click(screen.getByTestId('update-select-folder-btn'));
     await waitFor(() => {
-      expect(screen.getByTestId('update-candidate-card')).toBeInTheDocument();
+      expect(checkGithubSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('update-uptodate-banner')).toHaveTextContent(
+        'There are currently no updates available.',
+      );
     });
-    expect(screen.getByTestId('update-candidate-status-pill')).toHaveTextContent('Upgrade (0.1.0 → 0.2.0)');
-    expect(screen.getByTestId('update-sha-status')).toHaveTextContent('SHA-512 Verified');
+    expect(screen.getByTestId('update-current-version-badge')).toHaveTextContent('v0.2.0-beta.4');
+    // Confirm manual folder & manual .exe pickers are removed
+    expect(screen.queryByTestId('update-select-folder-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('update-select-installer-btn')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId('update-install-btn'));
-    await waitFor(() => {
-      expect(installSpy).toHaveBeenCalledTimes(1);
-    });
+    fireEvent.click(screen.getByTestId('update-ok-btn'));
+    expect(useAppStore.getState().isUpdateModalOpen).toBe(false);
   });
 
   it('parses GitHub repo URLs, checks GitHub releases, downloads .exe with SHA-512 verification, and updates UI notifications', async () => {
@@ -256,7 +234,7 @@ releaseNotes: |
       appName: 'Insiderview Desktop',
       isPackaged: true,
     });
-    expect(service.getState().githubRepo).toBe('ibsvishal16/insiderview-releases');
+    expect(service.getState().githubRepo).toBe('ibsvishal16/insiderview');
     expect(service.getState().autoCheckGithub).toBe(true);
 
     const exeBytes = Buffer.from('GITHUB_RELEASE_NSIS_INSTALLER_V040');
@@ -418,11 +396,13 @@ releaseNotes: |
     // Clicking StatusBar pill opens AppUpdateModal
     fireEvent.click(statusPill);
     expect(await screen.findByTestId('app-update-modal')).toBeInTheDocument();
-    expect(screen.getByTestId('update-github-connected-badge')).toHaveTextContent('vishal/Insiderview-Desktop');
+    expect(await screen.findByTestId('update-candidate-card')).toHaveTextContent('Version 0.4.0 is available.');
+    expect(screen.getByTestId('update-candidate-status-pill')).toHaveTextContent('v0.1.0 → v0.4.0');
 
     // Download & then install
     fireEvent.click(screen.getByTestId('update-download-github-btn'));
     const installBtn = await screen.findByTestId('update-install-btn');
+    expect(installBtn).toHaveTextContent('Restart to Update');
     fireEvent.click(installBtn);
     await waitFor(() => {
       expect(installSpy).toHaveBeenCalledTimes(1);

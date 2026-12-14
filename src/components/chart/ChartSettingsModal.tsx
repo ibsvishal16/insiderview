@@ -54,7 +54,6 @@ type SettingsSectionId =
   | 'range-bars'
   | 'volume-bars'
   | 'delta-bars'
-  | 'tick-bars'
   | 'reversal-bars'
   | 'point-and-figure'
   | 'kagi'
@@ -80,7 +79,6 @@ const NAV_SECTIONS: ReadonlyArray<NavSectionMeta> = [
   { id: 'range-bars', label: 'Range Bars', testId: 'settings-nav-range-bars', icon: <SlidersHorizontal size={15} /> },
   { id: 'volume-bars', label: 'Volume Bars', testId: 'settings-nav-volume-bars', icon: <SlidersHorizontal size={15} /> },
   { id: 'delta-bars', label: 'Delta Bars', testId: 'settings-nav-delta-bars', icon: <SlidersHorizontal size={15} /> },
-  { id: 'tick-bars', label: 'Tick Bars', testId: 'settings-nav-tick-bars', icon: <SlidersHorizontal size={15} /> },
   { id: 'reversal-bars', label: 'Reversal Bars', testId: 'settings-nav-reversal-bars', icon: <SlidersHorizontal size={15} /> },
   { id: 'point-and-figure', label: 'Point & Figure', testId: 'settings-nav-point-and-figure', icon: <SlidersHorizontal size={15} /> },
   { id: 'kagi', label: 'Kagi', testId: 'settings-nav-kagi', icon: <SlidersHorizontal size={15} /> },
@@ -115,10 +113,6 @@ const LINE_STYLE_OPTIONS: ReadonlyArray<{ value: ChartLineStyleId; label: string
 ];
 
 const TIMEFRAMES: ReadonlyArray<Timeframe> = [
-  '1s',
-  '5s',
-  '15s',
-  '30s',
   '1m',
   '3m',
   '5m',
@@ -136,18 +130,20 @@ const TIMEFRAMES: ReadonlyArray<Timeframe> = [
 const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string }> = [
   { id: 'candlestick', label: 'Candlestick' },
   { id: 'hollow-candles', label: 'Hollow Candles' },
-  { id: 'bar', label: 'Bar' },
+  { id: 'bar', label: 'Bar (OHLC)' },
+  { id: 'hlc-bars', label: 'HLC Bars' },
   { id: 'line', label: 'Line' },
+  { id: 'step-line', label: 'Step Line' },
+  { id: 'price-histogram', label: 'Price Histogram' },
   { id: 'area', label: 'Area' },
   { id: 'baseline', label: 'Baseline' },
-  { id: 'volume-candles', label: 'Volume Candles' },
+  { id: 'volume-candles', label: 'Volume Candles (Equivolume)' },
   { id: 'heikin-ashi', label: 'Heikin Ashi' },
-  { id: 'renko', label: 'Renko' },
+  { id: 'renko', label: 'Renko (Classic / Mean / Uni)' },
   { id: 'line-break', label: 'Line Break' },
   { id: 'range-bars', label: 'Range Bars' },
   { id: 'volume-bars', label: 'Volume Bars' },
   { id: 'delta-bars', label: 'Delta Bars' },
-  { id: 'tick-bars', label: 'Tick Bars' },
   { id: 'reversal-bars', label: 'Reversal Bars' },
   { id: 'point-and-figure', label: 'Point & Figure' },
   { id: 'kagi', label: 'Kagi' },
@@ -182,25 +178,35 @@ const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartS
     'precision',
     'timezone',
     'renkoMethod',
+    'renkoVariant',
     'renkoSource',
     'renkoWicks',
     'renkoBoxSize',
     'renkoAtrPeriod',
     'renkoAtrMultiplier',
     'renkoAtrTimeframe',
+    'unirenkoTrendStep',
+    'unirenkoReversalStep',
+    'unirenkoOpenOffsetPct',
     'renkoBullishColor',
     'renkoBearishColor',
     'renkoLockedAtrBoxes',
     'renkoLockedAnchors',
+    'sessionFilterMode',
+    'volumeCandlesProportionalWidth',
   ],
   renko: [
     'renkoMethod',
+    'renkoVariant',
     'renkoSource',
     'renkoWicks',
     'renkoBoxSize',
     'renkoAtrPeriod',
     'renkoAtrMultiplier',
     'renkoAtrTimeframe',
+    'unirenkoTrendStep',
+    'unirenkoReversalStep',
+    'unirenkoOpenOffsetPct',
     'renkoBullishColor',
     'renkoBearishColor',
     'renkoLockedAtrBoxes',
@@ -214,17 +220,14 @@ const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartS
     'rangeBarMinVolume',
     'rangeBarReversalMultiplier',
     'rangeBarWickless',
-    'orderflowBarFootprintOverlay',
     'bullishColor',
     'bearishColor',
   ],
-  'volume-bars': ['volumeBarSize', 'orderflowBarFootprintOverlay', 'bullishColor', 'bearishColor'],
-  'delta-bars': ['deltaBarSize', 'orderflowBarFootprintOverlay', 'bullishColor', 'bearishColor'],
-  'tick-bars': ['tickBarSize', 'orderflowBarFootprintOverlay', 'bullishColor', 'bearishColor'],
+  'volume-bars': ['volumeBarSize', 'bullishColor', 'bearishColor'],
+  'delta-bars': ['deltaBarSize', 'bullishColor', 'bearishColor'],
   'reversal-bars': [
     'reversalBarMinMove',
     'reversalBarReversalSize',
-    'orderflowBarFootprintOverlay',
     'bullishColor',
     'bearishColor',
   ],
@@ -233,14 +236,12 @@ const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartS
     'pnfBoxSize',
     'pnfReversalBoxes',
     'pnfSource',
-    'orderflowBarFootprintOverlay',
     'bullishColor',
     'bearishColor',
   ],
   kagi: [
     'kagiReversalMode',
     'kagiReversalAmount',
-    'orderflowBarFootprintOverlay',
     'bullishColor',
     'bearishColor',
   ],
@@ -483,6 +484,7 @@ interface RenkoNumericInputProps {
   testId: string;
   ariaLabel: string;
   allowDecimal?: boolean;
+  commitOnBlurOnly?: boolean;
   min: number;
   max?: number;
   onCommit: (next: number) => void;
@@ -497,6 +499,7 @@ const RenkoNumericInput: React.FC<RenkoNumericInputProps> = ({
   testId,
   ariaLabel,
   allowDecimal = false,
+  commitOnBlurOnly = false,
   min,
   max,
   onCommit,
@@ -532,9 +535,11 @@ const RenkoNumericInput: React.FC<RenkoNumericInputProps> = ({
         const pattern = allowDecimal ? /^\d*\.?\d*$/ : /^\d*$/;
         if (!pattern.test(raw)) return;
         setDraft(raw);
-        const valid = parseValid(raw);
-        if (valid !== null) {
-          onCommit(valid);
+        if (!commitOnBlurOnly) {
+          const valid = parseValid(raw);
+          if (valid !== null) {
+            onCommit(valid);
+          }
         }
       }}
       onBlur={() => {
@@ -724,7 +729,6 @@ export const ChartSettingsModal: React.FC = () => {
         activeChartType === 'range-bars' ||
         activeChartType === 'volume-bars' ||
         activeChartType === 'delta-bars' ||
-        activeChartType === 'tick-bars' ||
         activeChartType === 'reversal-bars' ||
         activeChartType === 'point-and-figure' ||
         activeChartType === 'kagi'
@@ -883,6 +887,58 @@ export const ChartSettingsModal: React.FC = () => {
           />
         </div>
       </div>
+      <SettingSelectRow
+        label="Renko Style / Variant"
+        value={chartSettings.renkoVariant ?? 'classic'}
+        testId="setting-renko-variant"
+        options={[
+          { value: 'classic', label: 'Classic / Traditional Renko (Default)' },
+          { value: 'mean', label: 'Mean / Median Renko (50% Midpoint Open)' },
+          { value: 'unirenko', label: 'Hybrid / UniRenko (Custom Trend/Rev/Offset)' },
+        ]}
+        onChange={(val) =>
+          applyAndPersist({ renkoVariant: val as 'classic' | 'mean' | 'unirenko' })
+        }
+      />
+      {(chartSettings.renkoVariant ?? 'classic') === 'unirenko' && (
+        <>
+          <div className="tv-setting-row">
+            <span>UniRenko Trend Step (× Box)</span>
+            <RenkoNumericInput
+              value={chartSettings.unirenkoTrendStep ?? 1.0}
+              testId="setting-unirenko-trend"
+              ariaLabel="UniRenko Trend Step Multiplier"
+              allowDecimal
+              min={0.25}
+              max={10}
+              onCommit={(v) => applyAndPersist({ unirenkoTrendStep: v })}
+            />
+          </div>
+          <div className="tv-setting-row">
+            <span>UniRenko Reversal Step (× Box)</span>
+            <RenkoNumericInput
+              value={chartSettings.unirenkoReversalStep ?? 2.0}
+              testId="setting-unirenko-reversal"
+              ariaLabel="UniRenko Reversal Step Multiplier"
+              allowDecimal
+              min={0.5}
+              max={20}
+              onCommit={(v) => applyAndPersist({ unirenkoReversalStep: v })}
+            />
+          </div>
+          <div className="tv-setting-row">
+            <span>UniRenko Open Offset (%)</span>
+            <RenkoNumericInput
+              value={chartSettings.unirenkoOpenOffsetPct ?? 50}
+              testId="setting-unirenko-offset"
+              ariaLabel="UniRenko Open Offset Percentage"
+              min={0}
+              max={100}
+              onCommit={(v) => applyAndPersist({ unirenkoOpenOffsetPct: v })}
+            />
+          </div>
+        </>
+      )}
       <SettingToggleRow
         label="Wicks"
         checked={chartSettings.renkoWicks !== false}
@@ -1367,6 +1423,24 @@ export const ChartSettingsModal: React.FC = () => {
                     options={TIMEZONE_OPTIONS}
                     onChange={(val) => applyAndPersist({ timezone: val as ChartTimezoneId })}
                   />
+                  <SettingSelectRow
+                    label="Session Hours (ETH / RTH)"
+                    value={chartSettings.sessionFilterMode ?? 'ETH'}
+                    testId="setting-session-filter-mode"
+                    options={[
+                      { value: 'ETH', label: 'ETH — Extended / All Sessions' },
+                      { value: 'RTH', label: 'RTH — Regular Trading Hours Only' },
+                    ]}
+                    onChange={(val) =>
+                      applyAndPersist({ sessionFilterMode: val === 'RTH' ? 'RTH' : 'ETH' })
+                    }
+                  />
+                  <SettingToggleRow
+                    label="Equivolume Proportional Width (Volume Candles)"
+                    checked={chartSettings.volumeCandlesProportionalWidth !== false}
+                    onChange={(v) => applyAndPersist({ volumeCandlesProportionalWidth: v })}
+                    testId="setting-equivolume-width"
+                  />
                 </div>
 
                 <div className="tv-settings-group">
@@ -1396,12 +1470,6 @@ export const ChartSettingsModal: React.FC = () => {
                 <div className="tv-settings-group">
                   <div className="tv-settings-group-label">Renko Bricks &amp; ATR</div>
                   {renderRenkoControls()}
-                  <SettingToggleRow
-                    label="Footprint Cluster Overlay (Renko Footprint)"
-                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
-                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
-                    testId="setting-renko-footprint-overlay"
-                  />
                 </div>
               </div>
             )}
@@ -1497,12 +1565,6 @@ export const ChartSettingsModal: React.FC = () => {
                       testId="setting-range-bar-wickless"
                     />
                   )}
-                  <SettingToggleRow
-                    label="Footprint Cluster Overlay (Range Footprint)"
-                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
-                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
-                    testId="setting-range-bar-footprint-overlay"
-                  />
                   <div className="tv-setting-row">
                     <span>Bar Colors (Up / Down)</span>
                     <div className="tv-setting-controls">
@@ -1542,12 +1604,6 @@ export const ChartSettingsModal: React.FC = () => {
                       onCommit={(v) => applyAndPersist({ volumeBarSize: v })}
                     />
                   </div>
-                  <SettingToggleRow
-                    label="Footprint Cluster Overlay (Volume Footprint)"
-                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
-                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
-                    testId="setting-volume-bar-footprint-overlay"
-                  />
                   <div className="tv-setting-row">
                     <span>Bar Colors (Up / Down)</span>
                     <div className="tv-setting-controls">
@@ -1587,12 +1643,6 @@ export const ChartSettingsModal: React.FC = () => {
                       onCommit={(v) => applyAndPersist({ deltaBarSize: v })}
                     />
                   </div>
-                  <SettingToggleRow
-                    label="Footprint Cluster Overlay (Delta Footprint)"
-                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
-                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
-                    testId="setting-delta-bar-footprint-overlay"
-                  />
                   <div className="tv-setting-row">
                     <span>Delta Polarity Colors (+Δ / −Δ)</span>
                     <div className="tv-setting-controls">
@@ -1608,50 +1658,6 @@ export const ChartSettingsModal: React.FC = () => {
                         showOpacity={false}
                         testId="setting-deltabar-bear-color"
                         ariaLabel="Negative delta bar color"
-                        onApply={(hex) => applyAndPersist({ bearishColor: hex })}
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* 1E2. TICK BARS */}
-            {activeSection === 'tick-bars' && (
-              <div data-testid="settings-section-tick-bars" className="tv-settings-group">
-                <div className="tv-settings-group">
-                  <div className="tv-settings-group-label">Tick Bars (ATAS Trade-Count Bars)</div>
-                  <div className="tv-setting-row">
-                    <span>Trades / Ticks Per Bar (0 = Auto)</span>
-                    <RenkoNumericInput
-                      value={chartSettings.tickBarSize ?? 0}
-                      testId="setting-tick-bar-size"
-                      ariaLabel="Ticks Per Bar"
-                      min={0}
-                      onCommit={(v) => applyAndPersist({ tickBarSize: Math.round(v) })}
-                    />
-                  </div>
-                  <SettingToggleRow
-                    label="Footprint Cluster Overlay (Tick Footprint)"
-                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
-                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
-                    testId="setting-tick-bar-footprint-overlay"
-                  />
-                  <div className="tv-setting-row">
-                    <span>Bar Colors (Up / Down)</span>
-                    <div className="tv-setting-controls">
-                      <TradingViewColorPicker
-                        color={chartSettings.bullishColor}
-                        showOpacity={false}
-                        testId="setting-tickbar-bull-color"
-                        ariaLabel="Tick bar up color"
-                        onApply={(hex) => applyAndPersist({ bullishColor: hex })}
-                      />
-                      <TradingViewColorPicker
-                        color={chartSettings.bearishColor}
-                        showOpacity={false}
-                        testId="setting-tickbar-bear-color"
-                        ariaLabel="Tick bar down color"
                         onApply={(hex) => applyAndPersist({ bearishColor: hex })}
                       />
                     </div>
@@ -1687,12 +1693,6 @@ export const ChartSettingsModal: React.FC = () => {
                       onCommit={(v) => applyAndPersist({ reversalBarReversalSize: v })}
                     />
                   </div>
-                  <SettingToggleRow
-                    label="Footprint Cluster Overlay (Reversal Footprint)"
-                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
-                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
-                    testId="setting-reversal-bar-footprint-overlay"
-                  />
                   <div className="tv-setting-row">
                     <span>Bar Colors (Up / Down)</span>
                     <div className="tv-setting-controls">
@@ -1769,12 +1769,6 @@ export const ChartSettingsModal: React.FC = () => {
                       applyAndPersist({ pnfSource: val as 'HL' | 'CLOSE' })
                     }
                   />
-                  <SettingToggleRow
-                    label="Footprint Cluster Overlay (PnF Footprint)"
-                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
-                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
-                    testId="setting-pnf-footprint-overlay"
-                  />
                   <div className="tv-setting-row">
                     <span>Column Colors (X / O)</span>
                     <div className="tv-setting-controls">
@@ -1841,12 +1835,6 @@ export const ChartSettingsModal: React.FC = () => {
                       />
                     </div>
                   )}
-                  <SettingToggleRow
-                    label="Footprint Cluster Overlay (Kagi Footprint)"
-                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
-                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
-                    testId="setting-kagi-footprint-overlay"
-                  />
                   <div className="tv-setting-row">
                     <span>Line Colors (Yang / Yin)</span>
                     <div className="tv-setting-controls">
@@ -1886,12 +1874,6 @@ export const ChartSettingsModal: React.FC = () => {
                       onCommit={(v) => applyAndPersist({ lineBreakCount: Math.max(1, Math.min(20, Math.round(v))) })}
                     />
                   </div>
-                  <SettingToggleRow
-                    label="Footprint Cluster Overlay (Line Break Footprint)"
-                    checked={Boolean(chartSettings.orderflowBarFootprintOverlay)}
-                    onChange={(v) => applyAndPersist({ orderflowBarFootprintOverlay: v })}
-                    testId="setting-linebreak-footprint-overlay"
-                  />
                   <div className="tv-setting-row">
                     <span>Line Colors (Up / Down)</span>
                     <div className="tv-setting-controls">
@@ -1946,6 +1928,7 @@ export const ChartSettingsModal: React.FC = () => {
                       testId="setting-bigtrades-min-qty"
                       ariaLabel="Big Trades Min Quantity"
                       allowDecimal
+                      commitOnBlurOnly
                       min={0}
                       onCommit={(v) => applyAndPersist({ bigTradesMinQty: Math.max(0, v) })}
                     />
@@ -1957,6 +1940,7 @@ export const ChartSettingsModal: React.FC = () => {
                       testId="setting-bigtrades-max-qty"
                       ariaLabel="Big Trades Max Quantity"
                       allowDecimal
+                      commitOnBlurOnly
                       min={0}
                       onCommit={(v) => applyAndPersist({ bigTradesMaxQty: Math.max(0, v) })}
                     />
@@ -1967,6 +1951,7 @@ export const ChartSettingsModal: React.FC = () => {
                       value={chartSettings.bigTradesMinNotional ?? 0}
                       testId="setting-bigtrades-min-notional"
                       ariaLabel="Big Trades Min Notional"
+                      commitOnBlurOnly
                       min={0}
                       onCommit={(v) => applyAndPersist({ bigTradesMinNotional: Math.max(0, Math.round(v)) })}
                     />

@@ -14,12 +14,14 @@ import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { getTimeframeDurationMs, parseCanonicalTimeframe } from '../feeds/timeframe-utils';
 import type {
   CandleQueryFilter,
+  DepthSnapshotQueryFilter,
   FootprintClusterQueryFilter,
   InstrumentPurgeResult,
   LargeOrderEvent,
   LargeOrderQueryFilter,
   StorageQuotaEnforcementResult,
   StoredCandle,
+  StoredDepthSnapshot,
   StoredFootprintCluster,
   SymbolStorageInventoryItem,
   TimeSalesQueryFilter,
@@ -255,11 +257,13 @@ export class DuckDbMarketStore {
 
   private instance: DuckDBInstance | null = null;
   private conn: DuckDBConnection | null = null;
+  private closed = false;
   private mutexChain: Promise<void> = Promise.resolve();
   private parquetSeq = 0;
   private readonly candleBoundsCache = new Map<string, { minMs: number; maxMs: number; retentionMs: number }>();
   private readonly tickBoundsCache = new Map<string, { minMs: number; maxMs: number }>();
   private readonly largeOrderBoundsCache = new Map<string, { minMs: number; maxMs: number }>();
+  private lastDepthPrunedAtMs = 0;
 
   constructor(options: DuckDbMarketStoreOptions) {
     this.dbPath = options.dbPath;
@@ -293,16 +297,114 @@ export class DuckDbMarketStore {
   }
 
   public async open(): Promise<void> {
+    this.closed = false;
     await this.ensureConnected();
   }
 
+  private isLikelyDuckDbCorruptionError(err: unknown): boolean {
+    const msg = String(err instanceof Error ? err.message : err).toLowerCase();
+    return (
+      msg.includes('corrupt') ||
+      msg.includes('checksum') ||
+      msg.includes('malformed') ||
+      msg.includes('not a valid duckdb') ||
+      msg.includes('wal') ||
+      msg.includes('failed to replay') ||
+      msg.includes('serialization error') ||
+      msg.includes('invalid file header')
+    );
+  }
+
+  private pruneOldCorruptFilesAndTmpParquet(): void {
+    // 1. Remove any stale *.parquet.tmp files left by interrupted atomic COPY operations
+    try {
+      const walkTmp = (dir: string) => {
+        if (!fs.existsSync(dir)) return;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walkTmp(full);
+          } else if (entry.isFile() && entry.name.endsWith('.parquet.tmp')) {
+            try {
+              fs.unlinkSync(full);
+            } catch {
+              // Ignore locked temp file
+            }
+          }
+        }
+      };
+      walkTmp(this.parquetRootDir);
+    } catch {
+      // Best-effort cleanup
+    }
+
+    // 2. Keep at most 2 newest .corrupt.* quarantine files beside dbPath so disk never grows unbounded
+    if (this.dbPath !== ':memory:') {
+      try {
+        const dir = path.dirname(this.dbPath);
+        const base = path.basename(this.dbPath);
+        const corrupts = fs
+          .readdirSync(dir)
+          .filter((name) => name.startsWith(base) && name.includes('.corrupt.'))
+          .map((name) => {
+            const full = path.join(dir, name);
+            let mtimeMs = 0;
+            try {
+              mtimeMs = fs.statSync(full).mtimeMs;
+            } catch {
+              mtimeMs = 0;
+            }
+            return { full, mtimeMs };
+          })
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const stale of corrupts.slice(2)) {
+          try {
+            fs.unlinkSync(stale.full);
+          } catch {
+            // Best-effort pruning
+          }
+        }
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+  }
+
+  /** Atomic ZSTD Parquet writer: writes to `.parquet.tmp` and renames only after DuckDB COPY succeeds. */
+  private async atomicCopyToParquet(
+    conn: DuckDBConnection,
+    selectSql: string,
+    outFile: string,
+  ): Promise<void> {
+    const tmpFile = `${outFile}.tmp`;
+    try {
+      await conn.run(
+        `COPY (${selectSql}) TO '${toDuckSqlPath(tmpFile)}' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+      );
+      fs.renameSync(tmpFile, outFile);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpFile)) {
+          fs.unlinkSync(tmpFile);
+        }
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
+  }
+
   private async ensureConnected(): Promise<DuckDBConnection> {
+    if (this.closed) {
+      throw new Error('DuckDbMarketStore is closed');
+    }
     if (this.conn) return this.conn;
 
     if (this.dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     }
     fs.mkdirSync(this.parquetRootDir, { recursive: true });
+    this.pruneOldCorruptFilesAndTmpParquet();
 
     const duckOpts: Record<string, string> = {
       threads: String(this.threads),
@@ -315,9 +417,8 @@ export class DuckDbMarketStore {
     try {
       inst = await DuckDBInstance.create(this.dbPath, duckOpts);
     } catch (openErr) {
-      // Automatic corrupt-WAL & corrupt-cache recovery: DuckDB holds only re-fetchable market cache
-      // (user accounts, watchlists, drawings & paper trades live safely in app_state.sqlite3).
-      if (this.dbPath !== ':memory:') {
+      // Only quarantine on genuine DuckDB corruption/WAL-replay errors; rethrow transient locks/EBUSY/OOM!
+      if (this.dbPath !== ':memory:' && this.isLikelyDuckDbCorruptionError(openErr)) {
         const walPath = `${this.dbPath}.wal`;
         const stamp = Date.now();
         if (fs.existsSync(walPath)) {
@@ -417,6 +518,21 @@ export class DuckDbMarketStore {
         updated_at_ms BIGINT NOT NULL,
         PRIMARY KEY (instrument_id, timeframe, candle_open_ms)
       );
+
+      CREATE TABLE IF NOT EXISTS order_book_snapshots (
+        instrument_id VARCHAR NOT NULL,
+        symbol VARCHAR NOT NULL,
+        provider VARCHAR NOT NULL,
+        product_type VARCHAR NOT NULL,
+        timestamp_ms BIGINT NOT NULL,
+        sequence_id BIGINT NOT NULL DEFAULT -1,
+        tick_size DOUBLE NOT NULL,
+        best_bid DOUBLE,
+        best_ask DOUBLE,
+        bids_json VARCHAR NOT NULL,
+        asks_json VARCHAR NOT NULL,
+        PRIMARY KEY (instrument_id, timestamp_ms, sequence_id)
+      );
     `);
 
     this.conn = conn;
@@ -428,24 +544,31 @@ export class DuckDbMarketStore {
   }
 
   public async close(): Promise<void> {
-    await this.mutexChain;
-    if (this.conn) {
-      try {
-        if (this.dbPath !== ':memory:') {
-          await this.conn.run('CHECKPOINT;');
+    this.closed = true;
+    const run = this.mutexChain.then(async () => {
+      if (this.conn) {
+        try {
+          if (this.dbPath !== ':memory:') {
+            await this.conn.run('CHECKPOINT;');
+          }
+        } catch {
+          // Ignore checkpoint error on close
         }
-      } catch {
-        // Ignore checkpoint error on close
+        this.conn.closeSync();
+        this.conn = null;
       }
-      this.conn.closeSync();
-      this.conn = null;
-    }
-    if (this.instance) {
-      this.instance.closeSync();
-      this.instance = null;
-    }
-    this.cachedDiskUsage = null;
-    this.parquetGlobCache.clear();
+      if (this.instance) {
+        this.instance.closeSync();
+        this.instance = null;
+      }
+      this.cachedDiskUsage = null;
+      this.parquetGlobCache.clear();
+    });
+    this.mutexChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    await run;
   }
 
   public async checkpoint(): Promise<boolean> {
@@ -624,11 +747,12 @@ export class DuckDbMarketStore {
       }
 
       let needsCandlePrune = false;
+      const nextCandleBounds = new Map<string, { minMs: number; maxMs: number; retentionMs: number }>();
       for (const [bKey, batch] of touchedBounds.entries()) {
         const cached = this.candleBoundsCache.get(bKey);
         if (!cached) {
           needsCandlePrune = true;
-          this.candleBoundsCache.set(bKey, {
+          nextCandleBounds.set(bKey, {
             minMs: Math.max(batch.minMs, batch.maxMs - batch.retentionMs + 1),
             maxMs: batch.maxMs,
             retentionMs: batch.retentionMs,
@@ -638,11 +762,18 @@ export class DuckDbMarketStore {
           const mergedMax = Math.max(cached.maxMs, batch.maxMs);
           if (mergedMax - mergedMin >= batch.retentionMs) {
             needsCandlePrune = true;
-            cached.minMs = Math.max(mergedMin, mergedMax - batch.retentionMs + 1);
+            nextCandleBounds.set(bKey, {
+              minMs: Math.max(mergedMin, mergedMax - batch.retentionMs + 1),
+              maxMs: mergedMax,
+              retentionMs: batch.retentionMs,
+            });
           } else {
-            cached.minMs = mergedMin;
+            nextCandleBounds.set(bKey, {
+              minMs: mergedMin,
+              maxMs: mergedMax,
+              retentionMs: batch.retentionMs,
+            });
           }
-          cached.maxMs = mergedMax;
         }
       }
 
@@ -708,6 +839,11 @@ export class DuckDbMarketStore {
         DELETE FROM stage_candles;
       `);
 
+      // Commit bounds cache only after SQL upsert/prune succeeds
+      for (const [bKey, bounds] of nextCandleBounds.entries()) {
+        this.candleBoundsCache.set(bKey, bounds);
+      }
+
       return candles.length;
     });
   }
@@ -715,7 +851,8 @@ export class DuckDbMarketStore {
   public async queryCandles(filter: CandleQueryFilter): Promise<StoredCandle[]> {
     const cleanInst = filter.instrumentId.trim().toUpperCase();
     const cleanTf = filter.timeframe.trim();
-    const limit = Math.max(1, Math.min(50_000, filter.limit ?? 500));
+    const rawLimit = typeof filter.limit === 'number' && Number.isFinite(filter.limit) ? Math.floor(filter.limit) : 500;
+    const limit = Math.max(1, Math.min(50_000, rawLimit));
 
     return this.withLock(async (conn) => {
       const globSql = this.getCandleParquetGlobSql(cleanInst, cleanTf);
@@ -723,10 +860,10 @@ export class DuckDbMarketStore {
       const tfLit = escapeSqlLiteral(cleanTf);
 
       const timePredicates: string[] = [];
-      if (typeof filter.startTimeMs === 'number' && filter.startTimeMs > 0) {
+      if (typeof filter.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs) && filter.startTimeMs > 0) {
         timePredicates.push(`open_time_ms >= ${Math.trunc(filter.startTimeMs)}`);
       }
-      if (typeof filter.endTimeMs === 'number' && filter.endTimeMs > 0) {
+      if (typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) && filter.endTimeMs > 0) {
         timePredicates.push(`open_time_ms <= ${Math.trunc(filter.endTimeMs)}`);
       }
       const timeWhere = timePredicates.length > 0 ? `AND ${timePredicates.join(' AND ')}` : '';
@@ -827,7 +964,8 @@ export class DuckDbMarketStore {
     }
 
     const cleanInst = filter.instrumentId.trim().toUpperCase();
-    const limit = Math.max(1, Math.min(50_000, filter.limit ?? 500));
+    const rawLimit = typeof filter.limit === 'number' && Number.isFinite(filter.limit) ? Math.floor(filter.limit) : 500;
+    const limit = Math.max(1, Math.min(50_000, rawLimit));
     const instLit = escapeSqlLiteral(cleanInst);
     const targetTfLit = escapeSqlLiteral(filter.timeframe.trim());
 
@@ -835,10 +973,10 @@ export class DuckDbMarketStore {
       const globSql = this.getCandleParquetGlobSql(cleanInst, '1m');
 
       const predicates: string[] = [`instrument_id = '${instLit}'`, `timeframe = '1m'`];
-      if (typeof filter.startTimeMs === 'number' && filter.startTimeMs > 0) {
+      if (typeof filter.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs) && filter.startTimeMs > 0) {
         predicates.push(`open_time_ms >= ${Math.trunc(filter.startTimeMs)}`);
       }
-      if (typeof filter.endTimeMs === 'number' && filter.endTimeMs > 0) {
+      if (typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) && filter.endTimeMs > 0) {
         predicates.push(`open_time_ms <= ${Math.trunc(filter.endTimeMs)}`);
       }
       const whereClause = predicates.join(' AND ');
@@ -920,17 +1058,18 @@ export class DuckDbMarketStore {
     }
 
     const cleanInst = filter.instrumentId.trim().toUpperCase();
-    const limit = Math.max(1, Math.min(50_000, filter.limit ?? 500));
+    const rawLimit = typeof filter.limit === 'number' && Number.isFinite(filter.limit) ? Math.floor(filter.limit) : 500;
+    const limit = Math.max(1, Math.min(50_000, rawLimit));
     const instLit = escapeSqlLiteral(cleanInst);
     const targetTfLit = escapeSqlLiteral(tf);
 
     return this.withLock(async (conn) => {
       const globSql = this.getCandleParquetGlobSql(cleanInst, '1h');
       const predicates: string[] = [`instrument_id = '${instLit}'`, `timeframe = '1h'`];
-      if (typeof filter.startTimeMs === 'number' && filter.startTimeMs > 0) {
+      if (typeof filter.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs) && filter.startTimeMs > 0) {
         predicates.push(`open_time_ms >= ${Math.trunc(filter.startTimeMs)}`);
       }
-      if (typeof filter.endTimeMs === 'number' && filter.endTimeMs > 0) {
+      if (typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) && filter.endTimeMs > 0) {
         predicates.push(`open_time_ms <= ${Math.trunc(filter.endTimeMs)}`);
       }
       const whereClause = predicates.join(' AND ');
@@ -1126,12 +1265,10 @@ export class DuckDbMarketStore {
               const outFile = path.join(targetDir, `day-${utcDay}-${stamp}-${++this.parquetSeq}.parquet`);
               const instLit = escapeSqlLiteral(inst);
               const groupWhere = `instrument_id = '${instLit}' AND timestamp_ms <= ${cutoffMs} AND strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') = '${utcDay}'`;
-              await conn.run(
-                `COPY (
-                   SELECT * FROM time_sales
-                   WHERE ${groupWhere}
-                   ORDER BY timestamp_ms ASC
-                 ) TO '${toDuckSqlPath(outFile)}' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+              await this.atomicCopyToParquet(
+                conn,
+                `SELECT * FROM time_sales WHERE ${groupWhere} ORDER BY timestamp_ms ASC`,
+                outFile,
               );
               archivedAny = true;
               // Delete ONLY this archived group immediately after COPY succeeds (never deletes unarchived rows)
@@ -1162,7 +1299,8 @@ export class DuckDbMarketStore {
 
   public async queryTimeSales(filter: TimeSalesQueryFilter): Promise<TimeSalesTick[]> {
     const cleanInst = filter.instrumentId.trim().toUpperCase();
-    const limit = Math.max(1, Math.min(100_000, filter.limit ?? 200));
+    const rawLimit = typeof filter.limit === 'number' && Number.isFinite(filter.limit) ? Math.floor(filter.limit) : 200;
+    const limit = Math.max(1, Math.min(100_000, rawLimit));
 
     return this.withLock(async (conn) => {
       const instLit = escapeSqlLiteral(cleanInst);
@@ -1232,6 +1370,114 @@ export class DuckDbMarketStore {
   }
 
   // ---------------------------------------------------------------------------
+  // 2b. Historical L2 Depth Snapshots
+  // ---------------------------------------------------------------------------
+
+  public async insertDepthSnapshotsBatch(snapshots: readonly StoredDepthSnapshot[]): Promise<number> {
+    if (snapshots.length === 0) return 0;
+    return this.withLock(async (conn) => {
+      await conn.run(`
+        CREATE TEMP TABLE IF NOT EXISTS stage_order_book_snapshots (
+          instrument_id VARCHAR, symbol VARCHAR, provider VARCHAR, product_type VARCHAR,
+          timestamp_ms BIGINT, sequence_id BIGINT, tick_size DOUBLE, best_bid DOUBLE,
+          best_ask DOUBLE, bids_json VARCHAR, asks_json VARCHAR
+        );
+        DELETE FROM stage_order_book_snapshots;
+      `);
+      const appender = await conn.createAppender('stage_order_book_snapshots');
+      try {
+        for (const snapshot of snapshots) {
+          appender.appendVarchar(snapshot.instrumentId.trim().toUpperCase());
+          appender.appendVarchar(snapshot.symbol.trim().toUpperCase());
+          appender.appendVarchar(snapshot.provider.trim().toUpperCase() || 'UNKNOWN');
+          appender.appendVarchar(snapshot.productType.trim().toUpperCase() || 'UNKNOWN');
+          appender.appendBigInt(BigInt(Math.trunc(safeFinite(snapshot.timestampMs))));
+          const safeSeq =
+            snapshot.sequence !== null && Number.isFinite(snapshot.sequence)
+              ? Math.trunc(snapshot.sequence)
+              : -1;
+          appender.appendBigInt(BigInt(safeSeq));
+          appender.appendDouble(Math.max(0, safeFinite(snapshot.tickSize)));
+          if (snapshot.bestBid === null || !Number.isFinite(snapshot.bestBid)) appender.appendNull();
+          else appender.appendDouble(snapshot.bestBid);
+          if (snapshot.bestAsk === null || !Number.isFinite(snapshot.bestAsk)) appender.appendNull();
+          else appender.appendDouble(snapshot.bestAsk);
+          appender.appendVarchar(JSON.stringify(snapshot.bids.slice(0, 200)));
+          appender.appendVarchar(JSON.stringify(snapshot.asks.slice(0, 200)));
+          appender.endRow();
+        }
+        appender.flushSync();
+      } finally {
+        appender.closeSync();
+      }
+      await conn.run(`INSERT OR IGNORE INTO order_book_snapshots SELECT * FROM stage_order_book_snapshots;`);
+      await conn.run(`DELETE FROM stage_order_book_snapshots;`);
+
+      // Keep the local heatmap cache bounded. A full historical archive can be added separately;
+      // the rolling window is intentionally local and queryable without Parquet scans.
+      const now = Date.now();
+      if (now - this.lastDepthPrunedAtMs >= 10 * 60_000) {
+        await conn.run(`DELETE FROM order_book_snapshots WHERE timestamp_ms < ${now - 7 * 86_400_000};`);
+        this.lastDepthPrunedAtMs = now;
+      }
+      this.cachedDiskUsage = null;
+      return snapshots.length;
+    });
+  }
+
+  public async queryDepthSnapshots(filter: DepthSnapshotQueryFilter): Promise<StoredDepthSnapshot[]> {
+    const instrumentId = filter.instrumentId.trim().toUpperCase();
+    const rawLimit = typeof filter.limit === 'number' && Number.isFinite(filter.limit) ? Math.floor(filter.limit) : 2_000;
+    const limit = Math.max(1, Math.min(20_000, rawLimit));
+    if (!instrumentId) return [];
+    return this.withLock(async (conn) => {
+      const clauses = [`instrument_id = '${escapeSqlLiteral(instrumentId)}'`];
+      if (typeof filter.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs)) {
+        clauses.push(`timestamp_ms >= ${Math.trunc(filter.startTimeMs)}`);
+      }
+      if (typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs)) {
+        clauses.push(`timestamp_ms <= ${Math.trunc(filter.endTimeMs)}`);
+      }
+      const rows = (await conn.runAndReadAll(`
+        SELECT instrument_id, symbol, provider, product_type, timestamp_ms, sequence_id,
+          tick_size, best_bid, best_ask, bids_json, asks_json
+        FROM order_book_snapshots WHERE ${clauses.join(' AND ')}
+        ORDER BY timestamp_ms DESC, sequence_id DESC LIMIT ${limit};
+      `)).getRowObjects();
+      const parseLevels = (value: unknown): Array<{ price: number; quantity: number }> => {
+        try {
+          const raw: unknown = JSON.parse(String(value ?? '[]'));
+          if (!Array.isArray(raw)) return [];
+          return raw.flatMap((entry) => {
+            if (!entry || typeof entry !== 'object') return [];
+            const level = entry as Record<string, unknown>;
+            const price = Number(level.price);
+            const quantity = Number(level.quantity);
+            return Number.isFinite(price) && price > 0 && Number.isFinite(quantity) && quantity > 0
+              ? [{ price, quantity }]
+              : [];
+          });
+        } catch {
+          return [];
+        }
+      };
+      return rows.map((row) => ({
+        instrumentId: String(row.instrument_id),
+        symbol: String(row.symbol),
+        provider: String(row.provider),
+        productType: String(row.product_type),
+        timestampMs: Number(row.timestamp_ms),
+        sequence: Number(row.sequence_id) < 0 ? null : Number(row.sequence_id),
+        tickSize: Number(row.tick_size),
+        bestBid: row.best_bid === null ? null : Number(row.best_bid),
+        bestAsk: row.best_ask === null ? null : Number(row.best_ask),
+        bids: parseLevels(row.bids_json),
+        asks: parseLevels(row.asks_json),
+      })).reverse();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // 3. Large Orders (Whale Prints / Icebergs / Walls)
   // ---------------------------------------------------------------------------
 
@@ -1289,11 +1535,12 @@ export class DuckDbMarketStore {
       }
 
       let needsLargePrune = false;
+      const nextLargeBounds = new Map<string, { minMs: number; maxMs: number }>();
       for (const [instKey, batch] of touchedLargeInsts.entries()) {
         const cached = this.largeOrderBoundsCache.get(instKey);
         if (!cached) {
           needsLargePrune = true;
-          this.largeOrderBoundsCache.set(instKey, {
+          nextLargeBounds.set(instKey, {
             minMs: Math.max(batch.minMs, batch.maxMs - this.rollingTickRetentionMs + 1),
             maxMs: batch.maxMs,
           });
@@ -1302,11 +1549,13 @@ export class DuckDbMarketStore {
           const mergedMax = Math.max(cached.maxMs, batch.maxMs);
           if (mergedMax - mergedMin >= this.rollingTickRetentionMs) {
             needsLargePrune = true;
-            cached.minMs = Math.max(mergedMin, mergedMax - this.rollingTickRetentionMs + 1);
+            nextLargeBounds.set(instKey, {
+              minMs: Math.max(mergedMin, mergedMax - this.rollingTickRetentionMs + 1),
+              maxMs: mergedMax,
+            });
           } else {
-            cached.minMs = mergedMin;
+            nextLargeBounds.set(instKey, { minMs: mergedMin, maxMs: mergedMax });
           }
-          cached.maxMs = mergedMax;
         }
       }
 
@@ -1326,35 +1575,56 @@ export class DuckDbMarketStore {
           AND large_orders.timestamp_ms <= bounds.max_ts_ms - ${this.rollingTickRetentionMs};`
         : '';
 
+      // Deduplicate stage_large_orders by event_id so intra-batch duplicates never trigger DuckDB ON CONFLICT errors
       await conn.run(`
         INSERT OR REPLACE INTO large_orders
-        SELECT * FROM stage_large_orders;
+        SELECT
+          event_id, instrument_id, symbol, provider, timestamp_ms,
+          price, qty, notional_value, side, event_type, threshold_used
+        FROM (
+          SELECT *,
+            ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp_ms DESC) AS rn
+          FROM stage_large_orders
+        )
+        WHERE rn = 1;
         ${largePruneSql}
         DELETE FROM stage_large_orders;
       `);
+
+      for (const [instKey, bounds] of nextLargeBounds.entries()) {
+        this.largeOrderBoundsCache.set(instKey, bounds);
+      }
 
       return events.length;
     });
   }
 
   public async queryLargeOrders(filter?: LargeOrderQueryFilter): Promise<LargeOrderEvent[]> {
-    const limit = Math.max(1, Math.min(10_000, filter?.limit ?? 200));
+    const rawLimit =
+      typeof filter?.limit === 'number' && Number.isFinite(filter.limit)
+        ? Math.floor(filter.limit)
+        : 200;
+    const limit = Math.max(1, Math.min(10_000, rawLimit));
 
     return this.withLock(async (conn) => {
       const clauses: string[] = ['1=1'];
       if (filter?.instrumentId) {
         clauses.push(`instrument_id = '${escapeSqlLiteral(filter.instrumentId.trim().toUpperCase())}'`);
       }
-      if (typeof filter?.startTimeMs === 'number' && filter.startTimeMs > 0) {
+      if (typeof filter?.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs) && filter.startTimeMs > 0) {
         clauses.push(`timestamp_ms >= ${Math.trunc(filter.startTimeMs)}`);
       }
-      if (typeof filter?.endTimeMs === 'number' && filter.endTimeMs > 0) {
+      if (typeof filter?.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) && filter.endTimeMs > 0) {
         clauses.push(`timestamp_ms <= ${Math.trunc(filter.endTimeMs)}`);
       }
       if (filter?.side === 'BUY' || filter?.side === 'SELL') {
         clauses.push(`side = '${filter.side}'`);
       }
-      if (typeof filter?.minNotionalValue === 'number' && filter.minNotionalValue > 0) {
+      if (
+        typeof filter?.minNotionalValue === 'number' &&
+        Number.isFinite(filter.minNotionalValue) &&
+        filter.minNotionalValue > 0
+      ) {
         clauses.push(`notional_value >= ${Number(filter.minNotionalValue)}`);
       }
       if (filter?.eventType) {
@@ -1415,7 +1685,7 @@ export class DuckDbMarketStore {
     pruneBeforeMs?: number;
   }): Promise<{ exportedFiles: string[]; prunedRows: number }> {
     const cutoffClause =
-      typeof options?.pruneBeforeMs === 'number' && options.pruneBeforeMs > 0
+      typeof options?.pruneBeforeMs === 'number' && Number.isFinite(options.pruneBeforeMs) && options.pruneBeforeMs > 0
         ? Math.trunc(options.pruneBeforeMs)
         : null;
 
@@ -1449,9 +1719,10 @@ export class DuckDbMarketStore {
             ? `instrument_id = '${escapeSqlLiteral(inst)}' AND timeframe = '${escapeSqlLiteral(tf)}' AND open_time_ms < ${cutoffClause}`
             : `instrument_id = '${escapeSqlLiteral(inst)}' AND timeframe = '${escapeSqlLiteral(tf)}'`;
 
-        await conn.run(
-          `COPY (SELECT * FROM candles WHERE ${cond} ORDER BY open_time_ms ASC)
-           TO '${toDuckSqlPath(outFile)}' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+        await this.atomicCopyToParquet(
+          conn,
+          `SELECT * FROM candles WHERE ${cond} ORDER BY open_time_ms ASC`,
+          outFile,
         );
         exportedFiles.push(outFile);
 
@@ -1486,9 +1757,10 @@ export class DuckDbMarketStore {
             ? `instrument_id = '${escapeSqlLiteral(inst)}' AND timestamp_ms < ${cutoffClause} AND strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') = '${utcDay}'`
             : `instrument_id = '${escapeSqlLiteral(inst)}' AND strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') = '${utcDay}'`;
 
-        await conn.run(
-          `COPY (SELECT * FROM time_sales WHERE ${cond} ORDER BY timestamp_ms ASC)
-           TO '${toDuckSqlPath(outFile)}' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+        await this.atomicCopyToParquet(
+          conn,
+          `SELECT * FROM time_sales WHERE ${cond} ORDER BY timestamp_ms ASC`,
+          outFile,
         );
         exportedFiles.push(outFile);
 
@@ -1506,9 +1778,10 @@ export class DuckDbMarketStore {
         const targetDir = path.join(this.parquetRootDir, 'large_orders');
         fs.mkdirSync(targetDir, { recursive: true });
         const outFile = path.join(targetDir, `part-${stamp}-${++this.parquetSeq}.parquet`);
-        await conn.run(
-          `COPY (SELECT * FROM large_orders WHERE ${loCond} ORDER BY timestamp_ms ASC)
-           TO '${toDuckSqlPath(outFile)}' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+        await this.atomicCopyToParquet(
+          conn,
+          `SELECT * FROM large_orders WHERE ${loCond} ORDER BY timestamp_ms ASC`,
+          outFile,
         );
         exportedFiles.push(outFile);
 
@@ -1583,6 +1856,103 @@ export class DuckDbMarketStore {
       this.cachedDiskUsage = null;
       this.parquetGlobCache.clear();
       return { deletedRows, deletedParquetFiles };
+    });
+  }
+
+  /**
+   * One-time migration: removes fake Saturday/Sunday flat weekend candles persisted for non-crypto
+   * Exness/Forex pairs (created by weekend Swissquote polls before NY-close weekend gating).
+   * Uses explicit UTC conversion (`timezone('UTC', to_timestamp(...))`) so IST/local Windows clocks
+   * never shift the weekday boundaries.
+   */
+  public async purgeCorruptForexWeekendCandles(): Promise<{ deletedRows: number }> {
+    if (!this.conn) return { deletedRows: 0 };
+    return this.withLock(async (conn) => {
+      const utcExpr = `timezone('UTC', to_timestamp(open_time_ms / 1000.0))`;
+      const whereClause = `
+        (provider = 'EXNESS_API' OR instrument_id LIKE 'EXNESS:%')
+        AND UPPER(symbol) NOT IN ('BTCUSD', 'ETHUSD', 'BTCUSDT', 'ETHUSDT')
+        AND (
+          (
+            timeframe NOT IN ('1D', '1d', '1W', '1w', '1M')
+            AND (
+              EXTRACT(dow FROM ${utcExpr}) = 6
+              OR (EXTRACT(dow FROM ${utcExpr}) = 0 AND EXTRACT(hour FROM ${utcExpr}) < 21)
+              OR (
+                EXTRACT(dow FROM ${utcExpr}) = 5
+                AND EXTRACT(hour FROM ${utcExpr}) >= 22
+                AND open = high AND high = low AND low = close AND volume <= 0
+              )
+            )
+          )
+          OR (
+            timeframe IN ('1D', '1d')
+            AND (
+              EXTRACT(dow FROM ${utcExpr}) = 6
+              OR (
+                EXTRACT(dow FROM ${utcExpr}) = 0
+                AND open = high AND high = low AND low = close AND volume <= 0
+              )
+            )
+          )
+        )
+      `;
+      const countRow = (
+        await conn.runAndReadAll(`SELECT COUNT(*) AS c FROM candles WHERE ${whereClause}`)
+      ).getRowObjects()[0];
+      const deletedRows = Number(countRow?.c ?? 0);
+      if (deletedRows > 0) {
+        await conn.run(`DELETE FROM candles WHERE ${whereClause}`);
+        try {
+          await conn.run('CHECKPOINT;');
+        } catch {
+          // Non-fatal
+        }
+      }
+      this.cachedDiskUsage = null;
+      return { deletedRows };
+    });
+  }
+
+  /**
+   * One-time migration: purges corrupted off-grid non-Monday 1W bars (e.g. Thursday weekly rows),
+   * unmerged Sunday/Saturday 1D Forex bars, and mixed Dukascopy rows on 24/7 Binance-backed
+   * BTCUSD/ETHUSD series so Desktop charts render cleanly without artificial multi-day gaps.
+   */
+  public async purgeCorruptOffGridAndMixedCandles(): Promise<{ deletedRows: number }> {
+    if (!this.conn) return { deletedRows: 0 };
+    return this.withLock(async (conn) => {
+      const utcExpr = `timezone('UTC', to_timestamp(open_time_ms / 1000.0))`;
+      const whereClause = `
+        (
+          timeframe IN ('1W', '1w')
+          AND EXTRACT(dow FROM ${utcExpr}) != 1
+        )
+        OR (
+          (provider = 'EXNESS_API' OR instrument_id LIKE 'EXNESS:%')
+          AND UPPER(symbol) NOT IN ('BTCUSD', 'ETHUSD', 'BTCUSDT', 'ETHUSDT')
+          AND timeframe IN ('1D', '1d')
+          AND EXTRACT(dow FROM ${utcExpr}) IN (0, 6)
+        )
+        OR (
+          instrument_id IN ('EXNESS:FOREX:BTCUSD', 'EXNESS:FOREX:ETHUSD')
+          AND source = 'dukascopy_ecn'
+        )
+      `;
+      const countRow = (
+        await conn.runAndReadAll(`SELECT COUNT(*) AS c FROM candles WHERE ${whereClause}`)
+      ).getRowObjects()[0];
+      const deletedRows = Number(countRow?.c ?? 0);
+      if (deletedRows > 0) {
+        await conn.run(`DELETE FROM candles WHERE ${whereClause}`);
+        try {
+          await conn.run('CHECKPOINT;');
+        } catch {
+          // Non-fatal
+        }
+      }
+      this.cachedDiskUsage = null;
+      return { deletedRows };
     });
   }
 
@@ -1896,9 +2266,10 @@ export class DuckDbMarketStore {
             ? `instrument_id = '${escapeSqlLiteral(inst)}' AND timestamp_ms < ${beforeMs} AND strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') = '${utcDay}'`
             : `instrument_id = '${escapeSqlLiteral(inst)}' AND strftime(epoch_ms(timestamp_ms), '%Y-%m-%d') = '${utcDay}'`;
 
-        await conn.run(
-          `COPY (SELECT * FROM time_sales WHERE ${cond} ORDER BY timestamp_ms ASC)
-           TO '${toDuckSqlPath(outFile)}' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+        await this.atomicCopyToParquet(
+          conn,
+          `SELECT * FROM time_sales WHERE ${cond} ORDER BY timestamp_ms ASC`,
+          outFile,
         );
         exportedFiles.push(outFile);
 
@@ -1934,7 +2305,7 @@ export class DuckDbMarketStore {
     const safeQuota = Math.max(1024, Math.trunc(maxTotalBytes));
     const safeExternal = Math.max(0, Math.trunc(externalBytes));
 
-    return this.withLock(async () => {
+    return this.withLock(async (conn) => {
       const diskBefore = this.getDiskUsage(0);
       const totalBytesBefore = safeExternal + diskBefore.dbSizeBytes + diskBefore.walSizeBytes + diskBefore.parquetTotalBytes;
 
@@ -1986,20 +2357,41 @@ export class DuckDbMarketStore {
         }
       }
 
-      if (evictedFiles > 0) {
+      // Hot-table fallback: if cold Parquet eviction wasn't enough to get below quota,
+      // trim oldest hot depth snapshots, footprint clusters, and tick rows then CHECKPOINT.
+      let trimmedHotTables = false;
+      if (currentTotal > safeQuota) {
+        try {
+          const hotNow = Date.now();
+          await conn.run(`DELETE FROM order_book_snapshots WHERE timestamp_ms < ${hotNow - 24 * 3_600_000};`);
+          await conn.run(`DELETE FROM footprint_clusters WHERE candle_open_ms < ${hotNow - 7 * 86_400_000};`);
+          await conn.run(`DELETE FROM time_sales WHERE timestamp_ms < ${hotNow - 24 * 3_600_000};`);
+          if (this.dbPath !== ':memory:') {
+            await conn.run('CHECKPOINT;');
+          }
+          trimmedHotTables = true;
+        } catch {
+          // Best-effort hot-table quota relief
+        }
+      }
+
+      if (evictedFiles > 0 || trimmedHotTables) {
         pruneEmptySubdirs(this.parquetRootDir);
         this.cachedDiskUsage = null;
         this.parquetGlobCache.clear();
+        if (trimmedHotTables) {
+          this.tickBoundsCache.clear();
+        }
       }
 
       const diskAfter = this.getDiskUsage(0);
       const totalBytesAfter = safeExternal + diskAfter.dbSizeBytes + diskAfter.walSizeBytes + diskAfter.parquetTotalBytes;
 
       return {
-        enforced: evictedFiles > 0,
+        enforced: evictedFiles > 0 || trimmedHotTables,
         quotaBytes: safeQuota,
         evictedFiles,
-        bytesFreed,
+        bytesFreed: Math.max(bytesFreed, Math.max(0, totalBytesBefore - totalBytesAfter)),
         totalBytesBefore,
         totalBytesAfter,
       };
@@ -2403,6 +2795,8 @@ export class DuckDbMarketStore {
       if (deletedFootprintRows > 0) {
         await conn.run(`DELETE FROM footprint_clusters WHERE instrument_id = $inst`, { inst: normInst });
       }
+      // Also purge L2 order_book_snapshots for this instrument
+      await conn.run(`DELETE FROM order_book_snapshots WHERE instrument_id = $inst`, { inst: normInst });
 
       // Remove cold Parquet partitions for this instrument (strict path containment check against traversal)
       const seg = sanitizePathSegment(normInst);
@@ -2429,6 +2823,44 @@ export class DuckDbMarketStore {
           }
         } catch {
           // Non-fatal
+        }
+      }
+
+      // Rewrite/prune matching instrument rows out of archived large_orders Parquet files
+      const loParquetDir = path.join(this.parquetRootDir, 'large_orders');
+      const loPq = listParquetFilesRecursive(loParquetDir);
+      const instLit = escapeSqlLiteral(normInst);
+      for (const fp of loPq.files) {
+        try {
+          const duckPath = toDuckSqlPath(fp);
+          const matchRow = (
+            await conn.runAndReadAll(
+              `SELECT COUNT(*) AS m, COUNT(*) FILTER (WHERE instrument_id != '${instLit}') AS keep_cnt FROM read_parquet('${duckPath}') WHERE instrument_id = '${instLit}' OR 1=1`,
+            )
+          ).getRowObjects()[0];
+          const totalMatch = (
+            await conn.runAndReadAll(
+              `SELECT COUNT(*) AS c FROM read_parquet('${duckPath}') WHERE instrument_id = '${instLit}'`,
+            )
+          ).getRowObjects()[0];
+          if (Number(totalMatch?.c ?? 0) === 0) continue;
+          const keepCount = Number(matchRow?.keep_cnt ?? 0);
+          const oldSize = fs.statSync(fp).size;
+          if (keepCount === 0) {
+            fs.unlinkSync(fp);
+            deletedParquetFiles += 1;
+            bytesFreed += oldSize;
+          } else {
+            await this.atomicCopyToParquet(
+              conn,
+              `SELECT * FROM read_parquet('${duckPath}') WHERE instrument_id != '${instLit}' ORDER BY timestamp_ms ASC`,
+              fp,
+            );
+            const newSize = fs.statSync(fp).size;
+            bytesFreed += Math.max(0, oldSize - newSize);
+          }
+        } catch {
+          // Best-effort large_orders Parquet scrub
         }
       }
 

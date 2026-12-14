@@ -91,6 +91,7 @@ export class CoinDcxWsStreamEngine {
   private ws: WsLike | null = null;
   private state: 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' = 'IDLE';
   private joinedChannels = new Set<string>();
+  private sentInitialJoinsForSocket = false;
   private pingTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
@@ -149,7 +150,10 @@ export class CoinDcxWsStreamEngine {
         desiredChannels.add(`${pair}_${wsTf}${suffix}`);
       }
       if (lease.includeTrades) {
-        desiredChannels.add(`${pair}${suffix}`);
+        // CoinDCX Futures emits `new-trade` on `<pair>@trades-futures`, whereas Spot emits on `<pair>`
+        desiredChannels.add(
+          lease.productType === 'FUTURES' ? `${pair}@trades-futures` : `${pair}`,
+        );
       }
       if (lease.includeOrderBook) {
         desiredChannels.add(`${pair}@orderbook@20${suffix}`);
@@ -248,6 +252,8 @@ export class CoinDcxWsStreamEngine {
       return;
     }
     this.ws = ws;
+    this.sentInitialJoinsForSocket = false;
+    const isEio4 = this.wsUrl.includes('EIO=4');
 
     ws.onopen = () => {
       if (this.ws !== ws || this.stopped) return;
@@ -256,8 +262,13 @@ export class CoinDcxWsStreamEngine {
       this.state = 'CONNECTED';
       this.reconnectAttempts = 0;
       this.lastMessageAtMs = Date.now();
-      for (const ch of this.joinedChannels) {
-        this.sendJoin(ch);
+      // On Socket.IO EIO=3 (default CoinDCX endpoint), server auto-joins default namespace;
+      // sending join immediately eliminates 1 RTT wait and avoids duplicate joins when `40` arrives.
+      if (!isEio4) {
+        for (const ch of this.joinedChannels) {
+          this.sendJoin(ch);
+        }
+        this.sentInitialJoinsForSocket = true;
       }
       this.startPingLoop();
       if (wasReconnect) {
@@ -386,17 +397,25 @@ export class CoinDcxWsStreamEngine {
       return;
     }
     if (raw.startsWith('0{')) {
-      // Socket.IO open packet: acknowledge default namespace and re-join active channels
-      try {
-        this.ws?.send?.('40');
-      } catch {
-        // Ignore
+      // Socket.IO open packet:
+      // - On EIO=3 (CoinDCX production), the server AUTOMATICALLY sends `40` for the default namespace;
+      //   echoing `40` back causes CoinDCX to immediately kick the socket with CLOSED_1005!
+      // - On EIO=4, the client must send `40` to connect the default namespace.
+      if (this.wsUrl.includes('EIO=4')) {
+        try {
+          this.ws?.send?.('40');
+        } catch {
+          // Ignore
+        }
       }
       return;
     }
-    if (raw === '40') {
-      for (const ch of this.joinedChannels) {
-        this.sendJoin(ch);
+    if (raw === '40' || raw.startsWith('40{')) {
+      if (!this.sentInitialJoinsForSocket) {
+        for (const ch of this.joinedChannels) {
+          this.sendJoin(ch);
+        }
+        this.sentInitialJoinsForSocket = true;
       }
       return;
     }
@@ -431,13 +450,84 @@ export class CoinDcxWsStreamEngine {
           })()
         : ((body.data && typeof body.data === 'object' ? body.data : body) as Record<string, unknown>);
 
-    const pair = String(data.s ?? data.pair ?? body.pair ?? '').toUpperCase();
     const channelHint = String(body.channel ?? data.channel ?? body.channelName ?? '').toLowerCase();
-    const isFuturesHint = channelHint.includes('-futures') || String(data.pcode ?? '').toLowerCase() === 'f';
-    const lease =
-      (isFuturesHint ? this.pairToLease.get(`F:${pair}`) : undefined) ??
-      this.pairToLease.get(`S:${pair}`) ??
-      this.pairToLease.get(`F:${pair}`);
+    const prHint = String(data.pr ?? data.pcode ?? '').toLowerCase();
+    const resolveLease = (rawPair: string, preferFutures: boolean): CoinDcxWsLease | undefined => {
+      const p = rawPair.toUpperCase();
+      if (!p) return undefined;
+      return (
+        (preferFutures ? this.pairToLease.get(`F:${p}`) : undefined) ??
+        this.pairToLease.get(`S:${p}`) ??
+        this.pairToLease.get(`F:${p}`)
+      );
+    };
+
+    if (eventName === 'candlestick') {
+      // CoinDCX Futures wraps candlesticks inside `data.data: [{ open_time, open, high, low, close, volume, pair, symbol, duration, is_closed }]`
+      // while Spot sends flat `{ t, o, h, l, c, v, i, s, x }`.
+      const nestedArray = Array.isArray(data.data) ? (data.data as Array<Record<string, unknown>>) : null;
+      const items = nestedArray ?? [data];
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const itemPair = String(
+          item.pair ?? item.symbol ?? item.s ?? data.s ?? data.pair ?? body.pair ?? '',
+        ).toUpperCase();
+        const itemPr = String(item.pr ?? prHint).toLowerCase();
+        const isFuturesCandle =
+          channelHint.includes('-futures') ||
+          itemPr === 'f' ||
+          itemPr === 'futures' ||
+          nestedArray !== null;
+        const lease = resolveLease(itemPair, isFuturesCandle);
+        if (!lease) continue;
+
+        const provider = lease.productType === 'FUTURES' ? 'COINDCX_FUTURES' : 'COINDCX_SPOT';
+        this.lastInstrumentEventMs.set(lease.instrumentId.toUpperCase(), nowMs);
+
+        const openTimeMs = Number(item.open_time ?? item.t ?? item.time);
+        const open = Number(item.open ?? item.o);
+        const high = Number(item.high ?? item.h);
+        const low = Number(item.low ?? item.l);
+        const close = Number(item.close ?? item.c);
+        const volume = Number(item.volume ?? item.v ?? 0);
+        if (
+          !Number.isFinite(openTimeMs) ||
+          !Number.isFinite(open) ||
+          !Number.isFinite(high) ||
+          !Number.isFinite(low) ||
+          !Number.isFinite(close)
+        ) {
+          continue;
+        }
+        const rawIv = String(item.duration ?? item.i ?? lease.timeframe);
+        const canonicalTf = rawIv === '1d' ? '1D' : rawIv === '1w' ? '1W' : rawIv;
+        const isClosed = Boolean(item.is_closed ?? item.x ?? false);
+        const candle: StoredCandle = {
+          instrumentId: lease.instrumentId,
+          symbol: lease.symbol,
+          provider,
+          productType: lease.productType,
+          timeframe: canonicalTf,
+          openTimeMs: openTimeMs < 1e12 ? openTimeMs * 1000 : openTimeMs,
+          open,
+          high,
+          low,
+          close,
+          volume: Number.isFinite(volume) ? volume : 0,
+          isComplete: isClosed,
+          source: 'coindcx_ws',
+          updatedAtMs: nowMs,
+        };
+        this.candlesReceived += 1;
+        this.callbacks.onCandleUpdate(candle, isClosed);
+      }
+      return;
+    }
+
+    const pair = String(data.s ?? data.pair ?? body.pair ?? '').toUpperCase();
+    const isFuturesHint =
+      channelHint.includes('-futures') || prHint === 'f' || prHint === 'futures';
+    const lease = resolveLease(pair, isFuturesHint);
     if (!lease) return;
 
     const provider = lease.productType === 'FUTURES' ? 'COINDCX_FUTURES' : 'COINDCX_SPOT';
@@ -472,58 +562,30 @@ export class CoinDcxWsStreamEngine {
       return;
     }
 
-    if (eventName === 'candlestick') {
-      const openTimeMs = Number(data.t ?? data.time);
-      const open = Number(data.o ?? data.open);
-      const high = Number(data.h ?? data.high);
-      const low = Number(data.l ?? data.low);
-      const close = Number(data.c ?? data.close);
-      const volume = Number(data.v ?? data.volume ?? 0);
-      if (
-        !Number.isFinite(openTimeMs) ||
-        !Number.isFinite(open) ||
-        !Number.isFinite(high) ||
-        !Number.isFinite(low) ||
-        !Number.isFinite(close)
-      ) {
-        return;
-      }
-      const rawIv = String(data.i ?? lease.timeframe);
-      const canonicalTf = rawIv === '1d' ? '1D' : rawIv === '1w' ? '1W' : rawIv;
-      const isClosed = Boolean(data.x ?? false);
-      const candle: StoredCandle = {
-        instrumentId: lease.instrumentId,
-        symbol: lease.symbol,
-        provider,
-        productType: lease.productType,
-        timeframe: canonicalTf,
-        openTimeMs: openTimeMs < 1e12 ? openTimeMs * 1000 : openTimeMs,
-        open,
-        high,
-        low,
-        close,
-        volume: Number.isFinite(volume) ? volume : 0,
-        isComplete: isClosed,
-        source: 'coindcx_ws',
-        updatedAtMs: nowMs,
-      };
-      this.candlesReceived += 1;
-      this.callbacks.onCandleUpdate(candle, isClosed);
-      return;
-    }
-
-    if (eventName === 'depth-update' || eventName === 'depth-snapshot') {
-      const rawBids = data.bids as Record<string, string> | undefined;
-      const rawAsks = data.asks as Record<string, string> | undefined;
-      if (!rawBids && !rawAsks) return;
+    if (
+      eventName === 'depth-update' ||
+      eventName === 'depth-snapshot' ||
+      eventName === 'depth-update-20' ||
+      eventName === 'depth-update-10'
+    ) {
+      const rawBidsObj = data.bids as Record<string, string> | undefined;
+      const rawAsksObj = data.asks as Record<string, string> | undefined;
+      const rawBidsArr = Array.isArray(data.b) ? (data.b as Array<[string, string]>) : undefined;
+      const rawAsksArr = Array.isArray(data.a) ? (data.a as Array<[string, string]>) : undefined;
+      if (!rawBidsObj && !rawAsksObj && !rawBidsArr && !rawAsksArr) return;
 
       const bookKey = lease.instrumentId.toUpperCase();
       let localBook = this.depthBooks.get(bookKey);
-      if (!localBook || eventName === 'depth-snapshot') {
+      if (
+        !localBook ||
+        eventName === 'depth-snapshot' ||
+        eventName === 'depth-update-20' ||
+        eventName === 'depth-update-10'
+      ) {
         localBook = { bids: new Map<number, number>(), asks: new Map<number, number>() };
         this.depthBooks.set(bookKey, localBook);
       }
-      const applySide = (target: Map<number, number>, rawMap: Record<string, string> | undefined) => {
+      const applyObjSide = (target: Map<number, number>, rawMap: Record<string, string> | undefined) => {
         if (!rawMap || typeof rawMap !== 'object') return;
         for (const [pStr, qStr] of Object.entries(rawMap)) {
           const p = Number(pStr);
@@ -536,8 +598,24 @@ export class CoinDcxWsStreamEngine {
           }
         }
       };
-      applySide(localBook.bids, rawBids);
-      applySide(localBook.asks, rawAsks);
+      const applyArrSide = (target: Map<number, number>, rawArr: Array<[string, string]> | undefined) => {
+        if (!rawArr) return;
+        for (const tupleEntry of rawArr) {
+          if (!Array.isArray(tupleEntry) || tupleEntry.length < 2) continue;
+          const p = Number(tupleEntry[0]);
+          const q = Number(tupleEntry[1]);
+          if (!Number.isFinite(p) || p <= 0) continue;
+          if (!Number.isFinite(q) || q <= 0) {
+            target.delete(p);
+          } else {
+            target.set(p, q);
+          }
+        }
+      };
+      applyObjSide(localBook.bids, rawBidsObj);
+      applyObjSide(localBook.asks, rawAsksObj);
+      applyArrSide(localBook.bids, rawBidsArr);
+      applyArrSide(localBook.asks, rawAsksArr);
 
       // Bound local map size
       if (localBook.bids.size > 300) {
@@ -646,6 +724,7 @@ export class FyersWsStreamEngine {
   private readonly tickRateMeter = new RollingTickRateMeter();
   private reconnectCount = 0;
   private emaLatencyMs = 0;
+  private lastPingSentMs = 0;
   private lastMessageAtMs = 0;
 
   constructor(options: {
@@ -853,6 +932,7 @@ export class FyersWsStreamEngine {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
     }
+    // Official FYERS DataSocket v3 requires raw text "ping" every 10s (not JSON {"T":"PING"})
     this.heartbeatTimer = setInterval(() => {
       if (this.stopped || this.state !== 'CONNECTED') return;
       const now = Date.now();
@@ -862,11 +942,12 @@ export class FyersWsStreamEngine {
         return;
       }
       try {
-        this.ws?.send?.(JSON.stringify({ T: 'PING' }));
+        this.lastPingSentMs = now;
+        this.ws?.send?.('ping');
       } catch {
         // Non-fatal
       }
-    }, 15_000);
+    }, 10_000);
     if (typeof (this.heartbeatTimer as { unref?: () => void }).unref === 'function') {
       (this.heartbeatTimer as { unref: () => void }).unref();
     }
@@ -944,7 +1025,15 @@ export class FyersWsStreamEngine {
     }
     let textPayload: string | null = null;
     if (typeof rawData === 'string') {
-      textPayload = rawData;
+      const trimmed = rawData.trim();
+      if (trimmed === 'pong' || trimmed === 'PONG') {
+        if (this.lastPingSentMs > 0) {
+          this.recordLatency(nowMs - this.lastPingSentMs);
+          this.lastPingSentMs = 0;
+        }
+        return;
+      }
+      textPayload = trimmed;
     } else if (rawData instanceof ArrayBuffer) {
       const view = new Uint8Array(rawData);
       if (view.byteLength > 0 && view[0] === 0x7b) {
@@ -978,7 +1067,7 @@ export class FyersWsStreamEngine {
     if (!lease) return;
 
     const ltp = Number(msg.ltp ?? msg.lp);
-    const ltq = Number(msg.last_traded_qty ?? msg.ltq ?? 1);
+    const ltq = Number(msg.last_traded_qty ?? msg.last_traded_quantity ?? msg.ltq ?? 1);
     const bid = Number(msg.bid_price ?? msg.bp ?? 0);
     const ask = Number(msg.ask_price ?? msg.ap ?? 0);
     const rawTs = Number(msg.last_traded_time ?? msg.exch_feed_time);
