@@ -1,0 +1,364 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  DEFAULT_GLOBAL_USD_BALANCE,
+  DEFAULT_NSE_INR_BALANCE,
+  buildMobileOptionInstrumentId,
+  buildOptionMarketDepth,
+  calculateIndianBrokerMargin,
+  createDefaultPaperWallets,
+  formatIndianOptionContractTitle,
+  formatPaperCurrency,
+  getIndianLotSize,
+  parseMobileOptionInstrumentId,
+  resolvePaperAccountIdForInstrument,
+} from '../services/trading/DualPaperAccounts';
+import {
+  MobileOptionChainScreen,
+  clearMobileOptionChainCache,
+} from '../mobile/MobileOptionChainScreen';
+import type { MobilePalette } from '../mobile/MobileScreens';
+import { useAppStore } from '../store/useAppStore';
+import {
+  applyMergedCloudSnapshotToDesktopStore,
+  buildDesktopSyncSnapshot,
+} from '../components/settings/CloudSyncModal';
+
+const TEST_PALETTE: MobilePalette = {
+  bg: '#0B0F19',
+  surface: '#131722',
+  surfaceAlt: '#1A2030',
+  inputBg: '#0B0F19',
+  border: '#1E2536',
+  borderStrong: '#2A3245',
+  text: '#E5E7EB',
+  textStrong: '#F8FAFC',
+  muted: '#94A3B8',
+  accent: '#2962FF',
+  accentSoft: 'rgba(41, 98, 255, 0.18)',
+  accentText: '#93C5FD',
+  green: '#26A69A',
+  red: '#EF5350',
+  legendBg: 'rgba(11, 15, 25, 0.85)',
+};
+
+const MOCK_BANKNIFTY_CHAIN = {
+  ok: true,
+  underlying: 'BANKNIFTY',
+  provider: 'NSE',
+  exchange: 'NSE',
+  spotPrice: 64150.5,
+  spotChange24hPct: 0.48,
+  status: 'LIVE',
+  statusReason: null,
+  availableExpiries: ['29DEC2026'],
+  availableExpiriesMeta: [{ code: '29DEC2026', formatted: '29 Dec 2026', dte: 14 }],
+  selectedExpiry: '29DEC2026',
+  dte: 14,
+  totalCallOi: 2_850_000,
+  totalPutOi: 2_610_000,
+  pcrRatio: 0.92,
+  maxPainStrike: 64000,
+  contractMultiplier: 30,
+  quoteCurrency: 'INR',
+  updatedAtMs: Date.now(),
+  strikes: [
+    {
+      strike: 64300,
+      isAtm: true,
+      distanceFromSpotPct: 0.23,
+      call: {
+        symbol: 'BANKNIFTY 29DEC2026 64300 CE',
+        strike: 64300,
+        side: 'CALL',
+        expiry: '29DEC2026',
+        expiryDateFormatted: '29 Dec 2026',
+        dte: 14,
+        ltp: 540.25,
+        bid: 539.5,
+        ask: 541.0,
+        iv: 14.8,
+        delta: 0.48,
+        theta: -13.4,
+        gamma: 0.0004,
+        vega: 18.6,
+        oi: 1_240_000,
+        oiChange: 85_000,
+        oiChangePct: 7.3,
+        volume: 610_000,
+        isItm: false,
+      },
+      put: {
+        symbol: 'BANKNIFTY 29DEC2026 64300 PE',
+        strike: 64300,
+        side: 'PUT',
+        expiry: '29DEC2026',
+        expiryDateFormatted: '29 Dec 2026',
+        dte: 14,
+        ltp: 815.2,
+        bid: 814.5,
+        ask: 816.2,
+        iv: 15.6,
+        delta: -0.52,
+        theta: -14.2,
+        gamma: 0.0004,
+        vega: 18.9,
+        oi: 1_450_000,
+        oiChange: 120_000,
+        oiChangePct: 9.0,
+        volume: 740_000,
+        isItm: true,
+      },
+    },
+  ],
+};
+
+describe('DualPaperAccounts Engine & Indian Option Utilities', () => {
+  it('routes NSE/Indian instruments strictly to nse_inr and Forex/Crypto to global_usd', () => {
+    expect(resolvePaperAccountIdForInstrument({ instrumentId: 'NSE_OPT:BANKNIFTY:29DEC2026:64300:PE' })).toBe('nse_inr');
+    expect(resolvePaperAccountIdForInstrument({ instrumentId: 'FYERS:STOCK:RELIANCE', provider: 'FYERS' })).toBe('nse_inr');
+    expect(resolvePaperAccountIdForInstrument({ symbol: 'NIFTY 26000 CE' })).toBe('nse_inr');
+    expect(resolvePaperAccountIdForInstrument({ instrumentId: 'EXNESS:FOREX:XAUUSD', provider: 'EXNESS_API' })).toBe('global_usd');
+    expect(resolvePaperAccountIdForInstrument({ instrumentId: 'BINANCE_SPOT:BTCUSDT', provider: 'BINANCE_SPOT' })).toBe('global_usd');
+  });
+
+  it('computes accurate Indian lot sizes, Option Buy vs Sell INR margin, and 5-level Market Depth', () => {
+    expect(getIndianLotSize('NIFTY')).toBe(75);
+    expect(getIndianLotSize('BANKNIFTY')).toBe(30);
+    expect(getIndianLotSize('FINNIFTY')).toBe(65);
+    expect(getIndianLotSize('MIDCPNIFTY')).toBe(120);
+
+    const buyMargin = calculateIndianBrokerMargin({
+      side: 'LONG',
+      price: 815.2,
+      lots: 1,
+      lotSize: 30,
+      isOption: true,
+      strike: 64300,
+    });
+    const sellMargin = calculateIndianBrokerMargin({
+      side: 'SHORT',
+      price: 815.2,
+      lots: 1,
+      lotSize: 30,
+      isOption: true,
+      strike: 64300,
+    });
+    expect(buyMargin).toBeCloseTo(815.2 * 30, 2);
+    expect(sellMargin).toBeGreaterThan(buyMargin);
+
+    const depth = buildOptionMarketDepth({
+      ltp: 815.2,
+      bid: 814.5,
+      ask: 816.2,
+      oi: 1_450_000,
+      volume: 740_000,
+      lotSize: 30,
+      iv: 15.6,
+      strike: 64300,
+    });
+    expect(depth.bids).toHaveLength(5);
+    expect(depth.asks).toHaveLength(5);
+    expect(depth.bidPct + depth.askPct).toBeCloseTo(100, 1);
+    expect(depth.isEstimatedDepth).toBe(true);
+    expect(depth.high).toBeGreaterThanOrEqual(depth.low);
+  });
+
+  it('round-trips mobile option instrument IDs and formats titles & currencies', () => {
+    const id = buildMobileOptionInstrumentId({
+      underlying: 'BANKNIFTY',
+      expiry: '29DEC2026',
+      strike: 64300,
+      side: 'PUT',
+    });
+    expect(id).toBe('NSE_OPT:BANKNIFTY:29DEC2026:64300:PE');
+    const parsed = parseMobileOptionInstrumentId(id);
+    expect(parsed).toEqual({
+      underlying: 'BANKNIFTY',
+      expiry: '29DEC2026',
+      strike: 64300,
+      side: 'PUT',
+    });
+    expect(
+      formatIndianOptionContractTitle({
+        underlying: 'BANKNIFTY',
+        expiry: '29DEC2026',
+        expiryFormatted: '29 Dec 2026',
+        strike: 64300,
+        side: 'PUT',
+      }),
+    ).toBe('BANKNIFTY 29 DEC 64300 PUT');
+    expect(formatPaperCurrency(500_000, 'INR')).toContain('₹5,00,000.00');
+    expect(formatPaperCurrency(100_000, 'USD')).toContain('$100,000.00');
+  });
+});
+
+describe('MobileOptionChainScreen Smooth-Scroll Full Greeks & Dhan Strike Sheet', () => {
+  beforeEach(() => {
+    clearMobileOptionChainCache();
+    vi.restoreAllMocks();
+  });
+
+  it('switches to Calls Greeks / Puts Greeks in 1 click and opens Dhan Strike Sheet with Depth, Chart & INR Buy', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => MOCK_BANKNIFTY_CHAIN,
+      }),
+    );
+
+    const onOpenOptionStrikeChart = vi.fn();
+    const onPlaceOptionPaperOrder = vi.fn();
+
+    render(
+      <MobileOptionChainScreen
+        palette={TEST_PALETTE}
+        workerBaseUrl="https://worker.example.dev"
+        activeSymbol={{
+          id: 'FYERS:INDEX:BANKNIFTY',
+          symbol: 'BANKNIFTY',
+          displayName: 'NIFTY BANK',
+          provider: 'FYERS',
+          productType: 'INDEX',
+          category: 'INDIAN',
+          pricePrecision: 2,
+          pipSize: 0.05,
+        }}
+        activeSpotPrice={64150.5}
+        isOnline={true}
+        hapticsEnabled={false}
+        onOpenUnderlyingChart={vi.fn()}
+        onOpenOptionStrikeChart={onOpenOptionStrikeChart}
+        onPlaceOptionPaperOrder={onPlaceOptionPaperOrder}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mobile-options-row-64300')).toBeTruthy();
+    });
+
+    // 1-click Calls Greeks view displays IV, Delta, Theta, Gamma, Vega directly
+    fireEvent.click(screen.getByTestId('mobile-options-pane-calls'));
+    expect(screen.getByText('Delta Δ')).toBeTruthy();
+    expect(screen.getByText('Theta Θ')).toBeTruthy();
+    expect(screen.getByText('Gamma Γ')).toBeTruthy();
+    expect(screen.getByText('Vega ν')).toBeTruthy();
+    expect(screen.getByText('0.480')).toBeTruthy();
+    expect(screen.getByText('-13.40')).toBeTruthy();
+    expect(screen.getByText('0.00040')).toBeTruthy();
+    expect(screen.getByText('18.60')).toBeTruthy();
+
+    // 1-click Puts Greeks view displays Put Greeks and opens Strike Sheet on PUT side
+    fireEvent.click(screen.getByTestId('mobile-options-pane-puts'));
+    expect(screen.getByText('-0.520')).toBeTruthy();
+    expect(screen.getByText('-14.20')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('mobile-options-row-64300'));
+    await waitFor(() => {
+      expect(screen.getByTestId('mobile-options-strike-modal')).toBeTruthy();
+    });
+
+    // Verify Dhan Strike Sheet renders contract title, OHLC, Markets Depth & lot stepper
+    expect(screen.getByTestId('strike-sheet-title').textContent).toBe('BANKNIFTY 29 DEC 64300 PUT');
+    expect(screen.getByTestId('strike-sheet-depth')).toBeTruthy();
+    expect(screen.getByTestId('strike-sheet-greeks')).toBeTruthy();
+
+    // Increase to 2 lots (60 qty) and click Buy
+    fireEvent.click(screen.getByLabelText('Increase Lots'));
+    expect(screen.getByText(/60 qty/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('strike-sheet-buy-btn'));
+    expect(onPlaceOptionPaperOrder).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: 'NSE',
+        underlying: 'BANKNIFTY',
+        side: 'LONG',
+        lots: 2,
+        lotSize: 30,
+      }),
+    );
+
+    // Re-open Strike Sheet and click Strike Chart to open dedicated strike candlestick chart
+    fireEvent.click(screen.getByTestId('mobile-options-row-64300'));
+    await waitFor(() => {
+      expect(screen.getByTestId('strike-sheet-open-chart-btn')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('strike-sheet-open-chart-btn'));
+    expect(onOpenOptionStrikeChart).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: 'NSE',
+        underlying: 'BANKNIFTY',
+        lotSize: 30,
+      }),
+    );
+  });
+});
+
+describe('Desktop Dual Paper Accounts Isolation & Cloud Sync Round-Trip', () => {
+  beforeEach(() => {
+    useAppStore.getState().resetPaperAccount(DEFAULT_GLOBAL_USD_BALANCE, 'global_usd');
+    useAppStore.getState().resetPaperAccount(DEFAULT_NSE_INR_BALANCE, 'nse_inr');
+    useAppStore.getState().switchPaperAccount('global_usd');
+  });
+
+  it('isolates NSE F&O (INR) and Exness/Global (USD) wallets and syncs both via CloudSyncModal snapshot helpers', () => {
+    const store = useAppStore.getState();
+    store.setPaperAccountBalance(750_000, 'nse_inr');
+    store.setPaperAccountBalance(125_000, 'global_usd');
+
+    store.switchPaperAccount('nse_inr');
+    expect(useAppStore.getState().paperAccount.currency).toBe('INR');
+    expect(useAppStore.getState().paperAccount.balance).toBe(750_000);
+
+    store.switchPaperAccount('global_usd');
+    expect(useAppStore.getState().paperAccount.currency).toBe('USD');
+    expect(useAppStore.getState().paperAccount.balance).toBe(125_000);
+
+    // Resetting NSE account leaves Global USD account untouched
+    store.resetPaperAccount(DEFAULT_NSE_INR_BALANCE, 'nse_inr');
+    expect(useAppStore.getState().paperAccountsById.nse_inr.balance).toBe(DEFAULT_NSE_INR_BALANCE);
+    expect(useAppStore.getState().paperAccountsById.global_usd.balance).toBe(125_000);
+
+    // Verify Cloud Sync snapshot contains both wallets & applies newer remote updates cleanly
+    const snap = buildDesktopSyncSnapshot();
+    expect(snap.paperAccounts?.accounts.nse_inr.balance).toBe(DEFAULT_NSE_INR_BALANCE);
+    expect(snap.paperAccounts?.accounts.global_usd.balance).toBe(125_000);
+
+    const newerMs = (snap.paperAccounts?.updatedAtMs || Date.now()) + 5_000;
+    const remoteWallets = createDefaultPaperWallets(140_000, 620_000, newerMs);
+    const didMutate = applyMergedCloudSnapshotToDesktopStore({
+      ...snap,
+      paperAccounts: {
+        activeAccountId: 'nse_inr',
+        accounts: remoteWallets,
+        positions: [
+          {
+            id: 'pos_mobile_bn_1',
+            accountId: 'nse_inr',
+            currency: 'INR',
+            instrumentId: 'NSE_OPT:BANKNIFTY:29DEC2026:64300:PE',
+            symbol: 'BANKNIFTY 29 DEC 64300 PE',
+            side: 'LONG',
+            qty: 30,
+            lots: 1,
+            lotSize: 30,
+            entryPrice: 815.2,
+            openedAtMs: newerMs,
+          },
+        ],
+        closedTrades: [],
+        updatedAtMs: newerMs,
+      },
+    });
+
+    expect(didMutate).toBe(true);
+    const updated = useAppStore.getState();
+    expect(updated.paperAccountsById.nse_inr.balance).toBe(620_000);
+    expect(updated.paperAccountsById.global_usd.balance).toBe(140_000);
+    expect(updated.paperPositions).toHaveLength(1);
+    expect(updated.paperPositions[0].accountId).toBe('nse_inr');
+    expect(updated.paperPositions[0].multiplier).toBe(30);
+  });
+});

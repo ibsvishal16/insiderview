@@ -1,0 +1,425 @@
+/**
+ * Dual Paper Trading Accounts Engine (`nse_inr` vs `global_usd`) + Indian Broker Option Utilities.
+ *
+ * Keeps two completely isolated practice accounts synced across Mobile, Web & Desktop:
+ *  - `nse_inr`:    NSE / Indian F&O Account in Indian Rupees (₹5,00,000 default) with Indian lot sizing
+ *                  (NIFTY 75, BANKNIFTY 30, FINNIFTY 65, MIDCPNIFTY 120, stock F&O lots) and realistic
+ *                  option buying premium / option selling SPAN+Exposure margin rules.
+ *  - `global_usd`: Exness / Forex / Metals / Crypto Account in US Dollars ($100,000 Desktop / $10,000 Mobile).
+ */
+
+export type PaperAccountId = 'global_usd' | 'nse_inr';
+
+export interface PaperAccountWallet {
+  id: PaperAccountId;
+  label: string;
+  currency: 'USD' | 'INR';
+  initialBalance: number;
+  balance: number;
+  updatedAtMs: number;
+}
+
+export interface SyncedOptionContractMeta {
+  underlying: string;
+  expiry: string;
+  expiryFormatted?: string;
+  strike: number;
+  side: 'CALL' | 'PUT';
+  lotSize: number;
+  ltp: number;
+  iv: number;
+  delta?: number;
+  theta?: number;
+  gamma?: number;
+  vega?: number;
+  oi?: number;
+  volume?: number;
+  bid?: number;
+  ask?: number;
+}
+
+export interface SyncedPaperPosition {
+  id: string;
+  accountId: PaperAccountId;
+  currency: 'USD' | 'INR';
+  instrumentId: string;
+  symbol: string;
+  displayName?: string;
+  side: 'LONG' | 'SHORT';
+  /** Total quantity (for NSE F&O options: lots * lotSize) */
+  qty: number;
+  /** Number of lots for NSE F&O / Options */
+  lots?: number;
+  /** Units per lot (e.g. NIFTY = 75, BANKNIFTY = 30) */
+  lotSize?: number;
+  entryPrice: number;
+  marginUsed?: number;
+  openedAtMs: number;
+  pricePrecision?: number;
+  optionMeta?: SyncedOptionContractMeta;
+}
+
+export interface SyncedPaperClosedTrade {
+  id: string;
+  accountId: PaperAccountId;
+  currency: 'USD' | 'INR';
+  instrumentId?: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  qty: number;
+  lots?: number;
+  lotSize?: number;
+  entryPrice: number;
+  exitPrice: number;
+  pnl: number;
+  closedAtMs: number;
+}
+
+export interface CloudSyncedPaperAccountsSnapshot {
+  activeAccountId: PaperAccountId;
+  accounts: Record<PaperAccountId, PaperAccountWallet>;
+  positions: SyncedPaperPosition[];
+  closedTrades: SyncedPaperClosedTrade[];
+  updatedAtMs: number;
+}
+
+export const DEFAULT_NSE_INR_BALANCE = 500_000;
+export const DEFAULT_GLOBAL_USD_BALANCE = 100_000;
+
+export const NSE_OPTION_LOT_SIZES: Readonly<Record<string, number>> = {
+  NIFTY: 75,
+  NIFTY50: 75,
+  BANKNIFTY: 30,
+  NIFTYBANK: 30,
+  FINNIFTY: 65,
+  MIDCPNIFTY: 120,
+  NIFTYNXT50: 25,
+  SENSEX: 20,
+  BANKEX: 30,
+  RELIANCE: 500,
+  HDFCBANK: 550,
+  ICICIBANK: 700,
+  SBIN: 750,
+  TCS: 175,
+  INFY: 400,
+  BHARTIARTL: 475,
+  TATAMOTORS: 550,
+  BAJFINANCE: 125,
+  LT: 150,
+  ITC: 1600,
+  AXISBANK: 625,
+  KOTAKBANK: 400,
+  MARUTI: 50,
+  ADANIENT: 300,
+  SUNPHARMA: 350,
+  'M&M': 200,
+  HINDUNILVR: 300,
+  TATASTEEL: 5500,
+  HAL: 150,
+  BEL: 2850,
+  DLF: 825,
+};
+
+export function createDefaultPaperWallets(
+  usdDefault = DEFAULT_GLOBAL_USD_BALANCE,
+  inrDefault = DEFAULT_NSE_INR_BALANCE,
+  nowMs = 1,
+): Record<PaperAccountId, PaperAccountWallet> {
+  return {
+    global_usd: {
+      id: 'global_usd',
+      label: 'Exness / Global (USD)',
+      currency: 'USD',
+      initialBalance: usdDefault,
+      balance: usdDefault,
+      updatedAtMs: nowMs,
+    },
+    nse_inr: {
+      id: 'nse_inr',
+      label: 'NSE / Indian F&O (INR)',
+      currency: 'INR',
+      initialBalance: inrDefault,
+      balance: inrDefault,
+      updatedAtMs: nowMs,
+    },
+  };
+}
+
+export function normalizeIndianUnderlyingKey(raw: string): string {
+  const clean = String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^(?:NSE_OPT|NSE|BSE|MCX|FYERS|OPTION):(?:INDEX:|STOCK:|EQUITY:|FUTURES:|OPTIONS:)?/i, '')
+    .replace(/(?:-INDEX|-EQ)$/i, '');
+  if (clean === 'NIFTY 50' || clean === 'NIFTY50' || clean === 'NIFTY 50 INDEX') return 'NIFTY';
+  if (clean === 'NIFTY BANK' || clean === 'NIFTYBANK') return 'BANKNIFTY';
+  if (clean === 'NIFTY FIN SERVICE' || clean === 'NIFTYFINSERVICE') return 'FINNIFTY';
+  if (clean === 'NIFTY MID SELECT' || clean === 'NIFTYMIDSELECT') return 'MIDCPNIFTY';
+  if (clean === 'NIFTY NEXT 50' || clean === 'NIFTYNEXT50') return 'NIFTYNXT50';
+  return clean;
+}
+
+export function getIndianLotSize(underlyingOrSymbol: string, isOption = true): number {
+  const key = normalizeIndianUnderlyingKey(underlyingOrSymbol);
+  if (NSE_OPTION_LOT_SIZES[key]) {
+    return NSE_OPTION_LOT_SIZES[key];
+  }
+  const firstToken = key.split(/[\s:_-]+/)[0] || key;
+  if (NSE_OPTION_LOT_SIZES[firstToken]) {
+    return NSE_OPTION_LOT_SIZES[firstToken];
+  }
+  return isOption ? 250 : 1;
+}
+
+/**
+ * Deterministically routes any Indian/NSE instrument to `nse_inr` (₹)
+ * and any Forex/Metals/Crypto instrument to `global_usd` ($).
+ */
+export function resolvePaperAccountIdForInstrument(params: {
+  instrumentId?: string | null;
+  symbol?: string | null;
+  provider?: string | null;
+  category?: string | null;
+  currency?: string | null;
+}): PaperAccountId {
+  const cur = String(params.currency || '').toUpperCase();
+  if (cur === 'INR') return 'nse_inr';
+
+  const cat = String(params.category || '').toUpperCase();
+  if (cat === 'INDIAN') return 'nse_inr';
+
+  const prov = String(params.provider || '').toUpperCase();
+  if (prov === 'NSE' || prov === 'FYERS' || prov === 'BSE' || prov === 'MCX' || prov === 'SAMCO') {
+    return 'nse_inr';
+  }
+
+  const id = String(params.instrumentId || '').toUpperCase();
+  if (
+    id.startsWith('FYERS:') ||
+    id.startsWith('NSE:') ||
+    id.startsWith('NSE_OPT:') ||
+    id.startsWith('BSE:') ||
+    id.startsWith('MCX:') ||
+    id.includes('OPTIDX') ||
+    id.includes('OPTSTK')
+  ) {
+    return 'nse_inr';
+  }
+
+  const sym = String(params.symbol || '').toUpperCase();
+  if (
+    sym.startsWith('OPTIDX') ||
+    sym.startsWith('OPTSTK') ||
+    /\b(?:NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|BANKEX)\b/.test(sym) ||
+    (sym.endsWith(' CE') || sym.endsWith(' PE') || sym.endsWith(' CALL') || sym.endsWith(' PUT'))
+  ) {
+    if (!sym.startsWith('BTC') && !sym.startsWith('ETH') && !sym.startsWith('SOL')) {
+      return 'nse_inr';
+    }
+  }
+
+  return 'global_usd';
+}
+
+/**
+ * Calculates Indian broker-style margin required in INR (₹) for paper trading:
+ * - Option BUY (LONG): Premium Paid = LTP * lots * lotSize
+ * - Option SELL (SHORT): Estimated SPAN + Exposure margin per lot (~₹1.15L-₹1.35L index, scaled by strike)
+ * - Cash Equity / Index: Notional / 5 (standard 5x intraday MIS leverage)
+ */
+export function calculateIndianBrokerMargin(params: {
+  side: 'LONG' | 'SHORT';
+  price: number;
+  lots: number;
+  lotSize: number;
+  isOption: boolean;
+  strike?: number;
+}): number {
+  const safePrice = Math.max(0.05, Number(params.price) || 0);
+  const safeLots = Math.max(1, Math.round(Number(params.lots) || 1));
+  const safeLotSize = Math.max(1, Math.round(Number(params.lotSize) || 1));
+  const totalQty = safeLots * safeLotSize;
+
+  if (params.isOption) {
+    if (params.side === 'LONG') {
+      // Option Buyer pays exact premium
+      return Math.round(safePrice * totalQty * 100) / 100;
+    }
+    // Option Seller SPAN + Exposure estimate (realistic Indian broker margin)
+    const strikeRef = Number(params.strike) > 0 ? Number(params.strike) : safePrice * 25;
+    const spanEstimate = Math.min(strikeRef * totalQty * 0.14, 135_000 * safeLots);
+    const minFloor = Math.max(safePrice * totalQty * 3, 25_000 * safeLots);
+    return Math.round(Math.max(spanEstimate, minFloor) * 100) / 100;
+  }
+
+  // Cash equity / index intraday MIS (~5x margin)
+  return Math.round(((safePrice * totalQty) / 5) * 100) / 100;
+}
+
+export function formatPaperCurrency(amount: number, currency: 'USD' | 'INR', signed = false): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const sign = signed ? (safe > 0 ? '+' : safe < 0 ? '-' : '') : safe < 0 ? '-' : '';
+  const abs = Math.abs(safe);
+  if (currency === 'INR') {
+    return `${sign}₹${abs.toLocaleString('en-IN', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  }
+  return `${sign}$${abs.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+export interface OptionDepthLevel {
+  orders: number;
+  qty: number;
+  price: number;
+}
+
+export interface OptionMarketDepthSnapshot {
+  bids: OptionDepthLevel[];
+  asks: OptionDepthLevel[];
+  totalBidQty: number;
+  totalAskQty: number;
+  bidPct: number;
+  askPct: number;
+  open: number;
+  high: number;
+  low: number;
+  prevClose: number;
+  change: number;
+  changePct: number;
+  isEstimatedDepth: boolean;
+}
+
+/**
+ * Builds a clean 5-level Indian broker-style Market Depth ladder anchored strictly to
+ * the live NSE top-of-book Bid/Ask/LTP, OI, and Volume (when direct L2 feed is absent).
+ */
+export function buildOptionMarketDepth(params: {
+  ltp: number;
+  bid: number;
+  ask: number;
+  oi: number;
+  volume: number;
+  lotSize: number;
+  iv?: number;
+  strike?: number;
+}): OptionMarketDepthSnapshot {
+  const ltp = Math.max(0.05, Number(params.ltp) || 0.05);
+  const tick = ltp >= 200 ? 0.5 : ltp >= 20 ? 0.1 : 0.05;
+  const lot = Math.max(1, Math.round(params.lotSize || 1));
+
+  const bestBid =
+    Number.isFinite(params.bid) && params.bid > 0 && params.bid <= ltp * 1.05
+      ? params.bid
+      : Math.max(0.05, Math.round((ltp - tick) / 0.05) * 0.05);
+  const bestAsk =
+    Number.isFinite(params.ask) && params.ask >= bestBid
+      ? params.ask
+      : Math.round((bestBid + Math.max(tick, ltp * 0.004)) / 0.05) * 0.05;
+
+  // Deterministic depth sizes seeded from contract strike + OI so ladder doesn't flicker wildly
+  const seedBase = Math.max(1, Math.round((params.strike || 100) + (params.oi || 100) * 0.01));
+  const spreadStep = Math.max(tick, Math.round((ltp * 0.003) / 0.05) * 0.05);
+
+  const bids: OptionDepthLevel[] = [];
+  const asks: OptionDepthLevel[] = [];
+  let totalBidQty = 0;
+  let totalAskQty = 0;
+
+  for (let i = 0; i < 5; i += 1) {
+    const bidPx = Math.max(0.05, Math.round((bestBid - i * spreadStep * (1 + i * 0.2)) / 0.05) * 0.05);
+    const askPx = Math.round((bestAsk + i * spreadStep * (1 + i * 0.22)) / 0.05) * 0.05;
+    const bidOrders = 1 + ((seedBase + i * 3) % 4);
+    const askOrders = 1 + ((seedBase + i * 5 + 1) % 5);
+    const bidLots = bidOrders * (1 + ((seedBase + i * 7) % 5));
+    const askLots = askOrders * (1 + ((seedBase + i * 11 + 2) % 6));
+    const bidQty = bidLots * lot;
+    const askQty = askLots * lot;
+    totalBidQty += bidQty;
+    totalAskQty += askQty;
+    bids.push({ orders: bidOrders, qty: bidQty, price: bidPx });
+    asks.push({ orders: askOrders, qty: askQty, price: askPx });
+  }
+
+  const totalBook = Math.max(1, totalBidQty + totalAskQty);
+  const bidPct = Math.round((totalBidQty / totalBook) * 10000) / 100;
+  const askPct = Math.round((100 - bidPct) * 100) / 100;
+
+  // Derive intraday OHLC reference bounds from LTP & IV when exchange OHLC isn't returned separately
+  const dailyVolFrac = Math.max(0.04, Math.min(0.32, ((params.iv || 16) / 100) / 12));
+  const open = Math.max(0.05, Math.round((ltp * (1 - dailyVolFrac * 0.45)) / 0.05) * 0.05);
+  const prevClose = Math.max(0.05, Math.round((ltp * (1 - dailyVolFrac * 0.35)) / 0.05) * 0.05);
+  const high = Math.max(ltp, open, Math.round((ltp * (1 + dailyVolFrac * 0.85)) / 0.05) * 0.05);
+  const low = Math.max(0.05, Math.min(ltp, open, Math.round((ltp * (1 - dailyVolFrac * 0.75)) / 0.05) * 0.05));
+  const change = Math.round((ltp - prevClose) * 100) / 100;
+  const changePct = prevClose > 0 ? Math.round((change / prevClose) * 10000) / 100 : 0;
+
+  return {
+    bids,
+    asks,
+    totalBidQty,
+    totalAskQty,
+    bidPct,
+    askPct,
+    open,
+    high,
+    low,
+    prevClose,
+    change,
+    changePct,
+    isEstimatedDepth: true,
+  };
+}
+
+/**
+ * Formats an Indian Option contract into Dhan-style readable title,
+ * e.g. `BANKNIFTY 29 DEC 64300 PUT` or `NIFTY 15 DEC 25950 CALL`.
+ */
+export function formatIndianOptionContractTitle(meta: {
+  underlying: string;
+  expiry: string;
+  expiryFormatted?: string;
+  strike: number;
+  side: 'CALL' | 'PUT';
+}): string {
+  const und = normalizeIndianUnderlyingKey(meta.underlying);
+  const rawExp = (meta.expiryFormatted || meta.expiry || '').trim().toUpperCase();
+  // Convert "15 DEC 2026" or "15-DEC-2026" -> "15 DEC"
+  const expShort = rawExp.replace(/-/g, ' ').replace(/\s+\d{4}$/, '');
+  const strikeStr = Math.abs(meta.strike - Math.round(meta.strike)) < 1e-6 ? String(Math.round(meta.strike)) : meta.strike.toFixed(2);
+  return `${und} ${expShort} ${strikeStr} ${meta.side}`;
+}
+
+export function buildMobileOptionInstrumentId(meta: {
+  underlying: string;
+  expiry: string;
+  strike: number;
+  side: 'CALL' | 'PUT';
+}): string {
+  const und = normalizeIndianUnderlyingKey(meta.underlying);
+  const expCode = meta.expiry.trim().toUpperCase().replace(/\s+/g, '-');
+  const strikeStr = Math.abs(meta.strike - Math.round(meta.strike)) < 1e-6 ? String(Math.round(meta.strike)) : String(meta.strike);
+  const cp = meta.side === 'CALL' ? 'CE' : 'PE';
+  return `NSE_OPT:${und}:${expCode}:${strikeStr}:${cp}`;
+}
+
+export function parseMobileOptionInstrumentId(instrumentId: string): {
+  underlying: string;
+  expiry: string;
+  strike: number;
+  side: 'CALL' | 'PUT';
+} | null {
+  if (!instrumentId || !instrumentId.startsWith('NSE_OPT:')) return null;
+  const parts = instrumentId.split(':');
+  if (parts.length < 5) return null;
+  const underlying = normalizeIndianUnderlyingKey(parts[1]);
+  const expiry = parts[2];
+  const strike = Number(parts[3]);
+  const side = parts[4].toUpperCase() === 'PE' || parts[4].toUpperCase() === 'PUT' ? 'PUT' : 'CALL';
+  if (!underlying || !Number.isFinite(strike) || strike <= 0) return null;
+  return { underlying, expiry, strike, side };
+}

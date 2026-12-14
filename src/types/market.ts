@@ -1330,6 +1330,7 @@ export interface PaperPosition {
   feesPaid?: number;
   optionDetails?: OptionPositionMeta;
   theta?: number;
+  accountId?: 'global_usd' | 'nse_inr';
 }
 
 export interface PaperOrder {
@@ -1352,6 +1353,7 @@ export interface PaperOrder {
   exchange?: string;
   feesPaid?: number;
   optionDetails?: OptionPositionMeta;
+  accountId?: 'global_usd' | 'nse_inr';
 }
 
 export interface PaperTradeRecord {
@@ -1373,6 +1375,7 @@ export interface PaperTradeRecord {
   exchange?: string;
   feesPaid?: number;
   optionDetails?: OptionPositionMeta;
+  accountId?: 'global_usd' | 'nse_inr';
 }
 
 export type JournalTradeSource = 'paper' | 'live' | 'manual';

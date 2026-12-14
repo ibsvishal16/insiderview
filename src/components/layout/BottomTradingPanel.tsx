@@ -40,6 +40,12 @@ import type {
   TradingBrokerAccountSummary,
 } from '../../types/market';
 import {
+  DEFAULT_GLOBAL_USD_BALANCE,
+  DEFAULT_NSE_INR_BALANCE,
+  resolvePaperAccountIdForInstrument,
+  type PaperAccountId,
+} from '../../services/trading/DualPaperAccounts';
+import {
   convertAmountToAccountCurrency,
   getExchangeSpecification,
 } from '../../services/trading/ExchangeSpecEngine';
@@ -73,10 +79,69 @@ export const BottomTradingPanel: React.FC = () => {
   );
   const appTheme = useAppStore((s) => s.appTheme);
 
+  const activePaperAccountId = useAppStore((s) => s.activePaperAccountId);
+  const switchPaperAccount = useAppStore((s) => s.switchPaperAccount);
   const paperAccount = useAppStore((s) => s.paperAccount);
-  const paperPositions = useAppStore((s) => s.paperPositions);
-  const paperOrders = useAppStore((s) => s.paperOrders);
-  const paperTradeHistory = useAppStore((s) => s.paperTradeHistory);
+  const allPaperPositions = useAppStore((s) => s.paperPositions);
+  const allPaperOrders = useAppStore((s) => s.paperOrders);
+  const allPaperTradeHistory = useAppStore((s) => s.paperTradeHistory);
+  const paperPositions = useMemo(
+    () =>
+      allPaperPositions.filter(
+        (p) =>
+          (p.accountId ??
+            resolvePaperAccountIdForInstrument({
+              instrumentId: p.instrumentId,
+              symbol: p.symbol,
+              currency: p.currency,
+              provider: p.exchange,
+            })) === activePaperAccountId,
+      ),
+    [allPaperPositions, activePaperAccountId],
+  );
+  const paperOrders = useMemo(
+    () =>
+      allPaperOrders.filter(
+        (o) =>
+          (o.accountId ??
+            resolvePaperAccountIdForInstrument({
+              instrumentId: o.instrumentId,
+              symbol: o.symbol,
+              currency: o.currency,
+              provider: o.exchange,
+            })) === activePaperAccountId,
+      ),
+    [allPaperOrders, activePaperAccountId],
+  );
+  const paperTradeHistory = useMemo(
+    () =>
+      allPaperTradeHistory.filter(
+        (t) =>
+          (t.accountId ??
+            resolvePaperAccountIdForInstrument({
+              instrumentId: t.instrumentId,
+              symbol: t.symbol,
+              currency: t.currency,
+              provider: t.exchange,
+            })) === activePaperAccountId,
+      ),
+    [allPaperTradeHistory, activePaperAccountId],
+  );
+  const nsePosCount = useMemo(
+    () =>
+      allPaperPositions.filter(
+        (p) =>
+          (p.accountId ??
+            resolvePaperAccountIdForInstrument({
+              instrumentId: p.instrumentId,
+              symbol: p.symbol,
+              currency: p.currency,
+              provider: p.exchange,
+            })) === 'nse_inr',
+      ).length,
+    [allPaperPositions],
+  );
+  const globalPosCount = allPaperPositions.length - nsePosCount;
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const selectedExchange = useAppStore((s) => s.selectedExchange);
@@ -1134,6 +1199,66 @@ export const BottomTradingPanel: React.FC = () => {
             </span>
           )}
 
+          {/* Dual Paper Account Switcher (NSE F&O ₹ INR vs Exness / Global $ USD) */}
+          {bottomTradingMode === 'paper' && (
+            <div
+              data-testid="desktop-paper-account-switcher"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                padding: '2px',
+                borderRadius: '5px',
+                background: 'rgba(148, 163, 184, 0.1)',
+                border: `1px solid ${colors.borderSubtle}`,
+              }}
+            >
+              {(
+                [
+                  { id: 'nse_inr' as PaperAccountId, label: 'NSE F&O (₹)', count: nsePosCount },
+                  { id: 'global_usd' as PaperAccountId, label: 'Exness / Global ($)', count: globalPosCount },
+                ] as const
+              ).map((acc) => {
+                const isSel = activePaperAccountId === acc.id;
+                return (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    data-testid={`desktop-paper-account-${acc.id}`}
+                    onClick={() => switchPaperAccount(acc.id)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      padding: '1px 7px',
+                      borderRadius: '4px',
+                      border: 'none',
+                      background: isSel ? '#2962ff' : 'transparent',
+                      color: isSel ? '#ffffff' : colors.textSecondary,
+                      fontSize: '10.5px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <span>{acc.label}</span>
+                    {acc.count > 0 && (
+                      <span
+                        style={{
+                          fontSize: '9.5px',
+                          padding: '0 4px',
+                          borderRadius: '999px',
+                          background: isSel ? 'rgba(255,255,255,0.22)' : 'rgba(148,163,184,0.2)',
+                        }}
+                      >
+                        {acc.count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {/* Account Key Figures (Paper Mode) */}
           {bottomTradingMode === 'paper' && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '14px', fontSize: '11.5px', marginLeft: 4 }}>
@@ -1339,7 +1464,10 @@ export const BottomTradingPanel: React.FC = () => {
                 type="button"
                 data-testid="paper-confirm-reset-btn"
                 onClick={() => {
-                  resetPaperAccount(100000);
+                  resetPaperAccount(
+                    activePaperAccountId === 'nse_inr' ? DEFAULT_NSE_INR_BALANCE : DEFAULT_GLOBAL_USD_BALANCE,
+                    activePaperAccountId,
+                  );
                   setConfirmReset(false);
                 }}
                 style={{

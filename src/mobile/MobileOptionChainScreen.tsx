@@ -2,20 +2,19 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from '
 import {
   Activity,
   AlertCircle,
-  Bell,
-  ChevronLeft,
   ChevronRight,
   Layers,
   RefreshCw,
   Search,
   Target,
   WifiOff,
-  X,
 } from 'lucide-react';
 import type { MobilePalette } from './MobileScreens';
 import type { MobileSymbolEntry } from './mobileMarketFeed';
 import { triggerMobileHaptic } from './mobileNativeBridge';
 import { isNseMarketOpenIst } from './mobileTimeframeAlign';
+import { MobileOptionStrikeSheet } from './MobileOptionStrikeSheet';
+import { buildMobileOptionInstrumentId } from '../services/trading/DualPaperAccounts';
 
 export type MobileOptionsProvider = 'NSE' | 'COINDCX';
 export type MobileOptionsColumnView = 'oi' | 'greeks';
@@ -424,7 +423,24 @@ export interface MobileOptionChainScreenProps {
   activeSpotPrice?: number | null;
   isOnline: boolean;
   hapticsEnabled: boolean;
+  favorites?: string[];
   onOpenUnderlyingChart: (provider: MobileOptionsProvider, underlying: string) => void;
+  onOpenOptionStrikeChart?: (params: {
+    provider: MobileOptionsProvider;
+    underlying: string;
+    leg: MobileOptionLeg;
+    lotSize: number;
+    spotPrice: number;
+  }) => void;
+  onPlaceOptionPaperOrder?: (params: {
+    provider: MobileOptionsProvider;
+    underlying: string;
+    leg: MobileOptionLeg;
+    side: 'LONG' | 'SHORT';
+    lots: number;
+    lotSize: number;
+  }) => void;
+  onToggleOptionFavorite?: (instrumentId: string) => void;
   onCreateStrikeAlert?: (params: {
     provider: MobileOptionsProvider;
     underlying: string;
@@ -440,7 +456,11 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   activeSpotPrice,
   isOnline,
   hapticsEnabled,
+  favorites = [],
   onOpenUnderlyingChart,
+  onOpenOptionStrikeChart,
+  onPlaceOptionPaperOrder,
+  onToggleOptionFavorite,
   onCreateStrikeAlert,
 }) => {
   const initialCtx = useMemo(() => resolveMobileOptionContext(activeSymbol), []);
@@ -462,12 +482,10 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   const [loading, setLoading] = useState<boolean>(!snapshot);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [detailRow, setDetailRow] = useState<MobileOptionStrikeRow | null>(null);
+  const [detailTarget, setDetailTarget] = useState<{ row: MobileOptionStrikeRow; side: 'CALL' | 'PUT' } | null>(null);
 
   const listScrollRef = useRef<HTMLDivElement | null>(null);
-  const sideScrollRef = useRef<HTMLDivElement | null>(null);
-  const touchSwipeRef = useRef<{ x: number; y: number; scrollLeft: number; maxScrollLeft: number } | null>(null);
-  const atmRowRef = useRef<HTMLButtonElement | null>(null);
+  const atmRowRef = useRef<HTMLElement | null>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
   const hasAutoCenteredKeyRef = useRef<string>('');
 
@@ -615,20 +633,14 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     return activeRows.length > 0 ? activeRows : sliced;
   }, [snapshot, strikeWindow, activeOnlyStrikes]);
 
-  // Auto-position horizontal scroll when opening Showing Calls (right-aligned) vs Showing Puts (left-aligned)
+  // Reset horizontal scroll cleanly to 0 when switching to Calls/Puts Full Greeks table
   useEffect(() => {
-    if (chainPane === 'center') return;
-    const raf = window.requestAnimationFrame(() => {
-      const el = sideScrollRef.current;
-      if (!el) return;
-      if (chainPane === 'calls') {
-        el.scrollLeft = Math.max(0, el.scrollWidth - el.clientWidth);
-      } else {
-        el.scrollLeft = 0;
-      }
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [chainPane, visibleStrikes.length]);
+    const el = listScrollRef.current;
+    if (!el) return;
+    if (chainPane !== 'center') {
+      el.scrollLeft = 0;
+    }
+  }, [chainPane]);
 
   // Top-3 strike highlight sets for High OI / High Vol / High IV bottom filter pills
   const highlightSets = useMemo(() => {
@@ -653,39 +665,6 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     if (callOi <= 0) return putOi > 0 ? '∞' : '—';
     const r = putOi / callOi;
     return r >= 10 ? r.toFixed(1) : r.toFixed(2);
-  };
-
-  const handleChainTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1) return;
-    const t = e.touches[0];
-    const hEl = sideScrollRef.current;
-    touchSwipeRef.current = {
-      x: t.clientX,
-      y: t.clientY,
-      scrollLeft: hEl ? hEl.scrollLeft : 0,
-      maxScrollLeft: hEl ? Math.max(0, hEl.scrollWidth - hEl.clientWidth) : 0,
-    };
-  };
-
-  const handleChainTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
-    const start = touchSwipeRef.current;
-    touchSwipeRef.current = null;
-    if (!start || e.changedTouches.length !== 1) return;
-    const t = e.changedTouches[0];
-    const dx = t.clientX - start.x;
-    const dy = t.clientY - start.y;
-    if (Math.abs(dx) < 55 || Math.abs(dx) < Math.abs(dy) * 1.35) return;
-
-    if (chainPane === 'center') {
-      triggerMobileHaptic('light', hapticsEnabled);
-      setChainPane(dx < 0 ? 'puts' : 'calls');
-    } else if (chainPane === 'puts' && dx > 55 && start.scrollLeft <= 6) {
-      triggerMobileHaptic('light', hapticsEnabled);
-      setChainPane('center');
-    } else if (chainPane === 'calls' && dx < -55 && start.scrollLeft >= Math.max(0, start.maxScrollLeft - 6)) {
-      triggerMobileHaptic('light', hapticsEnabled);
-      setChainPane('center');
-    }
   };
 
   // Auto-center ATM row once per chain load
@@ -724,7 +703,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     setSelectedExpiry('');
     setNseSearchOpen(false);
     setNseSearchInput('');
-    setDetailRow(null);
+    setDetailTarget(null);
     setErrorMsg(null);
     const cached = mobileChainCache.get(`${next}:${next === 'NSE' ? 'NIFTY' : 'BTC'}:NEAR`);
     setSnapshot(cached?.snapshot ?? null);
@@ -742,7 +721,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     setSelectedExpiry('');
     setNseSearchOpen(false);
     setNseSearchInput('');
-    setDetailRow(null);
+    setDetailTarget(null);
     setErrorMsg(null);
     const cached = mobileChainCache.get(`${provider}:${norm}:NEAR`);
     setSnapshot(cached?.snapshot ?? null);
@@ -753,7 +732,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     if (code === selectedExpiry) return;
     triggerMobileHaptic('light', hapticsEnabled);
     setSelectedExpiry(code);
-    setDetailRow(null);
+    setDetailTarget(null);
     const cached = mobileChainCache.get(`${provider}:${underlying}:${code}`);
     if (cached) setSnapshot(cached.snapshot);
   };
@@ -1260,153 +1239,64 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
         </div>
       )}
 
-      {/* ==================== 3. DHAN-STYLE PANE SWITCHER + CONTROLS BAR ==================== */}
+      {/* ==================== 3. SIMPLE 3-TAB MODE BAR (CHAIN · CALLS GREEKS · PUTS GREEKS) ==================== */}
       <div
         data-testid="mobile-options-pane-bar"
         style={{
           padding: '6px 10px',
           backgroundColor: P.surface,
           borderBottom: `1px solid ${P.border}`,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
+          display: 'grid',
+          gridTemplateColumns: '1fr 1fr 1fr',
           gap: 6,
           flexShrink: 0,
         }}
       >
-        {chainPane === 'center' ? (
-          <button
-            type="button"
-            data-testid="mobile-options-pane-calls"
-            onClick={() => {
-              triggerMobileHaptic('light', hapticsEnabled);
-              setChainPane('calls');
-            }}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 3,
-              padding: '4px 10px',
-              borderRadius: 7,
-              border: `1px solid rgba(245, 158, 11, 0.35)`,
-              backgroundColor: 'rgba(245, 158, 11, 0.12)',
-              color: '#F59E0B',
-              fontSize: 11,
-              fontWeight: 800,
-              cursor: 'pointer',
-            }}
-          >
-            <ChevronLeft size={13} />
-            <span>Calls</span>
-          </button>
-        ) : chainPane === 'puts' ? (
-          <button
-            type="button"
-            data-testid="mobile-options-pane-back"
-            onClick={() => {
-              triggerMobileHaptic('light', hapticsEnabled);
-              setChainPane('center');
-            }}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 3,
-              padding: '4px 10px',
-              borderRadius: 7,
-              border: `1px solid ${P.borderStrong}`,
-              backgroundColor: P.surfaceAlt,
-              color: P.textStrong,
-              fontSize: 11,
-              fontWeight: 800,
-              cursor: 'pointer',
-            }}
-          >
-            <ChevronLeft size={13} />
-            <span>Back</span>
-          </button>
-        ) : (
-          <span
-            data-testid="mobile-options-showing-calls"
-            style={{
-              fontSize: 11.5,
-              fontWeight: 800,
-              color: '#F59E0B',
-              padding: '4px 4px',
-            }}
-          >
-            Showing Calls
-          </span>
-        )}
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong, letterSpacing: '-0.01em' }}>
-            Option Chain
-          </span>
-        </div>
-
-        {chainPane === 'center' ? (
-          <button
-            type="button"
-            data-testid="mobile-options-pane-puts"
-            onClick={() => {
-              triggerMobileHaptic('light', hapticsEnabled);
-              setChainPane('puts');
-            }}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 3,
-              padding: '4px 10px',
-              borderRadius: 7,
-              border: `1px solid rgba(99, 102, 241, 0.38)`,
-              backgroundColor: 'rgba(99, 102, 241, 0.14)',
-              color: isLight ? '#4F46E5' : '#818CF8',
-              fontSize: 11,
-              fontWeight: 800,
-              cursor: 'pointer',
-            }}
-          >
-            <span>Puts</span>
-            <ChevronRight size={13} />
-          </button>
-        ) : chainPane === 'puts' ? (
-          <span
-            data-testid="mobile-options-showing-puts"
-            style={{
-              fontSize: 11.5,
-              fontWeight: 800,
-              color: isLight ? '#4F46E5' : '#818CF8',
-              padding: '4px 4px',
-            }}
-          >
-            Showing Puts
-          </span>
-        ) : (
-          <button
-            type="button"
-            data-testid="mobile-options-pane-back"
-            onClick={() => {
-              triggerMobileHaptic('light', hapticsEnabled);
-              setChainPane('center');
-            }}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 3,
-              padding: '4px 10px',
-              borderRadius: 7,
-              border: `1px solid ${P.borderStrong}`,
-              backgroundColor: P.surfaceAlt,
-              color: P.textStrong,
-              fontSize: 11,
-              fontWeight: 800,
-              cursor: 'pointer',
-            }}
-          >
-            <span>Back</span>
-            <ChevronRight size={13} />
-          </button>
-        )}
+        {(
+          [
+            { id: 'center', label: 'Option Chain', testId: 'mobile-options-pane-center', accent: P.accent },
+            { id: 'calls', label: 'Calls Greeks', testId: 'mobile-options-pane-calls', accent: '#F59E0B' },
+            { id: 'puts', label: 'Puts Greeks', testId: 'mobile-options-pane-puts', accent: '#10B981' },
+          ] as const
+        ).map((tab) => {
+          const active = chainPane === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              data-testid={tab.testId}
+              onClick={() => {
+                triggerMobileHaptic('light', hapticsEnabled);
+                setChainPane(tab.id);
+              }}
+              style={{
+                padding: '6px 8px',
+                borderRadius: 8,
+                border: `1px solid ${active ? tab.accent : P.borderStrong}`,
+                backgroundColor: active
+                  ? tab.id === 'calls'
+                    ? 'rgba(245, 158, 11, 0.16)'
+                    : tab.id === 'puts'
+                      ? 'rgba(16, 185, 129, 0.16)'
+                      : P.accentSoft
+                  : P.inputBg,
+                color: active
+                  ? tab.id === 'calls'
+                    ? '#F59E0B'
+                    : tab.id === 'puts'
+                      ? P.green
+                      : P.accentText
+                  : P.text,
+                fontSize: 11,
+                fontWeight: 800,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
       </div>
 
       {/* Sub-Controls: Quick View Toggle + Strike Range + ATM Center */}
@@ -1422,97 +1312,59 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
           flexShrink: 0,
         }}
       >
-        {/* OI/LTP vs Greeks/IV Switch (Center) OR Swipe-to-Greeks Quick Jump (Calls/Puts) */}
         {chainPane === 'center' ? (
           <div style={{ display: 'inline-flex', gap: 4 }}>
-            {(
-              [
-                { id: 'oi', label: 'OI & LTP' },
-                { id: 'greeks', label: 'Greeks & IV' },
-              ] as const
-            ).map((mode) => {
-              const active = columnView === mode.id;
-              return (
-                <button
-                  key={mode.id}
-                  type="button"
-                  data-testid={`mobile-options-view-${mode.id}`}
-                  onClick={() => {
-                    triggerMobileHaptic('light', hapticsEnabled);
-                    setColumnView(mode.id);
-                  }}
-                  style={{
-                    padding: '3px 8px',
-                    borderRadius: 6,
-                    border: `1px solid ${active ? P.accent : P.border}`,
-                    backgroundColor: active ? P.accentSoft : 'transparent',
-                    color: active ? P.accentText : P.muted,
-                    fontSize: 10.5,
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {mode.label}
-                </button>
-              );
-            })}
-          </div>
-        ) : (
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <button
               type="button"
-              data-testid="mobile-options-jump-greeks"
+              data-testid="mobile-options-view-oi"
               onClick={() => {
                 triggerMobileHaptic('light', hapticsEnabled);
-                const el = sideScrollRef.current;
-                if (!el) return;
-                const targetX = chainPane === 'puts' ? el.scrollWidth : 0;
-                if (typeof el.scrollTo === 'function') {
-                  el.scrollTo({ left: targetX, behavior: 'smooth' });
-                } else {
-                  el.scrollLeft = targetX;
-                }
+                setColumnView('oi');
               }}
               style={{
                 padding: '3px 8px',
                 borderRadius: 6,
-                border: `1px solid ${P.accent}`,
-                backgroundColor: P.accentSoft,
-                color: P.accentText,
-                fontSize: 10,
-                fontWeight: 800,
-                cursor: 'pointer',
-              }}
-            >
-              {chainPane === 'puts' ? 'Greeks →' : '← Greeks'}
-            </button>
-            <button
-              type="button"
-              data-testid="mobile-options-jump-core"
-              onClick={() => {
-                triggerMobileHaptic('light', hapticsEnabled);
-                const el = sideScrollRef.current;
-                if (!el) return;
-                const targetX = chainPane === 'puts' ? 0 : el.scrollWidth;
-                if (typeof el.scrollTo === 'function') {
-                  el.scrollTo({ left: targetX, behavior: 'smooth' });
-                } else {
-                  el.scrollLeft = targetX;
-                }
-              }}
-              style={{
-                padding: '3px 8px',
-                borderRadius: 6,
-                border: `1px solid ${P.borderStrong}`,
-                backgroundColor: P.surfaceAlt,
-                color: P.text,
-                fontSize: 10,
+                border: `1px solid ${columnView === 'oi' ? P.accent : P.border}`,
+                backgroundColor: columnView === 'oi' ? P.accentSoft : 'transparent',
+                color: columnView === 'oi' ? P.accentText : P.muted,
+                fontSize: 10.5,
                 fontWeight: 700,
                 cursor: 'pointer',
               }}
             >
-              LTP · OI · IV
+              OI &amp; LTP
             </button>
+            <button
+              type="button"
+              data-testid="mobile-options-view-greeks"
+              onClick={() => {
+                triggerMobileHaptic('light', hapticsEnabled);
+                setColumnView('greeks');
+                setChainPane('calls');
+              }}
+              style={{
+                padding: '3px 8px',
+                borderRadius: 6,
+                border: `1px solid ${P.border}`,
+                backgroundColor: 'rgba(245, 158, 11, 0.12)',
+                color: '#F59E0B',
+                fontSize: 10.5,
+                fontWeight: 800,
+                cursor: 'pointer',
+              }}
+            >
+              Full Greeks (Δ Θ Γ ν) →
+            </button>
+          </div>
+        ) : (
+          <div
+            data-testid={`mobile-options-showing-${chainPane}`}
+            style={{ fontSize: 10.5, fontWeight: 700, color: P.muted, display: 'inline-flex', alignItems: 'center', gap: 5 }}
+          >
+            <span style={{ color: chainPane === 'calls' ? '#F59E0B' : P.green, fontWeight: 800 }}>
+              {chainPane === 'calls' ? 'CE Full Greeks' : 'PE Full Greeks'}
+            </span>
+            <span>· Scroll ↔ for OI/Vol</span>
           </div>
         )}
 
@@ -1600,17 +1452,17 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
         </div>
       )}
 
-      {/* ==================== 5. SCROLLABLE 3-PANE SWIPEABLE OPTION CHAIN TABLE ==================== */}
+      {/* ==================== 5. SINGLE SMOOTH-SCROLL OPTION CHAIN & FULL GREEKS TABLE ==================== */}
       <div
         ref={listScrollRef}
         data-testid="mobile-options-table"
-        onTouchStart={handleChainTouchStart}
-        onTouchEnd={handleChainTouchEnd}
         style={{
           flex: 1,
           minHeight: 0,
-          overflowY: 'auto',
+          overflow: 'auto',
           WebkitOverflowScrolling: 'touch',
+          overscrollBehavior: 'contain',
+          touchAction: 'pan-x pan-y',
         }}
       >
         {loading && visibleStrikes.length === 0 ? (
@@ -1720,14 +1572,9 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                   </div>
                 )}
 
-                <button
-                  ref={row.isAtm ? atmRowRef : undefined}
-                  type="button"
+                <div
+                  ref={row.isAtm ? (el) => { atmRowRef.current = el; } : undefined}
                   data-testid={`mobile-options-row-${row.strike}`}
-                  onClick={() => {
-                    triggerMobileHaptic('light', hapticsEnabled);
-                    setDetailRow(row);
-                  }}
                   style={{
                     width: '100%',
                     display: 'grid',
@@ -1735,17 +1582,21 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                     alignItems: 'center',
                     padding: 0,
                     minHeight: 44,
-                    border: 'none',
                     borderBottom: `1px solid ${P.border}`,
                     backgroundColor: 'transparent',
                     color: P.text,
-                    cursor: 'pointer',
                     textAlign: 'left',
                     fontVariantNumeric: 'tabular-nums',
                   }}
                 >
-                  {/* CALL OI / GREEKS */}
+                  {/* CALL OI / GREEKS (tap opens Strike Sheet on CALL) */}
                   <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setDetailTarget({ row, side: 'CALL' });
+                    }}
                     style={{
                       position: 'relative',
                       height: '100%',
@@ -1759,6 +1610,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       flexDirection: 'column',
                       justifyContent: 'center',
                       overflow: 'hidden',
+                      cursor: 'pointer',
                     }}
                   >
                     {columnView === 'oi' && callBarPct > 0 && (
@@ -1815,6 +1667,12 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
 
                   {/* CALL LTP */}
                   <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setDetailTarget({ row, side: 'CALL' });
+                    }}
                     style={{
                       height: '100%',
                       padding: '5px 6px',
@@ -1827,6 +1685,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       flexDirection: 'column',
                       alignItems: 'flex-end',
                       justifyContent: 'center',
+                      cursor: 'pointer',
                     }}
                   >
                     <span
@@ -1851,6 +1710,12 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
 
                   {/* CENTER STRIKE + PCR (Dhan Style) */}
                   <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setDetailTarget({ row, side: 'CALL' });
+                    }}
                     style={{
                       height: '100%',
                       padding: '4px 3px',
@@ -1862,6 +1727,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       alignItems: 'center',
                       justifyContent: 'center',
                       gap: 1,
+                      cursor: 'pointer',
                     }}
                   >
                     <span
@@ -1893,6 +1759,12 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
 
                   {/* PUT LTP */}
                   <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setDetailTarget({ row, side: 'PUT' });
+                    }}
                     style={{
                       height: '100%',
                       padding: '5px 6px',
@@ -1905,6 +1777,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       flexDirection: 'column',
                       alignItems: 'flex-start',
                       justifyContent: 'center',
+                      cursor: 'pointer',
                     }}
                   >
                     <span
@@ -1929,6 +1802,12 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
 
                   {/* PUT OI / GREEKS */}
                   <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setDetailTarget({ row, side: 'PUT' });
+                    }}
                     style={{
                       position: 'relative',
                       height: '100%',
@@ -1943,6 +1822,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       alignItems: 'flex-end',
                       justifyContent: 'center',
                       overflow: 'hidden',
+                      cursor: 'pointer',
                     }}
                   >
                     {columnView === 'oi' && putBarPct > 0 && (
@@ -1996,321 +1876,232 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       </>
                     )}
                   </div>
-                </button>
+                </div>
               </React.Fragment>
             );
           })
         ) : (
-          /* ==================== EXPANDED DHAN-STYLE SHOWING PUTS / SHOWING CALLS VIEW ==================== */
+          /* ==================== SIMPLE SMOOTH-SCROLL FULL OPTION GREEKS VIEW (IV, Δ, Θ, Γ, ν) ==================== */
           <div
-            ref={sideScrollRef}
             data-testid={`mobile-options-expanded-${chainPane}`}
-            style={{
-              width: '100%',
-              overflowX: 'auto',
-              WebkitOverflowScrolling: 'touch',
-            }}
+            style={{ width: 'max-content', minWidth: '100%' }}
           >
-            <div style={{ minWidth: 660 }}>
-              {/* Sticky Header Row */}
+            {/* Sticky Header Row (sticks vertically at top while table scrolls horizontally & vertically!) */}
+            <div
+              style={{
+                position: 'sticky',
+                top: 0,
+                zIndex: 8,
+                display: 'flex',
+                backgroundColor: P.surfaceAlt,
+                borderBottom: `1px solid ${P.borderStrong}`,
+                fontSize: 10,
+                fontWeight: 800,
+                color: P.muted,
+              }}
+            >
               <div
                 style={{
                   position: 'sticky',
-                  top: 0,
-                  zIndex: 6,
-                  display: 'flex',
+                  left: 0,
+                  zIndex: 10,
+                  width: 74,
+                  flexShrink: 0,
+                  padding: '7px 6px',
+                  textAlign: 'center',
                   backgroundColor: P.surfaceAlt,
-                  borderBottom: `1px solid ${P.borderStrong}`,
-                  fontSize: 10,
-                  fontWeight: 800,
-                  color: P.muted,
+                  borderRight: `1px solid ${P.borderStrong}`,
+                  color: P.textStrong,
                 }}
               >
-                {chainPane === 'puts' ? (
-                  <>
+                Strike / PCR
+              </div>
+              {(
+                [
+                  { label: 'LTP', w: 68 },
+                  { label: 'IV %', w: 58 },
+                  { label: 'Delta Δ', w: 66 },
+                  { label: 'Theta Θ', w: 66 },
+                  { label: 'Gamma Γ', w: 72 },
+                  { label: 'Vega ν', w: 60 },
+                  { label: 'OI · chg', w: 78 },
+                  { label: 'Vol', w: 70 },
+                ] as const
+              ).map((col) => (
+                <div
+                  key={col.label}
+                  style={{
+                    width: col.w,
+                    flexShrink: 0,
+                    padding: '7px 6px',
+                    textAlign: 'right',
+                  }}
+                >
+                  {col.label}
+                </div>
+              ))}
+            </div>
+
+            {/* Smooth-Scroll Full Greeks Rows */}
+            {visibleStrikes.map((row) => {
+              const isPutPane = chainPane === 'puts';
+              const leg = isPutPane ? row.put : row.call;
+              const strikePcr = formatStrikePcr(row.call.oi, row.put.oi);
+              const oiHit =
+                highlightFilter === 'high-oi' &&
+                (isPutPane ? highlightSets.putOi.has(row.strike) : highlightSets.callOi.has(row.strike));
+              const volHit =
+                highlightFilter === 'high-vol' &&
+                (isPutPane ? highlightSets.putVol.has(row.strike) : highlightSets.callVol.has(row.strike));
+              const ivHit =
+                highlightFilter === 'high-iv' &&
+                (isPutPane ? highlightSets.putIv.has(row.strike) : highlightSets.callIv.has(row.strike));
+              const rowItmBg = leg.isItm ? (isPutPane ? itmPutBg : itmCallBg) : P.bg;
+
+              return (
+                <React.Fragment key={row.strike}>
+                  {row.isAtm && snapshot && snapshot.spotPrice > 0 && (
+                    <div
+                      data-testid="mobile-options-spot-divider"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'flex-start',
+                        padding: '4px 8px',
+                        backgroundColor: isLight ? 'rgba(13, 148, 136, 0.06)' : 'rgba(13, 148, 136, 0.10)',
+                        borderTop: '1px dashed rgba(13, 148, 136, 0.55)',
+                        borderBottom: '1px dashed rgba(13, 148, 136, 0.55)',
+                      }}
+                    >
+                      <span
+                        style={{
+                          position: 'sticky',
+                          left: 6,
+                          padding: '2px 10px',
+                          borderRadius: 6,
+                          backgroundColor: '#0D9488',
+                          color: '#FFFFFF',
+                          fontSize: 11,
+                          fontWeight: 800,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        Spot {formatSpotPrice(snapshot.spotPrice, isNse)}
+                      </span>
+                    </div>
+                  )}
+
+                  <button
+                    ref={row.isAtm ? (el) => { atmRowRef.current = el; } : undefined}
+                    type="button"
+                    data-testid={`mobile-options-row-${row.strike}`}
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setDetailTarget({ row, side: isPutPane ? 'PUT' : 'CALL' });
+                    }}
+                    style={{
+                      width: '100%',
+                      display: 'flex',
+                      alignItems: 'stretch',
+                      minHeight: 46,
+                      padding: 0,
+                      border: 'none',
+                      borderBottom: `1px solid ${P.border}`,
+                      backgroundColor: rowItmBg,
+                      color: P.text,
+                      cursor: 'pointer',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {/* Sticky Left Strike + PCR */}
                     <div
                       style={{
                         position: 'sticky',
                         left: 0,
-                        zIndex: 8,
+                        zIndex: 4,
                         width: 74,
                         flexShrink: 0,
-                        padding: '7px 6px',
-                        textAlign: 'center',
-                        backgroundColor: P.surfaceAlt,
+                        padding: '6px 4px',
+                        backgroundColor: row.isAtm ? P.accentSoft : P.surface,
                         borderRight: `1px solid ${P.borderStrong}`,
-                        color: P.textStrong,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'center',
                       }}
                     >
-                      Strike / PCR
+                      <span style={{ fontSize: 11.5, fontWeight: 800, color: row.isAtm ? P.accentText : P.textStrong }}>
+                        {formatStrikeLabel(row.strike)}
+                      </span>
+                      <span style={{ fontSize: 9, fontWeight: 700, color: P.muted }}>{strikePcr}</span>
                     </div>
-                    {(['LTP', 'OI · chg', 'Vol.', 'IV', 'Delta', 'Gamma', 'Theta', 'Vega'] as const).map(
-                      (col, idx) => (
-                        <div
-                          key={col}
-                          style={{
-                            width: idx <= 2 ? 80 : 69,
-                            flexShrink: 0,
-                            padding: '7px 6px',
-                            textAlign: 'right',
-                          }}
-                        >
-                          {col}
-                        </div>
-                      ),
-                    )}
-                  </>
-                ) : (
-                  <>
-                    {(['Vega', 'Theta', 'Gamma', 'Delta', 'IV', 'Vol.', 'OI · chg', 'LTP'] as const).map(
-                      (col, idx) => (
-                        <div
-                          key={col}
-                          style={{
-                            width: idx >= 5 ? 80 : 69,
-                            flexShrink: 0,
-                            padding: '7px 6px',
-                            textAlign: 'right',
-                          }}
-                        >
-                          {col}
-                        </div>
-                      ),
-                    )}
-                    <div
-                      style={{
-                        position: 'sticky',
-                        right: 0,
-                        zIndex: 8,
-                        width: 74,
-                        flexShrink: 0,
-                        padding: '7px 6px',
-                        textAlign: 'center',
-                        backgroundColor: P.surfaceAlt,
-                        borderLeft: `1px solid ${P.borderStrong}`,
-                        color: P.textStrong,
-                      }}
-                    >
-                      Strike / PCR
+
+                    {/* LTP */}
+                    <div style={{ width: 68, flexShrink: 0, padding: '6px 6px', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', justifyContent: 'center' }}>
+                      <span style={{ fontSize: 12, fontWeight: 800, color: leg.ltp > 0 ? P.textStrong : P.muted }}>
+                        {formatOptionPremium(leg.ltp, isNse)}
+                      </span>
+                      <span style={{ fontSize: 8.5, color: P.muted }}>
+                        {leg.isItm ? 'ITM' : row.isAtm ? 'ATM' : 'OTM'}
+                      </span>
                     </div>
-                  </>
-                )}
-              </div>
 
-              {/* Expanded Rows */}
-              {visibleStrikes.map((row) => {
-                const isPutPane = chainPane === 'puts';
-                const leg = isPutPane ? row.put : row.call;
-                const strikePcr = formatStrikePcr(row.call.oi, row.put.oi);
-                const oiHit =
-                  highlightFilter === 'high-oi' &&
-                  (isPutPane ? highlightSets.putOi.has(row.strike) : highlightSets.callOi.has(row.strike));
-                const volHit =
-                  highlightFilter === 'high-vol' &&
-                  (isPutPane ? highlightSets.putVol.has(row.strike) : highlightSets.callVol.has(row.strike));
-                const ivHit =
-                  highlightFilter === 'high-iv' &&
-                  (isPutPane ? highlightSets.putIv.has(row.strike) : highlightSets.callIv.has(row.strike));
-                const rowItmBg = leg.isItm ? (isPutPane ? itmPutBg : itmCallBg) : 'transparent';
+                    {/* IV % */}
+                    <div style={{ width: 58, flexShrink: 0, padding: '6px 6px', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', backgroundColor: ivHit ? 'rgba(245, 158, 11, 0.16)' : 'transparent' }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: '#F59E0B' }}>
+                        {leg.iv > 0 ? `${leg.iv.toFixed(1)}%` : '—'}
+                      </span>
+                    </div>
 
-                const strikeStickyCell = (
-                  <div
-                    style={{
-                      position: 'sticky',
-                      ...(isPutPane ? { left: 0, borderRight: `1px solid ${P.borderStrong}` } : { right: 0, borderLeft: `1px solid ${P.borderStrong}` }),
-                      zIndex: 4,
-                      width: 74,
-                      flexShrink: 0,
-                      padding: '6px 4px',
-                      backgroundColor: row.isAtm ? P.accentSoft : P.surface,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <span style={{ fontSize: 11.5, fontWeight: 800, color: row.isAtm ? P.accentText : P.textStrong }}>
-                      {formatStrikeLabel(row.strike)}
-                    </span>
-                    <span style={{ fontSize: 9, fontWeight: 700, color: P.muted }}>{strikePcr}</span>
-                  </div>
-                );
+                    {/* Delta */}
+                    <div style={{ width: 66, flexShrink: 0, padding: '6px 6px', display: 'flex', alignItems: 'center', justifyContent: 'flex-end' }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 800, color: leg.delta >= 0 ? P.green : '#F87171' }}>
+                        {Number.isFinite(leg.delta) ? leg.delta.toFixed(3) : '—'}
+                      </span>
+                    </div>
 
-                const metricCells = [
-                  {
-                    key: 'ltp',
-                    width: 80,
-                    hi: false,
-                    content: (
-                      <>
-                        <span style={{ fontSize: 12, fontWeight: 800, color: leg.ltp > 0 ? P.textStrong : P.muted }}>
-                          {formatOptionPremium(leg.ltp, isNse)}
-                        </span>
-                        <span style={{ fontSize: 9, color: P.muted }}>
-                          B {formatOptionPremium(leg.bid, isNse)}
-                        </span>
-                      </>
-                    ),
-                  },
-                  {
-                    key: 'oi',
-                    width: 80,
-                    hi: oiHit,
-                    content: (
-                      <>
-                        <span style={{ fontSize: 11.5, fontWeight: oiHit ? 800 : 700, color: oiHit ? P.green : P.textStrong }}>
-                          {formatCompactOi(leg.oi, isNse)}
-                        </span>
-                        <span style={{ fontSize: 9, fontWeight: 600, color: leg.oiChange >= 0 ? P.green : P.red }}>
-                          {leg.oiChange > 0 ? '+' : ''}
-                          {formatCompactOi(leg.oiChange, isNse)}
-                        </span>
-                      </>
-                    ),
-                  },
-                  {
-                    key: 'vol',
-                    width: 80,
-                    hi: volHit,
-                    content: (
-                      <span style={{ fontSize: 11.5, fontWeight: volHit ? 800 : 700, color: volHit ? '#F59E0B' : P.textStrong }}>
-                        {formatCompactOi(leg.volume, isNse)}
+                    {/* Theta */}
+                    <div style={{ width: 66, flexShrink: 0, padding: '6px 6px', display: 'flex', alignItems: 'center', justifyContent: 'flex-end' }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: P.red }}>
+                        {Number.isFinite(leg.theta) ? leg.theta.toFixed(2) : '—'}
                       </span>
-                    ),
-                  },
-                  {
-                    key: 'iv',
-                    width: 69,
-                    hi: ivHit,
-                    content: (
-                      <span style={{ fontSize: 11.5, fontWeight: ivHit ? 800 : 700, color: ivHit ? '#38BDF8' : P.textStrong }}>
-                        {leg.iv > 0 ? leg.iv.toFixed(2) : '—'}
-                      </span>
-                    ),
-                  },
-                  {
-                    key: 'delta',
-                    width: 69,
-                    hi: false,
-                    content: (
-                      <span style={{ fontSize: 11.5, fontWeight: 700, color: P.textStrong }}>
-                        {Number.isFinite(leg.delta) ? leg.delta.toFixed(4) : '—'}
-                      </span>
-                    ),
-                  },
-                  {
-                    key: 'gamma',
-                    width: 69,
-                    hi: false,
-                    content: (
-                      <span style={{ fontSize: 11.5, fontWeight: 600, color: P.text }}>
+                    </div>
+
+                    {/* Gamma */}
+                    <div style={{ width: 72, flexShrink: 0, padding: '6px 6px', display: 'flex', alignItems: 'center', justifyContent: 'flex-end' }}>
+                      <span style={{ fontSize: 11, fontWeight: 600, color: '#38BDF8' }}>
                         {Number.isFinite(leg.gamma) ? leg.gamma.toFixed(5) : '—'}
                       </span>
-                    ),
-                  },
-                  {
-                    key: 'theta',
-                    width: 69,
-                    hi: false,
-                    content: (
-                      <span style={{ fontSize: 11.5, fontWeight: 600, color: P.red }}>
-                        {Number.isFinite(leg.theta) ? leg.theta.toFixed(3) : '—'}
+                    </div>
+
+                    {/* Vega */}
+                    <div style={{ width: 60, flexShrink: 0, padding: '6px 6px', display: 'flex', alignItems: 'center', justifyContent: 'flex-end' }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: P.accentText }}>
+                        {Number.isFinite(leg.vega) ? leg.vega.toFixed(2) : '—'}
                       </span>
-                    ),
-                  },
-                  {
-                    key: 'vega',
-                    width: 69,
-                    hi: false,
-                    content: (
-                      <span style={{ fontSize: 11.5, fontWeight: 600, color: P.text }}>
-                        {Number.isFinite(leg.vega) ? leg.vega.toFixed(3) : '—'}
+                    </div>
+
+                    {/* OI + Change */}
+                    <div style={{ width: 78, flexShrink: 0, padding: '6px 6px', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', justifyContent: 'center', backgroundColor: oiHit ? 'rgba(16, 185, 129, 0.16)' : 'transparent' }}>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: P.textStrong }}>
+                        {formatCompactOi(leg.oi, isNse)}
                       </span>
-                    ),
-                  },
-                ];
+                      <span style={{ fontSize: 9, fontWeight: 600, color: leg.oiChange >= 0 ? P.green : P.red }}>
+                        {leg.oiChange > 0 ? '+' : ''}
+                        {formatCompactOi(leg.oiChange, isNse)}
+                      </span>
+                    </div>
 
-                const orderedCells = isPutPane ? metricCells : [...metricCells].reverse();
-
-                return (
-                  <React.Fragment key={row.strike}>
-                    {row.isAtm && snapshot && snapshot.spotPrice > 0 && (
-                      <div
-                        data-testid="mobile-options-spot-divider"
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: isPutPane ? 'flex-start' : 'flex-end',
-                          padding: '4px 8px',
-                          backgroundColor: isLight ? 'rgba(13, 148, 136, 0.06)' : 'rgba(13, 148, 136, 0.10)',
-                          borderTop: '1px dashed rgba(13, 148, 136, 0.55)',
-                          borderBottom: '1px dashed rgba(13, 148, 136, 0.55)',
-                        }}
-                      >
-                        <span
-                          style={{
-                            position: 'sticky',
-                            ...(isPutPane ? { left: 6 } : { right: 6 }),
-                            padding: '2px 10px',
-                            borderRadius: 6,
-                            backgroundColor: '#0D9488',
-                            color: '#FFFFFF',
-                            fontSize: 11,
-                            fontWeight: 800,
-                            fontVariantNumeric: 'tabular-nums',
-                          }}
-                        >
-                          {formatSpotPrice(snapshot.spotPrice, isNse)}
-                        </span>
-                      </div>
-                    )}
-
-                    <button
-                      ref={row.isAtm ? atmRowRef : undefined}
-                      type="button"
-                      data-testid={`mobile-options-row-${row.strike}`}
-                      onClick={() => {
-                        triggerMobileHaptic('light', hapticsEnabled);
-                        setDetailRow(row);
-                      }}
-                      style={{
-                        width: '100%',
-                        display: 'flex',
-                        alignItems: 'stretch',
-                        minHeight: 46,
-                        padding: 0,
-                        border: 'none',
-                        borderBottom: `1px solid ${P.border}`,
-                        backgroundColor: rowItmBg,
-                        color: P.text,
-                        cursor: 'pointer',
-                        fontVariantNumeric: 'tabular-nums',
-                      }}
-                    >
-                      {isPutPane && strikeStickyCell}
-                      {orderedCells.map((cell) => (
-                        <div
-                          key={cell.key}
-                          style={{
-                            width: cell.width,
-                            flexShrink: 0,
-                            padding: '6px 6px',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            alignItems: 'flex-end',
-                            justifyContent: 'center',
-                            backgroundColor: cell.hi ? 'rgba(245, 158, 11, 0.16)' : 'transparent',
-                          }}
-                        >
-                          {cell.content}
-                        </div>
-                      ))}
-                      {!isPutPane && strikeStickyCell}
-                    </button>
-                  </React.Fragment>
-                );
-              })}
-            </div>
+                    {/* Volume */}
+                    <div style={{ width: 70, flexShrink: 0, padding: '6px 6px', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', backgroundColor: volHit ? 'rgba(245, 158, 11, 0.16)' : 'transparent' }}>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: P.text }}>
+                        {formatCompactOi(leg.volume, isNse)}
+                      </span>
+                    </div>
+                  </button>
+                </React.Fragment>
+              );
+            })}
           </div>
         )}
       </div>
@@ -2392,196 +2183,64 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
         </div>
       )}
 
-      {/* ==================== 6. STRIKE DETAIL BOTTOM SHEET (ON ROW TAP) ==================== */}
-      {detailRow && (
-        <div
-          data-testid="mobile-options-strike-modal"
-          onClick={() => setDetailRow(null)}
-          style={{
-            position: 'absolute',
-            inset: 0,
-            zIndex: 60,
-            backgroundColor: 'rgba(0, 0, 0, 0.58)',
-            display: 'flex',
-            alignItems: 'flex-end',
+      {/* ==================== 6. DHAN-STYLE OPTION STRIKE SHEET + 5-LEVEL MARKET DEPTH ==================== */}
+      {detailTarget && (
+        <MobileOptionStrikeSheet
+          palette={P}
+          provider={provider}
+          underlying={underlying}
+          row={detailTarget.row}
+          initialSide={detailTarget.side}
+          spotPrice={snapshot?.spotPrice ?? detailTarget.row.strike}
+          lotSize={lotSize}
+          isLiveMarket={isNse ? isNseMarketOpenIst() : true}
+          hapticsEnabled={hapticsEnabled}
+          isFavorite={favorites.includes(
+            buildMobileOptionInstrumentId({
+              underlying,
+              expiry: detailTarget.side === 'CALL' ? detailTarget.row.call.expiry : detailTarget.row.put.expiry,
+              strike: detailTarget.row.strike,
+              side: detailTarget.side,
+            }),
+          )}
+          onClose={() => setDetailTarget(null)}
+          onOpenStrikeChart={(leg, resolvedLotSize) => {
+            if (onOpenOptionStrikeChart) {
+              onOpenOptionStrikeChart({
+                provider,
+                underlying,
+                leg,
+                lotSize: resolvedLotSize,
+                spotPrice: snapshot?.spotPrice ?? leg.strike,
+              });
+            } else {
+              onOpenUnderlyingChart(provider, underlying);
+            }
           }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: '100%',
-              backgroundColor: P.surface,
-              borderTop: `1px solid ${P.borderStrong}`,
-              borderRadius: '16px 16px 0 0',
-              padding: '12px 14px 16px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              boxShadow: '0 -14px 36px rgba(0,0,0,0.45)',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div>
-                <div style={{ fontSize: 15, fontWeight: 800, color: P.textStrong }}>
-                  {underlying} {formatStrikeLabel(detailRow.strike)} · {provider}
-                </div>
-                <div style={{ fontSize: 11, color: P.muted }}>
-                  Exp {detailRow.call.expiryDateFormatted || detailRow.call.expiry} ·{' '}
-                  {detailRow.distanceFromSpotPct >= 0 ? '+' : ''}
-                  {detailRow.distanceFromSpotPct.toFixed(2)}% from spot
-                </div>
-              </div>
-              <button
-                type="button"
-                aria-label="Close Strike Details"
-                onClick={() => setDetailRow(null)}
-                style={{
-                  width: 30,
-                  height: 30,
-                  borderRadius: 8,
-                  border: `1px solid ${P.borderStrong}`,
-                  backgroundColor: P.surfaceAlt,
-                  color: P.text,
-                  display: 'grid',
-                  placeItems: 'center',
-                  cursor: 'pointer',
-                }}
-              >
-                <X size={15} />
-              </button>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              {(
-                [
-                  { label: 'CALL (CE)', leg: detailRow.call, color: P.red },
-                  { label: 'PUT (PE)', leg: detailRow.put, color: P.green },
-                ] as const
-              ).map(({ label, leg, color }) => (
-                <div
-                  key={label}
-                  style={{
-                    padding: '9px 10px',
-                    borderRadius: 10,
-                    backgroundColor: P.inputBg,
-                    border: `1px solid ${P.border}`,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 4,
-                    fontSize: 11,
-                    fontVariantNumeric: 'tabular-nums',
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
-                    <span style={{ fontWeight: 800, color }}>{label}</span>
-                    <span style={{ fontSize: 9.5, fontWeight: 700, color: P.muted }}>
-                      {leg.isItm ? 'ITM' : detailRow.isAtm ? 'ATM' : 'OTM'}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: P.muted }}>LTP</span>
-                    <strong style={{ color: P.textStrong }}>{formatOptionPremium(leg.ltp, isNse)}</strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: P.muted }}>Bid / Ask</span>
-                    <span>
-                      {formatOptionPremium(leg.bid, isNse)} / {formatOptionPremium(leg.ask, isNse)}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: P.muted }}>IV</span>
-                    <span>{leg.iv > 0 ? `${leg.iv.toFixed(1)}%` : '—'}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: P.muted }}>OI (Chg)</span>
-                    <span>
-                      {formatCompactOi(leg.oi, isNse)}
-                      {leg.oiChange !== 0 ? ` (${leg.oiChange > 0 ? '+' : ''}${formatCompactOi(leg.oiChange, isNse)})` : ''}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: P.muted }}>Volume</span>
-                    <span>{formatCompactOi(leg.volume, isNse)}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: `1px solid ${P.border}`, paddingTop: 4, marginTop: 2 }}>
-                    <span style={{ color: P.muted }}>Δ / Θ</span>
-                    <span>
-                      {leg.delta.toFixed(2)} / {leg.theta.toFixed(1)}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: P.muted }}>Γ / ν</span>
-                    <span>
-                      {leg.gamma.toFixed(4)} / {leg.vega.toFixed(2)}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: onCreateStrikeAlert ? '1fr 1fr' : '1fr', gap: 8 }}>
-              {onCreateStrikeAlert && (
-                <button
-                  type="button"
-                  data-testid="mobile-options-strike-alert-btn"
-                  onClick={() => {
-                    triggerMobileHaptic('medium', hapticsEnabled);
-                    onCreateStrikeAlert({
-                      provider,
-                      underlying,
-                      strike: detailRow.strike,
-                      spotPrice: snapshot?.spotPrice ?? detailRow.strike,
-                    });
-                    setDetailRow(null);
-                  }}
-                  style={{
-                    height: 38,
-                    borderRadius: 9,
-                    border: `1px solid ${P.borderStrong}`,
-                    backgroundColor: P.surfaceAlt,
-                    color: '#F59E0B',
-                    fontSize: 12,
-                    fontWeight: 700,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <Bell size={14} />
-                  <span>Alert at {formatStrikeLabel(detailRow.strike)}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => {
-                  triggerMobileHaptic('light', hapticsEnabled);
-                  setDetailRow(null);
-                  onOpenUnderlyingChart(provider, underlying);
-                }}
-                style={{
-                  height: 38,
-                  borderRadius: 9,
-                  border: 'none',
-                  backgroundColor: P.accent,
-                  color: '#FFFFFF',
-                  fontSize: 12,
-                  fontWeight: 700,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 6,
-                  cursor: 'pointer',
-                }}
-              >
-                <Activity size={14} />
-                <span>Open {underlying} Chart</span>
-              </button>
-            </div>
-          </div>
-        </div>
+          onOpenUnderlyingChart={() => onOpenUnderlyingChart(provider, underlying)}
+          onPlacePaperOrder={({ leg, side, lots, lotSize: resolvedLotSize }) => {
+            onPlaceOptionPaperOrder?.({
+              provider,
+              underlying,
+              leg,
+              side,
+              lots,
+              lotSize: resolvedLotSize,
+            });
+          }}
+          onCreateStrikeAlert={
+            onCreateStrikeAlert
+              ? (strike) =>
+                  onCreateStrikeAlert({
+                    provider,
+                    underlying,
+                    strike,
+                    spotPrice: snapshot?.spotPrice ?? strike,
+                  })
+              : undefined
+          }
+          onToggleFavorite={onToggleOptionFavorite}
+        />
       )}
     </div>
   );

@@ -19,6 +19,7 @@ import {
   Maximize2,
   Menu,
   Minimize2,
+  Minus,
   Moon,
   PanelRight,
   Pencil,
@@ -106,12 +107,34 @@ import type {
 } from '../types/market';
 import {
   MOBILE_DEFAULT_SYMBOLS,
+  buildMobileOptionSymbolEntry,
   fetchMobileOhlcCandles,
   fetchWatchlistLiveQuotes,
   subscribeMobileLiveCandle,
   type MobileSymbolEntry,
   type WatchlistQuoteItem,
 } from './mobileMarketFeed';
+import {
+  DEFAULT_GLOBAL_USD_BALANCE,
+  DEFAULT_NSE_INR_BALANCE,
+  buildMobileOptionInstrumentId,
+  calculateIndianBrokerMargin,
+  createDefaultPaperWallets,
+  formatPaperCurrency,
+  getIndianLotSize,
+  parseMobileOptionInstrumentId,
+  resolvePaperAccountIdForInstrument,
+  type CloudSyncedPaperAccountsSnapshot,
+  type PaperAccountId,
+  type PaperAccountWallet,
+  type SyncedOptionContractMeta,
+} from '../services/trading/DualPaperAccounts';
+import { MobileOptionStrikeSheet } from './MobileOptionStrikeSheet';
+import type {
+  MobileOptionLeg,
+  MobileOptionStrikeRow,
+  MobileOptionsProvider,
+} from './MobileOptionChainScreen';
 import { MobileDrawingOverlay, type MobileDrawingToolId } from './MobileDrawingOverlay';
 import {
   MobileCandleSettingsModal,
@@ -139,6 +162,7 @@ import {
   MobileTradeAlertsScreen,
   MobileWatchlistScreen,
   type MobileClosedTrade,
+  type MobilePaperPosition,
   type MobilePrimaryTab,
   type MobileThemeMode,
 } from './MobileScreens';
@@ -182,16 +206,7 @@ type BottomSheetTab = 'none' | 'draw' | 'indicators' | 'alerts';
 type RightDockTab = 'watchlist' | 'alerts' | 'objects';
 type WebTheme = MobileThemeMode;
 
-interface WebPaperPosition {
-  id: string;
-  instrumentId: string;
-  symbol: string;
-  side: 'LONG' | 'SHORT';
-  qty: number;
-  entryPrice: number;
-  openedAtMs: number;
-  pricePrecision?: number;
-}
+type WebPaperPosition = MobilePaperPosition;
 
 const MOBILE_TIMEFRAMES: readonly Timeframe[] = [
   '1m',
@@ -401,8 +416,12 @@ interface LocalMobileWorkspace {
   indicators: IndicatorConfig[];
   alerts: PriceAlertItem[];
   paperEquity: number;
+  paperWallets: Record<PaperAccountId, PaperAccountWallet>;
+  activePaperAccountId: PaperAccountId;
+  paperAccountsUpdatedAtMs: number;
   paperPositions: WebPaperPosition[];
   closedTrades: MobileClosedTrade[];
+  customOptionSymbols: MobileSymbolEntry[];
   favorites: string[];
   favoritesUpdatedAtMs: number;
   showMobileVolumeProfile: boolean;
@@ -453,9 +472,13 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
       },
     ],
     alerts: [],
-    paperEquity: 100_000,
+    paperEquity: DEFAULT_GLOBAL_USD_BALANCE,
+    paperWallets: createDefaultPaperWallets(DEFAULT_GLOBAL_USD_BALANCE, DEFAULT_NSE_INR_BALANCE, 1),
+    activePaperAccountId: 'global_usd',
+    paperAccountsUpdatedAtMs: 0,
     paperPositions: [],
     closedTrades: [],
+    customOptionSymbols: [],
     favorites: [...DEFAULT_MOBILE_FAVORITES],
     favoritesUpdatedAtMs: 0,
     showMobileVolumeProfile: false,
@@ -486,6 +509,68 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
           sourceKind: normalizeAlertSourceKind(al.sourceKind),
         }))
       : [];
+    const legacyUsdBalance =
+      typeof parsed.paperEquity === 'number' && Number.isFinite(parsed.paperEquity)
+        ? parsed.paperEquity
+        : DEFAULT_GLOBAL_USD_BALANCE;
+    const defaultWallets = createDefaultPaperWallets(legacyUsdBalance, DEFAULT_NSE_INR_BALANCE, 1);
+    const savedWallets = parsed.paperWallets;
+    const mergedWallets: Record<PaperAccountId, PaperAccountWallet> = {
+      global_usd:
+        savedWallets?.global_usd && typeof savedWallets.global_usd.balance === 'number'
+          ? {
+              ...defaultWallets.global_usd,
+              ...savedWallets.global_usd,
+              id: 'global_usd',
+              currency: 'USD',
+            }
+          : defaultWallets.global_usd,
+      nse_inr:
+        savedWallets?.nse_inr && typeof savedWallets.nse_inr.balance === 'number'
+          ? {
+              ...defaultWallets.nse_inr,
+              ...savedWallets.nse_inr,
+              id: 'nse_inr',
+              currency: 'INR',
+            }
+          : defaultWallets.nse_inr,
+    };
+    const activePaperAccountId: PaperAccountId =
+      parsed.activePaperAccountId === 'nse_inr' ? 'nse_inr' : 'global_usd';
+    const normalizedPositions: WebPaperPosition[] = Array.isArray(parsed.paperPositions)
+      ? parsed.paperPositions.map((p) => {
+          const accountId =
+            p.accountId === 'nse_inr' || p.accountId === 'global_usd'
+              ? p.accountId
+              : resolvePaperAccountIdForInstrument({
+                  instrumentId: p.instrumentId,
+                  symbol: p.symbol,
+                  currency: p.currency,
+                });
+          return {
+            ...p,
+            accountId,
+            currency: p.currency === 'INR' || accountId === 'nse_inr' ? 'INR' : 'USD',
+          };
+        })
+      : [];
+    const normalizedClosedTrades: MobileClosedTrade[] = Array.isArray(parsed.closedTrades)
+      ? parsed.closedTrades.map((t) => {
+          const accountId =
+            t.accountId === 'nse_inr' || t.accountId === 'global_usd'
+              ? t.accountId
+              : resolvePaperAccountIdForInstrument({
+                  instrumentId: t.instrumentId,
+                  symbol: t.symbol,
+                  currency: t.currency,
+                });
+          return {
+            ...t,
+            accountId,
+            currency: t.currency === 'INR' || accountId === 'nse_inr' ? 'INR' : 'USD',
+          };
+        })
+      : [];
     return {
       instrumentId: parsed.instrumentId || fallback.instrumentId,
       timeframe: parsed.timeframe || fallback.timeframe,
@@ -494,9 +579,16 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
       drawings: Array.isArray(parsed.drawings) ? parsed.drawings : [],
       indicators: cleanedIndicators,
       alerts: normalizedAlerts,
-      paperEquity: typeof parsed.paperEquity === 'number' && Number.isFinite(parsed.paperEquity) ? parsed.paperEquity : 100_000,
-      paperPositions: Array.isArray(parsed.paperPositions) ? parsed.paperPositions : [],
-      closedTrades: Array.isArray(parsed.closedTrades) ? parsed.closedTrades : [],
+      paperEquity: mergedWallets[activePaperAccountId].balance,
+      paperWallets: mergedWallets,
+      activePaperAccountId,
+      paperAccountsUpdatedAtMs:
+        typeof parsed.paperAccountsUpdatedAtMs === 'number' && Number.isFinite(parsed.paperAccountsUpdatedAtMs)
+          ? parsed.paperAccountsUpdatedAtMs
+          : 0,
+      paperPositions: normalizedPositions,
+      closedTrades: normalizedClosedTrades,
+      customOptionSymbols: Array.isArray(parsed.customOptionSymbols) ? parsed.customOptionSymbols.slice(0, 24) : [],
       favorites: Array.isArray(parsed.favorites) ? parsed.favorites : fallback.favorites,
       favoritesUpdatedAtMs:
         typeof parsed.favoritesUpdatedAtMs === 'number' && Number.isFinite(parsed.favoritesUpdatedAtMs)
@@ -774,11 +866,25 @@ export const MobileApp: React.FC = () => {
   const [indicatorSearch, setIndicatorSearch] = useState('');
   const [cloudModalOpen, setCloudModalOpen] = useState(false);
 
-  // Simulated Paper Trading Drawer (Desktop Bottom Bar) & Mobile Pro Tabs
+  // Dual Isolated Paper Trading Accounts (`nse_inr` ₹ vs `global_usd` $) & Dhan-Style Option Chart Bar
   const [paperDrawerOpen, setPaperDrawerOpen] = useState(false);
-  const [paperEquity, setPaperEquity] = useState<number>(initial.paperEquity);
+  const [paperWallets, setPaperWallets] = useState<Record<PaperAccountId, PaperAccountWallet>>(initial.paperWallets);
+  const [activePaperAccountId, setActivePaperAccountId] = useState<PaperAccountId>(initial.activePaperAccountId);
+  const paperWalletsRef = useRef<Record<PaperAccountId, PaperAccountWallet>>(paperWallets);
+  paperWalletsRef.current = paperWallets;
+  const activePaperAccountIdRef = useRef<PaperAccountId>(activePaperAccountId);
+  activePaperAccountIdRef.current = activePaperAccountId;
+  const paperAccountsUpdatedAtRef = useRef<number>(initial.paperAccountsUpdatedAtMs);
+  const paperEquity = paperWallets[activePaperAccountId].balance;
   const [paperPositions, setPaperPositions] = useState<WebPaperPosition[]>(initial.paperPositions);
+  const paperPositionsRef = useRef<WebPaperPosition[]>(paperPositions);
+  paperPositionsRef.current = paperPositions;
   const [closedTrades, setClosedTrades] = useState<MobileClosedTrade[]>(initial.closedTrades);
+  const closedTradesRef = useRef<MobileClosedTrade[]>(closedTrades);
+  closedTradesRef.current = closedTrades;
+  const [customOptionSymbols, setCustomOptionSymbols] = useState<MobileSymbolEntry[]>(initial.customOptionSymbols);
+  const [chartOptionLots, setChartOptionLots] = useState<number>(1);
+  const [chartDepthSheetOpen, setChartDepthSheetOpen] = useState<boolean>(false);
   const [paperQtyInput, setPaperQtyInput] = useState('0.1');
   const [mobilePrimaryTab, setMobilePrimaryTab] = useState<MobilePrimaryTab>('chart');
   const mobilePrimaryTabRef = useRef<MobilePrimaryTab>(mobilePrimaryTab);
@@ -1210,14 +1316,36 @@ export const MobileApp: React.FC = () => {
     void loadFullMobileCatalog(false);
   }, [loadFullMobileCatalog]);
 
-  const activeSymbol: MobileSymbolEntry = useMemo(
-    () =>
-      mobileCatalog.find((s) => s.id === selectedInstrumentId || isSameInstrumentId(s.id, selectedInstrumentId)) ??
-      MOBILE_DEFAULT_SYMBOLS[0],
-    [mobileCatalog, selectedInstrumentId],
-  );
+  const activeSymbol: MobileSymbolEntry = useMemo(() => {
+    const customMatch = customOptionSymbols.find(
+      (s) => s.id === selectedInstrumentId || isSameInstrumentId(s.id, selectedInstrumentId),
+    );
+    if (customMatch) return customMatch;
+    const catMatch = mobileCatalog.find(
+      (s) => s.id === selectedInstrumentId || isSameInstrumentId(s.id, selectedInstrumentId),
+    );
+    if (catMatch) return catMatch;
+    const parsedOpt = parseMobileOptionInstrumentId(selectedInstrumentId);
+    if (parsedOpt) {
+      return buildMobileOptionSymbolEntry({
+        underlying: parsedOpt.underlying,
+        expiry: parsedOpt.expiry,
+        strike: parsedOpt.strike,
+        side: parsedOpt.side,
+        lotSize: getIndianLotSize(parsedOpt.underlying, true),
+        ltp: 100,
+        iv: 16,
+      });
+    }
+    return MOBILE_DEFAULT_SYMBOLS[0];
+  }, [customOptionSymbols, mobileCatalog, selectedInstrumentId]);
   const activeSymbolRef = useRef<MobileSymbolEntry>(activeSymbol);
   activeSymbolRef.current = activeSymbol;
+
+  useEffect(() => {
+    setChartOptionLots(1);
+    setChartDepthSheetOpen(false);
+  }, [selectedInstrumentId]);
 
   const isMarketOpen = useMemo(
     () => isMobileMarketOpen(activeSymbol),
@@ -1392,8 +1520,12 @@ export const MobileApp: React.FC = () => {
       indicators,
       alerts,
       paperEquity,
+      paperWallets,
+      activePaperAccountId,
+      paperAccountsUpdatedAtMs: paperAccountsUpdatedAtRef.current,
       paperPositions,
       closedTrades,
+      customOptionSymbols: customOptionSymbols.slice(0, 24),
       favorites,
       favoritesUpdatedAtMs: favoritesUpdatedAtRef.current,
       showMobileVolumeProfile,
@@ -1411,8 +1543,11 @@ export const MobileApp: React.FC = () => {
       indicators,
       alerts,
       paperEquity,
+      paperWallets,
+      activePaperAccountId,
       paperPositions,
       closedTrades,
+      customOptionSymbols,
       favorites,
       showMobileVolumeProfile,
       vpConfig,
@@ -1453,6 +1588,10 @@ export const MobileApp: React.FC = () => {
 
   // Handle Android hardware Back button cleanly via ref-backed single listener
   backHandlerRef.current = () => {
+    if (chartDepthSheetOpen) {
+      setChartDepthSheetOpen(false);
+      return true;
+    }
     if (drawingAlertModalOpen) {
       setDrawingAlertModalOpen(false);
       return true;
@@ -2451,6 +2590,65 @@ export const MobileApp: React.FC = () => {
       });
     }
 
+    const paperAccountsPayload: CloudSyncedPaperAccountsSnapshot | undefined =
+      paperAccountsUpdatedAtRef.current > 0
+        ? {
+            activeAccountId: activePaperAccountIdRef.current,
+            accounts: paperWalletsRef.current,
+            positions: paperPositionsRef.current.map((p) => {
+              const accId =
+                p.accountId ??
+                resolvePaperAccountIdForInstrument({
+                  instrumentId: p.instrumentId,
+                  symbol: p.symbol,
+                  currency: p.currency,
+                });
+              return {
+                id: p.id,
+                accountId: accId,
+                currency: p.currency === 'INR' || accId === 'nse_inr' ? 'INR' : 'USD',
+                instrumentId: p.instrumentId,
+                symbol: p.symbol,
+                displayName: p.displayName,
+                side: p.side,
+                qty: p.qty,
+                lots: p.lots,
+                lotSize: p.lotSize,
+                entryPrice: p.entryPrice,
+                marginUsed: p.marginUsed,
+                openedAtMs: p.openedAtMs,
+                pricePrecision: p.pricePrecision,
+                optionMeta: p.optionMeta,
+              };
+            }),
+            closedTrades: closedTradesRef.current.map((t) => {
+              const accId =
+                t.accountId ??
+                resolvePaperAccountIdForInstrument({
+                  instrumentId: t.instrumentId,
+                  symbol: t.symbol,
+                  currency: t.currency,
+                });
+              return {
+                id: t.id,
+                accountId: accId,
+                currency: t.currency === 'INR' || accId === 'nse_inr' ? 'INR' : 'USD',
+                instrumentId: t.instrumentId,
+                symbol: t.symbol,
+                side: t.side,
+                qty: t.qty,
+                lots: t.lots,
+                lotSize: t.lotSize,
+                entryPrice: t.entryPrice,
+                exitPrice: t.exitPrice,
+                pnl: t.pnl,
+                closedAtMs: t.closedAtMs,
+              };
+            }),
+            updatedAtMs: paperAccountsUpdatedAtRef.current,
+          }
+        : undefined;
+
     return {
       drawings: drawingsRef.current,
       indicators: indicatorsRef.current,
@@ -2463,6 +2661,7 @@ export const MobileApp: React.FC = () => {
         activeChartType: curChartType,
         updatedAtMs: lastPrefChangeMsRef.current,
       },
+      paperAccounts: paperAccountsPayload,
     };
   }, []);
 
@@ -2545,6 +2744,34 @@ export const MobileApp: React.FC = () => {
           }
         }
       }
+      const remotePaper = res.merged.paperAccounts;
+      if (
+        remotePaper &&
+        typeof remotePaper.updatedAtMs === 'number' &&
+        remotePaper.updatedAtMs > 0 &&
+        (paperAccountsUpdatedAtRef.current === 0 || remotePaper.updatedAtMs > paperAccountsUpdatedAtRef.current)
+      ) {
+        paperAccountsUpdatedAtRef.current = remotePaper.updatedAtMs;
+        if (remotePaper.accounts?.global_usd && remotePaper.accounts?.nse_inr) {
+          setPaperWallets(remotePaper.accounts);
+        }
+        if (Array.isArray(remotePaper.positions)) {
+          setPaperPositions(remotePaper.positions);
+          const syncedOptionEntries = remotePaper.positions
+            .filter((p) => p.optionMeta)
+            .map((p) => buildMobileOptionSymbolEntry(p.optionMeta!));
+          if (syncedOptionEntries.length > 0) {
+            setCustomOptionSymbols((prev) => {
+              const map = new Map(prev.map((x) => [x.id, x]));
+              for (const ent of syncedOptionEntries) map.set(ent.id, ent);
+              return Array.from(map.values()).slice(0, 24);
+            });
+          }
+        }
+        if (Array.isArray(remotePaper.closedTrades)) {
+          setClosedTrades(remotePaper.closedTrades);
+        }
+      }
     } finally {
       if (remoteApplySeqRef.current === seq) {
         isApplyingRemoteCloudRef.current = false;
@@ -2588,7 +2815,7 @@ export const MobileApp: React.FC = () => {
     };
   }, [isAuthenticated, cloudState.token, runCloudSync]);
 
-  // Debounced auto-push whenever user locally edits drawings, indicators, alerts or watchlist favorites
+  // Debounced auto-push whenever user locally edits drawings, indicators, alerts, favorites or paper accounts
   useEffect(() => {
     if (!hasMountedSyncWatchRef.current) {
       hasMountedSyncWatchRef.current = true;
@@ -2600,13 +2827,25 @@ export const MobileApp: React.FC = () => {
       void runCloudSync().catch(() => {});
     }, 1_500);
     return () => window.clearTimeout(timer);
-  }, [isAuthenticated, cloudState.token, drawings, indicators, alerts, favorites, runCloudSync]);
+  }, [
+    isAuthenticated,
+    cloudState.token,
+    drawings,
+    indicators,
+    alerts,
+    favorites,
+    paperWallets,
+    paperPositions,
+    closedTrades,
+    runCloudSync,
+  ]);
 
   const handleSignOut = useCallback(() => {
     sharedCloudSyncClient.logout({ preserveTombstones: false });
     hasLocalDirtyRef.current = false;
     pendingResyncRef.current = false;
     favoritesUpdatedAtRef.current = 0;
+    paperAccountsUpdatedAtRef.current = 0;
     remoteWatchlistsRef.current = [];
     lastTriggeredAlertBarRef.current.clear();
     prevQuotePricesRef.current = {};
@@ -2620,7 +2859,9 @@ export const MobileApp: React.FC = () => {
     setAlerts([]);
     setPaperPositions([]);
     setClosedTrades([]);
-    setPaperEquity(100_000);
+    setPaperWallets(createDefaultPaperWallets(DEFAULT_GLOBAL_USD_BALANCE, DEFAULT_NSE_INR_BALANCE, 1));
+    setActivePaperAccountId('global_usd');
+    setCustomOptionSymbols([]);
     setFavorites([...DEFAULT_MOBILE_FAVORITES]);
     setCloudModalOpen(false);
     setActiveSheet('none');
@@ -2906,6 +3147,195 @@ export const MobileApp: React.FC = () => {
     [resolveOptionUnderlyingInstrument],
   );
 
+  const registerOptionSymbolEntry = useCallback(
+    (meta: SyncedOptionContractMeta): MobileSymbolEntry => {
+      const entry = buildMobileOptionSymbolEntry(meta);
+      setCustomOptionSymbols((prev) => {
+        const filtered = prev.filter((s) => s.id !== entry.id);
+        return [entry, ...filtered].slice(0, 24);
+      });
+      setMobileCatalog((prev) => {
+        const idx = prev.findIndex((s) => s.id === entry.id);
+        if (idx >= 0) {
+          const copy = prev.slice();
+          copy[idx] = entry;
+          return copy;
+        }
+        return [entry, ...prev];
+      });
+      if (Number.isFinite(meta.ltp) && meta.ltp > 0) {
+        setWatchlistQuotes((prev) => ({
+          ...prev,
+          [entry.id]: {
+            price: meta.ltp,
+            bid: meta.bid ?? null,
+            ask: meta.ask ?? null,
+            changePct: prev[entry.id]?.changePct ?? 0,
+          },
+        }));
+      }
+      return entry;
+    },
+    [],
+  );
+
+  const handleOpenOptionStrikeChart = useCallback(
+    (payload: {
+      provider: MobileOptionsProvider;
+      underlying: string;
+      leg: MobileOptionLeg;
+      lotSize: number;
+      spotPrice: number;
+    }) => {
+      triggerMobileHaptic('light', hapticsEnabled);
+      const isNse = payload.provider === 'NSE';
+      if (!isNse) {
+        handleOpenOptionUnderlyingChart(payload.provider, payload.underlying);
+        return;
+      }
+      const meta: SyncedOptionContractMeta = {
+        underlying: payload.underlying.toUpperCase(),
+        expiry: payload.leg.expiry,
+        expiryFormatted: payload.leg.expiryDateFormatted || payload.leg.expiry,
+        strike: payload.leg.strike,
+        side: payload.leg.side,
+        lotSize: Math.max(1, Math.round(payload.lotSize || getIndianLotSize(payload.underlying, true))),
+        ltp: payload.leg.ltp,
+        iv: payload.leg.iv,
+        delta: payload.leg.delta,
+        theta: payload.leg.theta,
+        gamma: payload.leg.gamma,
+        vega: payload.leg.vega,
+        oi: payload.leg.oi,
+        volume: payload.leg.volume,
+        bid: payload.leg.bid,
+        ask: payload.leg.ask,
+      };
+      const entry = registerOptionSymbolEntry(meta);
+      setActivePaperAccountId('nse_inr');
+      setSelectedInstrumentId(entry.id);
+      setChartOptionLots(1);
+      setMobilePrimaryTab('chart');
+    },
+    [hapticsEnabled, handleOpenOptionUnderlyingChart, registerOptionSymbolEntry],
+  );
+
+  const handlePlaceOptionPaperOrder = useCallback(
+    (payload: {
+      provider: MobileOptionsProvider;
+      underlying: string;
+      leg: MobileOptionLeg;
+      side: 'LONG' | 'SHORT';
+      lots: number;
+      lotSize: number;
+    }) => {
+      const px = payload.leg.ltp;
+      if (!Number.isFinite(px) || px <= 0) {
+        showToast('Live option LTP unavailable for this strike.', 3_000);
+        return;
+      }
+      const isNse = payload.provider === 'NSE';
+      const accountId: PaperAccountId = isNse ? 'nse_inr' : 'global_usd';
+      const currency: 'INR' | 'USD' = isNse ? 'INR' : 'USD';
+      const safeLots = Math.max(1, Math.round(payload.lots || 1));
+      const safeLotSize = isNse
+        ? Math.max(1, Math.round(payload.lotSize || getIndianLotSize(payload.underlying, true)))
+        : 1;
+      const totalQty = safeLots * safeLotSize;
+      const marginUsed = isNse
+        ? calculateIndianBrokerMargin({
+            side: payload.side,
+            price: px,
+            lots: safeLots,
+            lotSize: safeLotSize,
+            isOption: true,
+            strike: payload.leg.strike,
+          })
+        : Math.round(px * totalQty * 100) / 100;
+
+      const wallet = paperWalletsRef.current[accountId];
+      const usedInAccount = paperPositionsRef.current
+        .filter(
+          (p) =>
+            (p.accountId ??
+              resolvePaperAccountIdForInstrument({
+                instrumentId: p.instrumentId,
+                symbol: p.symbol,
+                currency: p.currency,
+              })) === accountId,
+        )
+        .reduce(
+          (sum, p) =>
+            sum + (typeof p.marginUsed === 'number' && p.marginUsed > 0 ? p.marginUsed : p.entryPrice * p.qty),
+          0,
+        );
+      const avail = Math.max(0, wallet.balance - usedInAccount);
+      if (marginUsed > avail) {
+        triggerMobileHaptic('medium', hapticsEnabled);
+        showToast(
+          `Insufficient ${isNse ? 'NSE INR' : 'Global USD'} margin · Need ${formatPaperCurrency(marginUsed, currency)} (Avail ${formatPaperCurrency(avail, currency)})`,
+          4_000,
+        );
+        return;
+      }
+
+      const meta: SyncedOptionContractMeta = {
+        underlying: payload.underlying.toUpperCase(),
+        expiry: payload.leg.expiry,
+        expiryFormatted: payload.leg.expiryDateFormatted || payload.leg.expiry,
+        strike: payload.leg.strike,
+        side: payload.leg.side,
+        lotSize: safeLotSize,
+        ltp: px,
+        iv: payload.leg.iv,
+        delta: payload.leg.delta,
+        theta: payload.leg.theta,
+        gamma: payload.leg.gamma,
+        vega: payload.leg.vega,
+        oi: payload.leg.oi,
+        volume: payload.leg.volume,
+        bid: payload.leg.bid,
+        ask: payload.leg.ask,
+      };
+      const entry = isNse
+        ? registerOptionSymbolEntry(meta)
+        : {
+            id: `COINDCX_OPT:${payload.underlying.toUpperCase()}:${payload.leg.expiry}:${payload.leg.strike}:${payload.leg.side === 'CALL' ? 'CE' : 'PE'}`,
+            symbol: `${payload.underlying.toUpperCase()} ${payload.leg.strike} ${payload.leg.side === 'CALL' ? 'CE' : 'PE'}`,
+            displayName: `${payload.underlying.toUpperCase()} ${payload.leg.expiry} ${payload.leg.strike} ${payload.leg.side}`,
+            pricePrecision: 2,
+          };
+
+      const nowMs = Date.now();
+      paperAccountsUpdatedAtRef.current = nowMs;
+      triggerMobileHaptic('success', hapticsEnabled);
+      const pos: WebPaperPosition = {
+        id: `pos_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        accountId,
+        currency,
+        instrumentId: entry.id,
+        symbol: entry.symbol,
+        displayName: entry.displayName,
+        side: payload.side,
+        qty: totalQty,
+        lots: safeLots,
+        lotSize: safeLotSize,
+        entryPrice: px,
+        marginUsed,
+        openedAtMs: nowMs,
+        pricePrecision: 2,
+        optionMeta: meta,
+      };
+      setActivePaperAccountId(accountId);
+      setPaperPositions((prev) => [pos, ...prev]);
+      showToast(
+        `${payload.side === 'LONG' ? 'Bought' : 'Sold'} ${safeLots}L (${totalQty} qty) ${entry.symbol} @ ${formatPaperCurrency(px, currency)}`,
+        3_800,
+      );
+    },
+    [hapticsEnabled, registerOptionSymbolEntry, showToast],
+  );
+
   const handleCreateOptionStrikeAlert = useCallback(
     (payload: { provider: 'NSE' | 'COINDCX'; underlying: string; strike: number; spotPrice: number }) => {
       if (!Number.isFinite(payload.strike) || payload.strike <= 0) return;
@@ -2963,30 +3393,89 @@ export const MobileApp: React.FC = () => {
     });
   }, [hapticsEnabled]);
 
-  const handlePlacePaperTrade = (side: 'LONG' | 'SHORT') => {
+  const handlePlacePaperTrade = (side: 'LONG' | 'SHORT', qtyOrLotsOverride?: number) => {
     const px = liveQuotePrice ?? latestBar?.close ?? null;
-    const qty = Number(paperQtyInput);
-    if (px === null || !Number.isFinite(px) || px <= 0 || !Number.isFinite(qty) || qty <= 0) return;
-    const notional = px * qty;
-    if (notional > Math.max(0, paperEquity)) {
-      triggerMobileHaptic('medium', hapticsEnabled);
-      showToast(`Insufficient paper balance ($${paperEquity.toFixed(0)} available)`, 3_500);
-      return;
-    }
-    triggerMobileHaptic('success', hapticsEnabled);
-    const pos: WebPaperPosition = {
-      id: `pos_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    const rawQty = qtyOrLotsOverride !== undefined ? qtyOrLotsOverride : Number(paperQtyInput);
+    if (px === null || !Number.isFinite(px) || px <= 0 || !Number.isFinite(rawQty) || rawQty <= 0) return;
+
+    const accountId = resolvePaperAccountIdForInstrument({
       instrumentId: activeSymbol.id,
       symbol: activeSymbol.symbol,
+      provider: activeSymbol.provider,
+      category: activeSymbol.category,
+    });
+    const isNse = accountId === 'nse_inr';
+    const currency: 'INR' | 'USD' = isNse ? 'INR' : 'USD';
+    const isOption = activeSymbol.productType === 'OPTIONS' || Boolean(activeSymbol.optionMeta);
+    const lotSize = isOption
+      ? activeSymbol.optionMeta?.lotSize || getIndianLotSize(activeSymbol.optionMeta?.underlying || activeSymbol.symbol, true)
+      : 1;
+    const lots = isNse && isOption ? Math.max(1, Math.round(rawQty)) : undefined;
+    const totalQty = isNse && isOption ? lots! * lotSize : isNse ? Math.max(1, Math.round(rawQty)) : rawQty;
+    const marginUsed = isNse
+      ? calculateIndianBrokerMargin({
+          side,
+          price: px,
+          lots: isOption ? lots! : totalQty,
+          lotSize: isOption ? lotSize : 1,
+          isOption,
+          strike: activeSymbol.optionMeta?.strike,
+        })
+      : Math.round(px * totalQty * 100) / 100;
+
+    const wallet = paperWallets[accountId];
+    const usedInAccount = paperPositions
+      .filter(
+        (p) =>
+          (p.accountId ??
+            resolvePaperAccountIdForInstrument({
+              instrumentId: p.instrumentId,
+              symbol: p.symbol,
+              currency: p.currency,
+            })) === accountId,
+      )
+      .reduce(
+        (sum, p) =>
+          sum + (typeof p.marginUsed === 'number' && p.marginUsed > 0 ? p.marginUsed : p.entryPrice * p.qty),
+        0,
+      );
+    const avail = Math.max(0, wallet.balance - usedInAccount);
+    if (marginUsed > avail) {
+      triggerMobileHaptic('medium', hapticsEnabled);
+      showToast(
+        `Insufficient ${isNse ? 'NSE INR' : 'Global USD'} margin (${formatPaperCurrency(avail, currency)} available)`,
+        3_800,
+      );
+      return;
+    }
+
+    const nowMs = Date.now();
+    paperAccountsUpdatedAtRef.current = nowMs;
+    triggerMobileHaptic('success', hapticsEnabled);
+    const pos: WebPaperPosition = {
+      id: `pos_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      accountId,
+      currency,
+      instrumentId: activeSymbol.id,
+      symbol: activeSymbol.symbol,
+      displayName: activeSymbol.displayName,
       side,
-      qty,
+      qty: totalQty,
+      lots,
+      lotSize: isOption ? lotSize : undefined,
       entryPrice: px,
-      openedAtMs: Date.now(),
+      marginUsed,
+      openedAtMs: nowMs,
       pricePrecision: activeSymbol.pricePrecision,
+      optionMeta: activeSymbol.optionMeta ? { ...activeSymbol.optionMeta, ltp: px } : undefined,
     };
+    setActivePaperAccountId(accountId);
     setPaperPositions((prev) => [pos, ...prev]);
-    const toast = `${side === 'LONG' ? 'Bought' : 'Sold'} ${qty} ${activeSymbol.symbol} @ ${px.toFixed(activeSymbol.pricePrecision)}`;
-    showToast(toast, 3_500);
+    const qtyLabel = lots ? `${lots}L (${totalQty} qty)` : `${totalQty}`;
+    showToast(
+      `${side === 'LONG' ? 'Bought' : 'Sold'} ${qtyLabel} ${activeSymbol.symbol} @ ${isNse ? '₹' : '$'}${px.toFixed(activeSymbol.pricePrecision)}`,
+      3_500,
+    );
   };
 
   const handleClosePaperPosition = (pos: WebPaperPosition) => {
@@ -3010,29 +3499,188 @@ export const MobileApp: React.FC = () => {
       pos.side === 'LONG'
         ? (exitPx - pos.entryPrice) * pos.qty
         : (pos.entryPrice - exitPx) * pos.qty;
-    setPaperEquity((eq) => Math.round((eq + pnl) * 100) / 100);
+    const roundedPnl = Math.round(pnl * 100) / 100;
+    const accId: PaperAccountId =
+      pos.accountId ??
+      resolvePaperAccountIdForInstrument({
+        instrumentId: pos.instrumentId,
+        symbol: pos.symbol,
+        currency: pos.currency,
+      });
+    const currency: 'INR' | 'USD' = accId === 'nse_inr' ? 'INR' : 'USD';
+    const nowMs = Date.now();
+    paperAccountsUpdatedAtRef.current = nowMs;
+
+    setPaperWallets((prev) => ({
+      ...prev,
+      [accId]: {
+        ...prev[accId],
+        balance: Math.round((prev[accId].balance + roundedPnl) * 100) / 100,
+        updatedAtMs: nowMs,
+      },
+    }));
     setPaperPositions((prev) => prev.filter((p) => p.id !== pos.id));
     setClosedTrades((prev) => [
       {
-        id: `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        id: `tr_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        accountId: accId,
+        currency,
+        instrumentId: pos.instrumentId,
         symbol: pos.symbol,
         side: pos.side,
         qty: pos.qty,
+        lots: pos.lots,
+        lotSize: pos.lotSize,
         entryPrice: pos.entryPrice,
         exitPrice: exitPx,
-        pnl: Math.round(pnl * 100) / 100,
-        closedAtMs: Date.now(),
+        pnl: roundedPnl,
+        closedAtMs: nowMs,
       },
-      ...prev.slice(0, 29),
+      ...prev.slice(0, 59),
     ]);
+    showToast(
+      `Closed ${pos.symbol} · P&L ${formatPaperCurrency(roundedPnl, currency, true)}`,
+      3_200,
+    );
   };
 
-  const handleResetPaperAccount = () => {
-    triggerMobileHaptic('medium', hapticsEnabled);
-    setPaperEquity(100_000);
-    setPaperPositions([]);
-    setClosedTrades([]);
-  };
+  const handleResetPaperAccount = useCallback(
+    (accountId: PaperAccountId) => {
+      triggerMobileHaptic('medium', hapticsEnabled);
+      const nowMs = Date.now();
+      paperAccountsUpdatedAtRef.current = nowMs;
+      const defaultBal = accountId === 'nse_inr' ? DEFAULT_NSE_INR_BALANCE : DEFAULT_GLOBAL_USD_BALANCE;
+      setPaperWallets((prev) => ({
+        ...prev,
+        [accountId]: {
+          ...prev[accountId],
+          initialBalance: defaultBal,
+          balance: defaultBal,
+          updatedAtMs: nowMs,
+        },
+      }));
+      setPaperPositions((prev) =>
+        prev.filter(
+          (p) =>
+            (p.accountId ??
+              resolvePaperAccountIdForInstrument({
+                instrumentId: p.instrumentId,
+                symbol: p.symbol,
+                currency: p.currency,
+              })) !== accountId,
+        ),
+      );
+      setClosedTrades((prev) =>
+        prev.filter(
+          (t) =>
+            (t.accountId ??
+              resolvePaperAccountIdForInstrument({
+                instrumentId: t.instrumentId,
+                symbol: t.symbol,
+                currency: t.currency,
+              })) !== accountId,
+        ),
+      );
+      showToast(
+        `${accountId === 'nse_inr' ? 'NSE F&O (₹)' : 'Exness / Global ($)'} paper account reset.`,
+        2_800,
+      );
+    },
+    [hapticsEnabled, showToast],
+  );
+
+  const handleSetPaperAccountBalance = useCallback(
+    (accountId: PaperAccountId, newBalance: number) => {
+      if (!Number.isFinite(newBalance) || newBalance < 100) return;
+      const cleanBal = Math.round(newBalance * 100) / 100;
+      const nowMs = Date.now();
+      paperAccountsUpdatedAtRef.current = nowMs;
+      triggerMobileHaptic('light', hapticsEnabled);
+      setPaperWallets((prev) => ({
+        ...prev,
+        [accountId]: {
+          ...prev[accountId],
+          initialBalance: cleanBal,
+          balance: cleanBal,
+          updatedAtMs: nowMs,
+        },
+      }));
+      showToast(
+        `Updated ${accountId === 'nse_inr' ? 'NSE F&O' : 'Exness / Global'} funds to ${formatPaperCurrency(cleanBal, accountId === 'nse_inr' ? 'INR' : 'USD')}`,
+        2_800,
+      );
+    },
+    [hapticsEnabled, showToast],
+  );
+
+  // Live option LTP poller for open NSE_OPT positions so MTM P&L stays fresh on Trade tab & Drawer
+  useEffect(() => {
+    if (!isOnline || !effectiveWorkerUrl) return;
+    const openOptionPositions = paperPositions.filter((p) => p.instrumentId.startsWith('NSE_OPT:'));
+    if (openOptionPositions.length === 0) return;
+
+    let cancelled = false;
+    const underlyings = Array.from(
+      new Set(
+        openOptionPositions
+          .map((p) => p.optionMeta?.underlying || parseMobileOptionInstrumentId(p.instrumentId)?.underlying || '')
+          .filter(Boolean),
+      ),
+    );
+
+    const pollOptionMtms = async () => {
+      for (const und of underlyings) {
+        if (cancelled) return;
+        try {
+          const url = `${effectiveWorkerUrl}/api/options/chain?provider=NSE&underlying=${encodeURIComponent(und)}`;
+          const r = await fetch(url, { cache: 'no-store' });
+          if (!r.ok || cancelled) continue;
+          const json = (await r.json()) as {
+            ok?: boolean;
+            strikes?: Array<{
+              strike?: number;
+              call?: { ltp?: number; expiry?: string };
+              put?: { ltp?: number; expiry?: string };
+            }>;
+          };
+          if (!json?.ok || !Array.isArray(json.strikes)) continue;
+          const updates: Record<string, WatchlistQuoteItem> = {};
+          for (const pos of openOptionPositions) {
+            const parsed = parseMobileOptionInstrumentId(pos.instrumentId);
+            const targetUnd = (pos.optionMeta?.underlying || parsed?.underlying || '').toUpperCase();
+            if (targetUnd !== und.toUpperCase()) continue;
+            const targetStrike = pos.optionMeta?.strike ?? parsed?.strike;
+            const targetSide = pos.optionMeta?.side ?? parsed?.side;
+            const row = json.strikes.find((st) => Math.abs(Number(st.strike) - Number(targetStrike)) < 0.01);
+            const leg = targetSide === 'PUT' ? row?.put : row?.call;
+            const ltp = Number(leg?.ltp ?? 0);
+            if (Number.isFinite(ltp) && ltp > 0) {
+              const pct = pos.entryPrice > 0 ? ((ltp - pos.entryPrice) / pos.entryPrice) * 100 : 0;
+              updates[pos.instrumentId] = {
+                price: ltp,
+                changePct: pct,
+              };
+            }
+          }
+          if (!cancelled && Object.keys(updates).length > 0) {
+            setWatchlistQuotes((prev) => ({ ...prev, ...updates }));
+          }
+        } catch {
+          // Silent retry next cycle
+        }
+      }
+    };
+
+    void pollOptionMtms();
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void pollOptionMtms();
+    }, 12_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isOnline, effectiveWorkerUrl, paperPositions]);
 
   const handleCloudAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3239,6 +3887,14 @@ export const MobileApp: React.FC = () => {
   const openUnrealizedPnl = useMemo(() => {
     let total = 0;
     for (const pos of paperPositions) {
+      const posAccId =
+        pos.accountId ??
+        resolvePaperAccountIdForInstrument({
+          instrumentId: pos.instrumentId,
+          symbol: pos.symbol,
+          currency: pos.currency,
+        });
+      if (posAccId !== activePaperAccountId) continue;
       let px: number | undefined;
       if (isSameInstrumentId(pos.instrumentId, activeSymbol.id)) {
         px = liveQuotePrice ?? latestBar?.close;
@@ -3257,7 +3913,54 @@ export const MobileApp: React.FC = () => {
       total += pos.side === 'LONG' ? (mark - pos.entryPrice) * pos.qty : (pos.entryPrice - mark) * pos.qty;
     }
     return total;
-  }, [paperPositions, activeSymbol.id, liveQuotePrice, latestBar?.close, watchlistQuotes]);
+  }, [paperPositions, activePaperAccountId, activeSymbol.id, liveQuotePrice, latestBar?.close, watchlistQuotes]);
+
+  const activeOptionChartRow: MobileOptionStrikeRow | null = useMemo(() => {
+    const meta = activeSymbol.optionMeta;
+    if (!meta) return null;
+    const liveLtp =
+      displayPrice !== null && Number.isFinite(displayPrice) && displayPrice > 0
+        ? displayPrice
+        : meta.ltp;
+    const tick = liveLtp >= 200 ? 0.5 : liveLtp >= 20 ? 0.1 : 0.05;
+    const bid = meta.bid && meta.bid > 0 ? meta.bid : Math.max(0.05, Math.round((liveLtp - tick) * 20) / 20);
+    const ask = meta.ask && meta.ask >= bid ? meta.ask : Math.round((liveLtp + tick) * 20) / 20;
+    const activeLeg: MobileOptionLeg = {
+      symbol: activeSymbol.symbol,
+      strike: meta.strike,
+      side: meta.side,
+      expiry: meta.expiry,
+      expiryDateFormatted: meta.expiryFormatted || meta.expiry,
+      dte: 7,
+      ltp: liveLtp,
+      bid,
+      ask,
+      iv: meta.iv || 16,
+      delta: meta.delta ?? (meta.side === 'CALL' ? 0.5 : -0.5),
+      theta: meta.theta ?? -12,
+      gamma: meta.gamma ?? 0.0005,
+      vega: meta.vega ?? 10,
+      oi: meta.oi ?? 500_000,
+      oiChange: 0,
+      oiChangePct: 0,
+      volume: meta.volume ?? 150_000,
+      isItm: false,
+    };
+    const otherSide: 'CALL' | 'PUT' = meta.side === 'CALL' ? 'PUT' : 'CALL';
+    const otherLeg: MobileOptionLeg = {
+      ...activeLeg,
+      side: otherSide,
+      symbol: `${meta.underlying} ${meta.strike} ${otherSide === 'CALL' ? 'CE' : 'PE'}`,
+      delta: otherSide === 'CALL' ? 0.5 : -0.5,
+    };
+    return {
+      strike: meta.strike,
+      isAtm: true,
+      distanceFromSpotPct: 0,
+      call: meta.side === 'CALL' ? activeLeg : otherLeg,
+      put: meta.side === 'PUT' ? activeLeg : otherLeg,
+    };
+  }, [activeSymbol, displayPrice]);
 
   const historySpanLabel = earliestBar
     ? `${candles.length.toLocaleString()} bars · since ${formatHistoryDate(earliestBar.openTimeMs)}`
@@ -4445,7 +5148,11 @@ export const MobileApp: React.FC = () => {
               activeSpotPrice={displayPrice}
               isOnline={isOnline}
               hapticsEnabled={hapticsEnabled}
+              favorites={favorites}
               onOpenUnderlyingChart={handleOpenOptionUnderlyingChart}
+              onOpenOptionStrikeChart={handleOpenOptionStrikeChart}
+              onPlaceOptionPaperOrder={handlePlaceOptionPaperOrder}
+              onToggleOptionFavorite={handleToggleFavorite}
               onCreateStrikeAlert={handleCreateOptionStrikeAlert}
             />
           </Suspense>
@@ -4486,6 +5193,12 @@ export const MobileApp: React.FC = () => {
             palette={P}
             activeSymbol={activeSymbol}
             livePrice={displayPrice}
+            activePaperAccountId={activePaperAccountId}
+            onSelectPaperAccount={(accId) => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setActivePaperAccountId(accId);
+            }}
+            paperWallets={paperWallets}
             paperEquity={paperEquity}
             openUnrealizedPnl={openUnrealizedPnl}
             positions={paperPositions}
@@ -4496,6 +5209,7 @@ export const MobileApp: React.FC = () => {
             onPlaceOrder={handlePlacePaperTrade}
             onClosePosition={handleClosePaperPosition}
             onResetPaperAccount={handleResetPaperAccount}
+            onSetPaperAccountBalance={handleSetPaperAccountBalance}
             onOpenChartSymbol={(id) => {
               triggerMobileHaptic('light', hapticsEnabled);
               setSelectedInstrumentId(id);
@@ -4754,7 +5468,7 @@ export const MobileApp: React.FC = () => {
                       onClick={() => {
                         setSelectedDrawingId(null);
                         setDrawingSettingsOpen(false);
-                        handlePlacePaperTrade('SHORT');
+                        handlePlacePaperTrade('SHORT', activeSymbol.optionMeta ? chartOptionLots : undefined);
                       }}
                       style={{
                         display: 'inline-flex',
@@ -4775,7 +5489,10 @@ export const MobileApp: React.FC = () => {
                         SELL
                       </span>
                       <span style={{ fontSize: 10.5, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
-                        {displayPrice.toFixed(activeSymbol.pricePrecision)}
+                        {(activeSymbol.optionMeta?.bid && activeSymbol.optionMeta.bid > 0
+                          ? activeSymbol.optionMeta.bid
+                          : displayPrice
+                        ).toFixed(activeSymbol.pricePrecision)}
                       </span>
                     </button>
                     <button
@@ -4784,7 +5501,7 @@ export const MobileApp: React.FC = () => {
                       onClick={() => {
                         setSelectedDrawingId(null);
                         setDrawingSettingsOpen(false);
-                        handlePlacePaperTrade('LONG');
+                        handlePlacePaperTrade('LONG', activeSymbol.optionMeta ? chartOptionLots : undefined);
                       }}
                       style={{
                         display: 'inline-flex',
@@ -4805,7 +5522,10 @@ export const MobileApp: React.FC = () => {
                         BUY
                       </span>
                       <span style={{ fontSize: 10.5, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
-                        {displayPrice.toFixed(activeSymbol.pricePrecision)}
+                        {(activeSymbol.optionMeta?.ask && activeSymbol.optionMeta.ask > 0
+                          ? activeSymbol.optionMeta.ask
+                          : displayPrice
+                        ).toFixed(activeSymbol.pricePrecision)}
                       </span>
                     </button>
                   </div>
@@ -5477,12 +6197,48 @@ export const MobileApp: React.FC = () => {
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
-                  <strong style={{ color: P.textStrong }}>Paper Trading · {activeSymbol.symbol}</strong>
+                  <div style={{ display: 'inline-flex', gap: 4 }}>
+                    {(
+                      [
+                        { id: 'nse_inr' as const, label: 'NSE F&O (₹)' },
+                        { id: 'global_usd' as const, label: 'Exness / Global ($)' },
+                      ] as const
+                    ).map((acc) => {
+                      const isSel = activePaperAccountId === acc.id;
+                      return (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() => setActivePaperAccountId(acc.id)}
+                          style={{
+                            padding: '3px 8px',
+                            borderRadius: 5,
+                            border: `1px solid ${isSel ? P.accent : P.borderStrong}`,
+                            backgroundColor: isSel ? P.accentSoft : P.surfaceAlt,
+                            color: isSel ? P.accentText : P.muted,
+                            fontSize: 11,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {acc.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <strong style={{ color: P.textStrong }}>{activeSymbol.symbol}</strong>
                   <span style={{ color: P.muted }}>
-                    Equity: <b style={{ color: P.textStrong }}>${(paperEquity + openUnrealizedPnl).toLocaleString(undefined, { maximumFractionDigits: 2 })}</b>
+                    Equity:{' '}
+                    <b style={{ color: P.textStrong }}>
+                      {formatPaperCurrency(
+                        paperEquity + openUnrealizedPnl,
+                        paperWallets[activePaperAccountId].currency,
+                      )}
+                    </b>
                   </span>
                   <span style={{ color: openUnrealizedPnl >= 0 ? P.green : P.red, fontWeight: 600 }}>
-                    Open P&amp;L: {openUnrealizedPnl >= 0 ? '+' : ''}${openUnrealizedPnl.toFixed(2)}
+                    Open P&amp;L:{' '}
+                    {formatPaperCurrency(openUnrealizedPnl, paperWallets[activePaperAccountId].currency, true)}
                   </span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -5545,81 +6301,96 @@ export const MobileApp: React.FC = () => {
                 </div>
               </div>
               <div style={{ flex: 1, overflowY: 'auto', padding: '6px 12px' }}>
-                {paperPositions.length === 0 ? (
-                  <div style={{ fontSize: 11.5, color: P.muted, padding: '20px 0', textAlign: 'center' }}>
-                    No open paper positions. Place a simulated Buy or Sell order above.
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                    {paperPositions.map((pos) => {
-                      let markPx: number | undefined;
-                      if (isSameInstrumentId(pos.instrumentId, activeSymbol.id)) {
-                        markPx = liveQuotePrice ?? latestBar?.close;
-                      } else {
-                        markPx = watchlistQuotes[pos.instrumentId]?.price;
-                        if (markPx === undefined) {
-                          for (const [k, q] of Object.entries(watchlistQuotes)) {
-                            if (isSameInstrumentId(k, pos.instrumentId)) {
-                              markPx = q.price;
-                              break;
+                {(() => {
+                  const activeDrawerPositions = paperPositions.filter(
+                    (p) =>
+                      (p.accountId ??
+                        resolvePaperAccountIdForInstrument({
+                          instrumentId: p.instrumentId,
+                          symbol: p.symbol,
+                          currency: p.currency,
+                        })) === activePaperAccountId,
+                  );
+                  if (activeDrawerPositions.length === 0) {
+                    return (
+                      <div style={{ fontSize: 11.5, color: P.muted, padding: '20px 0', textAlign: 'center' }}>
+                        No open paper positions in {paperWallets[activePaperAccountId].label}. Place a simulated Buy or Sell order above.
+                      </div>
+                    );
+                  }
+                  return (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      {activeDrawerPositions.map((pos) => {
+                        let markPx: number | undefined;
+                        if (isSameInstrumentId(pos.instrumentId, activeSymbol.id)) {
+                          markPx = liveQuotePrice ?? latestBar?.close;
+                        } else {
+                          markPx = watchlistQuotes[pos.instrumentId]?.price;
+                          if (markPx === undefined) {
+                            for (const [k, q] of Object.entries(watchlistQuotes)) {
+                              if (isSameInstrumentId(k, pos.instrumentId)) {
+                                markPx = q.price;
+                                break;
+                              }
                             }
                           }
                         }
-                      }
-                      const mark =
-                        markPx !== undefined && Number.isFinite(markPx) && markPx > 0
-                          ? markPx
-                          : pos.entryPrice;
-                      const dec = pos.pricePrecision ?? 2;
-                      const pnl =
-                        pos.side === 'LONG'
-                          ? (mark - pos.entryPrice) * pos.qty
-                          : (pos.entryPrice - mark) * pos.qty;
-                      return (
-                        <div
-                          key={pos.id}
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: '110px 70px 90px 100px 100px 1fr auto',
-                            alignItems: 'center',
-                            gap: 8,
-                            padding: '5px 8px',
-                            borderRadius: 6,
-                            backgroundColor: P.inputBg,
-                            border: `1px solid ${P.border}`,
-                            fontSize: 11.5,
-                          }}
-                        >
-                          <strong style={{ color: P.textStrong }}>{pos.symbol}</strong>
-                          <span style={{ color: pos.side === 'LONG' ? P.green : P.red, fontWeight: 700 }}>
-                            {pos.side}
-                          </span>
-                          <span>Qty {pos.qty}</span>
-                          <span>Entry {pos.entryPrice.toFixed(dec)}</span>
-                          <span>Mark {mark.toFixed(dec)}</span>
-                          <span style={{ color: pnl >= 0 ? P.green : P.red, fontWeight: 700 }}>
-                            {pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleClosePaperPosition(pos)}
+                        const mark =
+                          markPx !== undefined && Number.isFinite(markPx) && markPx > 0
+                            ? markPx
+                            : pos.entryPrice;
+                        const dec = pos.pricePrecision ?? 2;
+                        const posCurr = pos.currency === 'INR' || pos.accountId === 'nse_inr' ? 'INR' : 'USD';
+                        const pnl =
+                          pos.side === 'LONG'
+                            ? (mark - pos.entryPrice) * pos.qty
+                            : (pos.entryPrice - mark) * pos.qty;
+                        return (
+                          <div
+                            key={pos.id}
                             style={{
-                              padding: '3px 8px',
-                              borderRadius: 5,
-                              border: `1px solid ${P.borderStrong}`,
-                              backgroundColor: P.surfaceAlt,
-                              color: P.text,
-                              fontSize: 11,
-                              cursor: 'pointer',
+                              display: 'grid',
+                              gridTemplateColumns: '140px 64px 100px 100px 100px 1fr auto',
+                              alignItems: 'center',
+                              gap: 8,
+                              padding: '5px 8px',
+                              borderRadius: 6,
+                              backgroundColor: P.inputBg,
+                              border: `1px solid ${P.border}`,
+                              fontSize: 11.5,
                             }}
                           >
-                            Close
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+                            <strong style={{ color: P.textStrong }}>{pos.symbol}</strong>
+                            <span style={{ color: pos.side === 'LONG' ? P.green : P.red, fontWeight: 700 }}>
+                              {pos.side}
+                            </span>
+                            <span>{pos.lots ? `${pos.lots}L (${pos.qty})` : `Qty ${pos.qty}`}</span>
+                            <span>Entry {pos.entryPrice.toFixed(dec)}</span>
+                            <span>Mark {mark.toFixed(dec)}</span>
+                            <span style={{ color: pnl >= 0 ? P.green : P.red, fontWeight: 700 }}>
+                              {formatPaperCurrency(pnl, posCurr, true)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleClosePaperPosition(pos)}
+                              style={{
+                                padding: '3px 8px',
+                                borderRadius: 5,
+                                border: `1px solid ${P.borderStrong}`,
+                                backgroundColor: P.surfaceAlt,
+                                color: P.text,
+                                fontSize: 11,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Close
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
             </section>
           )}
@@ -5979,10 +6750,10 @@ export const MobileApp: React.FC = () => {
               }}
             >
               <Briefcase size={11} />
-              <span>Paper Trading</span>
+              <span>Paper ({activePaperAccountId === 'nse_inr' ? '₹' : '$'})</span>
               {paperPositions.length > 0 && (
                 <span style={{ color: openUnrealizedPnl >= 0 ? P.green : P.red }}>
-                  ({openUnrealizedPnl >= 0 ? '+' : ''}${openUnrealizedPnl.toFixed(0)})
+                  ({formatPaperCurrency(openUnrealizedPnl, paperWallets[activePaperAccountId].currency, true)})
                 </span>
               )}
             </button>
@@ -6477,6 +7248,281 @@ export const MobileApp: React.FC = () => {
               </div>
             </>
           )}
+
+          {/* Dhan-Style Option Strike Bottom Bar: Position · Orders · Depth · Chain + Sell | - 1 + (qty) | Buy */}
+          {!mobileFullscreen && mobilePrimaryTab === 'chart' && activeSymbol.optionMeta && (() => {
+            const optMeta = activeSymbol.optionMeta;
+            const lotSz = optMeta.lotSize || getIndianLotSize(optMeta.underlying, true);
+            const totalQty = chartOptionLots * lotSz;
+            const liveLtp = displayPrice ?? optMeta.ltp;
+            const buyMargin = calculateIndianBrokerMargin({
+              side: 'LONG',
+              price: liveLtp,
+              lots: chartOptionLots,
+              lotSize: lotSz,
+              isOption: true,
+              strike: optMeta.strike,
+            });
+            const nseOpenCount = paperPositions.filter(
+              (p) =>
+                (p.accountId ??
+                  resolvePaperAccountIdForInstrument({
+                    instrumentId: p.instrumentId,
+                    symbol: p.symbol,
+                    currency: p.currency,
+                  })) === 'nse_inr',
+            ).length;
+            return (
+              <div
+                data-testid="mobile-dhan-option-trade-bar"
+                style={{
+                  backgroundColor: P.surface,
+                  borderTop: `1px solid ${P.borderStrong}`,
+                  zIndex: 39,
+                  flexShrink: 0,
+                }}
+              >
+                {/* Top 4 Quick Actions: Position | Orders | Depth | Chain */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                    borderBottom: `1px solid ${P.border}`,
+                  }}
+                >
+                  <button
+                    type="button"
+                    data-testid="mobile-dhan-bar-position"
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setActivePaperAccountId('nse_inr');
+                      setMobilePrimaryTab('trade');
+                    }}
+                    style={{
+                      padding: '6px 4px',
+                      border: 'none',
+                      borderRight: `1px solid ${P.border}`,
+                      backgroundColor: 'transparent',
+                      color: P.textStrong,
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 4,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <span>Position</span>
+                    {nseOpenCount > 0 && (
+                      <span
+                        style={{
+                          fontSize: 9.5,
+                          fontWeight: 800,
+                          padding: '0 5px',
+                          borderRadius: 999,
+                          backgroundColor: P.accent,
+                          color: '#FFFFFF',
+                        }}
+                      >
+                        {nseOpenCount}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mobile-dhan-bar-orders"
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setActivePaperAccountId('nse_inr');
+                      setMobilePrimaryTab('trade');
+                    }}
+                    style={{
+                      padding: '6px 4px',
+                      border: 'none',
+                      borderRight: `1px solid ${P.border}`,
+                      backgroundColor: 'transparent',
+                      color: P.textStrong,
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Orders
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mobile-dhan-bar-depth"
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setChartDepthSheetOpen(true);
+                    }}
+                    style={{
+                      padding: '6px 4px',
+                      border: 'none',
+                      borderRight: `1px solid ${P.border}`,
+                      backgroundColor: chartDepthSheetOpen ? P.accentSoft : 'transparent',
+                      color: chartDepthSheetOpen ? P.accentText : P.textStrong,
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Depth
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mobile-dhan-bar-chain"
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setMobilePrimaryTab('options');
+                    }}
+                    style={{
+                      padding: '6px 4px',
+                      border: 'none',
+                      backgroundColor: 'transparent',
+                      color: P.accentText,
+                      fontSize: 10.5,
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Chain
+                  </button>
+                </div>
+
+                {/* Bottom Order Row: Sell | - 1 + (qty · ₹margin) | Buy */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '7px 10px 6px',
+                  }}
+                >
+                  <button
+                    type="button"
+                    data-testid="mobile-dhan-sell-btn"
+                    onClick={() => handlePlacePaperTrade('SHORT', chartOptionLots)}
+                    style={{
+                      height: 38,
+                      borderRadius: 9,
+                      border: 'none',
+                      backgroundColor: '#EF4444',
+                      color: '#FFFFFF',
+                      fontSize: 13.5,
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Sell
+                  </button>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}>
+                    <div
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '3px 6px',
+                        borderRadius: 9,
+                        backgroundColor: P.inputBg,
+                        border: `1px solid ${P.borderStrong}`,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        data-testid="mobile-dhan-lot-minus"
+                        aria-label="Decrease lots"
+                        onClick={() => {
+                          triggerMobileHaptic('light', hapticsEnabled);
+                          setChartOptionLots((n) => Math.max(1, n - 1));
+                        }}
+                        style={{
+                          width: 26,
+                          height: 26,
+                          borderRadius: 6,
+                          border: 'none',
+                          backgroundColor: P.surfaceAlt,
+                          color: P.textStrong,
+                          display: 'grid',
+                          placeItems: 'center',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <Minus size={13} />
+                      </button>
+                      <span
+                        data-testid="mobile-dhan-lot-count"
+                        style={{
+                          minWidth: 24,
+                          textAlign: 'center',
+                          fontSize: 13.5,
+                          fontWeight: 900,
+                          color: P.textStrong,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {chartOptionLots}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="mobile-dhan-lot-plus"
+                        aria-label="Increase lots"
+                        onClick={() => {
+                          triggerMobileHaptic('light', hapticsEnabled);
+                          setChartOptionLots((n) => Math.min(100, n + 1));
+                        }}
+                        style={{
+                          width: 26,
+                          height: 26,
+                          borderRadius: 6,
+                          border: 'none',
+                          backgroundColor: P.surfaceAlt,
+                          color: P.textStrong,
+                          display: 'grid',
+                          placeItems: 'center',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <Plus size={13} />
+                      </button>
+                    </div>
+                    <span
+                      style={{
+                        fontSize: 9.5,
+                        fontWeight: 700,
+                        color: P.muted,
+                        fontVariantNumeric: 'tabular-nums',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {totalQty} qty · {formatPaperCurrency(buyMargin, 'INR')}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="mobile-dhan-buy-btn"
+                    onClick={() => handlePlacePaperTrade('LONG', chartOptionLots)}
+                    style={{
+                      height: 38,
+                      borderRadius: 9,
+                      border: 'none',
+                      backgroundColor: '#16A34A',
+                      color: '#FFFFFF',
+                      fontSize: 13.5,
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Buy
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Mobile Chart Quick Action Strip: Timeframe · Indicators (Icon) · Draw · Alerts · VP (Zero manual Sync — Auto-Sync always ON!) */}
           {!mobileFullscreen && mobilePrimaryTab === 'chart' && (
@@ -7572,6 +8618,62 @@ export const MobileApp: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+      {/* ==================== ON-CHART OPTION STRIKE DEPTH & ORDER SHEET ==================== */}
+      {chartDepthSheetOpen && activeSymbol.optionMeta && activeOptionChartRow && (
+        <MobileOptionStrikeSheet
+          palette={P}
+          provider="NSE"
+          underlying={activeSymbol.optionMeta.underlying}
+          row={activeOptionChartRow}
+          initialSide={activeSymbol.optionMeta.side}
+          spotPrice={activeSymbol.optionMeta.strike}
+          lotSize={activeSymbol.optionMeta.lotSize}
+          isLiveMarket={isMarketOpen}
+          hapticsEnabled={hapticsEnabled}
+          isFavorite={favorites.includes(
+            buildMobileOptionInstrumentId({
+              underlying: activeSymbol.optionMeta.underlying,
+              expiry: activeSymbol.optionMeta.expiry,
+              strike: activeSymbol.optionMeta.strike,
+              side: activeSymbol.optionMeta.side,
+            }),
+          )}
+          onClose={() => setChartDepthSheetOpen(false)}
+          onOpenStrikeChart={(leg, lotSize) => {
+            setChartDepthSheetOpen(false);
+            handleOpenOptionStrikeChart({
+              provider: 'NSE',
+              underlying: activeSymbol.optionMeta!.underlying,
+              leg,
+              lotSize,
+              spotPrice: activeSymbol.optionMeta!.strike,
+            });
+          }}
+          onOpenUnderlyingChart={() => {
+            setChartDepthSheetOpen(false);
+            handleOpenOptionUnderlyingChart('NSE', activeSymbol.optionMeta!.underlying);
+          }}
+          onPlacePaperOrder={({ leg, side, lots, lotSize }) => {
+            handlePlaceOptionPaperOrder({
+              provider: 'NSE',
+              underlying: activeSymbol.optionMeta!.underlying,
+              leg,
+              side,
+              lots,
+              lotSize,
+            });
+          }}
+          onCreateStrikeAlert={(strike) => {
+            handleCreateOptionStrikeAlert({
+              provider: 'NSE',
+              underlying: activeSymbol.optionMeta!.underlying,
+              strike,
+              spotPrice: activeSymbol.optionMeta!.strike,
+            });
+          }}
+          onToggleFavorite={handleToggleFavorite}
+        />
       )}
     </div>
   );

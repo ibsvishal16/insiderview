@@ -26,6 +26,15 @@ import {
   X,
 } from 'lucide-react';
 import { isSameInstrumentId, type CloudSyncState } from '../services/cloudSyncClient';
+import {
+  calculateIndianBrokerMargin,
+  formatPaperCurrency,
+  getIndianLotSize,
+  resolvePaperAccountIdForInstrument,
+  type PaperAccountId,
+  type PaperAccountWallet,
+  type SyncedOptionContractMeta,
+} from '../services/trading/DualPaperAccounts';
 import { APP_VERSION } from '../utils/appVersion';
 import type { MobileUpdateCheckResult } from './mobileAppUpdater';
 import type { MobileSymbolEntry, WatchlistQuoteItem } from './mobileMarketFeed';
@@ -58,20 +67,32 @@ export interface MobilePalette {
 
 export interface MobilePaperPosition {
   id: string;
+  accountId?: PaperAccountId;
+  currency?: 'USD' | 'INR';
   instrumentId: string;
   symbol: string;
+  displayName?: string;
   side: 'LONG' | 'SHORT';
   qty: number;
+  lots?: number;
+  lotSize?: number;
+  marginUsed?: number;
   entryPrice: number;
   openedAtMs: number;
   pricePrecision?: number;
+  optionMeta?: SyncedOptionContractMeta;
 }
 
 export interface MobileClosedTrade {
   id: string;
+  accountId?: PaperAccountId;
+  currency?: 'USD' | 'INR';
+  instrumentId?: string;
   symbol: string;
   side: 'LONG' | 'SHORT';
   qty: number;
+  lots?: number;
+  lotSize?: number;
   entryPrice: number;
   exitPrice: number;
   pnl: number;
@@ -1035,6 +1056,9 @@ export const MobileTradeAlertsScreen: React.FC<{
   palette: MobilePalette;
   activeSymbol: MobileSymbolEntry;
   livePrice: number | null;
+  activePaperAccountId: PaperAccountId;
+  onSelectPaperAccount: (accountId: PaperAccountId) => void;
+  paperWallets: Record<PaperAccountId, PaperAccountWallet>;
   paperEquity: number;
   openUnrealizedPnl: number;
   positions: MobilePaperPosition[];
@@ -1044,7 +1068,8 @@ export const MobileTradeAlertsScreen: React.FC<{
   onQtyInputChange: (val: string) => void;
   onPlaceOrder: (side: 'LONG' | 'SHORT') => void;
   onClosePosition: (pos: MobilePaperPosition) => void;
-  onResetPaperAccount: () => void;
+  onResetPaperAccount: (accountId: PaperAccountId) => void;
+  onSetPaperAccountBalance?: (accountId: PaperAccountId, newBalance: number) => void;
   onOpenChartSymbol: (instrumentId: string) => void;
   alertsCount: number;
   renderAlertsBody: () => React.ReactNode;
@@ -1052,8 +1077,9 @@ export const MobileTradeAlertsScreen: React.FC<{
   palette: P,
   activeSymbol,
   livePrice,
-  paperEquity,
-  openUnrealizedPnl,
+  activePaperAccountId,
+  onSelectPaperAccount,
+  paperWallets,
   positions,
   closedTrades,
   quotes,
@@ -1062,15 +1088,113 @@ export const MobileTradeAlertsScreen: React.FC<{
   onPlaceOrder,
   onClosePosition,
   onResetPaperAccount,
+  onSetPaperAccountBalance,
   onOpenChartSymbol,
   alertsCount,
   renderAlertsBody,
 }) => {
   const [subTab, setSubTab] = useState<'trade' | 'alerts'>('trade');
   const [confirmReset, setConfirmReset] = useState(false);
-  const totalEquity = paperEquity + openUnrealizedPnl;
+  const [editingBalance, setEditingBalance] = useState(false);
+  const [balanceDraft, setBalanceDraft] = useState('');
+
   const sem = resolveSemanticColors(P);
+  const activeWallet = paperWallets[activePaperAccountId];
+  const currency: 'INR' | 'USD' = activeWallet.currency;
+  const isNseAccount = activePaperAccountId === 'nse_inr';
+
+  const accountPositions = useMemo(
+    () =>
+      positions.filter(
+        (p) =>
+          (p.accountId ??
+            resolvePaperAccountIdForInstrument({
+              instrumentId: p.instrumentId,
+              symbol: p.symbol,
+              currency: p.currency,
+            })) === activePaperAccountId,
+      ),
+    [positions, activePaperAccountId],
+  );
+
+  const accountClosedTrades = useMemo(
+    () =>
+      closedTrades.filter(
+        (t) =>
+          (t.accountId ??
+            resolvePaperAccountIdForInstrument({
+              instrumentId: t.instrumentId,
+              symbol: t.symbol,
+              currency: t.currency,
+            })) === activePaperAccountId,
+      ),
+    [closedTrades, activePaperAccountId],
+  );
+
+  const nsePosCount = useMemo(
+    () =>
+      positions.filter(
+        (p) =>
+          (p.accountId ??
+            resolvePaperAccountIdForInstrument({
+              instrumentId: p.instrumentId,
+              symbol: p.symbol,
+              currency: p.currency,
+            })) === 'nse_inr',
+      ).length,
+    [positions],
+  );
+  const usdPosCount = positions.length - nsePosCount;
+
+  const accountUnrealizedPnl = useMemo(() => {
+    let sum = 0;
+    for (const pos of accountPositions) {
+      const isCur = isSameInstrumentId(pos.instrumentId, activeSymbol.id);
+      const mark = isCur ? livePrice ?? pos.entryPrice : quotes[pos.instrumentId]?.price ?? pos.entryPrice;
+      const pnl = pos.side === 'LONG' ? (mark - pos.entryPrice) * pos.qty : (pos.entryPrice - mark) * pos.qty;
+      if (Number.isFinite(pnl)) sum += pnl;
+    }
+    return Math.round(sum * 100) / 100;
+  }, [accountPositions, activeSymbol.id, livePrice, quotes]);
+
+  const usedMargin = useMemo(
+    () =>
+      accountPositions.reduce((acc, p) => {
+        if (typeof p.marginUsed === 'number' && Number.isFinite(p.marginUsed) && p.marginUsed > 0) {
+          return acc + p.marginUsed;
+        }
+        return acc + p.entryPrice * p.qty;
+      }, 0),
+    [accountPositions],
+  );
+
+  const totalEquity = activeWallet.balance + accountUnrealizedPnl;
+  const availableMargin = Math.max(0, totalEquity - usedMargin);
+
+  const activeSymbolAccountId = resolvePaperAccountIdForInstrument({
+    instrumentId: activeSymbol.id,
+    symbol: activeSymbol.symbol,
+    provider: activeSymbol.provider,
+    category: activeSymbol.category,
+  });
+  const isActiveSymbolNse = activeSymbolAccountId === 'nse_inr';
+  const isActiveOption = activeSymbol.productType === 'OPTIONS' || activeSymbol.id.startsWith('NSE_OPT:');
+  const activeLotSize = isActiveSymbolNse
+    ? activeSymbol.optionMeta?.lotSize || getIndianLotSize(activeSymbol.optionMeta?.underlying || activeSymbol.symbol, isActiveOption)
+    : 1;
   const parsedQty = Number(qtyInput);
+  const safeLots = Math.max(1, Math.round(Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 1));
+  const estNseBuyMargin =
+    isActiveSymbolNse && livePrice
+      ? calculateIndianBrokerMargin({
+          side: 'LONG',
+          price: livePrice,
+          lots: safeLots,
+          lotSize: activeLotSize,
+          isOption: isActiveOption,
+          strike: activeSymbol.optionMeta?.strike,
+        })
+      : 0;
   const canOrder =
     livePrice !== null && Number.isFinite(livePrice) && livePrice > 0 && Number.isFinite(parsedQty) && parsedQty > 0;
 
@@ -1095,7 +1219,7 @@ export const MobileTradeAlertsScreen: React.FC<{
           borderBottom: `1px solid ${P.border}`,
           display: 'flex',
           flexDirection: 'column',
-          gap: 10,
+          gap: 9,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -1104,13 +1228,14 @@ export const MobileTradeAlertsScreen: React.FC<{
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 17, fontWeight: 800, color: P.textStrong }}>Paper Trade &amp; Alerts</div>
               <div style={{ fontSize: 11, color: P.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                Zero-Risk Practice Desk + Cloud Alerts
+                Separate NSE F&amp;O (₹) &amp; Exness ($) Accounts · Synced
               </div>
             </div>
           </div>
           {subTab === 'trade' && (
             <button
               type="button"
+              data-testid="mobile-paper-reset-btn"
               onClick={() => {
                 if (!confirmReset) {
                   setConfirmReset(true);
@@ -1118,9 +1243,9 @@ export const MobileTradeAlertsScreen: React.FC<{
                   return;
                 }
                 setConfirmReset(false);
-                onResetPaperAccount();
+                onResetPaperAccount(activePaperAccountId);
               }}
-              title="Reset Paper Equity to $100,000"
+              title={isNseAccount ? 'Reset NSE Account to ₹5,00,000' : 'Reset Exness Account to $100,000'}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -1138,17 +1263,18 @@ export const MobileTradeAlertsScreen: React.FC<{
               }}
             >
               <RotateCcw size={11} />
-              {confirmReset ? 'Tap to Confirm' : 'Reset'}
+              {confirmReset ? 'Confirm Reset' : 'Reset'}
             </button>
           )}
         </div>
 
+        {/* Sub-tab switcher: Positions vs Alerts */}
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
           <button
             type="button"
             onClick={() => setSubTab('trade')}
             style={{
-              padding: '8px 10px',
+              padding: '7px 10px',
               borderRadius: 9,
               border: `1px solid ${subTab === 'trade' ? P.accent : P.border}`,
               backgroundColor: subTab === 'trade' ? P.accentSoft : P.surfaceAlt,
@@ -1158,13 +1284,13 @@ export const MobileTradeAlertsScreen: React.FC<{
               cursor: 'pointer',
             }}
           >
-            Positions ({positions.length})
+            Accounts &amp; Positions ({positions.length})
           </button>
           <button
             type="button"
             onClick={() => setSubTab('alerts')}
             style={{
-              padding: '8px 10px',
+              padding: '7px 10px',
               borderRadius: 9,
               border: `1px solid ${subTab === 'alerts' ? P.accent : P.border}`,
               backgroundColor: subTab === 'alerts' ? P.accentSoft : P.surfaceAlt,
@@ -1182,6 +1308,75 @@ export const MobileTradeAlertsScreen: React.FC<{
             Alerts ({alertsCount})
           </button>
         </div>
+
+        {/* Dual Paper Account Switcher: NSE F&O (₹ INR) vs Exness / Global ($ USD) */}
+        {subTab === 'trade' && (
+          <div
+            data-testid="mobile-paper-account-switcher"
+            style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}
+          >
+            <button
+              type="button"
+              data-testid="mobile-paper-acct-nse"
+              onClick={() => {
+                setConfirmReset(false);
+                setEditingBalance(false);
+                onSelectPaperAccount('nse_inr');
+              }}
+              style={{
+                padding: '7px 8px',
+                borderRadius: 9,
+                border: `1px solid ${isNseAccount ? '#F59E0B' : P.borderStrong}`,
+                backgroundColor: isNseAccount ? 'rgba(245, 158, 11, 0.16)' : P.inputBg,
+                color: isNseAccount ? '#F59E0B' : P.text,
+                fontSize: 11.5,
+                fontWeight: 800,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 5,
+              }}
+            >
+              <span>🇮🇳 NSE F&amp;O (₹)</span>
+              {nsePosCount > 0 && (
+                <span style={{ fontSize: 10, padding: '1px 5px', borderRadius: 99, backgroundColor: 'rgba(245,158,11,0.25)' }}>
+                  {nsePosCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              data-testid="mobile-paper-acct-global"
+              onClick={() => {
+                setConfirmReset(false);
+                setEditingBalance(false);
+                onSelectPaperAccount('global_usd');
+              }}
+              style={{
+                padding: '7px 8px',
+                borderRadius: 9,
+                border: `1px solid ${!isNseAccount ? '#38BDF8' : P.borderStrong}`,
+                backgroundColor: !isNseAccount ? 'rgba(56, 189, 248, 0.16)' : P.inputBg,
+                color: !isNseAccount ? '#38BDF8' : P.text,
+                fontSize: 11.5,
+                fontWeight: 800,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 5,
+              }}
+            >
+              <span>🌐 Exness / Global ($)</span>
+              {usdPosCount > 0 && (
+                <span style={{ fontSize: 10, padding: '1px 5px', borderRadius: 99, backgroundColor: 'rgba(56,189,248,0.25)' }}>
+                  {usdPosCount}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
       <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -1189,39 +1384,139 @@ export const MobileTradeAlertsScreen: React.FC<{
           renderAlertsBody()
         ) : (
           <>
-            {/* Equity Summary Card */}
+            {/* Selected Account Equity & Margin Card */}
             <div
+              data-testid="mobile-paper-equity-card"
               style={{
-                padding: 14,
+                padding: 13,
                 borderRadius: 12,
-                background: 'linear-gradient(135deg, rgba(41, 98, 255, 0.16), rgba(16, 185, 129, 0.08))',
+                background: isNseAccount
+                  ? 'linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(16, 185, 129, 0.10))'
+                  : 'linear-gradient(135deg, rgba(41, 98, 255, 0.16), rgba(56, 189, 248, 0.08))',
                 border: `1px solid ${P.borderStrong}`,
-                display: 'grid',
-                gridTemplateColumns: '1fr 1fr',
+                display: 'flex',
+                flexDirection: 'column',
                 gap: 10,
               }}
             >
-              <div>
-                <div style={{ fontSize: 10.5, color: P.muted, fontWeight: 700, textTransform: 'uppercase' }}>
-                  Account Equity
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span style={{ fontSize: 11, fontWeight: 800, color: isNseAccount ? '#F59E0B' : '#38BDF8' }}>
+                  {activeWallet.label}
+                </span>
+                {onSetPaperAccountBalance && !editingBalance && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBalanceDraft(String(Math.round(activeWallet.balance)));
+                      setEditingBalance(true);
+                    }}
+                    style={{
+                      padding: '2px 8px',
+                      borderRadius: 6,
+                      border: `1px solid ${P.borderStrong}`,
+                      backgroundColor: P.surface,
+                      color: P.text,
+                      fontSize: 10,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Edit Funds
+                  </button>
+                )}
+              </div>
+
+              {editingBalance && onSetPaperAccountBalance && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const v = Number(balanceDraft);
+                    if (Number.isFinite(v) && v >= 100) {
+                      onSetPaperAccountBalance(activePaperAccountId, v);
+                    }
+                    setEditingBalance(false);
+                  }}
+                  style={{ display: 'flex', gap: 6 }}
+                >
+                  <input
+                    type="number"
+                    min="100"
+                    step="any"
+                    value={balanceDraft}
+                    onChange={(e) => setBalanceDraft(e.target.value)}
+                    style={{
+                      flex: 1,
+                      padding: '6px 8px',
+                      borderRadius: 7,
+                      border: `1px solid ${P.borderStrong}`,
+                      backgroundColor: P.inputBg,
+                      color: P.textStrong,
+                      fontSize: 12,
+                      fontWeight: 700,
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    style={{
+                      padding: '6px 12px',
+                      borderRadius: 7,
+                      border: 'none',
+                      backgroundColor: P.accent,
+                      color: '#FFFFFF',
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Save
+                  </button>
+                </form>
+              )}
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div>
+                  <div style={{ fontSize: 10, color: P.muted, fontWeight: 700, textTransform: 'uppercase' }}>
+                    Net Equity
+                  </div>
+                  <div style={{ fontSize: 19, fontWeight: 900, color: P.textStrong, fontVariantNumeric: 'tabular-nums' }}>
+                    {formatPaperCurrency(totalEquity, currency)}
+                  </div>
                 </div>
-                <div style={{ fontSize: 20, fontWeight: 800, color: P.textStrong, fontVariantNumeric: 'tabular-nums' }}>
-                  ${totalEquity.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                <div style={{ textAlign: 'right' }}>
+                  <div style={{ fontSize: 10, color: P.muted, fontWeight: 700, textTransform: 'uppercase' }}>
+                    Open MTM P&amp;L
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 18,
+                      fontWeight: 800,
+                      color: accountUnrealizedPnl >= 0 ? P.green : P.red,
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {formatPaperCurrency(accountUnrealizedPnl, currency, true)}
+                  </div>
                 </div>
               </div>
-              <div style={{ textAlign: 'right' }}>
-                <div style={{ fontSize: 10.5, color: P.muted, fontWeight: 700, textTransform: 'uppercase' }}>
-                  Open P&amp;L
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: '1fr 1fr',
+                  gap: 8,
+                  paddingTop: 8,
+                  borderTop: `1px solid ${P.border}`,
+                  fontSize: 11,
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                <div>
+                  <span style={{ color: P.muted }}>Available: </span>
+                  <strong style={{ color: P.textStrong }}>{formatPaperCurrency(availableMargin, currency)}</strong>
                 </div>
-                <div
-                  style={{
-                    fontSize: 18,
-                    fontWeight: 800,
-                    color: openUnrealizedPnl >= 0 ? P.green : P.red,
-                    fontVariantNumeric: 'tabular-nums',
-                  }}
-                >
-                  {openUnrealizedPnl >= 0 ? '+' : ''}${openUnrealizedPnl.toFixed(2)}
+                <div style={{ textAlign: 'right' }}>
+                  <span style={{ color: P.muted }}>Used Margin: </span>
+                  <strong style={{ color: P.textStrong }}>{formatPaperCurrency(usedMargin, currency)}</strong>
                 </div>
               </div>
             </div>
@@ -1239,10 +1534,19 @@ export const MobileTradeAlertsScreen: React.FC<{
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <strong style={{ fontSize: 13.5, color: P.textStrong }}>
-                  Quick Order · {activeSymbol.symbol}
-                </strong>
-                <span style={{ fontSize: 13, fontWeight: 700, color: P.accentText, fontVariantNumeric: 'tabular-nums' }}>
+                <div style={{ minWidth: 0 }}>
+                  <strong style={{ fontSize: 13.5, color: P.textStrong, display: 'block' }}>
+                    Quick Order · {activeSymbol.symbol}
+                  </strong>
+                  <span style={{ fontSize: 10.5, color: P.muted }}>
+                    Routes to{' '}
+                    <b style={{ color: isActiveSymbolNse ? '#F59E0B' : '#38BDF8' }}>
+                      {isActiveSymbolNse ? 'NSE F&O (₹)' : 'Exness / Global ($)'}
+                    </b>
+                    {isActiveSymbolNse && activeLotSize > 1 ? ` · 1 Lot = ${activeLotSize} qty` : ''}
+                  </span>
+                </div>
+                <span style={{ fontSize: 13, fontWeight: 800, color: P.accentText, fontVariantNumeric: 'tabular-nums' }}>
                   {livePrice !== null ? formatCompactPrice(livePrice, activeSymbol.pricePrecision) : '—'}
                 </span>
               </div>
@@ -1250,11 +1554,11 @@ export const MobileTradeAlertsScreen: React.FC<{
               <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                 <input
                   type="number"
-                  step="any"
-                  min="0.001"
+                  step={isActiveSymbolNse ? '1' : 'any'}
+                  min={isActiveSymbolNse ? '1' : '0.001'}
                   value={qtyInput}
                   onChange={(e) => onQtyInputChange(e.target.value)}
-                  aria-label="Order Quantity"
+                  aria-label={isActiveSymbolNse ? 'Lots' : 'Order Quantity'}
                   style={{
                     flex: 1,
                     minWidth: 0,
@@ -1264,10 +1568,10 @@ export const MobileTradeAlertsScreen: React.FC<{
                     padding: '8px 9px',
                     color: P.textStrong,
                     fontSize: 13,
-                    fontWeight: 600,
+                    fontWeight: 700,
                   }}
                 />
-                {['0.05', '0.1', '0.5', '1'].map((preset) => (
+                {(isActiveSymbolNse ? ['1', '2', '5', '10'] : ['0.05', '0.1', '0.5', '1']).map((preset) => (
                   <button
                     key={preset}
                     type="button"
@@ -1284,10 +1588,21 @@ export const MobileTradeAlertsScreen: React.FC<{
                       flexShrink: 0,
                     }}
                   >
-                    {preset}
+                    {isActiveSymbolNse ? `${preset}L` : preset}
                   </button>
                 ))}
               </div>
+
+              {isActiveSymbolNse && livePrice !== null && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: P.muted, fontVariantNumeric: 'tabular-nums' }}>
+                  <span>
+                    Qty: <b style={{ color: P.textStrong }}>{safeLots * activeLotSize}</b> ({safeLots} Lot{safeLots > 1 ? 's' : ''})
+                  </span>
+                  <span>
+                    Est. Buy Margin: <b style={{ color: P.green }}>{formatPaperCurrency(estNseBuyMargin, 'INR')}</b>
+                  </span>
+                </div>
+              )}
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                 <button
@@ -1342,12 +1657,12 @@ export const MobileTradeAlertsScreen: React.FC<{
               )}
             </div>
 
-            {/* Open Positions List */}
+            {/* Open Positions List (Filtered to Active Account!) */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
               <div style={{ fontSize: 11, fontWeight: 700, color: P.muted, textTransform: 'uppercase' }}>
-                Open Positions ({positions.length})
+                {isNseAccount ? 'NSE F&O' : 'Exness / Global'} Open Positions ({accountPositions.length})
               </div>
-              {positions.length === 0 ? (
+              {accountPositions.length === 0 ? (
                 <div
                   style={{
                     padding: 20,
@@ -1359,10 +1674,13 @@ export const MobileTradeAlertsScreen: React.FC<{
                     color: P.muted,
                   }}
                 >
-                  No open paper positions yet. Tap BUY or SELL above to practice risk-free!
+                  No open positions in {isNseAccount ? 'NSE F&O (₹)' : 'Exness / Global ($)'}.
+                  {isNseAccount
+                    ? ' Open Options tab to buy/sell NIFTY or BANKNIFTY strikes in ₹!'
+                    : ' Tap BUY or SELL above to practice risk-free!'}
                 </div>
               ) : (
-                positions.map((pos) => {
+                accountPositions.map((pos) => {
                   const isCurrent = isSameInstrumentId(pos.instrumentId, activeSymbol.id);
                   const mark = isCurrent
                     ? livePrice ?? pos.entryPrice
@@ -1371,6 +1689,7 @@ export const MobileTradeAlertsScreen: React.FC<{
                     pos.side === 'LONG'
                       ? (mark - pos.entryPrice) * pos.qty
                       : (pos.entryPrice - mark) * pos.qty;
+                  const posCcy: 'INR' | 'USD' = pos.currency ?? currency;
                   const prec =
                     pos.pricePrecision ??
                     (isCurrent
@@ -1406,7 +1725,7 @@ export const MobileTradeAlertsScreen: React.FC<{
                             minWidth: 0,
                           }}
                         >
-                          <strong style={{ fontSize: 14, color: P.textStrong }}>{pos.symbol}</strong>
+                          <strong style={{ fontSize: 13.5, color: P.textStrong, textAlign: 'left' }}>{pos.symbol}</strong>
                           <span
                             style={{
                               fontSize: 10,
@@ -1419,7 +1738,10 @@ export const MobileTradeAlertsScreen: React.FC<{
                               whiteSpace: 'nowrap',
                             }}
                           >
-                            {pos.side} · {pos.qty}
+                            {pos.side === 'LONG' ? 'BUY' : 'SELL'} ·{' '}
+                            {pos.lots && pos.lotSize && pos.lotSize > 1
+                              ? `${pos.lots}L (${pos.qty})`
+                              : pos.qty}
                           </span>
                         </button>
                         <strong
@@ -1430,12 +1752,12 @@ export const MobileTradeAlertsScreen: React.FC<{
                             flexShrink: 0,
                           }}
                         >
-                          {pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}
+                          {formatPaperCurrency(pnl, posCcy, true)}
                         </strong>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: P.muted }}>
                         <span style={{ fontVariantNumeric: 'tabular-nums' }}>
-                          Entry <b style={{ color: P.text }}>{formatCompactPrice(pos.entryPrice, prec)}</b> → Mark{' '}
+                          Avg <b style={{ color: P.text }}>{formatCompactPrice(pos.entryPrice, prec)}</b> → LTP{' '}
                           <b style={{ color: P.text }}>{formatCompactPrice(mark, prec)}</b>
                         </span>
                         <button
@@ -1453,7 +1775,7 @@ export const MobileTradeAlertsScreen: React.FC<{
                             flexShrink: 0,
                           }}
                         >
-                          Close
+                          Exit
                         </button>
                       </div>
                     </div>
@@ -1462,34 +1784,38 @@ export const MobileTradeAlertsScreen: React.FC<{
               )}
             </div>
 
-            {/* Recent Closed Trades */}
-            {closedTrades.length > 0 && (
+            {/* Recent Closed Trades (Filtered to Active Account!) */}
+            {accountClosedTrades.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div style={{ fontSize: 11, fontWeight: 700, color: P.muted, textTransform: 'uppercase' }}>
-                  Recent Closed Trades ({closedTrades.length})
+                  Recent Closed Trades ({accountClosedTrades.length})
                 </div>
-                {closedTrades.slice(0, 8).map((t) => (
-                  <div
-                    key={t.id}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      backgroundColor: P.surface,
-                      border: `1px solid ${P.border}`,
-                      fontSize: 11.5,
-                    }}
-                  >
-                    <span>
-                      <b style={{ color: P.textStrong }}>{t.symbol}</b> · {t.side} {t.qty}
-                    </span>
-                    <span style={{ fontWeight: 700, color: t.pnl >= 0 ? P.green : P.red, fontVariantNumeric: 'tabular-nums' }}>
-                      {t.pnl >= 0 ? '+' : ''}${t.pnl.toFixed(2)}
-                    </span>
-                  </div>
-                ))}
+                {accountClosedTrades.slice(0, 12).map((t) => {
+                  const tradeCcy: 'INR' | 'USD' = t.currency ?? currency;
+                  return (
+                    <div
+                      key={t.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        backgroundColor: P.surface,
+                        border: `1px solid ${P.border}`,
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <span>
+                        <b style={{ color: P.textStrong }}>{t.symbol}</b> · {t.side === 'LONG' ? 'BUY' : 'SELL'}{' '}
+                        {t.lots && t.lotSize && t.lotSize > 1 ? `${t.lots}L (${t.qty})` : t.qty}
+                      </span>
+                      <span style={{ fontWeight: 700, color: t.pnl >= 0 ? P.green : P.red, fontVariantNumeric: 'tabular-nums' }}>
+                        {formatPaperCurrency(t.pnl, tradeCcy, true)}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </>

@@ -10,6 +10,14 @@
  */
 
 import type { CanonicalCandle, ProductType, Timeframe } from '../types/market';
+import { generateOptionCandles } from '../services/trading/OptionPricingEngine';
+import {
+  buildMobileOptionInstrumentId,
+  formatIndianOptionContractTitle,
+  getIndianLotSize,
+  parseMobileOptionInstrumentId,
+  type SyncedOptionContractMeta,
+} from '../services/trading/DualPaperAccounts';
 import {
   alignMobileCandleBucketOpenMs,
   getMobileCandleCloseTimeMs,
@@ -30,6 +38,27 @@ export interface MobileSymbolEntry {
   pricePrecision: number;
   pipSize: number;
   providerPair?: string;
+  optionMeta?: SyncedOptionContractMeta;
+}
+
+export function buildMobileOptionSymbolEntry(meta: SyncedOptionContractMeta): MobileSymbolEntry {
+  const id = buildMobileOptionInstrumentId(meta);
+  const title = formatIndianOptionContractTitle(meta);
+  const lotSize = meta.lotSize > 0 ? meta.lotSize : getIndianLotSize(meta.underlying, true);
+  return {
+    id,
+    symbol: title.replace(/ CALL$/, ' CE').replace(/ PUT$/, ' PE'),
+    displayName: `${title} (Lot ${lotSize})`,
+    provider: 'NSE',
+    productType: 'OPTIONS',
+    category: 'INDIAN',
+    pricePrecision: 2,
+    pipSize: 0.05,
+    optionMeta: {
+      ...meta,
+      lotSize,
+    },
+  };
 }
 
 export const MOBILE_DEFAULT_SYMBOLS: readonly MobileSymbolEntry[] = [
@@ -160,6 +189,112 @@ export async function fetchMobileOhlcCandles(
     typeof endTimeMs === 'number' && Number.isFinite(endTimeMs) && endTimeMs > 0
       ? Math.floor(endTimeMs)
       : undefined;
+
+  // 0. Indian Option Strike Chart (`NSE_OPT:UNDERLYING:EXPIRY:STRIKE:CE|PE`):
+  //    Fetch real underlying NSE OHLC bars + live NSE Option Chain LTP/IV and derive continuous option strike candles.
+  const parsedOptId = parseMobileOptionInstrumentId(entry.id);
+  if (entry.productType === 'OPTIONS' || parsedOptId) {
+    const meta = entry.optionMeta;
+    const underlying = meta?.underlying || parsedOptId?.underlying || 'NIFTY';
+    const expiry = meta?.expiry || parsedOptId?.expiry || '';
+    const strike = meta?.strike || parsedOptId?.strike || 0;
+    const side: 'CALL' | 'PUT' = meta?.side || parsedOptId?.side || 'CALL';
+    const cp = side === 'CALL' ? 'CE' : 'PE';
+    const expShort = expiry.replace(/-/g, '').toUpperCase();
+    const canonicalOptSym = `${underlying}${expShort}${Math.round(strike)}${cp}`;
+    const cleanWorkerOpt = cloudWorkerUrl.trim().replace(/\/+$/, '');
+    const underlyingQuerySym =
+      underlying === 'NIFTY' ? 'NIFTY 50' : underlying === 'BANKNIFTY' ? 'BANKNIFTY' : underlying;
+
+    let underlyingBars: Array<{ openTimeMs: number; open: number; high: number; low: number; close: number; volume: number }> = [];
+    let liveLtp = meta?.ltp && meta.ltp > 0 ? meta.ltp : undefined;
+    let liveIv = meta?.iv && meta.iv > 0 ? meta.iv : undefined;
+
+    if (cleanWorkerOpt) {
+      const uQs = new URLSearchParams({
+        provider: 'FYERS',
+        symbol: underlyingQuerySym,
+        timeframe,
+        limit: String(Math.min(limit, 300)),
+        align: 'mobile',
+      });
+      if (safeEndTimeMs) uQs.set('endTimeMs', String(safeEndTimeMs));
+
+      const ocQs = new URLSearchParams({
+        underlying,
+        provider: 'NSE',
+      });
+      if (expiry) ocQs.set('expiry', expiry);
+
+      const [uRes, ocRes] = await Promise.allSettled([
+        fetchWithTimeout(fetchFn, `${cleanWorkerOpt}/api/market/candles?${uQs.toString()}`, 10_000, signal),
+        fetchWithTimeout(fetchFn, `${cleanWorkerOpt}/api/options/chain?${ocQs.toString()}`, 9_000, signal),
+      ]);
+
+      if (uRes.status === 'fulfilled' && uRes.value.ok) {
+        try {
+          const uJson = (await uRes.value.json()) as {
+            ok?: boolean;
+            candles?: Array<{ openTimeMs: number; open: number; high: number; low: number; close: number; volume: number }>;
+          };
+          if (uJson.ok && Array.isArray(uJson.candles) && uJson.candles.length > 0) {
+            underlyingBars = uJson.candles;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (ocRes.status === 'fulfilled' && ocRes.value.ok) {
+        try {
+          const ocJson = (await ocRes.value.json()) as {
+            strikes?: Array<{
+              strike: number;
+              call?: { ltp?: number; iv?: number };
+              put?: { ltp?: number; iv?: number };
+            }>;
+          };
+          const matchedRow = ocJson.strikes?.find((r) => Math.abs(r.strike - strike) < 0.01);
+          const matchedLeg = side === 'CALL' ? matchedRow?.call : matchedRow?.put;
+          if (matchedLeg?.ltp && matchedLeg.ltp > 0) liveLtp = matchedLeg.ltp;
+          if (matchedLeg?.iv && matchedLeg.iv > 0) liveIv = matchedLeg.iv;
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const derived = generateOptionCandles({
+      symbol: canonicalOptSym,
+      timeframe,
+      limit: Math.min(limit, 300),
+      basePrice: liveLtp,
+      iv: liveIv,
+      underlyingCandles: underlyingBars.length > 0 ? underlyingBars : undefined,
+    });
+
+    const mappedOptionCandles: CanonicalCandle[] = derived.map((c) => ({
+      instrumentId: entry.id,
+      symbol: entry.symbol,
+      provider: entry.provider,
+      productType: 'OPTIONS',
+      timeframe,
+      openTimeMs: c.openTimeMs,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+      volume: c.volume,
+      isComplete: c.isComplete,
+      source: underlyingBars.length > 0 ? 'nse_option_derived' : 'option_synthetic',
+      ingestedAt: nowIso,
+    }));
+
+    return {
+      source: 'cloudflare_proxy',
+      candles: mappedOptionCandles,
+    };
+  }
 
   // 1. Try Cloudflare Worker OHLC Edge Proxy first (required for CORS-free Forex/Metals & CoinDCX)
   const cleanWorker = cloudWorkerUrl.trim().replace(/\/+$/, '');
@@ -632,6 +767,71 @@ export function subscribeMobileLiveCandle(
       });
     }
   };
+
+  // 0. Dedicated live LTP poller for Indian Option Strike charts (`NSE_OPT:...`)
+  const parsedOptStream = parseMobileOptionInstrumentId(entry.id);
+  if (entry.productType === 'OPTIONS' || parsedOptStream) {
+    const underlying = entry.optionMeta?.underlying || parsedOptStream?.underlying || 'NIFTY';
+    const expiry = entry.optionMeta?.expiry || parsedOptStream?.expiry || '';
+    const strike = entry.optionMeta?.strike || parsedOptStream?.strike || 0;
+    const side: 'CALL' | 'PUT' = entry.optionMeta?.side || parsedOptStream?.side || 'CALL';
+    let optPollTimer: number | null = null;
+
+    const pollOptionLtp = async () => {
+      if (closed || !cleanWorker || !appIsActive) return;
+      try {
+        const qs = new URLSearchParams({ underlying, provider: 'NSE' });
+        if (expiry) qs.set('expiry', expiry);
+        const res = await fetch(`${cleanWorker}/api/options/chain?${qs.toString()}`, {
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok || closed) return;
+        const data = (await res.json()) as {
+          strikes?: Array<{
+            strike: number;
+            call?: { ltp?: number; bid?: number; ask?: number; volume?: number };
+            put?: { ltp?: number; bid?: number; ask?: number; volume?: number };
+          }>;
+        };
+        const row = data.strikes?.find((r) => Math.abs(r.strike - strike) < 0.01);
+        const leg = side === 'CALL' ? row?.call : row?.put;
+        if (leg && typeof leg.ltp === 'number' && leg.ltp > 0) {
+          applyLivePriceTick(
+            leg.ltp,
+            Number(leg.volume) || 0,
+            Date.now(),
+            typeof leg.bid === 'number' ? leg.bid : null,
+            typeof leg.ask === 'number' ? leg.ask : null,
+            'nse_option_live',
+          );
+          callbacks?.onStateChange?.('CONNECTED', 'REST_FALLBACK');
+        }
+      } catch {
+        // non-fatal
+      }
+    };
+
+    void pollOptionLtp();
+    if (typeof window !== 'undefined') {
+      optPollTimer = window.setInterval(() => {
+        if (!isNseMarketOpenIst()) return;
+        void pollOptionLtp();
+      }, 6_000);
+    }
+
+    const unsubOptState = registerMobileAppStateChange((isActive) => {
+      appIsActive = isActive;
+      if (isActive) void pollOptionLtp();
+    });
+
+    return () => {
+      closed = true;
+      if (optPollTimer !== null && typeof window !== 'undefined') {
+        window.clearInterval(optPollTimer);
+      }
+      unsubOptState();
+    };
+  }
 
   // --- Edge Live Fallback / Primary Forex Stream: SSE (/api/market/stream) + Uncached Quote Poller ---
   let pollTimer: number | null = null;

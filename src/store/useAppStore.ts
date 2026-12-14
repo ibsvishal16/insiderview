@@ -32,6 +32,12 @@ import {
   resolveActiveInstrument,
 } from '../utils/live-price';
 import {
+  DEFAULT_GLOBAL_USD_BALANCE,
+  DEFAULT_NSE_INR_BALANCE,
+  resolvePaperAccountIdForInstrument,
+  type PaperAccountId,
+} from '../services/trading/DualPaperAccounts';
+import {
   type ExchangeSpecification,
   getExchangeSpecification,
   getBrokerSpecification,
@@ -573,14 +579,42 @@ function persistFavoriteIndicators(favs: string[]) {
 }
 
 export const DEFAULT_PAPER_ACCOUNT: PaperAccount = {
-  initialBalance: 100000,
-  balance: 100000,
-  equity: 100000,
+  initialBalance: DEFAULT_GLOBAL_USD_BALANCE,
+  balance: DEFAULT_GLOBAL_USD_BALANCE,
+  equity: DEFAULT_GLOBAL_USD_BALANCE,
   currency: 'USD',
 };
 
+export const DEFAULT_NSE_PAPER_ACCOUNT: PaperAccount = {
+  initialBalance: DEFAULT_NSE_INR_BALANCE,
+  balance: DEFAULT_NSE_INR_BALANCE,
+  equity: DEFAULT_NSE_INR_BALANCE,
+  currency: 'INR',
+};
+
+function resolveDesktopPaperAccountId(item: {
+  accountId?: PaperAccountId;
+  instrumentId?: string;
+  symbol?: string;
+  currency?: string;
+  exchange?: string;
+}): PaperAccountId {
+  if (item.accountId === 'nse_inr' || item.accountId === 'global_usd') {
+    return item.accountId;
+  }
+  return resolvePaperAccountIdForInstrument({
+    instrumentId: item.instrumentId,
+    symbol: item.symbol,
+    currency: item.currency,
+    provider: item.exchange,
+  });
+}
+
 function loadInitialPaperTrading(): {
   account: PaperAccount;
+  activePaperAccountId: PaperAccountId;
+  paperAccountsById: Record<PaperAccountId, PaperAccount>;
+  paperAccountsUpdatedAtMs: number;
   positions: PaperPosition[];
   orders: PaperOrder[];
   history: PaperTradeRecord[];
@@ -591,11 +625,47 @@ function loadInitialPaperTrading(): {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
+          const globalAcct: PaperAccount =
+            parsed.accountsById?.global_usd ??
+            (parsed.account && parsed.account.currency !== 'INR' ? parsed.account : DEFAULT_PAPER_ACCOUNT);
+          const nseAcct: PaperAccount =
+            parsed.accountsById?.nse_inr ??
+            (parsed.account && parsed.account.currency === 'INR' ? parsed.account : DEFAULT_NSE_PAPER_ACCOUNT);
+          const activeId: PaperAccountId =
+            parsed.activePaperAccountId === 'nse_inr' ? 'nse_inr' : 'global_usd';
+          const accountsById: Record<PaperAccountId, PaperAccount> = {
+            global_usd: { ...DEFAULT_PAPER_ACCOUNT, ...globalAcct, currency: 'USD' },
+            nse_inr: { ...DEFAULT_NSE_PAPER_ACCOUNT, ...nseAcct, currency: 'INR' },
+          };
+          const positions: PaperPosition[] = Array.isArray(parsed.positions)
+            ? parsed.positions.map((p: PaperPosition) => ({
+                ...p,
+                accountId: resolveDesktopPaperAccountId(p),
+              }))
+            : [];
+          const orders: PaperOrder[] = Array.isArray(parsed.orders)
+            ? parsed.orders.map((o: PaperOrder) => ({
+                ...o,
+                accountId: resolveDesktopPaperAccountId(o),
+              }))
+            : [];
+          const history: PaperTradeRecord[] = Array.isArray(parsed.history)
+            ? parsed.history.map((h: PaperTradeRecord) => ({
+                ...h,
+                accountId: resolveDesktopPaperAccountId(h),
+              }))
+            : [];
           return {
-            account: parsed.account ?? DEFAULT_PAPER_ACCOUNT,
-            positions: Array.isArray(parsed.positions) ? parsed.positions : [],
-            orders: Array.isArray(parsed.orders) ? parsed.orders : [],
-            history: Array.isArray(parsed.history) ? parsed.history : [],
+            account: accountsById[activeId],
+            activePaperAccountId: activeId,
+            paperAccountsById: accountsById,
+            paperAccountsUpdatedAtMs:
+              typeof parsed.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs)
+                ? parsed.updatedAtMs
+                : 0,
+            positions,
+            orders,
+            history,
           };
         }
       }
@@ -603,6 +673,12 @@ function loadInitialPaperTrading(): {
   } catch {}
   return {
     account: DEFAULT_PAPER_ACCOUNT,
+    activePaperAccountId: 'global_usd',
+    paperAccountsById: {
+      global_usd: { ...DEFAULT_PAPER_ACCOUNT },
+      nse_inr: { ...DEFAULT_NSE_PAPER_ACCOUNT },
+    },
+    paperAccountsUpdatedAtMs: 0,
     positions: [],
     orders: [],
     history: [],
@@ -615,6 +691,9 @@ function persistPaperTrading(
   positions: PaperPosition[],
   orders: PaperOrder[],
   history: PaperTradeRecord[],
+  activePaperAccountId?: PaperAccountId,
+  accountsById?: Record<PaperAccountId, PaperAccount>,
+  updatedAtMs?: number,
 ) {
   if (paperTradingPersistTimer) {
     clearTimeout(paperTradingPersistTimer);
@@ -622,9 +701,23 @@ function persistPaperTrading(
   }
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
+      const resolvedActive: PaperAccountId =
+        activePaperAccountId ?? (account.currency === 'INR' ? 'nse_inr' : 'global_usd');
+      const resolvedMap: Record<PaperAccountId, PaperAccount> = accountsById ?? {
+        global_usd: resolvedActive === 'global_usd' ? account : DEFAULT_PAPER_ACCOUNT,
+        nse_inr: resolvedActive === 'nse_inr' ? account : DEFAULT_NSE_PAPER_ACCOUNT,
+      };
       window.localStorage.setItem(
         'insiderview_paper_trading',
-        JSON.stringify({ account, positions, orders, history }),
+        JSON.stringify({
+          account,
+          activePaperAccountId: resolvedActive,
+          accountsById: resolvedMap,
+          updatedAtMs: updatedAtMs ?? Date.now(),
+          positions,
+          orders,
+          history,
+        }),
       );
     }
   } catch {}
@@ -635,11 +728,14 @@ function schedulePersistPaperTrading(
   positions: PaperPosition[],
   orders: PaperOrder[],
   history: PaperTradeRecord[],
+  activePaperAccountId?: PaperAccountId,
+  accountsById?: Record<PaperAccountId, PaperAccount>,
+  updatedAtMs?: number,
 ) {
   if (paperTradingPersistTimer) clearTimeout(paperTradingPersistTimer);
   paperTradingPersistTimer = setTimeout(() => {
     paperTradingPersistTimer = null;
-    persistPaperTrading(account, positions, orders, history);
+    persistPaperTrading(account, positions, orders, history, activePaperAccountId, accountsById, updatedAtMs);
   }, 1200);
 }
 
@@ -2433,7 +2529,10 @@ interface AppState {
   setReplayTicksPerBar: (ticksPerBar: number) => void;
   exitReplay: () => void;
 
-  // Paper Trading State & Actions
+  // Paper Trading State & Actions (Dual Isolated Accounts: NSE F&O INR vs Exness/Global USD)
+  activePaperAccountId: PaperAccountId;
+  paperAccountsById: Record<PaperAccountId, PaperAccount>;
+  paperAccountsUpdatedAtMs: number;
   paperAccount: PaperAccount;
   paperPositions: PaperPosition[];
   paperOrders: PaperOrder[];
@@ -2583,8 +2682,9 @@ interface AppState {
     stopLoss?: number | null,
     takeProfit?: number | null,
   ) => void;
-  resetPaperAccount: (initialBalance?: number) => void;
-  setPaperAccountBalance: (newBalance: number) => void;
+  switchPaperAccount: (accountId: PaperAccountId) => void;
+  resetPaperAccount: (initialBalance?: number, accountId?: PaperAccountId) => void;
+  setPaperAccountBalance: (newBalance: number, accountId?: PaperAccountId) => void;
   setPaperDefaultQty: (qty: number) => void;
   togglePaperBuySellWidget: () => void;
   setPaperBuySellWidgetOpen: (open: boolean) => void;
@@ -3418,6 +3518,9 @@ export const useAppStore = create<AppState>((set) => {
   isHotkeyModalOpen: false,
 
   // Paper Trading Initial State
+  activePaperAccountId: (() => loadInitialPaperTrading().activePaperAccountId)(),
+  paperAccountsById: (() => loadInitialPaperTrading().paperAccountsById)(),
+  paperAccountsUpdatedAtMs: (() => loadInitialPaperTrading().paperAccountsUpdatedAtMs)(),
   paperAccount: (() => loadInitialPaperTrading().account)(),
   paperPositions: (() => loadInitialPaperTrading().positions)(),
   paperOrders: (() => loadInitialPaperTrading().orders)(),
@@ -5634,6 +5737,12 @@ export const useAppStore = create<AppState>((set) => {
           prev.tickerSnapshots,
         );
 
+        const orderAccountId: PaperAccountId = resolveDesktopPaperAccountId({
+          instrumentId,
+          symbol,
+          currency: resolvedCurrency,
+          exchange: resolvedExchange,
+        });
         const newPos: PaperPosition = {
           id: `pos-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           instrumentId,
@@ -5654,6 +5763,7 @@ export const useAppStore = create<AppState>((set) => {
           feesPaid: entryFee,
           optionDetails: normalizedOptionDetails,
           theta: normalizedOptionDetails?.theta,
+          accountId: orderAccountId,
         };
 
         const filledOrder: PaperOrder = {
@@ -5676,27 +5786,50 @@ export const useAppStore = create<AppState>((set) => {
           exchange: resolvedExchange,
           feesPaid: entryFee,
           optionDetails: normalizedOptionDetails,
+          accountId: orderAccountId,
         };
 
         const nextPositions = [newPos, ...prev.paperPositions];
         const nextOrders = [filledOrder, ...prev.paperOrders];
-        const acctCurr = prev.paperAccount.currency || 'USD';
+        const baseTargetAcct =
+          orderAccountId === prev.activePaperAccountId
+            ? prev.paperAccount
+            : (prev.paperAccountsById[orderAccountId] ?? prev.paperAccount);
+        const acctCurr = baseTargetAcct.currency || (orderAccountId === 'nse_inr' ? 'INR' : 'USD');
         const feeInAcctCurr = convertAmountToAccountCurrency(entryFee, resolvedCurrency, acctCurr, prev.tickerSnapshots);
+        const scopedPositions = nextPositions.filter((p) => resolveDesktopPaperAccountId(p) === orderAccountId);
         const totalUnrealizedAcct = sumPositionsUnrealizedInAccountCurrency(
-          nextPositions,
+          scopedPositions,
           acctCurr,
           prev.tickerSnapshots,
         );
-        const nextAccount = {
-          ...prev.paperAccount,
-          equity: prev.paperAccount.balance + totalUnrealizedAcct,
-          totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + feeInAcctCurr,
+        const updatedTargetAcct: PaperAccount = {
+          ...baseTargetAcct,
+          equity: baseTargetAcct.balance + totalUnrealizedAcct,
+          totalFeesPaid: (baseTargetAcct.totalFeesPaid ?? 0) + feeInAcctCurr,
         };
-        persistPaperTrading(nextAccount, nextPositions, nextOrders, prev.paperTradeHistory);
+        const nextAccountsById: Record<PaperAccountId, PaperAccount> = {
+          ...prev.paperAccountsById,
+          [orderAccountId]: updatedTargetAcct,
+        };
+        const nextActiveId = orderAccountId;
+        const nextAccount = nextAccountsById[nextActiveId];
+        persistPaperTrading(
+          nextAccount,
+          nextPositions,
+          nextOrders,
+          prev.paperTradeHistory,
+          nextActiveId,
+          nextAccountsById,
+          now,
+        );
 
         return {
           paperPositions: nextPositions,
           paperOrders: nextOrders,
+          activePaperAccountId: nextActiveId,
+          paperAccountsById: nextAccountsById,
+          paperAccountsUpdatedAtMs: now,
           paperAccount: nextAccount,
         };
       }
@@ -5713,6 +5846,13 @@ export const useAppStore = create<AppState>((set) => {
             true,
           )
         : undefined;
+
+      const restingAccountId: PaperAccountId = resolveDesktopPaperAccountId({
+        instrumentId,
+        symbol,
+        currency: resolvedCurrency,
+        exchange: resolvedExchange,
+      });
 
       const newOrder: PaperOrder = {
         id: `ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -5731,13 +5871,23 @@ export const useAppStore = create<AppState>((set) => {
         currency: resolvedCurrency,
         exchange: resolvedExchange,
         optionDetails: restingOptionDetails,
+        accountId: restingAccountId,
       };
 
       const nextOrders = [newOrder, ...prev.paperOrders];
-      persistPaperTrading(prev.paperAccount, prev.paperPositions, nextOrders, prev.paperTradeHistory);
+      persistPaperTrading(
+        prev.paperAccount,
+        prev.paperPositions,
+        nextOrders,
+        prev.paperTradeHistory,
+        prev.activePaperAccountId,
+        prev.paperAccountsById,
+        now,
+      );
 
       return {
         paperOrders: nextOrders,
+        paperAccountsUpdatedAtMs: now,
       };
     }),
 
@@ -5822,6 +5972,14 @@ export const useAppStore = create<AppState>((set) => {
       const realizedPnlPercent = closeMetrics.pnlPercent;
       const posCurrency = pos.currency ?? effectiveSpec.currency;
 
+      const posAccountId: PaperAccountId = resolveDesktopPaperAccountId({
+        accountId: pos.accountId,
+        instrumentId: pos.instrumentId,
+        symbol: pos.symbol,
+        currency: posCurrency,
+        exchange: pos.exchange,
+      });
+
       const tradeRecord: PaperTradeRecord = {
         id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         instrumentId: pos.instrumentId,
@@ -5841,11 +5999,16 @@ export const useAppStore = create<AppState>((set) => {
         exchange: pos.exchange ?? effectiveSpec.exchangeType,
         feesPaid: totalFees,
         optionDetails: pos.optionDetails,
+        accountId: posAccountId,
       };
 
       const nextPositions = prev.paperPositions.filter((p) => p.id !== positionId);
       const nextHistory = [tradeRecord, ...prev.paperTradeHistory];
-      const acctCurr = prev.paperAccount.currency || 'USD';
+      const basePosAccount =
+        posAccountId === prev.activePaperAccountId
+          ? prev.paperAccount
+          : (prev.paperAccountsById[posAccountId] ?? prev.paperAccount);
+      const acctCurr = basePosAccount.currency || (posAccountId === 'nse_inr' ? 'INR' : 'USD');
       const realizedInAcctCurr = convertAmountToAccountCurrency(
         realizedPnl,
         posCurrency,
@@ -5858,20 +6021,34 @@ export const useAppStore = create<AppState>((set) => {
         acctCurr,
         prev.tickerSnapshots,
       );
-      const nextBalance = prev.paperAccount.balance + realizedInAcctCurr;
+      const nextBalance = basePosAccount.balance + realizedInAcctCurr;
+      const scopedPositions = nextPositions.filter((p) => resolveDesktopPaperAccountId(p) === posAccountId);
       const totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
-        nextPositions,
+        scopedPositions,
         acctCurr,
         prev.tickerSnapshots,
       );
-      const nextAccount: PaperAccount = {
-        ...prev.paperAccount,
+      const updatedPosAccount: PaperAccount = {
+        ...basePosAccount,
         balance: nextBalance,
         equity: nextBalance + totalUnrealized,
-        totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + exitFeeInAcctCurr,
+        totalFeesPaid: (basePosAccount.totalFeesPaid ?? 0) + exitFeeInAcctCurr,
       };
+      const nextAccountsById: Record<PaperAccountId, PaperAccount> = {
+        ...prev.paperAccountsById,
+        [posAccountId]: updatedPosAccount,
+      };
+      const nextAccount: PaperAccount = nextAccountsById[prev.activePaperAccountId] ?? updatedPosAccount;
 
-      persistPaperTrading(nextAccount, nextPositions, prev.paperOrders, nextHistory);
+      persistPaperTrading(
+        nextAccount,
+        nextPositions,
+        prev.paperOrders,
+        nextHistory,
+        prev.activePaperAccountId,
+        nextAccountsById,
+        now,
+      );
       smartDomAtmRuntimeMap.delete(positionId);
 
       // Update Prop-Firm Risk Manager daily realized PnL, trade count, and loss streak
@@ -5955,10 +6132,17 @@ export const useAppStore = create<AppState>((set) => {
         // Ignore
       }
 
+      const finalAccountsById: Record<PaperAccountId, PaperAccount> = {
+        ...nextAccountsById,
+        [prev.activePaperAccountId]: finalAccount,
+      };
+
       return {
         paperPositions: finalPositions,
         paperOrders: finalOrders,
         paperTradeHistory: finalHistory,
+        paperAccountsById: finalAccountsById,
+        paperAccountsUpdatedAtMs: now,
         paperAccount: finalAccount,
         riskManagerState: nextRiskState,
       };
@@ -6013,36 +6197,113 @@ export const useAppStore = create<AppState>((set) => {
       return { paperPositions: nextPositions };
     }),
 
-  resetPaperAccount: (initialBalance = 100000) =>
-    set(() => {
-      smartDomAtmRuntimeMap.clear();
-      const nextAccount: PaperAccount = {
-        initialBalance,
-        balance: initialBalance,
-        equity: initialBalance,
-        currency: 'USD',
+  switchPaperAccount: (accountId: PaperAccountId) =>
+    set((prev) => {
+      const targetId: PaperAccountId = accountId === 'nse_inr' ? 'nse_inr' : 'global_usd';
+      const baseAcct = prev.paperAccountsById[targetId] ?? (targetId === 'nse_inr' ? DEFAULT_NSE_PAPER_ACCOUNT : DEFAULT_PAPER_ACCOUNT);
+      const scopedPositions = prev.paperPositions.filter((p) => resolveDesktopPaperAccountId(p) === targetId);
+      const totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
+        scopedPositions,
+        baseAcct.currency,
+        prev.tickerSnapshots,
+      );
+      const nextAcct: PaperAccount = {
+        ...baseAcct,
+        equity: baseAcct.balance + totalUnrealized,
       };
-      persistPaperTrading(nextAccount, [], [], []);
+      const nextMap: Record<PaperAccountId, PaperAccount> = {
+        ...prev.paperAccountsById,
+        [targetId]: nextAcct,
+      };
+      persistPaperTrading(
+        nextAcct,
+        prev.paperPositions,
+        prev.paperOrders,
+        prev.paperTradeHistory,
+        targetId,
+        nextMap,
+        prev.paperAccountsUpdatedAtMs,
+      );
       return {
-        paperAccount: nextAccount,
-        paperPositions: [],
-        paperOrders: [],
-        paperTradeHistory: [],
+        activePaperAccountId: targetId,
+        paperAccountsById: nextMap,
+        paperAccount: nextAcct,
       };
     }),
 
-  setPaperAccountBalance: (newBalance: number) =>
+  resetPaperAccount: (initialBalance, accountId) =>
     set((prev) => {
-      const clamped = Math.max(1, Math.min(100_000_000, Number.isFinite(newBalance) ? newBalance : 100000));
-      const diff = clamped - prev.paperAccount.balance;
-      const nextAccount: PaperAccount = {
-        ...prev.paperAccount,
+      const targetId: PaperAccountId = accountId ?? prev.activePaperAccountId;
+      const isNse = targetId === 'nse_inr';
+      const defaultBal =
+        typeof initialBalance === 'number' && Number.isFinite(initialBalance)
+          ? initialBalance
+          : isNse
+            ? DEFAULT_NSE_INR_BALANCE
+            : DEFAULT_GLOBAL_USD_BALANCE;
+      const now = Date.now();
+      smartDomAtmRuntimeMap.clear();
+      const resetAcct: PaperAccount = {
+        initialBalance: defaultBal,
+        balance: defaultBal,
+        equity: defaultBal,
+        currency: isNse ? 'INR' : 'USD',
+      };
+      const nextPositions = prev.paperPositions.filter((p) => resolveDesktopPaperAccountId(p) !== targetId);
+      const nextOrders = prev.paperOrders.filter((o) => resolveDesktopPaperAccountId(o) !== targetId);
+      const nextHistory = prev.paperTradeHistory.filter((h) => resolveDesktopPaperAccountId(h) !== targetId);
+      const nextMap: Record<PaperAccountId, PaperAccount> = {
+        ...prev.paperAccountsById,
+        [targetId]: resetAcct,
+      };
+      const activeAcct = nextMap[prev.activePaperAccountId];
+      persistPaperTrading(activeAcct, nextPositions, nextOrders, nextHistory, prev.activePaperAccountId, nextMap, now);
+      return {
+        paperAccount: activeAcct,
+        paperAccountsById: nextMap,
+        paperAccountsUpdatedAtMs: now,
+        paperPositions: nextPositions,
+        paperOrders: nextOrders,
+        paperTradeHistory: nextHistory,
+      };
+    }),
+
+  setPaperAccountBalance: (newBalance: number, accountId) =>
+    set((prev) => {
+      const targetId: PaperAccountId = accountId ?? prev.activePaperAccountId;
+      const baseAcct =
+        targetId === prev.activePaperAccountId
+          ? prev.paperAccount
+          : (prev.paperAccountsById[targetId] ?? prev.paperAccount);
+      const fallbackVal = targetId === 'nse_inr' ? DEFAULT_NSE_INR_BALANCE : DEFAULT_GLOBAL_USD_BALANCE;
+      const clamped = Math.max(1, Math.min(100_000_000, Number.isFinite(newBalance) ? newBalance : fallbackVal));
+      const diff = clamped - baseAcct.balance;
+      const now = Date.now();
+      const updatedAcct: PaperAccount = {
+        ...baseAcct,
         balance: clamped,
-        equity: prev.paperAccount.equity + diff,
+        equity: baseAcct.equity + diff,
         initialBalance: clamped,
       };
-      persistPaperTrading(nextAccount, prev.paperPositions, prev.paperOrders, prev.paperTradeHistory);
-      return { paperAccount: nextAccount };
+      const nextMap: Record<PaperAccountId, PaperAccount> = {
+        ...prev.paperAccountsById,
+        [targetId]: updatedAcct,
+      };
+      const activeAcct = nextMap[prev.activePaperAccountId];
+      persistPaperTrading(
+        activeAcct,
+        prev.paperPositions,
+        prev.paperOrders,
+        prev.paperTradeHistory,
+        prev.activePaperAccountId,
+        nextMap,
+        now,
+      );
+      return {
+        paperAccount: activeAcct,
+        paperAccountsById: nextMap,
+        paperAccountsUpdatedAtMs: now,
+      };
     }),
 
   evaluatePaperOrdersAndPositions: (priceOrCandle, timeMs, targetKey) =>
@@ -6853,17 +7114,39 @@ export const useAppStore = create<AppState>((set) => {
         totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + addedFeesInAcctCurr,
       };
 
+      const nextAccountsById: Record<PaperAccountId, PaperAccount> = {
+        ...prev.paperAccountsById,
+        [prev.activePaperAccountId]: nextAccount,
+      };
       if (newHistory.length > 0 || ordersChanged) {
-        persistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+        persistPaperTrading(
+          nextAccount,
+          remainingPositions,
+          updatedOrders,
+          nextHistory,
+          prev.activePaperAccountId,
+          nextAccountsById,
+          Date.now(),
+        );
       } else {
-        schedulePersistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+        schedulePersistPaperTrading(
+          nextAccount,
+          remainingPositions,
+          updatedOrders,
+          nextHistory,
+          prev.activePaperAccountId,
+          nextAccountsById,
+          prev.paperAccountsUpdatedAtMs,
+        );
       }
 
       return {
         paperPositions: remainingPositions,
         paperOrders: updatedOrders,
         paperTradeHistory: nextHistory,
+        paperAccountsById: nextAccountsById,
         paperAccount: nextAccount,
+        ...(newHistory.length > 0 || ordersChanged ? { paperAccountsUpdatedAtMs: Date.now() } : {}),
         ...(riskStateChanged ? { riskManagerState: nextRiskState } : {}),
         ...(liveOrdersChanged ? { liveOrders: nextLiveOrders } : {}),
       };
@@ -7142,17 +7425,39 @@ export const useAppStore = create<AppState>((set) => {
         totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + addedFeesInAcctCurr,
       };
 
+      const nextAccountsById: Record<PaperAccountId, PaperAccount> = {
+        ...prev.paperAccountsById,
+        [prev.activePaperAccountId]: nextAccount,
+      };
       if (newHistory.length > 0 || ordersChanged) {
-        persistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+        persistPaperTrading(
+          nextAccount,
+          remainingPositions,
+          updatedOrders,
+          nextHistory,
+          prev.activePaperAccountId,
+          nextAccountsById,
+          Date.now(),
+        );
       } else {
-        schedulePersistPaperTrading(nextAccount, remainingPositions, updatedOrders, nextHistory);
+        schedulePersistPaperTrading(
+          nextAccount,
+          remainingPositions,
+          updatedOrders,
+          nextHistory,
+          prev.activePaperAccountId,
+          nextAccountsById,
+          prev.paperAccountsUpdatedAtMs,
+        );
       }
 
       return {
         paperPositions: remainingPositions,
         paperOrders: updatedOrders,
         paperTradeHistory: nextHistory,
+        paperAccountsById: nextAccountsById,
         paperAccount: nextAccount,
+        ...(newHistory.length > 0 || ordersChanged ? { paperAccountsUpdatedAtMs: Date.now() } : {}),
       };
     }),
 

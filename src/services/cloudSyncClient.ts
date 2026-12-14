@@ -17,6 +17,7 @@ import type {
   Timeframe,
   UserWatchlistCollection,
 } from '../types/market';
+import type { CloudSyncedPaperAccountsSnapshot } from './trading/DualPaperAccounts';
 
 export type SyncEntityType = 'drawing' | 'indicator' | 'alert' | 'watchlist' | 'preference';
 
@@ -49,6 +50,7 @@ export interface CloudSyncLocalSnapshot {
   alerts: PriceAlertItem[];
   watchlists: UserWatchlistCollection[];
   preferences: CloudWorkspacePreferences;
+  paperAccounts?: CloudSyncedPaperAccountsSnapshot;
 }
 
 export interface CloudSyncState {
@@ -300,6 +302,18 @@ export function buildSyncEntitiesFromSnapshot(
     });
   }
 
+  const paperUpdatedAt = Number(snapshot.paperAccounts?.updatedAtMs ?? 0);
+  if (snapshot.paperAccounts && Number.isFinite(paperUpdatedAt) && paperUpdatedAt > 1) {
+    entities.push({
+      entityType: 'preference',
+      entityKey: 'paper_accounts_v1',
+      payload: snapshot.paperAccounts as unknown as Record<string, unknown>,
+      deleted: false,
+      updatedAtMs: paperUpdatedAt,
+      deviceId,
+    });
+  }
+
   // Include tombstones for recently deleted items
   for (const [compoundKey, deletedAtMs] of Object.entries(tombstones)) {
     const sep = compoundKey.indexOf('::');
@@ -350,6 +364,7 @@ export function mergeRemoteEntitiesIntoSnapshot(
   }
 
   let preferences = { ...local.preferences };
+  let paperAccounts = local.paperAccounts ? { ...local.paperAccounts } : undefined;
 
   for (const rec of remoteEntities) {
     const compoundKey = `${rec.entityType}::${rec.entityKey}`;
@@ -413,6 +428,17 @@ export function mergeRemoteEntitiesIntoSnapshot(
           updatedAtMs: rec.updatedAtMs,
         };
       }
+    } else if (rec.entityType === 'preference' && rec.entityKey === 'paper_accounts_v1') {
+      const localPaperTs = Number(paperAccounts?.updatedAtMs ?? 0);
+      if (rec.updatedAtMs >= localPaperTs) {
+        const remotePaper = rec.payload as unknown as CloudSyncedPaperAccountsSnapshot;
+        if (remotePaper && remotePaper.accounts && remotePaper.accounts.nse_inr && remotePaper.accounts.global_usd) {
+          paperAccounts = {
+            ...remotePaper,
+            updatedAtMs: rec.updatedAtMs,
+          };
+        }
+      }
     }
   }
 
@@ -422,6 +448,7 @@ export function mergeRemoteEntitiesIntoSnapshot(
     alerts: Array.from(alertMap.values()).map((v) => v.item),
     watchlists: Array.from(watchlistMap.values()).map((v) => v.item),
     preferences,
+    ...(paperAccounts ? { paperAccounts } : {}),
   };
 }
 

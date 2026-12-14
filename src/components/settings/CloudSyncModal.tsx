@@ -17,6 +17,13 @@ import {
   type CloudSyncLocalSnapshot,
   type CloudSyncState,
 } from '../../services/cloudSyncClient';
+import {
+  DEFAULT_GLOBAL_USD_BALANCE,
+  DEFAULT_NSE_INR_BALANCE,
+  resolvePaperAccountIdForInstrument,
+  type CloudSyncedPaperAccountsSnapshot,
+  type PaperAccountId,
+} from '../../services/trading/DualPaperAccounts';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
 import { buildQrSvgPath } from '../../utils/qrCodeSvg';
@@ -39,6 +46,99 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
     lastPreferenceChangeMs = Date.now();
   }
   lastPreferenceSignature = sig;
+
+  const paperAccounts: CloudSyncedPaperAccountsSnapshot | undefined =
+    st.paperAccountsUpdatedAtMs > 0
+      ? {
+          activeAccountId: st.activePaperAccountId,
+          accounts: {
+            global_usd: {
+              id: 'global_usd',
+              label: 'Exness / Global (USD)',
+              currency: 'USD',
+              initialBalance: st.paperAccountsById.global_usd.initialBalance,
+              balance: st.paperAccountsById.global_usd.balance,
+              updatedAtMs: st.paperAccountsUpdatedAtMs,
+            },
+            nse_inr: {
+              id: 'nse_inr',
+              label: 'NSE / Indian F&O (INR)',
+              currency: 'INR',
+              initialBalance: st.paperAccountsById.nse_inr.initialBalance,
+              balance: st.paperAccountsById.nse_inr.balance,
+              updatedAtMs: st.paperAccountsUpdatedAtMs,
+            },
+          },
+          positions: st.paperPositions.map((p) => {
+            const accId: PaperAccountId =
+              p.accountId ??
+              resolvePaperAccountIdForInstrument({
+                instrumentId: p.instrumentId,
+                symbol: p.symbol,
+                currency: p.currency,
+                provider: p.exchange,
+              });
+            return {
+              id: p.id,
+              accountId: accId,
+              currency: accId === 'nse_inr' || p.currency === 'INR' ? 'INR' : 'USD',
+              instrumentId: p.instrumentId,
+              symbol: p.symbol,
+              side: p.side === 'SELL' ? 'SHORT' : 'LONG',
+              qty: p.qty * (p.multiplier ?? 1),
+              lots: p.multiplier && p.multiplier > 1 ? p.qty : undefined,
+              lotSize: p.multiplier && p.multiplier > 1 ? p.multiplier : undefined,
+              entryPrice: p.entryPrice,
+              openedAtMs: p.entryTimeMs,
+              pricePrecision: 2,
+              optionMeta: p.optionDetails
+                ? {
+                    underlying: p.optionDetails.underlyingSymbol || p.symbol.split(' ')[0] || 'NIFTY',
+                    expiry: p.optionDetails.expiryMs
+                      ? new Date(p.optionDetails.expiryMs).toISOString().slice(0, 10)
+                      : 'NEAR',
+                    strike: p.optionDetails.strike,
+                    side: p.optionDetails.optionType,
+                    lotSize: p.multiplier ?? 1,
+                    ltp: p.currentPrice,
+                    iv: p.optionDetails.iv ?? 16,
+                    delta: p.optionDetails.delta,
+                    theta: p.optionDetails.theta,
+                    gamma: p.optionDetails.gamma,
+                    vega: p.optionDetails.vega,
+                  }
+                : undefined,
+            };
+          }),
+          closedTrades: st.paperTradeHistory.slice(0, 60).map((t) => {
+            const accId: PaperAccountId =
+              t.accountId ??
+              resolvePaperAccountIdForInstrument({
+                instrumentId: t.instrumentId,
+                symbol: t.symbol,
+                currency: t.currency,
+                provider: t.exchange,
+              });
+            return {
+              id: t.id,
+              accountId: accId,
+              currency: accId === 'nse_inr' || t.currency === 'INR' ? 'INR' : 'USD',
+              instrumentId: t.instrumentId,
+              symbol: t.symbol,
+              side: t.side === 'SELL' ? 'SHORT' : 'LONG',
+              qty: t.qty * (t.multiplier ?? 1),
+              lots: t.multiplier && t.multiplier > 1 ? t.qty : undefined,
+              lotSize: t.multiplier && t.multiplier > 1 ? t.multiplier : undefined,
+              entryPrice: t.entryPrice,
+              exitPrice: t.exitPrice,
+              pnl: t.realizedPnl,
+              closedAtMs: t.exitTimeMs,
+            };
+          }),
+          updatedAtMs: st.paperAccountsUpdatedAtMs,
+        }
+      : undefined;
+
   return {
     drawings: st.drawings,
     indicators: st.indicators,
@@ -51,6 +151,7 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
       activeChartType: st.activeChartType,
       updatedAtMs: lastPreferenceChangeMs,
     },
+    ...(paperAccounts ? { paperAccounts } : {}),
   };
 }
 
@@ -69,16 +170,132 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
     const alertsChanged = JSON.stringify(prev.alerts) !== JSON.stringify(nextAlerts);
     const watchlistsChanged = JSON.stringify(prev.watchlists) !== JSON.stringify(nextWatchlists);
 
-    if (!drawingsChanged && !indicatorsChanged && !alertsChanged && !watchlistsChanged) {
+    const remotePaper = merged.paperAccounts;
+    const shouldApplyPaper = Boolean(
+      remotePaper &&
+        typeof remotePaper.updatedAtMs === 'number' &&
+        remotePaper.updatedAtMs > 0 &&
+        remotePaper.updatedAtMs > prev.paperAccountsUpdatedAtMs,
+    );
+
+    if (!drawingsChanged && !indicatorsChanged && !alertsChanged && !watchlistsChanged && !shouldApplyPaper) {
       return prev;
     }
 
     didMutate = true;
+    const paperPatch: Record<string, unknown> = {};
+    if (shouldApplyPaper && remotePaper) {
+      const nextGlobalBal =
+        typeof remotePaper.accounts?.global_usd?.balance === 'number'
+          ? remotePaper.accounts.global_usd.balance
+          : prev.paperAccountsById.global_usd.balance;
+      const nextGlobalInit =
+        typeof remotePaper.accounts?.global_usd?.initialBalance === 'number'
+          ? remotePaper.accounts.global_usd.initialBalance
+          : DEFAULT_GLOBAL_USD_BALANCE;
+      const nextNseBal =
+        typeof remotePaper.accounts?.nse_inr?.balance === 'number'
+          ? remotePaper.accounts.nse_inr.balance
+          : prev.paperAccountsById.nse_inr.balance;
+      const nextNseInit =
+        typeof remotePaper.accounts?.nse_inr?.initialBalance === 'number'
+          ? remotePaper.accounts.nse_inr.initialBalance
+          : DEFAULT_NSE_INR_BALANCE;
+
+      const mappedPositions = (remotePaper.positions || []).map((p) => {
+        const mult = p.lotSize && p.lotSize > 1 ? p.lotSize : 1;
+        const unitQty = p.lots && p.lots > 0 && mult > 1 ? p.lots : p.qty;
+        const curPx = p.optionMeta?.ltp && p.optionMeta.ltp > 0 ? p.optionMeta.ltp : p.entryPrice;
+        const rawPnl = p.side === 'SHORT' ? (p.entryPrice - curPx) * unitQty * mult : (curPx - p.entryPrice) * unitQty * mult;
+        const pct = p.entryPrice > 0 ? ((curPx - p.entryPrice) / p.entryPrice) * 100 * (p.side === 'SHORT' ? -1 : 1) : 0;
+        return {
+          id: p.id,
+          accountId: p.accountId,
+          instrumentId: p.instrumentId,
+          symbol: p.symbol,
+          side: (p.side === 'SHORT' ? 'SELL' : 'BUY') as 'BUY' | 'SELL',
+          qty: unitQty,
+          entryPrice: p.entryPrice,
+          entryTimeMs: p.openedAtMs,
+          currentPrice: curPx,
+          unrealizedPnl: Math.round(rawPnl * 100) / 100,
+          unrealizedPnlPercent: Math.round(pct * 100) / 100,
+          multiplier: mult,
+          currency: p.currency,
+          exchange: p.accountId === 'nse_inr' ? 'INDIAN_EQUITY' : 'CRYPTO',
+          optionDetails: p.optionMeta
+            ? {
+                contractSymbol: p.symbol,
+                underlyingSymbol: p.optionMeta.underlying,
+                expiryMs: Number.isFinite(Date.parse(p.optionMeta.expiry))
+                  ? Date.parse(p.optionMeta.expiry)
+                  : Date.now() + 7 * 86_400_000,
+                strike: p.optionMeta.strike,
+                optionType: p.optionMeta.side,
+                iv: p.optionMeta.iv || 16,
+                delta: p.optionMeta.delta ?? 0.5,
+                gamma: p.optionMeta.gamma ?? 0.0005,
+                theta: p.optionMeta.theta ?? -10,
+                vega: p.optionMeta.vega ?? 10,
+              }
+            : undefined,
+        };
+      });
+
+      const mappedHistory = (remotePaper.closedTrades || []).map((t) => {
+        const mult = t.lotSize && t.lotSize > 1 ? t.lotSize : 1;
+        const unitQty = t.lots && t.lots > 0 && mult > 1 ? t.lots : t.qty;
+        const pct = t.entryPrice > 0 ? ((t.exitPrice - t.entryPrice) / t.entryPrice) * 100 * (t.side === 'SHORT' ? -1 : 1) : 0;
+        return {
+          id: t.id,
+          accountId: t.accountId,
+          instrumentId: t.instrumentId || t.symbol,
+          symbol: t.symbol,
+          side: (t.side === 'SHORT' ? 'SELL' : 'BUY') as 'BUY' | 'SELL',
+          qty: unitQty,
+          entryPrice: t.entryPrice,
+          exitPrice: t.exitPrice,
+          entryTimeMs: t.closedAtMs,
+          exitTimeMs: t.closedAtMs,
+          realizedPnl: t.pnl,
+          realizedPnlPercent: Math.round(pct * 100) / 100,
+          reason: 'CLOSE_MARKET',
+          multiplier: mult,
+          currency: t.currency,
+          exchange: t.accountId === 'nse_inr' ? 'INDIAN_EQUITY' : 'CRYPTO',
+        };
+      });
+
+      const nextAccountsById = {
+        global_usd: {
+          ...prev.paperAccountsById.global_usd,
+          initialBalance: nextGlobalInit,
+          balance: nextGlobalBal,
+          equity: nextGlobalBal,
+          currency: 'USD',
+        },
+        nse_inr: {
+          ...prev.paperAccountsById.nse_inr,
+          initialBalance: nextNseInit,
+          balance: nextNseBal,
+          equity: nextNseBal,
+          currency: 'INR',
+        },
+      };
+      const nextActiveId = prev.activePaperAccountId;
+      paperPatch.paperAccountsById = nextAccountsById;
+      paperPatch.paperAccount = nextAccountsById[nextActiveId];
+      paperPatch.paperPositions = mappedPositions;
+      paperPatch.paperTradeHistory = mappedHistory;
+      paperPatch.paperAccountsUpdatedAtMs = remotePaper.updatedAtMs;
+    }
+
     return {
       ...(drawingsChanged ? { drawings: nextDrawings } : {}),
       ...(indicatorsChanged ? { indicators: nextIndicators } : {}),
       ...(alertsChanged ? { alerts: nextAlerts } : {}),
       ...(watchlistsChanged ? { watchlists: nextWatchlists } : {}),
+      ...paperPatch,
     };
   });
   return didMutate;

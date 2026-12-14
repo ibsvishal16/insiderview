@@ -443,7 +443,8 @@ export const StatusBar: React.FC = () => {
         state.drawings !== prev.drawings ||
         state.indicators !== prev.indicators ||
         state.alerts !== prev.alerts ||
-        state.watchlists !== prev.watchlists;
+        state.watchlists !== prev.watchlists ||
+        state.paperAccountsUpdatedAtMs !== prev.paperAccountsUpdatedAtMs;
       if (!changed) return;
 
       // Record tombstones for deleted items so deletions propagate to Web & Mobile
