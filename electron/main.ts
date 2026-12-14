@@ -172,6 +172,7 @@ if (!gotTheLock) {
 
     const resolveDesktopIconPath = (): string | undefined => {
       const candidates = [
+        process.resourcesPath ? path.join(process.resourcesPath, 'insiderview-icon.ico') : '',
         process.resourcesPath ? path.join(process.resourcesPath, 'icon.ico') : '',
         path.join(projectRoot, 'build', 'icon.ico'),
         path.resolve(process.cwd(), 'build', 'icon.ico'),

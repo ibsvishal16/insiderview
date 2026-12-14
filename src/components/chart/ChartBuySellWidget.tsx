@@ -168,8 +168,8 @@ const ChartBuySellWidgetComponent: React.FC = () => {
         onClick={() => togglePaperBuySellWidget()}
         style={{
           position: 'absolute',
-          top: '10px',
-          left: '12px',
+          top: '36px',
+          left: '10px',
           zIndex: 30,
           background: 'var(--bg-glass)',
           border: '1px solid var(--border-subtle)',
@@ -201,8 +201,8 @@ const ChartBuySellWidgetComponent: React.FC = () => {
       onMouseLeave={() => setIsHovered(false)}
       style={{
         position: 'absolute',
-        top: '10px',
-        left: '12px',
+        top: '36px',
+        left: '10px',
         zIndex: 30,
         display: 'flex',
         alignItems: 'stretch',

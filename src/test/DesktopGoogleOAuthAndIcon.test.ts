@@ -175,5 +175,25 @@ describe('Desktop Google OAuth IPC, Auto-Close Helper & Insiderview Icon', () =>
     expect(sizes).toContain(48);
     expect(sizes).toContain(32);
     expect(sizes).toContain(16);
+
+    // NSIS custom install script refreshes shortcut icon path & Windows IconCache
+    const nshPath = path.resolve(process.cwd(), 'build', 'installer.nsh');
+    expect(fs.existsSync(nshPath)).toBe(true);
+    const nshText = fs.readFileSync(nshPath, 'utf-8');
+    expect(nshText).toContain('insiderview-icon.ico');
+    expect(nshText).toContain('ie4uinit.exe');
+    expect(nshText).toContain('SHChangeNotify');
+  });
+
+  it('floats OhlcHeader transparently over the chart canvas without a solid bar background', () => {
+    const auraCss = fs.readFileSync(path.resolve(process.cwd(), 'src', 'styles', 'aura.css'), 'utf-8');
+    const globalsCss = fs.readFileSync(path.resolve(process.cwd(), 'src', 'styles', 'globals.css'), 'utf-8');
+    const auraHeaderMatch = /\.chart-header-overlay\s*\{[^}]+\}/.exec(auraCss);
+    const globalsHeaderMatch = /\.chart-header-overlay\s*\{[^}]+\}/.exec(globalsCss);
+    expect(auraHeaderMatch?.[0]).toContain('position: absolute');
+    expect(auraHeaderMatch?.[0]).toContain('background: transparent');
+    expect(auraHeaderMatch?.[0]).toContain('pointer-events: none');
+    expect(globalsHeaderMatch?.[0]).toContain('position: absolute');
+    expect(globalsHeaderMatch?.[0]).toContain('background: transparent');
   });
 });

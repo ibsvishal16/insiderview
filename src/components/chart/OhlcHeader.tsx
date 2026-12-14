@@ -61,6 +61,7 @@ export interface OhlcHeaderProps {
   crosshairData?: CrosshairLegendData | null;
   isCandleVisible?: boolean;
   onToggleCandleVisibility?: () => void;
+  plotBounds?: { left: number; top: number; width: number; height: number };
 }
 
 function extractCompactVolumeUnit(volumeUnit?: string): string {
@@ -89,6 +90,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
   crosshairData: propCrosshairData,
   isCandleVisible: propIsCandleVisible,
   onToggleCandleVisibility: propOnToggleCandleVisibility,
+  plotBounds,
 }) => {
   if (typeof window !== 'undefined' && (window as any).__componentRenderCounts) {
     (window as any).__componentRenderCounts.ohlcHeader =
@@ -463,8 +465,25 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     return symbol.slice(0, 2).toUpperCase();
   }, [symbol]);
 
+  const overlayBoundsStyle = useMemo<React.CSSProperties | undefined>(() => {
+    if (!plotBounds || !Number.isFinite(plotBounds.width) || plotBounds.width <= 40) {
+      return undefined;
+    }
+    const leftPx = Math.round((Number.isFinite(plotBounds.left) ? plotBounds.left : 0) + 10);
+    const widthPx = Math.round(Math.max(120, plotBounds.width - 20));
+    return {
+      left: `${leftPx}px`,
+      width: `${widthPx}px`,
+      right: 'auto',
+    };
+  }, [plotBounds?.left, plotBounds?.width]);
+
   return (
-    <div className="chart-header-overlay" data-testid="chart-ohlc-header">
+    <div
+      className="chart-header-overlay"
+      data-testid="chart-ohlc-header"
+      style={overlayBoundsStyle}
+    >
       <div className="chart-header-left">
         <div className="chart-symbol-meta">
           <span className="ohlc-avatar-chip" aria-hidden="true">
@@ -488,6 +507,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
                     title="Click to configure Renko Box Size, ATR & Wicks"
                     style={{
                       cursor: 'pointer',
+                      pointerEvents: 'auto',
                       textDecoration: 'underline dotted rgba(134, 137, 147, 0.55)',
                       textUnderlineOffset: 2,
                     }}

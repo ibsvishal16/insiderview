@@ -19,6 +19,8 @@ extraResources:
       - "!*.example.json"
   - from: build/icon.ico
     to: icon.ico
+  - from: build/icon.ico
+    to: insiderview-icon.ico
 win:
   icon: build/icon.ico
   target:
@@ -28,10 +30,11 @@ win:
 nsis:
   installerIcon: build/icon.ico
   uninstallerIcon: build/icon.ico
+  include: build/installer.nsh
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
-  createDesktopShortcut: true
+  createDesktopShortcut: always
   createStartMenuShortcut: true
   shortcutName: Insiderview Desktop
 publish:

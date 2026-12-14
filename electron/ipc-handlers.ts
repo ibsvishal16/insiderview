@@ -1613,6 +1613,7 @@ export function registerIpcHandlers(
       panelMode === 'dom' ? 'Smart DOM' : panelMode === 'tape' ? 'Smart Tape' : 'Insiderview';
 
     const popoutIconPath = [
+      process.resourcesPath ? path.join(process.resourcesPath, 'insiderview-icon.ico') : '',
       process.resourcesPath ? path.join(process.resourcesPath, 'icon.ico') : '',
       path.resolve(__dirname, '..', 'build', 'icon.ico'),
       path.resolve(process.cwd(), 'build', 'icon.ico'),

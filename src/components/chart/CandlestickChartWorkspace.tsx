@@ -1353,7 +1353,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       if (
         target &&
         target.closest(
-          '.ohlc-header, .chart-floating-toolbar, .chart-favorites-floating-bar, .drawing-quick-toolbar, .chart-context-menu, .footprint-hud-toolbar, .footprint-controls-popover, .chart-buy-sell-widget, .chart-trading-overlay, [data-interactive-overlay="true"], button, input, select, textarea, a, [data-drawing-id], .drawing-text-input',
+          '.ohlc-header, .chart-header-overlay, .chart-floating-toolbar, .chart-favorites-floating-bar, .drawing-quick-toolbar, .chart-context-menu, .footprint-hud-toolbar, .footprint-controls-popover, .chart-buy-sell-widget, .chart-trading-overlay, [data-interactive-overlay="true"], button, input, select, textarea, a, [data-drawing-id], .drawing-text-input',
         )
       ) {
         return;
@@ -9870,16 +9870,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       data-testid="chart-workspace"
       style={{ position: 'relative' }}
     >
-      <OhlcHeader
-        symbol={selectedSymbol}
-        displayName={displayName}
-        provider={providerName}
-        timeframe={activeTimeframe}
-        chartType={activeChartType}
-        pricePrecision={effectivePrecision}
-        pipSize={pipSize}
-        volumeUnit={volumeUnitLabel}
-      />
       <StreamReconnectBanner />
 
       {candleLoadError && (() => {
@@ -10018,6 +10008,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             backgroundColor: 'var(--bg-canvas, #0C0E14)',
           }}
         >
+        <OhlcHeader
+          symbol={selectedSymbol}
+          displayName={displayName}
+          provider={providerName}
+          timeframe={activeTimeframe}
+          chartType={activeChartType}
+          pricePrecision={effectivePrecision}
+          pipSize={pipSize}
+          volumeUnit={volumeUnitLabel}
+          plotBounds={plotBounds}
+        />
         <ChartBuySellWidget />
         <div
           ref={containerRef}
@@ -10077,11 +10078,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             top:
               (chartSettings.tradingShowBuySellButtons ?? true)
                 ? isPaperBuySellWidgetOpen
-                  ? 56
-                  : 44
+                  ? 82
+                  : 68
                 : isFootprintActive && isCandleVisible
-                  ? 44
-                  : 8,
+                  ? 68
+                  : 36,
             left: (plotBounds.left || 0) + 10,
             zIndex: 14,
             display: 'flex',

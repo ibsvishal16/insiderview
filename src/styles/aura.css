@@ -715,31 +715,41 @@ body,
 }
 
 .chart-header-overlay {
-  min-height: 38px;
-  height: auto;
-  padding: 4px 12px;
-  background: var(--bg-panel);
-  border-bottom: 1px solid var(--border-subtle);
+  position: absolute;
+  top: 6px;
+  left: 10px;
+  right: 76px;
+  z-index: 15;
+  min-height: 26px;
+  height: 26px;
+  padding: 0;
+  background: transparent;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  border-bottom: none;
+  box-shadow: none;
+  pointer-events: none;
   gap: 8px;
 }
 
 .ohlc-avatar-chip {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
-  background: var(--bg-panel-elevated);
-  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   color: var(--text-bright);
   flex-shrink: 0;
 }
 
 .chart-symbol-title {
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.02em;
 }
@@ -2194,13 +2204,15 @@ body,
 }
 
 .app-shell[data-theme='light'] .chart-header-overlay {
-  background: linear-gradient(180deg, #ffffff 0%, #fafcff 100%);
-  border-bottom: 1px solid #e2e8f0;
+  background: transparent;
+  background-image: none;
+  border-bottom: none;
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.88);
 }
 
 .app-shell[data-theme='light'] .ohlc-avatar-chip {
-  background: #f1f5f9;
-  border-color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.14);
   color: #0f172a;
   font-weight: 700;
 }
@@ -2228,8 +2240,8 @@ body,
 }
 
 .app-shell[data-theme='light'] .chart-volume-chip {
-  background: #f1f5f9 !important;
-  border: 1px solid #cbd5e1 !important;
+  background: transparent !important;
+  border: none !important;
   color: #1e293b !important;
 }
 

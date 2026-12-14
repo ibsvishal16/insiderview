@@ -3728,8 +3728,8 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
             : '#10B981';
 
     const stackBelowBuySell = Boolean(showBuySellButtons && isPaperBuySellWidgetOpen);
-    const footprintTopOffset = stackBelowBuySell ? 54 : 8;
-    const footprintLeftOffset = stackBelowBuySell ? 12 : showBuySellButtons ? 85 : 10;
+    const footprintTopOffset = stackBelowBuySell ? 80 : 36;
+    const footprintLeftOffset = stackBelowBuySell ? 10 : showBuySellButtons ? 85 : 10;
 
     return (
       <>
@@ -3978,7 +3978,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
             data-interactive-overlay="true"
             style={{
               position: 'absolute',
-              top: 42,
+              top: 68,
               left: (plotBounds.left || 0) + footprintLeftOffset,
               zIndex: 14,
               width: 'min(340px, calc(100vw - 32px))',
@@ -4219,8 +4219,8 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                 top: popoverPos
                   ? Math.max(12, Math.min(popoverPos.y, typeof window !== 'undefined' ? Math.max(12, window.innerHeight - 600) : popoverPos.y))
                   : stackBelowBuySell
-                    ? 80
-                    : 40,
+                    ? 104
+                    : 68,
                 left: popoverPos
                   ? Math.max(12, Math.min(popoverPos.x, typeof window !== 'undefined' ? Math.max(12, window.innerWidth - 455) : popoverPos.x))
                   : Math.max(16, Math.round((plotBounds.width > 500 ? plotBounds.width / 2 - 220 : 16) + (plotBounds.left || 0))),
