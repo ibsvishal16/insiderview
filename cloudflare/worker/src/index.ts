@@ -923,7 +923,7 @@ export async function handleWorkerRequest(
         'X-GitHub-Api-Version': '2022-11-28',
       };
       let ghRes = await fetchFn(
-        `https://api.github.com/repos/${owner}/${repo}/releases?per_page=8`,
+        `https://api.github.com/repos/${owner}/${repo}/releases?per_page=25`,
         { headers: ghHeaders },
       );
       if (!ghRes.ok) {
@@ -962,8 +962,41 @@ export async function handleWorkerRequest(
             assets?: Array<{ name?: string; size?: number; browser_download_url?: string }>;
           };
 
-      const list = Array.isArray(raw) ? raw : [raw];
-      const rel = list.find((r) => r && !r.draft && typeof r.tag_name === 'string') ?? null;
+      const parseSemverParts = (rawTag: string) => {
+        const clean = rawTag.replace(/^v/i, '').trim();
+        const [core, pre = ''] = clean.split('-', 2);
+        const [maj = 0, min = 0, pat = 0] = core.split('.').map((n) => Number.parseInt(n, 10) || 0);
+        const preParts = pre ? pre.split('.').map((s) => (/^\d+$/.test(s) ? Number.parseInt(s, 10) : s.toLowerCase())) : [];
+        return { maj, min, pat, preParts };
+      };
+      const compareTagsDesc = (aTag: string, bTag: string): number => {
+        const a = parseSemverParts(aTag);
+        const b = parseSemverParts(bTag);
+        if (b.maj !== a.maj) return b.maj - a.maj;
+        if (b.min !== a.min) return b.min - a.min;
+        if (b.pat !== a.pat) return b.pat - a.pat;
+        if (a.preParts.length === 0 && b.preParts.length > 0) return -1;
+        if (a.preParts.length > 0 && b.preParts.length === 0) return 1;
+        const len = Math.max(a.preParts.length, b.preParts.length);
+        for (let i = 0; i < len; i += 1) {
+          const av = a.preParts[i];
+          const bv = b.preParts[i];
+          if (av === undefined) return 1;
+          if (bv === undefined) return -1;
+          if (typeof av === 'number' && typeof bv === 'number') {
+            if (bv !== av) return bv - av;
+          } else {
+            const cmp = String(bv).localeCompare(String(av));
+            if (cmp !== 0) return cmp;
+          }
+        }
+        return 0;
+      };
+
+      const list = (Array.isArray(raw) ? raw : [raw])
+        .filter((r) => r && !r.draft && typeof r.tag_name === 'string')
+        .sort((a, b) => compareTagsDesc(a.tag_name || '', b.tag_name || ''));
+      const rel = list[0] ?? null;
       if (!rel || !rel.tag_name) {
         return jsonResponse(
           { ok: false, error: 'No published release found' },

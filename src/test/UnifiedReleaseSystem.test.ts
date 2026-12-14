@@ -185,4 +185,57 @@ describe('Unified 3-Platform Release & Auto-Update System (Web + Desktop + Andro
     expect(ghFallback.status).toBe('up-to-date');
     expect(ghFallback.latestVersion).toBe('0.2.0-beta.5');
   });
+
+  it('selects highest numeric semver (beta.11 over beta.9) even when GitHub sorts prereleases lexicographically', async () => {
+    const mockReleases = [
+      {
+        tag_name: 'v0.2.0-beta.9',
+        draft: false,
+        prerelease: true,
+        assets: [{ name: 'Insiderview.Desktop.Setup.0.2.0-beta.9.exe', size: 110_000_000, browser_download_url: 'https://example.com/beta9.exe' }],
+      },
+      {
+        tag_name: 'v0.2.0-beta.8',
+        draft: false,
+        prerelease: true,
+        assets: [],
+      },
+      {
+        tag_name: 'v0.2.0-beta.11',
+        draft: false,
+        prerelease: true,
+        assets: [
+          { name: 'Insiderview.Desktop.Setup.0.2.0-beta.11.exe', size: 113_000_000, browser_download_url: 'https://example.com/beta11.exe' },
+          { name: 'Insiderview-Mobile-0.2.0-beta.11.apk', size: 1_210_000, browser_download_url: 'https://example.com/beta11.apk' },
+        ],
+      },
+    ];
+    const env = {
+      DB: {} as WorkerEnv['DB'],
+      JWT_SECRET: 'unit-test-secret',
+      ALLOWED_ORIGINS: '*',
+      WEB_APP_ORIGIN: 'https://insiderview-web.pages.dev',
+    } as WorkerEnv;
+    const workerRes = await handleWorkerRequest(
+      new Request('https://sync.test/api/app/latest-release'),
+      env,
+      async () => new Response(JSON.stringify(mockReleases), { status: 200 }),
+    );
+    expect(workerRes.status).toBe(200);
+    const workerJson = (await workerRes.json()) as { version: string; android: { fileName: string } | null };
+    expect(workerJson.version).toBe('0.2.0-beta.11');
+    expect(workerJson.android?.fileName).toBe('Insiderview-Mobile-0.2.0-beta.11.apk');
+
+    const mobileRes = await checkForMobileAppUpdate({
+      currentVersion: '0.2.0-beta.9',
+      serverUrl: 'https://edge.test',
+      fetchImpl: async (input) =>
+        String(input).includes('edge.test')
+          ? new Response('Edge error', { status: 502 })
+          : new Response(JSON.stringify(mockReleases), { status: 200 }),
+    });
+    expect(mobileRes.status).toBe('update-available');
+    expect(mobileRes.latestVersion).toBe('0.2.0-beta.11');
+    expect(mobileRes.apkFileName).toBe('Insiderview-Mobile-0.2.0-beta.11.apk');
+  });
 });

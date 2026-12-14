@@ -137,9 +137,9 @@ export async function checkForMobileAppUpdate(opts?: {
     // Fall through to direct GitHub Releases API
   }
 
-  // 2. Fallback: Direct GitHub Releases API
+  // 2. Fallback: Direct GitHub Releases API (sorted by true numeric semver so beta.11 > beta.9)
   try {
-    const ghUrl = `https://api.github.com/repos/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases?per_page=5`;
+    const ghUrl = `https://api.github.com/repos/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases?per_page=25`;
     const res = await fetchFn(ghUrl, {
       headers: {
         Accept: 'application/vnd.github+json',
@@ -150,7 +150,12 @@ export async function checkForMobileAppUpdate(opts?: {
       throw new Error(`Release check failed (HTTP ${res.status})`);
     }
     const list = (await res.json()) as GithubReleaseApiItem[];
-    const latest = Array.isArray(list) ? list.find((r) => r && !r.draft) ?? null : null;
+    const published = Array.isArray(list)
+      ? list
+          .filter((r) => r && !r.draft && typeof r.tag_name === 'string')
+          .sort((a, b) => compareAppSemver(b.tag_name || '', a.tag_name || ''))
+      : [];
+    const latest = published[0] ?? null;
     if (!latest) {
       return {
         status: 'up-to-date',

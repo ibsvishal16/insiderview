@@ -732,14 +732,19 @@ export class OfflineUpdaterService {
 
       let release: GithubReleasePayload | null = null;
       if (res.status === 404) {
-        // Fallback to /releases list in case the latest tag is a pre-release or tag without latest flag
-        const listUrl = `https://api.github.com/repos/${owner}/${repo}/releases?per_page=5`;
+        // Fallback to /releases list sorted by true numeric semver (so beta.11 beats beta.9)
+        const listUrl = `https://api.github.com/repos/${owner}/${repo}/releases?per_page=25`;
         res = await fetchFn(listUrl, {
           headers: this.buildGithubHeaders(),
         });
         if (res.ok) {
           const list = (await res.json()) as GithubReleasePayload[];
-          release = Array.isArray(list) ? list.find((r) => !r.draft) || null : null;
+          const published = Array.isArray(list)
+            ? list
+                .filter((r) => r && !r.draft && typeof r.tag_name === 'string')
+                .sort((a, b) => compareSemver(b.tag_name || '', a.tag_name || ''))
+            : [];
+          release = published[0] || null;
         }
       } else if (res.ok) {
         release = (await res.json()) as GithubReleasePayload;
