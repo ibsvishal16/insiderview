@@ -1,5 +1,11 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { useAppStore } from '../store/useAppStore';
+import {
+  ALERT_SOUND_OPTIONS,
+  alertAudioManager,
+  getAlertSoundLabel,
+  normalizeAlertSoundType,
+} from '../utils/alert-audio';
 
 describe('Price Alert System & Background Evaluation', () => {
   beforeEach(() => {
@@ -90,5 +96,34 @@ describe('Price Alert System & Background Evaluation', () => {
     // Delete alert
     store.deletePriceAlert('alert-test-toggle');
     expect(useAppStore.getState().alerts.length).toBe(0);
+  });
+
+  it('exposes 4 selectable alert sounds (bell, thin, beep, radar) and persists soundType on alerts', () => {
+    expect(ALERT_SOUND_OPTIONS.map((o) => o.id)).toEqual(['bell', 'thin', 'beep', 'radar']);
+    expect(normalizeAlertSoundType('radar')).toBe('radar');
+    expect(normalizeAlertSoundType('unknown', 'bell')).toBe('bell');
+    expect(getAlertSoundLabel('radar')).toBe('Radar');
+    expect(getAlertSoundLabel('thin')).toBe('Chime');
+    expect(getAlertSoundLabel('beep')).toBe('Pulse');
+    expect(getAlertSoundLabel('bell')).toBe('Bell');
+
+    for (const opt of ALERT_SOUND_OPTIONS) {
+      expect(() => alertAudioManager.playChime(opt.id)).not.toThrow();
+    }
+
+    const created = useAppStore.getState().addPriceAlert({
+      symbol: 'NIFTY 50',
+      instrumentId: 'FYERS:INDEX:NIFTY50',
+      displayName: 'NIFTY 50 @ 25500',
+      targetPrice: 25500,
+      condition: 'crossing_up',
+      triggerMode: 'once',
+      playSound: true,
+      showToast: true,
+      soundType: 'radar',
+      status: 'ACTIVE',
+    });
+    expect(created.soundType).toBe('radar');
+    expect(useAppStore.getState().alerts[0].soundType).toBe('radar');
   });
 });

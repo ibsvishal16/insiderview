@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { handleWorkerRequest } from '../../cloudflare/worker/src/index';
+import { fetchEdgeFiiDii } from '../../cloudflare/worker/src/optionsScannerProxy';
 import type { WorkerEnv } from '../../cloudflare/worker/src/types';
 import { checkForMobileAppUpdate } from '../mobile/mobileAppUpdater';
 import { compareAppSemver } from '../utils/appVersion';
@@ -237,5 +238,69 @@ describe('Unified 3-Platform Release & Auto-Update System (Web + Desktop + Andro
     expect(mobileRes.status).toBe('update-available');
     expect(mobileRes.latestVersion).toBe('0.2.0-beta.11');
     expect(mobileRes.apkFileName).toBe('Insiderview-Mobile-0.2.0-beta.11.apk');
+  });
+
+  it('mobileAppUpdater passes cache: no-store and ?refresh=true when forceRefresh is enabled', async () => {
+    let seenUrl = '';
+    let seenCache: RequestCache | undefined;
+    const res = await checkForMobileAppUpdate({
+      currentVersion: '0.2.0-beta.16',
+      serverUrl: 'https://edge.test',
+      forceRefresh: true,
+      fetchImpl: async (input, init) => {
+        seenUrl = String(input);
+        seenCache = init?.cache;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            tagName: 'v0.2.0-beta.18',
+            version: '0.2.0-beta.18',
+            android: {
+              fileName: 'Insiderview-Mobile-0.2.0-beta.18.apk',
+              downloadUrl: 'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.18/Insiderview-Mobile-0.2.0-beta.18.apk',
+              sizeBytes: 1_210_000,
+            },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(seenUrl).toBe('https://edge.test/api/app/latest-release?refresh=true');
+    expect(seenCache).toBe('no-store');
+    expect(res.status).toBe('update-available');
+    expect(res.latestVersion).toBe('0.2.0-beta.18');
+  });
+
+  it('fetchEdgeFiiDii returns distinct 10D, 20D, and 30D trading sessions without 12-day cap', async () => {
+    const sampleCsv = [
+      'Participant wise Open Interest (no. of contracts) as on Test',
+      'Client Type,Future Index Long,Future Index Short,Future Stock Long,Future Stock Short,Option Index Call Long,Option Index Put Long,Option Index Call Short,Option Index Put Short,Option Stock Call Long,Option Stock Put Long,Option Stock Call Short,Option Stock Put Short,Total Long Contracts,Total Short Contracts',
+      'Client,300000,200000,1500000,800000,400000,350000,380000,320000,0,0,0,0,2550000,1700000',
+      'DII,120000,80000,200000,400000,10000,20000,5000,10000,0,0,0,0,350000,495000',
+      'FII,90000,180000,900000,850000,250000,300000,280000,220000,0,0,0,0,1540000,1530000',
+      'Pro,70000,120000,300000,250000,150000,140000,145000,160000,0,0,0,0,660000,675000',
+    ].join('\n');
+
+    const mockFetch = async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('fao_participant_oi_')) {
+        return new Response(sampleCsv, { status: 200, headers: { 'Content-Type': 'text/csv' } });
+      }
+      if (url.includes('fiidiiTradeReact')) {
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('', { status: 200, headers: { 'set-cookie': 'nsit=test; Path=/' } });
+    };
+
+    const r10 = (await fetchEdgeFiiDii({ days: 10 }, mockFetch)) as { days: number; history: unknown[] };
+    const r20 = (await fetchEdgeFiiDii({ days: 20 }, mockFetch)) as { days: number; history: unknown[] };
+    const r30 = (await fetchEdgeFiiDii({ days: 30 }, mockFetch)) as { days: number; history: unknown[] };
+
+    expect(r10.days).toBe(10);
+    expect(r10.history.length).toBe(10);
+    expect(r20.days).toBe(20);
+    expect(r20.history.length).toBe(20);
+    expect(r30.days).toBe(30);
+    expect(r30.history.length).toBe(30);
   });
 });

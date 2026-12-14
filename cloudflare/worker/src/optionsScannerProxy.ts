@@ -2139,30 +2139,100 @@ function parseParticipantOiCsv(csvText: string): Array<Record<string, unknown>> 
   return out;
 }
 
+const FII_PARTICIPANT_ARCHIVE_CACHE = new Map<
+  string,
+  { ts: number; participants: Array<Record<string, unknown>> | null }
+>();
+const FII_ARCHIVE_HIT_TTL_MS = 6 * 60 * 60 * 1000;
+const FII_ARCHIVE_MISS_TTL_MS = 15 * 60 * 1000;
+const FII_ARCHIVE_RECENT_MISS_TTL_MS = 4 * 60 * 1000;
+
+async function fetchCachedParticipantOiDay(
+  candidate: { ddmmyyyy: string; isoDate: string; label: string },
+  indexFromToday: number,
+  fetchFn: FetchLike,
+): Promise<{ ddmmyyyy: string; isoDate: string; label: string; participants: Array<Record<string, unknown>> } | null> {
+  const now = Date.now();
+  const cached = FII_PARTICIPANT_ARCHIVE_CACHE.get(candidate.ddmmyyyy);
+  if (cached) {
+    const ttl = cached.participants
+      ? FII_ARCHIVE_HIT_TTL_MS
+      : indexFromToday <= 1
+        ? FII_ARCHIVE_RECENT_MISS_TTL_MS
+        : FII_ARCHIVE_MISS_TTL_MS;
+    if (now - cached.ts < ttl) {
+      return cached.participants ? { ...candidate, participants: cached.participants } : null;
+    }
+  }
+
+  const text = await fetchNseArchiveText(
+    `https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_${candidate.ddmmyyyy}.csv`,
+    fetchFn,
+    4_500,
+  );
+  const participants = text ? parseParticipantOiCsv(text) : [];
+  const valid = participants.length > 0 ? participants : null;
+
+  if (FII_PARTICIPANT_ARCHIVE_CACHE.size > 90) {
+    const oldestKey = FII_PARTICIPANT_ARCHIVE_CACHE.keys().next().value;
+    if (oldestKey) FII_PARTICIPANT_ARCHIVE_CACHE.delete(oldestKey);
+  }
+  FII_PARTICIPANT_ARCHIVE_CACHE.set(candidate.ddmmyyyy, { ts: now, participants: valid });
+  return valid ? { ...candidate, participants: valid } : null;
+}
+
+export function clearEdgeFiiDiiArchiveCache(): void {
+  FII_PARTICIPANT_ARCHIVE_CACHE.clear();
+}
+
 export async function fetchEdgeFiiDii(
   params: { days?: number },
-  fetchFn: FetchLike = (i, init) => fetch(i, init),
+  fetchFn?: FetchLike,
 ): Promise<Record<string, unknown>> {
-  const days = Math.max(5, Math.min(20, Math.round(num(params.days, 10))));
-  const candidates = getRecentCandidateWeekdays(Math.min(12, days + 3));
+  const useCache = !fetchFn;
+  const resolvedFetch: FetchLike = fetchFn ?? ((i, init) => fetch(i, init));
+  const days = Math.max(5, Math.min(30, Math.round(num(params.days, 10))));
+  const maxCandidates = Math.min(44, Math.ceil(days * 1.35) + 4);
+  const candidates = getRecentCandidateWeekdays(maxCandidates);
 
-  const sessionPromise = acquireNseSession(fetchFn);
-  const archivePromise = Promise.all(
-    candidates.map(async (c) => {
-      const text = await fetchNseArchiveText(
-        `https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_${c.ddmmyyyy}.csv`,
-        fetchFn,
-        4_500,
+  const sessionPromise = acquireNseSession(resolvedFetch);
+  const archivePromise = (async () => {
+    const collected: Array<{ ddmmyyyy: string; isoDate: string; label: string; participants: Array<Record<string, unknown>> }> = [];
+    const batchSize = 8;
+    let offset = 0;
+    while (offset < candidates.length && collected.length < days) {
+      const remaining = days - collected.length;
+      const sliceCount = Math.min(batchSize, Math.max(remaining + 2, 4), candidates.length - offset);
+      const batch = candidates.slice(offset, offset + sliceCount);
+      const results = await Promise.all(
+        batch.map(async (c, idx) => {
+          if (useCache) {
+            return fetchCachedParticipantOiDay(c, offset + idx, resolvedFetch);
+          }
+          const text = await fetchNseArchiveText(
+            `https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_${c.ddmmyyyy}.csv`,
+            resolvedFetch,
+            4_500,
+          );
+          if (!text) return null;
+          const participants = parseParticipantOiCsv(text);
+          return participants.length > 0 ? { ...c, participants } : null;
+        }),
       );
-      if (!text) return null;
-      const participants = parseParticipantOiCsv(text);
-      return participants.length > 0 ? { ...c, participants } : null;
-    }),
-  );
+      for (const item of results) {
+        if (item) {
+          collected.push(item);
+          if (collected.length >= days) break;
+        }
+      }
+      offset += sliceCount;
+    }
+    return collected;
+  })();
 
   const [session, archiveResults] = await Promise.all([sessionPromise, archivePromise]);
   const cashRows =
-    (await fetchNseApiJson<Array<Record<string, unknown>>>('/api/fiidiiTradeReact', session, fetchFn)) ?? [];
+    (await fetchNseApiJson<Array<Record<string, unknown>>>('/api/fiidiiTradeReact', session, resolvedFetch)) ?? [];
 
   const fiiRow = Array.isArray(cashRows)
     ? cashRows.find((r) => String(r.category || '').toUpperCase().includes('FII'))

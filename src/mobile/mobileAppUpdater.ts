@@ -117,16 +117,19 @@ function buildResultFromGithub(
 export async function checkForMobileAppUpdate(opts?: {
   currentVersion?: string;
   serverUrl?: string;
+  forceRefresh?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<MobileUpdateCheckResult> {
   const currentVersion = (opts?.currentVersion || APP_VERSION).trim();
   const baseUrl = (opts?.serverUrl || DEFAULT_CLOUD_SYNC_URL).replace(/\/+$/, '');
   const fetchFn = opts?.fetchImpl ?? fetch;
+  const edgeUrl = `${baseUrl}/api/app/latest-release${opts?.forceRefresh ? '?refresh=true' : ''}`;
 
   // 1. Primary: Cloudflare Edge unified release endpoint (avoids GitHub 60/hr mobile CGNAT rate limit)
   try {
-    const res = await fetchFn(`${baseUrl}/api/app/latest-release`, {
+    const res = await fetchFn(edgeUrl, {
       headers: { Accept: 'application/json' },
+      cache: 'no-store',
     });
     if (res.ok) {
       const json = (await res.json()) as EdgeReleaseResponse;
@@ -145,6 +148,7 @@ export async function checkForMobileAppUpdate(opts?: {
         Accept: 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28',
       },
+      cache: 'no-store',
     });
     if (!res.ok) {
       throw new Error(`Release check failed (HTTP ${res.status})`);

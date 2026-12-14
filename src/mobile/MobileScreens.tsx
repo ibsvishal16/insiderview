@@ -2075,7 +2075,7 @@ export const MobileMenuScreen: React.FC<{
               <ArrowDownToLine size={14} />
               {isNativeCapacitorApp()
                 ? appUpdate.apkDownloadUrl
-                  ? 'Download & Install APK Update'
+                  ? 'Update Now (Direct In-App)'
                   : 'Open Release Page'
                 : 'Reload to Latest Web Version'}
             </button>

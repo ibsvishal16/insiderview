@@ -12,11 +12,14 @@ import {
   Trash2,
   Type,
   Unlock,
+  Volume2,
   X,
 } from 'lucide-react';
 import { DEFAULT_CHART_SETTINGS } from '../chart-engine/chart-settings';
 import type { ChartDrawingObject, DrawingLineStyle } from '../chart-engine/drawing-tools';
+import { ALERT_SOUND_OPTIONS, alertAudioManager, normalizeAlertSoundType } from '../utils/alert-audio';
 import type {
+  AlertSoundType,
   ChartSettings,
   PriceAlertCondition,
   PriceAlertItem,
@@ -594,6 +597,7 @@ export const MobileDrawingAlertModal: React.FC<{
     condition: PriceAlertCondition;
     triggerMode: PriceAlertTriggerMode;
     message: string;
+    soundType: AlertSoundType;
   }) => void;
   onDeleteAlert?: (alertId: string) => void;
   onClose: () => void;
@@ -625,6 +629,9 @@ export const MobileDrawingAlertModal: React.FC<{
 
     const [condition, setCondition] = useState<PriceAlertCondition>(defaultCondition);
     const [triggerMode, setTriggerMode] = useState<PriceAlertTriggerMode>(existingAlert?.triggerMode ?? 'once');
+    const [soundType, setSoundType] = useState<AlertSoundType>(
+      normalizeAlertSoundType(existingAlert?.soundType, 'bell'),
+    );
     const [message, setMessage] = useState<string>(existingAlert?.message ?? '');
 
     useEffect(() => {
@@ -641,6 +648,7 @@ export const MobileDrawingAlertModal: React.FC<{
           : 'crossing';
       setCondition(nextCond);
       setTriggerMode(existingAlert?.triggerMode ?? 'once');
+      setSoundType(normalizeAlertSoundType(existingAlert?.soundType, 'bell'));
       setMessage(existingAlert?.message ?? '');
     }, [open, drawing?.id, existingAlert?.id]);
 
@@ -679,6 +687,7 @@ export const MobileDrawingAlertModal: React.FC<{
               condition,
               triggerMode,
               message: message.trim(),
+              soundType,
             });
           }}
           style={{
@@ -784,6 +793,60 @@ export const MobileDrawingAlertModal: React.FC<{
                 </button>
               );
             })}
+          </div>
+
+          {/* Alert Sound Picker (4 selectable chimes with live preview) */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontSize: 11, fontWeight: 700, color: P.muted }}>Alert Sound</span>
+              <button
+                type="button"
+                onClick={() => alertAudioManager.playChime(soundType)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '2px 7px',
+                  borderRadius: 6,
+                  border: `1px solid ${P.borderStrong}`,
+                  backgroundColor: P.inputBg,
+                  color: P.accentText,
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                <Volume2 size={11} /> Preview
+              </button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 6 }}>
+              {ALERT_SOUND_OPTIONS.map((opt) => {
+                const active = soundType === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`mobile-drawing-alert-sound-${opt.id}`}
+                    onClick={() => {
+                      setSoundType(opt.id);
+                      alertAudioManager.playChime(opt.id);
+                    }}
+                    style={{
+                      padding: '6px 4px',
+                      borderRadius: 8,
+                      border: `1px solid ${active ? P.accent : P.borderStrong}`,
+                      backgroundColor: active ? P.accentSoft : P.inputBg,
+                      color: active ? P.accentText : P.text,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {opt.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {/* Optional Note */}

@@ -1554,6 +1554,8 @@ export const DEFAULT_TELEGRAM_ALERT_CONFIG: TelegramAlertConfig = {
   chatId: '',
 };
 
+export type AlertSoundType = 'thin' | 'beep' | 'bell' | 'radar';
+
 export interface PriceAlertItem {
   id: string;
   instrumentId: string;
@@ -1583,7 +1585,7 @@ export interface PriceAlertItem {
   status: 'ACTIVE' | 'TRIGGERED' | 'DISABLED';
   playSound: boolean;
   showToast: boolean;
-  soundType?: 'thin' | 'beep' | 'bell';
+  soundType?: AlertSoundType;
   createdAtMs: number;
   updatedAtMs?: number;
   triggeredAtMs?: number;

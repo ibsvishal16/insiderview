@@ -958,7 +958,11 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                 <button
                   key={d}
                   type="button"
-                  onClick={() => setFiiDays(d)}
+                  data-testid={`mobile-fii-days-${d}`}
+                  onClick={() => {
+                    setSelectedFiiDayIdx(null);
+                    setFiiDays(d);
+                  }}
                   style={{
                     padding: '5px 10px',
                     borderRadius: 7,
@@ -976,7 +980,11 @@ export const MobileInstitutionalScannerPanels: React.FC<{
             })}
           </div>
           <div style={{ fontSize: 10.5, color: P.muted, fontWeight: 600 }}>
-            {loading ? 'Updating…' : fiiData?.latestFnoDate ? `OI: ${fiiData.latestFnoDate}` : 'NSE Institutional'}
+            {loading
+              ? `Loading ${fiiDays}D…`
+              : fiiData?.latestFnoDate
+                ? `${history.length}D · OI ${fiiData.latestFnoDate}`
+                : 'NSE Institutional'}
           </div>
         </div>
 
@@ -1489,7 +1497,12 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                   gap: 6,
                 }}
               >
-                <div style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong }}>Daily Session Trend</div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong }}>Daily Session Trend</span>
+                  <span style={{ fontSize: 10.5, fontWeight: 700, color: P.muted }}>
+                    {Math.min(history.length, fiiDays)} / {fiiDays}D
+                  </span>
+                </div>
                 <div
                   style={{
                     display: 'grid',
@@ -1506,7 +1519,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                   <span style={{ textAlign: 'right' }}>FII L%</span>
                   <span style={{ textAlign: 'right' }}>DII Idx</span>
                 </div>
-                {history.slice(0, 20).map((day) => (
+                {history.slice(0, fiiDays).map((day) => (
                   <div
                     key={day.date}
                     style={{

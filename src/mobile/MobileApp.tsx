@@ -32,6 +32,7 @@ import {
   TrendingUp,
   Undo2,
   Unlock,
+  Volume2,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -50,6 +51,12 @@ import {
   checkConditionTriggered,
   evaluateIndicatorAlertCondition,
 } from '../utils/alertEngine';
+import {
+  ALERT_SOUND_OPTIONS,
+  alertAudioManager,
+  getAlertSoundLabel,
+  normalizeAlertSoundType,
+} from '../utils/alert-audio';
 import {
   alignMobileCandleBucketOpenMs,
   formatMobileCandleCountdown,
@@ -82,6 +89,7 @@ import {
   VLineToolIcon,
 } from '../components/layout/DrawingToolIcons';
 import type {
+  AlertSoundType,
   AlertSourceKind,
   CanonicalCandle,
   ChartSettings,
@@ -856,6 +864,24 @@ export const MobileApp: React.FC = () => {
   const [alertTargetPrice, setAlertTargetPrice] = useState('');
   const [alertPeriod, setAlertPeriod] = useState('14');
   const [alertThreshold, setAlertThreshold] = useState('70');
+  const [alertSoundType, setAlertSoundType] = useState<AlertSoundType>(() => {
+    try {
+      return normalizeAlertSoundType(localStorage.getItem('iv_mobile_alert_sound_v1'), 'bell');
+    } catch {
+      return 'bell';
+    }
+  });
+  const handleSelectAlertSound = useCallback((nextSound: AlertSoundType, preview = true) => {
+    setAlertSoundType(nextSound);
+    try {
+      localStorage.setItem('iv_mobile_alert_sound_v1', nextSound);
+    } catch {
+      // ignore storage errors
+    }
+    if (preview) {
+      alertAudioManager.playChime(nextSound);
+    }
+  }, []);
 
   // Cloud Sync state
   const [cloudState, setCloudState] = useState<CloudSyncState>(() => sharedCloudSyncClient.getState());
@@ -874,6 +900,8 @@ export const MobileApp: React.FC = () => {
   const dismissedUpdateVersionRef = useRef<string | null>(null);
   const [updateDownloadState, setUpdateDownloadState] = useState<MobileApkUpdateProgress | null>(null);
   const nativeVersionRef = useRef<string | undefined>(undefined);
+  const latestUpdateVersionRef = useRef<string | null>(null);
+  latestUpdateVersionRef.current = mobileAppUpdate?.latestVersion ?? null;
   const lastAutoUpdateCheckRef = useRef<number>(0);
   const updateStageRef = useRef<MobileApkUpdateProgress['stage']>('idle');
   updateStageRef.current = updateDownloadState?.stage ?? 'idle';
@@ -944,13 +972,14 @@ export const MobileApp: React.FC = () => {
 
     const runBackgroundUpdateCheck = (versionOverride?: string, force = false) => {
       const now = Date.now();
-      if (!force && now - lastAutoUpdateCheckRef.current < 10 * 60 * 1000) {
+      if (!force && now - lastAutoUpdateCheckRef.current < 60 * 1000) {
         return;
       }
       lastAutoUpdateCheckRef.current = now;
       void checkForMobileAppUpdate({
         currentVersion: versionOverride || nativeVersionRef.current,
         serverUrl: cloudState.serverUrl,
+        forceRefresh: true,
       })
         .then(handleDiscoveredUpdate)
         .catch(() => {});
@@ -964,7 +993,7 @@ export const MobileApp: React.FC = () => {
         if (diag.isNative) {
           updateTimer = setTimeout(() => {
             runBackgroundUpdateCheck(diag.versionName, true);
-          }, 1_800);
+          }, 700);
         }
       })
       .catch(() => {});
@@ -978,7 +1007,7 @@ export const MobileApp: React.FC = () => {
       if (!active || !isActive) return;
       // If user just returned from Android "Allow from this source" permission screen, finish install automatically!
       if (updateStageRef.current === 'permission_required' && isNativeCapacitorApp()) {
-        void installCachedNativeApk(mobileAppUpdate?.latestVersion || undefined).then((res) => {
+        void installCachedNativeApk(latestUpdateVersionRef.current || undefined).then((res) => {
           if (!active) return;
           if (res.ok) {
             setUpdateDownloadState({
@@ -1002,7 +1031,7 @@ export const MobileApp: React.FC = () => {
       unsubProgress();
       unsubAppState();
     };
-  }, [cloudState.serverUrl, mobileAppUpdate?.latestVersion]);
+  }, [cloudState.serverUrl, cloudState.user?.id]);
 
   useEffect(() => {
     if (!cloudState.token || !cloudState.user) return;
@@ -1793,6 +1822,7 @@ export const MobileApp: React.FC = () => {
 
       let changed = false;
       const toasts: string[] = [];
+      let triggeredSound: AlertSoundType | null = null;
       const nowMs = Date.now();
       const next = curr.map((al) => {
         if (al.status !== 'ACTIVE' || !isSameInstrumentId(al.instrumentId, activeSymbol.id)) return al;
@@ -1820,6 +1850,9 @@ export const MobileApp: React.FC = () => {
         }
         changed = true;
         lastTriggeredAlertBarRef.current.set(al.id, latest.openTimeMs);
+        if (al.playSound !== false && !triggeredSound) {
+          triggeredSound = normalizeAlertSoundType(al.soundType, alertSoundType);
+        }
         toasts.push(
           al.message
             ? `${al.symbol}: ${al.message} @ ${latest.close.toFixed(activeSymbol.pricePrecision)}`
@@ -1839,6 +1872,9 @@ export const MobileApp: React.FC = () => {
         setAlerts(next);
       }
       if (toasts.length > 0) {
+        if (triggeredSound) {
+          alertAudioManager.playChime(triggeredSound);
+        }
         triggerMobileHaptic('success', hapticsEnabled);
         showToast(toasts[0], 6_000);
         void showMobileAlertNotification({
@@ -1848,7 +1884,7 @@ export const MobileApp: React.FC = () => {
         });
       }
     },
-    [activeSymbol.id, activeSymbol.symbol, activeSymbol.pricePrecision, hapticsEnabled, showToast],
+    [activeSymbol.id, activeSymbol.symbol, activeSymbol.pricePrecision, alertSoundType, hapticsEnabled, showToast],
   );
 
   // Also evaluate active price alerts for non-active symbols whenever bulk watchlistQuotes update
@@ -1857,6 +1893,7 @@ export const MobileApp: React.FC = () => {
     if (curr.length === 0) return;
     let changed = false;
     const toasts: string[] = [];
+    let triggeredSound: AlertSoundType | null = null;
     const nowMs = Date.now();
     const next = curr.map((al) => {
       if (
@@ -1882,6 +1919,9 @@ export const MobileApp: React.FC = () => {
       if (prevPx === null) return al;
       if (!checkConditionTriggered(al.condition, prevPx, livePx, al.targetPrice)) return al;
       changed = true;
+      if (al.playSound !== false && !triggeredSound) {
+        triggeredSound = normalizeAlertSoundType(al.soundType, alertSoundType);
+      }
       toasts.push(`${al.symbol} alert triggered @ ${livePx.toFixed(2)}`);
       return {
         ...al,
@@ -1893,6 +1933,9 @@ export const MobileApp: React.FC = () => {
     });
     if (changed) setAlerts(next);
     if (toasts.length > 0) {
+      if (triggeredSound) {
+        alertAudioManager.playChime(triggeredSound);
+      }
       triggerMobileHaptic('success', hapticsEnabled);
       showToast(toasts[0], 6_000);
       void showMobileAlertNotification({
@@ -1900,7 +1943,7 @@ export const MobileApp: React.FC = () => {
         body: toasts[0],
       });
     }
-  }, [watchlistQuotes, activeSymbol.id, hapticsEnabled, showToast]);
+  }, [watchlistQuotes, activeSymbol.id, alertSoundType, hapticsEnabled, showToast]);
 
   // Hydrate IndexedDB cache -> fetch fresh 500 bars -> open live WS/Edge stream
   useEffect(() => {
@@ -2711,6 +2754,7 @@ export const MobileApp: React.FC = () => {
       indicatorPeriod: kind !== 'price' ? period : undefined,
       indicatorThreshold: kind !== 'price' ? threshold : undefined,
       playSound: true,
+      soundType: alertSoundType,
       showToast: true,
     };
     setAlerts((prev) => [item, ...prev]);
@@ -2726,9 +2770,11 @@ export const MobileApp: React.FC = () => {
     condition: PriceAlertCondition;
     triggerMode: PriceAlertTriggerMode;
     message: string;
+    soundType: AlertSoundType;
   }) => {
     const target = payload.drawing.points[0]?.price;
     if (!Number.isFinite(target) || (target ?? 0) <= 0) return;
+    handleSelectAlertSound(payload.soundType, false);
     const nowMs = Date.now();
     const existing = alertsRef.current.find((a) => a.drawingId === payload.drawing.id) ?? null;
     if (existing) {
@@ -2741,6 +2787,8 @@ export const MobileApp: React.FC = () => {
                 condition: payload.condition,
                 triggerMode: payload.triggerMode,
                 message: payload.message || undefined,
+                soundType: payload.soundType,
+                playSound: true,
                 status: 'ACTIVE',
                 updatedAtMs: nowMs,
               }
@@ -2763,6 +2811,7 @@ export const MobileApp: React.FC = () => {
         updatedAtMs: nowMs,
         sourceKind: 'price',
         playSound: true,
+        soundType: payload.soundType,
         showToast: true,
       };
       setAlerts((prev) => [item, ...prev]);
@@ -2878,6 +2927,7 @@ export const MobileApp: React.FC = () => {
         updatedAtMs: nowMs,
         sourceKind: 'price',
         playSound: true,
+        soundType: alertSoundType,
         showToast: true,
       };
       setAlerts((prev) => [item, ...prev]);
@@ -3570,6 +3620,68 @@ export const MobileApp: React.FC = () => {
           </div>
         )}
 
+        {/* Alert Sound Selector (4 distinct chimes with instant live preview) */}
+        <div
+          data-testid="mobile-alert-sound-picker"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 5,
+            padding: '7px 8px',
+            borderRadius: 7,
+            backgroundColor: P.inputBg,
+            border: `1px solid ${P.border}`,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <span style={{ fontSize: 10.5, fontWeight: 700, color: P.muted, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Volume2 size={12} color={P.accentText} /> Alert Sound
+            </span>
+            <button
+              type="button"
+              data-testid="mobile-alert-sound-preview-btn"
+              onClick={() => alertAudioManager.playChime(alertSoundType)}
+              style={{
+                padding: '2px 7px',
+                borderRadius: 5,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surface,
+                color: P.accentText,
+                fontSize: 10,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Test Tone
+            </button>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 5 }}>
+            {ALERT_SOUND_OPTIONS.map((opt) => {
+              const active = alertSoundType === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`mobile-alert-sound-${opt.id}`}
+                  onClick={() => handleSelectAlertSound(opt.id, true)}
+                  style={{
+                    padding: '5px 4px',
+                    borderRadius: 6,
+                    border: `1px solid ${active ? P.accent : P.borderStrong}`,
+                    backgroundColor: active ? P.accentSoft : P.surface,
+                    color: active ? P.accentText : P.text,
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {opt.shortLabel}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         <button
           type="submit"
           style={{
@@ -3614,18 +3726,31 @@ export const MobileApp: React.FC = () => {
                 </div>
                 <div style={{ fontSize: 10.5, color: P.muted }}>
                   {al.condition.replace('_', ' ')} @ {al.targetPrice}
+                  {' · '}
+                  {getAlertSoundLabel(al.soundType || alertSoundType)}
                   {al.message ? ` · ${al.message}` : ''}
                   {al.status === 'TRIGGERED' ? ' · Triggered' : ''}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => handleDeleteAlert(al.id)}
-                style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 3 }}
-                aria-label="Delete Alert"
-              >
-                <Trash2 size={13} />
-              </button>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  onClick={() => alertAudioManager.playChime(normalizeAlertSoundType(al.soundType, alertSoundType))}
+                  style={{ background: 'transparent', border: 'none', color: P.accentText, cursor: 'pointer', padding: 3 }}
+                  aria-label="Preview Alert Sound"
+                  title="Preview Alert Sound"
+                >
+                  <Volume2 size={13} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteAlert(al.id)}
+                  style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 3 }}
+                  aria-label="Delete Alert"
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
             </div>
           ))
         )}
@@ -4416,10 +4541,11 @@ export const MobileApp: React.FC = () => {
               });
             }}
             onTestAlertNotification={() => {
+              alertAudioManager.playChime(alertSoundType);
               triggerMobileHaptic('success', hapticsEnabled);
               void showMobileAlertNotification({
                 title: `Insiderview Test Alert · ${activeSymbol.symbol}`,
-                body: `Alert channel active on ${activeSymbol.symbol} (${timeframe}).`,
+                body: `Alert channel active on ${activeSymbol.symbol} (${timeframe}) · Sound: ${getAlertSoundLabel(alertSoundType)}.`,
                 symbol: activeSymbol.symbol,
               }).then((ok) => {
                 showToast(
@@ -4439,6 +4565,7 @@ export const MobileApp: React.FC = () => {
               void checkForMobileAppUpdate({
                 currentVersion: nativeVersionRef.current,
                 serverUrl: cloudState.serverUrl,
+                forceRefresh: true,
               })
                 .then((res) => {
                   setMobileAppUpdate(res);

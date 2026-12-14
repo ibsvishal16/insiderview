@@ -1,6 +1,7 @@
 package com.insiderview.mobile;
 
 import android.Manifest;
+import android.app.Activity;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -49,7 +50,7 @@ public class InsiderviewNativePlugin extends Plugin {
     private static final String ALERT_CHANNEL_NAME = "Price & Indicator Alerts";
     private static final String ALERT_CHANNEL_DESC = "Real-time Insiderview price, trendline, and indicator alert notifications.";
     private static final String UPDATE_CACHE_SUBDIR = "updates";
-    private static final long MIN_VALID_APK_BYTES = 1024L * 1024L; // 1 MB sanity floor
+    private static final long MIN_VALID_APK_BYTES = 512L * 1024L; // 512 KB sanity floor
 
     private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean isDownloadingUpdate = new AtomicBoolean(false);
@@ -65,13 +66,26 @@ public class InsiderviewNativePlugin extends Plugin {
         try {
             Context ctx = getContext();
             if (ctx == null) return;
+            String installedVersion = "";
+            try {
+                PackageInfo pkg = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+                if (pkg != null && pkg.versionName != null) {
+                    installedVersion = pkg.versionName.replaceAll("[^A-Za-z0-9._-]", "_");
+                }
+            } catch (Exception ignored) {
+                // ignore
+            }
             File dir = new File(ctx.getCacheDir(), UPDATE_CACHE_SUBDIR);
             if (!dir.exists() || !dir.isDirectory()) return;
             File[] files = dir.listFiles();
             if (files == null) return;
             long now = System.currentTimeMillis();
             for (File f : files) {
-                if (f.isFile() && (f.getName().endsWith(".part") || (now - f.lastModified() > 24L * 60L * 60L * 1000L))) {
+                if (!f.isFile()) continue;
+                String name = f.getName();
+                boolean isAlreadyInstalled = !installedVersion.isEmpty() && name.contains(installedVersion);
+                boolean isStale = name.endsWith(".part") || (now - f.lastModified() > 60L * 60L * 1000L);
+                if (isAlreadyInstalled || isStale) {
                     //noinspection ResultOfMethodCallIgnored
                     f.delete();
                 }
@@ -187,8 +201,22 @@ public class InsiderviewNativePlugin extends Plugin {
         );
         Intent intent = new Intent(Intent.ACTION_VIEW);
         intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        ctx.startActivity(intent);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        Activity activity = getActivity();
+        if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            activity.runOnUiThread(() -> {
+                try {
+                    activity.startActivity(intent);
+                } catch (Exception ex) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(intent);
+                }
+            });
+        } else {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+        }
     }
 
     @PluginMethod

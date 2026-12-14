@@ -7,8 +7,8 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
-import type { AlertSourceKind, PriceAlertCondition, PriceAlertTriggerMode } from '../../types/market';
-import { alertAudioManager } from '../../utils/alert-audio';
+import type { AlertSoundType, AlertSourceKind, PriceAlertCondition, PriceAlertTriggerMode } from '../../types/market';
+import { alertAudioManager, ALERT_SOUND_OPTIONS } from '../../utils/alert-audio';
 import { sendTelegramAlertMessage } from '../../utils/alertEngine';
 
 const ALERT_SOURCE_OPTIONS: ReadonlyArray<{ id: AlertSourceKind; label: string }> = [
@@ -44,7 +44,7 @@ export const CreateAlertDialog: React.FC = () => {
   const [sendDesktopNotification, setSendDesktopNotification] = useState(true);
   const [sendTelegram, setSendTelegram] = useState<boolean>(() => Boolean(telegramAlertConfig.enabled));
   const [telegramTestStatus, setTelegramTestStatus] = useState<string | null>(null);
-  const [soundType, setSoundType] = useState<'thin' | 'beep' | 'bell'>('thin');
+  const [soundType, setSoundType] = useState<AlertSoundType>('thin');
   const [message, setMessage] = useState('');
 
   // Synchronize initial target price & source kind when dialog opens
@@ -458,8 +458,9 @@ export const CreateAlertDialog: React.FC = () => {
                       <select
                         value={soundType}
                         className="alert-input-field"
+                        data-testid="desktop-alert-sound-select"
                         onChange={(e) => {
-                          const st = e.target.value as 'thin' | 'beep' | 'bell';
+                          const st = e.target.value as AlertSoundType;
                           setSoundType(st);
                           alertAudioManager.playChime(st);
                         }}
@@ -469,9 +470,11 @@ export const CreateAlertDialog: React.FC = () => {
                           outline: 'none',
                         }}
                       >
-                        <option value="thin">Thin chime</option>
-                        <option value="beep">Beep tone</option>
-                        <option value="bell">Resonant bell</option>
+                        {ALERT_SOUND_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
                       </select>
                       <button
                         type="button"
