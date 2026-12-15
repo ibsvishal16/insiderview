@@ -284,6 +284,16 @@ export function resolveMobileOptionContext(
   if (!activeSymbol) {
     return { provider: 'NSE', underlying: 'NIFTY' };
   }
+  if (activeSymbol.optionMeta) {
+    const optProv: MobileOptionsProvider =
+      activeSymbol.optionMeta.provider === 'COINDCX' || activeSymbol.id.startsWith('COINDCX_OPT:')
+        ? 'COINDCX'
+        : 'NSE';
+    return {
+      provider: optProv,
+      underlying: normalizeMobileOptionUnderlying(activeSymbol.optionMeta.underlying, optProv),
+    };
+  }
   const prov = (activeSymbol.provider || '').toUpperCase();
   const cat = (activeSymbol.category || '').toUpperCase();
   if (prov === 'NSE' || prov === 'FYERS' || cat === 'INDIAN') {
@@ -2197,6 +2207,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
           hapticsEnabled={hapticsEnabled}
           isFavorite={favorites.includes(
             buildMobileOptionInstrumentId({
+              provider,
               underlying,
               expiry: detailTarget.side === 'CALL' ? detailTarget.row.call.expiry : detailTarget.row.put.expiry,
               strike: detailTarget.row.strike,

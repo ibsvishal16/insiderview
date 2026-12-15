@@ -1328,13 +1328,14 @@ export const MobileApp: React.FC = () => {
     const parsedOpt = parseMobileOptionInstrumentId(selectedInstrumentId);
     if (parsedOpt) {
       return buildMobileOptionSymbolEntry({
+        provider: parsedOpt.provider,
         underlying: parsedOpt.underlying,
         expiry: parsedOpt.expiry,
         strike: parsedOpt.strike,
         side: parsedOpt.side,
-        lotSize: getIndianLotSize(parsedOpt.underlying, true),
+        lotSize: parsedOpt.provider === 'NSE' ? getIndianLotSize(parsedOpt.underlying, true) : 1,
         ltp: 100,
-        iv: 16,
+        iv: parsedOpt.provider === 'COINDCX' ? 55 : 16,
       });
     }
     return MOBILE_DEFAULT_SYMBOLS[0];
@@ -3189,17 +3190,16 @@ export const MobileApp: React.FC = () => {
     }) => {
       triggerMobileHaptic('light', hapticsEnabled);
       const isNse = payload.provider === 'NSE';
-      if (!isNse) {
-        handleOpenOptionUnderlyingChart(payload.provider, payload.underlying);
-        return;
-      }
       const meta: SyncedOptionContractMeta = {
+        provider: payload.provider,
         underlying: payload.underlying.toUpperCase(),
         expiry: payload.leg.expiry,
         expiryFormatted: payload.leg.expiryDateFormatted || payload.leg.expiry,
         strike: payload.leg.strike,
         side: payload.leg.side,
-        lotSize: Math.max(1, Math.round(payload.lotSize || getIndianLotSize(payload.underlying, true))),
+        lotSize: isNse
+          ? Math.max(1, Math.round(payload.lotSize || getIndianLotSize(payload.underlying, true)))
+          : Math.max(1, Math.round(payload.lotSize || 1)),
         ltp: payload.leg.ltp,
         iv: payload.leg.iv,
         delta: payload.leg.delta,
@@ -3212,12 +3212,12 @@ export const MobileApp: React.FC = () => {
         ask: payload.leg.ask,
       };
       const entry = registerOptionSymbolEntry(meta);
-      setActivePaperAccountId('nse_inr');
+      setActivePaperAccountId(isNse ? 'nse_inr' : 'global_usd');
       setSelectedInstrumentId(entry.id);
       setChartOptionLots(1);
       setMobilePrimaryTab('chart');
     },
-    [hapticsEnabled, handleOpenOptionUnderlyingChart, registerOptionSymbolEntry],
+    [hapticsEnabled, registerOptionSymbolEntry],
   );
 
   const handlePlaceOptionPaperOrder = useCallback(
@@ -3280,6 +3280,7 @@ export const MobileApp: React.FC = () => {
       }
 
       const meta: SyncedOptionContractMeta = {
+        provider: payload.provider,
         underlying: payload.underlying.toUpperCase(),
         expiry: payload.leg.expiry,
         expiryFormatted: payload.leg.expiryDateFormatted || payload.leg.expiry,
@@ -3297,14 +3298,7 @@ export const MobileApp: React.FC = () => {
         bid: payload.leg.bid,
         ask: payload.leg.ask,
       };
-      const entry = isNse
-        ? registerOptionSymbolEntry(meta)
-        : {
-            id: `COINDCX_OPT:${payload.underlying.toUpperCase()}:${payload.leg.expiry}:${payload.leg.strike}:${payload.leg.side === 'CALL' ? 'CE' : 'PE'}`,
-            symbol: `${payload.underlying.toUpperCase()} ${payload.leg.strike} ${payload.leg.side === 'CALL' ? 'CE' : 'PE'}`,
-            displayName: `${payload.underlying.toUpperCase()} ${payload.leg.expiry} ${payload.leg.strike} ${payload.leg.side}`,
-            pricePrecision: 2,
-          };
+      const entry = registerOptionSymbolEntry(meta);
 
       const nowMs = Date.now();
       paperAccountsUpdatedAtRef.current = nowMs;
@@ -3408,7 +3402,9 @@ export const MobileApp: React.FC = () => {
     const currency: 'INR' | 'USD' = isNse ? 'INR' : 'USD';
     const isOption = activeSymbol.productType === 'OPTIONS' || Boolean(activeSymbol.optionMeta);
     const lotSize = isOption
-      ? activeSymbol.optionMeta?.lotSize || getIndianLotSize(activeSymbol.optionMeta?.underlying || activeSymbol.symbol, true)
+      ? isNse
+        ? activeSymbol.optionMeta?.lotSize || getIndianLotSize(activeSymbol.optionMeta?.underlying || activeSymbol.symbol, true)
+        : Math.max(1, activeSymbol.optionMeta?.lotSize || 1)
       : 1;
     const lots = isNse && isOption ? Math.max(1, Math.round(rawQty)) : undefined;
     const totalQty = isNse && isOption ? lots! * lotSize : isNse ? Math.max(1, Math.round(rawQty)) : rawQty;
@@ -3613,26 +3609,35 @@ export const MobileApp: React.FC = () => {
     [hapticsEnabled, showToast],
   );
 
-  // Live option LTP poller for open NSE_OPT positions so MTM P&L stays fresh on Trade tab & Drawer
+  // Live option LTP poller for open NSE_OPT & COINDCX_OPT positions so MTM P&L stays fresh on Trade tab & Drawer
   useEffect(() => {
     if (!isOnline || !effectiveWorkerUrl) return;
-    const openOptionPositions = paperPositions.filter((p) => p.instrumentId.startsWith('NSE_OPT:'));
+    const openOptionPositions = paperPositions.filter(
+      (p) => p.instrumentId.startsWith('NSE_OPT:') || p.instrumentId.startsWith('COINDCX_OPT:'),
+    );
     if (openOptionPositions.length === 0) return;
 
     let cancelled = false;
-    const underlyings = Array.from(
+    const targetPairs = Array.from(
       new Set(
         openOptionPositions
-          .map((p) => p.optionMeta?.underlying || parseMobileOptionInstrumentId(p.instrumentId)?.underlying || '')
+          .map((p) => {
+            const parsed = parseMobileOptionInstrumentId(p.instrumentId);
+            const prov = p.optionMeta?.provider || parsed?.provider || (p.instrumentId.startsWith('COINDCX_OPT:') ? 'COINDCX' : 'NSE');
+            const und = p.optionMeta?.underlying || parsed?.underlying || '';
+            return und ? `${prov}:${und.toUpperCase()}` : '';
+          })
           .filter(Boolean),
       ),
     );
 
     const pollOptionMtms = async () => {
-      for (const und of underlyings) {
+      for (const pairKey of targetPairs) {
         if (cancelled) return;
+        const [prov, und] = pairKey.split(':');
+        if (!prov || !und) continue;
         try {
-          const url = `${effectiveWorkerUrl}/api/options/chain?provider=NSE&underlying=${encodeURIComponent(und)}`;
+          const url = `${effectiveWorkerUrl}/api/options/chain?provider=${encodeURIComponent(prov)}&underlying=${encodeURIComponent(und)}`;
           const r = await fetch(url, { cache: 'no-store' });
           if (!r.ok || cancelled) continue;
           const json = (await r.json()) as {
@@ -3647,11 +3652,13 @@ export const MobileApp: React.FC = () => {
           const updates: Record<string, WatchlistQuoteItem> = {};
           for (const pos of openOptionPositions) {
             const parsed = parseMobileOptionInstrumentId(pos.instrumentId);
+            const targetProv =
+              pos.optionMeta?.provider || parsed?.provider || (pos.instrumentId.startsWith('COINDCX_OPT:') ? 'COINDCX' : 'NSE');
             const targetUnd = (pos.optionMeta?.underlying || parsed?.underlying || '').toUpperCase();
-            if (targetUnd !== und.toUpperCase()) continue;
+            if (targetProv !== prov || targetUnd !== und.toUpperCase()) continue;
             const targetStrike = pos.optionMeta?.strike ?? parsed?.strike;
             const targetSide = pos.optionMeta?.side ?? parsed?.side;
-            const row = json.strikes.find((st) => Math.abs(Number(st.strike) - Number(targetStrike)) < 0.01);
+            const row = json.strikes.find((st) => Math.abs(Number(st.strike) - Number(targetStrike)) < 0.0001);
             const leg = targetSide === 'PUT' ? row?.put : row?.call;
             const ltp = Number(leg?.ltp ?? 0);
             if (Number.isFinite(ltp) && ltp > 0) {
@@ -7252,25 +7259,30 @@ export const MobileApp: React.FC = () => {
           {/* Dhan-Style Option Strike Bottom Bar: Position · Orders · Depth · Chain + Sell | - 1 + (qty) | Buy */}
           {!mobileFullscreen && mobilePrimaryTab === 'chart' && activeSymbol.optionMeta && (() => {
             const optMeta = activeSymbol.optionMeta;
-            const lotSz = optMeta.lotSize || getIndianLotSize(optMeta.underlying, true);
+            const isCoinDcxOpt = optMeta.provider === 'COINDCX' || activeSymbol.id.startsWith('COINDCX_OPT:');
+            const optCurrency: 'INR' | 'USD' = isCoinDcxOpt ? 'USD' : 'INR';
+            const optAccountId: PaperAccountId = isCoinDcxOpt ? 'global_usd' : 'nse_inr';
+            const lotSz = isCoinDcxOpt ? Math.max(1, optMeta.lotSize || 1) : optMeta.lotSize || getIndianLotSize(optMeta.underlying, true);
             const totalQty = chartOptionLots * lotSz;
             const liveLtp = displayPrice ?? optMeta.ltp;
-            const buyMargin = calculateIndianBrokerMargin({
-              side: 'LONG',
-              price: liveLtp,
-              lots: chartOptionLots,
-              lotSize: lotSz,
-              isOption: true,
-              strike: optMeta.strike,
-            });
-            const nseOpenCount = paperPositions.filter(
+            const buyMargin = isCoinDcxOpt
+              ? Math.round(liveLtp * totalQty * 100) / 100
+              : calculateIndianBrokerMargin({
+                  side: 'LONG',
+                  price: liveLtp,
+                  lots: chartOptionLots,
+                  lotSize: lotSz,
+                  isOption: true,
+                  strike: optMeta.strike,
+                });
+            const scopedOpenCount = paperPositions.filter(
               (p) =>
                 (p.accountId ??
                   resolvePaperAccountIdForInstrument({
                     instrumentId: p.instrumentId,
                     symbol: p.symbol,
                     currency: p.currency,
-                  })) === 'nse_inr',
+                  })) === optAccountId,
             ).length;
             return (
               <div
@@ -7295,7 +7307,7 @@ export const MobileApp: React.FC = () => {
                     data-testid="mobile-dhan-bar-position"
                     onClick={() => {
                       triggerMobileHaptic('light', hapticsEnabled);
-                      setActivePaperAccountId('nse_inr');
+                      setActivePaperAccountId(optAccountId);
                       setMobilePrimaryTab('trade');
                     }}
                     style={{
@@ -7314,7 +7326,7 @@ export const MobileApp: React.FC = () => {
                     }}
                   >
                     <span>Position</span>
-                    {nseOpenCount > 0 && (
+                    {scopedOpenCount > 0 && (
                       <span
                         style={{
                           fontSize: 9.5,
@@ -7325,7 +7337,7 @@ export const MobileApp: React.FC = () => {
                           color: '#FFFFFF',
                         }}
                       >
-                        {nseOpenCount}
+                        {scopedOpenCount}
                       </span>
                     )}
                   </button>
@@ -7334,7 +7346,7 @@ export const MobileApp: React.FC = () => {
                     data-testid="mobile-dhan-bar-orders"
                     onClick={() => {
                       triggerMobileHaptic('light', hapticsEnabled);
-                      setActivePaperAccountId('nse_inr');
+                      setActivePaperAccountId(optAccountId);
                       setMobilePrimaryTab('trade');
                     }}
                     style={{
@@ -7498,7 +7510,7 @@ export const MobileApp: React.FC = () => {
                         whiteSpace: 'nowrap',
                       }}
                     >
-                      {totalQty} qty · {formatPaperCurrency(buyMargin, 'INR')}
+                      {totalQty} qty · {formatPaperCurrency(buyMargin, optCurrency)}
                     </span>
                   </div>
 
@@ -8620,61 +8632,68 @@ export const MobileApp: React.FC = () => {
         </div>
       )}
       {/* ==================== ON-CHART OPTION STRIKE DEPTH & ORDER SHEET ==================== */}
-      {chartDepthSheetOpen && activeSymbol.optionMeta && activeOptionChartRow && (
-        <MobileOptionStrikeSheet
-          palette={P}
-          provider="NSE"
-          underlying={activeSymbol.optionMeta.underlying}
-          row={activeOptionChartRow}
-          initialSide={activeSymbol.optionMeta.side}
-          spotPrice={activeSymbol.optionMeta.strike}
-          lotSize={activeSymbol.optionMeta.lotSize}
-          isLiveMarket={isMarketOpen}
-          hapticsEnabled={hapticsEnabled}
-          isFavorite={favorites.includes(
-            buildMobileOptionInstrumentId({
-              underlying: activeSymbol.optionMeta.underlying,
-              expiry: activeSymbol.optionMeta.expiry,
-              strike: activeSymbol.optionMeta.strike,
-              side: activeSymbol.optionMeta.side,
-            }),
-          )}
-          onClose={() => setChartDepthSheetOpen(false)}
-          onOpenStrikeChart={(leg, lotSize) => {
-            setChartDepthSheetOpen(false);
-            handleOpenOptionStrikeChart({
-              provider: 'NSE',
-              underlying: activeSymbol.optionMeta!.underlying,
-              leg,
-              lotSize,
-              spotPrice: activeSymbol.optionMeta!.strike,
-            });
-          }}
-          onOpenUnderlyingChart={() => {
-            setChartDepthSheetOpen(false);
-            handleOpenOptionUnderlyingChart('NSE', activeSymbol.optionMeta!.underlying);
-          }}
-          onPlacePaperOrder={({ leg, side, lots, lotSize }) => {
-            handlePlaceOptionPaperOrder({
-              provider: 'NSE',
-              underlying: activeSymbol.optionMeta!.underlying,
-              leg,
-              side,
-              lots,
-              lotSize,
-            });
-          }}
-          onCreateStrikeAlert={(strike) => {
-            handleCreateOptionStrikeAlert({
-              provider: 'NSE',
-              underlying: activeSymbol.optionMeta!.underlying,
-              strike,
-              spotPrice: activeSymbol.optionMeta!.strike,
-            });
-          }}
-          onToggleFavorite={handleToggleFavorite}
-        />
-      )}
+      {chartDepthSheetOpen && activeSymbol.optionMeta && activeOptionChartRow && (() => {
+        const sheetProvider: MobileOptionsProvider =
+          activeSymbol.optionMeta.provider === 'COINDCX' || activeSymbol.id.startsWith('COINDCX_OPT:')
+            ? 'COINDCX'
+            : 'NSE';
+        return (
+          <MobileOptionStrikeSheet
+            palette={P}
+            provider={sheetProvider}
+            underlying={activeSymbol.optionMeta.underlying}
+            row={activeOptionChartRow}
+            initialSide={activeSymbol.optionMeta.side}
+            spotPrice={activeSymbol.optionMeta.strike}
+            lotSize={activeSymbol.optionMeta.lotSize}
+            isLiveMarket={isMarketOpen}
+            hapticsEnabled={hapticsEnabled}
+            isFavorite={favorites.includes(
+              buildMobileOptionInstrumentId({
+                provider: sheetProvider,
+                underlying: activeSymbol.optionMeta.underlying,
+                expiry: activeSymbol.optionMeta.expiry,
+                strike: activeSymbol.optionMeta.strike,
+                side: activeSymbol.optionMeta.side,
+              }),
+            )}
+            onClose={() => setChartDepthSheetOpen(false)}
+            onOpenStrikeChart={(leg, lotSize) => {
+              setChartDepthSheetOpen(false);
+              handleOpenOptionStrikeChart({
+                provider: sheetProvider,
+                underlying: activeSymbol.optionMeta!.underlying,
+                leg,
+                lotSize,
+                spotPrice: activeSymbol.optionMeta!.strike,
+              });
+            }}
+            onOpenUnderlyingChart={() => {
+              setChartDepthSheetOpen(false);
+              handleOpenOptionUnderlyingChart(sheetProvider, activeSymbol.optionMeta!.underlying);
+            }}
+            onPlacePaperOrder={({ leg, side, lots, lotSize }) => {
+              handlePlaceOptionPaperOrder({
+                provider: sheetProvider,
+                underlying: activeSymbol.optionMeta!.underlying,
+                leg,
+                side,
+                lots,
+                lotSize,
+              });
+            }}
+            onCreateStrikeAlert={(strike) => {
+              handleCreateOptionStrikeAlert({
+                provider: sheetProvider,
+                underlying: activeSymbol.optionMeta!.underlying,
+                strike,
+                spotPrice: activeSymbol.optionMeta!.strike,
+              });
+            }}
+            onToggleFavorite={handleToggleFavorite}
+          />
+        );
+      })()}
     </div>
   );
 };

@@ -42,20 +42,28 @@ export interface MobileSymbolEntry {
 }
 
 export function buildMobileOptionSymbolEntry(meta: SyncedOptionContractMeta): MobileSymbolEntry {
+  const isCoinDcx = meta.provider === 'COINDCX';
   const id = buildMobileOptionInstrumentId(meta);
   const title = formatIndianOptionContractTitle(meta);
-  const lotSize = meta.lotSize > 0 ? meta.lotSize : getIndianLotSize(meta.underlying, true);
+  const lotSize = isCoinDcx
+    ? Math.max(1, meta.lotSize || 1)
+    : meta.lotSize > 0
+      ? meta.lotSize
+      : getIndianLotSize(meta.underlying, true);
+  const precision = isCoinDcx && meta.ltp > 0 && meta.ltp < 1 ? 4 : 2;
+  const pipSize = isCoinDcx ? (precision === 4 ? 0.0001 : 0.01) : 0.05;
   return {
     id,
-    symbol: title.replace(/ CALL$/, ' CE').replace(/ PUT$/, ' PE'),
-    displayName: `${title} (Lot ${lotSize})`,
-    provider: 'NSE',
+    symbol: title.replace(/ CALL$/, isCoinDcx ? ' C' : ' CE').replace(/ PUT$/, isCoinDcx ? ' P' : ' PE'),
+    displayName: isCoinDcx ? `${title} (CoinDCX Opt)` : `${title} (Lot ${lotSize})`,
+    provider: isCoinDcx ? 'COINDCX_FUTURES' : 'NSE',
     productType: 'OPTIONS',
-    category: 'INDIAN',
-    pricePrecision: 2,
-    pipSize: 0.05,
+    category: isCoinDcx ? 'CRYPTO' : 'INDIAN',
+    pricePrecision: precision,
+    pipSize,
     optionMeta: {
       ...meta,
+      provider: isCoinDcx ? 'COINDCX' : 'NSE',
       lotSize,
     },
   };
@@ -190,21 +198,32 @@ export async function fetchMobileOhlcCandles(
       ? Math.floor(endTimeMs)
       : undefined;
 
-  // 0. Indian Option Strike Chart (`NSE_OPT:UNDERLYING:EXPIRY:STRIKE:CE|PE`):
-  //    Fetch real underlying NSE OHLC bars + live NSE Option Chain LTP/IV and derive continuous option strike candles.
+  // 0. Option Strike Chart (`NSE_OPT:...` & `COINDCX_OPT:...`):
+  //    Fetch real underlying OHLC bars + live Option Chain LTP/IV and derive continuous option strike candles.
   const parsedOptId = parseMobileOptionInstrumentId(entry.id);
   if (entry.productType === 'OPTIONS' || parsedOptId) {
     const meta = entry.optionMeta;
-    const underlying = meta?.underlying || parsedOptId?.underlying || 'NIFTY';
+    const optProvider: 'NSE' | 'COINDCX' =
+      meta?.provider ||
+      parsedOptId?.provider ||
+      (entry.category === 'CRYPTO' || entry.provider.startsWith('COINDCX') ? 'COINDCX' : 'NSE');
+    const isCoinDcxOpt = optProvider === 'COINDCX';
+    const underlying = meta?.underlying || parsedOptId?.underlying || (isCoinDcxOpt ? 'BTC' : 'NIFTY');
     const expiry = meta?.expiry || parsedOptId?.expiry || '';
     const strike = meta?.strike || parsedOptId?.strike || 0;
     const side: 'CALL' | 'PUT' = meta?.side || parsedOptId?.side || 'CALL';
-    const cp = side === 'CALL' ? 'CE' : 'PE';
-    const expShort = expiry.replace(/-/g, '').toUpperCase();
-    const canonicalOptSym = `${underlying}${expShort}${Math.round(strike)}${cp}`;
+    const expToken = (expiry || 'NEAR').replace(/-/g, '').toUpperCase();
+    const strikeToken = Math.abs(strike - Math.round(strike)) < 1e-6 ? String(Math.round(strike)) : String(strike);
+    // Hyphenated format parsed cleanly by parseOptionContract (supports both NSE & CoinDCX + decimal strikes)
+    const canonicalOptSym = `${underlying}-${expToken}-${strikeToken}-${side === 'CALL' ? 'C' : 'P'}`;
     const cleanWorkerOpt = cloudWorkerUrl.trim().replace(/\/+$/, '');
-    const underlyingQuerySym =
-      underlying === 'NIFTY' ? 'NIFTY 50' : underlying === 'BANKNIFTY' ? 'BANKNIFTY' : underlying;
+    const underlyingQuerySym = isCoinDcxOpt
+      ? `${underlying.replace(/USDT$/i, '')}USDT`
+      : underlying === 'NIFTY'
+        ? 'NIFTY 50'
+        : underlying === 'BANKNIFTY'
+          ? 'BANKNIFTY'
+          : underlying;
 
     let underlyingBars: Array<{ openTimeMs: number; open: number; high: number; low: number; close: number; volume: number }> = [];
     let liveLtp = meta?.ltp && meta.ltp > 0 ? meta.ltp : undefined;
@@ -212,7 +231,7 @@ export async function fetchMobileOhlcCandles(
 
     if (cleanWorkerOpt) {
       const uQs = new URLSearchParams({
-        provider: 'FYERS',
+        provider: isCoinDcxOpt ? 'BINANCE_SPOT' : 'FYERS',
         symbol: underlyingQuerySym,
         timeframe,
         limit: String(Math.min(limit, 300)),
@@ -222,7 +241,7 @@ export async function fetchMobileOhlcCandles(
 
       const ocQs = new URLSearchParams({
         underlying,
-        provider: 'NSE',
+        provider: optProvider,
       });
       if (expiry) ocQs.set('expiry', expiry);
 
@@ -254,7 +273,7 @@ export async function fetchMobileOhlcCandles(
               put?: { ltp?: number; iv?: number };
             }>;
           };
-          const matchedRow = ocJson.strikes?.find((r) => Math.abs(r.strike - strike) < 0.01);
+          const matchedRow = ocJson.strikes?.find((r) => Math.abs(r.strike - strike) < 0.0001);
           const matchedLeg = side === 'CALL' ? matchedRow?.call : matchedRow?.put;
           if (matchedLeg?.ltp && matchedLeg.ltp > 0) liveLtp = matchedLeg.ltp;
           if (matchedLeg?.iv && matchedLeg.iv > 0) liveIv = matchedLeg.iv;
@@ -286,7 +305,12 @@ export async function fetchMobileOhlcCandles(
       close: c.close,
       volume: c.volume,
       isComplete: c.isComplete,
-      source: underlyingBars.length > 0 ? 'nse_option_derived' : 'option_synthetic',
+      source:
+        underlyingBars.length > 0
+          ? isCoinDcxOpt
+            ? 'coindcx_option_derived'
+            : 'nse_option_derived'
+          : 'option_synthetic',
       ingestedAt: nowIso,
     }));
 
@@ -768,10 +792,15 @@ export function subscribeMobileLiveCandle(
     }
   };
 
-  // 0. Dedicated live LTP poller for Indian Option Strike charts (`NSE_OPT:...`)
+  // 0. Dedicated live LTP poller for NSE & CoinDCX Option Strike charts (`NSE_OPT:...` & `COINDCX_OPT:...`)
   const parsedOptStream = parseMobileOptionInstrumentId(entry.id);
   if (entry.productType === 'OPTIONS' || parsedOptStream) {
-    const underlying = entry.optionMeta?.underlying || parsedOptStream?.underlying || 'NIFTY';
+    const optProvider: 'NSE' | 'COINDCX' =
+      entry.optionMeta?.provider ||
+      parsedOptStream?.provider ||
+      (entry.category === 'CRYPTO' || entry.provider.startsWith('COINDCX') ? 'COINDCX' : 'NSE');
+    const isCoinDcxOpt = optProvider === 'COINDCX';
+    const underlying = entry.optionMeta?.underlying || parsedOptStream?.underlying || (isCoinDcxOpt ? 'BTC' : 'NIFTY');
     const expiry = entry.optionMeta?.expiry || parsedOptStream?.expiry || '';
     const strike = entry.optionMeta?.strike || parsedOptStream?.strike || 0;
     const side: 'CALL' | 'PUT' = entry.optionMeta?.side || parsedOptStream?.side || 'CALL';
@@ -780,7 +809,7 @@ export function subscribeMobileLiveCandle(
     const pollOptionLtp = async () => {
       if (closed || !cleanWorker || !appIsActive) return;
       try {
-        const qs = new URLSearchParams({ underlying, provider: 'NSE' });
+        const qs = new URLSearchParams({ underlying, provider: optProvider });
         if (expiry) qs.set('expiry', expiry);
         const res = await fetch(`${cleanWorker}/api/options/chain?${qs.toString()}`, {
           headers: { Accept: 'application/json' },
@@ -793,7 +822,7 @@ export function subscribeMobileLiveCandle(
             put?: { ltp?: number; bid?: number; ask?: number; volume?: number };
           }>;
         };
-        const row = data.strikes?.find((r) => Math.abs(r.strike - strike) < 0.01);
+        const row = data.strikes?.find((r) => Math.abs(r.strike - strike) < 0.0001);
         const leg = side === 'CALL' ? row?.call : row?.put;
         if (leg && typeof leg.ltp === 'number' && leg.ltp > 0) {
           applyLivePriceTick(
@@ -802,7 +831,7 @@ export function subscribeMobileLiveCandle(
             Date.now(),
             typeof leg.bid === 'number' ? leg.bid : null,
             typeof leg.ask === 'number' ? leg.ask : null,
-            'nse_option_live',
+            isCoinDcxOpt ? 'coindcx_option_live' : 'nse_option_live',
           );
           callbacks?.onStateChange?.('CONNECTED', 'REST_FALLBACK');
         }
@@ -814,7 +843,7 @@ export function subscribeMobileLiveCandle(
     void pollOptionLtp();
     if (typeof window !== 'undefined') {
       optPollTimer = window.setInterval(() => {
-        if (!isNseMarketOpenIst()) return;
+        if (!isCoinDcxOpt && !isNseMarketOpenIst()) return;
         void pollOptionLtp();
       }, 6_000);
     }

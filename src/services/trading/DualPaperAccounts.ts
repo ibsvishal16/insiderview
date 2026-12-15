@@ -20,6 +20,7 @@ export interface PaperAccountWallet {
 }
 
 export interface SyncedOptionContractMeta {
+  provider?: 'NSE' | 'COINDCX';
   underlying: string;
   expiry: string;
   expiryFormatted?: string;
@@ -395,31 +396,41 @@ export function formatIndianOptionContractTitle(meta: {
 }
 
 export function buildMobileOptionInstrumentId(meta: {
+  provider?: 'NSE' | 'COINDCX';
   underlying: string;
   expiry: string;
   strike: number;
   side: 'CALL' | 'PUT';
 }): string {
-  const und = normalizeIndianUnderlyingKey(meta.underlying);
+  const isCoinDcx = meta.provider === 'COINDCX';
+  const und = isCoinDcx
+    ? String(meta.underlying || '').trim().toUpperCase().replace(/USDT$/i, '')
+    : normalizeIndianUnderlyingKey(meta.underlying);
   const expCode = meta.expiry.trim().toUpperCase().replace(/\s+/g, '-');
   const strikeStr = Math.abs(meta.strike - Math.round(meta.strike)) < 1e-6 ? String(Math.round(meta.strike)) : String(meta.strike);
   const cp = meta.side === 'CALL' ? 'CE' : 'PE';
-  return `NSE_OPT:${und}:${expCode}:${strikeStr}:${cp}`;
+  return `${isCoinDcx ? 'COINDCX_OPT' : 'NSE_OPT'}:${und}:${expCode}:${strikeStr}:${cp}`;
 }
 
 export function parseMobileOptionInstrumentId(instrumentId: string): {
+  provider: 'NSE' | 'COINDCX';
   underlying: string;
   expiry: string;
   strike: number;
   side: 'CALL' | 'PUT';
 } | null {
-  if (!instrumentId || !instrumentId.startsWith('NSE_OPT:')) return null;
+  if (!instrumentId) return null;
+  const isNse = instrumentId.startsWith('NSE_OPT:');
+  const isCoinDcx = instrumentId.startsWith('COINDCX_OPT:');
+  if (!isNse && !isCoinDcx) return null;
   const parts = instrumentId.split(':');
   if (parts.length < 5) return null;
-  const underlying = normalizeIndianUnderlyingKey(parts[1]);
+  const underlying = isCoinDcx
+    ? String(parts[1] || '').trim().toUpperCase().replace(/USDT$/i, '')
+    : normalizeIndianUnderlyingKey(parts[1]);
   const expiry = parts[2];
   const strike = Number(parts[3]);
   const side = parts[4].toUpperCase() === 'PE' || parts[4].toUpperCase() === 'PUT' ? 'PUT' : 'CALL';
   if (!underlying || !Number.isFinite(strike) || strike <= 0) return null;
-  return { underlying, expiry, strike, side };
+  return { provider: isCoinDcx ? 'COINDCX' : 'NSE', underlying, expiry, strike, side };
 }

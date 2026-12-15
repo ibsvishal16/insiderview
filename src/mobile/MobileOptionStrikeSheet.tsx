@@ -94,12 +94,13 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
   const optInstrumentId = useMemo(
     () =>
       buildMobileOptionInstrumentId({
+        provider,
         underlying,
         expiry: leg.expiry,
         strike: leg.strike,
         side: activeSide,
       }),
-    [underlying, leg.expiry, leg.strike, activeSide],
+    [provider, underlying, leg.expiry, leg.strike, activeSide],
   );
 
   const depth = useMemo(

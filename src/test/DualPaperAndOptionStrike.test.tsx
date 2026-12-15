@@ -16,7 +16,12 @@ import {
 import {
   MobileOptionChainScreen,
   clearMobileOptionChainCache,
+  resolveMobileOptionContext,
 } from '../mobile/MobileOptionChainScreen';
+import {
+  buildMobileOptionSymbolEntry,
+  fetchMobileOhlcCandles,
+} from '../mobile/mobileMarketFeed';
 import type { MobilePalette } from '../mobile/MobileScreens';
 import { useAppStore } from '../store/useAppStore';
 import {
@@ -174,10 +179,47 @@ describe('DualPaperAccounts Engine & Indian Option Utilities', () => {
     expect(id).toBe('NSE_OPT:BANKNIFTY:29DEC2026:64300:PE');
     const parsed = parseMobileOptionInstrumentId(id);
     expect(parsed).toEqual({
+      provider: 'NSE',
       underlying: 'BANKNIFTY',
       expiry: '29DEC2026',
       strike: 64300,
       side: 'PUT',
+    });
+
+    const cdxId = buildMobileOptionInstrumentId({
+      provider: 'COINDCX',
+      underlying: 'BTC',
+      expiry: '18DEC2026',
+      strike: 95000,
+      side: 'CALL',
+    });
+    expect(cdxId).toBe('COINDCX_OPT:BTC:18DEC2026:95000:CE');
+    expect(parseMobileOptionInstrumentId(cdxId)).toEqual({
+      provider: 'COINDCX',
+      underlying: 'BTC',
+      expiry: '18DEC2026',
+      strike: 95000,
+      side: 'CALL',
+    });
+    expect(resolvePaperAccountIdForInstrument({ instrumentId: cdxId })).toBe('global_usd');
+
+    const cdxEntry = buildMobileOptionSymbolEntry({
+      provider: 'COINDCX',
+      underlying: 'ETH',
+      expiry: '18DEC2026',
+      expiryFormatted: '18 Dec 2026',
+      strike: 3400,
+      side: 'PUT',
+      lotSize: 1,
+      ltp: 145.5,
+      iv: 62,
+    });
+    expect(cdxEntry.id).toBe('COINDCX_OPT:ETH:18DEC2026:3400:PE');
+    expect(cdxEntry.productType).toBe('OPTIONS');
+    expect(cdxEntry.category).toBe('CRYPTO');
+    expect(resolveMobileOptionContext(cdxEntry)).toEqual({
+      provider: 'COINDCX',
+      underlying: 'ETH',
     });
     expect(
       formatIndianOptionContractTitle({
@@ -293,6 +335,70 @@ describe('MobileOptionChainScreen Smooth-Scroll Full Greeks & Dhan Strike Sheet'
         lotSize: 30,
       }),
     );
+  });
+
+  it('derives dedicated CoinDCX Option Strike candles instead of opening underlying spot chart', async () => {
+    const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes('/api/market/candles')) {
+        const now = Date.now();
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            candles: Array.from({ length: 12 }, (_, idx) => ({
+              openTimeMs: now - (12 - idx) * 15 * 60_000,
+              open: 94000 + idx * 100,
+              high: 94150 + idx * 100,
+              low: 93900 + idx * 100,
+              close: 94080 + idx * 100,
+              volume: 42,
+            })),
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          strikes: [
+            {
+              strike: 95000,
+              call: { ltp: 1420.5, iv: 58.2 },
+              put: { ltp: 1980.0, iv: 59.1 },
+            },
+          ],
+        }),
+      };
+    });
+
+    const cdxStrikeEntry = buildMobileOptionSymbolEntry({
+      provider: 'COINDCX',
+      underlying: 'BTC',
+      expiry: '18DEC2026',
+      expiryFormatted: '18 Dec 2026',
+      strike: 95000,
+      side: 'CALL',
+      lotSize: 1,
+      ltp: 1420.5,
+      iv: 58.2,
+    });
+
+    const result = await fetchMobileOhlcCandles(
+      cdxStrikeEntry,
+      '15m',
+      'https://worker.example.dev',
+      12,
+      mockFetch as unknown as typeof fetch,
+    );
+
+    expect(result.candles.length).toBeGreaterThan(0);
+    expect(result.candles[0].instrumentId).toBe('COINDCX_OPT:BTC:18DEC2026:95000:CE');
+    expect(result.candles[0].productType).toBe('OPTIONS');
+    expect(result.candles[0].source).toBe('coindcx_option_derived');
+    const lastClose = result.candles[result.candles.length - 1].close;
+    expect(lastClose).toBeCloseTo(1420.5, 0);
   });
 });
 
