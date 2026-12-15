@@ -35,6 +35,7 @@ export interface WorkerEnv {
   FYERS_TOTP_KEY?: string;
   FYERS_REDIRECT_URI?: string;
   FYERS_ACCESS_TOKEN?: string;
+  FYERS_REFRESH_TOKEN?: string;
 }
 
 export type SyncEntityType = 'drawing' | 'indicator' | 'alert' | 'watchlist' | 'preference';

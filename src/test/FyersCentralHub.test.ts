@@ -374,4 +374,120 @@ describe('Centralized FYERS API v3 Auto-Token Cloud Hub', () => {
     expect(depth.bestBid).toBe(1350.4);
     expect(depth.bestAsk).toBe(1350.6);
   });
+
+  it('supports official FYERS v3 OAuth callback + encrypted 15-day refresh_token auto-refresh bypassing Vagator', async () => {
+    const { db, store } = createInMemoryKvD1();
+    const jwtSecret = 'test-insiderview-jwt-secret-key-2026';
+    const env: WorkerEnv = {
+      DB: db,
+      JWT_SECRET: jwtSecret,
+      JWT_ISSUER: 'insiderview-cloud',
+      ALLOWED_ORIGINS: '*',
+      FYERS_APP_ID: '74TESTAPP-100',
+      FYERS_SECRET_KEY: 'ENV_SECRET_XYZ',
+      FYERS_ID: 'XN12348',
+      FYERS_PIN: '4321',
+      FYERS_TOTP_KEY: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',
+      FYERS_REDIRECT_URI: 'https://edge.test/api/fyers/oauth/callback',
+    };
+
+    const userJwt = await signJwt(
+      { sub: 'usr_1', email: 'trader@insiderview.in', name: 'Trader', iss: 'insiderview-cloud' },
+      jwtSecret,
+    );
+
+    let vagatorCalls = 0;
+    let refreshTokenCalls = 0;
+    const mockFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+      if (url.includes('vagator')) {
+        vagatorCalls += 1;
+        return jsonResp({ s: 'error', message: 'Too many requests' }, 429);
+      }
+      if (url.includes('/api/v3/validate-authcode')) {
+        return jsonResp({
+          s: 'ok',
+          access_token: 'eyJ_DAY1_TOKEN',
+          refresh_token: 'eyJ_15DAY_REFRESH_SECRET',
+        });
+      }
+      if (url.includes('/api/v3/validate-refresh-token')) {
+        refreshTokenCalls += 1;
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          grant_type?: string;
+          refresh_token?: string;
+          pin?: string;
+        };
+        expect(body.grant_type).toBe('refresh_token');
+        expect(body.refresh_token).toBe('eyJ_15DAY_REFRESH_SECRET');
+        expect(body.pin).toBe('4321');
+        return jsonResp({
+          s: 'ok',
+          access_token: 'eyJ_DAY2_AUTO_REFRESHED_TOKEN',
+        });
+      }
+      if (url.includes('/data/quotes')) {
+        const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+        expect(auth).toBe('74TESTAPP-100:eyJ_DAY2_AUTO_REFRESHED_TOKEN');
+        return jsonResp({
+          s: 'ok',
+          d: [{ n: 'NSE:NIFTY50-INDEX', v: { lp: 26012.5, bid: 26012, ask: 26013, chp: 0.55 } }],
+        });
+      }
+      return jsonResp({ s: 'error' }, 404);
+    };
+
+    // 1. Start OAuth -> gets official FYERS login URL + signed state
+    const startRes = await handleWorkerRequest(
+      new Request('https://edge.test/api/fyers/oauth/start', {
+        headers: { Authorization: `Bearer ${userJwt}` },
+      }),
+      env,
+      mockFetch,
+    );
+    expect(startRes.status).toBe(200);
+    const startJson = (await startRes.json()) as { ok: boolean; authUrl: string; isWorkerCallback: boolean };
+    expect(startJson.ok).toBe(true);
+    expect(startJson.isWorkerCallback).toBe(true);
+    const parsedAuthUrl = new URL(startJson.authUrl);
+    const state = parsedAuthUrl.searchParams.get('state') || '';
+    expect(state).toMatch(/^ivf1\./);
+
+    // 2. FYERS redirects to /api/fyers/oauth/callback -> saves encrypted 15-day refresh_token & returns auto-close HTML
+    const cbRes = await handleWorkerRequest(
+      new Request(`https://edge.test/api/fyers/oauth/callback?s=ok&code=200&auth_code=eyJ_CODE_123456&state=${encodeURIComponent(state)}`),
+      env,
+      mockFetch,
+    );
+    expect(cbRes.status).toBe(200);
+    const cbHtml = await cbRes.text();
+    expect(cbHtml).toContain('FYERS Central Hub Connected');
+    expect(cbHtml).toContain('window.close()');
+
+    // Encrypted refresh_token row in D1 must NEVER contain plaintext refresh token
+    const rawRefreshRow = store.get('fyers_central_refresh_v1') || '';
+    expect(rawRefreshRow.length).toBeGreaterThan(20);
+    expect(rawRefreshRow).not.toContain('eyJ_15DAY_REFRESH_SECRET');
+
+    // Status shows connected + hasRefreshToken = true
+    const st1 = await (await handleWorkerRequest(new Request('https://edge.test/api/fyers/status'), env, mockFetch)).json() as {
+      connected: boolean;
+      hasRefreshToken: boolean;
+      source: string;
+    };
+    expect(st1).toMatchObject({ connected: true, hasRefreshToken: true, source: 'env_secrets' });
+
+    // 3. Simulate next morning (Day 1 access_token expired) -> auto-refreshes via official validate-refresh-token (0 Vagator calls!)
+    resetFyersCentralIsolateCacheForTests();
+    store.delete('fyers_central_token_v1');
+
+    const quoteRes = await handleWorkerRequest(
+      new Request('https://edge.test/api/market/quote?provider=FYERS&symbol=NIFTY50&live=1'),
+      env,
+      mockFetch,
+    );
+    const quoteJson = (await quoteRes.json()) as { ok: boolean; provider: string; price: number };
+    expect(quoteJson).toMatchObject({ ok: true, provider: 'FYERS', price: 26012.5 });
+    expect(refreshTokenCalls).toBe(1);
+    expect(vagatorCalls).toBe(0);
+  });
 });

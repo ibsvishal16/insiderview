@@ -29,10 +29,12 @@ import {
 import { DEFAULT_CLOUD_SYNC_URL, isSameInstrumentId, type CloudSyncState } from '../services/cloudSyncClient';
 import {
   disconnectFyersCentralConfig,
+  exchangeFyersCentralAuthCode,
   fetchFyersCentralStatus,
   formatFyersExpiryIst,
   refreshFyersCentralToken,
   saveFyersCentralConfig,
+  startFyersCentralOAuth,
   type FyersCentralStatus,
 } from '../services/fyersCentralClient';
 import {
@@ -47,7 +49,7 @@ import {
 import { APP_VERSION } from '../utils/appVersion';
 import type { MobileUpdateCheckResult } from './mobileAppUpdater';
 import type { MobileSymbolEntry, WatchlistQuoteItem } from './mobileMarketFeed';
-import { getMobileRuntimeLabel, isNativeCapacitorApp } from './mobileNativeBridge';
+import { getMobileRuntimeLabel, isNativeCapacitorApp, openNativeExternalBrowser } from './mobileNativeBridge';
 import type { MobileTelemetrySnapshot } from './mobileTelemetry';
 
 export type MobilePrimaryTab = 'watchlist' | 'chart' | 'options' | 'scanner' | 'trade' | 'menu';
@@ -1721,6 +1723,8 @@ export const MobileMenuScreen: React.FC<{
   const [fyersClientId, setFyersClientId] = useState('');
   const [fyersPin, setFyersPin] = useState('');
   const [fyersTotpKey, setFyersTotpKey] = useState('');
+  const [fyersAuthPasteOpen, setFyersAuthPasteOpen] = useState(false);
+  const [fyersAuthCodeInput, setFyersAuthCodeInput] = useState('');
 
   const loadFyersStatus = useCallback(async (signal?: AbortSignal) => {
     const res = await fetchFyersCentralStatus(workerUrl, signal);
@@ -1771,6 +1775,63 @@ export const MobileMenuScreen: React.FC<{
     setFyersBusy(false);
     setFyersFeedback({ ok: res.ok, text: res.message });
     if (res.status) setFyersStatus(res.status);
+  };
+
+  const handleAuthorizeCentralFyersOAuth = async () => {
+    if (!cloudState.token) {
+      setFyersFeedback({ ok: false, text: 'Sign in to Cloud Sync first.' });
+      return;
+    }
+    setFyersBusy(true);
+    setFyersFeedback(null);
+    const start = await startFyersCentralOAuth(workerUrl, cloudState.token);
+    if (!start.ok || !start.authUrl) {
+      setFyersBusy(false);
+      setFyersFeedback({ ok: false, text: start.error || 'Could not start FYERS OAuth.' });
+      return;
+    }
+    await openNativeExternalBrowser(start.authUrl);
+    if (start.isWorkerCallback) {
+      setFyersAuthPasteOpen(false);
+      setFyersFeedback({ ok: true, text: 'Approve FYERS login in browser — auto-connecting...' });
+      for (let i = 0; i < 45; i += 1) {
+        await new Promise((r) => setTimeout(r, 2_000));
+        const latest = await fetchFyersCentralStatus(workerUrl);
+        if (latest) {
+          setFyersStatus(latest);
+          if (latest.connected) {
+            setFyersBusy(false);
+            setFyersFeedback({
+              ok: true,
+              text: 'FYERS Central Hub LIVE! 15-Day automatic daily token refresh active.',
+            });
+            return;
+          }
+        }
+      }
+      setFyersBusy(false);
+    } else {
+      setFyersBusy(false);
+      setFyersAuthPasteOpen(true);
+      setFyersFeedback({
+        ok: true,
+        text: 'Browser me FYERS login karein, fir Redirect URL copy karke neeche paste karein (15 din auto-refresh start ho jayega).',
+      });
+    }
+  };
+
+  const handleExchangeCentralFyersAuthCode = async () => {
+    if (!cloudState.token || !fyersAuthCodeInput.trim()) return;
+    setFyersBusy(true);
+    setFyersFeedback(null);
+    const res = await exchangeFyersCentralAuthCode(workerUrl, cloudState.token, fyersAuthCodeInput.trim());
+    setFyersBusy(false);
+    setFyersFeedback({ ok: res.ok, text: res.message });
+    if (res.status) setFyersStatus(res.status);
+    if (res.ok) {
+      setFyersAuthCodeInput('');
+      setFyersAuthPasteOpen(false);
+    }
   };
 
   const handleDisconnectCentralFyers = async () => {
@@ -2047,16 +2108,52 @@ export const MobileMenuScreen: React.FC<{
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
               <span style={{ color: P.muted }}>Token Valid Until</span>
               <strong style={{ color: fyersStatus.connected ? P.green : sem.warningText }}>
-                {fyersStatus.connected ? formatFyersExpiryIst(fyersStatus.expiresAtIso) : 'Expired / Pending'}
+                {fyersStatus.connected ? formatFyersExpiryIst(fyersStatus.expiresAtIso) : 'Authorize Needed'}
               </strong>
             </div>
+            {fyersStatus.hasRefreshToken && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                <span style={{ color: P.muted }}>Auto-Refresh Mode</span>
+                <strong style={{ color: P.green }}>15-Day Official API ON</strong>
+              </div>
+            )}
             {fyersStatus.lastError && !fyersStatus.connected && (
               <div style={{ fontSize: 10, color: sem.dangerText, marginTop: 2 }}>{fyersStatus.lastError}</div>
             )}
           </div>
         )}
 
-        <div style={{ display: 'flex', gap: 7 }}>
+        <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
+          {fyersStatus?.configured && (
+            <button
+              type="button"
+              data-testid="mobile-fyers-authorize-btn"
+              disabled={fyersBusy}
+              onClick={() => void handleAuthorizeCentralFyersOAuth()}
+              style={{
+                flex: '1 1 100%',
+                padding: '8px 10px',
+                borderRadius: 8,
+                border: 'none',
+                backgroundColor: '#10B981',
+                color: '#FFFFFF',
+                fontSize: 12,
+                fontWeight: 800,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+                cursor: fyersBusy ? 'wait' : 'pointer',
+              }}
+            >
+              <KeyRound size={13} />
+              {fyersBusy
+                ? 'Connecting FYERS...'
+                : fyersStatus.hasRefreshToken
+                  ? 'Re-Authorize 15-Day Session'
+                  : 'Authorize FYERS (15-Day Auto-Refresh)'}
+            </button>
+          )}
           {fyersStatus?.configured && (
             <button
               type="button"
@@ -2109,6 +2206,60 @@ export const MobileMenuScreen: React.FC<{
             </button>
           )}
         </div>
+
+        {fyersAuthPasteOpen && (
+          <div
+            data-testid="mobile-fyers-oauth-paste-box"
+            style={{
+              padding: 9,
+              borderRadius: 9,
+              backgroundColor: P.inputBg,
+              border: `1px solid ${P.accent}`,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            <div style={{ fontSize: 10.5, color: P.muted }}>
+              Browser login ke baad address bar ka Redirect URL (ya auth_code) paste karein:
+            </div>
+            <input
+              type="text"
+              value={fyersAuthCodeInput}
+              onChange={(e) => setFyersAuthCodeInput(e.target.value)}
+              placeholder="https://trade.fyers.in/api-login/redirect-uri/index.html?s=ok&auth_code=..."
+              style={{
+                width: '100%',
+                boxSizing: 'border-box',
+                padding: '8px 9px',
+                borderRadius: 7,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surface,
+                color: P.textStrong,
+                fontSize: 11.5,
+                outline: 'none',
+              }}
+            />
+            <button
+              type="button"
+              disabled={fyersBusy || !fyersAuthCodeInput.trim()}
+              onClick={() => void handleExchangeCentralFyersAuthCode()}
+              style={{
+                padding: '8px 10px',
+                borderRadius: 8,
+                border: 'none',
+                backgroundColor: P.accent,
+                color: '#FFFFFF',
+                fontSize: 12,
+                fontWeight: 800,
+                cursor: fyersBusy || !fyersAuthCodeInput.trim() ? 'not-allowed' : 'pointer',
+                opacity: fyersBusy || !fyersAuthCodeInput.trim() ? 0.6 : 1,
+              }}
+            >
+              Activate 15-Day Auto-Refresh
+            </button>
+          </div>
+        )}
 
         {fyersFeedback && (
           <div

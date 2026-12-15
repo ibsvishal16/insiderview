@@ -18,10 +18,12 @@ import { backendClient } from '../../services/backend-client';
 import { DEFAULT_CLOUD_SYNC_URL, sharedCloudSyncClient } from '../../services/cloudSyncClient';
 import {
   disconnectFyersCentralConfig,
+  exchangeFyersCentralAuthCode,
   fetchFyersCentralStatus,
   formatFyersExpiryIst,
   refreshFyersCentralToken,
   saveFyersCentralConfig,
+  startFyersCentralOAuth,
   type FyersCentralStatus,
 } from '../../services/fyersCentralClient';
 import { useAppStore } from '../../store/useAppStore';
@@ -65,6 +67,9 @@ export const FyersSettingsModal: React.FC = () => {
   const [configView, setConfigView] = useState<FyersConfigView | null>(null);
   const [centralStatus, setCentralStatus] = useState<FyersCentralStatus | null>(null);
   const [isSyncingCentral, setIsSyncingCentral] = useState(false);
+  const [centralAuthCodeInput, setCentralAuthCodeInput] = useState('');
+  const [showCentralAuthPaste, setShowCentralAuthPaste] = useState(false);
+  const [centralOAuthUrl, setCentralOAuthUrl] = useState<string | null>(null);
 
   const cloudSyncState = sharedCloudSyncClient.getState();
   const centralWorkerUrl = (cloudSyncState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
@@ -343,6 +348,90 @@ export const FyersSettingsModal: React.FC = () => {
     }
   };
 
+  const handleAuthorizeCentralOAuth = async () => {
+    const syncNow = sharedCloudSyncClient.getState();
+    if (!syncNow.token) {
+      setTestResult({
+        success: false,
+        message: 'Pehle Account -> Cloud Sync me Sign In karein, fir 1-Click FYERS Authorize chalega.',
+      });
+      return;
+    }
+    const baseUrl = (syncNow.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+    setIsSyncingCentral(true);
+    setTestResult(null);
+    try {
+      const start = await startFyersCentralOAuth(baseUrl, syncNow.token);
+      if (!start.ok || !start.authUrl) {
+        setTestResult({ success: false, message: start.error || 'Could not generate FYERS OAuth URL.' });
+        return;
+      }
+      setCentralOAuthUrl(start.authUrl);
+      const desktopBridge = (window as unknown as {
+        insiderviewDesktop?: { openExternalUrl?: (url: string) => Promise<unknown> };
+      }).insiderviewDesktop;
+      if (desktopBridge?.openExternalUrl) {
+        await desktopBridge.openExternalUrl(start.authUrl).catch(() => window.open(start.authUrl, '_blank', 'noopener'));
+      } else {
+        window.open(start.authUrl, '_blank', 'noopener');
+      }
+      if (start.isWorkerCallback) {
+        setShowCentralAuthPaste(false);
+        setTestResult({
+          success: true,
+          message: 'Browser me FYERS login approve karein — auto-connect hote hi tab close ho jayega...',
+        });
+        // Poll status for up to 90s until callback completes
+        for (let i = 0; i < 45; i += 1) {
+          await new Promise((r) => setTimeout(r, 2_000));
+          const latest = await fetchFyersCentralStatus(baseUrl);
+          if (latest) {
+            setCentralStatus(latest);
+            if (latest.connected) {
+              setTestResult({
+                success: true,
+                message: 'FYERS Central Hub LIVE! 15-Day auto-refresh active for Desktop, Mobile & Web.',
+              });
+              bumpProviderConfigVersion();
+              return;
+            }
+          }
+        }
+      } else {
+        setShowCentralAuthPaste(true);
+        setTestResult({
+          success: true,
+          message: 'Browser me FYERS login complete karein, fir address bar ka Redirect URL neeche paste karke Activate karein (ek baar karte hi 15 din auto-refresh chalega!).',
+        });
+      }
+    } finally {
+      setIsSyncingCentral(false);
+    }
+  };
+
+  const handleExchangeCentralAuthCode = async () => {
+    const syncNow = sharedCloudSyncClient.getState();
+    if (!syncNow.token || !centralAuthCodeInput.trim()) return;
+    setIsSyncingCentral(true);
+    setTestResult(null);
+    try {
+      const res = await exchangeFyersCentralAuthCode(
+        (syncNow.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim(),
+        syncNow.token,
+        centralAuthCodeInput.trim(),
+      );
+      if (res.status) setCentralStatus(res.status);
+      setTestResult({ success: res.ok, message: res.message });
+      if (res.ok) {
+        setCentralAuthCodeInput('');
+        setShowCentralAuthPaste(false);
+        bumpProviderConfigVersion();
+      }
+    } finally {
+      setIsSyncingCentral(false);
+    }
+  };
+
   const handleDisconnectCentralHub = async () => {
     const syncNow = sharedCloudSyncClient.getState();
     if (!syncNow.token) return;
@@ -558,8 +647,10 @@ export const FyersSettingsModal: React.FC = () => {
                       </strong>
                       <div style={{ fontSize: 10.5, color: '#9ca3af', marginTop: 1 }}>
                         {centralStatus?.connected
-                          ? `Active (${centralStatus.fyersIdMasked || 'FYERS'} · ${centralStatus.appIdMasked || 'APP'}) — Auto-refreshes daily until ${formatFyersExpiryIst(centralStatus.expiresAtIso)}`
-                          : 'Ek baar neeche 5 fields enter karke Cloud Hub activate karein — Desktop, Mobile & Web sabko bina manual token live FYERS data milega.'}
+                          ? `Active (${centralStatus.fyersIdMasked || 'FYERS'} · ${centralStatus.appIdMasked || 'APP'})${centralStatus.hasRefreshToken ? ' · 15-Day Auto-Refresh ON' : ''} — Token valid until ${formatFyersExpiryIst(centralStatus.expiresAtIso)}`
+                          : centralStatus?.configured
+                            ? `Secrets linked (${centralStatus.fyersIdMasked || 'FYERS'} · ${centralStatus.appIdMasked || 'APP'}). Ek baar "Authorize FYERS (15-Day Auto-Refresh)" dabayein — fir roz auto-token chalega!`
+                            : 'Ek baar neeche 5 fields enter karke Cloud Hub activate karein — Desktop, Mobile & Web sabko bina manual token live FYERS data milega.'}
                       </div>
                     </div>
                   </div>
@@ -579,6 +670,33 @@ export const FyersSettingsModal: React.FC = () => {
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {centralStatus?.configured && (
+                    <button
+                      type="button"
+                      data-testid="desktop-fyers-authorize-oauth-btn"
+                      disabled={isSyncingCentral || isSaving || isTesting}
+                      onClick={() => void handleAuthorizeCentralOAuth()}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        padding: '0 11px',
+                        height: 28,
+                        borderRadius: 4,
+                        background: '#10B981',
+                        border: 'none',
+                        color: '#fff',
+                        fontSize: 11,
+                        fontWeight: 700,
+                        cursor: isSyncingCentral ? 'wait' : 'pointer',
+                        opacity: isSyncingCentral ? 0.7 : 1,
+                      }}
+                    >
+                      {isSyncingCentral ? <Loader2 size={12} className="spin-icon" /> : <ExternalLink size={12} />}
+                      {centralStatus.hasRefreshToken ? 'Re-Authorize 15-Day Session' : 'Authorize FYERS (15-Day Auto-Refresh)'}
+                    </button>
+                  )}
+
                   {centralStatus?.source !== 'env_secrets' && (
                     <button
                       type="button"
@@ -657,6 +775,56 @@ export const FyersSettingsModal: React.FC = () => {
                     </button>
                   )}
                 </div>
+
+                {showCentralAuthPaste && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 6, borderTop: '1px solid rgba(255,255,255,0.08)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 10.5, color: '#93C5FD' }}>
+                      <span>Browser login ke baad Redirect URL (ya auth_code) paste karein:</span>
+                      {centralOAuthUrl && (
+                        <button
+                          type="button"
+                          onClick={() => void navigator.clipboard?.writeText(centralOAuthUrl)}
+                          style={{ background: 'none', border: 'none', color: '#60A5FA', fontSize: 10.5, cursor: 'pointer', textDecoration: 'underline', padding: 0 }}
+                        >
+                          Copy Login URL
+                        </button>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        type="text"
+                        value={centralAuthCodeInput}
+                        onChange={(e) => setCentralAuthCodeInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && centralAuthCodeInput.trim() && !isSyncingCentral) {
+                            void handleExchangeCentralAuthCode();
+                          }
+                        }}
+                        placeholder="https://trade.fyers.in/api-login/redirect-uri/index.html?s=ok&code=200&auth_code=eyJ..."
+                        className="tv-setting-input"
+                        style={{ flex: 1, height: 28, fontSize: 11 }}
+                      />
+                      <button
+                        type="button"
+                        disabled={!centralAuthCodeInput.trim() || isSyncingCentral}
+                        onClick={() => void handleExchangeCentralAuthCode()}
+                        style={{
+                          padding: '0 11px',
+                          height: 28,
+                          borderRadius: 4,
+                          background: centralAuthCodeInput.trim() ? '#3B82F6' : '#2A2E39',
+                          border: 'none',
+                          color: '#fff',
+                          fontSize: 11,
+                          fontWeight: 700,
+                          cursor: centralAuthCodeInput.trim() && !isSyncingCentral ? 'pointer' : 'not-allowed',
+                        }}
+                      >
+                        Activate Hub
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Official Browser OAuth v3 Quick Connect (Opens real Chrome/Edge — RFC 8252) */}

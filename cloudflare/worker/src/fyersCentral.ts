@@ -22,8 +22,10 @@ const USER_AGENT =
 
 const KV_TOKEN_KEY = 'fyers_central_token_v1';
 const KV_CREDS_KEY = 'fyers_central_creds_v1';
+const KV_REFRESH_KEY = 'fyers_central_refresh_v1';
 const MIN_REFRESH_RETRY_MS = 5 * 60_000;
 const RATE_LIMIT_COOLDOWN_MS = 35 * 60_000;
+const FYERS_REFRESH_TOKEN_TTL_MS = 14 * 86_400_000; // Conservative 14d (FYERS official refresh_token lasts 15 days)
 
 export interface FyersCentralCredentials {
   appId: string;
@@ -33,6 +35,7 @@ export interface FyersCentralCredentials {
   totpKey: string;
   redirectUri: string;
   accessToken?: string;
+  refreshToken?: string;
   source: 'env_secrets' | 'cloud_vault';
 }
 
@@ -46,12 +49,22 @@ export interface FyersCachedTokenState {
   lastError: string | null;
 }
 
+interface FyersStoredRefreshToken {
+  appId: string;
+  refreshToken: string;
+  savedAtMs: number;
+  expiresAtMs: number;
+}
+
 export interface FyersCentralStatusView {
   configured: boolean;
   source: 'env_secrets' | 'cloud_vault' | 'none';
   connected: boolean;
   fyersIdMasked: string | null;
   appIdMasked: string | null;
+  redirectUri: string | null;
+  hasRefreshToken: boolean;
+  refreshTokenExpiresAtIso: string | null;
   expiresAtIso: string | null;
   generatedAtMs: number | null;
   lastError: string | null;
@@ -416,9 +429,10 @@ export async function resolveCentralFyersCredentials(
   const envPin = (env.FYERS_PIN || '').trim();
   const envTotp = (env.FYERS_TOTP_KEY || '').trim();
   const envToken = (env.FYERS_ACCESS_TOKEN || '').trim();
+  const envRefreshToken = (env.FYERS_REFRESH_TOKEN || '').trim();
   const envRedirect = (env.FYERS_REDIRECT_URI || DEFAULT_REDIRECT_URI).trim();
 
-  if (envAppId && ((envSecret && envFyersId && envPin && envTotp) || envToken)) {
+  if (envAppId && ((envSecret && envFyersId && envPin && envTotp) || (envSecret && envPin && envRefreshToken) || envToken)) {
     return {
       appId: envAppId,
       secretKey: envSecret,
@@ -427,6 +441,7 @@ export async function resolveCentralFyersCredentials(
       totpKey: envTotp,
       redirectUri: envRedirect || DEFAULT_REDIRECT_URI,
       accessToken: envToken || undefined,
+      refreshToken: envRefreshToken || undefined,
       source: 'env_secrets',
     };
   }
@@ -483,6 +498,364 @@ function isAuthFailure(status: number, code?: number, msg?: string): boolean {
 }
 
 /**
+ * Extracts FYERS OAuth v3 `auth_code` from either a raw code or a full pasted Redirect URL.
+ */
+export function extractFyersAuthCode(rawInput: string): string {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed) || trimmed.includes('auth_code=')) {
+    try {
+      const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://dummy.local/?${trimmed.replace(/^\?/, '')}`;
+      const code = new URL(normalized).searchParams.get('auth_code');
+      if (code && code.trim()) return code.trim();
+    } catch {
+      const m = /[?&]auth_code=([^&\s]+)/i.exec(trimmed);
+      if (m?.[1]) return decodeURIComponent(m[1]).trim();
+    }
+  }
+  return trimmed;
+}
+
+async function readStoredRefreshToken(
+  env: WorkerEnv,
+  expectedAppId: string,
+): Promise<FyersStoredRefreshToken | null> {
+  if (!env.DB) return null;
+  if (!(await ensureKvTable(env.DB))) return null;
+  try {
+    const row = await env.DB.prepare('SELECT value_json FROM system_kv_cache WHERE cache_key = ?1')
+      .bind(KV_REFRESH_KEY)
+      .first<{ value_json?: string }>();
+    if (!row?.value_json) return null;
+    const dec = await decryptVaultJson<FyersStoredRefreshToken>(row.value_json, env);
+    if (!dec?.refreshToken || dec.appId !== expectedAppId) return null;
+    if (dec.expiresAtMs <= Date.now()) return null;
+    return dec;
+  } catch {
+    return null;
+  }
+}
+
+async function writeStoredRefreshToken(
+  env: WorkerEnv,
+  appId: string,
+  refreshToken: string,
+): Promise<FyersStoredRefreshToken> {
+  const nowMs = Date.now();
+  const payload: FyersStoredRefreshToken = {
+    appId,
+    refreshToken: refreshToken.trim(),
+    savedAtMs: nowMs,
+    expiresAtMs: nowMs + FYERS_REFRESH_TOKEN_TTL_MS,
+  };
+  const encrypted = await encryptVaultJson(payload, env);
+  await writeKvJson(env.DB, KV_REFRESH_KEY, JSON.parse(encrypted), payload.expiresAtMs);
+  return payload;
+}
+
+/**
+ * Official FYERS API v3 `validate-refresh-token` endpoint (`api-t1.fyers.in`).
+ * Generates a brand-new daily `access_token` using the saved 15-day `refresh_token` + 4-digit PIN,
+ * completely bypassing Vagator web-login datacenter IP rate limits!
+ */
+export async function executeFyersV3RefreshToken(
+  creds: FyersCentralCredentials,
+  refreshToken: string,
+  fetchFn: FyersFetchLike = (i, init) => fetch(i, init),
+): Promise<{
+  ok: boolean;
+  accessToken?: string;
+  refreshToken?: string;
+  message: string;
+  expired?: boolean;
+  rateLimited?: boolean;
+}> {
+  const fullAppId = normalizeFyersAppId(creds.appId);
+  if (!fullAppId || !creds.secretKey || !creds.pin || !refreshToken.trim()) {
+    return {
+      ok: false,
+      message: 'FYERS App ID, Secret Key, PIN, and active 15-day refresh_token are required.',
+    };
+  }
+  const appIdHash = await sha256Hex(`${fullAppId}:${creds.secretKey}`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const res = await fetchFn(`${FYERS_API_BASE}/api/v3/validate-refresh-token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': USER_AGENT,
+      },
+      body: JSON.stringify({
+        grant_type: 'refresh_token',
+        appIdHash,
+        refresh_token: refreshToken.trim(),
+        pin: creds.pin.trim(),
+      }),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let data: { s?: string; code?: number; message?: string; access_token?: string; refresh_token?: string } = {};
+    try {
+      data = text ? (JSON.parse(text) as typeof data) : {};
+    } catch {
+      data = { message: text.slice(0, 200) };
+    }
+    if (res.ok && data.access_token) {
+      return {
+        ok: true,
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token?.trim() || undefined,
+        message: 'Daily FYERS v3 access token refreshed automatically via official 15-day refresh_token.',
+      };
+    }
+    const msg = data.message || `HTTP ${res.status}`;
+    const lower = msg.toLowerCase();
+    const expired =
+      lower.includes('expired') ||
+      lower.includes('invalid refresh') ||
+      lower.includes('invalid token') ||
+      data.code === -16 ||
+      data.code === -17;
+    return {
+      ok: false,
+      message: `FYERS refresh_token failed: ${msg}`,
+      expired,
+      rateLimited: isRateLimitMessage(res.status, msg),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `FYERS validate-refresh-token network error: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function signOAuthState(payload: string, env: WorkerEnv): Promise<string> {
+  const secret = (env.JWT_SECRET || 'insiderview-local-dev-jwt-secret-change-in-production').trim();
+  const hex = await sha256Hex(`fyers-oauth-state:${secret}:${payload}`);
+  return `${payload}.${hex.slice(0, 24)}`;
+}
+
+async function verifyOAuthState(state: string, env: WorkerEnv): Promise<boolean> {
+  const parts = String(state || '').trim().split('.');
+  if (parts.length !== 3 || parts[0] !== 'ivf1') return false;
+  const tsMs = Number(parts[1]);
+  if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > 15 * 60_000) return false;
+  const expected = await signOAuthState(`${parts[0]}.${parts[1]}`, env);
+  return expected === state;
+}
+
+/**
+ * Generates official FYERS API v3 OAuth login URL using stored `FYERS_APP_ID` + `FYERS_REDIRECT_URI`.
+ */
+export async function buildFyersCentralOAuthStart(
+  env: WorkerEnv,
+  workerOrigin: string,
+  opts?: { useWorkerCallback?: boolean },
+): Promise<{
+  ok: boolean;
+  authUrl?: string;
+  redirectUri?: string;
+  isWorkerCallback?: boolean;
+  workerCallbackUrl?: string;
+  error?: string;
+}> {
+  const creds = await resolveCentralFyersCredentials(env);
+  if (!creds?.appId || !creds.secretKey) {
+    return {
+      ok: false,
+      error: 'Configure FYERS App ID and Secret Key first (Cloudflare Secrets or Cloud Vault).',
+    };
+  }
+  const cleanOrigin = workerOrigin.replace(/\/+$/, '');
+  const workerCallbackUrl = `${cleanOrigin}/api/fyers/oauth/callback`;
+  const redirectUri = opts?.useWorkerCallback ? workerCallbackUrl : (creds.redirectUri || DEFAULT_REDIRECT_URI);
+  const isWorkerCallback = redirectUri.toLowerCase().startsWith(workerCallbackUrl.toLowerCase());
+  const state = await signOAuthState(`ivf1.${Date.now()}`, env);
+  const qs = new URLSearchParams({
+    client_id: creds.appId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    state,
+  });
+  return {
+    ok: true,
+    authUrl: `${FYERS_API_BASE}/api/v3/generate-authcode?${qs.toString()}`,
+    redirectUri,
+    isWorkerCallback,
+    workerCallbackUrl,
+  };
+}
+
+/**
+ * Exchanges an official FYERS OAuth `auth_code` (or full Redirect URL) on `api-t1.fyers.in/api/v3/validate-authcode`,
+ * stores today's `access_token` + encrypted 15-day `refresh_token` in Cloudflare D1, and immediately activates all 3 devices!
+ */
+export async function exchangeFyersAuthCodeForCentralHub(
+  env: WorkerEnv,
+  authCodeOrUrl: string,
+  fetchFn: FyersFetchLike = (i, init) => fetch(i, init),
+): Promise<{ ok: boolean; message: string; hasRefreshToken: boolean; status: FyersCentralStatusView }> {
+  const creds = await resolveCentralFyersCredentials(env);
+  if (!creds?.appId || !creds.secretKey) {
+    return {
+      ok: false,
+      message: 'FYERS App ID & Secret Key are not configured on Cloudflare Worker.',
+      hasRefreshToken: false,
+      status: await getFyersCentralStatus(env),
+    };
+  }
+
+  const authCode = extractFyersAuthCode(authCodeOrUrl);
+  if (!authCode || authCode.length < 10) {
+    return {
+      ok: false,
+      message: 'Invalid FYERS auth_code or Redirect URL. Paste the full URL from your browser address bar after FYERS login.',
+      hasRefreshToken: false,
+      status: await getFyersCentralStatus(env),
+    };
+  }
+
+  const appIdHash = await sha256Hex(`${creds.appId}:${creds.secretKey}`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const res = await fetchFn(`${FYERS_API_BASE}/api/v3/validate-authcode`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': USER_AGENT,
+      },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        appIdHash,
+        code: authCode,
+      }),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let data: { s?: string; message?: string; access_token?: string; refresh_token?: string } = {};
+    try {
+      data = text ? (JSON.parse(text) as typeof data) : {};
+    } catch {
+      data = { message: text.slice(0, 200) };
+    }
+    if (!res.ok || !data.access_token) {
+      return {
+        ok: false,
+        message: `FYERS auth_code exchange failed: ${data.message || `HTTP ${res.status}`}. Note: auth_code expires quickly, generate a fresh login if needed.`,
+        hasRefreshToken: false,
+        status: await getFyersCentralStatus(env),
+      };
+    }
+
+    const nowMs = Date.now();
+    const expiresAtMs = computeNextFyersTokenExpiryMs(nowMs);
+    const nextState: FyersCachedTokenState = {
+      appId: creds.appId,
+      accessToken: data.access_token,
+      generatedAtMs: nowMs,
+      expiresAtMs,
+      lastAttemptMs: nowMs,
+      rateLimitedUntilMs: 0,
+      lastError: null,
+    };
+    isolateTokenCache = nextState;
+    await writeKvJson(env.DB, KV_TOKEN_KEY, nextState, expiresAtMs);
+
+    let savedRefresh = false;
+    if (data.refresh_token && data.refresh_token.trim().length > 10) {
+      await writeStoredRefreshToken(env, creds.appId, data.refresh_token);
+      savedRefresh = true;
+    }
+
+    return {
+      ok: true,
+      hasRefreshToken: savedRefresh,
+      message: savedRefresh
+        ? 'FYERS Central Hub LIVE! 15-Day automatic daily token refresh is now active for Desktop, Mobile & Web.'
+        : 'FYERS Central Hub LIVE for today across Desktop, Mobile & Web.',
+      status: await getFyersCentralStatus(env),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `FYERS auth_code network error: ${err instanceof Error ? err.message : String(err)}`,
+      hasRefreshToken: false,
+      status: await getFyersCentralStatus(env),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Handles direct browser redirect from FYERS OAuth (`GET /api/fyers/oauth/callback?auth_code=...&state=...`)
+ * and renders an auto-closing confirmation page.
+ */
+export async function handleFyersCentralOAuthCallback(
+  env: WorkerEnv,
+  url: URL,
+  fetchFn: FyersFetchLike = (i, init) => fetch(i, init),
+): Promise<Response> {
+  const renderHtml = (ok: boolean, title: string, detail: string) =>
+    new Response(
+      `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${title} — Insiderview</title>
+<style>
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0B101B; color:#E5E7EB; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  .card { max-width:420px; width:calc(100% - 32px); background:#111827; border:1px solid #1F2937; border-radius:16px; padding:26px; text-align:center; box-shadow:0 20px 50px rgba(0,0,0,0.5); }
+  .badge { width:48px; height:48px; border-radius:999px; margin:0 auto 14px; display:grid; place-items:center; font-size:24px; font-weight:800; background:${ok ? 'rgba(16,185,129,0.18)' : 'rgba(239,68,68,0.18)'}; color:${ok ? '#10B981' : '#EF4444'}; }
+  h1 { margin:0 0 8px; font-size:19px; color:#FFFFFF; }
+  p { margin:0; font-size:13px; color:#9CA3AF; line-height:1.5; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${ok ? '✓' : '!'}</div>
+    <h1>${title}</h1>
+    <p>${detail}</p>
+  </div>
+  ${ok ? '<script>setTimeout(function(){ try{window.close();}catch(e){} }, 1200);</script>' : ''}
+</body>
+</html>`,
+      {
+        status: ok ? 200 : 400,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+      },
+    );
+
+  const state = url.searchParams.get('state') || '';
+  const authCode = url.searchParams.get('auth_code') || '';
+  if (!(await verifyOAuthState(state, env))) {
+    return renderHtml(false, 'FYERS Session Expired', 'OAuth state expired or invalid. Please click Authorize FYERS again from Insiderview.');
+  }
+  if (!authCode) {
+    return renderHtml(false, 'FYERS Authorization Cancelled', 'No auth_code returned by FYERS. Please retry from Insiderview.');
+  }
+
+  const exchanged = await exchangeFyersAuthCodeForCentralHub(env, authCode, fetchFn);
+  if (!exchanged.ok) {
+    return renderHtml(false, 'FYERS Connection Failed', exchanged.message);
+  }
+  return renderHtml(
+    true,
+    'FYERS Central Hub Connected',
+    'Desktop, Mobile & Web are now LIVE with 15-day automatic daily token refresh. You can close this tab.',
+  );
+}
+
+/**
  * Executes the official 5-step FYERS API v3 automated TOTP login flow using Web Crypto.
  */
 export async function executeFyersV3TotpLogin(
@@ -491,6 +864,7 @@ export async function executeFyersV3TotpLogin(
 ): Promise<{
   ok: boolean;
   accessToken?: string;
+  refreshToken?: string;
   message: string;
   rateLimited?: boolean;
 }> {
@@ -652,9 +1026,9 @@ export async function executeFyersV3TotpLogin(
       };
     }
 
-    // Step 5: Exchange auth_code for final v3 access_token
+    // Step 5: Exchange auth_code for final v3 access_token (+ 15-day refresh_token)
     const appIdHash = await sha256Hex(`${fullAppId}:${creds.secretKey}`);
-    const step5 = await postJson<{ access_token?: string; message?: string }>(
+    const step5 = await postJson<{ access_token?: string; refresh_token?: string; message?: string }>(
       `${FYERS_API_BASE}/api/v3/validate-authcode`,
       {
         grant_type: 'authorization_code',
@@ -671,6 +1045,7 @@ export async function executeFyersV3TotpLogin(
     return {
       ok: true,
       accessToken: finalToken,
+      refreshToken: step5.data?.refresh_token?.trim() || undefined,
       message: 'Central FYERS v3 auto-token generated successfully.',
     };
   } catch (err) {
@@ -714,7 +1089,61 @@ export async function getCentralFyersAuthHeader(
     if (!forceRefresh && stored.accessToken && stored.expiresAtMs > nowMs + 60_000) {
       return `${creds.appId}:${stored.accessToken}`;
     }
-    // Enforce rate-limit lockout cooldown & retry spacing unless explicitly forced by user
+  }
+
+  // 2b. Priority #1 Auto-Refresh: Official FYERS API v3 15-Day `validate-refresh-token` (`api-t1.fyers.in`)
+  //     Works reliably from Cloudflare Edge IPs with ZERO Vagator web-login IP blocks!
+  const storedRefresh = await readStoredRefreshToken(env, creds.appId);
+  const activeRefreshToken = creds.refreshToken || storedRefresh?.refreshToken || '';
+  if (activeRefreshToken && creds.secretKey && creds.pin) {
+    const recentlyFailedRefresh =
+      !forceRefresh &&
+      stored &&
+      stored.appId === creds.appId &&
+      !stored.accessToken &&
+      stored.lastError?.includes('refresh_token') &&
+      nowMs - stored.lastAttemptMs < 60_000;
+    if (!recentlyFailedRefresh) {
+      const refRes = await executeFyersV3RefreshToken(creds, activeRefreshToken, fetchFn);
+      if (refRes.ok && refRes.accessToken) {
+        const expiresAtMs = computeNextFyersTokenExpiryMs(nowMs);
+        const nextState: FyersCachedTokenState = {
+          appId: creds.appId,
+          accessToken: refRes.accessToken,
+          generatedAtMs: nowMs,
+          expiresAtMs,
+          lastAttemptMs: nowMs,
+          rateLimitedUntilMs: 0,
+          lastError: null,
+        };
+        isolateTokenCache = nextState;
+        await writeKvJson(env.DB, KV_TOKEN_KEY, nextState, expiresAtMs);
+        if (refRes.refreshToken && !creds.refreshToken) {
+          await writeStoredRefreshToken(env, creds.appId, refRes.refreshToken);
+        }
+        return `${creds.appId}:${refRes.accessToken}`;
+      }
+      if (refRes.expired && !creds.refreshToken) {
+        await deleteKvKey(env.DB, KV_REFRESH_KEY);
+      }
+      const failedRefState: FyersCachedTokenState = {
+        appId: creds.appId,
+        accessToken: '',
+        generatedAtMs: stored?.generatedAtMs ?? 0,
+        expiresAtMs: 0,
+        lastAttemptMs: nowMs,
+        rateLimitedUntilMs: refRes.rateLimited ? nowMs + 5 * 60_000 : 0,
+        lastError: refRes.message,
+      };
+      isolateTokenCache = failedRefState;
+      await writeKvJson(env.DB, KV_TOKEN_KEY, failedRefState, nowMs + 10 * 60_000);
+      return null;
+    }
+    return null;
+  }
+
+  // Enforce Vagator rate-limit lockout cooldown & retry spacing for TOTP fallback
+  if (stored && stored.appId === creds.appId) {
     if (stored.rateLimitedUntilMs > nowMs) {
       return null;
     }
@@ -731,7 +1160,7 @@ export async function getCentralFyersAuthHeader(
     return null;
   }
 
-  // 4. Auto-generate today's FYERS v3 access token via 5-step TOTP
+  // 4. Fallback: Auto-generate today's FYERS v3 access token via 5-step TOTP
   const loginRes = await executeFyersV3TotpLogin(creds, fetchFn);
   if (loginRes.ok && loginRes.accessToken) {
     const expiresAtMs = computeNextFyersTokenExpiryMs(nowMs);
@@ -746,6 +1175,9 @@ export async function getCentralFyersAuthHeader(
     };
     isolateTokenCache = nextState;
     await writeKvJson(env.DB, KV_TOKEN_KEY, nextState, expiresAtMs);
+    if (loginRes.refreshToken) {
+      await writeStoredRefreshToken(env, creds.appId, loginRes.refreshToken);
+    }
     return `${creds.appId}:${loginRes.accessToken}`;
   }
 
@@ -792,6 +1224,9 @@ export async function getFyersCentralStatus(env: WorkerEnv): Promise<FyersCentra
       connected: false,
       fyersIdMasked: null,
       appIdMasked: null,
+      redirectUri: null,
+      hasRefreshToken: false,
+      refreshTokenExpiresAtIso: null,
       expiresAtIso: null,
       generatedAtMs: null,
       lastError: null,
@@ -802,11 +1237,13 @@ export async function getFyersCentralStatus(env: WorkerEnv): Promise<FyersCentra
   const stored =
     (isolateTokenCache && isolateTokenCache.appId === creds.appId ? isolateTokenCache : null) ??
     (await readKvJson<FyersCachedTokenState>(env.DB, KV_TOKEN_KEY));
+  const storedRefresh = await readStoredRefreshToken(env, creds.appId);
   const nowMs = Date.now();
   const hasValidStored = Boolean(
     stored && stored.appId === creds.appId && stored.accessToken && stored.expiresAtMs > nowMs + 60_000,
   );
   const connected = hasValidStored || Boolean(creds.accessToken);
+  const hasRefreshToken = Boolean(creds.refreshToken || storedRefresh?.refreshToken);
 
   return {
     configured: true,
@@ -814,6 +1251,9 @@ export async function getFyersCentralStatus(env: WorkerEnv): Promise<FyersCentra
     connected,
     fyersIdMasked: maskSecretIdentifier(creds.fyersId),
     appIdMasked: maskSecretIdentifier(creds.appId),
+    redirectUri: creds.redirectUri || DEFAULT_REDIRECT_URI,
+    hasRefreshToken,
+    refreshTokenExpiresAtIso: storedRefresh ? new Date(storedRefresh.expiresAtMs).toISOString() : null,
     expiresAtIso: hasValidStored && stored ? new Date(stored.expiresAtMs).toISOString() : null,
     generatedAtMs: hasValidStored && stored ? stored.generatedAtMs : null,
     lastError: hasValidStored ? null : stored?.lastError ?? null,
@@ -930,6 +1370,7 @@ export async function clearFyersCentralVaultConfig(env: WorkerEnv): Promise<Fyer
   isolateTokenCache = null;
   await deleteKvKey(env.DB, KV_CREDS_KEY);
   await deleteKvKey(env.DB, KV_TOKEN_KEY);
+  await deleteKvKey(env.DB, KV_REFRESH_KEY);
   return getFyersCentralStatus(env);
 }
 

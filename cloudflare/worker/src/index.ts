@@ -33,11 +33,14 @@ import {
   pruneExpiredAuthArtifacts,
 } from './authOAuthOtp';
 import {
+  buildFyersCentralOAuthStart,
   clearFyersCentralVaultConfig,
   ensureCentralFyersTokenFresh,
+  exchangeFyersAuthCodeForCentralHub,
   fetchFyersCentralDepth,
   getCentralFyersAuthHeader,
   getFyersCentralStatus,
+  handleFyersCentralOAuthCallback,
   resolveCentralFyersCredentials,
   saveFyersCentralVaultConfig,
 } from './fyersCentral';
@@ -692,6 +695,31 @@ export async function handleWorkerRequest(
   if (pathname === '/api/fyers/status' && request.method === 'GET') {
     const status = await getFyersCentralStatus(env);
     return jsonResponse({ ok: true, ...status }, 200, cors, { 'Cache-Control': 'no-store' });
+  }
+
+  if (pathname === '/api/fyers/oauth/start' && request.method === 'GET') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Sign in to Insiderview Cloud Sync first.' }, 401, cors);
+    }
+    const useWorkerCallback = url.searchParams.get('useWorkerCallback') === '1';
+    const out = await buildFyersCentralOAuthStart(env, url.origin, { useWorkerCallback });
+    return jsonResponse(out, out.ok ? 200 : 400, cors, { 'Cache-Control': 'no-store' });
+  }
+
+  if (pathname === '/api/fyers/oauth/callback' && request.method === 'GET') {
+    return handleFyersCentralOAuthCallback(env, url, fetchFn);
+  }
+
+  if (pathname === '/api/fyers/oauth/exchange' && request.method === 'POST') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Sign in to Insiderview Cloud Sync first.' }, 401, cors);
+    }
+    const body = await readJsonBody<{ authCodeOrUrl?: string }>(request);
+    const raw = String(body?.authCodeOrUrl || '').trim();
+    const out = await exchangeFyersAuthCodeForCentralHub(env, raw, fetchFn);
+    return jsonResponse(out, out.ok ? 200 : 400, cors, { 'Cache-Control': 'no-store' });
   }
 
   if (pathname === '/api/fyers/central-config' && request.method === 'POST') {
