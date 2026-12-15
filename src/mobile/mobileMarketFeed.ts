@@ -229,6 +229,64 @@ export async function fetchMobileOhlcCandles(
     let liveLtp = meta?.ltp && meta.ltp > 0 ? meta.ltp : undefined;
     let liveIv = meta?.iv && meta.iv > 0 ? meta.iv : undefined;
 
+    // Priority 1 for NSE Option Strikes: Fetch genuine exchange OHLC candles directly from Central FYERS Hub
+    if (!isCoinDcxOpt && cleanWorkerOpt && meta?.fyersContractSymbol) {
+      try {
+        const fQs = new URLSearchParams({
+          provider: 'FYERS',
+          symbol: meta.fyersContractSymbol,
+          timeframe,
+          limit: String(Math.min(limit, 400)),
+          align: 'mobile',
+        });
+        if (safeEndTimeMs) fQs.set('endTimeMs', String(safeEndTimeMs));
+        const fRes = await fetchWithTimeout(
+          fetchFn,
+          `${cleanWorkerOpt}/api/market/candles?${fQs.toString()}`,
+          9_500,
+          signal,
+        );
+        if (fRes.ok) {
+          const fJson = (await fRes.json()) as {
+            ok?: boolean;
+            candles?: Array<{
+              openTimeMs: number;
+              open: number;
+              high: number;
+              low: number;
+              close: number;
+              volume: number;
+              isComplete?: boolean;
+            }>;
+          };
+          if (fJson.ok && Array.isArray(fJson.candles) && fJson.candles.length >= 3) {
+            const realOptCandles: CanonicalCandle[] = fJson.candles.map((c) => ({
+              instrumentId: entry.id,
+              symbol: entry.symbol,
+              provider: entry.provider,
+              productType: 'OPTIONS',
+              timeframe,
+              openTimeMs: c.openTimeMs,
+              open: c.open,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+              volume: c.volume,
+              isComplete: c.isComplete !== false,
+              source: 'fyers_option_live',
+              ingestedAt: nowIso,
+            }));
+            return {
+              source: 'cloudflare_proxy',
+              candles: sanitizeAndAlignMobileCandles(realOptCandles, entry, timeframe),
+            };
+          }
+        }
+      } catch {
+        // Fall through cleanly to underlying + Black-Scholes derived candles
+      }
+    }
+
     if (cleanWorkerOpt) {
       const uQs = new URLSearchParams({
         provider: isCoinDcxOpt ? 'BINANCE_SPOT' : 'FYERS',
@@ -809,6 +867,36 @@ export function subscribeMobileLiveCandle(
     const pollOptionLtp = async () => {
       if (closed || !cleanWorker || !appIsActive) return;
       try {
+        // Fast 1-symbol live FYERS quote when canonical FYERS option symbol is known
+        const fyersSym = !isCoinDcxOpt ? entry.optionMeta?.fyersContractSymbol : undefined;
+        if (fyersSym) {
+          const qRes = await fetch(
+            `${cleanWorker}/api/market/quote?provider=FYERS&symbol=${encodeURIComponent(fyersSym)}&live=1`,
+            { headers: { Accept: 'application/json' } },
+          );
+          if (qRes.ok && !closed) {
+            const qJson = (await qRes.json()) as {
+              ok?: boolean;
+              price?: number;
+              bid?: number | null;
+              ask?: number | null;
+              updatedAtMs?: number;
+            };
+            if (qJson?.ok && typeof qJson.price === 'number' && qJson.price > 0) {
+              applyLivePriceTick(
+                qJson.price,
+                0,
+                qJson.updatedAtMs || Date.now(),
+                typeof qJson.bid === 'number' ? qJson.bid : null,
+                typeof qJson.ask === 'number' ? qJson.ask : null,
+                'fyers_option_live',
+              );
+              callbacks?.onStateChange?.('CONNECTED', 'REST_FALLBACK');
+              return;
+            }
+          }
+        }
+
         const qs = new URLSearchParams({ underlying, provider: optProvider });
         if (expiry) qs.set('expiry', expiry);
         const res = await fetch(`${cleanWorker}/api/options/chain?${qs.toString()}`, {

@@ -27,6 +27,14 @@ export interface WorkerEnv {
   WEB_APP_ORIGIN?: string;
   /** Local dev / automated test only — NEVER set to "true" in production */
   ALLOW_DEV_OTP_PREVIEW?: string;
+  /** Optional Cloudflare Worker Secrets for centralized FYERS v3 auto-token hub */
+  FYERS_APP_ID?: string;
+  FYERS_SECRET_KEY?: string;
+  FYERS_ID?: string;
+  FYERS_PIN?: string;
+  FYERS_TOTP_KEY?: string;
+  FYERS_REDIRECT_URI?: string;
+  FYERS_ACCESS_TOKEN?: string;
 }
 
 export type SyncEntityType = 'drawing' | 'indicator' | 'alert' | 'watchlist' | 'preference';

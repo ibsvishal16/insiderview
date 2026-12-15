@@ -3190,6 +3190,10 @@ export const MobileApp: React.FC = () => {
         volume: payload.leg.volume,
         bid: payload.leg.bid,
         ask: payload.leg.ask,
+        fyersContractSymbol:
+          isNse && /^(?:NSE|BSE|MCX):/i.test(String(payload.leg.symbol || '').trim())
+            ? String(payload.leg.symbol).trim().toUpperCase()
+            : undefined,
       };
       const entry = registerOptionSymbolEntry(meta);
       setActivePaperAccountId(isNse ? 'nse_inr' : 'coindcx_usd');
@@ -3277,6 +3281,10 @@ export const MobileApp: React.FC = () => {
         volume: payload.leg.volume,
         bid: payload.leg.bid,
         ask: payload.leg.ask,
+        fyersContractSymbol:
+          isNse && /^(?:NSE|BSE|MCX):/i.test(String(payload.leg.symbol || '').trim())
+            ? String(payload.leg.symbol).trim().toUpperCase()
+            : undefined,
       };
       const entry = registerOptionSymbolEntry(meta);
 
@@ -3913,7 +3921,7 @@ export const MobileApp: React.FC = () => {
     const bid = meta.bid && meta.bid > 0 ? meta.bid : Math.max(0.05, Math.round((liveLtp - tick) * 20) / 20);
     const ask = meta.ask && meta.ask >= bid ? meta.ask : Math.round((liveLtp + tick) * 20) / 20;
     const activeLeg: MobileOptionLeg = {
-      symbol: activeSymbol.symbol,
+      symbol: meta.fyersContractSymbol || activeSymbol.symbol,
       strike: meta.strike,
       side: meta.side,
       expiry: meta.expiry,
@@ -8619,6 +8627,7 @@ export const MobileApp: React.FC = () => {
             initialSide={activeSymbol.optionMeta.side}
             spotPrice={activeSymbol.optionMeta.strike}
             lotSize={activeSymbol.optionMeta.lotSize}
+            workerBaseUrl={cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL}
             isLiveMarket={isMarketOpen}
             hapticsEnabled={hapticsEnabled}
             isFavorite={favorites.includes(

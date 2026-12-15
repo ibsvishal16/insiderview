@@ -2203,6 +2203,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
           initialSide={detailTarget.side}
           spotPrice={snapshot?.spotPrice ?? detailTarget.row.strike}
           lotSize={lotSize}
+          workerBaseUrl={workerBaseUrl}
           isLiveMarket={isNse ? isNseMarketOpenIst() : true}
           hapticsEnabled={hapticsEnabled}
           isFavorite={favorites.includes(

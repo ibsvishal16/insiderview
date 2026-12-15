@@ -16,6 +16,8 @@
  */
 
 import { fetchYahooChartRaw, resolveYahooNseSymbol, type FetchLike } from './marketProxy';
+import { fetchFyersCentralOptionChainRaw } from './fyersCentral';
+import type { WorkerEnv } from './types';
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -1302,8 +1304,179 @@ async function fetchNseOptionChainInternal(
   spotHint: number | undefined,
   fetchFn: FetchLike,
   existingSession?: { host: string; cookie: string } | null,
+  env?: WorkerEnv,
 ): Promise<EdgeOptionChainSnapshot> {
   const nowMs = Date.now();
+
+  // Priority 1: Centralized FYERS API v3 Auto-Token Hub (bypasses NSE Akamai firewall cleanly on Cloudflare Edge!)
+  if (env) {
+    try {
+      const fyersRaw = await fetchFyersCentralOptionChainRaw(env, underlying, requestedExpiry, fetchFn);
+      if (fyersRaw && fyersRaw.optionsChain.length > 0) {
+        const expiryMetaList: Array<{ code: string; formatted: string; dte: number; label?: string; ms: number }> = [];
+        for (const e of fyersRaw.expiryData) {
+          const code = String(e.date || '').trim();
+          if (!code) continue;
+          const ms = parseNseExpiryMs(code);
+          expiryMetaList.push({
+            code,
+            formatted: formatExpiryReadable(ms),
+            dte: computeDte(ms, nowMs),
+            label: e.expiry_flag === 'M' ? 'Monthly' : e.expiry_flag === 'W' ? 'Weekly' : undefined,
+            ms,
+          });
+        }
+        expiryMetaList.sort((a, b) => a.ms - b.ms);
+        const matchedMeta =
+          requestedExpiry && expiryMetaList.length > 0
+            ? expiryMetaList.find(
+                (m) =>
+                  m.code.toUpperCase() === requestedExpiry.toUpperCase() ||
+                  m.formatted.toUpperCase() === requestedExpiry.toUpperCase(),
+              )
+            : undefined;
+        const selectedMeta = matchedMeta ?? expiryMetaList[0] ?? null;
+        const selectedExpiry = selectedMeta?.code ?? requestedExpiry;
+        const selectedFormatted = selectedMeta?.formatted ?? selectedExpiry;
+        const dte = selectedMeta?.dte ?? 1;
+
+        const rawLegs = fyersRaw.optionsChain;
+        const spotLeg = rawLegs.find((l) => l.strike_price === -1 || !l.option_type);
+        const spotPrice =
+          Number.isFinite(Number(spotLeg?.ltp)) && Number(spotLeg?.ltp) > 0
+            ? Number(spotLeg!.ltp)
+            : Number.isFinite(Number(spotHint)) && Number(spotHint) > 0
+              ? Number(spotHint)
+              : 0;
+        const spotChange24hPct = Number.isFinite(Number(spotLeg?.ltpchp)) ? roundNum(Number(spotLeg!.ltpchp), 2) : 0;
+
+        type FyersLeg = (typeof rawLegs)[number];
+        const byStrike = new Map<number, { ce?: FyersLeg; pe?: FyersLeg }>();
+        for (const leg of rawLegs) {
+          const strike = Number(leg.strike_price);
+          if (!Number.isFinite(strike) || strike <= 0) continue;
+          const optType = String(leg.option_type || '').toUpperCase();
+          if (optType !== 'CE' && optType !== 'PE') continue;
+          let bucket = byStrike.get(strike);
+          if (!bucket) {
+            bucket = {};
+            byStrike.set(strike, bucket);
+          }
+          if (optType === 'CE') bucket.ce = leg;
+          else bucket.pe = leg;
+        }
+
+        const sortedStrikes = Array.from(byStrike.keys()).sort((a, b) => a - b);
+        if (sortedStrikes.length > 0) {
+          let closestStrike = sortedStrikes[0];
+          let minDiff = Number.POSITIVE_INFINITY;
+          for (const st of sortedStrikes) {
+            const diff = Math.abs(st - spotPrice);
+            if (diff < minDiff) {
+              minDiff = diff;
+              closestStrike = st;
+            }
+          }
+
+          const rows: EdgeOptionStrikeRow[] = sortedStrikes.map((strike) => {
+            const pair = byStrike.get(strike)!;
+            return {
+              strike,
+              isAtm: strike === closestStrike,
+              distanceFromSpotPct: spotPrice > 0 ? roundNum(((strike - spotPrice) / spotPrice) * 100, 2) : 0,
+              call: buildLegQuote({
+                symbol: pair.ce?.symbol || `NSE:${underlying}${selectedExpiry}${strike}CE`,
+                strike,
+                side: 'CALL',
+                expiry: selectedExpiry,
+                expiryDateFormatted: selectedFormatted,
+                dte,
+                spotPrice,
+                ltp: Number(pair.ce?.ltp ?? 0),
+                bid: Number(pair.ce?.bid ?? 0),
+                ask: Number(pair.ce?.ask ?? 0),
+                exchangeIvPct: Number(pair.ce?.iv ?? 0),
+                oi: Number(pair.ce?.oi ?? 0),
+                oiChange: Number(pair.ce?.oich ?? 0),
+                oiChangePct: Number(pair.ce?.oichp ?? 0),
+                volume: Number(pair.ce?.volume ?? 0),
+                riskFreeRate: 0.065,
+              }),
+              put: buildLegQuote({
+                symbol: pair.pe?.symbol || `NSE:${underlying}${selectedExpiry}${strike}PE`,
+                strike,
+                side: 'PUT',
+                expiry: selectedExpiry,
+                expiryDateFormatted: selectedFormatted,
+                dte,
+                spotPrice,
+                ltp: Number(pair.pe?.ltp ?? 0),
+                bid: Number(pair.pe?.bid ?? 0),
+                ask: Number(pair.pe?.ask ?? 0),
+                exchangeIvPct: Number(pair.pe?.iv ?? 0),
+                oi: Number(pair.pe?.oi ?? 0),
+                oiChange: Number(pair.pe?.oich ?? 0),
+                oiChangePct: Number(pair.pe?.oichp ?? 0),
+                volume: Number(pair.pe?.volume ?? 0),
+                riskFreeRate: 0.065,
+              }),
+            };
+          });
+
+          // FYERS options-chain-v3 reports OI in shares/quantity (already multiplied by lot size) -> multiplier = 1
+          const contractMultiplier = 1;
+          const analytics = computeChainAnalytics(rows, spotPrice, contractMultiplier);
+          const cleanExpiryMeta = expiryMetaList.slice(0, 12).map(({ code, formatted, dte: d, label }) => ({
+            code,
+            formatted,
+            dte: d,
+            ...(label ? { label } : {}),
+          }));
+          return {
+            underlying,
+            provider: 'NSE',
+            exchange: 'NSE',
+            spotPrice: roundNum(spotPrice, 2),
+            spotChange24hPct,
+            status: 'LIVE',
+            statusReason: null,
+            coverageStatus: 'FULL',
+            availableExpiries: cleanExpiryMeta.map((m) => m.code),
+            availableExpiriesMeta: cleanExpiryMeta,
+            selectedExpiry,
+            dte,
+            strikes: rows,
+            totalCallOi: analytics.totalCallOi,
+            totalPutOi: analytics.totalPutOi,
+            pcrRatio: analytics.pcrRatio,
+            maxPainStrike: analytics.maxPainStrike,
+            gammaFlipStrike: analytics.gammaFlipStrike,
+            estimatedGammaFlipStrike: analytics.gammaFlipStrike,
+            callGammaWallStrike: analytics.callOiWallStrike,
+            callGexWallStrike: analytics.callGexWallStrike,
+            putGammaWallStrike: analytics.putOiWallStrike,
+            putGexWallStrike: analytics.putGexWallStrike,
+            netGexUsd: analytics.netGexUsd,
+            contractMultiplier,
+            quoteCurrency: 'INR',
+            updatedAtMs: nowMs,
+            source: 'FYERS_V3_CENTRAL_LIVE',
+            dataProvenance: 'EXCHANGE_REAL',
+            isStale: false,
+            priceStatus: 'LIVE',
+            ivStatus: 'LIVE',
+            oiStatus: 'LIVE',
+            gexStatus: 'MODELLED',
+            providerTimestampMs: nowMs,
+            observationTimeStatus: 'CONFIRMED',
+          };
+        }
+      }
+    } catch {
+      // Fall back cleanly to NSE direct / Yahoo Spot below
+    }
+  }
+
   const session = existingSession !== undefined ? existingSession : await acquireNseSession(fetchFn);
   if (session) {
     const info = await fetchNseApiJson<{ expiryDates?: string[] }>(
@@ -1488,6 +1661,7 @@ export async function fetchEdgeOptionChain(
   params: { underlying?: string; provider?: string; expiry?: string; spotPrice?: number },
   fetchFn: FetchLike = (i, init) => fetch(i, init),
   sharedDeribitCache?: Map<string, DeribitBookSummaryItem[]>,
+  env?: WorkerEnv,
 ): Promise<EdgeOptionChainSnapshot> {
   const rawProv = String(params.provider || 'DERIBIT').trim().toUpperCase();
   const provider: 'NSE' | 'FYERS' | 'DERIBIT' | 'COINDCX' =
@@ -1504,7 +1678,7 @@ export async function fetchEdgeOptionChain(
   const expiry = String(params.expiry || '').trim();
 
   if (provider === 'NSE' || provider === 'FYERS') {
-    return fetchNseOptionChainInternal(underlying, expiry, params.spotPrice, fetchFn);
+    return fetchNseOptionChainInternal(underlying, expiry, params.spotPrice, fetchFn, undefined, env);
   }
 
   if (provider === 'COINDCX') {
@@ -1552,6 +1726,7 @@ export async function fetchEdgeOptionChain(
 export async function fetchEdgeOptionWalls(
   params: { market?: string; thresholdPct?: number; wallFilter?: string },
   fetchFn: FetchLike = (i, init) => fetch(i, init),
+  env?: WorkerEnv,
 ): Promise<Record<string, unknown>> {
   const rawMarket = String(params.market || 'ALL').trim().toUpperCase();
   const market: 'ALL' | 'NSE' | 'CRYPTO' =
@@ -1588,15 +1763,14 @@ export async function fetchEdgeOptionWalls(
   const nsePromise =
     market === 'ALL' || market === 'NSE'
       ? (async () => {
-          const session = await acquireNseSession(fetchFn);
-          if (!session) return;
-          // Probe NIFTY first; only fan out if NSE accepts cloud edge session
-          const nifty = await fetchNseOptionChainInternal('NIFTY', '', undefined, fetchFn, session).catch(() => null);
+          // Try Central FYERS first without needing NSE Akamai cookies; fall back to NSE session if FYERS unconfigured
+          const nifty = await fetchNseOptionChainInternal('NIFTY', '', undefined, fetchFn, undefined, env).catch(() => null);
           if (!nifty || nifty.status === 'UNAVAILABLE' || nifty.strikes.length === 0) return;
           collected.push({ market: 'NSE', chain: nifty });
+          const sharedSession = nifty.source === 'FYERS_V3_CENTRAL_LIVE' ? null : await acquireNseSession(fetchFn);
           const more = await Promise.all(
             ['BANKNIFTY', 'FINNIFTY', 'RELIANCE', 'HDFCBANK'].map((sym) =>
-              fetchNseOptionChainInternal(sym, '', undefined, fetchFn, session).catch(() => null),
+              fetchNseOptionChainInternal(sym, '', undefined, fetchFn, sharedSession, env).catch(() => null),
             ),
           );
           for (const ch of more) {

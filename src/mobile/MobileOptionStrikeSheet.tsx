@@ -1,4 +1,4 @@
-import React, { memo, useMemo, useState } from 'react';
+import React, { memo, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -22,6 +22,10 @@ import {
   getIndianLotSize,
 } from '../services/trading/DualPaperAccounts';
 import { triggerMobileHaptic } from './mobileNativeBridge';
+import {
+  fetchFyersCentralDepthFromWorker,
+  type FyersCentralDepthResponse,
+} from '../services/fyersCentralClient';
 
 export interface MobileOptionStrikeSheetProps {
   palette: MobilePalette;
@@ -31,6 +35,7 @@ export interface MobileOptionStrikeSheetProps {
   initialSide: 'CALL' | 'PUT';
   spotPrice: number;
   lotSize?: number;
+  workerBaseUrl?: string;
   isLiveMarket: boolean;
   hapticsEnabled: boolean;
   isFavorite?: boolean;
@@ -55,6 +60,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
   initialSide,
   spotPrice,
   lotSize: lotSizeProp,
+  workerBaseUrl,
   isLiveMarket,
   hapticsEnabled,
   isFavorite = false,
@@ -68,9 +74,30 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
   const [activeSide, setActiveSide] = useState<'CALL' | 'PUT'>(initialSide);
   const [lots, setLots] = useState<number>(1);
   const [depthOpen, setDepthOpen] = useState<boolean>(true);
+  const [liveFyersDepth, setLiveFyersDepth] = useState<FyersCentralDepthResponse | null>(null);
 
   const isNse = provider === 'NSE';
   const leg = activeSide === 'CALL' ? row.call : row.put;
+
+  // Fetch genuine 5-level Exchange L2 Market Depth from Central FYERS Hub when NSE contract is open
+  useEffect(() => {
+    setLiveFyersDepth(null);
+    if (!isNse || !workerBaseUrl) return;
+    const rawSym = String(leg.symbol || '').trim();
+    if (!rawSym || !/^(?:NSE|BSE|MCX):/i.test(rawSym)) return;
+
+    const controller = new AbortController();
+    let cancelled = false;
+    void fetchFyersCentralDepthFromWorker(workerBaseUrl, rawSym, controller.signal).then((res) => {
+      if (!cancelled && res) {
+        setLiveFyersDepth(res);
+      }
+    });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [isNse, workerBaseUrl, leg.symbol]);
   const lotSize = useMemo(
     () => (isNse ? lotSizeProp || getIndianLotSize(underlying, true) : 1),
     [isNse, lotSizeProp, underlying],
@@ -103,7 +130,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
     [provider, underlying, leg.expiry, leg.strike, activeSide],
   );
 
-  const depth = useMemo(
+  const fallbackDepth = useMemo(
     () =>
       buildOptionMarketDepth({
         ltp: leg.ltp,
@@ -117,6 +144,8 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
       }),
     [leg.ltp, leg.bid, leg.ask, leg.oi, leg.volume, lotSize, leg.iv, leg.strike],
   );
+  const depth = liveFyersDepth ?? fallbackDepth;
+  const effectiveLtp = liveFyersDepth && liveFyersDepth.ltp > 0 ? liveFyersDepth.ltp : leg.ltp;
 
   const buyMargin = useMemo(
     () =>
@@ -226,7 +255,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                 data-testid="strike-sheet-ltp"
                 style={{ fontSize: 24, fontWeight: 900, color: P.textStrong, lineHeight: 1.1 }}
               >
-                {fmtPx(leg.ltp)}
+                {fmtPx(effectiveLtp)}
               </span>
               <span
                 style={{
@@ -400,16 +429,17 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <span style={{ fontSize: 13.5, fontWeight: 800 }}>Markets Depth</span>
               <span
+                data-testid="strike-sheet-depth-badge"
                 style={{
                   fontSize: 9.5,
                   fontWeight: 700,
                   padding: '1px 6px',
                   borderRadius: 99,
-                  backgroundColor: P.surfaceAlt,
-                  color: P.muted,
+                  backgroundColor: liveFyersDepth ? 'rgba(16, 185, 129, 0.16)' : P.surfaceAlt,
+                  color: liveFyersDepth ? P.green : P.muted,
                 }}
               >
-                Live Bid/Ask Ladder
+                {liveFyersDepth ? 'LIVE L2 · FYERS' : 'Live Bid/Ask Ladder'}
               </span>
             </div>
             {depthOpen ? <ChevronUp size={15} color={P.muted} /> : <ChevronDown size={15} color={P.muted} />}

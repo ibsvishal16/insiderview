@@ -115,6 +115,8 @@ export interface OptionChainQueryParams {
 export interface OptionChainServiceOptions {
   fetchFn?: FeedFetchFn;
   getFyersCredentials?: () => FyersCredentials | null;
+  /** Optional Insiderview Cloudflare Worker URL for centralized FYERS auto-token option chain fallback */
+  centralCloudWorkerUrl?: string;
   timeoutMs?: number;
   cacheTtlMs?: number;
 }
@@ -690,6 +692,7 @@ interface NseLegRaw {
 export class OptionChainService {
   private readonly fetchFn: FeedFetchFn;
   private readonly getFyersCredentials?: () => FyersCredentials | null;
+  private readonly centralCloudWorkerUrl: string | null;
   private readonly timeoutMs: number;
   private readonly cacheTtlMs: number;
 
@@ -723,6 +726,9 @@ export class OptionChainService {
   constructor(options: OptionChainServiceOptions = {}) {
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.getFyersCredentials = options.getFyersCredentials;
+    this.centralCloudWorkerUrl = options.centralCloudWorkerUrl
+      ? options.centralCloudWorkerUrl.trim().replace(/\/+$/, '') || null
+      : null;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
   }
@@ -885,6 +891,35 @@ export class OptionChainService {
       const fyersResult = await this.fetchFyersV3OptionChain(underlying, requestedExpiry, authHeader, spotHint);
       if (fyersResult && fyersResult.strikes.length > 0) {
         return fyersResult;
+      }
+    }
+
+    // Priority 2: Centralized FYERS Auto-Token Cloud Hub (if configured on Cloudflare Worker)
+    if (this.centralCloudWorkerUrl) {
+      try {
+        const qs = new URLSearchParams({ provider: 'NSE', underlying });
+        if (requestedExpiry) qs.set('expiry', requestedExpiry);
+        if (typeof spotHint === 'number' && Number.isFinite(spotHint) && spotHint > 0) {
+          qs.set('spot_price', String(spotHint));
+        }
+        const res = await this.fetchFn(`${this.centralCloudWorkerUrl}/api/options/chain?${qs.toString()}`, {
+          headers: { Accept: 'application/json', 'User-Agent': BROWSER_UA },
+          signal: AbortSignal.timeout(Math.min(this.timeoutMs, 8_000)),
+        });
+        if (res.ok) {
+          const snap = (await res.json()) as OptionChainSnapshotDTO;
+          if (
+            snap &&
+            snap.status === 'LIVE' &&
+            snap.source === 'FYERS_V3_CENTRAL_LIVE' &&
+            Array.isArray(snap.strikes) &&
+            snap.strikes.length > 0
+          ) {
+            return snap;
+          }
+        }
+      } catch {
+        // Fall through cleanly to direct NSE Public v3
       }
     }
 

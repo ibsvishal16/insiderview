@@ -33,6 +33,15 @@ import {
   pruneExpiredAuthArtifacts,
 } from './authOAuthOtp';
 import {
+  clearFyersCentralVaultConfig,
+  ensureCentralFyersTokenFresh,
+  fetchFyersCentralDepth,
+  getCentralFyersAuthHeader,
+  getFyersCentralStatus,
+  resolveCentralFyersCredentials,
+  saveFyersCentralVaultConfig,
+} from './fyersCentral';
+import {
   CLOUD_MARKET_CATALOG,
   fetchCloudBulkTickers,
   fetchCloudCandles,
@@ -504,11 +513,12 @@ export async function handleWorkerRequest(
           env.DB,
           { provider, symbol, timeframe, limit, sinceMs },
           fetchFn,
+          env,
         );
         // If weekend-closed symbol has 0 bars inside strict 48h and caller did not demand strict 48h-only,
         // return edge-cached upstream candles without polluting D1 past the 48h retention window.
         if (hot.candles.length === 0 && windowMode !== '48h') {
-          const fallbackCandles = await fetchCloudCandles({ provider, symbol, pair, timeframe, limit }, fetchFn);
+          const fallbackCandles = await fetchCloudCandles({ provider, symbol, pair, timeframe, limit }, fetchFn, env);
           return jsonResponse(
             {
               ok: true,
@@ -549,6 +559,7 @@ export async function handleWorkerRequest(
       const candles = await fetchCloudCandles(
         { provider, symbol, pair, timeframe, limit, endTimeMs, alignMode },
         fetchFn,
+        env,
       );
       const histCacheSec = endTimeMs && endTimeMs < Date.now() - 3_600_000 ? 3_600 : cacheSec;
       return jsonResponse(
@@ -612,7 +623,7 @@ export async function handleWorkerRequest(
   if (pathname === '/api/market/tickers' && request.method === 'GET') {
     const scope = (url.searchParams.get('scope') || 'CRYPTO').trim().toUpperCase();
     try {
-      const data = await fetchCloudBulkTickers(scope, fetchFn);
+      const data = await fetchCloudBulkTickers(scope, fetchFn, env);
       const maxAge = scope === 'NSE' ? 20 : scope === 'FOREX' ? 10 : 8;
       return jsonResponse(data, 200, cors, { 'Cache-Control': `public, max-age=${maxAge}` });
     } catch (err) {
@@ -630,7 +641,7 @@ export async function handleWorkerRequest(
     const pair = url.searchParams.get('pair') || undefined;
     const isLiveBypass = url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
     try {
-      const quote = await fetchCloudQuote({ provider, symbol, pair }, fetchFn);
+      const quote = await fetchCloudQuote({ provider, symbol, pair }, fetchFn, env);
       return jsonResponse(quote, 200, cors, {
         'Cache-Control': isLiveBypass ? 'no-store, no-cache, max-age=0' : 'public, max-age=1',
       });
@@ -641,6 +652,124 @@ export async function handleWorkerRequest(
         cors,
       );
     }
+  }
+
+  // 7b. Genuine 5-Level Exchange L2 Market Depth via Central FYERS Auto-Token Hub
+  if (pathname === '/api/market/depth' && request.method === 'GET') {
+    const symbol = (url.searchParams.get('symbol') || '').trim();
+    const isLiveBypass = url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
+    if (!symbol) {
+      return jsonResponse({ ok: false, available: false, reason: 'Missing symbol parameter.' }, 400, cors);
+    }
+    try {
+      const depth = await fetchFyersCentralDepth(env, symbol, fetchFn);
+      if (!depth) {
+        return jsonResponse(
+          {
+            ok: false,
+            available: false,
+            reason: 'FYERS Central Hub is not connected or L2 depth is unavailable for this contract.',
+          },
+          200,
+          cors,
+          { 'Cache-Control': isLiveBypass ? 'no-store' : 'public, max-age=5' },
+        );
+      }
+      return jsonResponse(depth, 200, cors, {
+        'Cache-Control': isLiveBypass ? 'no-store, no-cache, max-age=0' : 'public, max-age=2',
+      });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, available: false, reason: err instanceof Error ? err.message : 'Depth fetch error' },
+        200,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+  }
+
+  // 7c. Centralized FYERS Auto-Token Cloud Hub Management (Desktop + Mobile + Web shared)
+  if (pathname === '/api/fyers/status' && request.method === 'GET') {
+    const status = await getFyersCentralStatus(env);
+    return jsonResponse({ ok: true, ...status }, 200, cors, { 'Cache-Control': 'no-store' });
+  }
+
+  if (pathname === '/api/fyers/central-config' && request.method === 'POST') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Sign in to Insiderview Cloud Sync first.' }, 401, cors);
+    }
+    const body = await readJsonBody<{
+      appId?: string;
+      secretKey?: string;
+      fyersId?: string;
+      pin?: string;
+      totpKey?: string;
+      redirectUri?: string;
+      accessToken?: string;
+    }>(request);
+    if (!body) {
+      return jsonResponse({ ok: false, error: 'Invalid JSON body.' }, 400, cors);
+    }
+    const result = await saveFyersCentralVaultConfig(
+      env,
+      {
+        appId: String(body.appId || ''),
+        secretKey: body.secretKey ? String(body.secretKey) : undefined,
+        fyersId: body.fyersId ? String(body.fyersId) : undefined,
+        pin: body.pin ? String(body.pin) : undefined,
+        totpKey: body.totpKey ? String(body.totpKey) : undefined,
+        redirectUri: body.redirectUri ? String(body.redirectUri) : undefined,
+        accessToken: body.accessToken ? String(body.accessToken) : undefined,
+      },
+      fetchFn,
+    );
+    return jsonResponse(result, result.ok ? 200 : 400, cors, { 'Cache-Control': 'no-store' });
+  }
+
+  if (pathname === '/api/fyers/refresh' && request.method === 'POST') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Sign in to Insiderview Cloud Sync first.' }, 401, cors);
+    }
+    const authHeader = await getCentralFyersAuthHeader(env, fetchFn, { forceRefresh: true });
+    const status = await getFyersCentralStatus(env);
+    return jsonResponse(
+      {
+        ok: Boolean(authHeader),
+        message: authHeader
+          ? 'Central FYERS daily token refreshed and active for Desktop, Mobile & Web.'
+          : status.lastError || 'Could not refresh FYERS token. Check credentials.',
+        status,
+      },
+      authHeader ? 200 : 400,
+      cors,
+      { 'Cache-Control': 'no-store' },
+    );
+  }
+
+  if (pathname === '/api/fyers/central-config' && request.method === 'DELETE') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Sign in to Insiderview Cloud Sync first.' }, 401, cors);
+    }
+    const existing = await resolveCentralFyersCredentials(env);
+    if (existing?.source === 'env_secrets') {
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'Central FYERS is managed by Cloudflare Worker Secrets. Remove secrets in Cloudflare Dashboard.',
+          status: await getFyersCentralStatus(env),
+        },
+        400,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const status = await clearFyersCentralVaultConfig(env);
+    return jsonResponse({ ok: true, message: 'Central FYERS Cloud Hub disconnected.', status }, 200, cors, {
+      'Cache-Control': 'no-store',
+    });
   }
 
   // Live Server-Sent Events (SSE) real-time quote push stream (packs ~36 ticks into 1 Worker request = ultra-fast & Free-Tier safe!)
@@ -692,7 +821,7 @@ export async function handleWorkerRequest(
         for (let i = 0; i < maxTicks && !aborted; i += 1) {
           const tickStart = Date.now();
           try {
-            const quote = await fetchCloudQuote({ provider, symbol, pair }, fetchFn);
+            const quote = await fetchCloudQuote({ provider, symbol, pair }, fetchFn, env);
             consecutiveErrors = 0;
             delayMs = baseIntervalMs;
             if (!enqueueText(`data: ${JSON.stringify(quote)}\n\n`)) break;
@@ -754,7 +883,7 @@ export async function handleWorkerRequest(
     const expiry = url.searchParams.get('expiry') || '';
     const spotRaw = Number(url.searchParams.get('spot_price') || url.searchParams.get('spotPrice') || '0');
     const spotPrice = Number.isFinite(spotRaw) && spotRaw > 0 ? spotRaw : undefined;
-    const snap = await fetchEdgeOptionChain({ underlying, provider, expiry, spotPrice }, fetchFn);
+    const snap = await fetchEdgeOptionChain({ underlying, provider, expiry, spotPrice }, fetchFn, undefined, env);
     const maxAge = snap.status === 'UNAVAILABLE' ? 5 : 4;
     return jsonResponse(snap, 200, cors, { 'Cache-Control': `public, max-age=${maxAge}` });
   }
@@ -763,7 +892,7 @@ export async function handleWorkerRequest(
     const market = url.searchParams.get('market') || 'ALL';
     const thresholdPct = Number(url.searchParams.get('thresholdPct') || '1.0');
     const wallFilter = url.searchParams.get('wallFilter') || 'ALL';
-    const data = await fetchEdgeOptionWalls({ market, thresholdPct, wallFilter }, fetchFn);
+    const data = await fetchEdgeOptionWalls({ market, thresholdPct, wallFilter }, fetchFn, env);
     const hasRows = Array.isArray(data.results) && data.results.length > 0;
     return jsonResponse(data, 200, cors, { 'Cache-Control': `public, max-age=${hasRows ? 15 : 5}` });
   }
@@ -1090,6 +1219,7 @@ export default {
       !isLiveBypass &&
       (url.pathname === '/api/market/candles' ||
         url.pathname === '/api/market/quote' ||
+        url.pathname === '/api/market/depth' ||
         url.pathname === '/api/market/tickers' ||
         url.pathname === '/api/market/symbols' ||
         url.pathname === '/api/market/instruments' ||
@@ -1151,6 +1281,7 @@ export default {
       pruneExpiredOhlcBuffer(env.DB),
       pruneExpiredAuthArtifacts(env.DB),
       pruneExpiredTelemetryEvents(env.DB),
+      ensureCentralFyersTokenFresh(env),
     ]);
     if (ctx?.waitUntil) {
       ctx.waitUntil(task);

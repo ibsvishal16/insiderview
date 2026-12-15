@@ -14,7 +14,7 @@
  *     - Bounds total D1 hot-buffer footprint to a few MB (< 0.5% of D1's 5 GB Free Tier).
  */
 
-import type { CloudOhlcCandle, D1DatabaseLike } from './types';
+import type { CloudOhlcCandle, D1DatabaseLike, WorkerEnv } from './types';
 import { fetchCloudCandles, type FetchLike } from './marketProxy';
 
 export const OHLC_HOT_RETENTION_HOURS = 48;
@@ -66,7 +66,7 @@ export interface HotBufferStats {
 
 export function buildBufferKey(provider: string, symbol: string, timeframe: string): string {
   const p = provider.trim().toUpperCase();
-  const s = symbol.trim().toUpperCase().replace(/[^A-Z0-9._/-]/g, '');
+  const s = symbol.trim().toUpperCase().replace(/[^A-Z0-9:._/-]/g, '');
   const tf = timeframe.trim() || '1h';
   return `${p}:${s}:${tf}`;
 }
@@ -204,12 +204,13 @@ export async function getOrRefreshHotOhlcBuffer(
     retentionMs?: number;
   },
   fetchFn: FetchLike = (input, init) => fetch(input, init),
+  env?: WorkerEnv,
 ): Promise<HotBufferReadResult> {
   const nowMs = params.nowMs ?? Date.now();
   const retentionMs = params.retentionMs ?? OHLC_HOT_RETENTION_MS;
   const cutoffMs = nowMs - retentionMs;
   const provider = params.provider.trim().toUpperCase();
-  const symbol = params.symbol.trim().toUpperCase().replace(/[^A-Z0-9._/-]/g, '');
+  const symbol = params.symbol.trim().toUpperCase().replace(/[^A-Z0-9:._/-]/g, '');
   const timeframe = params.timeframe.trim() || '1h';
   const key = buildBufferKey(provider, symbol, timeframe);
   const minRefreshMs = getMinRefreshIntervalMs(timeframe);
@@ -226,7 +227,7 @@ export async function getOrRefreshHotOhlcBuffer(
       .first<OhlcHotBufferRow>();
   } catch {
     // Migration 0002 not applied yet -> gracefully fall back to direct upstream proxy
-    const fresh = await fetchCloudCandles({ provider, symbol, timeframe, limit: params.limit }, fetchFn);
+    const fresh = await fetchCloudCandles({ provider, symbol, timeframe, limit: params.limit }, fetchFn, env);
     const trimmed = mergeAndTrimToRollingWindow([], fresh, nowMs, retentionMs);
     const filtered = applySinceAndLimit(trimmed, params.sinceMs, params.limit);
     return {
@@ -261,6 +262,7 @@ export async function getOrRefreshHotOhlcBuffer(
     const upstreamBars = await fetchCloudCandles(
       { provider, symbol, timeframe, limit: fetchLimit },
       fetchFn,
+      env,
     );
     merged = mergeAndTrimToRollingWindow(existingBars, upstreamBars, nowMs, retentionMs);
   } catch (err) {

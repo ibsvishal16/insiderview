@@ -99,6 +99,8 @@ export interface SyncedOptionContractMeta {
   volume?: number;
   bid?: number;
   ask?: number;
+  /** Exact canonical FYERS contract symbol (e.g. `NSE:BANKNIFTY26DEC64300PE`) for real exchange OHLC & 5-level L2 depth */
+  fyersContractSymbol?: string;
 }
 
 export interface SyncedPaperPosition {

@@ -7,7 +7,13 @@
  *  - Forex & Metals (`Dukascopy ECN` + `Swissquote Live BBO` — with weekend/Sunday filtering & safe JSONP)
  */
 
-import type { CloudOhlcCandle, CloudQuoteResponse } from './types';
+import type { CloudOhlcCandle, CloudQuoteResponse, WorkerEnv } from './types';
+import {
+  fetchFyersCentralBulkQuotes,
+  fetchFyersCentralCandles,
+  fetchFyersCentralQuote,
+  resolveFyersSymbolFromCloud,
+} from './fyersCentral';
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -997,12 +1003,13 @@ export async function fetchCloudCandles(
     alignMode?: 'default' | 'mobile';
   },
   fetchFn: FetchLike = (input, init) => fetch(input, init),
+  env?: WorkerEnv,
 ): Promise<CloudOhlcCandle[]> {
   const provider = params.provider.trim().toUpperCase();
   const alignMode: 'default' | 'mobile' = params.alignMode === 'mobile' ? 'mobile' : 'default';
   const isNseLike = provider === 'FYERS' || provider === 'NSE';
   const symbol = isNseLike
-    ? params.symbol.trim().toUpperCase().replace(/[^A-Z0-9 ._^&-]/g, '')
+    ? params.symbol.trim().toUpperCase().replace(/[^A-Z0-9 :._^&-]/g, '')
     : params.symbol.trim().toUpperCase().replace(/[^A-Z0-9._/-]/g, '');
   const explicitPair = params.pair ? params.pair.trim().toUpperCase().replace(/[^A-Z0-9._/-]/g, '') : undefined;
   const tf = params.timeframe.trim() || '1h';
@@ -1017,11 +1024,41 @@ export async function fetchCloudCandles(
     const monthly = await fetchCloudCandles(
       { ...params, timeframe: '1M', limit: Math.min(1_000, Math.max(limit * 12, 240)) },
       fetchFn,
+      env,
     );
     return aggregateYearlyCandles(monthly, Date.now()).slice(-limit);
   }
 
   if (isNseLike) {
+    // Priority 1: Centralized auto-refreshing FYERS API v3 Hub (real exchange OHLC for NSE Indices, Equities, Futures & Options!)
+    if (env) {
+      try {
+        const fyersBars = await fetchFyersCentralCandles(
+          env,
+          { symbol, timeframe: tf, limit, endTimeMs },
+          fetchFn,
+        );
+        if (fyersBars && fyersBars.length > 0) {
+          const nowMs = Date.now();
+          const needsAlign =
+            alignMode === 'mobile' ||
+            tf === '6h' ||
+            tf === '8h' ||
+            tf === '12h' ||
+            tf === '1W' ||
+            tf === '1w' ||
+            tf === '1M' ||
+            cloudTfToMs(tf) < 86_400_000;
+          const alignedFyers = needsAlign
+            ? aggregateCloudCandlesAligned(fyersBars, tf, 'NSE_IST', nowMs)
+            : fyersBars;
+          return normalizeCloudCandleContinuity(alignedFyers, tf, 'NSE_IST').slice(-limit);
+        }
+      } catch {
+        // Gracefully fall back to Yahoo NSE below
+      }
+    }
+
     const yahooSym = resolveYahooNseSymbol(symbol);
     const plan = YAHOO_TF_MAP[tf] ?? YAHOO_TF_MAP['1h'];
     const endSec = endTimeMs ? Math.floor(endTimeMs / 1000) : undefined;
@@ -1520,15 +1557,26 @@ export async function fetchCloudCandles(
 export async function fetchCloudQuote(
   params: { provider: string; symbol: string; pair?: string },
   fetchFn: FetchLike = (input, init) => fetch(input, init),
+  env?: WorkerEnv,
 ): Promise<CloudQuoteResponse> {
   const provider = params.provider.trim().toUpperCase();
   const isNseLike = provider === 'FYERS' || provider === 'NSE';
   const symbol = isNseLike
-    ? params.symbol.trim().toUpperCase().replace(/[^A-Z0-9 ._^&-]/g, '')
+    ? params.symbol.trim().toUpperCase().replace(/[^A-Z0-9 :._^&-]/g, '')
     : params.symbol.trim().toUpperCase().replace(/[^A-Z0-9._/-]/g, '');
   const explicitPair = params.pair ? params.pair.trim().toUpperCase().replace(/[^A-Z0-9._/-]/g, '') : undefined;
 
   if (isNseLike) {
+    // Priority 1: Centralized auto-refreshing FYERS API v3 real-time quote
+    if (env) {
+      try {
+        const fyersQuote = await fetchFyersCentralQuote(env, symbol, fetchFn);
+        if (fyersQuote) return fyersQuote;
+      } catch {
+        // Fall through to Yahoo NSE
+      }
+    }
+
     const yahooSym = resolveYahooNseSymbol(symbol);
     const raw = await fetchYahooChartRaw(yahooSym, '1d', '5d', fetchFn);
     if (!raw) throw new Error(`Yahoo NSE quote unavailable for ${yahooSym}`);
@@ -2408,6 +2456,7 @@ const TOP_NSE_WATCHLIST_SYMBOLS: ReadonlyArray<{ id: string; symbol: string }> =
 export async function fetchCloudBulkTickers(
   scopeRaw: string,
   fetchFn: FetchLike = (input, init) => fetch(input, init),
+  env?: WorkerEnv,
 ): Promise<CloudBulkTickersResponse> {
   const upper = String(scopeRaw || 'CRYPTO').trim().toUpperCase();
   const scope: 'CRYPTO' | 'FOREX' | 'NSE' =
@@ -2563,6 +2612,31 @@ export async function fetchCloudBulkTickers(
   }
 
   // scope === 'NSE'
+  // Priority 1: Fetch all 34 NSE watchlist quotes in ONE live FYERS API v3 call when Central Hub is connected
+  if (env) {
+    try {
+      const fyersMap = await fetchFyersCentralBulkQuotes(
+        env,
+        TOP_NSE_WATCHLIST_SYMBOLS.map((i) => i.symbol),
+        fetchFn,
+      );
+      if (fyersMap && fyersMap.size > 0) {
+        for (const item of TOP_NSE_WATCHLIST_SYMBOLS) {
+          const canonical = resolveFyersSymbolFromCloud(item.symbol);
+          const q = fyersMap.get(canonical);
+          if (q) {
+            tickers[item.id] = q;
+          }
+        }
+        if (Object.keys(tickers).length >= 5) {
+          return { ok: true, scope, count: Object.keys(tickers).length, tickers, updatedAtMs: Date.now() };
+        }
+      }
+    } catch {
+      // Fall back cleanly to Yahoo Finance basket
+    }
+  }
+
   await Promise.allSettled(
     TOP_NSE_WATCHLIST_SYMBOLS.map(async (item) => {
       try {

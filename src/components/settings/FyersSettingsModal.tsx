@@ -2,17 +2,28 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Cloud,
   Copy,
   ExternalLink,
   Eye,
   EyeOff,
   Globe,
   Loader2,
+  RefreshCw,
   Unplug,
   X,
   Key,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import { DEFAULT_CLOUD_SYNC_URL, sharedCloudSyncClient } from '../../services/cloudSyncClient';
+import {
+  disconnectFyersCentralConfig,
+  fetchFyersCentralStatus,
+  formatFyersExpiryIst,
+  refreshFyersCentralToken,
+  saveFyersCentralConfig,
+  type FyersCentralStatus,
+} from '../../services/fyersCentralClient';
 import { useAppStore } from '../../store/useAppStore';
 import type {
   FyersConfigPayload,
@@ -52,6 +63,16 @@ export const FyersSettingsModal: React.FC = () => {
 
   // Active status
   const [configView, setConfigView] = useState<FyersConfigView | null>(null);
+  const [centralStatus, setCentralStatus] = useState<FyersCentralStatus | null>(null);
+  const [isSyncingCentral, setIsSyncingCentral] = useState(false);
+
+  const cloudSyncState = sharedCloudSyncClient.getState();
+  const centralWorkerUrl = (cloudSyncState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+
+  const loadCentralHubStatus = async () => {
+    const status = await fetchFyersCentralStatus(centralWorkerUrl);
+    if (status) setCentralStatus(status);
+  };
 
   useEffect(() => {
     if (!isOpen) {
@@ -67,6 +88,7 @@ export const FyersSettingsModal: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     loadConfig();
+    void loadCentralHubStatus();
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen]);
 
@@ -256,6 +278,89 @@ export const FyersSettingsModal: React.FC = () => {
     }
   };
 
+  const handleSyncToCentralHub = async () => {
+    const syncNow = sharedCloudSyncClient.getState();
+    if (!syncNow.token) {
+      setTestResult({
+        success: false,
+        message: 'Pehle Cloud Sync (Account -> Cloud Sync) me Sign In karein, fir 1-click Central Auto-Token activate hoga.',
+      });
+      return;
+    }
+    if (!appId.trim() || !secretKey.trim() || !fyersId.trim() || !pin.trim() || !totpKey.trim()) {
+      setTestResult({
+        success: false,
+        message: 'Central Auto-Token Hub ke liye neeche sabhi 5 fields (App ID, Secret Key, FYERS ID, 4-Digit PIN, TOTP Key) enter karein.',
+      });
+      return;
+    }
+    setIsSyncingCentral(true);
+    setTestResult(null);
+    try {
+      const res = await saveFyersCentralConfig(
+        (syncNow.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim(),
+        syncNow.token,
+        {
+          appId: appId.trim(),
+          secretKey: secretKey.trim(),
+          fyersId: fyersId.trim(),
+          pin: pin.trim(),
+          totpKey: totpKey.trim(),
+          redirectUri: redirectUri.trim() || undefined,
+        },
+      );
+      if (res.status) setCentralStatus(res.status);
+      setTestResult({ success: res.ok, message: res.message });
+      if (res.ok) {
+        bumpProviderConfigVersion();
+      }
+    } finally {
+      setIsSyncingCentral(false);
+    }
+  };
+
+  const handleRefreshCentralHub = async () => {
+    const syncNow = sharedCloudSyncClient.getState();
+    if (!syncNow.token) {
+      setTestResult({
+        success: false,
+        message: 'Sign in to Cloud Sync first to refresh the central daily token.',
+      });
+      return;
+    }
+    setIsSyncingCentral(true);
+    setTestResult(null);
+    try {
+      const res = await refreshFyersCentralToken(
+        (syncNow.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim(),
+        syncNow.token,
+      );
+      if (res.status) setCentralStatus(res.status);
+      setTestResult({ success: res.ok, message: res.message });
+      if (res.ok) bumpProviderConfigVersion();
+    } finally {
+      setIsSyncingCentral(false);
+    }
+  };
+
+  const handleDisconnectCentralHub = async () => {
+    const syncNow = sharedCloudSyncClient.getState();
+    if (!syncNow.token) return;
+    setIsSyncingCentral(true);
+    setTestResult(null);
+    try {
+      const res = await disconnectFyersCentralConfig(
+        (syncNow.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim(),
+        syncNow.token,
+      );
+      if (res.status) setCentralStatus(res.status);
+      setTestResult({ success: res.ok, message: res.message });
+      bumpProviderConfigVersion();
+    } finally {
+      setIsSyncingCentral(false);
+    }
+  };
+
   const handleDisconnect = async () => {
     setIsSaving(true);
     try {
@@ -427,6 +532,129 @@ export const FyersSettingsModal: React.FC = () => {
                     <div>
                       FYERS MyAPI dashboard se <strong style={{ color: '#fff' }}>App ID</strong> aur <strong style={{ color: '#fff' }}>Secret Key</strong> enter karein. Platform automated TOTP se bina daily manual intervention ke access token generate aur cache karta hai.
                     </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Centralized Cloud Auto-Token Hub Card (1 Connection -> Desktop + Mobile + Web) */}
+              <div
+                data-testid="desktop-fyers-central-hub-card"
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  padding: '10px 12px',
+                  borderRadius: 6,
+                  background: centralStatus?.connected ? 'rgba(16, 185, 129, 0.08)' : 'rgba(139, 92, 246, 0.08)',
+                  border: `1px solid ${centralStatus?.connected ? 'rgba(16, 185, 129, 0.3)' : 'rgba(139, 92, 246, 0.3)'}`,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <Cloud size={15} color={centralStatus?.connected ? '#10B981' : '#A78BFA'} style={{ flexShrink: 0 }} />
+                    <div style={{ fontSize: 11.5, color: '#d1d4dc', lineHeight: 1.35 }}>
+                      <strong style={{ color: centralStatus?.connected ? '#10B981' : '#C4B5FD' }}>
+                        Central Cloud Auto-Token Hub (Desktop · Mobile · Web)
+                      </strong>
+                      <div style={{ fontSize: 10.5, color: '#9ca3af', marginTop: 1 }}>
+                        {centralStatus?.connected
+                          ? `Active (${centralStatus.fyersIdMasked || 'FYERS'} · ${centralStatus.appIdMasked || 'APP'}) — Auto-refreshes daily until ${formatFyersExpiryIst(centralStatus.expiresAtIso)}`
+                          : 'Ek baar neeche 5 fields enter karke Cloud Hub activate karein — Desktop, Mobile & Web sabko bina manual token live FYERS data milega.'}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    style={{
+                      fontSize: 9.5,
+                      fontWeight: 700,
+                      padding: '2px 7px',
+                      borderRadius: 99,
+                      whiteSpace: 'nowrap',
+                      background: centralStatus?.connected ? 'rgba(16, 185, 129, 0.16)' : 'rgba(139, 92, 246, 0.18)',
+                      color: centralStatus?.connected ? '#10B981' : '#C4B5FD',
+                    }}
+                  >
+                    {centralStatus?.connected ? 'ALL 3 LIVE' : 'CLOUD SYNC'}
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {centralStatus?.source !== 'env_secrets' && (
+                    <button
+                      type="button"
+                      data-testid="desktop-fyers-sync-central-btn"
+                      disabled={isSyncingCentral || isSaving || isTesting}
+                      onClick={() => void handleSyncToCentralHub()}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        padding: '0 11px',
+                        height: 28,
+                        borderRadius: 4,
+                        background: '#7C3AED',
+                        border: 'none',
+                        color: '#fff',
+                        fontSize: 11,
+                        fontWeight: 600,
+                        cursor: isSyncingCentral ? 'wait' : 'pointer',
+                        opacity: isSyncingCentral ? 0.7 : 1,
+                      }}
+                    >
+                      {isSyncingCentral ? <Loader2 size={12} className="spin-icon" /> : <Cloud size={12} />}
+                      {centralStatus?.configured ? 'Update Cloud Auto-Token Hub' : 'Save to Cloud Auto-Token (All 3 Devices)'}
+                    </button>
+                  )}
+
+                  {centralStatus?.configured && (
+                    <button
+                      type="button"
+                      data-testid="desktop-fyers-refresh-central-btn"
+                      disabled={isSyncingCentral || isSaving || isTesting}
+                      onClick={() => void handleRefreshCentralHub()}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        padding: '0 10px',
+                        height: 28,
+                        borderRadius: 4,
+                        background: '#2A2E39',
+                        border: '1px solid #363A45',
+                        color: '#E5E7EB',
+                        fontSize: 11,
+                        fontWeight: 600,
+                        cursor: isSyncingCentral ? 'wait' : 'pointer',
+                      }}
+                    >
+                      <RefreshCw size={11} />
+                      Refresh Daily Token
+                    </button>
+                  )}
+
+                  {centralStatus?.configured && centralStatus.source === 'cloud_vault' && (
+                    <button
+                      type="button"
+                      disabled={isSyncingCentral || isSaving || isTesting}
+                      onClick={() => void handleDisconnectCentralHub()}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        padding: '0 8px',
+                        height: 28,
+                        borderRadius: 4,
+                        background: 'transparent',
+                        border: '1px solid rgba(239, 68, 68, 0.35)',
+                        color: '#F87171',
+                        fontSize: 11,
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <Unplug size={11} />
+                      Unlink Cloud
+                    </button>
                   )}
                 </div>
               </div>

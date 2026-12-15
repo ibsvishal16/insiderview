@@ -509,6 +509,7 @@ export class BackendSupervisor {
           },
         }),
         new FyersRestAdapter({
+          centralCloudWorkerUrl: 'https://insiderview-cloud-sync.insiderview-app.workers.dev',
           getCredentials: () => {
             const creds = this.readFyersSecureCredentials();
             const saved = this.storage?.isStarted()
@@ -3627,6 +3628,7 @@ export class BackendSupervisor {
   private getOrCreateOptionChainService(): OptionChainService {
     if (!this.optionChainService) {
       this.optionChainService = new OptionChainService({
+        centralCloudWorkerUrl: 'https://insiderview-cloud-sync.insiderview-app.workers.dev',
         getFyersCredentials: () => {
           const creds = this.readFyersSecureCredentials();
           const saved = this.storage?.isStarted()

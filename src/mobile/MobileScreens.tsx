@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, memo, useMemo, useState } from 'react';
+import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowDownToLine,
@@ -6,8 +6,11 @@ import {
   Bell,
   Briefcase,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   Flame,
+  KeyRound,
   LogOut,
   Moon,
   RefreshCw,
@@ -23,7 +26,15 @@ import {
   Vibrate,
   X,
 } from 'lucide-react';
-import { isSameInstrumentId, type CloudSyncState } from '../services/cloudSyncClient';
+import { DEFAULT_CLOUD_SYNC_URL, isSameInstrumentId, type CloudSyncState } from '../services/cloudSyncClient';
+import {
+  disconnectFyersCentralConfig,
+  fetchFyersCentralStatus,
+  formatFyersExpiryIst,
+  refreshFyersCentralToken,
+  saveFyersCentralConfig,
+  type FyersCentralStatus,
+} from '../services/fyersCentralClient';
 import {
   PAPER_ACCOUNT_IDS,
   PAPER_ACCOUNT_META,
@@ -1700,6 +1711,78 @@ export const MobileMenuScreen: React.FC<{
   const sem = resolveSemanticColors(P);
   const hasSyncErr = Boolean(cloudState.lastSyncError);
 
+  const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+  const [fyersStatus, setFyersStatus] = useState<FyersCentralStatus | null>(null);
+  const [fyersFormOpen, setFyersFormOpen] = useState(false);
+  const [fyersBusy, setFyersBusy] = useState(false);
+  const [fyersFeedback, setFyersFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [fyersAppId, setFyersAppId] = useState('');
+  const [fyersSecret, setFyersSecret] = useState('');
+  const [fyersClientId, setFyersClientId] = useState('');
+  const [fyersPin, setFyersPin] = useState('');
+  const [fyersTotpKey, setFyersTotpKey] = useState('');
+
+  const loadFyersStatus = useCallback(async (signal?: AbortSignal) => {
+    const res = await fetchFyersCentralStatus(workerUrl, signal);
+    if (!signal?.aborted && res) {
+      setFyersStatus(res);
+    }
+  }, [workerUrl]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadFyersStatus(controller.signal);
+    return () => controller.abort();
+  }, [loadFyersStatus]);
+
+  const handleSaveCentralFyers = async () => {
+    if (!cloudState.token) {
+      setFyersFeedback({ ok: false, text: 'Sign in to Cloud Sync first.' });
+      return;
+    }
+    setFyersBusy(true);
+    setFyersFeedback(null);
+    const res = await saveFyersCentralConfig(workerUrl, cloudState.token, {
+      appId: fyersAppId.trim(),
+      secretKey: fyersSecret.trim(),
+      fyersId: fyersClientId.trim(),
+      pin: fyersPin.trim(),
+      totpKey: fyersTotpKey.trim(),
+    });
+    setFyersBusy(false);
+    setFyersFeedback({ ok: res.ok, text: res.message });
+    if (res.status) setFyersStatus(res.status);
+    if (res.ok) {
+      setFyersSecret('');
+      setFyersPin('');
+      setFyersTotpKey('');
+      setFyersFormOpen(false);
+    }
+  };
+
+  const handleRefreshCentralFyers = async () => {
+    if (!cloudState.token) {
+      setFyersFeedback({ ok: false, text: 'Sign in to Cloud Sync first.' });
+      return;
+    }
+    setFyersBusy(true);
+    setFyersFeedback(null);
+    const res = await refreshFyersCentralToken(workerUrl, cloudState.token);
+    setFyersBusy(false);
+    setFyersFeedback({ ok: res.ok, text: res.message });
+    if (res.status) setFyersStatus(res.status);
+  };
+
+  const handleDisconnectCentralFyers = async () => {
+    if (!cloudState.token) return;
+    setFyersBusy(true);
+    setFyersFeedback(null);
+    const res = await disconnectFyersCentralConfig(workerUrl, cloudState.token);
+    setFyersBusy(false);
+    setFyersFeedback({ ok: res.ok, text: res.message });
+    if (res.status) setFyersStatus(res.status);
+  };
+
   return (
     <div
       data-testid="mobile-screen-menu"
@@ -1887,6 +1970,250 @@ export const MobileMenuScreen: React.FC<{
             </div>
           ))}
         </div>
+      </div>
+
+      {/* FYERS Central Cloud Auto-Token Hub (1 Connection -> Desktop + Mobile + Web) */}
+      <div
+        data-testid="mobile-fyers-central-hub"
+        style={{
+          padding: 12,
+          borderRadius: 12,
+          backgroundColor: P.surface,
+          border: `1px solid ${fyersStatus?.connected ? 'rgba(16, 185, 129, 0.35)' : P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 9,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <KeyRound size={15} color="#F59E0B" style={{ flexShrink: 0 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 800, color: P.textStrong }}>FYERS Central Data Hub</div>
+              <div style={{ fontSize: 10, color: P.muted }}>
+                Auto daily TOTP token · Live NSE Chain, Charts &amp; L2 Depth
+              </div>
+            </div>
+          </div>
+          <span
+            data-testid="mobile-fyers-status-badge"
+            style={{
+              padding: '3px 8px',
+              borderRadius: 999,
+              fontSize: 10,
+              fontWeight: 800,
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
+              backgroundColor: fyersStatus?.connected
+                ? 'rgba(16, 185, 129, 0.14)'
+                : fyersStatus?.configured
+                  ? 'rgba(245, 158, 11, 0.16)'
+                  : P.surfaceAlt,
+              color: fyersStatus?.connected
+                ? P.green
+                : fyersStatus?.configured
+                  ? sem.warningText
+                  : P.muted,
+            }}
+          >
+            {fyersStatus?.connected
+              ? 'LIVE · AUTO'
+              : fyersStatus?.configured
+                ? 'NEEDS REFRESH'
+                : 'NOT LINKED'}
+          </span>
+        </div>
+
+        {fyersStatus?.configured && (
+          <div
+            style={{
+              padding: '7px 9px',
+              borderRadius: 8,
+              backgroundColor: P.inputBg,
+              border: `1px solid ${P.border}`,
+              fontSize: 11,
+              color: P.text,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 3,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+              <span style={{ color: P.muted }}>Account / App</span>
+              <strong style={{ color: P.textStrong }}>
+                {fyersStatus.fyersIdMasked || 'FYERS'} · {fyersStatus.appIdMasked || 'APP'}
+              </strong>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+              <span style={{ color: P.muted }}>Token Valid Until</span>
+              <strong style={{ color: fyersStatus.connected ? P.green : sem.warningText }}>
+                {fyersStatus.connected ? formatFyersExpiryIst(fyersStatus.expiresAtIso) : 'Expired / Pending'}
+              </strong>
+            </div>
+            {fyersStatus.lastError && !fyersStatus.connected && (
+              <div style={{ fontSize: 10, color: sem.dangerText, marginTop: 2 }}>{fyersStatus.lastError}</div>
+            )}
+          </div>
+        )}
+
+        <div style={{ display: 'flex', gap: 7 }}>
+          {fyersStatus?.configured && (
+            <button
+              type="button"
+              data-testid="mobile-fyers-refresh-btn"
+              disabled={fyersBusy}
+              onClick={() => void handleRefreshCentralFyers()}
+              style={{
+                flex: 1,
+                padding: '7px 8px',
+                borderRadius: 8,
+                border: `1px solid ${P.accent}`,
+                backgroundColor: P.accentSoft,
+                color: P.accentText,
+                fontSize: 11.5,
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 5,
+                cursor: fyersBusy ? 'wait' : 'pointer',
+              }}
+            >
+              <RefreshCw size={12} />
+              {fyersBusy ? 'Refreshing...' : 'Refresh Token'}
+            </button>
+          )}
+          {fyersStatus?.source !== 'env_secrets' && (
+            <button
+              type="button"
+              data-testid="mobile-fyers-configure-toggle"
+              onClick={() => setFyersFormOpen((v) => !v)}
+              style={{
+                flex: 1,
+                padding: '7px 8px',
+                borderRadius: 8,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.inputBg,
+                color: P.textStrong,
+                fontSize: 11.5,
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 5,
+                cursor: 'pointer',
+              }}
+            >
+              <span>{fyersStatus?.configured ? 'Update Keys' : 'Connect FYERS Once'}</span>
+              {fyersFormOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
+          )}
+        </div>
+
+        {fyersFeedback && (
+          <div
+            style={{
+              padding: '7px 9px',
+              borderRadius: 8,
+              fontSize: 11,
+              fontWeight: 600,
+              backgroundColor: fyersFeedback.ok ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)',
+              border: `1px solid ${fyersFeedback.ok ? 'rgba(16, 185, 129, 0.35)' : 'rgba(239, 68, 68, 0.35)'}`,
+              color: fyersFeedback.ok ? P.green : sem.dangerText,
+            }}
+          >
+            {fyersFeedback.text}
+          </div>
+        )}
+
+        {fyersFormOpen && fyersStatus?.source !== 'env_secrets' && (
+          <div
+            data-testid="mobile-fyers-config-form"
+            style={{
+              padding: 10,
+              borderRadius: 10,
+              backgroundColor: P.inputBg,
+              border: `1px solid ${P.border}`,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 7,
+            }}
+          >
+            <div style={{ fontSize: 10.5, color: P.muted, lineHeight: 1.4 }}>
+              Encrypted with AES-256-GCM on Cloudflare. Generates daily FYERS token automatically before 09:15 IST for Desktop, Mobile &amp; Web.
+            </div>
+            {(
+              [
+                { key: 'appId', label: 'App ID (e.g. XXXXXXXXXX-100)', val: fyersAppId, set: setFyersAppId, type: 'text' },
+                { key: 'secret', label: 'Secret Key', val: fyersSecret, set: setFyersSecret, type: 'password' },
+                { key: 'fyersId', label: 'FYERS Client ID (e.g. XB12345)', val: fyersClientId, set: setFyersClientId, type: 'text' },
+                { key: 'pin', label: '4-Digit FYERS PIN', val: fyersPin, set: setFyersPin, type: 'password' },
+                { key: 'totp', label: 'TOTP 2FA Secret Key (Base32)', val: fyersTotpKey, set: setFyersTotpKey, type: 'password' },
+              ] as const
+            ).map((field) => (
+              <input
+                key={field.key}
+                type={field.type}
+                placeholder={field.label}
+                value={field.val}
+                onChange={(e) => field.set(e.target.value)}
+                autoComplete="off"
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  padding: '8px 9px',
+                  borderRadius: 7,
+                  border: `1px solid ${P.borderStrong}`,
+                  backgroundColor: P.surface,
+                  color: P.textStrong,
+                  fontSize: 12,
+                  outline: 'none',
+                }}
+              />
+            ))}
+            <div style={{ display: 'flex', gap: 7, marginTop: 2 }}>
+              <button
+                type="button"
+                data-testid="mobile-fyers-save-btn"
+                disabled={fyersBusy || !fyersAppId.trim()}
+                onClick={() => void handleSaveCentralFyers()}
+                style={{
+                  flex: 1,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  border: 'none',
+                  backgroundColor: P.accent,
+                  color: '#FFFFFF',
+                  fontSize: 12,
+                  fontWeight: 800,
+                  cursor: fyersBusy ? 'wait' : 'pointer',
+                  opacity: fyersBusy || !fyersAppId.trim() ? 0.65 : 1,
+                }}
+              >
+                {fyersBusy ? 'Verifying TOTP...' : 'Save & Activate Hub'}
+              </button>
+              {fyersStatus?.configured && (
+                <button
+                  type="button"
+                  disabled={fyersBusy}
+                  onClick={() => void handleDisconnectCentralFyers()}
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    border: '1px solid rgba(239, 68, 68, 0.45)',
+                    backgroundColor: 'rgba(239, 68, 68, 0.12)',
+                    color: sem.dangerText,
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Unlink
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Appearance Theme Switcher */}
