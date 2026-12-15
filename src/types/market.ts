@@ -1330,7 +1330,7 @@ export interface PaperPosition {
   feesPaid?: number;
   optionDetails?: OptionPositionMeta;
   theta?: number;
-  accountId?: 'global_usd' | 'nse_inr';
+  accountId?: 'nse_inr' | 'exness_usd' | 'coindcx_usd' | 'binance_usd';
 }
 
 export interface PaperOrder {
@@ -1353,7 +1353,7 @@ export interface PaperOrder {
   exchange?: string;
   feesPaid?: number;
   optionDetails?: OptionPositionMeta;
-  accountId?: 'global_usd' | 'nse_inr';
+  accountId?: 'nse_inr' | 'exness_usd' | 'coindcx_usd' | 'binance_usd';
 }
 
 export interface PaperTradeRecord {
@@ -1375,7 +1375,7 @@ export interface PaperTradeRecord {
   exchange?: string;
   feesPaid?: number;
   optionDetails?: OptionPositionMeta;
-  accountId?: 'global_usd' | 'nse_inr';
+  accountId?: 'nse_inr' | 'exness_usd' | 'coindcx_usd' | 'binance_usd';
 }
 
 export type JournalTradeSource = 'paper' | 'live' | 'manual';

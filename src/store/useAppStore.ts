@@ -34,7 +34,9 @@ import {
 import {
   DEFAULT_GLOBAL_USD_BALANCE,
   DEFAULT_NSE_INR_BALANCE,
-  resolvePaperAccountIdForInstrument,
+  PAPER_ACCOUNT_IDS,
+  PAPER_ACCOUNT_META,
+  normalizePaperAccountId,
   type PaperAccountId,
 } from '../services/trading/DualPaperAccounts';
 import {
@@ -592,17 +594,23 @@ export const DEFAULT_NSE_PAPER_ACCOUNT: PaperAccount = {
   currency: 'INR',
 };
 
+function createDefaultDesktopPaperAccounts(): Record<PaperAccountId, PaperAccount> {
+  return {
+    nse_inr: { ...DEFAULT_NSE_PAPER_ACCOUNT },
+    exness_usd: { ...DEFAULT_PAPER_ACCOUNT },
+    coindcx_usd: { ...DEFAULT_PAPER_ACCOUNT },
+    binance_usd: { ...DEFAULT_PAPER_ACCOUNT },
+  };
+}
+
 function resolveDesktopPaperAccountId(item: {
-  accountId?: PaperAccountId;
+  accountId?: unknown;
   instrumentId?: string;
   symbol?: string;
   currency?: string;
   exchange?: string;
 }): PaperAccountId {
-  if (item.accountId === 'nse_inr' || item.accountId === 'global_usd') {
-    return item.accountId;
-  }
-  return resolvePaperAccountIdForInstrument({
+  return normalizePaperAccountId(item.accountId, {
     instrumentId: item.instrumentId,
     symbol: item.symbol,
     currency: item.currency,
@@ -619,24 +627,35 @@ function loadInitialPaperTrading(): {
   orders: PaperOrder[];
   history: PaperTradeRecord[];
 } {
+  const defaults = createDefaultDesktopPaperAccounts();
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       const raw = window.localStorage.getItem('insiderview_paper_trading');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          const globalAcct: PaperAccount =
+          const legacyGlobal: PaperAccount | undefined =
             parsed.accountsById?.global_usd ??
-            (parsed.account && parsed.account.currency !== 'INR' ? parsed.account : DEFAULT_PAPER_ACCOUNT);
-          const nseAcct: PaperAccount =
-            parsed.accountsById?.nse_inr ??
-            (parsed.account && parsed.account.currency === 'INR' ? parsed.account : DEFAULT_NSE_PAPER_ACCOUNT);
-          const activeId: PaperAccountId =
-            parsed.activePaperAccountId === 'nse_inr' ? 'nse_inr' : 'global_usd';
-          const accountsById: Record<PaperAccountId, PaperAccount> = {
-            global_usd: { ...DEFAULT_PAPER_ACCOUNT, ...globalAcct, currency: 'USD' },
-            nse_inr: { ...DEFAULT_NSE_PAPER_ACCOUNT, ...nseAcct, currency: 'INR' },
-          };
+            (parsed.account && parsed.account.currency !== 'INR' ? parsed.account : undefined);
+          const accountsById: Record<PaperAccountId, PaperAccount> = { ...defaults };
+          for (const id of PAPER_ACCOUNT_IDS) {
+            const meta = PAPER_ACCOUNT_META[id];
+            const src =
+              parsed.accountsById?.[id] ??
+              (id === 'nse_inr' && parsed.account?.currency === 'INR'
+                ? parsed.account
+                : id === 'exness_usd'
+                  ? legacyGlobal
+                  : undefined);
+            if (src && typeof src.balance === 'number') {
+              accountsById[id] = {
+                ...defaults[id],
+                ...src,
+                currency: meta.currency,
+              };
+            }
+          }
+          const activeId: PaperAccountId = normalizePaperAccountId(parsed.activePaperAccountId);
           const positions: PaperPosition[] = Array.isArray(parsed.positions)
             ? parsed.positions.map((p: PaperPosition) => ({
                 ...p,
@@ -672,12 +691,9 @@ function loadInitialPaperTrading(): {
     }
   } catch {}
   return {
-    account: DEFAULT_PAPER_ACCOUNT,
-    activePaperAccountId: 'global_usd',
-    paperAccountsById: {
-      global_usd: { ...DEFAULT_PAPER_ACCOUNT },
-      nse_inr: { ...DEFAULT_NSE_PAPER_ACCOUNT },
-    },
+    account: defaults.binance_usd,
+    activePaperAccountId: 'binance_usd',
+    paperAccountsById: defaults,
     paperAccountsUpdatedAtMs: 0,
     positions: [],
     orders: [],
@@ -702,11 +718,10 @@ function persistPaperTrading(
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       const resolvedActive: PaperAccountId =
-        activePaperAccountId ?? (account.currency === 'INR' ? 'nse_inr' : 'global_usd');
-      const resolvedMap: Record<PaperAccountId, PaperAccount> = accountsById ?? {
-        global_usd: resolvedActive === 'global_usd' ? account : DEFAULT_PAPER_ACCOUNT,
-        nse_inr: resolvedActive === 'nse_inr' ? account : DEFAULT_NSE_PAPER_ACCOUNT,
-      };
+        activePaperAccountId ?? (account.currency === 'INR' ? 'nse_inr' : 'binance_usd');
+      const fallbackMap = createDefaultDesktopPaperAccounts();
+      fallbackMap[resolvedActive] = account;
+      const resolvedMap: Record<PaperAccountId, PaperAccount> = accountsById ?? fallbackMap;
       window.localStorage.setItem(
         'insiderview_paper_trading',
         JSON.stringify({
@@ -6199,8 +6214,10 @@ export const useAppStore = create<AppState>((set) => {
 
   switchPaperAccount: (accountId: PaperAccountId) =>
     set((prev) => {
-      const targetId: PaperAccountId = accountId === 'nse_inr' ? 'nse_inr' : 'global_usd';
-      const baseAcct = prev.paperAccountsById[targetId] ?? (targetId === 'nse_inr' ? DEFAULT_NSE_PAPER_ACCOUNT : DEFAULT_PAPER_ACCOUNT);
+      const targetId: PaperAccountId = normalizePaperAccountId(accountId);
+      const baseAcct =
+        prev.paperAccountsById[targetId] ??
+        (targetId === 'nse_inr' ? DEFAULT_NSE_PAPER_ACCOUNT : DEFAULT_PAPER_ACCOUNT);
       const scopedPositions = prev.paperPositions.filter((p) => resolveDesktopPaperAccountId(p) === targetId);
       const totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
         scopedPositions,

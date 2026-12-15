@@ -18,11 +18,13 @@ import {
   type CloudSyncState,
 } from '../../services/cloudSyncClient';
 import {
-  DEFAULT_GLOBAL_USD_BALANCE,
-  DEFAULT_NSE_INR_BALANCE,
-  resolvePaperAccountIdForInstrument,
+  PAPER_ACCOUNT_IDS,
+  PAPER_ACCOUNT_META,
+  normalizePaperAccountId,
+  normalizePaperWalletsRecord,
   type CloudSyncedPaperAccountsSnapshot,
   type PaperAccountId,
+  type PaperAccountWallet,
 } from '../../services/trading/DualPaperAccounts';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
@@ -51,33 +53,29 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
     st.paperAccountsUpdatedAtMs > 0
       ? {
           activeAccountId: st.activePaperAccountId,
-          accounts: {
-            global_usd: {
-              id: 'global_usd',
-              label: 'Exness / Global (USD)',
-              currency: 'USD',
-              initialBalance: st.paperAccountsById.global_usd.initialBalance,
-              balance: st.paperAccountsById.global_usd.balance,
-              updatedAtMs: st.paperAccountsUpdatedAtMs,
+          accounts: PAPER_ACCOUNT_IDS.reduce(
+            (acc, id) => {
+              const meta = PAPER_ACCOUNT_META[id];
+              const src = st.paperAccountsById[id];
+              acc[id] = {
+                id,
+                label: meta.label,
+                currency: meta.currency,
+                initialBalance: src?.initialBalance ?? meta.defaultBalance,
+                balance: src?.balance ?? meta.defaultBalance,
+                updatedAtMs: st.paperAccountsUpdatedAtMs,
+              };
+              return acc;
             },
-            nse_inr: {
-              id: 'nse_inr',
-              label: 'NSE / Indian F&O (INR)',
-              currency: 'INR',
-              initialBalance: st.paperAccountsById.nse_inr.initialBalance,
-              balance: st.paperAccountsById.nse_inr.balance,
-              updatedAtMs: st.paperAccountsUpdatedAtMs,
-            },
-          },
+            {} as Record<PaperAccountId, PaperAccountWallet>,
+          ),
           positions: st.paperPositions.map((p) => {
-            const accId: PaperAccountId =
-              p.accountId ??
-              resolvePaperAccountIdForInstrument({
-                instrumentId: p.instrumentId,
-                symbol: p.symbol,
-                currency: p.currency,
-                provider: p.exchange,
-              });
+            const accId: PaperAccountId = normalizePaperAccountId(p.accountId, {
+              instrumentId: p.instrumentId,
+              symbol: p.symbol,
+              currency: p.currency,
+              provider: p.exchange,
+            });
             return {
               id: p.id,
               accountId: accId,
@@ -111,14 +109,12 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
             };
           }),
           closedTrades: st.paperTradeHistory.slice(0, 60).map((t) => {
-            const accId: PaperAccountId =
-              t.accountId ??
-              resolvePaperAccountIdForInstrument({
-                instrumentId: t.instrumentId,
-                symbol: t.symbol,
-                currency: t.currency,
-                provider: t.exchange,
-              });
+            const accId: PaperAccountId = normalizePaperAccountId(t.accountId, {
+              instrumentId: t.instrumentId,
+              symbol: t.symbol,
+              currency: t.currency,
+              provider: t.exchange,
+            });
             return {
               id: t.id,
               accountId: accId,
@@ -185,24 +181,16 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
     didMutate = true;
     const paperPatch: Record<string, unknown> = {};
     if (shouldApplyPaper && remotePaper) {
-      const nextGlobalBal =
-        typeof remotePaper.accounts?.global_usd?.balance === 'number'
-          ? remotePaper.accounts.global_usd.balance
-          : prev.paperAccountsById.global_usd.balance;
-      const nextGlobalInit =
-        typeof remotePaper.accounts?.global_usd?.initialBalance === 'number'
-          ? remotePaper.accounts.global_usd.initialBalance
-          : DEFAULT_GLOBAL_USD_BALANCE;
-      const nextNseBal =
-        typeof remotePaper.accounts?.nse_inr?.balance === 'number'
-          ? remotePaper.accounts.nse_inr.balance
-          : prev.paperAccountsById.nse_inr.balance;
-      const nextNseInit =
-        typeof remotePaper.accounts?.nse_inr?.initialBalance === 'number'
-          ? remotePaper.accounts.nse_inr.initialBalance
-          : DEFAULT_NSE_INR_BALANCE;
+      const normWallets = normalizePaperWalletsRecord(remotePaper.accounts);
+      const exchangeForAccount = (id: PaperAccountId) =>
+        id === 'nse_inr' ? 'INDIAN_EQUITY' : id === 'exness_usd' ? 'FOREX' : 'CRYPTO';
 
       const mappedPositions = (remotePaper.positions || []).map((p) => {
+        const acctId = normalizePaperAccountId(p.accountId, {
+          instrumentId: p.instrumentId,
+          symbol: p.symbol,
+          currency: p.currency,
+        });
         const mult = p.lotSize && p.lotSize > 1 ? p.lotSize : 1;
         const unitQty = p.lots && p.lots > 0 && mult > 1 ? p.lots : p.qty;
         const curPx = p.optionMeta?.ltp && p.optionMeta.ltp > 0 ? p.optionMeta.ltp : p.entryPrice;
@@ -210,7 +198,7 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
         const pct = p.entryPrice > 0 ? ((curPx - p.entryPrice) / p.entryPrice) * 100 * (p.side === 'SHORT' ? -1 : 1) : 0;
         return {
           id: p.id,
-          accountId: p.accountId,
+          accountId: acctId,
           instrumentId: p.instrumentId,
           symbol: p.symbol,
           side: (p.side === 'SHORT' ? 'SELL' : 'BUY') as 'BUY' | 'SELL',
@@ -221,8 +209,8 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
           unrealizedPnl: Math.round(rawPnl * 100) / 100,
           unrealizedPnlPercent: Math.round(pct * 100) / 100,
           multiplier: mult,
-          currency: p.currency,
-          exchange: p.accountId === 'nse_inr' ? 'INDIAN_EQUITY' : 'CRYPTO',
+          currency: acctId === 'nse_inr' ? 'INR' : 'USD',
+          exchange: exchangeForAccount(acctId),
           optionDetails: p.optionMeta
             ? {
                 contractSymbol: p.symbol,
@@ -243,12 +231,17 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
       });
 
       const mappedHistory = (remotePaper.closedTrades || []).map((t) => {
+        const acctId = normalizePaperAccountId(t.accountId, {
+          instrumentId: t.instrumentId,
+          symbol: t.symbol,
+          currency: t.currency,
+        });
         const mult = t.lotSize && t.lotSize > 1 ? t.lotSize : 1;
         const unitQty = t.lots && t.lots > 0 && mult > 1 ? t.lots : t.qty;
         const pct = t.entryPrice > 0 ? ((t.exitPrice - t.entryPrice) / t.entryPrice) * 100 * (t.side === 'SHORT' ? -1 : 1) : 0;
         return {
           id: t.id,
-          accountId: t.accountId,
+          accountId: acctId,
           instrumentId: t.instrumentId || t.symbol,
           symbol: t.symbol,
           side: (t.side === 'SHORT' ? 'SELL' : 'BUY') as 'BUY' | 'SELL',
@@ -261,27 +254,25 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
           realizedPnlPercent: Math.round(pct * 100) / 100,
           reason: 'CLOSE_MARKET',
           multiplier: mult,
-          currency: t.currency,
-          exchange: t.accountId === 'nse_inr' ? 'INDIAN_EQUITY' : 'CRYPTO',
+          currency: acctId === 'nse_inr' ? 'INR' : 'USD',
+          exchange: exchangeForAccount(acctId),
         };
       });
 
-      const nextAccountsById = {
-        global_usd: {
-          ...prev.paperAccountsById.global_usd,
-          initialBalance: nextGlobalInit,
-          balance: nextGlobalBal,
-          equity: nextGlobalBal,
-          currency: 'USD',
+      const nextAccountsById = PAPER_ACCOUNT_IDS.reduce(
+        (acc, id) => {
+          const w = normWallets[id];
+          acc[id] = {
+            ...prev.paperAccountsById[id],
+            initialBalance: w.initialBalance,
+            balance: w.balance,
+            equity: w.balance,
+            currency: w.currency,
+          };
+          return acc;
         },
-        nse_inr: {
-          ...prev.paperAccountsById.nse_inr,
-          initialBalance: nextNseInit,
-          balance: nextNseBal,
-          equity: nextNseBal,
-          currency: 'INR',
-        },
-      };
+        {} as Record<PaperAccountId, typeof prev.paperAccount>,
+      );
       const nextActiveId = prev.activePaperAccountId;
       paperPatch.paperAccountsById = nextAccountsById;
       paperPatch.paperAccount = nextAccountsById[nextActiveId];

@@ -17,7 +17,11 @@ import type {
   Timeframe,
   UserWatchlistCollection,
 } from '../types/market';
-import type { CloudSyncedPaperAccountsSnapshot } from './trading/DualPaperAccounts';
+import {
+  normalizePaperAccountId,
+  normalizePaperWalletsRecord,
+  type CloudSyncedPaperAccountsSnapshot,
+} from './trading/DualPaperAccounts';
 
 export type SyncEntityType = 'drawing' | 'indicator' | 'alert' | 'watchlist' | 'preference';
 
@@ -431,10 +435,40 @@ export function mergeRemoteEntitiesIntoSnapshot(
     } else if (rec.entityType === 'preference' && rec.entityKey === 'paper_accounts_v1') {
       const localPaperTs = Number(paperAccounts?.updatedAtMs ?? 0);
       if (rec.updatedAtMs >= localPaperTs) {
-        const remotePaper = rec.payload as unknown as CloudSyncedPaperAccountsSnapshot;
-        if (remotePaper && remotePaper.accounts && remotePaper.accounts.nse_inr && remotePaper.accounts.global_usd) {
+        const remotePaper = rec.payload as unknown as Partial<CloudSyncedPaperAccountsSnapshot> | null;
+        if (remotePaper && remotePaper.accounts && typeof remotePaper.accounts === 'object') {
+          const normalizedAccounts = normalizePaperWalletsRecord(remotePaper.accounts);
           paperAccounts = {
-            ...remotePaper,
+            activeAccountId: normalizePaperAccountId(remotePaper.activeAccountId),
+            accounts: normalizedAccounts,
+            positions: Array.isArray(remotePaper.positions)
+              ? remotePaper.positions.map((p) => {
+                  const acctId = normalizePaperAccountId(p.accountId, {
+                    instrumentId: p.instrumentId,
+                    symbol: p.symbol,
+                    currency: p.currency,
+                  });
+                  return {
+                    ...p,
+                    accountId: acctId,
+                    currency: acctId === 'nse_inr' ? 'INR' : 'USD',
+                  };
+                })
+              : [],
+            closedTrades: Array.isArray(remotePaper.closedTrades)
+              ? remotePaper.closedTrades.map((t) => {
+                  const acctId = normalizePaperAccountId(t.accountId, {
+                    instrumentId: t.instrumentId,
+                    symbol: t.symbol,
+                    currency: t.currency,
+                  });
+                  return {
+                    ...t,
+                    accountId: acctId,
+                    currency: acctId === 'nse_inr' ? 'INR' : 'USD',
+                  };
+                })
+              : [],
             updatedAtMs: rec.updatedAtMs,
           };
         }

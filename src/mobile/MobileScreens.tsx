@@ -2,8 +2,6 @@ import React, { Suspense, lazy, memo, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowDownToLine,
-  ArrowDownRight,
-  ArrowUpRight,
   BarChart3,
   Bell,
   Briefcase,
@@ -27,10 +25,10 @@ import {
 } from 'lucide-react';
 import { isSameInstrumentId, type CloudSyncState } from '../services/cloudSyncClient';
 import {
-  calculateIndianBrokerMargin,
+  PAPER_ACCOUNT_IDS,
+  PAPER_ACCOUNT_META,
   formatPaperCurrency,
-  getIndianLotSize,
-  resolvePaperAccountIdForInstrument,
+  normalizePaperAccountId,
   type PaperAccountId,
   type PaperAccountWallet,
   type SyncedOptionContractMeta,
@@ -1050,7 +1048,7 @@ export const MobileScannerScreen: React.FC<{
 });
 
 /* ============================================================================
- * 3. TRADE & ALERTS SCREEN (Paper Positions + Quick Order Ticket + Alerts)
+ * 3. TRADE & ALERTS SCREEN (4 Isolated Broker Paper Wallets + Positions + Alerts)
  * ============================================================================ */
 export const MobileTradeAlertsScreen: React.FC<{
   palette: MobilePalette;
@@ -1064,9 +1062,6 @@ export const MobileTradeAlertsScreen: React.FC<{
   positions: MobilePaperPosition[];
   closedTrades: MobileClosedTrade[];
   quotes: Record<string, WatchlistQuoteItem>;
-  qtyInput: string;
-  onQtyInputChange: (val: string) => void;
-  onPlaceOrder: (side: 'LONG' | 'SHORT') => void;
   onClosePosition: (pos: MobilePaperPosition) => void;
   onResetPaperAccount: (accountId: PaperAccountId) => void;
   onSetPaperAccountBalance?: (accountId: PaperAccountId, newBalance: number) => void;
@@ -1083,9 +1078,6 @@ export const MobileTradeAlertsScreen: React.FC<{
   positions,
   closedTrades,
   quotes,
-  qtyInput,
-  onQtyInputChange,
-  onPlaceOrder,
   onClosePosition,
   onResetPaperAccount,
   onSetPaperAccountBalance,
@@ -1099,20 +1091,19 @@ export const MobileTradeAlertsScreen: React.FC<{
   const [balanceDraft, setBalanceDraft] = useState('');
 
   const sem = resolveSemanticColors(P);
+  const activeMeta = PAPER_ACCOUNT_META[activePaperAccountId];
   const activeWallet = paperWallets[activePaperAccountId];
   const currency: 'INR' | 'USD' = activeWallet.currency;
-  const isNseAccount = activePaperAccountId === 'nse_inr';
 
   const accountPositions = useMemo(
     () =>
       positions.filter(
         (p) =>
-          (p.accountId ??
-            resolvePaperAccountIdForInstrument({
-              instrumentId: p.instrumentId,
-              symbol: p.symbol,
-              currency: p.currency,
-            })) === activePaperAccountId,
+          normalizePaperAccountId(p.accountId, {
+            instrumentId: p.instrumentId,
+            symbol: p.symbol,
+            currency: p.currency,
+          }) === activePaperAccountId,
       ),
     [positions, activePaperAccountId],
   );
@@ -1121,30 +1112,32 @@ export const MobileTradeAlertsScreen: React.FC<{
     () =>
       closedTrades.filter(
         (t) =>
-          (t.accountId ??
-            resolvePaperAccountIdForInstrument({
-              instrumentId: t.instrumentId,
-              symbol: t.symbol,
-              currency: t.currency,
-            })) === activePaperAccountId,
+          normalizePaperAccountId(t.accountId, {
+            instrumentId: t.instrumentId,
+            symbol: t.symbol,
+            currency: t.currency,
+          }) === activePaperAccountId,
       ),
     [closedTrades, activePaperAccountId],
   );
 
-  const nsePosCount = useMemo(
-    () =>
-      positions.filter(
-        (p) =>
-          (p.accountId ??
-            resolvePaperAccountIdForInstrument({
-              instrumentId: p.instrumentId,
-              symbol: p.symbol,
-              currency: p.currency,
-            })) === 'nse_inr',
-      ).length,
-    [positions],
-  );
-  const usdPosCount = positions.length - nsePosCount;
+  const posCountByAccount = useMemo(() => {
+    const counts: Record<PaperAccountId, number> = {
+      nse_inr: 0,
+      exness_usd: 0,
+      coindcx_usd: 0,
+      binance_usd: 0,
+    };
+    for (const p of positions) {
+      const id = normalizePaperAccountId(p.accountId, {
+        instrumentId: p.instrumentId,
+        symbol: p.symbol,
+        currency: p.currency,
+      });
+      counts[id] += 1;
+    }
+    return counts;
+  }, [positions]);
 
   const accountUnrealizedPnl = useMemo(() => {
     let sum = 0;
@@ -1170,33 +1163,6 @@ export const MobileTradeAlertsScreen: React.FC<{
 
   const totalEquity = activeWallet.balance + accountUnrealizedPnl;
   const availableMargin = Math.max(0, totalEquity - usedMargin);
-
-  const activeSymbolAccountId = resolvePaperAccountIdForInstrument({
-    instrumentId: activeSymbol.id,
-    symbol: activeSymbol.symbol,
-    provider: activeSymbol.provider,
-    category: activeSymbol.category,
-  });
-  const isActiveSymbolNse = activeSymbolAccountId === 'nse_inr';
-  const isActiveOption = activeSymbol.productType === 'OPTIONS' || activeSymbol.id.startsWith('NSE_OPT:');
-  const activeLotSize = isActiveSymbolNse
-    ? activeSymbol.optionMeta?.lotSize || getIndianLotSize(activeSymbol.optionMeta?.underlying || activeSymbol.symbol, isActiveOption)
-    : 1;
-  const parsedQty = Number(qtyInput);
-  const safeLots = Math.max(1, Math.round(Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 1));
-  const estNseBuyMargin =
-    isActiveSymbolNse && livePrice
-      ? calculateIndianBrokerMargin({
-          side: 'LONG',
-          price: livePrice,
-          lots: safeLots,
-          lotSize: activeLotSize,
-          isOption: isActiveOption,
-          strike: activeSymbol.optionMeta?.strike,
-        })
-      : 0;
-  const canOrder =
-    livePrice !== null && Number.isFinite(livePrice) && livePrice > 0 && Number.isFinite(parsedQty) && parsedQty > 0;
 
   return (
     <div
@@ -1228,7 +1194,7 @@ export const MobileTradeAlertsScreen: React.FC<{
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 17, fontWeight: 800, color: P.textStrong }}>Paper Trade &amp; Alerts</div>
               <div style={{ fontSize: 11, color: P.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                Separate NSE F&amp;O (₹) &amp; Exness ($) Accounts · Synced
+                NSE · Exness · CoinDCX · Binance · Auto-Routed
               </div>
             </div>
           </div>
@@ -1245,7 +1211,7 @@ export const MobileTradeAlertsScreen: React.FC<{
                 setConfirmReset(false);
                 onResetPaperAccount(activePaperAccountId);
               }}
-              title={isNseAccount ? 'Reset NSE Account to ₹5,00,000' : 'Reset Exness Account to $100,000'}
+              title={`Reset ${activeMeta.label} to ${formatPaperCurrency(activeMeta.defaultBalance, activeMeta.currency)}`}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -1309,72 +1275,61 @@ export const MobileTradeAlertsScreen: React.FC<{
           </button>
         </div>
 
-        {/* Dual Paper Account Switcher: NSE F&O (₹ INR) vs Exness / Global ($ USD) */}
+        {/* 4-Broker Isolated Paper Account Switcher: NSE | Exness | CoinDCX | Binance */}
         {subTab === 'trade' && (
           <div
             data-testid="mobile-paper-account-switcher"
-            style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}
+            style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 5 }}
           >
-            <button
-              type="button"
-              data-testid="mobile-paper-acct-nse"
-              onClick={() => {
-                setConfirmReset(false);
-                setEditingBalance(false);
-                onSelectPaperAccount('nse_inr');
-              }}
-              style={{
-                padding: '7px 8px',
-                borderRadius: 9,
-                border: `1px solid ${isNseAccount ? '#F59E0B' : P.borderStrong}`,
-                backgroundColor: isNseAccount ? 'rgba(245, 158, 11, 0.16)' : P.inputBg,
-                color: isNseAccount ? '#F59E0B' : P.text,
-                fontSize: 11.5,
-                fontWeight: 800,
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 5,
-              }}
-            >
-              <span>🇮🇳 NSE F&amp;O (₹)</span>
-              {nsePosCount > 0 && (
-                <span style={{ fontSize: 10, padding: '1px 5px', borderRadius: 99, backgroundColor: 'rgba(245,158,11,0.25)' }}>
-                  {nsePosCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              data-testid="mobile-paper-acct-global"
-              onClick={() => {
-                setConfirmReset(false);
-                setEditingBalance(false);
-                onSelectPaperAccount('global_usd');
-              }}
-              style={{
-                padding: '7px 8px',
-                borderRadius: 9,
-                border: `1px solid ${!isNseAccount ? '#38BDF8' : P.borderStrong}`,
-                backgroundColor: !isNseAccount ? 'rgba(56, 189, 248, 0.16)' : P.inputBg,
-                color: !isNseAccount ? '#38BDF8' : P.text,
-                fontSize: 11.5,
-                fontWeight: 800,
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 5,
-              }}
-            >
-              <span>🌐 Exness / Global ($)</span>
-              {usdPosCount > 0 && (
-                <span style={{ fontSize: 10, padding: '1px 5px', borderRadius: 99, backgroundColor: 'rgba(56,189,248,0.25)' }}>
-                  {usdPosCount}
-                </span>
-              )}
-            </button>
+            {PAPER_ACCOUNT_IDS.map((acctId) => {
+              const meta = PAPER_ACCOUNT_META[acctId];
+              const isSelected = activePaperAccountId === acctId;
+              const cnt = posCountByAccount[acctId];
+              return (
+                <button
+                  key={acctId}
+                  type="button"
+                  data-testid={`mobile-paper-acct-${acctId}`}
+                  onClick={() => {
+                    setConfirmReset(false);
+                    setEditingBalance(false);
+                    onSelectPaperAccount(acctId);
+                  }}
+                  style={{
+                    padding: '6px 4px',
+                    borderRadius: 8,
+                    border: `1px solid ${isSelected ? meta.accent : P.borderStrong}`,
+                    backgroundColor: isSelected ? meta.accentSoft : P.inputBg,
+                    color: isSelected ? meta.accent : P.text,
+                    fontSize: 10.5,
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 3,
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <span>{meta.shortLabel}</span>
+                  {cnt > 0 && (
+                    <span
+                      style={{
+                        fontSize: 9.5,
+                        padding: '0 4px',
+                        borderRadius: 99,
+                        backgroundColor: isSelected ? meta.accent : P.surfaceAlt,
+                        color: isSelected ? '#0B0F19' : P.textStrong,
+                        fontWeight: 900,
+                      }}
+                    >
+                      {cnt}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -1384,15 +1339,13 @@ export const MobileTradeAlertsScreen: React.FC<{
           renderAlertsBody()
         ) : (
           <>
-            {/* Selected Account Equity & Margin Card */}
+            {/* Selected Broker Account Equity & Margin Card */}
             <div
               data-testid="mobile-paper-equity-card"
               style={{
                 padding: 13,
                 borderRadius: 12,
-                background: isNseAccount
-                  ? 'linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(16, 185, 129, 0.10))'
-                  : 'linear-gradient(135deg, rgba(41, 98, 255, 0.16), rgba(56, 189, 248, 0.08))',
+                background: `linear-gradient(135deg, ${activeMeta.accentSoft}, rgba(15, 23, 42, 0.14))`,
                 border: `1px solid ${P.borderStrong}`,
                 display: 'flex',
                 flexDirection: 'column',
@@ -1400,8 +1353,8 @@ export const MobileTradeAlertsScreen: React.FC<{
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <span style={{ fontSize: 11, fontWeight: 800, color: isNseAccount ? '#F59E0B' : '#38BDF8' }}>
-                  {activeWallet.label}
+                <span style={{ fontSize: 11.5, fontWeight: 800, color: activeMeta.accent }}>
+                  {activeMeta.label}
                 </span>
                 {onSetPaperAccountBalance && !editingBalance && (
                   <button
@@ -1521,146 +1474,10 @@ export const MobileTradeAlertsScreen: React.FC<{
               </div>
             </div>
 
-            {/* Instant Order Ticket for Active Symbol */}
-            <div
-              style={{
-                padding: 12,
-                borderRadius: 12,
-                backgroundColor: P.surface,
-                border: `1px solid ${P.border}`,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 10,
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <div style={{ minWidth: 0 }}>
-                  <strong style={{ fontSize: 13.5, color: P.textStrong, display: 'block' }}>
-                    Quick Order · {activeSymbol.symbol}
-                  </strong>
-                  <span style={{ fontSize: 10.5, color: P.muted }}>
-                    Routes to{' '}
-                    <b style={{ color: isActiveSymbolNse ? '#F59E0B' : '#38BDF8' }}>
-                      {isActiveSymbolNse ? 'NSE F&O (₹)' : 'Exness / Global ($)'}
-                    </b>
-                    {isActiveSymbolNse && activeLotSize > 1 ? ` · 1 Lot = ${activeLotSize} qty` : ''}
-                  </span>
-                </div>
-                <span style={{ fontSize: 13, fontWeight: 800, color: P.accentText, fontVariantNumeric: 'tabular-nums' }}>
-                  {livePrice !== null ? formatCompactPrice(livePrice, activeSymbol.pricePrecision) : '—'}
-                </span>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                <input
-                  type="number"
-                  step={isActiveSymbolNse ? '1' : 'any'}
-                  min={isActiveSymbolNse ? '1' : '0.001'}
-                  value={qtyInput}
-                  onChange={(e) => onQtyInputChange(e.target.value)}
-                  aria-label={isActiveSymbolNse ? 'Lots' : 'Order Quantity'}
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    backgroundColor: P.inputBg,
-                    border: `1px solid ${P.borderStrong}`,
-                    borderRadius: 8,
-                    padding: '8px 9px',
-                    color: P.textStrong,
-                    fontSize: 13,
-                    fontWeight: 700,
-                  }}
-                />
-                {(isActiveSymbolNse ? ['1', '2', '5', '10'] : ['0.05', '0.1', '0.5', '1']).map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => onQtyInputChange(preset)}
-                    style={{
-                      padding: '8px 7px',
-                      borderRadius: 8,
-                      border: `1px solid ${qtyInput === preset ? P.accent : P.border}`,
-                      backgroundColor: qtyInput === preset ? P.accentSoft : P.surfaceAlt,
-                      color: qtyInput === preset ? P.accentText : P.text,
-                      fontSize: 11,
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                      flexShrink: 0,
-                    }}
-                  >
-                    {isActiveSymbolNse ? `${preset}L` : preset}
-                  </button>
-                ))}
-              </div>
-
-              {isActiveSymbolNse && livePrice !== null && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: P.muted, fontVariantNumeric: 'tabular-nums' }}>
-                  <span>
-                    Qty: <b style={{ color: P.textStrong }}>{safeLots * activeLotSize}</b> ({safeLots} Lot{safeLots > 1 ? 's' : ''})
-                  </span>
-                  <span>
-                    Est. Buy Margin: <b style={{ color: P.green }}>{formatPaperCurrency(estNseBuyMargin, 'INR')}</b>
-                  </span>
-                </div>
-              )}
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <button
-                  type="button"
-                  data-testid="mobile-trade-sell-btn"
-                  onClick={() => onPlaceOrder('SHORT')}
-                  style={{
-                    padding: '11px 10px',
-                    borderRadius: 9,
-                    border: 'none',
-                    backgroundColor: canOrder ? '#F23645' : 'rgba(242, 54, 69, 0.45)',
-                    color: '#FFFFFF',
-                    fontSize: 13,
-                    fontWeight: 800,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 5,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <ArrowDownRight size={15} />
-                  SELL / SHORT
-                </button>
-                <button
-                  type="button"
-                  data-testid="mobile-trade-buy-btn"
-                  onClick={() => onPlaceOrder('LONG')}
-                  style={{
-                    padding: '11px 10px',
-                    borderRadius: 9,
-                    border: 'none',
-                    backgroundColor: canOrder ? '#089981' : 'rgba(8, 153, 129, 0.45)',
-                    color: '#FFFFFF',
-                    fontSize: 13,
-                    fontWeight: 800,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 5,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <ArrowUpRight size={15} />
-                  BUY / LONG
-                </button>
-              </div>
-              {livePrice === null && (
-                <div style={{ fontSize: 11, color: P.muted, textAlign: 'center' }}>
-                  Waiting for live market price on {activeSymbol.symbol}...
-                </div>
-              )}
-            </div>
-
-            {/* Open Positions List (Filtered to Active Account!) */}
+            {/* Open Positions List (Filtered strictly to Selected Broker!) */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
               <div style={{ fontSize: 11, fontWeight: 700, color: P.muted, textTransform: 'uppercase' }}>
-                {isNseAccount ? 'NSE F&O' : 'Exness / Global'} Open Positions ({accountPositions.length})
+                {activeMeta.label} · Open Positions ({accountPositions.length})
               </div>
               {accountPositions.length === 0 ? (
                 <div
@@ -1674,10 +1491,7 @@ export const MobileTradeAlertsScreen: React.FC<{
                     color: P.muted,
                   }}
                 >
-                  No open positions in {isNseAccount ? 'NSE F&O (₹)' : 'Exness / Global ($)'}.
-                  {isNseAccount
-                    ? ' Open Options tab to buy/sell NIFTY or BANKNIFTY strikes in ₹!'
-                    : ' Tap BUY or SELL above to practice risk-free!'}
+                  No open positions in {activeMeta.label}. Orders placed on {activeMeta.shortLabel} charts or Option Chain automatically route here.
                 </div>
               ) : (
                 accountPositions.map((pos) => {

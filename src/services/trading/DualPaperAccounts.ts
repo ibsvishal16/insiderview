@@ -1,14 +1,76 @@
 /**
- * Dual Paper Trading Accounts Engine (`nse_inr` vs `global_usd`) + Indian Broker Option Utilities.
+ * Multi-Broker Paper Trading Accounts Engine (`nse_inr`, `exness_usd`, `coindcx_usd`, `binance_usd`)
+ * + Option Utilities.
  *
- * Keeps two completely isolated practice accounts synced across Mobile, Web & Desktop:
- *  - `nse_inr`:    NSE / Indian F&O Account in Indian Rupees (₹5,00,000 default) with Indian lot sizing
- *                  (NIFTY 75, BANKNIFTY 30, FINNIFTY 65, MIDCPNIFTY 120, stock F&O lots) and realistic
- *                  option buying premium / option selling SPAN+Exposure margin rules.
- *  - `global_usd`: Exness / Forex / Metals / Crypto Account in US Dollars ($100,000 Desktop / $10,000 Mobile).
+ * Keeps four completely isolated practice wallets synced across Mobile, Web & Desktop:
+ *  - `nse_inr`:     NSE / Indian F&O Account in Indian Rupees (₹5,00,000 default) with Indian lot sizing
+ *                   (NIFTY 75, BANKNIFTY 30, FINNIFTY 65, MIDCPNIFTY 120, stock F&O lots) and realistic
+ *                   option buying premium / option selling SPAN+Exposure margin rules.
+ *  - `exness_usd`:  Exness / Forex & Metals Account in US Dollars ($100,000 default).
+ *  - `coindcx_usd`: CoinDCX Spot, Futures & Crypto Options Account in USD/USDT ($100,000 default).
+ *  - `binance_usd`: Binance Spot & Futures / Global Crypto Account in USD/USDT ($100,000 default).
  */
 
-export type PaperAccountId = 'global_usd' | 'nse_inr';
+export type PaperAccountId = 'nse_inr' | 'exness_usd' | 'coindcx_usd' | 'binance_usd';
+
+export const PAPER_ACCOUNT_IDS: readonly PaperAccountId[] = [
+  'nse_inr',
+  'exness_usd',
+  'coindcx_usd',
+  'binance_usd',
+];
+
+export interface PaperAccountMeta {
+  id: PaperAccountId;
+  label: string;
+  shortLabel: string;
+  currency: 'USD' | 'INR';
+  defaultBalance: number;
+  accent: string;
+  accentSoft: string;
+}
+
+export const DEFAULT_NSE_INR_BALANCE = 500_000;
+export const DEFAULT_GLOBAL_USD_BALANCE = 100_000;
+
+export const PAPER_ACCOUNT_META: Readonly<Record<PaperAccountId, PaperAccountMeta>> = {
+  nse_inr: {
+    id: 'nse_inr',
+    label: 'NSE / Indian F&O (₹)',
+    shortLabel: 'NSE (₹)',
+    currency: 'INR',
+    defaultBalance: DEFAULT_NSE_INR_BALANCE,
+    accent: '#F59E0B',
+    accentSoft: 'rgba(245, 158, 11, 0.16)',
+  },
+  exness_usd: {
+    id: 'exness_usd',
+    label: 'Exness / Forex ($)',
+    shortLabel: 'Exness ($)',
+    currency: 'USD',
+    defaultBalance: DEFAULT_GLOBAL_USD_BALANCE,
+    accent: '#38BDF8',
+    accentSoft: 'rgba(56, 189, 248, 0.16)',
+  },
+  coindcx_usd: {
+    id: 'coindcx_usd',
+    label: 'CoinDCX ($)',
+    shortLabel: 'CoinDCX ($)',
+    currency: 'USD',
+    defaultBalance: DEFAULT_GLOBAL_USD_BALANCE,
+    accent: '#A855F7',
+    accentSoft: 'rgba(168, 85, 247, 0.16)',
+  },
+  binance_usd: {
+    id: 'binance_usd',
+    label: 'Binance ($)',
+    shortLabel: 'Binance ($)',
+    currency: 'USD',
+    defaultBalance: DEFAULT_GLOBAL_USD_BALANCE,
+    accent: '#EAB308',
+    accentSoft: 'rgba(234, 179, 8, 0.16)',
+  },
+};
 
 export interface PaperAccountWallet {
   id: PaperAccountId;
@@ -84,9 +146,6 @@ export interface CloudSyncedPaperAccountsSnapshot {
   updatedAtMs: number;
 }
 
-export const DEFAULT_NSE_INR_BALANCE = 500_000;
-export const DEFAULT_GLOBAL_USD_BALANCE = 100_000;
-
 export const NSE_OPTION_LOT_SIZES: Readonly<Record<string, number>> = {
   NIFTY: 75,
   NIFTY50: 75,
@@ -127,23 +186,98 @@ export function createDefaultPaperWallets(
   nowMs = 1,
 ): Record<PaperAccountId, PaperAccountWallet> {
   return {
-    global_usd: {
-      id: 'global_usd',
-      label: 'Exness / Global (USD)',
-      currency: 'USD',
-      initialBalance: usdDefault,
-      balance: usdDefault,
-      updatedAtMs: nowMs,
-    },
     nse_inr: {
       id: 'nse_inr',
-      label: 'NSE / Indian F&O (INR)',
+      label: PAPER_ACCOUNT_META.nse_inr.label,
       currency: 'INR',
       initialBalance: inrDefault,
       balance: inrDefault,
       updatedAtMs: nowMs,
     },
+    exness_usd: {
+      id: 'exness_usd',
+      label: PAPER_ACCOUNT_META.exness_usd.label,
+      currency: 'USD',
+      initialBalance: usdDefault,
+      balance: usdDefault,
+      updatedAtMs: nowMs,
+    },
+    coindcx_usd: {
+      id: 'coindcx_usd',
+      label: PAPER_ACCOUNT_META.coindcx_usd.label,
+      currency: 'USD',
+      initialBalance: usdDefault,
+      balance: usdDefault,
+      updatedAtMs: nowMs,
+    },
+    binance_usd: {
+      id: 'binance_usd',
+      label: PAPER_ACCOUNT_META.binance_usd.label,
+      currency: 'USD',
+      initialBalance: usdDefault,
+      balance: usdDefault,
+      updatedAtMs: nowMs,
+    },
   };
+}
+
+export function isValidPaperAccountId(raw: unknown): raw is PaperAccountId {
+  return raw === 'nse_inr' || raw === 'exness_usd' || raw === 'coindcx_usd' || raw === 'binance_usd';
+}
+
+export function normalizePaperAccountId(
+  raw: unknown,
+  fallbackInstrument?: {
+    instrumentId?: string | null;
+    symbol?: string | null;
+    provider?: string | null;
+    category?: string | null;
+    currency?: string | null;
+  },
+): PaperAccountId {
+  if (isValidPaperAccountId(raw)) return raw;
+  if (fallbackInstrument) {
+    return resolvePaperAccountIdForInstrument(fallbackInstrument);
+  }
+  return 'exness_usd';
+}
+
+/**
+ * Safely hydrates a 4-broker wallet map from local storage or cloud sync,
+ * seamlessly migrating older 2-wallet (`global_usd` + `nse_inr`) payloads.
+ */
+export function normalizePaperWalletsRecord(
+  raw: unknown,
+  usdFallback = DEFAULT_GLOBAL_USD_BALANCE,
+  inrFallback = DEFAULT_NSE_INR_BALANCE,
+): Record<PaperAccountId, PaperAccountWallet> {
+  const defaults = createDefaultPaperWallets(usdFallback, inrFallback, 1);
+  if (!raw || typeof raw !== 'object') return defaults;
+  const rec = raw as Record<string, Partial<PaperAccountWallet> | undefined>;
+  const legacyGlobal = rec.global_usd;
+  const out = { ...defaults };
+
+  for (const id of PAPER_ACCOUNT_IDS) {
+    const src = rec[id] ?? (id === 'exness_usd' ? legacyGlobal : undefined);
+    if (src && typeof src.balance === 'number' && Number.isFinite(src.balance)) {
+      const meta = PAPER_ACCOUNT_META[id];
+      out[id] = {
+        id,
+        label: meta.label,
+        currency: meta.currency,
+        initialBalance:
+          typeof src.initialBalance === 'number' && Number.isFinite(src.initialBalance)
+            ? src.initialBalance
+            : defaults[id].initialBalance,
+        balance: src.balance,
+        updatedAtMs:
+          typeof src.updatedAtMs === 'number' && Number.isFinite(src.updatedAtMs)
+            ? src.updatedAtMs
+            : defaults[id].updatedAtMs,
+      };
+    }
+  }
+  return out;
 }
 
 export function normalizeIndianUnderlyingKey(raw: string): string {
@@ -173,8 +307,11 @@ export function getIndianLotSize(underlyingOrSymbol: string, isOption = true): n
 }
 
 /**
- * Deterministically routes any Indian/NSE instrument to `nse_inr` (₹)
- * and any Forex/Metals/Crypto instrument to `global_usd` ($).
+ * Deterministically routes every instrument to its exact broker wallet:
+ *  - CoinDCX Spot/Futures/Options -> `coindcx_usd` ($)
+ *  - Binance Spot/Futures/Deribit -> `binance_usd` ($)
+ *  - NSE/FYERS/BSE/MCX/Indian F&O -> `nse_inr` (₹)
+ *  - Exness/Forex/Metals          -> `exness_usd` ($)
  */
 export function resolvePaperAccountIdForInstrument(params: {
   instrumentId?: string | null;
@@ -183,19 +320,45 @@ export function resolvePaperAccountIdForInstrument(params: {
   category?: string | null;
   currency?: string | null;
 }): PaperAccountId {
-  const cur = String(params.currency || '').toUpperCase();
-  if (cur === 'INR') return 'nse_inr';
-
-  const cat = String(params.category || '').toUpperCase();
-  if (cat === 'INDIAN') return 'nse_inr';
-
+  const id = String(params.instrumentId || '').toUpperCase();
   const prov = String(params.provider || '').toUpperCase();
-  if (prov === 'NSE' || prov === 'FYERS' || prov === 'BSE' || prov === 'MCX' || prov === 'SAMCO') {
-    return 'nse_inr';
+  const cat = String(params.category || '').toUpperCase();
+  const cur = String(params.currency || '').toUpperCase();
+  const sym = String(params.symbol || '').toUpperCase();
+
+  // 1. CoinDCX (Spot, Futures, Crypto Options)
+  if (
+    prov.startsWith('COINDCX') ||
+    id.startsWith('COINDCX:') ||
+    id.startsWith('COINDCX_SPOT:') ||
+    id.startsWith('COINDCX_FUTURES:') ||
+    id.startsWith('COINDCX_OPT:')
+  ) {
+    return 'coindcx_usd';
   }
 
-  const id = String(params.instrumentId || '').toUpperCase();
+  // 2. Binance / Deribit Crypto
   if (
+    prov.startsWith('BINANCE') ||
+    prov === 'DERIBIT' ||
+    id.startsWith('BINANCE:') ||
+    id.startsWith('BINANCE_SPOT:') ||
+    id.startsWith('BINANCE_FUTURES:') ||
+    id.startsWith('DERIBIT:')
+  ) {
+    return 'binance_usd';
+  }
+
+  // 3. NSE / FYERS / BSE / MCX / Indian F&O
+  if (
+    cur === 'INR' ||
+    cat === 'INDIAN' ||
+    prov === 'NSE' ||
+    prov === 'FYERS' ||
+    prov === 'BSE' ||
+    prov === 'MCX' ||
+    prov === 'SAMCO' ||
+    prov === 'INDIAN_EQUITY' ||
     id.startsWith('FYERS:') ||
     id.startsWith('NSE:') ||
     id.startsWith('NSE_OPT:') ||
@@ -207,19 +370,40 @@ export function resolvePaperAccountIdForInstrument(params: {
     return 'nse_inr';
   }
 
-  const sym = String(params.symbol || '').toUpperCase();
   if (
     sym.startsWith('OPTIDX') ||
     sym.startsWith('OPTSTK') ||
     /\b(?:NIFTY|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|BANKEX)\b/.test(sym) ||
-    (sym.endsWith(' CE') || sym.endsWith(' PE') || sym.endsWith(' CALL') || sym.endsWith(' PUT'))
+    sym.endsWith(' CE') ||
+    sym.endsWith(' PE') ||
+    sym.endsWith(' CALL') ||
+    sym.endsWith(' PUT')
   ) {
-    if (!sym.startsWith('BTC') && !sym.startsWith('ETH') && !sym.startsWith('SOL')) {
+    if (!sym.startsWith('BTC') && !sym.startsWith('ETH') && !sym.startsWith('SOL') && !sym.startsWith('XRP') && !sym.startsWith('DOGE')) {
       return 'nse_inr';
     }
   }
 
-  return 'global_usd';
+  // 4. Exness / Forex / Metals
+  if (
+    prov.includes('EXNESS') ||
+    prov.includes('FOREX') ||
+    prov.includes('SWISSQUOTE') ||
+    prov.includes('METALS') ||
+    cat === 'FOREX' ||
+    cat === 'METALS' ||
+    id.startsWith('EXNESS:') ||
+    id.startsWith('FOREX:')
+  ) {
+    return 'exness_usd';
+  }
+
+  // 5. Fallback by symbol style (crypto USDT/USDC/PERP -> Binance, Forex/Metals -> Exness)
+  if (cat === 'CRYPTO' || /(?:USDT|USDC|BUSD|PERP)$/.test(sym)) {
+    return 'binance_usd';
+  }
+
+  return 'exness_usd';
 }
 
 /**

@@ -117,11 +117,15 @@ import {
 import {
   DEFAULT_GLOBAL_USD_BALANCE,
   DEFAULT_NSE_INR_BALANCE,
+  PAPER_ACCOUNT_IDS,
+  PAPER_ACCOUNT_META,
   buildMobileOptionInstrumentId,
   calculateIndianBrokerMargin,
   createDefaultPaperWallets,
   formatPaperCurrency,
   getIndianLotSize,
+  normalizePaperAccountId,
+  normalizePaperWalletsRecord,
   parseMobileOptionInstrumentId,
   resolvePaperAccountIdForInstrument,
   type CloudSyncedPaperAccountsSnapshot,
@@ -474,7 +478,7 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
     alerts: [],
     paperEquity: DEFAULT_GLOBAL_USD_BALANCE,
     paperWallets: createDefaultPaperWallets(DEFAULT_GLOBAL_USD_BALANCE, DEFAULT_NSE_INR_BALANCE, 1),
-    activePaperAccountId: 'global_usd',
+    activePaperAccountId: 'exness_usd',
     paperAccountsUpdatedAtMs: 0,
     paperPositions: [],
     closedTrades: [],
@@ -513,61 +517,37 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
       typeof parsed.paperEquity === 'number' && Number.isFinite(parsed.paperEquity)
         ? parsed.paperEquity
         : DEFAULT_GLOBAL_USD_BALANCE;
-    const defaultWallets = createDefaultPaperWallets(legacyUsdBalance, DEFAULT_NSE_INR_BALANCE, 1);
-    const savedWallets = parsed.paperWallets;
-    const mergedWallets: Record<PaperAccountId, PaperAccountWallet> = {
-      global_usd:
-        savedWallets?.global_usd && typeof savedWallets.global_usd.balance === 'number'
-          ? {
-              ...defaultWallets.global_usd,
-              ...savedWallets.global_usd,
-              id: 'global_usd',
-              currency: 'USD',
-            }
-          : defaultWallets.global_usd,
-      nse_inr:
-        savedWallets?.nse_inr && typeof savedWallets.nse_inr.balance === 'number'
-          ? {
-              ...defaultWallets.nse_inr,
-              ...savedWallets.nse_inr,
-              id: 'nse_inr',
-              currency: 'INR',
-            }
-          : defaultWallets.nse_inr,
-    };
-    const activePaperAccountId: PaperAccountId =
-      parsed.activePaperAccountId === 'nse_inr' ? 'nse_inr' : 'global_usd';
+    const mergedWallets = normalizePaperWalletsRecord(
+      parsed.paperWallets,
+      legacyUsdBalance,
+      DEFAULT_NSE_INR_BALANCE,
+    );
+    const activePaperAccountId: PaperAccountId = normalizePaperAccountId(parsed.activePaperAccountId);
     const normalizedPositions: WebPaperPosition[] = Array.isArray(parsed.paperPositions)
       ? parsed.paperPositions.map((p) => {
-          const accountId =
-            p.accountId === 'nse_inr' || p.accountId === 'global_usd'
-              ? p.accountId
-              : resolvePaperAccountIdForInstrument({
-                  instrumentId: p.instrumentId,
-                  symbol: p.symbol,
-                  currency: p.currency,
-                });
+          const accountId = normalizePaperAccountId(p.accountId, {
+            instrumentId: p.instrumentId,
+            symbol: p.symbol,
+            currency: p.currency,
+          });
           return {
             ...p,
             accountId,
-            currency: p.currency === 'INR' || accountId === 'nse_inr' ? 'INR' : 'USD',
+            currency: accountId === 'nse_inr' ? 'INR' : 'USD',
           };
         })
       : [];
     const normalizedClosedTrades: MobileClosedTrade[] = Array.isArray(parsed.closedTrades)
       ? parsed.closedTrades.map((t) => {
-          const accountId =
-            t.accountId === 'nse_inr' || t.accountId === 'global_usd'
-              ? t.accountId
-              : resolvePaperAccountIdForInstrument({
-                  instrumentId: t.instrumentId,
-                  symbol: t.symbol,
-                  currency: t.currency,
-                });
+          const accountId = normalizePaperAccountId(t.accountId, {
+            instrumentId: t.instrumentId,
+            symbol: t.symbol,
+            currency: t.currency,
+          });
           return {
             ...t,
             accountId,
-            currency: t.currency === 'INR' || accountId === 'nse_inr' ? 'INR' : 'USD',
+            currency: accountId === 'nse_inr' ? 'INR' : 'USD',
           };
         })
       : [];
@@ -2753,8 +2733,8 @@ export const MobileApp: React.FC = () => {
         (paperAccountsUpdatedAtRef.current === 0 || remotePaper.updatedAtMs > paperAccountsUpdatedAtRef.current)
       ) {
         paperAccountsUpdatedAtRef.current = remotePaper.updatedAtMs;
-        if (remotePaper.accounts?.global_usd && remotePaper.accounts?.nse_inr) {
-          setPaperWallets(remotePaper.accounts);
+        if (remotePaper.accounts && typeof remotePaper.accounts === 'object') {
+          setPaperWallets(normalizePaperWalletsRecord(remotePaper.accounts));
         }
         if (Array.isArray(remotePaper.positions)) {
           setPaperPositions(remotePaper.positions);
@@ -2861,7 +2841,7 @@ export const MobileApp: React.FC = () => {
     setPaperPositions([]);
     setClosedTrades([]);
     setPaperWallets(createDefaultPaperWallets(DEFAULT_GLOBAL_USD_BALANCE, DEFAULT_NSE_INR_BALANCE, 1));
-    setActivePaperAccountId('global_usd');
+    setActivePaperAccountId('exness_usd');
     setCustomOptionSymbols([]);
     setFavorites([...DEFAULT_MOBILE_FAVORITES]);
     setCloudModalOpen(false);
@@ -3212,7 +3192,7 @@ export const MobileApp: React.FC = () => {
         ask: payload.leg.ask,
       };
       const entry = registerOptionSymbolEntry(meta);
-      setActivePaperAccountId(isNse ? 'nse_inr' : 'global_usd');
+      setActivePaperAccountId(isNse ? 'nse_inr' : 'coindcx_usd');
       setSelectedInstrumentId(entry.id);
       setChartOptionLots(1);
       setMobilePrimaryTab('chart');
@@ -3235,7 +3215,7 @@ export const MobileApp: React.FC = () => {
         return;
       }
       const isNse = payload.provider === 'NSE';
-      const accountId: PaperAccountId = isNse ? 'nse_inr' : 'global_usd';
+      const accountId: PaperAccountId = isNse ? 'nse_inr' : 'coindcx_usd';
       const currency: 'INR' | 'USD' = isNse ? 'INR' : 'USD';
       const safeLots = Math.max(1, Math.round(payload.lots || 1));
       const safeLotSize = isNse
@@ -3273,7 +3253,7 @@ export const MobileApp: React.FC = () => {
       if (marginUsed > avail) {
         triggerMobileHaptic('medium', hapticsEnabled);
         showToast(
-          `Insufficient ${isNse ? 'NSE INR' : 'Global USD'} margin · Need ${formatPaperCurrency(marginUsed, currency)} (Avail ${formatPaperCurrency(avail, currency)})`,
+          `Insufficient ${PAPER_ACCOUNT_META[accountId].shortLabel} margin · Need ${formatPaperCurrency(marginUsed, currency)} (Avail ${formatPaperCurrency(avail, currency)})`,
           4_000,
         );
         return;
@@ -3439,7 +3419,7 @@ export const MobileApp: React.FC = () => {
     if (marginUsed > avail) {
       triggerMobileHaptic('medium', hapticsEnabled);
       showToast(
-        `Insufficient ${isNse ? 'NSE INR' : 'Global USD'} margin (${formatPaperCurrency(avail, currency)} available)`,
+        `Insufficient ${PAPER_ACCOUNT_META[accountId].shortLabel} margin (${formatPaperCurrency(avail, currency)} available)`,
         3_800,
       );
       return;
@@ -3469,7 +3449,7 @@ export const MobileApp: React.FC = () => {
     setPaperPositions((prev) => [pos, ...prev]);
     const qtyLabel = lots ? `${lots}L (${totalQty} qty)` : `${totalQty}`;
     showToast(
-      `${side === 'LONG' ? 'Bought' : 'Sold'} ${qtyLabel} ${activeSymbol.symbol} @ ${isNse ? '₹' : '$'}${px.toFixed(activeSymbol.pricePrecision)}`,
+      `${PAPER_ACCOUNT_META[accountId].shortLabel} · ${side === 'LONG' ? 'Bought' : 'Sold'} ${qtyLabel} ${activeSymbol.symbol} @ ${isNse ? '₹' : '$'}${px.toFixed(activeSymbol.pricePrecision)}`,
       3_500,
     );
   };
@@ -3578,7 +3558,7 @@ export const MobileApp: React.FC = () => {
         ),
       );
       showToast(
-        `${accountId === 'nse_inr' ? 'NSE F&O (₹)' : 'Exness / Global ($)'} paper account reset.`,
+        `${PAPER_ACCOUNT_META[accountId].label} paper account reset.`,
         2_800,
       );
     },
@@ -3602,7 +3582,7 @@ export const MobileApp: React.FC = () => {
         },
       }));
       showToast(
-        `Updated ${accountId === 'nse_inr' ? 'NSE F&O' : 'Exness / Global'} funds to ${formatPaperCurrency(cleanBal, accountId === 'nse_inr' ? 'INR' : 'USD')}`,
+        `Updated ${PAPER_ACCOUNT_META[accountId].shortLabel} funds to ${formatPaperCurrency(cleanBal, PAPER_ACCOUNT_META[accountId].currency)}`,
         2_800,
       );
     },
@@ -5211,9 +5191,6 @@ export const MobileApp: React.FC = () => {
             positions={paperPositions}
             closedTrades={closedTrades}
             quotes={watchlistQuotes}
-            qtyInput={paperQtyInput}
-            onQtyInputChange={setPaperQtyInput}
-            onPlaceOrder={handlePlacePaperTrade}
             onClosePosition={handleClosePaperPosition}
             onResetPaperAccount={handleResetPaperAccount}
             onSetPaperAccountBalance={handleSetPaperAccountBalance}
@@ -6205,30 +6182,26 @@ export const MobileApp: React.FC = () => {
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
                   <div style={{ display: 'inline-flex', gap: 4 }}>
-                    {(
-                      [
-                        { id: 'nse_inr' as const, label: 'NSE F&O (₹)' },
-                        { id: 'global_usd' as const, label: 'Exness / Global ($)' },
-                      ] as const
-                    ).map((acc) => {
-                      const isSel = activePaperAccountId === acc.id;
+                    {PAPER_ACCOUNT_IDS.map((accId) => {
+                      const meta = PAPER_ACCOUNT_META[accId];
+                      const isSel = activePaperAccountId === accId;
                       return (
                         <button
-                          key={acc.id}
+                          key={accId}
                           type="button"
-                          onClick={() => setActivePaperAccountId(acc.id)}
+                          onClick={() => setActivePaperAccountId(accId)}
                           style={{
-                            padding: '3px 8px',
+                            padding: '3px 7px',
                             borderRadius: 5,
-                            border: `1px solid ${isSel ? P.accent : P.borderStrong}`,
-                            backgroundColor: isSel ? P.accentSoft : P.surfaceAlt,
-                            color: isSel ? P.accentText : P.muted,
-                            fontSize: 11,
+                            border: `1px solid ${isSel ? meta.accent : P.borderStrong}`,
+                            backgroundColor: isSel ? meta.accentSoft : P.surfaceAlt,
+                            color: isSel ? meta.accent : P.muted,
+                            fontSize: 10.5,
                             fontWeight: 700,
                             cursor: 'pointer',
                           }}
                         >
-                          {acc.label}
+                          {meta.shortLabel}
                         </button>
                       );
                     })}
@@ -7261,7 +7234,7 @@ export const MobileApp: React.FC = () => {
             const optMeta = activeSymbol.optionMeta;
             const isCoinDcxOpt = optMeta.provider === 'COINDCX' || activeSymbol.id.startsWith('COINDCX_OPT:');
             const optCurrency: 'INR' | 'USD' = isCoinDcxOpt ? 'USD' : 'INR';
-            const optAccountId: PaperAccountId = isCoinDcxOpt ? 'global_usd' : 'nse_inr';
+            const optAccountId: PaperAccountId = isCoinDcxOpt ? 'coindcx_usd' : 'nse_inr';
             const lotSz = isCoinDcxOpt ? Math.max(1, optMeta.lotSize || 1) : optMeta.lotSize || getIndianLotSize(optMeta.underlying, true);
             const totalQty = chartOptionLots * lotSz;
             const liveLtp = displayPrice ?? optMeta.ltp;

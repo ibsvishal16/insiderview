@@ -42,7 +42,9 @@ import type {
 import {
   DEFAULT_GLOBAL_USD_BALANCE,
   DEFAULT_NSE_INR_BALANCE,
-  resolvePaperAccountIdForInstrument,
+  PAPER_ACCOUNT_IDS,
+  PAPER_ACCOUNT_META,
+  normalizePaperAccountId,
   type PaperAccountId,
 } from '../../services/trading/DualPaperAccounts';
 import {
@@ -89,13 +91,12 @@ export const BottomTradingPanel: React.FC = () => {
     () =>
       allPaperPositions.filter(
         (p) =>
-          (p.accountId ??
-            resolvePaperAccountIdForInstrument({
-              instrumentId: p.instrumentId,
-              symbol: p.symbol,
-              currency: p.currency,
-              provider: p.exchange,
-            })) === activePaperAccountId,
+          normalizePaperAccountId(p.accountId, {
+            instrumentId: p.instrumentId,
+            symbol: p.symbol,
+            currency: p.currency,
+            provider: p.exchange,
+          }) === activePaperAccountId,
       ),
     [allPaperPositions, activePaperAccountId],
   );
@@ -103,13 +104,12 @@ export const BottomTradingPanel: React.FC = () => {
     () =>
       allPaperOrders.filter(
         (o) =>
-          (o.accountId ??
-            resolvePaperAccountIdForInstrument({
-              instrumentId: o.instrumentId,
-              symbol: o.symbol,
-              currency: o.currency,
-              provider: o.exchange,
-            })) === activePaperAccountId,
+          normalizePaperAccountId(o.accountId, {
+            instrumentId: o.instrumentId,
+            symbol: o.symbol,
+            currency: o.currency,
+            provider: o.exchange,
+          }) === activePaperAccountId,
       ),
     [allPaperOrders, activePaperAccountId],
   );
@@ -117,31 +117,33 @@ export const BottomTradingPanel: React.FC = () => {
     () =>
       allPaperTradeHistory.filter(
         (t) =>
-          (t.accountId ??
-            resolvePaperAccountIdForInstrument({
-              instrumentId: t.instrumentId,
-              symbol: t.symbol,
-              currency: t.currency,
-              provider: t.exchange,
-            })) === activePaperAccountId,
+          normalizePaperAccountId(t.accountId, {
+            instrumentId: t.instrumentId,
+            symbol: t.symbol,
+            currency: t.currency,
+            provider: t.exchange,
+          }) === activePaperAccountId,
       ),
     [allPaperTradeHistory, activePaperAccountId],
   );
-  const nsePosCount = useMemo(
-    () =>
-      allPaperPositions.filter(
-        (p) =>
-          (p.accountId ??
-            resolvePaperAccountIdForInstrument({
-              instrumentId: p.instrumentId,
-              symbol: p.symbol,
-              currency: p.currency,
-              provider: p.exchange,
-            })) === 'nse_inr',
-      ).length,
-    [allPaperPositions],
-  );
-  const globalPosCount = allPaperPositions.length - nsePosCount;
+  const posCountByAccount = useMemo(() => {
+    const counts: Record<PaperAccountId, number> = {
+      nse_inr: 0,
+      exness_usd: 0,
+      coindcx_usd: 0,
+      binance_usd: 0,
+    };
+    for (const p of allPaperPositions) {
+      const id = normalizePaperAccountId(p.accountId, {
+        instrumentId: p.instrumentId,
+        symbol: p.symbol,
+        currency: p.currency,
+        provider: p.exchange,
+      });
+      counts[id] += 1;
+    }
+    return counts;
+  }, [allPaperPositions]);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const selectedExchange = useAppStore((s) => s.selectedExchange);
@@ -1199,33 +1201,30 @@ export const BottomTradingPanel: React.FC = () => {
             </span>
           )}
 
-          {/* Dual Paper Account Switcher (NSE F&O ₹ INR vs Exness / Global $ USD) */}
+          {/* 4-Broker Isolated Paper Account Switcher: NSE | Exness | CoinDCX | Binance */}
           {bottomTradingMode === 'paper' && (
             <div
               data-testid="desktop-paper-account-switcher"
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: '4px',
+                gap: '3px',
                 padding: '2px',
                 borderRadius: '5px',
                 background: 'rgba(148, 163, 184, 0.1)',
                 border: `1px solid ${colors.borderSubtle}`,
               }}
             >
-              {(
-                [
-                  { id: 'nse_inr' as PaperAccountId, label: 'NSE F&O (₹)', count: nsePosCount },
-                  { id: 'global_usd' as PaperAccountId, label: 'Exness / Global ($)', count: globalPosCount },
-                ] as const
-              ).map((acc) => {
-                const isSel = activePaperAccountId === acc.id;
+              {PAPER_ACCOUNT_IDS.map((accId) => {
+                const meta = PAPER_ACCOUNT_META[accId];
+                const isSel = activePaperAccountId === accId;
+                const cnt = posCountByAccount[accId];
                 return (
                   <button
-                    key={acc.id}
+                    key={accId}
                     type="button"
-                    data-testid={`desktop-paper-account-${acc.id}`}
-                    onClick={() => switchPaperAccount(acc.id)}
+                    data-testid={`desktop-paper-account-${accId}`}
+                    onClick={() => switchPaperAccount(accId)}
                     style={{
                       display: 'inline-flex',
                       alignItems: 'center',
@@ -1240,8 +1239,8 @@ export const BottomTradingPanel: React.FC = () => {
                       cursor: 'pointer',
                     }}
                   >
-                    <span>{acc.label}</span>
-                    {acc.count > 0 && (
+                    <span>{meta.shortLabel}</span>
+                    {cnt > 0 && (
                       <span
                         style={{
                           fontSize: '9.5px',
@@ -1250,7 +1249,7 @@ export const BottomTradingPanel: React.FC = () => {
                           background: isSel ? 'rgba(255,255,255,0.22)' : 'rgba(148,163,184,0.2)',
                         }}
                       >
-                        {acc.count}
+                        {cnt}
                       </span>
                     )}
                   </button>
