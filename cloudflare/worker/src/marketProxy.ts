@@ -81,9 +81,12 @@ export const CLOUD_MARKET_CATALOG: readonly CloudCatalogEntry[] = [
   { id: 'BINANCE_FUTURES:BTCUSDT', symbol: 'BTCUSDT', displayName: 'Bitcoin / USDT Perp', provider: 'BINANCE_FUTURES', category: 'CRYPTO', pricePrecision: 1, pipSize: 0.1 },
   { id: 'BINANCE_FUTURES:ETHUSDT', symbol: 'ETHUSDT', displayName: 'Ethereum / USDT Perp', provider: 'BINANCE_FUTURES', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01 },
   { id: 'BINANCE_FUTURES:SOLUSDT', symbol: 'SOLUSDT', displayName: 'Solana / USDT Perp', provider: 'BINANCE_FUTURES', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01 },
-  // CoinDCX Spot
-  { id: 'COINDCX_SPOT:BTCUSDT', symbol: 'BTCUSDT', displayName: 'BTC / USDT (CoinDCX)', provider: 'COINDCX_SPOT', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01, coindcxPair: 'B-BTC_USDT' },
-  { id: 'COINDCX_SPOT:ETHUSDT', symbol: 'ETHUSDT', displayName: 'ETH / USDT (CoinDCX)', provider: 'COINDCX_SPOT', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01, coindcxPair: 'B-ETH_USDT' },
+  // CoinDCX Futures & Spot
+  { id: 'COINDCX_FUTURES:BTCUSDT', symbol: 'BTCUSDT', displayName: 'BTC / USDT Perp (CoinDCX)', provider: 'COINDCX_FUTURES', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01, coindcxPair: 'B-BTC_USDT' },
+  { id: 'COINDCX_FUTURES:ETHUSDT', symbol: 'ETHUSDT', displayName: 'ETH / USDT Perp (CoinDCX)', provider: 'COINDCX_FUTURES', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01, coindcxPair: 'B-ETH_USDT' },
+  { id: 'COINDCX_FUTURES:SOLUSDT', symbol: 'SOLUSDT', displayName: 'SOL / USDT Perp (CoinDCX)', provider: 'COINDCX_FUTURES', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01, coindcxPair: 'B-SOL_USDT' },
+  { id: 'COINDCX_SPOT:BTCUSDT', symbol: 'BTCUSDT', displayName: 'BTC / USDT Spot (CoinDCX)', provider: 'COINDCX_SPOT', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01, coindcxPair: 'B-BTC_USDT' },
+  { id: 'COINDCX_SPOT:ETHUSDT', symbol: 'ETHUSDT', displayName: 'ETH / USDT Spot (CoinDCX)', provider: 'COINDCX_SPOT', category: 'CRYPTO', pricePrecision: 2, pipSize: 0.01, coindcxPair: 'B-ETH_USDT' },
   // All 32 Forex, Metals, Energy & Crypto-CFD (Swissquote · Dukascopy)
   ...EXNESS_FOREX_CATALOG,
 ];
@@ -2381,8 +2384,8 @@ export async function fetchCloudFullInstruments(
   const instruments = [
     ...binSpotList,
     ...binFutList,
-    ...finalCdxSpot,
     ...finalCdxFut,
+    ...finalCdxSpot,
     ...forexList,
     ...fyersList,
   ];
@@ -2464,7 +2467,7 @@ export async function fetchCloudBulkTickers(
   const tickers: Record<string, [number, number | null]> = {};
 
   if (scope === 'CRYPTO') {
-    const [bybitSpot, bybitLinear, coinDcxArr] = await Promise.all([
+    const [bybitSpot, bybitLinear, coinDcxArr, coinDcxFutRt] = await Promise.all([
       fetchJsonQuick<{
         retCode?: number;
         result?: { list?: Array<{ symbol?: string; lastPrice?: string; price24hPcnt?: string }> };
@@ -2476,6 +2479,13 @@ export async function fetchCloudBulkTickers(
       fetchJsonQuick<Array<{ market?: string; last_price?: string; change_24_hour?: string }>>(
         fetchFn,
         'https://api.coindcx.com/exchange/ticker',
+        4_500,
+      ),
+      fetchJsonQuick<{
+        prices?: Record<string, { ls?: number | string; pc?: number | string; mp?: number | string }>;
+      }>(
+        fetchFn,
+        'https://public.coindcx.com/market_data/v3/current_prices/futures/rt',
         4_500,
       ),
     ]);
@@ -2527,6 +2537,22 @@ export async function fetchCloudBulkTickers(
           tickers[`BINANCE_SPOT:${sym}`] = entry;
           tickers[`BINANCE:SPOT:${sym}`] = entry;
         }
+      }
+    }
+
+    // 4. CoinDCX native Futures RT ticker (ALL 508 CoinDCX Futures contracts including commodities & exclusive pairs)
+    if (coinDcxFutRt?.prices && typeof coinDcxFutRt.prices === 'object') {
+      for (const [pair, row] of Object.entries(coinDcxFutRt.prices)) {
+        if (!row) continue;
+        const parsed = parseCoinDcxPairParts(pair);
+        const sym = parsed.symbol;
+        const px = Number(row.ls ?? row.mp);
+        if (!sym || !Number.isFinite(px) || px <= 0) continue;
+        const chgRaw = Number(row.pc);
+        const pct = Number.isFinite(chgRaw) ? Number(chgRaw.toFixed(2)) : null;
+        const entry: [number, number | null] = [px, pct];
+        tickers[`COINDCX_FUTURES:${sym}`] = entry;
+        tickers[`COINDCX:FUTURES:${sym}`] = entry;
       }
     }
 

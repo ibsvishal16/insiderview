@@ -1,23 +1,17 @@
-import React, { Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   Bell,
   Briefcase,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Cloud,
-  ExternalLink,
+  ChevronRight,
   FileText,
   Flame,
-  KeyRound,
-  Link2,
   LogOut,
   Moon,
   RefreshCw,
   RotateCcw,
   Search,
-  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Sparkles,
@@ -30,16 +24,6 @@ import {
   X,
 } from 'lucide-react';
 import { DEFAULT_CLOUD_SYNC_URL, isSameInstrumentId, type CloudSyncState } from '../services/cloudSyncClient';
-import {
-  disconnectFyersCentralConfig,
-  exchangeFyersCentralAuthCode,
-  fetchFyersCentralStatus,
-  formatFyersExpiryIst,
-  refreshFyersCentralToken,
-  saveFyersCentralConfig,
-  startFyersCentralOAuth,
-  type FyersCentralStatus,
-} from '../services/fyersCentralClient';
 import {
   PAPER_ACCOUNT_IDS,
   PAPER_ACCOUNT_META,
@@ -60,13 +44,8 @@ import {
   formatPendingOrderTypeLabel,
   type MobilePendingOrder,
 } from './MobileOrderLinesOverlay';
-import { getMobileRuntimeLabel, isNativeCapacitorApp, openNativeExternalBrowser } from './mobileNativeBridge';
-import {
-  fetchCloudPushStatus,
-  sendCloudTestPush,
-  type CloudPushStatusResult,
-  type MobileTelemetrySnapshot,
-} from './mobileTelemetry';
+import { isNativeCapacitorApp, openNativeExternalBrowser } from './mobileNativeBridge';
+import type { MobileTelemetrySnapshot } from './mobileTelemetry';
 import {
   INDIAN_BROKERS_LIST,
   deleteCloudUserAccount,
@@ -114,6 +93,7 @@ export interface MobilePaperPosition {
   lotSize?: number;
   marginUsed?: number;
   entryFee?: number;
+  isMaker?: boolean;
   multiplier?: number;
   entryPrice: number;
   slPrice?: number | null;
@@ -164,6 +144,7 @@ function resolveSemanticColors(P: MobilePalette) {
 }
 
 export type MobileWatchlistCategory = 'ALL' | 'FAV' | 'BINANCE' | 'COINDCX' | 'FOREX' | 'INDIAN' | 'METALS';
+export type MobileWatchlistSegment = 'ALL' | 'FUTURES' | 'SPOT';
 export type MobileWatchlistSort = 'default' | 'gainers' | 'losers';
 
 export function filterAndSortWatchlistSymbols(
@@ -173,6 +154,7 @@ export function filterAndSortWatchlistSymbols(
   category: MobileWatchlistCategory,
   query: string,
   sortBy: MobileWatchlistSort,
+  segment: MobileWatchlistSegment = 'ALL',
 ): MobileSymbolEntry[] {
   const q = query.trim().toLowerCase();
   const filtered = symbols.filter((s) => {
@@ -182,12 +164,26 @@ export function filterAndSortWatchlistSymbols(
     if (category === 'FOREX' && s.category !== 'FOREX') return false;
     if (category === 'INDIAN' && s.provider !== 'FYERS' && s.provider !== 'NSE') return false;
     if (category === 'METALS' && s.category !== 'METALS') return false;
+    if (segment !== 'ALL' && (category === 'COINDCX' || category === 'BINANCE' || category === 'ALL')) {
+      const isFut =
+        s.productType === 'FUTURES' ||
+        s.provider === 'COINDCX_FUTURES' ||
+        s.provider === 'BINANCE_FUTURES';
+      const isSpot =
+        s.productType === 'SPOT' ||
+        s.provider === 'COINDCX_SPOT' ||
+        s.provider === 'BINANCE_SPOT';
+      if (segment === 'FUTURES' && !isFut) return false;
+      if (segment === 'SPOT' && !isSpot) return false;
+    }
     if (!q) return true;
     return (
       s.symbol.toLowerCase().includes(q) ||
       s.displayName.toLowerCase().includes(q) ||
       s.category.toLowerCase().includes(q) ||
       s.provider.toLowerCase().includes(q) ||
+      (s.productType === 'FUTURES' && ('futures'.includes(q) || 'perp'.includes(q))) ||
+      (s.productType === 'SPOT' && 'spot'.includes(q)) ||
       (s.provider === 'EXNESS_API' && 'swissquote'.includes(q))
     );
   });
@@ -235,15 +231,42 @@ export const MobileWatchlistScreen: React.FC<{
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
   const [category, setCategory] = useState<MobileWatchlistCategory>('ALL');
+  const [segment, setSegment] = useState<MobileWatchlistSegment>('ALL');
   const [sortBy, setSortBy] = useState<MobileWatchlistSort>('default');
   const [visibleLimit, setVisibleLimit] = useState(120);
   const sem = resolveSemanticColors(P);
 
   const favSet = useMemo(() => new Set(favorites), [favorites]);
+  const showSegmentTabs = category === 'COINDCX' || category === 'BINANCE';
+
+  const segmentCounts = useMemo(() => {
+    if (!showSegmentTabs) return { all: 0, futures: 0, spot: 0 };
+    let all = 0;
+    let futures = 0;
+    let spot = 0;
+    const prefix = category === 'COINDCX' ? 'COINDCX' : 'BINANCE';
+    for (const s of symbols) {
+      if (!s.provider.startsWith(prefix)) continue;
+      all += 1;
+      const isFut = s.productType === 'FUTURES' || s.provider.endsWith('_FUTURES');
+      if (isFut) futures += 1;
+      else spot += 1;
+    }
+    return { all, futures, spot };
+  }, [symbols, category, showSegmentTabs]);
 
   const filteredRows = useMemo(
-    () => filterAndSortWatchlistSymbols(symbols, {}, favSet, category, deferredQuery, 'default'),
-    [symbols, favSet, category, deferredQuery],
+    () =>
+      filterAndSortWatchlistSymbols(
+        symbols,
+        {},
+        favSet,
+        category,
+        deferredQuery,
+        'default',
+        showSegmentTabs ? segment : 'ALL',
+      ),
+    [symbols, favSet, category, deferredQuery, segment, showSegmentTabs],
   );
 
   const rows = useMemo(() => {
@@ -402,6 +425,9 @@ export const MobileWatchlistScreen: React.FC<{
                 type="button"
                 onClick={() => {
                   setCategory(tab.id);
+                  if (tab.id !== 'COINDCX' && tab.id !== 'BINANCE') {
+                    setSegment('ALL');
+                  }
                   setVisibleLimit(120);
                 }}
                 style={{
@@ -422,6 +448,55 @@ export const MobileWatchlistScreen: React.FC<{
             );
           })}
         </div>
+
+        {/* Futures / Spot Sub-Filter when browsing CoinDCX or Binance */}
+        {showSegmentTabs && (
+          <div
+            data-testid="mobile-wl-segment-bar"
+            style={{ display: 'flex', gap: 6, alignItems: 'center' }}
+          >
+            {(
+              [
+                { id: 'ALL', label: `All (${segmentCounts.all})` },
+                { id: 'FUTURES', label: `Futures (${segmentCounts.futures})` },
+                { id: 'SPOT', label: `Spot (${segmentCounts.spot})` },
+              ] as const
+            ).map((seg) => {
+              const active = segment === seg.id;
+              const segColor =
+                seg.id === 'FUTURES'
+                  ? '#A855F7'
+                  : seg.id === 'SPOT'
+                    ? '#0EA5E9'
+                    : P.accent;
+              return (
+                <button
+                  key={seg.id}
+                  type="button"
+                  data-testid={`mobile-wl-segment-${seg.id}`}
+                  onClick={() => {
+                    setSegment(seg.id);
+                    setVisibleLimit(120);
+                  }}
+                  style={{
+                    flex: 1,
+                    padding: '5px 8px',
+                    borderRadius: 7,
+                    border: `1px solid ${active ? segColor : P.border}`,
+                    backgroundColor: active ? `${segColor}24` : P.inputBg,
+                    color: active ? segColor : P.muted,
+                    fontSize: 11,
+                    fontWeight: 800,
+                    whiteSpace: 'nowrap',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {seg.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Column Header */}
@@ -2038,7 +2113,6 @@ export const MobileMenuScreen: React.FC<{
   onToggleHaptics,
   notificationsEnabled = false,
   onRequestNotifications,
-  onTestAlertNotification,
   telemetrySnapshot,
   appUpdate = null,
   isCheckingUpdate = false,
@@ -2052,26 +2126,7 @@ export const MobileMenuScreen: React.FC<{
   onAccountDeleted,
   onManualRetrySync,
 }) => {
-  const runtimeLabel = getMobileRuntimeLabel();
-  const initials = (cloudState.user?.displayName || cloudState.user?.email || 'IV')
-    .slice(0, 2)
-    .toUpperCase();
-  const sem = resolveSemanticColors(P);
-  const hasSyncErr = Boolean(cloudState.lastSyncError);
-
   const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
-  const [fyersStatus, setFyersStatus] = useState<FyersCentralStatus | null>(null);
-  const [fyersFormOpen, setFyersFormOpen] = useState(false);
-  const [fyersBusy, setFyersBusy] = useState(false);
-  const [fyersFeedback, setFyersFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const [fyersAppId, setFyersAppId] = useState('');
-  const [fyersSecret, setFyersSecret] = useState('');
-  const [fyersClientId, setFyersClientId] = useState('');
-  const [fyersPin, setFyersPin] = useState('');
-  const [fyersTotpKey, setFyersTotpKey] = useState('');
-  const [pushStatus, setPushStatus] = useState<CloudPushStatusResult | null>(null);
-  const [pushTestBusy, setPushTestBusy] = useState(false);
-  const [pushTestFeedback, setPushTestFeedback] = useState<string | null>(null);
   const [brokerConnections, setBrokerConnections] = useState<UserBrokerConnectionItem[]>([]);
   const [selectedBrokerId, setSelectedBrokerId] = useState<IndianBrokerId | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
@@ -2082,17 +2137,10 @@ export const MobileMenuScreen: React.FC<{
 
   useEffect(() => {
     if (!cloudState.token) {
-      setPushStatus(null);
       setBrokerConnections([]);
       return;
     }
     let active = true;
-    void fetchCloudPushStatus({
-      serverUrl: workerUrl,
-      authToken: cloudState.token,
-    }).then((res) => {
-      if (active && res) setPushStatus(res);
-    });
     void fetchUserBrokerConnections(workerUrl, cloudState.token).then((list) => {
       if (active) setBrokerConnections(list);
     });
@@ -2124,176 +2172,13 @@ export const MobileMenuScreen: React.FC<{
     }
   };
 
-  const handleSendCloudPushTest = async () => {
-    if (!cloudState.token || pushTestBusy) return;
-    setPushTestBusy(true);
-    setPushTestFeedback(null);
-    const res = await sendCloudTestPush({
-      serverUrl: workerUrl,
-      authToken: cloudState.token,
-    });
-    setPushTestBusy(false);
-    if (res.ok) {
-      setPushTestFeedback(`Background push sent to ${res.sent} device${res.sent === 1 ? '' : 's'}.`);
-    } else if (res.reason === 'fcm_not_configured') {
-      setPushTestFeedback('Add FCM_SERVICE_ACCOUNT_JSON secret on Cloudflare Worker to enable killed-app push.');
-    } else if (res.reason === 'no_registered_devices') {
-      setPushTestFeedback('No Firebase device token registered yet (add google-services.json in Android build).');
-    } else {
-      setPushTestFeedback(`Push test failed (${res.reason || 'unknown'}).`);
-    }
-  };
-  const [fyersAuthPasteOpen, setFyersAuthPasteOpen] = useState(false);
-  const [fyersAuthCodeInput, setFyersAuthCodeInput] = useState('');
-  const fyersPollAbortRef = useRef<AbortController | null>(null);
-
-  const loadFyersStatus = useCallback(async (signal?: AbortSignal) => {
-    const res = await fetchFyersCentralStatus(workerUrl, signal);
-    if (!signal?.aborted && res) {
-      setFyersStatus(res);
-    }
-  }, [workerUrl]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void loadFyersStatus(controller.signal);
-    return () => {
-      controller.abort();
-      fyersPollAbortRef.current?.abort();
-      fyersPollAbortRef.current = null;
-    };
-  }, [loadFyersStatus]);
-
-  const handleSaveCentralFyers = async () => {
-    if (!cloudState.token) {
-      setFyersFeedback({ ok: false, text: 'Sign in to Cloud Sync first.' });
-      return;
-    }
-    setFyersBusy(true);
-    setFyersFeedback(null);
-    const res = await saveFyersCentralConfig(workerUrl, cloudState.token, {
-      appId: fyersAppId.trim(),
-      secretKey: fyersSecret.trim(),
-      fyersId: fyersClientId.trim(),
-      pin: fyersPin.trim(),
-      totpKey: fyersTotpKey.trim(),
-    });
-    setFyersBusy(false);
-    setFyersFeedback({ ok: res.ok, text: res.message });
-    if (res.status) setFyersStatus(res.status);
-    if (res.ok) {
-      setFyersSecret('');
-      setFyersPin('');
-      setFyersTotpKey('');
-      setFyersFormOpen(false);
-    }
-  };
-
-  const handleRefreshCentralFyers = async () => {
-    if (!cloudState.token) {
-      setFyersFeedback({ ok: false, text: 'Sign in to Cloud Sync first.' });
-      return;
-    }
-    setFyersBusy(true);
-    setFyersFeedback(null);
-    const res = await refreshFyersCentralToken(workerUrl, cloudState.token);
-    setFyersBusy(false);
-    setFyersFeedback({ ok: res.ok, text: res.message });
-    if (res.status) setFyersStatus(res.status);
-  };
-
-  const handleAuthorizeCentralFyersOAuth = async () => {
-    if (!cloudState.token) {
-      setFyersFeedback({ ok: false, text: 'Sign in to Cloud Sync first.' });
-      return;
-    }
-    fyersPollAbortRef.current?.abort();
-    const pollController = new AbortController();
-    fyersPollAbortRef.current = pollController;
-    const prevGeneratedAtMs = fyersStatus?.generatedAtMs ?? 0;
-    const wasAlreadyConnected = Boolean(fyersStatus?.connected);
-
-    setFyersBusy(true);
-    setFyersFeedback(null);
-    const start = await startFyersCentralOAuth(workerUrl, cloudState.token);
-    if (pollController.signal.aborted) return;
-    if (!start.ok || !start.authUrl) {
-      setFyersBusy(false);
-      setFyersFeedback({ ok: false, text: start.error || 'Could not start FYERS OAuth.' });
-      return;
-    }
-    await openNativeExternalBrowser(start.authUrl);
-    if (pollController.signal.aborted) return;
-    if (start.isWorkerCallback) {
-      setFyersAuthPasteOpen(false);
-      setFyersFeedback({ ok: true, text: 'Approve FYERS login in browser — auto-connecting...' });
-      for (let i = 0; i < 45; i += 1) {
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 2_000);
-          const onAbort = () => {
-            clearTimeout(t);
-            resolve();
-          };
-          pollController.signal.addEventListener('abort', onAbort, { once: true });
-        });
-        if (pollController.signal.aborted) return;
-        const latest = await fetchFyersCentralStatus(workerUrl, pollController.signal);
-        if (pollController.signal.aborted) return;
-        if (latest) {
-          setFyersStatus(latest);
-          const isFreshToken =
-            !wasAlreadyConnected ||
-            (typeof latest.generatedAtMs === 'number' && latest.generatedAtMs > prevGeneratedAtMs);
-          if (latest.connected && isFreshToken) {
-            setFyersBusy(false);
-            setFyersFeedback({
-              ok: true,
-              text: 'FYERS Central Hub LIVE! 15-Day automatic daily token refresh active.',
-            });
-            return;
-          }
-        }
-      }
-      if (!pollController.signal.aborted) {
-        setFyersBusy(false);
-        setFyersFeedback({
-          ok: false,
-          text: 'FYERS login approval timed out. If you approved in browser, tap Refresh Status.',
-        });
-      }
-    } else {
-      setFyersBusy(false);
-      setFyersAuthPasteOpen(true);
-      setFyersFeedback({
-        ok: true,
-        text: 'Browser me FYERS login karein, fir Redirect URL copy karke neeche paste karein (15 din auto-refresh start ho jayega).',
-      });
-    }
-  };
-
-  const handleExchangeCentralFyersAuthCode = async () => {
-    if (!cloudState.token || !fyersAuthCodeInput.trim()) return;
-    setFyersBusy(true);
-    setFyersFeedback(null);
-    const res = await exchangeFyersCentralAuthCode(workerUrl, cloudState.token, fyersAuthCodeInput.trim());
-    setFyersBusy(false);
-    setFyersFeedback({ ok: res.ok, text: res.message });
-    if (res.status) setFyersStatus(res.status);
-    if (res.ok) {
-      setFyersAuthCodeInput('');
-      setFyersAuthPasteOpen(false);
-    }
-  };
-
-  const handleDisconnectCentralFyers = async () => {
-    if (!cloudState.token) return;
-    setFyersBusy(true);
-    setFyersFeedback(null);
-    const res = await disconnectFyersCentralConfig(workerUrl, cloudState.token);
-    setFyersBusy(false);
-    setFyersFeedback({ ok: res.ok, text: res.message });
-    if (res.status) setFyersStatus(res.status);
-  };
+  const initials = (cloudState.user?.displayName || cloudState.user?.email || 'IV')
+    .slice(0, 2)
+    .toUpperCase();
+  const sem = resolveSemanticColors(P);
+  const hasSyncErr = Boolean(cloudState.lastSyncError);
+  const linkedBrokerCount = brokerConnections.filter((b) => b.connected).length;
+  const appVersionLabel = telemetrySnapshot?.diagnostics?.versionName || APP_VERSION;
 
   return (
     <div
@@ -2304,12 +2189,13 @@ export const MobileMenuScreen: React.FC<{
         backgroundColor: P.bg,
         padding: 14,
         paddingTop: 'calc(14px + env(safe-area-inset-top, 0px))',
+        paddingBottom: 24,
         display: 'flex',
         flexDirection: 'column',
-        gap: 12,
+        gap: 14,
       }}
     >
-      {/* Profile Card */}
+      {/* 1. Profile & Cloud Sync Card */}
       <div
         style={{
           padding: 14,
@@ -2317,548 +2203,219 @@ export const MobileMenuScreen: React.FC<{
           backgroundColor: P.surface,
           border: `1px solid ${P.border}`,
           display: 'flex',
-          alignItems: 'center',
-          gap: 12,
+          flexDirection: 'column',
+          gap: 11,
         }}
       >
-        <div
-          style={{
-            width: 46,
-            height: 46,
-            borderRadius: 14,
-            background: 'linear-gradient(135deg, #2962FF, #38BDF8)',
-            color: '#FFFFFF',
-            fontWeight: 800,
-            fontSize: 16,
-            display: 'grid',
-            placeItems: 'center',
-            flexShrink: 0,
-          }}
-        >
-          {initials}
-        </div>
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <strong style={{ fontSize: 15, color: P.textStrong, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {cloudState.user?.displayName || 'Insiderview Trader'}
-            </strong>
-            <span
-              style={{
-                fontSize: 9.5,
-                fontWeight: 800,
-                padding: '2px 6px',
-                borderRadius: 999,
-                backgroundColor: 'rgba(245, 158, 11, 0.16)',
-                color: sem.warningText,
-                flexShrink: 0,
-              }}
-            >
-              BETA
-            </span>
-          </div>
-          <div style={{ fontSize: 12, color: P.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {cloudState.user?.email}
-          </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <div
             style={{
-              fontSize: 10.5,
-              color: hasSyncErr ? sem.dangerText : P.green,
-              fontWeight: 600,
-              marginTop: 2,
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 4,
+              width: 46,
+              height: 46,
+              borderRadius: 14,
+              background: 'linear-gradient(135deg, #2962FF, #0EA5E9)',
+              color: '#FFFFFF',
+              fontWeight: 800,
+              fontSize: 16,
+              display: 'grid',
+              placeItems: 'center',
+              flexShrink: 0,
             }}
           >
-            <CheckCircle2 size={11} />
-            {hasSyncErr
-              ? `Sync error · ${runtimeLabel}`
-              : cloudState.lastSyncedAtMs
-                ? `Edge Synced ${new Date(cloudState.lastSyncedAtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · ${runtimeLabel}`
-                : `Ready · ${runtimeLabel}`}
+            {initials}
           </div>
-        </div>
-      </div>
-
-      {/* Automatic 3-Platform Cloud Sync Status (Desktop · Web · Mobile) */}
-      <div
-        style={{
-          padding: 12,
-          borderRadius: 12,
-          backgroundColor: P.surface,
-          border: `1px solid ${P.border}`,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700, color: P.textStrong, minWidth: 0 }}>
-            <Cloud size={15} color={sem.infoIcon} style={{ flexShrink: 0 }} />
-            <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              Desktop · Web · Mobile Sync
-            </span>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <strong
+                style={{
+                  fontSize: 15,
+                  color: P.textStrong,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {cloudState.user?.displayName || 'Insiderview Trader'}
+              </strong>
+              <span
+                style={{
+                  fontSize: 9.5,
+                  fontWeight: 800,
+                  padding: '2px 6px',
+                  borderRadius: 999,
+                  backgroundColor: P.accentSoft,
+                  color: P.accentText,
+                  flexShrink: 0,
+                }}
+              >
+                v{appVersionLabel}
+              </span>
+            </div>
+            <div
+              style={{
+                fontSize: 12,
+                color: P.muted,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                marginTop: 1,
+              }}
+            >
+              {cloudState.user?.email}
+            </div>
           </div>
           <span
             data-testid="mobile-autosync-status"
             style={{
-              padding: '4px 9px',
+              padding: '4px 8px',
               borderRadius: 999,
-              border: hasSyncErr ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid rgba(16, 185, 129, 0.4)',
-              backgroundColor: hasSyncErr ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.14)',
+              border: hasSyncErr
+                ? '1px solid rgba(239, 68, 68, 0.45)'
+                : '1px solid rgba(16, 185, 129, 0.38)',
+              backgroundColor: hasSyncErr ? 'rgba(239, 68, 68, 0.14)' : 'rgba(16, 185, 129, 0.12)',
               color: hasSyncErr ? sem.dangerText : P.green,
-              fontSize: 10.5,
-              fontWeight: 700,
+              fontSize: 10,
+              fontWeight: 800,
               display: 'inline-flex',
               alignItems: 'center',
               gap: 4,
               flexShrink: 0,
+              whiteSpace: 'nowrap',
             }}
           >
             <CheckCircle2 size={11} />
-            {cloudState.syncing ? 'Auto-Syncing...' : hasSyncErr ? 'Sync Retry Needed' : 'Auto-Sync ON'}
+            {cloudState.syncing ? 'Syncing' : hasSyncErr ? 'Sync Error' : 'Auto-Sync ON'}
           </span>
         </div>
 
-        {hasSyncErr && (
-          <div
-            style={{
-              padding: '7px 9px',
-              borderRadius: 8,
-              backgroundColor: 'rgba(239, 68, 68, 0.1)',
-              border: '1px solid rgba(239, 68, 68, 0.3)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-              fontSize: 11,
-              color: sem.dangerText,
-            }}
-          >
-            <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {cloudState.lastSyncError}
-            </span>
-            {onManualRetrySync && (
-              <button
-                type="button"
-                onClick={onManualRetrySync}
-                style={{
-                  padding: '4px 8px',
-                  borderRadius: 6,
-                  border: '1px solid rgba(239, 68, 68, 0.45)',
-                  backgroundColor: 'transparent',
-                  color: sem.dangerText,
-                  fontSize: 10.5,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  flexShrink: 0,
-                }}
-              >
-                Retry
-              </button>
-            )}
-          </div>
-        )}
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 }}>
-          {[
-            { label: 'Drawings', value: drawingsCount },
-            { label: 'Indicators', value: indicatorsCount },
-            { label: 'Alerts', value: alertsCount },
-            { label: 'Saved ★', value: favoritesCount },
-          ].map((stat) => (
-            <div
-              key={stat.label}
-              style={{
-                padding: '8px 4px',
-                borderRadius: 8,
-                backgroundColor: P.inputBg,
-                border: `1px solid ${P.border}`,
-                textAlign: 'center',
-              }}
-            >
-              <div style={{ fontSize: 15, fontWeight: 800, color: P.textStrong }}>{stat.value}</div>
-              <div style={{ fontSize: 10, color: P.muted }}>{stat.label}</div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* FYERS Central Cloud Auto-Token Hub (1 Connection -> Desktop + Mobile + Web) */}
-      <div
-        data-testid="mobile-fyers-central-hub"
-        style={{
-          padding: 12,
-          borderRadius: 12,
-          backgroundColor: P.surface,
-          border: `1px solid ${fyersStatus?.connected ? 'rgba(16, 185, 129, 0.35)' : P.border}`,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 9,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-            <KeyRound size={15} color="#F59E0B" style={{ flexShrink: 0 }} />
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 800, color: P.textStrong }}>FYERS Central Data Hub</div>
-              <div style={{ fontSize: 10, color: P.muted }}>
-                Auto daily TOTP token · Live NSE Chain, Charts &amp; L2 Depth
-              </div>
-            </div>
-          </div>
-          <span
-            data-testid="mobile-fyers-status-badge"
-            style={{
-              padding: '3px 8px',
-              borderRadius: 999,
-              fontSize: 10,
-              fontWeight: 800,
-              whiteSpace: 'nowrap',
-              flexShrink: 0,
-              backgroundColor: fyersStatus?.connected
-                ? 'rgba(16, 185, 129, 0.14)'
-                : fyersStatus?.configured
-                  ? 'rgba(245, 158, 11, 0.16)'
-                  : P.surfaceAlt,
-              color: fyersStatus?.connected
-                ? P.green
-                : fyersStatus?.configured
-                  ? sem.warningText
-                  : P.muted,
-            }}
-          >
-            {fyersStatus?.connected
-              ? 'LIVE · AUTO'
-              : fyersStatus?.configured
-                ? 'NEEDS REFRESH'
-                : 'NOT LINKED'}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingTop: 9,
+            borderTop: `1px solid ${P.border}`,
+            fontSize: 11,
+            color: P.muted,
+            fontVariantNumeric: 'tabular-nums',
+          }}
+        >
+          <span>
+            {drawingsCount} Drawings · {indicatorsCount} Indicators · {alertsCount} Alerts · {favoritesCount} ★
           </span>
-        </div>
-
-        {fyersStatus?.configured && (
-          <div
-            style={{
-              padding: '7px 9px',
-              borderRadius: 8,
-              backgroundColor: P.inputBg,
-              border: `1px solid ${P.border}`,
-              fontSize: 11,
-              color: P.text,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 3,
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
-              <span style={{ color: P.muted }}>Account / App</span>
-              <strong style={{ color: P.textStrong }}>
-                {fyersStatus.fyersIdMasked || 'FYERS'} · {fyersStatus.appIdMasked || 'APP'}
-              </strong>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
-              <span style={{ color: P.muted }}>Token Valid Until</span>
-              <strong style={{ color: fyersStatus.connected ? P.green : sem.warningText }}>
-                {fyersStatus.connected ? formatFyersExpiryIst(fyersStatus.expiresAtIso) : 'Authorize Needed'}
-              </strong>
-            </div>
-            {fyersStatus.hasRefreshToken && (
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
-                <span style={{ color: P.muted }}>Auto-Refresh Mode</span>
-                <strong style={{ color: P.green }}>15-Day Official API ON</strong>
-              </div>
-            )}
-            {fyersStatus.lastError && !fyersStatus.connected && (
-              <div style={{ fontSize: 10, color: sem.dangerText, marginTop: 2 }}>{fyersStatus.lastError}</div>
-            )}
-          </div>
-        )}
-
-        <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
-          {fyersStatus?.configured && (
+          {hasSyncErr && onManualRetrySync ? (
             <button
               type="button"
-              data-testid="mobile-fyers-authorize-btn"
-              disabled={fyersBusy}
-              onClick={() => void handleAuthorizeCentralFyersOAuth()}
+              onClick={onManualRetrySync}
               style={{
-                flex: '1 1 100%',
-                padding: '8px 10px',
-                borderRadius: 8,
-                border: 'none',
-                backgroundColor: '#10B981',
-                color: '#FFFFFF',
-                fontSize: 12,
-                fontWeight: 800,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 6,
-                cursor: fyersBusy ? 'wait' : 'pointer',
-              }}
-            >
-              <KeyRound size={13} />
-              {fyersBusy
-                ? 'Connecting FYERS...'
-                : fyersStatus.hasRefreshToken
-                  ? 'Re-Authorize 15-Day Session'
-                  : 'Authorize FYERS (15-Day Auto-Refresh)'}
-            </button>
-          )}
-          {fyersStatus?.configured && (
-            <button
-              type="button"
-              data-testid="mobile-fyers-refresh-btn"
-              disabled={fyersBusy}
-              onClick={() => void handleRefreshCentralFyers()}
-              style={{
-                flex: 1,
-                padding: '7px 8px',
-                borderRadius: 8,
-                border: `1px solid ${P.accent}`,
-                backgroundColor: P.accentSoft,
-                color: P.accentText,
-                fontSize: 11.5,
+                padding: '3px 8px',
+                borderRadius: 6,
+                border: '1px solid rgba(239, 68, 68, 0.45)',
+                backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                color: sem.dangerText,
+                fontSize: 10.5,
                 fontWeight: 700,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 5,
-                cursor: fyersBusy ? 'wait' : 'pointer',
-              }}
-            >
-              <RefreshCw size={12} />
-              {fyersBusy ? 'Refreshing...' : 'Refresh Token'}
-            </button>
-          )}
-          {fyersStatus?.source !== 'env_secrets' && (
-            <button
-              type="button"
-              data-testid="mobile-fyers-configure-toggle"
-              onClick={() => setFyersFormOpen((v) => !v)}
-              style={{
-                flex: 1,
-                padding: '7px 8px',
-                borderRadius: 8,
-                border: `1px solid ${P.borderStrong}`,
-                backgroundColor: P.inputBg,
-                color: P.textStrong,
-                fontSize: 11.5,
-                fontWeight: 700,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 5,
                 cursor: 'pointer',
               }}
             >
-              <span>{fyersStatus?.configured ? 'Update Keys' : 'Connect FYERS Once'}</span>
-              {fyersFormOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              Retry
             </button>
+          ) : (
+            <span style={{ fontSize: 10.5, color: P.muted }}>
+              {cloudState.lastSyncedAtMs
+                ? `Synced ${new Date(cloudState.lastSyncedAtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                : 'Cloud Ready'}
+            </span>
           )}
         </div>
-
-        {fyersAuthPasteOpen && (
-          <div
-            data-testid="mobile-fyers-oauth-paste-box"
-            style={{
-              padding: 9,
-              borderRadius: 9,
-              backgroundColor: P.inputBg,
-              border: `1px solid ${P.accent}`,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-            }}
-          >
-            <div style={{ fontSize: 10.5, color: P.muted }}>
-              Browser login ke baad address bar ka Redirect URL (ya auth_code) paste karein:
-            </div>
-            <input
-              type="text"
-              value={fyersAuthCodeInput}
-              onChange={(e) => setFyersAuthCodeInput(e.target.value)}
-              placeholder="https://trade.fyers.in/api-login/redirect-uri/index.html?s=ok&auth_code=..."
-              style={{
-                width: '100%',
-                boxSizing: 'border-box',
-                padding: '8px 9px',
-                borderRadius: 7,
-                border: `1px solid ${P.borderStrong}`,
-                backgroundColor: P.surface,
-                color: P.textStrong,
-                fontSize: 11.5,
-                outline: 'none',
-              }}
-            />
-            <button
-              type="button"
-              disabled={fyersBusy || !fyersAuthCodeInput.trim()}
-              onClick={() => void handleExchangeCentralFyersAuthCode()}
-              style={{
-                padding: '8px 10px',
-                borderRadius: 8,
-                border: 'none',
-                backgroundColor: P.accent,
-                color: '#FFFFFF',
-                fontSize: 12,
-                fontWeight: 800,
-                cursor: fyersBusy || !fyersAuthCodeInput.trim() ? 'not-allowed' : 'pointer',
-                opacity: fyersBusy || !fyersAuthCodeInput.trim() ? 0.6 : 1,
-              }}
-            >
-              Activate 15-Day Auto-Refresh
-            </button>
-          </div>
-        )}
-
-        {fyersFeedback && (
-          <div
-            style={{
-              padding: '7px 9px',
-              borderRadius: 8,
-              fontSize: 11,
-              fontWeight: 600,
-              backgroundColor: fyersFeedback.ok ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)',
-              border: `1px solid ${fyersFeedback.ok ? 'rgba(16, 185, 129, 0.35)' : 'rgba(239, 68, 68, 0.35)'}`,
-              color: fyersFeedback.ok ? P.green : sem.dangerText,
-            }}
-          >
-            {fyersFeedback.text}
-          </div>
-        )}
-
-        {fyersFormOpen && fyersStatus?.source !== 'env_secrets' && (
-          <div
-            data-testid="mobile-fyers-config-form"
-            style={{
-              padding: 10,
-              borderRadius: 10,
-              backgroundColor: P.inputBg,
-              border: `1px solid ${P.border}`,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 7,
-            }}
-          >
-            <div style={{ fontSize: 10.5, color: P.muted, lineHeight: 1.4 }}>
-              Encrypted with AES-256-GCM on Cloudflare. Generates daily FYERS token automatically before 09:15 IST for Desktop, Mobile &amp; Web.
-            </div>
-            {(
-              [
-                { key: 'appId', label: 'App ID (e.g. XXXXXXXXXX-100)', val: fyersAppId, set: setFyersAppId, type: 'text' },
-                { key: 'secret', label: 'Secret Key', val: fyersSecret, set: setFyersSecret, type: 'password' },
-                { key: 'fyersId', label: 'FYERS Client ID (e.g. XB12345)', val: fyersClientId, set: setFyersClientId, type: 'text' },
-                { key: 'pin', label: '4-Digit FYERS PIN', val: fyersPin, set: setFyersPin, type: 'password' },
-                { key: 'totp', label: 'TOTP 2FA Secret Key (Base32)', val: fyersTotpKey, set: setFyersTotpKey, type: 'password' },
-              ] as const
-            ).map((field) => (
-              <input
-                key={field.key}
-                type={field.type}
-                placeholder={field.label}
-                value={field.val}
-                onChange={(e) => field.set(e.target.value)}
-                autoComplete="off"
-                style={{
-                  width: '100%',
-                  boxSizing: 'border-box',
-                  padding: '8px 9px',
-                  borderRadius: 7,
-                  border: `1px solid ${P.borderStrong}`,
-                  backgroundColor: P.surface,
-                  color: P.textStrong,
-                  fontSize: 12,
-                  outline: 'none',
-                }}
-              />
-            ))}
-            <div style={{ display: 'flex', gap: 7, marginTop: 2 }}>
-              <button
-                type="button"
-                data-testid="mobile-fyers-save-btn"
-                disabled={fyersBusy || !fyersAppId.trim()}
-                onClick={() => void handleSaveCentralFyers()}
-                style={{
-                  flex: 1,
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  border: 'none',
-                  backgroundColor: P.accent,
-                  color: '#FFFFFF',
-                  fontSize: 12,
-                  fontWeight: 800,
-                  cursor: fyersBusy ? 'wait' : 'pointer',
-                  opacity: fyersBusy || !fyersAppId.trim() ? 0.65 : 1,
-                }}
-              >
-                {fyersBusy ? 'Verifying TOTP...' : 'Save & Activate Hub'}
-              </button>
-              {fyersStatus?.configured && (
-                <button
-                  type="button"
-                  disabled={fyersBusy}
-                  onClick={() => void handleDisconnectCentralFyers()}
-                  style={{
-                    padding: '8px 10px',
-                    borderRadius: 8,
-                    border: '1px solid rgba(239, 68, 68, 0.45)',
-                    backgroundColor: 'rgba(239, 68, 68, 0.12)',
-                    color: sem.dangerText,
-                    fontSize: 11.5,
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                  }}
-                >
-                  Unlink
-                </button>
-              )}
-            </div>
-          </div>
-        )}
       </div>
 
-      {/* Public Multi-Broker Direct Connect Hub (8 Indian Brokers: Dhan, Upstox, FYERS, Zerodha, Groww, Samco, 5paisa, Sahi) */}
-      <div
-        data-testid="mobile-menu-indian-brokers"
-        style={{
-          padding: 12,
-          borderRadius: 12,
-          backgroundColor: P.surface,
-          border: `1px solid ${P.border}`,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 9,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-            <Link2 size={15} color={P.accentText} style={{ flexShrink: 0 }} />
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong }}>
-                Connect Your Indian Broker
-              </div>
-              <div style={{ fontSize: 10, color: P.muted }}>
-                Direct login or manual API token · Personal encrypted vault
-              </div>
+      {/* 2. App Update Alert Banner (Only when a newer version is ready) */}
+      {appUpdate?.status === 'update-available' && appUpdate.latestVersion && (
+        <div
+          data-testid="mobile-update-available-banner"
+          style={{
+            padding: 12,
+            borderRadius: 12,
+            border: `1px solid ${P.accent}`,
+            backgroundColor: P.accentSoft,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong }}>
+              Update v{appUpdate.latestVersion} Ready
+            </div>
+            <div style={{ fontSize: 10.5, color: P.muted, marginTop: 1 }}>
+              {appUpdate.apkSizeBytes > 0 && isNativeCapacitorApp()
+                ? `${(appUpdate.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB · Direct in-app install`
+                : 'Latest features & performance fixes'}
             </div>
           </div>
-          <span
+          <button
+            type="button"
+            data-testid="mobile-install-update-btn"
+            onClick={onInstallAppUpdate}
             style={{
-              fontSize: 9.5,
+              padding: '8px 12px',
+              borderRadius: 8,
+              border: 'none',
+              backgroundColor: P.accent,
+              color: '#FFFFFF',
+              fontSize: 11.5,
               fontWeight: 800,
-              padding: '2px 7px',
-              borderRadius: 999,
-              backgroundColor: brokerConnections.some((b) => b.connected) ? 'rgba(16,185,129,0.16)' : P.accentSoft,
-              color: brokerConnections.some((b) => b.connected) ? P.green : P.accentText,
-              whiteSpace: 'nowrap',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              cursor: 'pointer',
+              flexShrink: 0,
             }}
           >
-            {brokerConnections.filter((b) => b.connected).length} / {INDIAN_BROKERS_LIST.length} Linked
+            <ArrowDownToLine size={13} />
+            Update
+          </button>
+        </div>
+      )}
+
+      {/* 3. Trading Brokers */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
+          <span
+            style={{
+              fontSize: 11,
+              fontWeight: 800,
+              color: P.muted,
+              textTransform: 'uppercase',
+              letterSpacing: '0.05em',
+            }}
+          >
+            Indian Brokers
+          </span>
+          <span
+            style={{
+              fontSize: 10.5,
+              fontWeight: 700,
+              color: linkedBrokerCount > 0 ? P.green : P.muted,
+            }}
+          >
+            {linkedBrokerCount} / {INDIAN_BROKERS_LIST.length} Linked
           </span>
         </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 7 }}>
+        <div
+          data-testid="mobile-menu-indian-brokers"
+          style={{
+            padding: 10,
+            borderRadius: 14,
+            backgroundColor: P.surface,
+            border: `1px solid ${P.border}`,
+            display: 'grid',
+            gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+            gap: 7,
+          }}
+        >
           {INDIAN_BROKERS_LIST.map((broker) => {
             const conn = brokerConnections.find((c) => c.brokerId === broker.id);
             const isLinked = Boolean(conn?.connected);
@@ -2869,9 +2426,9 @@ export const MobileMenuScreen: React.FC<{
                 data-testid={`mobile-broker-card-${broker.id}`}
                 onClick={() => setSelectedBrokerId(broker.id)}
                 style={{
-                  padding: '8px 9px',
-                  borderRadius: 9,
-                  border: `1px solid ${isLinked ? broker.accentColor : P.borderStrong}`,
+                  padding: '9px 10px',
+                  borderRadius: 10,
+                  border: `1px solid ${isLinked ? broker.accentColor : P.border}`,
                   backgroundColor: isLinked ? `${broker.accentColor}16` : P.inputBg,
                   color: P.textStrong,
                   textAlign: 'left',
@@ -2884,7 +2441,7 @@ export const MobileMenuScreen: React.FC<{
                 }}
               >
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <span
                       style={{
                         width: 7,
@@ -2896,7 +2453,7 @@ export const MobileMenuScreen: React.FC<{
                     />
                     <span
                       style={{
-                        fontSize: 11.5,
+                        fontSize: 12,
                         fontWeight: 800,
                         color: P.textStrong,
                         overflow: 'hidden',
@@ -2909,536 +2466,303 @@ export const MobileMenuScreen: React.FC<{
                   </div>
                   <div
                     style={{
-                      fontSize: 9.5,
+                      fontSize: 10,
                       color: isLinked ? P.green : P.muted,
                       fontWeight: isLinked ? 700 : 500,
                       marginTop: 2,
+                      paddingLeft: 13,
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
                     }}
                   >
-                    {isLinked
-                      ? conn?.isPrimary
-                        ? `Primary · ${conn.clientLabel || 'Live'}`
-                        : `Linked · ${conn?.clientLabel || 'Live'}`
-                      : broker.apiLabel}
+                    {isLinked ? (conn?.isPrimary ? 'Primary' : 'Connected') : 'Connect'}
                   </div>
                 </div>
-                <span
-                  style={{
-                    fontSize: 9.5,
-                    fontWeight: 800,
-                    color: isLinked ? P.green : P.accentText,
-                    flexShrink: 0,
-                  }}
-                >
-                  {isLinked ? 'Manage' : 'Login →'}
-                </span>
+                <ChevronRight size={14} color={isLinked ? P.green : P.muted} style={{ flexShrink: 0 }} />
               </button>
             );
           })}
         </div>
       </div>
 
-      {/* Appearance Theme Switcher */}
-      <div
-        style={{
-          padding: 12,
-          borderRadius: 12,
-          backgroundColor: P.surface,
-          border: `1px solid ${P.border}`,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 8,
-        }}
-      >
-        <div style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>Appearance Theme</div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
-          {(
-            [
-              { id: 'dark', label: 'Dark Pro', icon: Moon },
-              { id: 'midnight', label: 'OLED Black', icon: Sparkles },
-              { id: 'light', label: 'Light Day', icon: Sun },
-            ] as const
-          ).map((t) => {
-            const Icon = t.icon;
-            const active = theme === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                data-testid={`mobile-theme-${t.id}`}
-                onClick={() => onChangeTheme(t.id)}
-                style={{
-                  padding: '9px 6px',
-                  borderRadius: 9,
-                  border: `1px solid ${active ? P.accent : P.border}`,
-                  backgroundColor: active ? P.accentSoft : P.inputBg,
-                  color: active ? P.accentText : P.text,
-                  fontSize: 11.5,
-                  fontWeight: 700,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: 4,
-                  cursor: 'pointer',
-                }}
-              >
-                <Icon size={15} />
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Pro Chart & Device Toggles */}
-      <div
-        style={{
-          padding: 12,
-          borderRadius: 12,
-          backgroundColor: P.surface,
-          border: `1px solid ${P.border}`,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-        }}
-      >
-        <div style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>Chart &amp; Native Preferences</div>
-        {[
-          {
-            id: 'haptics',
-            label: 'Haptic Tactile Feedback',
-            desc: 'Subtle vibration on taps, trades & alerts',
-            icon: Vibrate,
-            active: hapticsEnabled,
-            onToggle: onToggleHaptics,
-          },
-        ].map((item) => {
-          const Icon = item.icon;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="switch"
-              aria-checked={item.active}
-              onClick={item.onToggle}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 10,
-                padding: '8px 6px',
-                borderRadius: 8,
-                background: 'transparent',
-                border: 'none',
-                textAlign: 'left',
-                cursor: 'pointer',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <Icon size={16} color={P.accentText} />
-                <div>
-                  <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>{item.label}</div>
-                  <div style={{ fontSize: 10.5, color: P.muted }}>{item.desc}</div>
-                </div>
-              </div>
-              <span
-                style={{
-                  width: 38,
-                  height: 22,
-                  borderRadius: 999,
-                  backgroundColor: item.active ? P.accent : P.borderStrong,
-                  padding: 2,
-                  display: 'inline-flex',
-                  justifyContent: item.active ? 'flex-end' : 'flex-start',
-                  alignItems: 'center',
-                  flexShrink: 0,
-                }}
-              >
-                <span style={{ width: 18, height: 18, borderRadius: 999, backgroundColor: '#FFFFFF' }} />
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Alert Notifications & Runtime Vitals Card */}
-      <div
-        data-testid="mobile-menu-diagnostics"
-        style={{
-          padding: 12,
-          borderRadius: 12,
-          backgroundColor: P.surface,
-          border: `1px solid ${P.border}`,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 700, color: P.textStrong }}>
-            <Bell size={14} color={P.accentText} />
-            <span>Alert Notifications &amp; Vitals</span>
-          </div>
-          <span
-            style={{
-              fontSize: 10,
-              fontWeight: 700,
-              padding: '2px 7px',
-              borderRadius: 999,
-              backgroundColor: notificationsEnabled ? 'rgba(16,185,129,0.14)' : 'rgba(245,158,11,0.14)',
-              color: notificationsEnabled ? P.green : sem.warningText,
-            }}
-          >
-            {notificationsEnabled ? 'Alerts Enabled' : 'Permission Needed'}
-          </span>
-        </div>
-
-        <div style={{ display: 'flex', gap: 8 }}>
-          {!notificationsEnabled && onRequestNotifications && (
-            <button
-              type="button"
-              data-testid="mobile-enable-notifications-btn"
-              onClick={onRequestNotifications}
-              style={{
-                flex: 1,
-                padding: '8px 10px',
-                borderRadius: 8,
-                border: `1px solid ${P.accent}`,
-                backgroundColor: P.accentSoft,
-                color: P.accentText,
-                fontSize: 11.5,
-                fontWeight: 700,
-                cursor: 'pointer',
-              }}
-            >
-              Enable System Alerts
-            </button>
-          )}
-          {onTestAlertNotification && (
-            <button
-              type="button"
-              data-testid="mobile-test-notification-btn"
-              onClick={onTestAlertNotification}
-              style={{
-                flex: 1,
-                padding: '8px 10px',
-                borderRadius: 8,
-                border: `1px solid ${P.borderStrong}`,
-                backgroundColor: P.inputBg,
-                color: P.text,
-                fontSize: 11.5,
-                fontWeight: 700,
-                cursor: 'pointer',
-              }}
-            >
-              Send Test Alert
-            </button>
-          )}
-        </div>
-
-        {telemetrySnapshot && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 5 }}>
-            {[
-              {
-                label: 'Cold TTID',
-                value:
-                  telemetrySnapshot.coldStartTtidMs !== null
-                    ? `${telemetrySnapshot.coldStartTtidMs}ms`
-                    : '—',
-              },
-              {
-                label: 'Display',
-                value:
-                  telemetrySnapshot.diagnostics?.displayRefreshRateHz
-                    ? `${telemetrySnapshot.diagnostics.displayRefreshRateHz}Hz`
-                    : 'Auto',
-              },
-              {
-                label: 'Long Tasks',
-                value: String(telemetrySnapshot.longTaskCount),
-              },
-              {
-                label: 'Crash Guard',
-                value: telemetrySnapshot.errorCount === 0 ? 'Clean' : `${telemetrySnapshot.errorCount} err`,
-              },
-            ].map((m) => (
-              <div
-                key={m.label}
-                style={{
-                  padding: '6px 4px',
-                  borderRadius: 8,
-                  backgroundColor: P.inputBg,
-                  border: `1px solid ${P.border}`,
-                  textAlign: 'center',
-                }}
-              >
-                <div style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong }}>{m.value}</div>
-                <div style={{ fontSize: 9.5, color: P.muted }}>{m.label}</div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* Background FCM Push Status (Killed-App Price Alerts) */}
-        <div
-          data-testid="mobile-menu-fcm-status"
+      {/* 4. Appearance & Preferences */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+        <span
           style={{
-            padding: '8px 9px',
-            borderRadius: 9,
-            backgroundColor: P.inputBg,
-            border: `1px solid ${P.border}`,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 6,
+            fontSize: 11,
+            fontWeight: 800,
+            color: P.muted,
+            textTransform: 'uppercase',
+            letterSpacing: '0.05em',
+            padding: '0 2px',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-            <span style={{ fontSize: 11, fontWeight: 700, color: P.textStrong }}>
-              Background Push (FCM)
-            </span>
+          Preferences
+        </span>
+        <div
+          style={{
+            borderRadius: 14,
+            backgroundColor: P.surface,
+            border: `1px solid ${P.border}`,
+            overflow: 'hidden',
+            display: 'flex',
+            flexDirection: 'column',
+          }}
+        >
+          {/* Theme Switcher */}
+          <div style={{ padding: 12, borderBottom: `1px solid ${P.border}` }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: P.textStrong, marginBottom: 8 }}>Theme</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 7 }}>
+              {(
+                [
+                  { id: 'dark', label: 'Dark Pro', icon: Moon },
+                  { id: 'midnight', label: 'AMOLED', icon: Sparkles },
+                  { id: 'light', label: 'Light', icon: Sun },
+                ] as const
+              ).map((t) => {
+                const Icon = t.icon;
+                const active = theme === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    data-testid={`mobile-theme-${t.id}`}
+                    onClick={() => onChangeTheme(t.id)}
+                    style={{
+                      padding: '8px 6px',
+                      borderRadius: 9,
+                      border: `1px solid ${active ? P.accent : P.border}`,
+                      backgroundColor: active ? P.accentSoft : P.inputBg,
+                      color: active ? P.accentText : P.text,
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Icon size={14} />
+                    <span>{t.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Haptic Feedback */}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={hapticsEnabled}
+            onClick={onToggleHaptics}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              padding: '12px',
+              background: 'transparent',
+              border: 'none',
+              borderBottom: `1px solid ${P.border}`,
+              textAlign: 'left',
+              cursor: 'pointer',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <Vibrate size={16} color={P.accentText} />
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>Haptic Feedback</div>
+                <div style={{ fontSize: 10.5, color: P.muted }}>Vibration on orders &amp; alerts</div>
+              </div>
+            </div>
             <span
               style={{
-                fontSize: 9.5,
-                fontWeight: 800,
-                padding: '2px 6px',
+                width: 38,
+                height: 22,
                 borderRadius: 999,
-                backgroundColor:
-                  pushStatus?.fcmConfigured && (pushStatus.registeredDevices > 0 || telemetrySnapshot?.diagnostics?.hasFirebaseConfig)
-                    ? 'rgba(16,185,129,0.16)'
-                    : 'rgba(148,163,184,0.14)',
-                color:
-                  pushStatus?.fcmConfigured && (pushStatus.registeredDevices > 0 || telemetrySnapshot?.diagnostics?.hasFirebaseConfig)
-                    ? P.green
-                    : P.muted,
+                backgroundColor: hapticsEnabled ? P.accent : P.borderStrong,
+                padding: 2,
+                display: 'inline-flex',
+                justifyContent: hapticsEnabled ? 'flex-end' : 'flex-start',
+                alignItems: 'center',
+                flexShrink: 0,
               }}
             >
-              {pushStatus?.fcmConfigured && pushStatus.registeredDevices > 0
-                ? `Active · ${pushStatus.registeredDevices} dev`
-                : telemetrySnapshot?.diagnostics?.hasFirebaseConfig
-                  ? 'Firebase Ready'
-                  : 'Local Alerts Only'}
+              <span style={{ width: 18, height: 18, borderRadius: 999, backgroundColor: '#FFFFFF' }} />
             </span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <span style={{ fontSize: 10, color: P.muted, lineHeight: 1.35 }}>
-              {pushStatus?.fcmConfigured && pushStatus.registeredDevices > 0
-                ? 'Price alerts fire even when the app is closed (5-min Edge monitor).'
-                : 'Add Firebase google-services.json + Worker FCM key to enable killed-app push.'}
-            </span>
-            {cloudState.token && (
+          </button>
+
+          {/* Price Alert Notifications */}
+          <div
+            data-testid="mobile-menu-diagnostics"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              padding: '12px',
+              borderBottom: `1px solid ${P.border}`,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+              <Bell size={16} color={notificationsEnabled ? P.green : sem.warningText} />
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>Price Alert Notifications</div>
+                <div style={{ fontSize: 10.5, color: P.muted }}>
+                  {notificationsEnabled ? 'Enabled · Tray & sound alerts active' : 'Permission required for tray alerts'}
+                </div>
+              </div>
+            </div>
+            {!notificationsEnabled && onRequestNotifications ? (
               <button
                 type="button"
-                data-testid="mobile-send-fcm-test-btn"
-                disabled={pushTestBusy}
-                onClick={() => void handleSendCloudPushTest()}
+                data-testid="mobile-enable-notifications-btn"
+                onClick={onRequestNotifications}
                 style={{
-                  padding: '5px 8px',
-                  borderRadius: 7,
-                  border: `1px solid ${P.borderStrong}`,
-                  backgroundColor: P.surfaceAlt,
-                  color: P.textStrong,
-                  fontSize: 10,
+                  padding: '6px 10px',
+                  borderRadius: 8,
+                  border: `1px solid ${P.accent}`,
+                  backgroundColor: P.accentSoft,
+                  color: P.accentText,
+                  fontSize: 11,
                   fontWeight: 700,
-                  cursor: pushTestBusy ? 'wait' : 'pointer',
-                  whiteSpace: 'nowrap',
+                  cursor: 'pointer',
                   flexShrink: 0,
                 }}
               >
-                {pushTestBusy ? 'Sending…' : 'Test Push'}
+                Enable
               </button>
+            ) : (
+              <span
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: 800,
+                  color: P.green,
+                  padding: '3px 8px',
+                  borderRadius: 999,
+                  backgroundColor: 'rgba(16,185,129,0.12)',
+                  flexShrink: 0,
+                }}
+              >
+                ON
+              </span>
             )}
           </div>
-          {pushTestFeedback && (
-            <div style={{ fontSize: 10, color: P.accentText, fontWeight: 600 }}>
-              {pushTestFeedback}
-            </div>
-          )}
-        </div>
-      </div>
 
-      {/* App Info, Auto-Update + Sign Out */}
-      <div
-        data-testid="mobile-menu-app-update"
-        style={{
-          padding: 12,
-          borderRadius: 12,
-          backgroundColor: P.surface,
-          border: `1px solid ${P.border}`,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
-          <span style={{ color: P.muted, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Smartphone size={14} /> Insiderview Mobile Pro
-          </span>
-          <strong style={{ color: P.textStrong }}>
-            v{telemetrySnapshot?.diagnostics?.versionName || APP_VERSION}
-          </strong>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
-          <span style={{ color: P.muted, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <ShieldCheck size={14} color={P.green} /> Security
-          </span>
-          <span style={{ color: P.green, fontWeight: 600 }}>HTTPS · JWT Edge Auth</span>
-        </div>
-
-        {/* Unified Multi-Platform App Update Status */}
-        {appUpdate?.status === 'update-available' && appUpdate.latestVersion ? (
-          <div
-            data-testid="mobile-update-available-banner"
-            style={{
-              padding: 10,
-              borderRadius: 10,
-              border: `1px solid ${P.accent}`,
-              backgroundColor: P.accentSoft,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <span style={{ fontSize: 12, fontWeight: 800, color: P.accentText }}>
-                Update Available · v{appUpdate.latestVersion}
-              </span>
-              {appUpdate.apkSizeBytes > 0 && isNativeCapacitorApp() && (
-                <span style={{ fontSize: 10.5, fontWeight: 600, color: P.muted }}>
-                  {(appUpdate.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              data-testid="mobile-install-update-btn"
-              onClick={onInstallAppUpdate}
-              style={{
-                width: '100%',
-                padding: '9px 12px',
-                borderRadius: 8,
-                border: 'none',
-                backgroundColor: P.accent,
-                color: '#FFFFFF',
-                fontSize: 12.5,
-                fontWeight: 700,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 6,
-                cursor: 'pointer',
-              }}
-            >
-              <ArrowDownToLine size={14} />
-              {isNativeCapacitorApp()
-                ? appUpdate.apkDownloadUrl
-                  ? 'Update Now (Direct In-App)'
-                  : 'Open Release Page'
-                : 'Reload to Latest Web Version'}
-            </button>
-          </div>
-        ) : (
-          onCheckForUpdates && (
+          {/* Check for App Updates */}
+          {onCheckForUpdates && (
             <button
               type="button"
               data-testid="mobile-check-updates-btn"
               disabled={isCheckingUpdate}
               onClick={onCheckForUpdates}
               style={{
-                width: '100%',
-                padding: '8px 10px',
-                borderRadius: 8,
-                border: `1px solid ${P.borderStrong}`,
-                backgroundColor: P.inputBg,
-                color: P.text,
-                fontSize: 12,
-                fontWeight: 700,
-                display: 'inline-flex',
+                display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'center',
-                gap: 6,
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '12px',
+                background: 'transparent',
+                border: 'none',
+                textAlign: 'left',
                 cursor: isCheckingUpdate ? 'wait' : 'pointer',
-                opacity: isCheckingUpdate ? 0.7 : 1,
               }}
             >
-              <RefreshCw size={13} />
-              {isCheckingUpdate
-                ? 'Checking for updates...'
-                : appUpdate?.status === 'up-to-date'
-                  ? `Up to date (v${appUpdate.latestVersion || APP_VERSION}) · Check Again`
-                  : 'Check for App Updates'}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <Smartphone size={16} color={P.accentText} />
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>App Updates</div>
+                  <div style={{ fontSize: 10.5, color: P.muted }}>
+                    {isCheckingUpdate
+                      ? 'Checking for latest release...'
+                      : appUpdate?.status === 'up-to-date'
+                        ? `Up to date (v${appUpdate.latestVersion || appVersionLabel})`
+                        : `Installed v${appVersionLabel} · Tap to check`}
+                  </div>
+                </div>
+              </div>
+              <RefreshCw size={14} color={isCheckingUpdate ? P.accentText : P.muted} />
             </button>
-          )
-        )}
-        {/* Legal, Financial Disclaimer & Permanent Account Deletion (Google Play Compliant) */}
+          )}
+        </div>
+      </div>
+
+      {/* 5. Legal & Account */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+        <span
+          style={{
+            fontSize: 11,
+            fontWeight: 800,
+            color: P.muted,
+            textTransform: 'uppercase',
+            letterSpacing: '0.05em',
+            padding: '0 2px',
+          }}
+        >
+          Legal &amp; Account
+        </span>
         <div
           data-testid="mobile-menu-legal-card"
           style={{
-            padding: 10,
-            borderRadius: 10,
-            backgroundColor: P.inputBg,
+            borderRadius: 14,
+            backgroundColor: P.surface,
             border: `1px solid ${P.border}`,
+            overflow: 'hidden',
             display: 'flex',
             flexDirection: 'column',
-            gap: 8,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 10, color: P.muted, lineHeight: 1.45 }}>
-            <ShieldAlert size={13} color={sem.warningText} style={{ flexShrink: 0, marginTop: 1 }} />
-            <span>
-              <strong style={{ color: P.textStrong }}>Disclaimer:</strong> Paper trading is 100% simulated for educational &amp; analytical use only. Insiderview is not a SEBI-registered investment advisor or broker.
-            </span>
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-            <button
-              type="button"
-              data-testid="mobile-menu-privacy-btn"
-              onClick={() => void openNativeExternalBrowser(legalUrls.privacyUrl)}
-              style={{
-                padding: '7px 8px',
-                borderRadius: 8,
-                border: `1px solid ${P.borderStrong}`,
-                backgroundColor: P.surface,
-                color: P.text,
-                fontSize: 11,
-                fontWeight: 700,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 5,
-                cursor: 'pointer',
-              }}
-            >
-              <FileText size={12} color={P.accentText} />
+          <button
+            type="button"
+            data-testid="mobile-menu-privacy-btn"
+            onClick={() => void openNativeExternalBrowser(legalUrls.privacyUrl)}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '11px 12px',
+              background: 'transparent',
+              border: 'none',
+              borderBottom: `1px solid ${P.border}`,
+              color: P.textStrong,
+              fontSize: 12.5,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9 }}>
+              <ShieldCheck size={15} color={P.accentText} />
               Privacy Policy
-              <ExternalLink size={10} color={P.muted} />
-            </button>
-            <button
-              type="button"
-              data-testid="mobile-menu-terms-btn"
-              onClick={() => void openNativeExternalBrowser(legalUrls.termsUrl)}
-              style={{
-                padding: '7px 8px',
-                borderRadius: 8,
-                border: `1px solid ${P.borderStrong}`,
-                backgroundColor: P.surface,
-                color: P.text,
-                fontSize: 11,
-                fontWeight: 700,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 5,
-                cursor: 'pointer',
-              }}
-            >
-              <FileText size={12} color={P.accentText} />
-              Terms &amp; Rules
-              <ExternalLink size={10} color={P.muted} />
-            </button>
-          </div>
+            </span>
+            <ChevronRight size={14} color={P.muted} />
+          </button>
+          <button
+            type="button"
+            data-testid="mobile-menu-terms-btn"
+            onClick={() => void openNativeExternalBrowser(legalUrls.termsUrl)}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '11px 12px',
+              background: 'transparent',
+              border: 'none',
+              borderBottom: `1px solid ${P.border}`,
+              color: P.textStrong,
+              fontSize: 12.5,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9 }}>
+              <FileText size={15} color={P.accentText} />
+              Terms &amp; Disclaimer
+            </span>
+            <ChevronRight size={14} color={P.muted} />
+          </button>
           {cloudState.token && (
             <button
               type="button"
@@ -3449,51 +2773,55 @@ export const MobileMenuScreen: React.FC<{
                 setDeleteModalOpen(true);
               }}
               style={{
-                width: '100%',
-                padding: '7px 10px',
-                borderRadius: 8,
-                border: '1px solid rgba(239, 68, 68, 0.35)',
-                backgroundColor: 'rgba(239, 68, 68, 0.08)',
-                color: sem.dangerText,
-                fontSize: 11,
-                fontWeight: 700,
-                display: 'inline-flex',
+                display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'center',
-                gap: 5,
+                justifyContent: 'space-between',
+                padding: '11px 12px',
+                background: 'transparent',
+                border: 'none',
+                borderBottom: `1px solid ${P.border}`,
+                color: sem.dangerText,
+                fontSize: 12.5,
+                fontWeight: 700,
                 cursor: 'pointer',
               }}
             >
-              <Trash2 size={12} />
-              Delete Account &amp; Cloud Data
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 9 }}>
+                <Trash2 size={15} />
+                Delete Account &amp; Cloud Data
+              </span>
+              <ChevronRight size={14} color={sem.dangerText} />
             </button>
           )}
+          <div style={{ padding: '9px 12px', fontSize: 10, color: P.muted, lineHeight: 1.4 }}>
+            Paper trading is simulated for analytical &amp; educational use only. Insiderview is not a SEBI-registered advisor or broker.
+          </div>
         </div>
-
-        <button
-          type="button"
-          data-testid="mobile-menu-logout-btn"
-          onClick={onSignOut}
-          style={{
-            marginTop: 4,
-            padding: '10px 12px',
-            borderRadius: 9,
-            border: '1px solid rgba(239, 68, 68, 0.45)',
-            backgroundColor: 'rgba(239, 68, 68, 0.12)',
-            color: sem.dangerText,
-            fontSize: 13,
-            fontWeight: 700,
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 6,
-            cursor: 'pointer',
-          }}
-        >
-          <LogOut size={15} />
-          Sign Out of Account
-        </button>
       </div>
+
+      {/* Sign Out */}
+      <button
+        type="button"
+        data-testid="mobile-menu-logout-btn"
+        onClick={onSignOut}
+        style={{
+          padding: '11px 12px',
+          borderRadius: 12,
+          border: '1px solid rgba(239, 68, 68, 0.42)',
+          backgroundColor: 'rgba(239, 68, 68, 0.1)',
+          color: sem.dangerText,
+          fontSize: 13,
+          fontWeight: 800,
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 7,
+          cursor: 'pointer',
+        }}
+      >
+        <LogOut size={15} />
+        Sign Out
+      </button>
 
       {/* 8-Broker Direct Connect Bottom Sheet */}
       <MobileBrokerConnectModal

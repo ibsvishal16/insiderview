@@ -140,6 +140,8 @@ export interface SyncedPaperPosition {
   marginUsed?: number;
   /** Real broker entry brokerage/commission + statutory taxes in account currency */
   entryFee?: number;
+  /** True when opened via resting Limit order (applies real Maker fee e.g. CoinDCX Futures 0.02% vs 0.05% Taker) */
+  isMaker?: boolean;
   /** Broker contract multiplier (e.g. 100,000 FX, 100 oz Gold, 75 NIFTY) */
   multiplier?: number;
   openedAtMs: number;

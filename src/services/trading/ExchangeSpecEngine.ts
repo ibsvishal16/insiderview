@@ -432,8 +432,8 @@ export function getExchangeSpecification(
       typicalSpreadPips: isInrQuotedCrypto ? 1 : 0.01,
       pipSize: instrument?.pipSize && instrument.pipSize > 0 ? instrument.pipSize : isInrQuotedCrypto ? 1 : 0.01,
       minNotional: isInrQuotedCrypto ? 100.0 : 5.0,
-      makerFeeRate: 0.002, // CoinDCX Spot 0.20% standard fee
-      takerFeeRate: 0.002, // CoinDCX Spot 0.20% standard fee (+ 18% GST on brokerage)
+      makerFeeRate: 0.001, // CoinDCX Pro Spot 0.10% maker (+ 18% GST on brokerage)
+      takerFeeRate: 0.001, // CoinDCX Pro Spot 0.10% taker (+ 18% GST on brokerage)
       fixedFeePerOrder: 0,
       regulatoryTaxRate: 0,
       lotPresets: [0.001, 0.01, 0.05, 0.1, 0.5, 1.0],
@@ -574,7 +574,8 @@ export function calculateOrderFees(
   price: number,
   qty: number,
   symbol?: string,
-  underlyingSpot?: number
+  underlyingSpot?: number,
+  isMaker = false
 ): number {
   const notional = price * qty * spec.contractMultiplier;
 
@@ -588,12 +589,13 @@ export function calculateOrderFees(
     fixedFee = spec.fixedFeePerOrder * qty;
   }
 
-  // Percentage turnover / option fee
-  let pctFee = notional * spec.takerFeeRate;
+  // Percentage turnover / option fee (Maker rate for filled Limit orders, Taker rate for Market)
+  const feeRate = isMaker ? spec.makerFeeRate : spec.takerFeeRate;
+  let pctFee = notional * feeRate;
   if (spec.exchangeType === 'BINANCE_OPTIONS') {
-    // Real Binance / Deribit / Delta Options: 0.03% of underlying index notional, capped at 10% of option premium
+    // Real Binance / Deribit / Delta Options: 0.02% maker / 0.03% taker of underlying index notional, capped at 10% of option premium
     const spotBasis = underlyingSpot && underlyingSpot > 0 ? underlyingSpot : price;
-    const spotNotionalFee = spotBasis * qty * spec.contractMultiplier * spec.takerFeeRate;
+    const spotNotionalFee = spotBasis * qty * spec.contractMultiplier * feeRate;
     pctFee = notional > 0 ? Math.min(notional * 0.1, spotNotionalFee) : 0;
   }
 

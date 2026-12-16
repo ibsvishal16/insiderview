@@ -263,7 +263,7 @@ const MOBILE_TIMEFRAMES: readonly Timeframe[] = [
   '12M',
 ];
 
-const MOBILE_CATALOG_CACHE_KEY = 'insiderview_mobile_catalog_v4';
+const MOBILE_CATALOG_CACHE_KEY = 'insiderview_mobile_catalog_v5';
 const MOBILE_CATALOG_CACHE_TTL_MS = 30 * 60_000;
 
 const ChartTypeGlyph: React.FC<{ type: ChartType; size?: number; color?: string }> = ({
@@ -955,6 +955,7 @@ export const MobileApp: React.FC = () => {
   const [symbolPickerOpen, setSymbolPickerOpen] = useState(false);
   const [symbolQuery, setSymbolQuery] = useState('');
   const [symbolExchangeFilter, setSymbolExchangeFilter] = useState<'ALL' | 'BINANCE' | 'COINDCX' | 'FOREX' | 'FYERS'>('ALL');
+  const [symbolSegmentFilter, setSymbolSegmentFilter] = useState<'ALL' | 'FUTURES' | 'SPOT'>('ALL');
   const [symbolPickerLimit, setSymbolPickerLimit] = useState(150);
   const [timeframeDropdownOpen, setTimeframeDropdownOpen] = useState(false);
   const [chartTypeDropdownOpen, setChartTypeDropdownOpen] = useState(false);
@@ -1323,6 +1324,7 @@ export const MobileApp: React.FC = () => {
         if (!json?.ok || !Array.isArray(json.instruments) || json.instruments.length === 0) return;
         const seen = new Set<string>(MOBILE_DEFAULT_SYMBOLS.map((s) => s.id));
         const merged: MobileSymbolEntry[] = [...MOBILE_DEFAULT_SYMBOLS];
+        const deferredCdxSpot: MobileSymbolEntry[] = [];
         for (const it of json.instruments) {
           const id = String(it.id || '');
           const symbol = String(it.symbol || '').toUpperCase();
@@ -1353,7 +1355,7 @@ export const MobileApp: React.FC = () => {
                 : provider === 'EXNESS_API'
                   ? 'FOREX'
                   : 'CRYPTO';
-          merged.push({
+          const entry: MobileSymbolEntry = {
             id,
             symbol,
             displayName: String(it.displayName || symbol),
@@ -1363,7 +1365,16 @@ export const MobileApp: React.FC = () => {
             pricePrecision: Number(it.pricePrecision ?? 2),
             pipSize: Number(it.pipSize ?? 0.01),
             providerPair: typeof it.providerPair === 'string' ? it.providerPair : undefined,
-          });
+          };
+          // Keep CoinDCX Futures ahead of CoinDCX Spot so Futures are never buried behind 960+ Spot pairs
+          if (provider === 'COINDCX_SPOT') {
+            deferredCdxSpot.push(entry);
+          } else {
+            merged.push(entry);
+          }
+        }
+        if (deferredCdxSpot.length > 0) {
+          merged.push(...deferredCdxSpot);
         }
         setMobileCatalog(merged);
         try {
@@ -2851,6 +2862,7 @@ export const MobileApp: React.FC = () => {
                 tpPrice: p.tpPrice ?? null,
                 marginUsed: p.marginUsed,
                 entryFee: p.entryFee,
+                isMaker: p.isMaker,
                 multiplier: p.multiplier,
                 openedAtMs: p.openedAtMs,
                 pricePrecision: p.pricePrecision,
@@ -3724,6 +3736,7 @@ export const MobileApp: React.FC = () => {
       entryPriceOverride?: number;
       symbolOverride?: MobileSymbolEntry;
       silentPrefix?: string;
+      isMaker?: boolean;
     },
   ): boolean => {
     const targetSym = orderOpts?.symbolOverride ?? activeSymbol;
@@ -3779,6 +3792,7 @@ export const MobileApp: React.FC = () => {
       qty: totalQty,
       lots,
       lotSize: isOption ? lotSize : undefined,
+      isMaker: Boolean(orderOpts?.isMaker),
       optionMeta: optionMetaWithTiming,
       quotes: watchlistQuotesRef.current,
       activeSymbolId: activeSymbolRef.current.id,
@@ -3838,6 +3852,7 @@ export const MobileApp: React.FC = () => {
       tpPrice: cleanTp,
       marginUsed,
       entryFee,
+      isMaker: orderOpts?.isMaker ? true : undefined,
       multiplier: displayMultiplier,
       openedAtMs: nowMs,
       pricePrecision: targetSym.pricePrecision,
@@ -4051,6 +4066,7 @@ export const MobileApp: React.FC = () => {
           : liveQuotePriceRef.current ?? latestBarCloseRef.current,
       quotes: watchlistQuotesRef.current,
       nowMs,
+      exitPriceOverride,
     });
     const exitPx = exitPriceOverride ?? evalRes.markPrice;
     const roundedNetPnl = evalRes.netPnl;
@@ -4391,24 +4407,69 @@ export const MobileApp: React.FC = () => {
     [mobileCatalog],
   );
 
+  const showSearchSegmentBar =
+    symbolExchangeFilter === 'ALL' ||
+    symbolExchangeFilter === 'COINDCX' ||
+    symbolExchangeFilter === 'BINANCE';
+
+  const searchSegmentCounts = useMemo(() => {
+    let all = 0;
+    let futures = 0;
+    let spot = 0;
+    for (const s of mobileCatalog) {
+      if (symbolExchangeFilter === 'BINANCE' && !s.provider.startsWith('BINANCE')) continue;
+      if (symbolExchangeFilter === 'COINDCX' && !s.provider.startsWith('COINDCX')) continue;
+      if (symbolExchangeFilter === 'FOREX' && s.provider !== 'EXNESS_API') continue;
+      if (symbolExchangeFilter === 'FYERS' && s.provider !== 'FYERS' && s.provider !== 'NSE') continue;
+      all += 1;
+      const isFut = s.productType === 'FUTURES' || s.provider === 'COINDCX_FUTURES' || s.provider === 'BINANCE_FUTURES';
+      const isSpot = s.productType === 'SPOT' || s.provider === 'COINDCX_SPOT' || s.provider === 'BINANCE_SPOT';
+      if (isFut) futures += 1;
+      else if (isSpot) spot += 1;
+    }
+    return { all, futures, spot };
+  }, [mobileCatalog, symbolExchangeFilter]);
+
   const filteredSymbolsAll = useMemo(() => {
     const q = symbolQuery.trim().toUpperCase();
-    return mobileCatalog.filter((s) => {
+    const list = mobileCatalog.filter((s) => {
       if (symbolExchangeFilter === 'BINANCE' && !s.provider.startsWith('BINANCE')) return false;
       if (symbolExchangeFilter === 'COINDCX' && !s.provider.startsWith('COINDCX')) return false;
       if (symbolExchangeFilter === 'FOREX' && s.provider !== 'EXNESS_API') return false;
       if (symbolExchangeFilter === 'FYERS' && s.provider !== 'FYERS' && s.provider !== 'NSE') return false;
+      if (showSearchSegmentBar && symbolSegmentFilter !== 'ALL') {
+        const isFut =
+          s.productType === 'FUTURES' ||
+          s.provider === 'COINDCX_FUTURES' ||
+          s.provider === 'BINANCE_FUTURES';
+        const isSpot =
+          s.productType === 'SPOT' ||
+          s.provider === 'COINDCX_SPOT' ||
+          s.provider === 'BINANCE_SPOT';
+        if (symbolSegmentFilter === 'FUTURES' && !isFut) return false;
+        if (symbolSegmentFilter === 'SPOT' && !isSpot) return false;
+      }
       if (!q) return true;
       return (
         s.symbol.includes(q) ||
         s.displayName.toUpperCase().includes(q) ||
         s.category.includes(q) ||
         s.provider.includes(q) ||
+        (s.productType === 'FUTURES' && ('FUTURES'.includes(q) || 'PERP'.includes(q))) ||
+        (s.productType === 'SPOT' && 'SPOT'.includes(q)) ||
         ((s.provider === 'FYERS' || s.provider === 'NSE') && 'NSE'.includes(q)) ||
         (s.provider === 'EXNESS_API' && 'SWISSQUOTE'.includes(q))
       );
     });
-  }, [mobileCatalog, symbolQuery, symbolExchangeFilter]);
+    if (!q) return list;
+    // Rank exact & prefix matches first so both Futures and Spot for searched coins (e.g. BTC) appear at the top
+    return [...list].sort((a, b) => {
+      const aExact = a.symbol === q || a.symbol === `${q}USDT` ? 2 : a.symbol.startsWith(q) ? 1 : 0;
+      const bExact = b.symbol === q || b.symbol === `${q}USDT` ? 2 : b.symbol.startsWith(q) ? 1 : 0;
+      if (aExact !== bExact) return bExact - aExact;
+      return 0;
+    });
+  }, [mobileCatalog, symbolQuery, symbolExchangeFilter, symbolSegmentFilter, showSearchSegmentBar]);
 
   const filteredSymbols = useMemo(
     () => filteredSymbolsAll.slice(0, symbolPickerLimit),
@@ -4620,9 +4681,17 @@ export const MobileApp: React.FC = () => {
                   : ord.accountId === 'exness_usd'
                     ? 'EXNESS_API'
                     : ord.accountId === 'coindcx_usd'
-                      ? 'COINDCX_SPOT'
-                      : 'BINANCE_SPOT',
-              productType: ord.optionMeta ? ('OPTIONS' as const) : ('SPOT' as const),
+                      ? ord.instrumentId.toUpperCase().includes('FUTURES')
+                        ? 'COINDCX_FUTURES'
+                        : 'COINDCX_SPOT'
+                      : ord.instrumentId.toUpperCase().includes('FUTURES')
+                        ? 'BINANCE_FUTURES'
+                        : 'BINANCE_SPOT',
+              productType: ord.optionMeta
+                ? ('OPTIONS' as const)
+                : ord.instrumentId.toUpperCase().includes('FUTURES')
+                  ? ('FUTURES' as const)
+                  : ('SPOT' as const),
               category:
                 ord.accountId === 'nse_inr'
                   ? ('INDIAN' as const)
@@ -4641,6 +4710,7 @@ export const MobileApp: React.FC = () => {
             entryPriceOverride: fillPx,
             symbolOverride: symEntry,
             silentPrefix: `${formatPendingOrderTypeLabel(ord.orderType)} Filled`,
+            isMaker: ord.orderType === 'BUY_LIMIT' || ord.orderType === 'SELL_LIMIT',
           });
           if (!filledOk) {
             showToast(
@@ -9459,7 +9529,14 @@ export const MobileApp: React.FC = () => {
                     <button
                       key={ex.id}
                       type="button"
-                      onClick={() => setSymbolExchangeFilter(ex.id)}
+                      data-testid={`mobile-search-exchange-${ex.id}`}
+                      onClick={() => {
+                        setSymbolExchangeFilter(ex.id);
+                        setSymbolPickerLimit(150);
+                        if (ex.id === 'FOREX' || ex.id === 'FYERS') {
+                          setSymbolSegmentFilter('ALL');
+                        }
+                      }}
                       style={{
                         padding: '4px 9px',
                         borderRadius: 999,
@@ -9477,12 +9554,80 @@ export const MobileApp: React.FC = () => {
                   );
                 })}
               </div>
+              {showSearchSegmentBar && (
+                <div
+                  data-testid="mobile-search-segment-bar"
+                  style={{ display: 'flex', gap: 5, alignItems: 'center' }}
+                >
+                  {(
+                    [
+                      { id: 'ALL', label: `All (${searchSegmentCounts.all})` },
+                      { id: 'FUTURES', label: `Futures (${searchSegmentCounts.futures})` },
+                      { id: 'SPOT', label: `Spot (${searchSegmentCounts.spot})` },
+                    ] as const
+                  ).map((seg) => {
+                    const active = symbolSegmentFilter === seg.id;
+                    const segColor =
+                      seg.id === 'FUTURES'
+                        ? '#A855F7'
+                        : seg.id === 'SPOT'
+                          ? '#0EA5E9'
+                          : P.accent;
+                    return (
+                      <button
+                        key={seg.id}
+                        type="button"
+                        data-testid={`mobile-search-segment-${seg.id}`}
+                        onClick={() => {
+                          setSymbolSegmentFilter(seg.id);
+                          setSymbolPickerLimit(150);
+                        }}
+                        style={{
+                          flex: 1,
+                          padding: '5px 8px',
+                          borderRadius: 7,
+                          border: `1px solid ${active ? segColor : P.border}`,
+                          backgroundColor: active ? `${segColor}24` : P.inputBg,
+                          color: active ? segColor : P.muted,
+                          fontSize: 11,
+                          fontWeight: 800,
+                          whiteSpace: 'nowrap',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {seg.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
             <div style={{ overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {filteredSymbols.map((s) => (
+              {filteredSymbols.map((s) => {
+                const isCdxFut = s.provider === 'COINDCX_FUTURES';
+                const isBinFut = s.provider === 'BINANCE_FUTURES';
+                const badgeText =
+                  s.provider === 'EXNESS_API'
+                    ? 'SWISSQUOTE'
+                    : s.provider === 'FYERS' || s.provider === 'NSE'
+                      ? 'NSE'
+                      : isCdxFut
+                        ? 'COINDCX FUTURES'
+                        : s.provider === 'COINDCX_SPOT'
+                          ? 'COINDCX SPOT'
+                          : isBinFut
+                            ? 'BINANCE FUTURES'
+                            : s.provider.replace('_API', '').replace('_', ' ');
+                const badgeColor = isCdxFut
+                  ? '#C084FC'
+                  : isBinFut
+                    ? '#FACC15'
+                    : '#38BDF8';
+                return (
                 <button
                   key={s.id}
                   type="button"
+                  data-testid={`mobile-search-row-${s.id}`}
                   onClick={() => {
                     setSelectedInstrumentId(s.id);
                     setSymbolPickerOpen(false);
@@ -9510,19 +9655,21 @@ export const MobileApp: React.FC = () => {
                       fontSize: 10,
                       padding: '2px 6px',
                       borderRadius: 4,
-                      backgroundColor: P.surfaceAlt,
-                      color: '#38BDF8',
-                      fontWeight: 600,
+                      backgroundColor: isCdxFut
+                        ? 'rgba(168,85,247,0.16)'
+                        : isBinFut
+                          ? 'rgba(234,179,8,0.16)'
+                          : P.surfaceAlt,
+                      color: badgeColor,
+                      fontWeight: 700,
+                      whiteSpace: 'nowrap',
                     }}
                   >
-                    {s.provider === 'EXNESS_API'
-                      ? 'SWISSQUOTE'
-                      : s.provider === 'FYERS' || s.provider === 'NSE'
-                        ? 'NSE'
-                        : s.provider.replace('_API', '').replace('_', ' ')}
+                    {badgeText}
                   </span>
                 </button>
-              ))}
+                );
+              })}
               {filteredSymbolsAll.length > filteredSymbols.length && (
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, padding: '8px 4px' }}>
                   <div style={{ fontSize: 11, color: P.muted }}>

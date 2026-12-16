@@ -5,7 +5,7 @@
  * Supports all 4 isolated broker wallets:
  *  - `nse_inr`     (FYERS / NSE F&O & Equities in ₹): ₹20/leg flat + NSE txn + SEBI/IPFT + Sell STT + Buy Stamp + 18% GST
  *  - `exness_usd`  (Exness Forex & Metals in $): 100,000 FX lot, 100 oz XAUUSD, 5,000 oz XAGUSD, JPY/cross USD conversion + $3.50/lot Raw comm
- *  - `coindcx_usd` (CoinDCX Crypto Spot/Futures/Options in ₹): 0.20% Spot / 0.05% Futures & Options + 18% GST (+ live USDINR conversion on USDT pairs)
+ *  - `coindcx_usd` (CoinDCX Crypto Spot/Futures/Options in ₹): 0.10% Pro Spot / 0.05% Futures Taker (0.02% Limit Maker) + 18% GST (+ live USDINR conversion on USDT pairs)
  *  - `binance_usd` (Binance Spot & Perps in $): 0.10% Spot / 0.05% Futures taker fee
  *
  * Options Continuous Time Decay (Theta):
@@ -52,6 +52,7 @@ export interface MobilePaperPositionLike {
   lotSize?: number;
   marginUsed?: number;
   entryFee?: number;
+  isMaker?: boolean;
   multiplier?: number;
   entryPrice: number;
   openedAtMs: number;
@@ -137,6 +138,7 @@ export function resolveMobileBrokerSpec(params: {
   instrumentId: string;
   symbol: string;
   qty: number;
+  side?: 'LONG' | 'SHORT';
   lots?: number;
   lotSize?: number;
   currency?: 'USD' | 'INR';
@@ -213,8 +215,10 @@ export function resolveMobileBrokerSpec(params: {
   }
 
   if (accountId === 'coindcx_usd') {
+    // Real CoinDCX Spot does not support short-selling; SHORT positions & perpetuals execute on CoinDCX Futures/Margin (0.05% taker / 0.02% maker + 18% GST)
     const isFutOrOpt =
       isOption ||
+      params.side === 'SHORT' ||
       upperId.includes('FUTURES') ||
       upperSym.includes('PERP');
     const isInrQuoted =
@@ -379,6 +383,7 @@ export function calculateMobileEntryFeeAndMargin(params: {
   qty: number;
   lots?: number;
   lotSize?: number;
+  isMaker?: boolean;
   optionMeta?: SyncedOptionContractMeta;
   quotes?: Record<string, MobileQuoteLike>;
   activeSymbolId?: string;
@@ -394,6 +399,7 @@ export function calculateMobileEntryFeeAndMargin(params: {
     instrumentId: params.instrumentId,
     symbol: params.symbol,
     qty: params.qty,
+    side: params.side,
     lots: params.lots,
     lotSize: params.lotSize,
     optionMeta: params.optionMeta,
@@ -407,6 +413,7 @@ export function calculateMobileEntryFeeAndMargin(params: {
     resolved.engineQty,
     resolved.feeSymbol,
     params.optionMeta?.entrySpotPrice,
+    Boolean(params.isMaker),
   );
   const entryFee = round2(
     convertAmountToAccountCurrency(rawFee, resolved.quoteCurrency, resolved.accountCurrency, snapshots),
@@ -483,6 +490,7 @@ export function evaluateMobilePositionLive(
     instrumentId: pos.instrumentId,
     symbol: pos.symbol,
     qty: pos.qty,
+    side: pos.side,
     lots: pos.lots,
     lotSize: pos.lotSize,
     currency: pos.currency,
@@ -626,14 +634,19 @@ export function evaluateMobilePositionLive(
     resolved.engineQty,
     resolved.feeSymbol,
     spotForOptionFee,
+    Boolean(pos.isMaker),
   );
   const computedEntryFee = round2(
     convertAmountToAccountCurrency(rawEntryFee, resolved.quoteCurrency, resolved.accountCurrency, snapshots),
   );
-  const entryFee =
-    typeof pos.entryFee === 'number' && Number.isFinite(pos.entryFee) && pos.entryFee >= 0
-      ? pos.entryFee
-      : computedEntryFee;
+  const hasStoredEntryFee =
+    typeof pos.entryFee === 'number' && Number.isFinite(pos.entryFee) && pos.entryFee >= 0;
+  // Auto-correct legacy CoinDCX positions that stored the old inflated 0.20% Spot fee
+  const entryFee = hasStoredEntryFee
+    ? resolved.accountId === 'coindcx_usd' && computedEntryFee > 0 && pos.entryFee! > computedEntryFee * 1.05
+      ? computedEntryFee
+      : pos.entryFee!
+    : computedEntryFee;
 
   // On expired OTM option (markPrice === 0), real Indian/crypto brokers charge zero exit brokerage/STT
   const rawExitFee =
@@ -646,6 +659,7 @@ export function evaluateMobilePositionLive(
           resolved.engineQty,
           resolved.feeSymbol,
           spotForOptionFee,
+          false,
         );
   const estExitFee = round2(
     convertAmountToAccountCurrency(rawExitFee, resolved.quoteCurrency, resolved.accountCurrency, snapshots),
@@ -672,8 +686,14 @@ export function evaluateMobilePositionLive(
       : resolved.accountId === 'exness_usd'
         ? 'Exness'
         : resolved.accountId === 'coindcx_usd'
-          ? 'CoinDCX'
-          : 'Binance';
+          ? resolved.spec.exchangeType === 'COINDCX_FUTURES'
+            ? pos.isMaker
+              ? 'CoinDCX Fut (0.02%/0.05%+GST)'
+              : 'CoinDCX Fut (0.05%+GST)'
+            : 'CoinDCX Spot (0.10%+GST)'
+          : resolved.spec.exchangeType === 'DERIBIT_FUTURES'
+            ? 'Binance Fut'
+            : 'Binance Spot';
 
   return {
     accountId: resolved.accountId,

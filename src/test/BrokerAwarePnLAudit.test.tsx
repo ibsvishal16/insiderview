@@ -82,7 +82,7 @@ describe('Deep Broker-Aware P&L Audit — Paper Trading & Live Trading Parity', 
     expect(closedJpy.realizedPnl).toBeCloseTo(100_000 / 151 - 7.0, 2);
   });
 
-  it('computes exact FYERS Indian Market (NIFTY 75 lot + ₹20 brokerage + STT/NSE/GST) and CoinDCX (0.20% Spot / 0.05% Futures + 18% GST) P&L', () => {
+  it('computes exact FYERS Indian Market (NIFTY 75 lot + ₹20 brokerage + STT/NSE/GST) and CoinDCX (0.10% Pro Spot / 0.05% Futures + 18% GST) P&L', () => {
     // 1. FYERS NIFTY 1 Lot (75 shares): Buy 24,000 -> Exit 24,100 (+₹7,500 gross minus ₹20+₹20 brokerage + statutory taxes)
     const fyersSpec = getBrokerSpecification('FYERS', null, 'NIFTY');
     const expectedNifty = calculatePnL(24_000, 24_100, 'BUY', 1, fyersSpec, 'NIFTY');
@@ -108,13 +108,13 @@ describe('Deep Broker-Aware P&L Audit — Paper Trading & Live Trading Parity', 
     expect(closedFy.realizedPnl).toBeCloseTo(expectedNifty.netPnl, 1);
     expect(closedFy.feesPaid).toBeCloseTo(expectedNifty.estimatedFees, 1);
 
-    // 2. CoinDCX Spot INR (BTCINR): 0.20% maker/taker + 18% GST on brokerage (0.236% per leg)
+    // 2. CoinDCX Pro Spot INR (BTCINR): 0.10% maker/taker + 18% GST on brokerage (0.118% per leg)
     const cdxSpotSpec = getBrokerSpecification('COINDCX', null, 'BTCINR');
     expect(cdxSpotSpec.exchangeType).toBe('COINDCX_SPOT');
     expect(cdxSpotSpec.currency).toBe('INR');
     const oneLegFee = calculateOrderFees(cdxSpotSpec, 'BUY', 8_000_000, 0.1, 'BTCINR');
-    // Notional = ₹8,00,000; 0.20% = ₹1,600; + 18% GST (₹288) = ₹1,888
-    expect(oneLegFee).toBeCloseTo(1888, 2);
+    // Notional = ₹8,00,000; 0.10% = ₹800; + 18% GST (₹144) = ₹944
+    expect(oneLegFee).toBeCloseTo(944, 2);
 
     // 3. Paper Trading with PaperBrokerProfile = 'COINDCX' matches Live CoinDCX P&L identically!
     useAppStore.getState().setPaperBrokerProfile('COINDCX');
@@ -135,8 +135,8 @@ describe('Deep Broker-Aware P&L Audit — Paper Trading & Live Trading Parity', 
     });
     useAppStore.getState().placePaperOrder({ side: 'BUY', type: 'MARKET', qty: 1, price: 90_000 });
     const paperPos = useAppStore.getState().paperPositions[0];
-    // CoinDCX Spot on $90,000: 0.20% ($180) + 18% GST ($32.40) = $212.40 entry fee
-    expect(paperPos.feesPaid).toBeCloseTo(212.4, 2);
+    // CoinDCX Pro Spot on $90,000: 0.10% ($90) + 18% GST ($16.20) = $106.20 entry fee
+    expect(paperPos.feesPaid).toBeCloseTo(106.2, 2);
   });
 
   it('prevents cross-symbol candle price contamination on close and converts INR P&L cleanly into USD Paper Account equity', () => {

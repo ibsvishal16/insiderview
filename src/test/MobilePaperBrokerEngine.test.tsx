@@ -1,6 +1,12 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { MobileTradeAlertsScreen, type MobilePalette } from '../mobile/MobileScreens';
+import {
+  filterAndSortWatchlistSymbols,
+  MobileTradeAlertsScreen,
+  MobileWatchlistScreen,
+  type MobilePalette,
+} from '../mobile/MobileScreens';
+import { MOBILE_DEFAULT_SYMBOLS } from '../mobile/mobileMarketFeed';
 import { createDefaultPaperWallets } from '../services/trading/DualPaperAccounts';
 import {
   calculateMobileEntryFeeAndMargin,
@@ -167,6 +173,88 @@ describe('MobilePaperBrokerEngine — Real Broker P&L, Charges & Continuous Blac
     expect(cdxEntry.entryFee).toBeCloseTo(0.59, 2);
   });
 
+  it('computes accurate CoinDCX INR charges on 0.01 BTC for Futures Taker (0.05%+GST), Futures Limit Maker (0.02%+GST), Short Futures, and Pro Spot (0.10%+GST)', () => {
+    const t0 = Date.UTC(2026, 11, 16, 10, 0, 0);
+    // 0.01 BTC @ $44,000 -> Notional = $440 * 84.5 = ₹37,180
+    // 1. CoinDCX Futures Market (Taker 0.05% + 18% GST = 0.059%/leg -> ₹21.94 entry + ₹21.94 exit = ₹43.88 RT)
+    const futTakerPos: MobilePaperPositionLike = {
+      id: 'cdx_fut_taker',
+      accountId: 'coindcx_usd',
+      currency: 'INR',
+      instrumentId: 'COINDCX_FUTURES:BTCUSDT',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      qty: 0.01,
+      entryPrice: 44_000,
+      openedAtMs: t0,
+    };
+    const futTakerEval = evaluateMobilePositionLive(futTakerPos, {
+      activeSymbolId: 'COINDCX_FUTURES:BTCUSDT',
+      activeLivePrice: 44_000,
+      quotes: {},
+      nowMs: t0 + 5_000,
+    });
+    expect(futTakerEval.entryFee).toBeCloseTo(21.94, 1);
+    expect(futTakerEval.totalFees).toBeCloseTo(43.88, 1);
+    expect(futTakerEval.brokerLabel).toContain('0.05%+GST');
+
+    // 2. CoinDCX Futures Limit (Maker 0.02% + 18% GST = 0.0236% entry -> ₹8.77 entry + ₹21.94 market exit = ₹30.71 RT)
+    const futMakerEntry = calculateMobileEntryFeeAndMargin({
+      accountId: 'coindcx_usd',
+      instrumentId: 'COINDCX_FUTURES:BTCUSDT',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      price: 44_000,
+      qty: 0.01,
+      isMaker: true,
+    });
+    expect(futMakerEntry.entryFee).toBeCloseTo(8.77, 1);
+
+    // 3. CoinDCX SHORT on Spot symbol routes to Futures/Margin fee schedule (0.05%+GST, ~₹43.88 RT, NOT ₹174)
+    const spotShortPos: MobilePaperPositionLike = {
+      id: 'cdx_short_1',
+      accountId: 'coindcx_usd',
+      currency: 'INR',
+      instrumentId: 'COINDCX_SPOT:BTCUSDT',
+      symbol: 'BTCUSDT',
+      side: 'SHORT',
+      qty: 0.01,
+      entryPrice: 44_000,
+      entryFee: 87.75, // legacy inflated 0.20% fee auto-clamped down!
+      openedAtMs: t0,
+    };
+    const shortEval = evaluateMobilePositionLive(spotShortPos, {
+      activeSymbolId: 'COINDCX_SPOT:BTCUSDT',
+      activeLivePrice: 44_000,
+      quotes: {},
+      nowMs: t0 + 5_000,
+    });
+    expect(shortEval.entryFee).toBeCloseTo(21.94, 1);
+    expect(shortEval.totalFees).toBeCloseTo(43.88, 1);
+
+    // 4. CoinDCX Pro Spot LONG (0.10% + 18% GST = 0.118%/leg -> ₹43.87 entry + ₹43.87 exit = ₹87.74 RT)
+    const spotLongPos: MobilePaperPositionLike = {
+      id: 'cdx_spot_long',
+      accountId: 'coindcx_usd',
+      currency: 'INR',
+      instrumentId: 'COINDCX_SPOT:BTCUSDT',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      qty: 0.01,
+      entryPrice: 44_000,
+      openedAtMs: t0,
+    };
+    const spotEval = evaluateMobilePositionLive(spotLongPos, {
+      activeSymbolId: 'COINDCX_SPOT:BTCUSDT',
+      activeLivePrice: 44_000,
+      quotes: {},
+      nowMs: t0 + 5_000,
+    });
+    expect(spotEval.entryFee).toBeCloseTo(43.87, 1);
+    expect(spotEval.totalFees).toBeCloseTo(87.74, 1);
+    expect(spotEval.brokerLabel).toContain('0.10%+GST');
+  });
+
   it('applies continuous Black-Scholes Theta time decay over holding time (hurts Buyer, profits Seller) and auto-settles at Expiry', () => {
     const t0 = Date.UTC(2026, 11, 15, 4, 0, 0);
     const expiryMs = t0 + 3 * 86_400_000; // 3 days to expiry
@@ -322,5 +410,63 @@ describe('MobilePaperBrokerEngine — Real Broker P&L, Charges & Continuous Blac
     expect(thetaBar.textContent).toContain('Time Decay:');
     expect(thetaBar.textContent).toContain('Θ');
     expect(thetaBar.textContent).toContain('Δ');
+  });
+
+  it('surfaces CoinDCX Futures ahead of Spot and filters CoinDCX Futures vs Spot cleanly in Watchlist', () => {
+    const cdxDefaults = MOBILE_DEFAULT_SYMBOLS.filter((s) => s.provider.startsWith('COINDCX'));
+    expect(cdxDefaults[0]?.provider).toBe('COINDCX_FUTURES');
+    expect(cdxDefaults.some((s) => s.id === 'COINDCX_FUTURES:BTCUSDT')).toBe(true);
+    expect(cdxDefaults.some((s) => s.id === 'COINDCX_SPOT:BTCUSDT')).toBe(true);
+
+    const onlyFut = filterAndSortWatchlistSymbols(
+      MOBILE_DEFAULT_SYMBOLS,
+      {},
+      new Set(),
+      'COINDCX',
+      '',
+      'default',
+      'FUTURES',
+    );
+    expect(onlyFut.length).toBeGreaterThanOrEqual(3);
+    expect(onlyFut.every((s) => s.provider === 'COINDCX_FUTURES')).toBe(true);
+
+    const onlySpot = filterAndSortWatchlistSymbols(
+      MOBILE_DEFAULT_SYMBOLS,
+      {},
+      new Set(),
+      'COINDCX',
+      '',
+      'default',
+      'SPOT',
+    );
+    expect(onlySpot.length).toBeGreaterThanOrEqual(2);
+    expect(onlySpot.every((s) => s.provider === 'COINDCX_SPOT')).toBe(true);
+
+    render(
+      <MobileWatchlistScreen
+        palette={TEST_PALETTE}
+        symbols={MOBILE_DEFAULT_SYMBOLS}
+        activeInstrumentId="COINDCX_FUTURES:BTCUSDT"
+        quotes={{}}
+        favorites={[]}
+        onToggleFavorite={vi.fn()}
+        onSelectSymbol={vi.fn()}
+        onRefreshQuotes={vi.fn()}
+      />,
+    );
+
+    // Tap CoinDCX tab -> Futures | Spot sub-filter bar appears
+    fireEvent.click(screen.getByRole('button', { name: 'CoinDCX' }));
+    expect(screen.getByTestId('mobile-wl-segment-bar')).toBeInTheDocument();
+
+    // Tap Futures -> ONLY CoinDCX Futures rows render
+    fireEvent.click(screen.getByTestId('mobile-wl-segment-FUTURES'));
+    expect(screen.getByTestId('mobile-wl-row-COINDCX_FUTURES:BTCUSDT')).toBeInTheDocument();
+    expect(screen.queryByTestId('mobile-wl-row-COINDCX_SPOT:BTCUSDT')).not.toBeInTheDocument();
+
+    // Tap Spot -> ONLY CoinDCX Spot rows render
+    fireEvent.click(screen.getByTestId('mobile-wl-segment-SPOT'));
+    expect(screen.getByTestId('mobile-wl-row-COINDCX_SPOT:BTCUSDT')).toBeInTheDocument();
+    expect(screen.queryByTestId('mobile-wl-row-COINDCX_FUTURES:BTCUSDT')).not.toBeInTheDocument();
   });
 });
