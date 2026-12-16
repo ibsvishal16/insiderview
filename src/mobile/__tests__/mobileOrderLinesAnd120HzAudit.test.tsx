@@ -9,6 +9,7 @@ import {
 } from '../MobileOrderLinesOverlay';
 import { matchesNseSector, NSE_DELIVERY_SECTORS } from '../nseSectorCatalog';
 import { MobileTradeAlertsScreen } from '../MobileScreens';
+import { MobileDrawingOverlay } from '../MobileDrawingOverlay';
 import { createDefaultPaperWallets } from '../../services/trading/DualPaperAccounts';
 import type { MobileSymbolEntry } from '../mobileMarketFeed';
 
@@ -298,5 +299,116 @@ describe('Mobile Deep Audit Fixes & 120Hz Optimizations (v0.2.0-beta.26)', () =>
     expect(screen.getByTestId('mobile-closed-reason-sl-cl_sl')).toHaveTextContent('SL');
     expect(screen.getByTestId('mobile-closed-reason-tp-cl_tp')).toHaveTextContent('TP');
     expect(screen.getByTestId('mobile-paper-acct-nse_inr').textContent).toContain('1');
+  });
+
+  it('snaps Vertical Line (vline) strictly candle-to-candle on both tap placement and touch/pointer drag', () => {
+    const candleTimes = [1_700_000_000, 1_700_000_900, 1_700_001_800, 1_700_002_700];
+    const coordinateToPoint = vi.fn(
+      (plotX: number, plotY: number, _clampInside?: boolean, preciseTime = false) => {
+        const logical = plotX / 40; // 40px per candle
+        const price = 1000 - plotY;
+        if (preciseTime) {
+          // Continuous fractional timestamp between candles (must NOT be used for vline!)
+          const left = Math.max(0, Math.min(candleTimes.length - 1, Math.floor(logical)));
+          const right = Math.min(candleTimes.length - 1, left + 1);
+          const frac = Math.max(0, Math.min(1, logical - left));
+          return { timeSec: candleTimes[left] + (candleTimes[right] - candleTimes[left]) * frac, price };
+        }
+        // Candle-snapped exact candle timestamp
+        const snappedIdx = Math.max(0, Math.min(candleTimes.length - 1, Math.round(logical)));
+        return { timeSec: candleTimes[snappedIdx], price };
+      },
+    );
+    const mockCtrl = {
+      getPlotAreaBounds: () => ({ left: 0, top: 0, width: 320, height: 400 }),
+      coordinateToPoint,
+      pointToCoordinate: (timeSec: number, price: number) => {
+        const idx = candleTimes.indexOf(timeSec);
+        return { x: (idx >= 0 ? idx : 1) * 40, y: 1000 - price };
+      },
+      timeToCoordinate: (timeSec: number) => {
+        const idx = candleTimes.indexOf(timeSec);
+        return (idx >= 0 ? idx : 1) * 40;
+      },
+      priceToCoordinate: (price: number) => 1000 - price,
+      setScrollEnabled: vi.fn(),
+      subscribeAfterPaint: () => () => {},
+      subscribeVisibleRangeChange: () => () => {},
+      hasAfterPaintSupport: () => true,
+      getViewportSyncSignature: () => 'v1',
+      formatChartAxisTimestamp: () => '10:15',
+    } as unknown as CandlestickChartController;
+
+    const onAddDrawing = vi.fn();
+    const { rerender } = render(
+      <MobileDrawingOverlay
+        controller={mockCtrl}
+        instrumentId="BINANCE_SPOT:BTCUSDT"
+        pricePrecision={2}
+        drawings={[]}
+        activeTool="vline"
+        onAddDrawing={onAddDrawing}
+      />,
+    );
+
+    // 1. Tap mid-way between candle 1 (x=40) and candle 2 (x=80) at x=64 -> must snap cleanly to candle 2!
+    const svg = screen.getByTestId('mobile-drawing-overlay');
+    act(() => {
+      const downEv = new MouseEvent('pointerdown', { bubbles: true, cancelable: true, clientX: 64, clientY: 120 });
+      Object.defineProperty(downEv, 'pointerId', { value: 1 });
+      svg.dispatchEvent(downEv);
+    });
+    expect(onAddDrawing).toHaveBeenCalledTimes(1);
+    const createdVline = onAddDrawing.mock.calls[0][0];
+    expect(createdVline.tool).toBe('vline');
+    expect(candleTimes).toContain(createdVline.points[0].timeSec);
+    expect(createdVline.points[0].timeSec).toBe(candleTimes[2]);
+
+    // 2. Drag the placed vline to x=114 (between candle 2 and candle 3) -> must snap cleanly to candle 3!
+    const onUpdateDrawing = vi.fn();
+    rerender(
+      <MobileDrawingOverlay
+        controller={mockCtrl}
+        instrumentId="BINANCE_SPOT:BTCUSDT"
+        pricePrecision={2}
+        drawings={[createdVline]}
+        activeTool="cursor"
+        selectedDrawingId={createdVline.id}
+        onAddDrawing={onAddDrawing}
+        onUpdateDrawing={onUpdateDrawing}
+      />,
+    );
+    const vlineHit = svg.querySelector('line[stroke="transparent"]') as SVGLineElement;
+    expect(vlineHit).toBeTruthy();
+
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(performance.now());
+      return 1;
+    }) as typeof window.requestAnimationFrame;
+    try {
+      act(() => {
+        const dragDown = new MouseEvent('pointerdown', { bubbles: true, cancelable: true, clientX: 80, clientY: 150 });
+        Object.defineProperty(dragDown, 'pointerId', { value: 2 });
+        vlineHit.dispatchEvent(dragDown);
+      });
+      act(() => {
+        const mv = new MouseEvent('pointermove', { bubbles: true, cancelable: true, clientX: 114, clientY: 150 });
+        Object.defineProperty(mv, 'pointerId', { value: 2 });
+        window.dispatchEvent(mv);
+      });
+      act(() => {
+        const up = new MouseEvent('pointerup', { bubbles: true, cancelable: true, clientX: 114, clientY: 150 });
+        Object.defineProperty(up, 'pointerId', { value: 2 });
+        window.dispatchEvent(up);
+      });
+    } finally {
+      window.requestAnimationFrame = origRaf;
+    }
+
+    expect(onUpdateDrawing).toHaveBeenCalledTimes(1);
+    const draggedVline = onUpdateDrawing.mock.calls[0][0];
+    expect(candleTimes).toContain(draggedVline.points[0].timeSec);
+    expect(draggedVline.points[0].timeSec).toBe(candleTimes[3]);
   });
 });

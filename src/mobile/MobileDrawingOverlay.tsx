@@ -59,6 +59,7 @@ type ActiveDragState =
 
 const FIB_RATIOS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
 const SINGLE_TAP_TOOLS = new Set<DrawingToolId>(['hline', 'vline', 'hray', 'text', 'avwap', 'avp', 'adp']);
+const CANDLE_SNAP_TOOLS = new Set<string>(['vline', 'avwap', 'avp', 'adp', 'frvp', 'frdp']);
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function formatDurationSpan(secDiff: number): string {
@@ -231,19 +232,24 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
     };
   }, [controller, shouldTrackViewportPaint]);
 
-  const toChartPoint = (clientX: number, clientY: number, clampInside = false): ChartPoint | null => {
+  const toChartPoint = (
+    clientX: number,
+    clientY: number,
+    clampInside = false,
+    preciseTime = true,
+  ): ChartPoint | null => {
     if (!controller || !svgRef.current) return null;
     if (!svgRectRef.current) refreshSvgRect();
     const rect = svgRectRef.current ?? svgRef.current.getBoundingClientRect();
     const bounds = controller.getPlotAreaBounds();
     const x = clientX - rect.left - bounds.left;
     const y = clientY - rect.top - bounds.top;
-    return controller.coordinateToPoint(x, y, clampInside, true);
+    return controller.coordinateToPoint(x, y, clampInside, preciseTime);
   };
 
-  const toLocalPlotPoint = (plotX: number, plotY: number): ChartPoint | null => {
+  const toLocalPlotPoint = (plotX: number, plotY: number, preciseTime = true): ChartPoint | null => {
     if (!controller) return null;
-    return controller.coordinateToPoint(plotX, plotY, true, true);
+    return controller.coordinateToPoint(plotX, plotY, true, preciseTime);
   };
 
   const commitDrawing = (toolType: DrawingToolType, pts: ChartPoint[], extra?: Partial<ChartDrawingObject>) => {
@@ -403,7 +409,7 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
       return;
     }
 
-    const startPt = toChartPoint(e.clientX, e.clientY, true);
+    const startPt = toChartPoint(e.clientX, e.clientY, true, !CANDLE_SNAP_TOOLS.has(d.tool));
     if (!startPt) return;
     controller?.setScrollEnabled(false);
     if (svgRef.current) {
@@ -442,13 +448,15 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
     const dy = clientY - drag.startClientY;
 
     let nextPoints: ChartPoint[];
+    const usePreciseForDrag = !CANDLE_SNAP_TOOLS.has(drag.origDrawing.tool);
+
     if (drag.mode === 'handle') {
       let pt: ChartPoint | null = null;
       if (drag.origHandleCoord) {
-        pt = toLocalPlotPoint(drag.origHandleCoord.x + dx, drag.origHandleCoord.y + dy);
+        pt = toLocalPlotPoint(drag.origHandleCoord.x + dx, drag.origHandleCoord.y + dy, usePreciseForDrag);
       }
       if (!pt) {
-        pt = toChartPoint(clientX, clientY, true);
+        pt = toChartPoint(clientX, clientY, true, usePreciseForDrag);
       }
       if (!pt) return;
 
@@ -479,7 +487,7 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
       if (hasAllPixelCoords) {
         nextPoints = drag.origDrawing.points.map((p, idx) => {
           const origC = drag.origCoords[idx]!;
-          const mapped = toLocalPlotPoint(origC.x + dx, origC.y + dy);
+          const mapped = toLocalPlotPoint(origC.x + dx, origC.y + dy, usePreciseForDrag);
           if (!mapped) return p;
           if (drag.origDrawing.tool === 'hline') {
             return { timeSec: p.timeSec, price: mapped.price };
@@ -490,12 +498,17 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
           return mapped;
         });
       } else {
-        const pt = toChartPoint(clientX, clientY, true);
+        const pt = toChartPoint(clientX, clientY, true, usePreciseForDrag);
         if (!pt) return;
         const dt = pt.timeSec - drag.startPoint.timeSec;
         const dp = pt.price - drag.startPoint.price;
         nextPoints = drag.origDrawing.points.map((p) => ({
-          timeSec: drag.origDrawing.tool === 'hline' ? p.timeSec : Math.round(p.timeSec + dt),
+          timeSec:
+            drag.origDrawing.tool === 'hline'
+              ? p.timeSec
+              : drag.origDrawing.tool === 'vline'
+                ? pt.timeSec
+                : Math.round(p.timeSec + dt),
           price: drag.origDrawing.tool === 'vline' ? p.price : p.price + dp,
         }));
       }
@@ -574,7 +587,8 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
     e.preventDefault();
     e.stopPropagation();
     refreshSvgRect();
-    const pt = toChartPoint(e.clientX, e.clientY);
+    const usePreciseForTool = !CANDLE_SNAP_TOOLS.has(activeTool);
+    const pt = toChartPoint(e.clientX, e.clientY, false, usePreciseForTool);
     if (!pt) return;
 
     const toolType = activeTool as DrawingToolType;
@@ -673,7 +687,7 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
       return;
     }
     if (draftPoints.length === 0) return;
-    const pt = toChartPoint(clientX, clientY, true);
+    const pt = toChartPoint(clientX, clientY, true, !CANDLE_SNAP_TOOLS.has(activeTool));
     if (pt) setHoverPoint(pt);
   };
 
@@ -730,7 +744,7 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
       );
       pressDraftStartPxRef.current = null;
       if (dist >= 14) {
-        const endPt = toChartPoint(e.clientX, e.clientY, true);
+        const endPt = toChartPoint(e.clientX, e.clientY, true, !CANDLE_SNAP_TOOLS.has(activeTool));
         if (endPt) {
           const toolType = activeTool as DrawingToolType;
           if (toolType === 'longPosition' || toolType === 'shortPosition') {

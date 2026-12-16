@@ -1,5 +1,5 @@
-const CACHE_NAME = 'insiderview-web-shell-v51';
-const ASSET_CACHE_NAME = 'insiderview-web-assets-v51';
+const CACHE_NAME = 'insiderview-web-shell-v52';
+const ASSET_CACHE_NAME = 'insiderview-web-assets-v52';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

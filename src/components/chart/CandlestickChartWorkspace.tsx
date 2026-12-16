@@ -3916,7 +3916,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           return { timeSec: orig.timeSec, price: orig.price + dp };
         }
         if (targetDrawing.tool === 'vline') {
-          return { timeSec: orig.timeSec + dt, price: orig.price };
+          return { timeSec: hit.pt.timeSec, price: orig.price };
         }
         return { timeSec: orig.timeSec + dt, price: orig.price + dp };
       });

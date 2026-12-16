@@ -3405,14 +3405,16 @@ export class CandlestickChartController {
           lastIdx > 0 ? Math.max(fallbackStepSec, (lastSec - firstSec) / lastIdx) : fallbackStepSec;
         let realTimeSec: number;
         if (logical <= 0) {
-          realTimeSec = firstSec + logical * avgBrickSec;
+          const offset = preciseTime ? logical : Math.round(logical);
+          realTimeSec = firstSec + offset * avgBrickSec;
         } else if (logical >= lastIdx) {
           const latestSourceSec =
             this.validCandles.length > 0
               ? this.validCandles[this.validCandles.length - 1].openTimeMs / 1000
               : lastSec;
           const anchorSec = Math.max(lastSec, latestSourceSec);
-          realTimeSec = anchorSec + (logical - lastIdx) * avgBrickSec;
+          const offset = preciseTime ? logical - lastIdx : Math.round(logical - lastIdx);
+          realTimeSec = anchorSec + offset * avgBrickSec;
         } else if (preciseTime) {
           const leftIdx = Math.floor(logical);
           const rightIdx = Math.min(lastIdx, leftIdx + 1);
@@ -3474,14 +3476,14 @@ export class CandlestickChartController {
         if (logical <= 0) {
           estimatedSec = addTimeframeBarOffsetSec(
             this.renderedTimeSecs[0],
-            logical,
+            Math.round(logical),
             this.getActiveTimeframe(),
             this.inferFallbackStepSec(),
           );
         } else if (logical >= lastIdx) {
           estimatedSec = addTimeframeBarOffsetSec(
             this.renderedTimeSecs[lastIdx],
-            logical - lastIdx,
+            Math.round(logical - lastIdx),
             this.getActiveTimeframe(),
             this.inferFallbackStepSec(),
           );
