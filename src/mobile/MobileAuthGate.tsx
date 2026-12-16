@@ -13,7 +13,7 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { sharedCloudSyncClient } from '../services/cloudSyncClient';
+import { DEFAULT_CLOUD_SYNC_URL, sharedCloudSyncClient } from '../services/cloudSyncClient';
 import { APP_VERSION } from '../utils/appVersion';
 import { runMobileGoogleOAuthFlow } from './mobileNativeBridge';
 
@@ -879,17 +879,44 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
         <div
           style={{
             display: 'flex',
+            flexDirection: 'column',
             alignItems: 'center',
-            justifyContent: 'center',
             gap: 6,
-            paddingTop: 6,
+            paddingTop: 8,
             borderTop: '1px solid #1E293B',
             fontSize: 11,
             color: '#64748B',
+            textAlign: 'center',
           }}
         >
-          <ShieldCheck size={13} color="#10B981" />
-          <span>Cloudflare Edge Sync · Desktop &amp; Mobile Unified</span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <ShieldCheck size={13} color="#10B981" />
+            <span>Cloudflare Edge Sync · Desktop &amp; Mobile Unified</span>
+          </div>
+          <div style={{ fontSize: 10, color: '#64748B', lineHeight: 1.4 }}>
+            Simulated Paper Trading for analysis only · Not SEBI investment advice.
+          </div>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 12, fontSize: 10.5 }}>
+            <a
+              href={`${DEFAULT_CLOUD_SYNC_URL.replace(/\/+$/, '')}/privacy`}
+              target="_blank"
+              rel="noreferrer"
+              data-testid="mobile-auth-privacy-link"
+              style={{ color: '#60A5FA', textDecoration: 'none', fontWeight: 600 }}
+            >
+              Privacy Policy
+            </a>
+            <span>·</span>
+            <a
+              href={`${DEFAULT_CLOUD_SYNC_URL.replace(/\/+$/, '')}/terms`}
+              target="_blank"
+              rel="noreferrer"
+              data-testid="mobile-auth-terms-link"
+              style={{ color: '#60A5FA', textDecoration: 'none', fontWeight: 600 }}
+            >
+              Terms &amp; Disclaimer
+            </a>
+          </div>
         </div>
       </div>
 

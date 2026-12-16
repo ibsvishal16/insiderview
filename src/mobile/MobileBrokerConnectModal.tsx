@@ -1,0 +1,477 @@
+import React, { memo, useEffect, useState } from 'react';
+import { CheckCircle2, ExternalLink, KeyRound, Link2, ShieldCheck, Star, Trash2, X } from 'lucide-react';
+import {
+  INDIAN_BROKERS_LIST,
+  connectUserBrokerAccount,
+  disconnectUserBrokerAccount,
+  requestBrokerDirectLoginUrl,
+  setPrimaryBrokerAccount,
+  type IndianBrokerId,
+  type IndianBrokerMeta,
+  type UserBrokerConnectionItem,
+} from '../services/userBrokerClient';
+import { openNativeExternalBrowser, triggerMobileHaptic } from './mobileNativeBridge';
+import type { MobilePalette } from './MobileScreens';
+
+export const MobileBrokerConnectModal: React.FC<{
+  open: boolean;
+  brokerId: IndianBrokerId | null;
+  palette: MobilePalette;
+  workerUrl: string;
+  authToken: string | null;
+  connection: UserBrokerConnectionItem | null;
+  hapticsEnabled?: boolean;
+  onUpdated: (connections: UserBrokerConnectionItem[]) => void;
+  onClose: () => void;
+}> = memo(({
+  open,
+  brokerId,
+  palette: P,
+  workerUrl,
+  authToken,
+  connection,
+  hapticsEnabled = true,
+  onUpdated,
+  onClose,
+}) => {
+  const broker: IndianBrokerMeta | null = brokerId
+    ? INDIAN_BROKERS_LIST.find((b) => b.id === brokerId) ?? null
+    : null;
+
+  const [connectMode, setConnectMode] = useState<'oauth' | 'manual'>('oauth');
+  const [fields, setFields] = useState<Record<string, string>>({});
+  const [authCodeOrUrl, setAuthCodeOrUrl] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!open || !broker) return;
+    setConnectMode(broker.supportsCodeExchange || broker.id === 'samco' ? 'oauth' : 'manual');
+    setFields({});
+    setAuthCodeOrUrl('');
+    setFeedback(null);
+  }, [open, broker]);
+
+  if (!open || !broker) return null;
+
+  const setFieldVal = (key: string, val: string) => {
+    setFields((prev) => ({ ...prev, [key]: val }));
+  };
+
+  const handleDirectBrokerLogin = async () => {
+    if (!authToken) {
+      setFeedback({ ok: false, text: 'Sign in to Cloud Sync first to connect your broker.' });
+      return;
+    }
+    triggerMobileHaptic('light', hapticsEnabled);
+    setBusy(true);
+    setFeedback(null);
+    const res = await requestBrokerDirectLoginUrl(workerUrl, authToken, {
+      brokerId: broker.id,
+      apiKey: fields.apiKey || fields.appKey,
+      appId: fields.appId,
+    });
+    setBusy(false);
+    if (!res.ok || !res.loginUrl) {
+      setFeedback({ ok: false, text: res.error || `Unable to open ${broker.name} login.` });
+      return;
+    }
+    await openNativeExternalBrowser(res.loginUrl);
+    setFeedback({
+      ok: true,
+      text: res.requiresAppKey
+        ? `Opened ${broker.name} Developer Portal. Copy your API Key / Token and paste below.`
+        : `Opened ${broker.name} official login. After approval, paste the redirected URL or code below.`,
+    });
+  };
+
+  const handleSubmitConnect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authToken) {
+      setFeedback({ ok: false, text: 'Sign in first to save encrypted broker credentials.' });
+      return;
+    }
+    triggerMobileHaptic('light', hapticsEnabled);
+    setBusy(true);
+    setFeedback(null);
+    const res = await connectUserBrokerAccount(workerUrl, authToken, {
+      brokerId: broker.id,
+      mode: connectMode,
+      authCodeOrUrl: authCodeOrUrl.trim() || undefined,
+      credentials: fields,
+    });
+    setBusy(false);
+    if (res.ok) {
+      triggerMobileHaptic('success', hapticsEnabled);
+      setFeedback({ ok: true, text: res.message || `${broker.name} connected!` });
+      if (res.connections) onUpdated(res.connections);
+    } else {
+      setFeedback({ ok: false, text: res.error || `Could not connect ${broker.name}.` });
+    }
+  };
+
+  const handleSetPrimary = async () => {
+    if (!authToken) return;
+    setBusy(true);
+    const res = await setPrimaryBrokerAccount(workerUrl, authToken, broker.id);
+    setBusy(false);
+    if (res.ok && res.connections) {
+      triggerMobileHaptic('success', hapticsEnabled);
+      onUpdated(res.connections);
+      setFeedback({ ok: true, text: `${broker.name} set as your primary Indian data broker.` });
+    } else {
+      setFeedback({ ok: false, text: res.error || 'Could not update primary broker.' });
+    }
+  };
+
+  const handleDisconnect = async () => {
+    if (!authToken) return;
+    setBusy(true);
+    const res = await disconnectUserBrokerAccount(workerUrl, authToken, broker.id);
+    setBusy(false);
+    if (res.ok && res.connections) {
+      triggerMobileHaptic('medium', hapticsEnabled);
+      onUpdated(res.connections);
+      setFeedback({ ok: true, text: `${broker.name} disconnected & credentials permanently erased.` });
+    } else {
+      setFeedback({ ok: false, text: res.error || 'Unable to disconnect broker.' });
+    }
+  };
+
+  return (
+    <div
+      data-testid="mobile-broker-connect-modal"
+      onClick={onClose}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 95,
+        backgroundColor: 'rgba(2, 6, 15, 0.72)',
+        display: 'flex',
+        alignItems: 'flex-end',
+        justifyContent: 'center',
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          width: '100%',
+          maxWidth: 480,
+          maxHeight: '88dvh',
+          overflowY: 'auto',
+          backgroundColor: P.surface,
+          borderTop: `1px solid ${P.borderStrong}`,
+          borderRadius: '16px 16px 0 0',
+          padding: '14px 14px calc(18px + env(safe-area-inset-bottom, 0px))',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+          boxShadow: '0 -14px 40px rgba(0,0,0,0.55)',
+        }}
+      >
+        {/* Header */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span
+              style={{
+                width: 30,
+                height: 30,
+                borderRadius: 9,
+                backgroundColor: `${broker.accentColor}22`,
+                border: `1px solid ${broker.accentColor}66`,
+                color: broker.accentColor,
+                display: 'grid',
+                placeItems: 'center',
+                fontSize: 12,
+                fontWeight: 900,
+              }}
+            >
+              {broker.shortName.slice(0, 2).toUpperCase()}
+            </span>
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 800, color: P.textStrong }}>
+                Connect {broker.name}
+              </div>
+              <div style={{ fontSize: 10.5, color: P.muted }}>
+                {broker.apiLabel} · Direct Personal Account Access
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="mobile-broker-modal-close"
+            aria-label="Close Broker Connect"
+            onClick={onClose}
+            style={{
+              width: 28,
+              height: 28,
+              borderRadius: 8,
+              border: `1px solid ${P.border}`,
+              backgroundColor: P.inputBg,
+              color: P.muted,
+              display: 'grid',
+              placeItems: 'center',
+              cursor: 'pointer',
+            }}
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        {/* Connected Status Banner */}
+        {connection?.connected && (
+          <div
+            data-testid="mobile-broker-connected-banner"
+            style={{
+              padding: '8px 10px',
+              borderRadius: 9,
+              backgroundColor: 'rgba(16,185,129,0.12)',
+              border: '1px solid rgba(16,185,129,0.38)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, fontWeight: 700, color: P.green }}>
+              <CheckCircle2 size={14} />
+              <span>
+                Connected ({connection.clientLabel || broker.shortName})
+                {connection.isPrimary ? ' · Primary' : ''}
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 5 }}>
+              {!connection.isPrimary && (
+                <button
+                  type="button"
+                  data-testid="mobile-broker-set-primary-btn"
+                  disabled={busy}
+                  onClick={() => void handleSetPrimary()}
+                  style={{
+                    padding: '4px 7px',
+                    borderRadius: 6,
+                    border: `1px solid ${P.accent}`,
+                    backgroundColor: P.accentSoft,
+                    color: P.accentText,
+                    fontSize: 10,
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 3,
+                  }}
+                >
+                  <Star size={10} /> Primary
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="mobile-broker-disconnect-btn"
+                disabled={busy}
+                onClick={() => void handleDisconnect()}
+                style={{
+                  padding: '4px 7px',
+                  borderRadius: 6,
+                  border: '1px solid rgba(239,68,68,0.45)',
+                  backgroundColor: 'rgba(239,68,68,0.14)',
+                  color: P.red,
+                  fontSize: 10,
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 3,
+                }}
+              >
+                <Trash2 size={10} /> Unlink
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Mode Tabs: Direct Broker Login vs Manual Token/API Connect */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+          <button
+            type="button"
+            data-testid="mobile-broker-mode-oauth"
+            onClick={() => setConnectMode('oauth')}
+            style={{
+              padding: '7px 8px',
+              borderRadius: 8,
+              border: `1px solid ${connectMode === 'oauth' ? broker.accentColor : P.border}`,
+              backgroundColor: connectMode === 'oauth' ? `${broker.accentColor}22` : P.inputBg,
+              color: connectMode === 'oauth' ? P.textStrong : P.muted,
+              fontSize: 11.5,
+              fontWeight: 800,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 5,
+            }}
+          >
+            <Link2 size={13} /> Direct Login
+          </button>
+          <button
+            type="button"
+            data-testid="mobile-broker-mode-manual"
+            onClick={() => setConnectMode('manual')}
+            style={{
+              padding: '7px 8px',
+              borderRadius: 8,
+              border: `1px solid ${connectMode === 'manual' ? broker.accentColor : P.border}`,
+              backgroundColor: connectMode === 'manual' ? `${broker.accentColor}22` : P.inputBg,
+              color: connectMode === 'manual' ? P.textStrong : P.muted,
+              fontSize: 11.5,
+              fontWeight: 800,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 5,
+            }}
+          >
+            <KeyRound size={13} /> Manual Token
+          </button>
+        </div>
+
+        <div style={{ fontSize: 11, color: P.muted, lineHeight: 1.45 }}>
+          {broker.oauthHint}
+        </div>
+
+        {/* Official Broker Portal / Direct Login Launcher */}
+        <button
+          type="button"
+          data-testid="mobile-broker-open-login-btn"
+          disabled={busy}
+          onClick={() => void handleDirectBrokerLogin()}
+          style={{
+            width: '100%',
+            padding: '9px 12px',
+            borderRadius: 9,
+            border: `1px solid ${broker.accentColor}`,
+            backgroundColor: `${broker.accentColor}1E`,
+            color: P.textStrong,
+            fontSize: 12,
+            fontWeight: 800,
+            cursor: 'pointer',
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+          }}
+        >
+          <ExternalLink size={13} color={broker.accentColor} />
+          <span>{broker.directLoginButtonLabel}</span>
+        </button>
+
+        {/* Credential Inputs Form */}
+        <form onSubmit={(e) => void handleSubmitConnect(e)} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {broker.fields.map((f) => {
+            if (connectMode === 'oauth' && broker.supportsCodeExchange && f.key === 'accessToken') {
+              return null;
+            }
+            if (connectMode === 'manual' && broker.id === 'samco' && (f.key === 'password' || f.key === 'yob')) {
+              return null;
+            }
+            return (
+              <div key={f.key} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                <label style={{ fontSize: 10.5, fontWeight: 700, color: P.muted }}>{f.label}</label>
+                <input
+                  type={f.secret ? 'password' : 'text'}
+                  data-testid={`mobile-broker-field-${f.key}`}
+                  value={fields[f.key] || ''}
+                  onChange={(e) => setFieldVal(f.key, e.target.value)}
+                  placeholder={f.placeholder}
+                  autoComplete="off"
+                  style={{
+                    width: '100%',
+                    boxSizing: 'border-box',
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    border: `1px solid ${P.borderStrong}`,
+                    backgroundColor: P.inputBg,
+                    color: P.textStrong,
+                    fontSize: 12,
+                    outline: 'none',
+                  }}
+                />
+              </div>
+            );
+          })}
+
+          {connectMode === 'oauth' && broker.supportsCodeExchange && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <label style={{ fontSize: 10.5, fontWeight: 700, color: P.muted }}>
+                Paste Redirect URL or Authorization Code
+              </label>
+              <input
+                type="text"
+                data-testid="mobile-broker-oauth-code-input"
+                value={authCodeOrUrl}
+                onChange={(e) => setAuthCodeOrUrl(e.target.value)}
+                placeholder="Paste full callback URL or auth_code / request_token"
+                autoComplete="off"
+                style={{
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  border: `1px solid ${P.borderStrong}`,
+                  backgroundColor: P.inputBg,
+                  color: P.textStrong,
+                  fontSize: 12,
+                  outline: 'none',
+                }}
+              />
+            </div>
+          )}
+
+          {feedback && (
+            <div
+              data-testid="mobile-broker-feedback"
+              style={{
+                padding: '7px 9px',
+                borderRadius: 8,
+                fontSize: 11,
+                fontWeight: 700,
+                backgroundColor: feedback.ok ? 'rgba(16,185,129,0.14)' : 'rgba(239,68,68,0.14)',
+                border: `1px solid ${feedback.ok ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)'}`,
+                color: feedback.ok ? P.green : P.red,
+              }}
+            >
+              {feedback.text}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            data-testid="mobile-broker-submit-btn"
+            disabled={busy}
+            style={{
+              width: '100%',
+              padding: '10px 14px',
+              borderRadius: 9,
+              border: 'none',
+              backgroundColor: broker.accentColor,
+              color: '#FFFFFF',
+              fontSize: 12.5,
+              fontWeight: 900,
+              cursor: busy ? 'wait' : 'pointer',
+              opacity: busy ? 0.7 : 1,
+            }}
+          >
+            {busy ? `Connecting ${broker.shortName}...` : `Verify & Connect ${broker.name}`}
+          </button>
+        </form>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10, color: P.muted, paddingTop: 2 }}>
+          <ShieldCheck size={12} color={P.green} style={{ flexShrink: 0 }} />
+          <span>Encrypted with per-user AES-256-GCM. Your broker session is isolated strictly to your account.</span>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+MobileBrokerConnectModal.displayName = 'MobileBrokerConnectModal';

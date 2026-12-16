@@ -7,18 +7,23 @@ import {
   ChevronDown,
   ChevronUp,
   Cloud,
+  ExternalLink,
+  FileText,
   Flame,
   KeyRound,
+  Link2,
   LogOut,
   Moon,
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Sparkles,
   Star,
   Sun,
+  Trash2,
   TrendingDown,
   TrendingUp,
   Vibrate,
@@ -62,6 +67,15 @@ import {
   type CloudPushStatusResult,
   type MobileTelemetrySnapshot,
 } from './mobileTelemetry';
+import {
+  INDIAN_BROKERS_LIST,
+  deleteCloudUserAccount,
+  fetchUserBrokerConnections,
+  getLegalUrls,
+  type IndianBrokerId,
+  type UserBrokerConnectionItem,
+} from '../services/userBrokerClient';
+import { MobileBrokerConnectModal } from './MobileBrokerConnectModal';
 
 export type MobilePrimaryTab = 'watchlist' | 'chart' | 'options' | 'scanner' | 'trade' | 'menu';
 export type MobileThemeMode = 'dark' | 'light' | 'midnight';
@@ -1304,7 +1318,7 @@ export const MobileTradeAlertsScreen: React.FC<{
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 17, fontWeight: 800, color: P.textStrong }}>Paper Trade &amp; Alerts</div>
               <div style={{ fontSize: 11, color: P.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                NSE · Exness · CoinDCX · Binance · Auto-Routed
+                Simulated Paper Only · NSE · Exness · CoinDCX · Binance
               </div>
             </div>
           </div>
@@ -2013,6 +2027,7 @@ export const MobileMenuScreen: React.FC<{
   alertsCount: number;
   favoritesCount: number;
   onSignOut: () => void;
+  onAccountDeleted?: () => void;
   onManualRetrySync?: () => void;
 }> = memo(({
   palette: P,
@@ -2034,6 +2049,7 @@ export const MobileMenuScreen: React.FC<{
   alertsCount,
   favoritesCount,
   onSignOut,
+  onAccountDeleted,
   onManualRetrySync,
 }) => {
   const runtimeLabel = getMobileRuntimeLabel();
@@ -2056,10 +2072,18 @@ export const MobileMenuScreen: React.FC<{
   const [pushStatus, setPushStatus] = useState<CloudPushStatusResult | null>(null);
   const [pushTestBusy, setPushTestBusy] = useState(false);
   const [pushTestFeedback, setPushTestFeedback] = useState<string | null>(null);
+  const [brokerConnections, setBrokerConnections] = useState<UserBrokerConnectionItem[]>([]);
+  const [selectedBrokerId, setSelectedBrokerId] = useState<IndianBrokerId | null>(null);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const legalUrls = useMemo(() => getLegalUrls(workerUrl), [workerUrl]);
 
   useEffect(() => {
     if (!cloudState.token) {
       setPushStatus(null);
+      setBrokerConnections([]);
       return;
     }
     let active = true;
@@ -2069,10 +2093,36 @@ export const MobileMenuScreen: React.FC<{
     }).then((res) => {
       if (active && res) setPushStatus(res);
     });
+    void fetchUserBrokerConnections(workerUrl, cloudState.token).then((list) => {
+      if (active) setBrokerConnections(list);
+    });
     return () => {
       active = false;
     };
   }, [workerUrl, cloudState.token]);
+
+  const handleConfirmDeleteAccount = async () => {
+    if (!cloudState.token || deleteBusy) return;
+    if (deleteConfirmInput.trim().toUpperCase() !== 'DELETE') {
+      setDeleteError('Type DELETE in capital letters to confirm.');
+      return;
+    }
+    setDeleteBusy(true);
+    setDeleteError(null);
+    const res = await deleteCloudUserAccount(workerUrl, cloudState.token, 'DELETE');
+    setDeleteBusy(false);
+    if (!res.ok) {
+      setDeleteError(res.error || 'Could not delete account. Please try again.');
+      return;
+    }
+    setDeleteModalOpen(false);
+    setDeleteConfirmInput('');
+    if (onAccountDeleted) {
+      onAccountDeleted();
+    } else {
+      onSignOut();
+    }
+  };
 
   const handleSendCloudPushTest = async () => {
     if (!cloudState.token || pushTestBusy) return;
@@ -2768,6 +2818,129 @@ export const MobileMenuScreen: React.FC<{
         )}
       </div>
 
+      {/* Public Multi-Broker Direct Connect Hub (8 Indian Brokers: Dhan, Upstox, FYERS, Zerodha, Groww, Samco, 5paisa, Sahi) */}
+      <div
+        data-testid="mobile-menu-indian-brokers"
+        style={{
+          padding: 12,
+          borderRadius: 12,
+          backgroundColor: P.surface,
+          border: `1px solid ${P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 9,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+            <Link2 size={15} color={P.accentText} style={{ flexShrink: 0 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong }}>
+                Connect Your Indian Broker
+              </div>
+              <div style={{ fontSize: 10, color: P.muted }}>
+                Direct login or manual API token · Personal encrypted vault
+              </div>
+            </div>
+          </div>
+          <span
+            style={{
+              fontSize: 9.5,
+              fontWeight: 800,
+              padding: '2px 7px',
+              borderRadius: 999,
+              backgroundColor: brokerConnections.some((b) => b.connected) ? 'rgba(16,185,129,0.16)' : P.accentSoft,
+              color: brokerConnections.some((b) => b.connected) ? P.green : P.accentText,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {brokerConnections.filter((b) => b.connected).length} / {INDIAN_BROKERS_LIST.length} Linked
+          </span>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 7 }}>
+          {INDIAN_BROKERS_LIST.map((broker) => {
+            const conn = brokerConnections.find((c) => c.brokerId === broker.id);
+            const isLinked = Boolean(conn?.connected);
+            return (
+              <button
+                key={broker.id}
+                type="button"
+                data-testid={`mobile-broker-card-${broker.id}`}
+                onClick={() => setSelectedBrokerId(broker.id)}
+                style={{
+                  padding: '8px 9px',
+                  borderRadius: 9,
+                  border: `1px solid ${isLinked ? broker.accentColor : P.borderStrong}`,
+                  backgroundColor: isLinked ? `${broker.accentColor}16` : P.inputBg,
+                  color: P.textStrong,
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <span
+                      style={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: 99,
+                        backgroundColor: broker.accentColor,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 800,
+                        color: P.textStrong,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {broker.shortName}
+                    </span>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 9.5,
+                      color: isLinked ? P.green : P.muted,
+                      fontWeight: isLinked ? 700 : 500,
+                      marginTop: 2,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {isLinked
+                      ? conn?.isPrimary
+                        ? `Primary · ${conn.clientLabel || 'Live'}`
+                        : `Linked · ${conn?.clientLabel || 'Live'}`
+                      : broker.apiLabel}
+                  </div>
+                </div>
+                <span
+                  style={{
+                    fontSize: 9.5,
+                    fontWeight: 800,
+                    color: isLinked ? P.green : P.accentText,
+                    flexShrink: 0,
+                  }}
+                >
+                  {isLinked ? 'Manage' : 'Login →'}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Appearance Theme Switcher */}
       <div
         style={{
@@ -3199,6 +3372,104 @@ export const MobileMenuScreen: React.FC<{
             </button>
           )
         )}
+        {/* Legal, Financial Disclaimer & Permanent Account Deletion (Google Play Compliant) */}
+        <div
+          data-testid="mobile-menu-legal-card"
+          style={{
+            padding: 10,
+            borderRadius: 10,
+            backgroundColor: P.inputBg,
+            border: `1px solid ${P.border}`,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 10, color: P.muted, lineHeight: 1.45 }}>
+            <ShieldAlert size={13} color={sem.warningText} style={{ flexShrink: 0, marginTop: 1 }} />
+            <span>
+              <strong style={{ color: P.textStrong }}>Disclaimer:</strong> Paper trading is 100% simulated for educational &amp; analytical use only. Insiderview is not a SEBI-registered investment advisor or broker.
+            </span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+            <button
+              type="button"
+              data-testid="mobile-menu-privacy-btn"
+              onClick={() => void openNativeExternalBrowser(legalUrls.privacyUrl)}
+              style={{
+                padding: '7px 8px',
+                borderRadius: 8,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surface,
+                color: P.text,
+                fontSize: 11,
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 5,
+                cursor: 'pointer',
+              }}
+            >
+              <FileText size={12} color={P.accentText} />
+              Privacy Policy
+              <ExternalLink size={10} color={P.muted} />
+            </button>
+            <button
+              type="button"
+              data-testid="mobile-menu-terms-btn"
+              onClick={() => void openNativeExternalBrowser(legalUrls.termsUrl)}
+              style={{
+                padding: '7px 8px',
+                borderRadius: 8,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surface,
+                color: P.text,
+                fontSize: 11,
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 5,
+                cursor: 'pointer',
+              }}
+            >
+              <FileText size={12} color={P.accentText} />
+              Terms &amp; Rules
+              <ExternalLink size={10} color={P.muted} />
+            </button>
+          </div>
+          {cloudState.token && (
+            <button
+              type="button"
+              data-testid="mobile-delete-account-open-btn"
+              onClick={() => {
+                setDeleteConfirmInput('');
+                setDeleteError(null);
+                setDeleteModalOpen(true);
+              }}
+              style={{
+                width: '100%',
+                padding: '7px 10px',
+                borderRadius: 8,
+                border: '1px solid rgba(239, 68, 68, 0.35)',
+                backgroundColor: 'rgba(239, 68, 68, 0.08)',
+                color: sem.dangerText,
+                fontSize: 11,
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 5,
+                cursor: 'pointer',
+              }}
+            >
+              <Trash2 size={12} />
+              Delete Account &amp; Cloud Data
+            </button>
+          )}
+        </div>
+
         <button
           type="button"
           data-testid="mobile-menu-logout-btn"
@@ -3223,6 +3494,134 @@ export const MobileMenuScreen: React.FC<{
           Sign Out of Account
         </button>
       </div>
+
+      {/* 8-Broker Direct Connect Bottom Sheet */}
+      <MobileBrokerConnectModal
+        open={selectedBrokerId !== null}
+        brokerId={selectedBrokerId}
+        palette={P}
+        workerUrl={workerUrl}
+        authToken={cloudState.token}
+        connection={brokerConnections.find((b) => b.brokerId === selectedBrokerId) ?? null}
+        hapticsEnabled={hapticsEnabled}
+        onUpdated={(next) => setBrokerConnections(next)}
+        onClose={() => setSelectedBrokerId(null)}
+      />
+
+      {/* Permanent Account & Cloud Data Deletion Confirmation Modal */}
+      {deleteModalOpen && (
+        <div
+          data-testid="mobile-delete-account-modal"
+          onClick={() => !deleteBusy && setDeleteModalOpen(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 96,
+            backgroundColor: 'rgba(2, 6, 15, 0.78)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: 380,
+              borderRadius: 14,
+              backgroundColor: P.surface,
+              border: '1px solid rgba(239, 68, 68, 0.45)',
+              padding: 16,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+              boxShadow: '0 20px 50px rgba(0,0,0,0.65)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <strong style={{ fontSize: 14, color: sem.dangerText }}>Delete Account Permanently</strong>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => !deleteBusy && setDeleteModalOpen(false)}
+                style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer' }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <p style={{ margin: 0, fontSize: 11.5, color: P.muted, lineHeight: 1.45 }}>
+              This permanently erases your Insiderview account, synced drawings, indicators, alerts, paper-trading records, push tokens, and encrypted broker connections. This action cannot be undone.
+            </p>
+            <label style={{ fontSize: 11, fontWeight: 700, color: P.textStrong }}>
+              Type <code>DELETE</code> to confirm:
+            </label>
+            <input
+              type="text"
+              data-testid="mobile-delete-account-confirm-input"
+              value={deleteConfirmInput}
+              onChange={(e) => setDeleteConfirmInput(e.target.value)}
+              placeholder="DELETE"
+              autoComplete="off"
+              style={{
+                width: '100%',
+                boxSizing: 'border-box',
+                padding: '9px 10px',
+                borderRadius: 8,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.inputBg,
+                color: P.textStrong,
+                fontSize: 13,
+                fontWeight: 800,
+                outline: 'none',
+              }}
+            />
+            {deleteError && (
+              <div style={{ fontSize: 11, fontWeight: 700, color: sem.dangerText }}>{deleteError}</div>
+            )}
+            <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
+              <button
+                type="button"
+                disabled={deleteBusy}
+                onClick={() => setDeleteModalOpen(false)}
+                style={{
+                  flex: 1,
+                  padding: '9px 10px',
+                  borderRadius: 8,
+                  border: `1px solid ${P.borderStrong}`,
+                  backgroundColor: P.inputBg,
+                  color: P.text,
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="mobile-delete-account-confirm-btn"
+                disabled={deleteBusy || deleteConfirmInput.trim().toUpperCase() !== 'DELETE'}
+                onClick={() => void handleConfirmDeleteAccount()}
+                style={{
+                  flex: 1,
+                  padding: '9px 10px',
+                  borderRadius: 8,
+                  border: 'none',
+                  backgroundColor: '#DC2626',
+                  color: '#FFFFFF',
+                  fontSize: 12,
+                  fontWeight: 800,
+                  cursor: deleteBusy ? 'wait' : 'pointer',
+                  opacity: deleteBusy || deleteConfirmInput.trim().toUpperCase() !== 'DELETE' ? 0.5 : 1,
+                }}
+              >
+                {deleteBusy ? 'Deleting...' : 'Delete Forever'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 });

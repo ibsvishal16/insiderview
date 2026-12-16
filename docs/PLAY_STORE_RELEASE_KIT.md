@@ -112,4 +112,4 @@ Before promoting Closed Testing -> Production on a personal Play Console account
 - [ ] **Edge-to-Edge Notch & Landscape Fullscreen:** Rotate to fullscreen chart -> top-right Exit/Timeframe controls clear punch-hole camera cutout cleanly.
 - [ ] **Hardware Back Button:** Dismisses MT5 draft lines -> sheets/modals -> fullscreen -> non-chart tab -> minimizes cleanly.
 - [ ] **Killed-App FCM Push Test:** Force-stop app, tap *Test Push* or wait for alert crossing -> Android tray notification arrives on `insiderview_price_alerts` channel -> tapping notification opens the exact chart symbol.
-- [ ] **Policy Final Check (Before Play Production Submit):** Add In-App Delete Account flow + public Privacy Policy / Terms URLs + verify Play `.aab` merged manifest contains **zero** `REQUEST_INSTALL_PACKAGES`!
+- [x] **Policy Final Check (Implemented in `v0.2.0-beta.29`):** In-App 2-step `DELETE` Account flow + hosted `/privacy`, `/terms`, `/account-delete` URLs + Play `.aab` merged manifest verified to contain **zero** `REQUEST_INSTALL_PACKAGES` + BYO 8 Indian Brokers direct connect!

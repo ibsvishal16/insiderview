@@ -84,6 +84,23 @@ import {
   sendPushToUserDevices,
   sendTestPushToUser,
 } from './pushNotifications';
+import {
+  deleteAccountByEmailAndPassword,
+  permanentlyDeleteUserAccount,
+  renderPrivacyPolicyHtml,
+  renderTermsAndDisclaimerHtml,
+  renderWebAccountDeletionHtml,
+} from './accountCompliance';
+import {
+  INDIAN_BROKER_CATALOG,
+  buildBrokerDirectLoginUrl,
+  connectUserBroker,
+  disconnectUserBroker,
+  isValidIndianBrokerId,
+  listUserBrokerConnections,
+  renderBrokerOAuthCallbackHtml,
+  setPrimaryUserBroker,
+} from './userBrokers';
 import type {
   SyncEntityRecord,
   SyncEntityType,
@@ -1135,6 +1152,146 @@ export async function handleWorkerRequest(
         cors,
       );
     }
+  }
+
+  // 9b. Google Play Compliance: Public Legal Pages & Permanent Account Deletion
+  if (pathname === '/privacy' && request.method === 'GET') {
+    return new Response(renderPrivacyPolicyHtml(url.origin), {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=3600' },
+    });
+  }
+  if (pathname === '/terms' && request.method === 'GET') {
+    return new Response(renderTermsAndDisclaimerHtml(), {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=3600' },
+    });
+  }
+  if (pathname === '/account-delete' && request.method === 'GET') {
+    return new Response(renderWebAccountDeletionHtml(url.origin), {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+    });
+  }
+  if (pathname === '/api/auth/account' && request.method === 'DELETE') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{ confirmText?: string }>(request);
+    if (String(body?.confirmText || '').trim().toUpperCase() !== 'DELETE') {
+      return jsonResponse(
+        { ok: false, error: 'Please pass confirmText: "DELETE" to permanently erase your account.' },
+        400,
+        cors,
+      );
+    }
+    const res = await permanentlyDeleteUserAccount(env, session.sub, session.email);
+    return jsonResponse(res, res.ok ? 200 : 500, cors);
+  }
+  if (pathname === '/api/auth/account/delete-by-credentials' && request.method === 'POST') {
+    const body = await readJsonBody<{ email?: string; password?: string; confirmText?: string }>(request);
+    if (String(body?.confirmText || '').trim().toUpperCase() !== 'DELETE') {
+      return jsonResponse({ ok: false, error: 'Type DELETE to confirm permanent account deletion.' }, 400, cors);
+    }
+    const res = await deleteAccountByEmailAndPassword(
+      env,
+      String(body?.email || ''),
+      String(body?.password || ''),
+    );
+    return jsonResponse(res.body, res.status, cors);
+  }
+
+  // 9c. Public Multi-Broker BYO Direct Connect Vault (Dhan, Upstox, FYERS, Zerodha, Groww, Samco, 5paisa, Sahi)
+  if (pathname === '/api/brokers/catalog' && request.method === 'GET') {
+    return jsonResponse(
+      { ok: true, brokers: INDIAN_BROKER_CATALOG },
+      200,
+      cors,
+      { 'Cache-Control': 'public, max-age=3600' },
+    );
+  }
+  if (pathname === '/api/brokers/oauth-callback' && request.method === 'GET') {
+    const brokerParam = url.searchParams.get('broker') || '';
+    return new Response(renderBrokerOAuthCallbackHtml(brokerParam, url.searchParams), {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+    });
+  }
+  if (pathname === '/api/brokers/connections' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const connections = await listUserBrokerConnections(env, session.sub);
+    return jsonResponse({ ok: true, connections }, 200, cors);
+  }
+  if (pathname === '/api/brokers/oauth-url' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{
+      brokerId?: string;
+      apiKey?: string;
+      appId?: string;
+      redirectUri?: string;
+    }>(request);
+    const brokerId = String(body?.brokerId || '').trim().toLowerCase();
+    if (!isValidIndianBrokerId(brokerId)) {
+      return jsonResponse({ ok: false, error: 'Unsupported Indian broker.' }, 400, cors);
+    }
+    const built = buildBrokerDirectLoginUrl(
+      brokerId,
+      { apiKey: body?.apiKey, appId: body?.appId, redirectUri: body?.redirectUri },
+      url.origin,
+    );
+    return jsonResponse(built, built.ok ? 200 : 400, cors);
+  }
+  if (pathname === '/api/brokers/connect' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{
+      brokerId?: string;
+      mode?: 'oauth' | 'manual';
+      authCodeOrUrl?: string;
+      redirectUri?: string;
+      credentials?: Record<string, string | undefined>;
+    }>(request);
+    const res = await connectUserBroker(
+      env,
+      session.sub,
+      {
+        brokerId: String(body?.brokerId || ''),
+        mode: body?.mode,
+        authCodeOrUrl: body?.authCodeOrUrl,
+        redirectUri: body?.redirectUri,
+        credentials: body?.credentials,
+      },
+      url.origin,
+      fetchFn,
+    );
+    return jsonResponse(res.body, res.status, cors);
+  }
+  if (pathname === '/api/brokers/set-primary' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{ brokerId?: string }>(request);
+    const res = await setPrimaryUserBroker(env, session.sub, String(body?.brokerId || ''));
+    return jsonResponse(res.body, res.status, cors);
+  }
+  if (pathname === '/api/brokers/disconnect' && request.method === 'DELETE') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const brokerId = url.searchParams.get('brokerId') || '';
+    const res = await disconnectUserBroker(env, session.sub, brokerId);
+    return jsonResponse(res.body, res.status, cors);
   }
 
   // 10. Unified Multi-Platform Latest Release Metadata (Web + Windows Desktop + Android APK, 0 D1 reads)

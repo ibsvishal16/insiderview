@@ -6529,6 +6529,15 @@ export const MobileApp: React.FC = () => {
             alertsCount={alerts.length}
             favoritesCount={favorites.length}
             onSignOut={handleSignOut}
+            onAccountDeleted={() => {
+              try {
+                localStorage.removeItem(LOCAL_MOBILE_STATE_KEY);
+              } catch {
+                // Non-fatal
+              }
+              handleSignOut();
+              showToast('Your account and all cloud data have been permanently deleted.', 4_500);
+            }}
             onManualRetrySync={() => {
               void runCloudSync();
             }}
