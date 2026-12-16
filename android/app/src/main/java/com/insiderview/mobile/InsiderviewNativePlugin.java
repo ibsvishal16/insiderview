@@ -78,11 +78,18 @@ public class InsiderviewNativePlugin extends Plugin {
         try {
             Context ctx = getContext();
             if (ctx == null) return;
+            PackageManager pm = ctx.getPackageManager();
             String installedVersion = "";
+            long installedVersionCode = 0L;
             try {
-                PackageInfo pkg = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
-                if (pkg != null && pkg.versionName != null) {
-                    installedVersion = pkg.versionName.replaceAll("[^A-Za-z0-9._-]", "_");
+                PackageInfo pkg = pm.getPackageInfo(ctx.getPackageName(), 0);
+                if (pkg != null) {
+                    if (pkg.versionName != null) {
+                        installedVersion = pkg.versionName.replaceAll("[^A-Za-z0-9._-]", "_");
+                    }
+                    installedVersionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                        ? pkg.getLongVersionCode()
+                        : pkg.versionCode;
                 }
             } catch (Exception ignored) {
                 // ignore
@@ -98,8 +105,26 @@ public class InsiderviewNativePlugin extends Plugin {
                 boolean isAlreadyInstalled =
                     !installedVersion.isEmpty() &&
                     name.equals("insiderview-update-" + installedVersion + ".apk");
+                boolean isOlderOrCorruptApk = false;
+                if (name.endsWith(".apk") && installedVersionCode > 0L) {
+                    try {
+                        PackageInfo archiveInfo = pm.getPackageArchiveInfo(f.getAbsolutePath(), 0);
+                        if (archiveInfo == null) {
+                            isOlderOrCorruptApk = true;
+                        } else {
+                            long archiveCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                                ? archiveInfo.getLongVersionCode()
+                                : archiveInfo.versionCode;
+                            if (archiveCode <= installedVersionCode) {
+                                isOlderOrCorruptApk = true;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        isOlderOrCorruptApk = true;
+                    }
+                }
                 boolean isStale = name.endsWith(".part") || (now - f.lastModified() > 60L * 60L * 1000L);
-                if (isAlreadyInstalled || isStale) {
+                if (isAlreadyInstalled || isOlderOrCorruptApk || isStale) {
                     //noinspection ResultOfMethodCallIgnored
                     f.delete();
                 }

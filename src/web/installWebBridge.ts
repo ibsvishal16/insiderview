@@ -2371,8 +2371,9 @@ export function createWebBridge(): InsiderviewBridge {
             await Promise.all(regs.map((r) => r.update().catch(() => undefined)));
           }
           const cloudBase = sharedCloudSyncClient.getState().serverUrl.replace(/\/+$/, '');
-          const res = await fetch(`${cloudBase}/api/app/latest-release`, {
+          const res = await fetch(`${cloudBase}/api/app/latest-release?platform=web&refresh=true`, {
             headers: { Accept: 'application/json' },
+            cache: 'no-store',
           });
           if (res.ok) {
             const json = (await res.json()) as {

@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { handleWorkerRequest } from '../../cloudflare/worker/src/index';
 import { fetchEdgeFiiDii } from '../../cloudflare/worker/src/optionsScannerProxy';
 import type { WorkerEnv } from '../../cloudflare/worker/src/types';
-import { checkForMobileAppUpdate } from '../mobile/mobileAppUpdater';
+import { checkForMobileAppUpdate, shouldReplaceDiscoveredUpdate, type MobileUpdateCheckResult } from '../mobile/mobileAppUpdater';
+import { OfflineUpdaterService } from '../../electron/updater';
 import { compareAppSemver } from '../utils/appVersion';
 // @ts-expect-error ESM release helper script
 import { computeNextVersion, readCurrentVersions, syncAllPlatformVersions } from '../../scripts/release-all.mjs';
@@ -115,7 +116,7 @@ describe('Unified 3-Platform Release & Auto-Update System (Web + Desktop + Andro
       mockFetch,
     );
     expect(res.status).toBe(200);
-    expect(res.headers.get('Cache-Control')).toContain('max-age=300');
+    expect(res.headers.get('Cache-Control')).toContain('max-age=30');
     const json = (await res.json()) as {
       ok: boolean;
       version: string;
@@ -302,5 +303,292 @@ describe('Unified 3-Platform Release & Auto-Update System (Web + Desktop + Andro
     expect(r20.history.length).toBe(20);
     expect(r30.days).toBe(30);
     expect(r30.history.length).toBe(30);
+  });
+
+  it('skips all intermediate versions (beta.28 -> beta.34 in one jump) and ignores half-built tags without APK', async () => {
+    const mockReleases = [
+      {
+        tag_name: 'v0.2.0-beta.35',
+        draft: false,
+        prerelease: true,
+        assets: [], // CI still building — no APK or EXE yet!
+      },
+      {
+        tag_name: 'v0.2.0-beta.30',
+        draft: false,
+        prerelease: true,
+        assets: [
+          { name: 'Insiderview-Mobile-0.2.0-beta.30.apk', size: 1_500_000, browser_download_url: 'https://example.com/beta30.apk' },
+          { name: 'Insiderview.Desktop.Setup.0.2.0-beta.30.exe', size: 108_000_000, browser_download_url: 'https://example.com/beta30.exe' },
+        ],
+      },
+      {
+        tag_name: 'v0.2.0-beta.34',
+        draft: false,
+        prerelease: true,
+        assets: [
+          { name: 'Insiderview-Mobile-0.2.0-beta.34.apk', size: 1_620_000, browser_download_url: 'https://example.com/beta34.apk' },
+          { name: 'Insiderview.Desktop.Setup.0.2.0-beta.34.exe', size: 109_000_000, browser_download_url: 'https://example.com/beta34.exe' },
+        ],
+      },
+      {
+        tag_name: 'v0.2.0-beta.29',
+        draft: false,
+        prerelease: true,
+        assets: [
+          { name: 'Insiderview-Mobile-0.2.0-beta.29.apk', size: 1_480_000, browser_download_url: 'https://example.com/beta29.apk' },
+        ],
+      },
+    ];
+
+    const env = {
+      DB: {} as WorkerEnv['DB'],
+      JWT_SECRET: 'unit-test-secret',
+      ALLOWED_ORIGINS: '*',
+      WEB_APP_ORIGIN: 'https://insiderview-web.pages.dev',
+    } as WorkerEnv;
+
+    // Worker default & android queries MUST jump straight to beta.34 (skipping beta.29..33 & unready beta.35)
+    const workerRes = await handleWorkerRequest(
+      new Request('https://sync.test/api/app/latest-release?platform=android'),
+      env,
+      async () => new Response(JSON.stringify(mockReleases), { status: 200 }),
+    );
+    expect(workerRes.status).toBe(200);
+    const workerJson = (await workerRes.json()) as { version: string; android: { downloadUrl: string } | null };
+    expect(workerJson.version).toBe('0.2.0-beta.34');
+    expect(workerJson.android?.downloadUrl).toBe('https://example.com/beta34.apk');
+
+    // Mobile client on beta.28 with Edge down MUST jump straight to beta.34 (NOT beta.29 or unready beta.35)
+    const mobileRes = await checkForMobileAppUpdate({
+      currentVersion: '0.2.0-beta.28',
+      serverUrl: 'https://edge.test',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('edge.test')) return new Response('502', { status: 502 });
+        return new Response(JSON.stringify(mockReleases), { status: 200 });
+      },
+    });
+    expect(mobileRes.status).toBe('update-available');
+    expect(mobileRes.latestVersion).toBe('0.2.0-beta.34');
+    expect(mobileRes.apkDownloadUrl).toBe('https://example.com/beta34.apk');
+  });
+
+  it('recovers seamlessly from GitHub API HTTP 403 rate-limit via zero-limit releases.atom + HEAD probes', async () => {
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/123/v0.2.0-beta.34</id>
+    <updated>2026-12-16T12:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/ibsvishal16/insiderview/releases/tag/v0.2.0-beta.34"/>
+    <title>Insiderview v0.2.0-beta.34 (Web + Desktop + Android)</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/123/v0.2.0-beta.29</id>
+    <updated>2026-12-16T09:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/ibsvishal16/insiderview/releases/tag/v0.2.0-beta.29"/>
+    <title>Insiderview v0.2.0-beta.29</title>
+  </entry>
+</feed>`;
+
+    const env = {
+      DB: {} as WorkerEnv['DB'],
+      JWT_SECRET: 'unit-test-secret',
+      ALLOWED_ORIGINS: '*',
+      WEB_APP_ORIGIN: 'https://insiderview-web.pages.dev',
+    } as WorkerEnv;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('api.github.com')) {
+        return new Response('{"message":"API rate limit exceeded"}', { status: 403 });
+      }
+      if (url.endsWith('/releases.atom')) {
+        return new Response(atomXml, { status: 200, headers: { 'Content-Type': 'application/atom+xml' } });
+      }
+      if ((init?.method || 'GET').toUpperCase() === 'HEAD' && url.includes('v0.2.0-beta.34')) {
+        if (url.endsWith('.apk')) {
+          return new Response(null, { status: 200, headers: { 'content-length': '1640000' } });
+        }
+        if (url.endsWith('.exe')) {
+          return new Response(null, { status: 200, headers: { 'content-length': '109000000' } });
+        }
+        return new Response(null, { status: 200, headers: { 'content-length': '400' } });
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    const res = await handleWorkerRequest(
+      new Request('https://sync.test/api/app/latest-release?refresh=true'),
+      env,
+      mockFetch,
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      ok: boolean;
+      version: string;
+      source: string;
+      android: { fileName: string; sizeBytes: number; downloadUrl: string } | null;
+      windows: { fileName: string; sizeBytes: number; downloadUrl: string; latestYmlUrl: string | null } | null;
+    };
+    expect(json.ok).toBe(true);
+    expect(json.version).toBe('0.2.0-beta.34');
+    expect(json.source).toBe('github-atom');
+    expect(json.android?.fileName).toBe('Insiderview-Mobile-0.2.0-beta.34.apk');
+    expect(json.android?.sizeBytes).toBe(1_640_000);
+    expect(json.windows?.fileName).toBe('Insiderview.Desktop.Setup.0.2.0-beta.34.exe');
+    expect(json.windows?.sizeBytes).toBe(109_000_000);
+    expect(json.windows?.latestYmlUrl).toContain('latest.yml');
+  });
+
+  it('enforces monotonic non-regression in both Worker D1 snapshot and client updater state', async () => {
+    const kv = new Map<string, string>();
+    const mockDb = {
+      prepare(sql: string) {
+        let bound: unknown[] = [];
+        const stmt = {
+          bind(...vals: unknown[]) {
+            bound = vals;
+            return stmt;
+          },
+          async first<T>() {
+            if (sql.includes('SELECT value_json')) {
+              const val = kv.get(String(bound[0]));
+              return (val ? { value_json: val } : null) as T | null;
+            }
+            return null;
+          },
+          async all<T>() {
+            return { results: [] as T[], success: true };
+          },
+          async run() {
+            if (sql.includes('INSERT INTO system_kv_cache')) {
+              kv.set(String(bound[0]), String(bound[1]));
+            }
+            return { success: true };
+          },
+        };
+        return stmt;
+      },
+      async batch() {
+        return [];
+      },
+    } as unknown as WorkerEnv['DB'];
+
+    const env = {
+      DB: mockDb,
+      JWT_SECRET: 'unit-test-secret',
+      ALLOWED_ORIGINS: '*',
+      WEB_APP_ORIGIN: 'https://insiderview-web.pages.dev',
+    } as WorkerEnv;
+
+    // First call resolves v0.2.0-beta.34 and snapshots it to D1
+    const first = await handleWorkerRequest(
+      new Request('https://sync.test/api/app/latest-release'),
+      env,
+      async () =>
+        new Response(
+          JSON.stringify([
+            {
+              tag_name: 'v0.2.0-beta.34',
+              draft: false,
+              assets: [
+                { name: 'Insiderview-Mobile-0.2.0-beta.34.apk', size: 1_600_000, browser_download_url: 'https://example.com/b34.apk' },
+                { name: 'Insiderview.Desktop.Setup.0.2.0-beta.34.exe', size: 109_000_000, browser_download_url: 'https://example.com/b34.exe' },
+              ],
+            },
+          ]),
+          { status: 200 },
+        ),
+    );
+    expect(first.status).toBe(200);
+    expect(((await first.json()) as { version: string }).version).toBe('0.2.0-beta.34');
+
+    // Second call simulates stale GitHub mirror returning older v0.2.0-beta.29 -> MUST NOT regress!
+    const second = await handleWorkerRequest(
+      new Request('https://sync.test/api/app/latest-release'),
+      env,
+      async () =>
+        new Response(
+          JSON.stringify([
+            {
+              tag_name: 'v0.2.0-beta.29',
+              draft: false,
+              assets: [
+                { name: 'Insiderview-Mobile-0.2.0-beta.29.apk', size: 1_500_000, browser_download_url: 'https://example.com/b29.apk' },
+              ],
+            },
+          ]),
+          { status: 200 },
+        ),
+    );
+    expect(second.status).toBe(200);
+    const secondJson = (await second.json()) as { version: string; source: string };
+    expect(secondJson.version).toBe('0.2.0-beta.34');
+    expect(secondJson.source).toBe('d1-snapshot');
+
+    // Client monotonic guard: once beta.34 is discovered, stale beta.29 MUST be ignored, beta.35 accepted
+    const base: MobileUpdateCheckResult = {
+      status: 'update-available',
+      currentVersion: '0.2.0-beta.28',
+      latestVersion: '0.2.0-beta.34',
+      tagName: 'v0.2.0-beta.34',
+      apkDownloadUrl: 'https://example.com/b34.apk',
+      apkFileName: 'Insiderview-Mobile-0.2.0-beta.34.apk',
+      apkSizeBytes: 1_600_000,
+      releaseUrl: 'https://github.com/ibsvishal16/insiderview/releases/tag/v0.2.0-beta.34',
+      releaseNotes: null,
+      publishedAt: null,
+      checkedAtIso: new Date().toISOString(),
+      error: null,
+    };
+    expect(
+      shouldReplaceDiscoveredUpdate(base, { ...base, latestVersion: '0.2.0-beta.29', tagName: 'v0.2.0-beta.29' }),
+    ).toBe(false);
+    expect(
+      shouldReplaceDiscoveredUpdate(base, { ...base, latestVersion: '0.2.0-beta.35', tagName: 'v0.2.0-beta.35' }),
+    ).toBe(true);
+  });
+
+  it('Desktop OfflineUpdaterService queries Edge first for unified repo and jumps directly from beta.28 to beta.34', async () => {
+    const userData = path.join(tempDir, 'desktop-direct-jump');
+    fs.mkdirSync(userData, { recursive: true });
+    const updater = new OfflineUpdaterService({
+      userDataPath: userData,
+      currentVersion: '0.2.0-beta.28',
+      appName: 'Insiderview Desktop',
+      isPackaged: true,
+    });
+
+    const seenUrls: string[] = [];
+    const snap = await updater.checkGithubUpdates({
+      fetchImpl: async (input) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.includes('/api/app/latest-release')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              tagName: 'v0.2.0-beta.34',
+              version: '0.2.0-beta.34',
+              prerelease: true,
+              windows: {
+                fileName: 'Insiderview.Desktop.Setup.0.2.0-beta.34.exe',
+                downloadUrl: 'https://example.com/Insiderview.Desktop.Setup.0.2.0-beta.34.exe',
+                sizeBytes: 109_000_000,
+                latestYmlUrl: 'https://example.com/latest.yml',
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('Should not hit GitHub API when Edge succeeded', { status: 500 });
+      },
+    });
+
+    expect(seenUrls[0]).toContain('/api/app/latest-release?platform=windows&refresh=true');
+    expect(snap.status).toBe('update-available');
+    expect(snap.candidate?.version).toBe('0.2.0-beta.34');
+    expect(snap.candidate?.fileName).toBe('Insiderview.Desktop.Setup.0.2.0-beta.34.exe');
   });
 });

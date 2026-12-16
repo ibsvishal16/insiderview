@@ -708,6 +708,68 @@ export class OfflineUpdaterService {
     return headers;
   }
 
+  private hasWindowsExeAsset(rel: GithubReleasePayload): boolean {
+    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    return assets.some(
+      (a) =>
+        typeof a.name === 'string' &&
+        a.name.toLowerCase().endsWith('.exe') &&
+        !a.name.toLowerCase().includes('blockmap') &&
+        Boolean(a.browser_download_url),
+    );
+  }
+
+  private async fetchReleaseFromEdge(fetchFn: typeof fetch): Promise<GithubReleasePayload | null> {
+    try {
+      const edgeRes = await fetchFn(`${EDGE_LATEST_RELEASE_URL}?platform=windows&refresh=true`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!edgeRes.ok) return null;
+      const edgeJson = (await edgeRes.json()) as {
+        ok?: boolean;
+        tagName?: string;
+        version?: string;
+        releaseNotes?: string | null;
+        publishedAt?: string | null;
+        releaseUrl?: string | null;
+        prerelease?: boolean;
+        windows?: {
+          fileName?: string;
+          downloadUrl?: string;
+          sizeBytes?: number;
+          latestYmlUrl?: string | null;
+        } | null;
+      };
+      if (!edgeJson?.ok || !(edgeJson.tagName || edgeJson.version)) return null;
+      const assets: GithubReleaseAssetPayload[] = [];
+      if (edgeJson.windows?.fileName && edgeJson.windows?.downloadUrl) {
+        assets.push({
+          name: edgeJson.windows.fileName,
+          size: Number(edgeJson.windows.sizeBytes) || 0,
+          browser_download_url: edgeJson.windows.downloadUrl,
+        });
+      }
+      if (edgeJson.windows?.latestYmlUrl) {
+        assets.push({
+          name: 'latest.yml',
+          size: 0,
+          browser_download_url: edgeJson.windows.latestYmlUrl,
+        });
+      }
+      return {
+        tag_name: edgeJson.tagName || `v${edgeJson.version}`,
+        name: edgeJson.tagName || `v${edgeJson.version}`,
+        body: edgeJson.releaseNotes ?? null,
+        published_at: edgeJson.publishedAt ?? null,
+        html_url: edgeJson.releaseUrl ?? null,
+        prerelease: Boolean(edgeJson.prerelease),
+        assets,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   public async checkGithubUpdates(opts?: {
     fetchImpl?: typeof fetch;
   }): Promise<UpdaterStateSnapshot> {
@@ -723,95 +785,79 @@ export class OfflineUpdaterService {
 
     const owner = encodeURIComponent(this.githubOwner);
     const repo = encodeURIComponent(this.githubRepo);
-    const latestUrl = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
+    const isDefaultUnifiedRepo =
+      this.githubOwner === DEFAULT_GITHUB_OWNER &&
+      this.githubRepo === DEFAULT_GITHUB_REPO &&
+      !this.githubToken;
 
     try {
-      let res = await fetchFn(latestUrl, {
-        headers: this.buildGithubHeaders(),
-      });
-
       let release: GithubReleasePayload | null = null;
-      if (res.status === 404) {
-        // Fallback to /releases list sorted by true numeric semver (so beta.11 beats beta.9)
-        const listUrl = `https://api.github.com/repos/${owner}/${repo}/releases?per_page=25`;
-        res = await fetchFn(listUrl, {
-          headers: this.buildGithubHeaders(),
-        });
-        if (res.ok) {
-          const list = (await res.json()) as GithubReleasePayload[];
-          const published = Array.isArray(list)
-            ? list
-                .filter((r) => r && !r.draft && typeof r.tag_name === 'string')
-                .sort((a, b) => compareSemver(b.tag_name || '', a.tag_name || ''))
-            : [];
-          release = published[0] || null;
-        }
-      } else if (res.ok) {
-        release = (await res.json()) as GithubReleasePayload;
-      } else if (
-        (res.status === 403 || res.status === 429) &&
-        this.githubOwner === DEFAULT_GITHUB_OWNER &&
-        this.githubRepo === DEFAULT_GITHUB_REPO
-      ) {
-        // Rate-limit-proof fallback via Cloudflare Edge cached release metadata
-        const edgeRes = await fetchFn(EDGE_LATEST_RELEASE_URL, {
-          headers: { Accept: 'application/json' },
-        });
-        if (edgeRes.ok) {
-          const edgeJson = (await edgeRes.json()) as {
-            ok?: boolean;
-            tagName?: string;
-            version?: string;
-            releaseNotes?: string | null;
-            publishedAt?: string | null;
-            releaseUrl?: string | null;
-            prerelease?: boolean;
-            windows?: {
-              fileName?: string;
-              downloadUrl?: string;
-              sizeBytes?: number;
-              latestYmlUrl?: string | null;
-            } | null;
-          };
-          if (edgeJson?.ok && (edgeJson.tagName || edgeJson.version)) {
-            const assets: GithubReleaseAssetPayload[] = [];
-            if (edgeJson.windows?.fileName && edgeJson.windows?.downloadUrl) {
-              assets.push({
-                name: edgeJson.windows.fileName,
-                size: Number(edgeJson.windows.sizeBytes) || 0,
-                browser_download_url: edgeJson.windows.downloadUrl,
-              });
+
+      // 1. For official unified repo, query rate-limit-proof Cloudflare Edge first
+      // so Windows Desktop ALWAYS jumps straight to the single highest ready .exe release.
+      if (isDefaultUnifiedRepo) {
+        release = await this.fetchReleaseFromEdge(fetchFn);
+      }
+
+      // 2. GitHub Releases API (direct for custom repos, fallback for official repo)
+      if (!release) {
+        if (isDefaultUnifiedRepo) {
+          const listUrl = `https://api.github.com/repos/${owner}/${repo}/releases?per_page=50`;
+          const res = await fetchFn(listUrl, {
+            headers: this.buildGithubHeaders(),
+          });
+          if (res.ok) {
+            const list = (await res.json()) as GithubReleasePayload[];
+            const published = Array.isArray(list)
+              ? list
+                  .filter((r) => r && !r.draft && typeof r.tag_name === 'string')
+                  .sort((a, b) => compareSemver(b.tag_name || '', a.tag_name || ''))
+              : [];
+            release = published.find((r) => this.hasWindowsExeAsset(r)) || published[0] || null;
+          } else {
+            let msg = `GitHub API returned HTTP ${res.status}`;
+            try {
+              const errJson = (await res.json()) as { message?: string };
+              if (errJson?.message) msg = errJson.message;
+            } catch {
+              // Ignore non-JSON error body
             }
-            if (edgeJson.windows?.latestYmlUrl) {
-              assets.push({
-                name: 'latest.yml',
-                size: 0,
-                browser_download_url: edgeJson.windows.latestYmlUrl,
-              });
+            throw new Error(msg);
+          }
+        } else {
+          const latestUrl = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
+          let res = await fetchFn(latestUrl, {
+            headers: this.buildGithubHeaders(),
+          });
+
+          if (res.status === 404) {
+            // Fallback to /releases list sorted by true numeric semver (so beta.31 beats beta.9)
+            const listUrl = `https://api.github.com/repos/${owner}/${repo}/releases?per_page=50`;
+            res = await fetchFn(listUrl, {
+              headers: this.buildGithubHeaders(),
+            });
+            if (res.ok) {
+              const list = (await res.json()) as GithubReleasePayload[];
+              const published = Array.isArray(list)
+                ? list
+                    .filter((r) => r && !r.draft && typeof r.tag_name === 'string')
+                    .sort((a, b) => compareSemver(b.tag_name || '', a.tag_name || ''))
+                : [];
+              release = published.find((r) => this.hasWindowsExeAsset(r)) || published[0] || null;
             }
-            release = {
-              tag_name: edgeJson.tagName || `v${edgeJson.version}`,
-              name: edgeJson.tagName || `v${edgeJson.version}`,
-              body: edgeJson.releaseNotes ?? null,
-              published_at: edgeJson.publishedAt ?? null,
-              html_url: edgeJson.releaseUrl ?? null,
-              prerelease: Boolean(edgeJson.prerelease),
-              assets,
-            };
+          } else if (res.ok) {
+            release = (await res.json()) as GithubReleasePayload;
+          } else {
+            let msg = `GitHub API returned HTTP ${res.status}`;
+            try {
+              const errJson = (await res.json()) as { message?: string };
+              if (errJson?.message) msg = errJson.message;
+            } catch {
+              // Ignore non-JSON error body
+            }
+            throw new Error(msg);
           }
         }
-        if (!release) {
-          throw new Error(`GitHub API returned HTTP ${res.status}`);
-        }
-      } else {
-        let msg = `GitHub API returned HTTP ${res.status}`;
-        try {
-          const errJson = (await res.json()) as { message?: string };
-          if (errJson?.message) msg = errJson.message;
-        } catch {
-          // Ignore non-JSON error body
-        }
-        throw new Error(msg);
       }
 
       this.lastCheckedAt = new Date().toISOString();
@@ -881,7 +927,20 @@ export class OfflineUpdaterService {
       throw new Error('GitHub release asset must be a Windows .exe installer.');
     }
 
-    const targetDir = path.join(this.userDataPath, 'github-updates', versionFolder);
+    const updatesRoot = path.join(this.userDataPath, 'github-updates');
+    const targetDir = path.join(updatesRoot, versionFolder);
+    // Clean older intermediate downloaded installers so disk stays clean
+    try {
+      if (fs.existsSync(updatesRoot)) {
+        for (const entry of fs.readdirSync(updatesRoot, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name !== versionFolder) {
+            fs.rmSync(path.join(updatesRoot, entry.name), { recursive: true, force: true });
+          }
+        }
+      }
+    } catch {
+      // Best-effort cleanup
+    }
     fs.mkdirSync(targetDir, { recursive: true });
     const destPath = path.join(targetDir, safeExeName);
     const tmpPath = `${destPath}.part`;

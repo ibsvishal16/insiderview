@@ -22,6 +22,7 @@ import {
   verifyJwt,
   verifyPassword,
 } from './auth';
+import { resolveLatestReleasePayload } from './latestRelease';
 import {
   getAuthProvidersInfo,
   handleEmailOtpRequest,
@@ -1294,163 +1295,24 @@ export async function handleWorkerRequest(
     return jsonResponse(res.body, res.status, cors);
   }
 
-  // 10. Unified Multi-Platform Latest Release Metadata (Web + Windows Desktop + Android APK, 0 D1 reads)
+  // 10. Unified Multi-Platform Latest Release Metadata (Web + Windows Desktop + Android APK)
+  // Rate-limit-proof (GitHub API -> zero-limit releases.atom + HEAD probe -> D1 monotonic snapshot)
   if (pathname === '/api/app/latest-release' && request.method === 'GET') {
-    const owner = 'ibsvishal16';
-    const repo = 'insiderview';
-    try {
-      const ghHeaders = {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'Insiderview-Cloud-Worker/1.0',
-        'X-GitHub-Api-Version': '2022-11-28',
-      };
-      let ghRes = await fetchFn(
-        `https://api.github.com/repos/${owner}/${repo}/releases?per_page=25`,
-        { headers: ghHeaders },
-      );
-      if (!ghRes.ok) {
-        ghRes = await fetchFn(
-          `https://api.github.com/repos/${owner}/${repo}/releases/latest`,
-          { headers: ghHeaders },
-        );
-      }
-      if (!ghRes.ok) {
-        return jsonResponse(
-          { ok: false, error: `GitHub Releases API returned HTTP ${ghRes.status}` },
-          502,
-          cors,
-          { 'Cache-Control': 'public, max-age=30' },
-        );
-      }
-      const raw = (await ghRes.json()) as
-        | Array<{
-            tag_name?: string;
-            name?: string | null;
-            body?: string | null;
-            published_at?: string | null;
-            html_url?: string | null;
-            draft?: boolean;
-            prerelease?: boolean;
-            assets?: Array<{ name?: string; size?: number; browser_download_url?: string }>;
-          }>
-        | {
-            tag_name?: string;
-            name?: string | null;
-            body?: string | null;
-            published_at?: string | null;
-            html_url?: string | null;
-            draft?: boolean;
-            prerelease?: boolean;
-            assets?: Array<{ name?: string; size?: number; browser_download_url?: string }>;
-          };
-
-      const parseSemverParts = (rawTag: string) => {
-        const clean = rawTag.replace(/^v/i, '').trim();
-        const [core, pre = ''] = clean.split('-', 2);
-        const [maj = 0, min = 0, pat = 0] = core.split('.').map((n) => Number.parseInt(n, 10) || 0);
-        const preParts = pre ? pre.split('.').map((s) => (/^\d+$/.test(s) ? Number.parseInt(s, 10) : s.toLowerCase())) : [];
-        return { maj, min, pat, preParts };
-      };
-      const compareTagsDesc = (aTag: string, bTag: string): number => {
-        const a = parseSemverParts(aTag);
-        const b = parseSemverParts(bTag);
-        if (b.maj !== a.maj) return b.maj - a.maj;
-        if (b.min !== a.min) return b.min - a.min;
-        if (b.pat !== a.pat) return b.pat - a.pat;
-        if (a.preParts.length === 0 && b.preParts.length > 0) return -1;
-        if (a.preParts.length > 0 && b.preParts.length === 0) return 1;
-        const len = Math.max(a.preParts.length, b.preParts.length);
-        for (let i = 0; i < len; i += 1) {
-          const av = a.preParts[i];
-          const bv = b.preParts[i];
-          if (av === undefined) return 1;
-          if (bv === undefined) return -1;
-          if (typeof av === 'number' && typeof bv === 'number') {
-            if (bv !== av) return bv - av;
-          } else {
-            const cmp = String(bv).localeCompare(String(av));
-            if (cmp !== 0) return cmp;
-          }
-        }
-        return 0;
-      };
-
-      const list = (Array.isArray(raw) ? raw : [raw])
-        .filter((r) => r && !r.draft && typeof r.tag_name === 'string')
-        .sort((a, b) => compareTagsDesc(a.tag_name || '', b.tag_name || ''));
-      const rel = list[0] ?? null;
-      if (!rel || !rel.tag_name) {
-        return jsonResponse(
-          { ok: false, error: 'No published release found' },
-          404,
-          cors,
-          { 'Cache-Control': 'public, max-age=60' },
-        );
-      }
-
-      const assets = Array.isArray(rel.assets) ? rel.assets : [];
-      const winExe = assets.find(
-        (a) =>
-          typeof a.name === 'string' &&
-          a.name.toLowerCase().endsWith('.exe') &&
-          !a.name.toLowerCase().includes('blockmap'),
-      );
-      const winLatestYml = assets.find(
-        (a) => typeof a.name === 'string' && a.name.toLowerCase() === 'latest.yml',
-      );
-      const androidApk = assets.find(
-        (a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk'),
-      );
-      const sha256Asset = assets.find(
-        (a) => typeof a.name === 'string' && a.name.toLowerCase().includes('sha256'),
-      );
-
-      const version = rel.tag_name.replace(/^v/i, '').trim();
-      const webOrigin = (env.WEB_APP_ORIGIN || 'https://insiderview-web.pages.dev').trim();
-
-      return jsonResponse(
-        {
-          ok: true,
-          repo: `${owner}/${repo}`,
-          tagName: rel.tag_name,
-          version,
-          prerelease: Boolean(rel.prerelease),
-          publishedAt: rel.published_at ?? null,
-          releaseUrl: rel.html_url ?? `https://github.com/${owner}/${repo}/releases/tag/${rel.tag_name}`,
-          releaseNotes: (rel.body || rel.name || '').trim() || null,
-          web: {
-            url: webOrigin,
-            version,
-          },
-          windows: winExe?.browser_download_url
-            ? {
-                fileName: winExe.name || `Insiderview-Desktop-${version}.exe`,
-                downloadUrl: winExe.browser_download_url,
-                sizeBytes: Number(winExe.size) || 0,
-                latestYmlUrl: winLatestYml?.browser_download_url ?? null,
-              }
-            : null,
-          android: androidApk?.browser_download_url
-            ? {
-                fileName: androidApk.name || `Insiderview-Mobile-${version}.apk`,
-                downloadUrl: androidApk.browser_download_url,
-                sizeBytes: Number(androidApk.size) || 0,
-                sha256Url: sha256Asset?.browser_download_url ?? null,
-              }
-            : null,
-        },
-        200,
-        cors,
-        { 'Cache-Control': 'public, max-age=300' },
-      );
-    } catch (err) {
-      return jsonResponse(
-        { ok: false, error: err instanceof Error ? err.message : 'Release metadata unavailable' },
-        502,
-        cors,
-        { 'Cache-Control': 'public, max-age=30' },
-      );
-    }
+    const platform = url.searchParams.get('platform');
+    const resolved = await resolveLatestReleasePayload(env, fetchFn, {
+      owner: 'ibsvishal16',
+      repo: 'insiderview',
+      platform,
+    });
+    return jsonResponse(
+      resolved.payload,
+      resolved.status,
+      cors,
+      {
+        'Cache-Control':
+          resolved.status === 200 ? 'public, max-age=30, s-maxage=30' : 'no-store',
+      },
+    );
   }
 
   return jsonResponse({ ok: false, error: `Route not found: ${pathname}` }, 404, cors);

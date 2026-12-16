@@ -38,6 +38,8 @@ export interface WorkerEnv {
   FYERS_REFRESH_TOKEN?: string;
   /** Optional Cloudflare secret_text: Firebase Service Account JSON for FCM HTTP v1 background push alerts */
   FCM_SERVICE_ACCOUNT_JSON?: string;
+  /** Optional GitHub PAT for higher GitHub Releases API quota (Worker also falls back to zero-rate-limit releases.atom) */
+  GITHUB_TOKEN?: string;
 }
 
 export type SyncEntityType = 'drawing' | 'indicator' | 'alert' | 'watchlist' | 'preference';

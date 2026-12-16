@@ -225,6 +225,7 @@ import {
 } from './mobileNativeBridge';
 import {
   checkForMobileAppUpdate,
+  shouldReplaceDiscoveredUpdate,
   triggerWebAppReloadForUpdate,
   type MobileUpdateCheckResult,
 } from './mobileAppUpdater';
@@ -1081,7 +1082,15 @@ export const MobileApp: React.FC = () => {
 
     const handleDiscoveredUpdate = (res: MobileUpdateCheckResult) => {
       if (!active) return;
-      setMobileAppUpdate(res);
+      let accepted = true;
+      setMobileAppUpdate((prev) => {
+        if (!shouldReplaceDiscoveredUpdate(prev, res)) {
+          accepted = false;
+          return prev;
+        }
+        return res;
+      });
+      if (!accepted) return;
       // On native Android, only trigger automatic update popups/notifications once the APK binary is actually attached
       const canAutoPrompt = !isNativeCapacitorApp() || Boolean(res.apkDownloadUrl);
       if (res.status === 'update-available' && res.latestVersion && canAutoPrompt) {
@@ -1158,7 +1167,7 @@ export const MobileApp: React.FC = () => {
         return;
       }
       if (isNativeCapacitorApp()) {
-        runBackgroundUpdateCheck(nativeVersionRef.current, false);
+        runBackgroundUpdateCheck(nativeVersionRef.current, true);
       }
     });
 
@@ -1535,37 +1544,69 @@ export const MobileApp: React.FC = () => {
       void triggerWebAppReloadForUpdate();
       return;
     }
-    const targetUrl = mobileAppUpdate?.apkDownloadUrl;
-    const targetVer = mobileAppUpdate?.latestVersion || undefined;
-    if (!targetUrl) {
-      const fallbackUrl = mobileAppUpdate?.releaseUrl;
-      if (fallbackUrl) {
-        void openNativeExternalBrowser(fallbackUrl);
+
+    const startNativeDownload = async () => {
+      // Always verify we have the single absolute latest release right before downloading
+      // so a popup that sat open across multiple releases jumps straight to the newest APK.
+      let activeUpdate = mobileAppUpdate;
+      const checkedAgeMs = activeUpdate?.checkedAtIso
+        ? Date.now() - Date.parse(activeUpdate.checkedAtIso)
+        : Number.POSITIVE_INFINITY;
+      if (!activeUpdate?.apkDownloadUrl || !Number.isFinite(checkedAgeMs) || checkedAgeMs > 30_000) {
+        try {
+          const fresh = await checkForMobileAppUpdate({
+            currentVersion: nativeVersionRef.current,
+            serverUrl: cloudState.serverUrl,
+            forceRefresh: true,
+          });
+          if (fresh.status === 'up-to-date') {
+            setMobileAppUpdate(fresh);
+            setUpdateModalOpen(false);
+            showToast(`You are already on the latest version (v${fresh.currentVersion}).`, 3_000);
+            return;
+          }
+          if (fresh.status === 'update-available' && fresh.apkDownloadUrl) {
+            if (shouldReplaceDiscoveredUpdate(activeUpdate, fresh)) {
+              activeUpdate = fresh;
+              setMobileAppUpdate(fresh);
+            }
+          }
+        } catch {
+          // Proceed with the currently discovered update metadata if refresh fails offline
+        }
       }
-      return;
-    }
-    setUpdateModalOpen(true);
-    if (supportsNativeInAppApkUpdate()) {
-      setUpdateDownloadState({
-        stage: 'downloading',
-        progress: 1,
-        downloadedBytes: 0,
-        totalBytes: mobileAppUpdate?.apkSizeBytes || 0,
-      });
-      void downloadAndInstallNativeApk(targetUrl, targetVer).then((res) => {
+
+      const targetUrl = activeUpdate?.apkDownloadUrl;
+      const targetVer = activeUpdate?.latestVersion || undefined;
+      if (!targetUrl) {
+        const fallbackUrl = activeUpdate?.releaseUrl;
+        if (fallbackUrl) {
+          void openNativeExternalBrowser(fallbackUrl);
+        }
+        return;
+      }
+      setUpdateModalOpen(true);
+      if (supportsNativeInAppApkUpdate()) {
+        setUpdateDownloadState({
+          stage: 'downloading',
+          progress: 1,
+          downloadedBytes: 0,
+          totalBytes: activeUpdate?.apkSizeBytes || 0,
+        });
+        const res = await downloadAndInstallNativeApk(targetUrl, targetVer);
         if (res.stage === 'permission_required') {
           setUpdateDownloadState({
             stage: 'permission_required',
             progress: 100,
-            downloadedBytes: res.downloadedBytes || mobileAppUpdate?.apkSizeBytes || 0,
-            totalBytes: res.downloadedBytes || mobileAppUpdate?.apkSizeBytes || 0,
+            downloadedBytes: res.downloadedBytes || activeUpdate?.apkSizeBytes || 0,
+            totalBytes: res.downloadedBytes || activeUpdate?.apkSizeBytes || 0,
           });
         } else if (res.stage === 'installing' && res.ok) {
           setUpdateDownloadState({
             stage: 'installing',
             progress: 100,
-            downloadedBytes: res.downloadedBytes || mobileAppUpdate?.apkSizeBytes || 0,
-            totalBytes: res.downloadedBytes || mobileAppUpdate?.apkSizeBytes || 0,
+            downloadedBytes: res.downloadedBytes || activeUpdate?.apkSizeBytes || 0,
+            totalBytes: res.downloadedBytes || activeUpdate?.apkSizeBytes || 0,
           });
         } else if (res.stage === 'unsupported') {
           setUpdateDownloadState(null);
@@ -1580,12 +1621,14 @@ export const MobileApp: React.FC = () => {
             error: res.error || 'In-app update failed. Please try again.',
           });
         }
-      });
-    } else {
-      void openNativeExternalBrowser(targetUrl);
-      showToast('Opening signed APK installer…', 3_500);
-    }
-  }, [hapticsEnabled, mobileAppUpdate, showToast]);
+      } else {
+        void openNativeExternalBrowser(targetUrl);
+        showToast('Opening signed APK installer…', 3_500);
+      }
+    };
+
+    void startNativeDownload();
+  }, [cloudState.serverUrl, hapticsEnabled, mobileAppUpdate, showToast]);
 
   // Debounced workspace persistence (400ms) with flush on pagehide/beforeunload/background
   const workspaceSnapshotForPersist = useMemo(
@@ -6510,7 +6553,9 @@ export const MobileApp: React.FC = () => {
                 forceRefresh: true,
               })
                 .then((res) => {
-                  setMobileAppUpdate(res);
+                  setMobileAppUpdate((prev) =>
+                    shouldReplaceDiscoveredUpdate(prev, res) ? res : prev,
+                  );
                   if (res.status === 'update-available' && res.latestVersion) {
                     dismissedUpdateVersionRef.current = null;
                     setUpdateModalOpen(true);

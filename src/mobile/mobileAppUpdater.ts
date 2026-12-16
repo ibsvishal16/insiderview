@@ -79,6 +79,18 @@ function buildResultFromEdge(
   };
 }
 
+function findApkAsset(rel: GithubReleaseApiItem) {
+  const assets = Array.isArray(rel.assets) ? rel.assets : [];
+  return (
+    assets.find(
+      (a) =>
+        typeof a.name === 'string' &&
+        a.name.toLowerCase().endsWith('.apk') &&
+        Boolean(a.browser_download_url),
+    ) || null
+  );
+}
+
 function buildResultFromGithub(
   rel: GithubReleaseApiItem,
   currentVersion: string,
@@ -89,8 +101,7 @@ function buildResultFromGithub(
     normalizeReleaseVersion(rel.name) ||
     rel.tag_name.replace(/^v/i, '').trim();
   if (!latestVersion) return null;
-  const assets = Array.isArray(rel.assets) ? rel.assets : [];
-  const apk = assets.find((a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk'));
+  const apk = findApkAsset(rel);
   const isNewer = compareAppSemver(latestVersion, currentVersion) > 0;
   return {
     status: isNewer ? 'update-available' : 'up-to-date',
@@ -108,6 +119,80 @@ function buildResultFromGithub(
     checkedAtIso: new Date().toISOString(),
     error: null,
   };
+}
+
+function buildResultFromAtomXml(
+  xml: string,
+  currentVersion: string,
+): MobileUpdateCheckResult | null {
+  const entries: Array<{ tagName: string; version: string; publishedAt: string | null }> = [];
+  const seen = new Set<string>();
+  const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = entryRe.exec(xml)) !== null) {
+    const block = m[1];
+    const linkMatch = /<link[^>]+href=["'][^"']*\/releases\/tag\/([^"'/?#]+)["']/i.exec(block);
+    const idMatch = /<id>[^<]*\/([^/<]+)<\/id>/i.exec(block);
+    const rawTag = decodeURIComponent((linkMatch?.[1] || idMatch?.[1] || '').trim());
+    const normalized = normalizeReleaseVersion(rawTag);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    const updatedMatch = /<updated>([^<]+)<\/updated>/i.exec(block);
+    entries.push({
+      tagName: rawTag.startsWith('v') || rawTag.startsWith('V') ? rawTag : `v${normalized}`,
+      version: normalized,
+      publishedAt: updatedMatch ? updatedMatch[1].trim() : null,
+    });
+  }
+  if (entries.length === 0) return null;
+  entries.sort((a, b) => compareAppSemver(b.version, a.version));
+  const top = entries[0];
+  const isNewer = compareAppSemver(top.version, currentVersion) > 0;
+  const apkFileName = `Insiderview-Mobile-${top.version}.apk`;
+  return {
+    status: isNewer ? 'update-available' : 'up-to-date',
+    currentVersion,
+    latestVersion: top.version,
+    tagName: top.tagName,
+    apkDownloadUrl: `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases/download/${encodeURIComponent(top.tagName)}/${apkFileName}`,
+    apkFileName,
+    apkSizeBytes: 0,
+    releaseUrl: `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases/tag/${encodeURIComponent(top.tagName)}`,
+    releaseNotes: null,
+    publishedAt: top.publishedAt,
+    checkedAtIso: new Date().toISOString(),
+    error: null,
+  };
+}
+
+/**
+ * Monotonic guard ensuring a slower or stale background update check NEVER replaces
+ * an already-discovered higher version with an older intermediate version.
+ */
+export function shouldReplaceDiscoveredUpdate(
+  prev: MobileUpdateCheckResult | null,
+  next: MobileUpdateCheckResult,
+): boolean {
+  if (!prev) return true;
+  if (prev.currentVersion !== next.currentVersion) return true;
+  if (next.status === 'error') {
+    return prev.status !== 'update-available';
+  }
+  if (prev.status === 'update-available' && prev.latestVersion) {
+    if (next.status === 'up-to-date') {
+      // Only clear if the newly checked latestVersion is genuinely <= currentVersion and >= prev (rare)
+      return !next.latestVersion
+        ? false
+        : compareAppSemver(next.latestVersion, prev.latestVersion) >= 0;
+    }
+    if (next.status === 'update-available' && next.latestVersion) {
+      const cmp = compareAppSemver(next.latestVersion, prev.latestVersion);
+      if (cmp < 0) return false; // Never step backwards to an older intermediate release
+      if (cmp === 0 && prev.apkDownloadUrl && !next.apkDownloadUrl) return false;
+      return true;
+    }
+  }
+  return true;
 }
 
 const UPDATE_FETCH_TIMEOUT_MS = 10_000;
@@ -128,8 +213,11 @@ async function fetchWithTimeout(
 }
 
 /**
- * Checks Cloudflare Edge (rate-limit-proof, 5-min cached) first and falls back to
- * GitHub Releases API to discover newer Android APK / unified Insiderview releases.
+ * Checks Cloudflare Edge (rate-limit-proof, 30s cached with monotonic D1 shield) first,
+ * falls back to GitHub Releases API (50 releases, highest installable APK semver),
+ * and finally falls back to GitHub's zero-rate-limit `releases.atom` feed.
+ *
+ * Always skips all intermediate versions and returns ONLY the single highest ready release.
  */
 export async function checkForMobileAppUpdate(opts?: {
   currentVersion?: string;
@@ -142,7 +230,9 @@ export async function checkForMobileAppUpdate(opts?: {
   const fetchFn = opts?.fetchImpl ?? fetch;
   const edgeUrl = `${baseUrl}/api/app/latest-release${opts?.forceRefresh ? '?refresh=true' : ''}`;
 
-  // 1. Primary: Cloudflare Edge unified release endpoint (avoids GitHub 60/hr mobile CGNAT rate limit)
+  let edgeCandidate: MobileUpdateCheckResult | null = null;
+
+  // 1. Primary: Cloudflare Edge unified release endpoint (zero GitHub 60/hr CGNAT rate limit)
   try {
     const res = await fetchWithTimeout(fetchFn, edgeUrl, {
       headers: { Accept: 'application/json' },
@@ -151,15 +241,24 @@ export async function checkForMobileAppUpdate(opts?: {
     if (res.ok) {
       const json = (await res.json()) as EdgeReleaseResponse;
       const parsed = buildResultFromEdge(json, currentVersion);
-      if (parsed) return parsed;
+      if (parsed) {
+        // Return immediately if up-to-date or if an installable APK URL is attached.
+        // If Edge reported a newer tag whose APK isn't attached yet, verify via GitHub below.
+        if (parsed.status === 'up-to-date' || Boolean(parsed.apkDownloadUrl)) {
+          return parsed;
+        }
+        edgeCandidate = parsed;
+      }
     }
   } catch {
     // Fall through to direct GitHub Releases API
   }
 
-  // 2. Fallback: Direct GitHub Releases API (sorted by true numeric semver so beta.11 > beta.9)
+  // 2. Fallback: Direct GitHub Releases API (top 50 releases sorted strictly by numeric semver;
+  // picks the single highest semver release that has an installable .apk attached)
+  let lastError: string | null = null;
   try {
-    const ghUrl = `https://api.github.com/repos/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases?per_page=25`;
+    const ghUrl = `https://api.github.com/repos/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases?per_page=50`;
     const res = await fetchWithTimeout(fetchFn, ghUrl, {
       headers: {
         Accept: 'application/vnd.github+json',
@@ -168,50 +267,73 @@ export async function checkForMobileAppUpdate(opts?: {
       cache: 'no-store',
     });
     if (!res.ok) {
-      throw new Error(`Release check failed (HTTP ${res.status})`);
+      lastError = `Release check failed (HTTP ${res.status})`;
+    } else {
+      const list = (await res.json()) as GithubReleaseApiItem[];
+      const published = Array.isArray(list)
+        ? list
+            .filter((r) => r && !r.draft && typeof r.tag_name === 'string')
+            .sort((a, b) => compareAppSemver(b.tag_name || '', a.tag_name || ''))
+        : [];
+      const latestReady = published.find((r) => Boolean(findApkAsset(r))) ?? published[0] ?? null;
+      if (!latestReady) {
+        return {
+          status: 'up-to-date',
+          currentVersion,
+          latestVersion: currentVersion,
+          tagName: `v${currentVersion}`,
+          apkDownloadUrl: null,
+          apkFileName: null,
+          apkSizeBytes: 0,
+          releaseUrl: `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases`,
+          releaseNotes: null,
+          publishedAt: null,
+          checkedAtIso: new Date().toISOString(),
+          error: null,
+        };
+      }
+      const parsed = buildResultFromGithub(latestReady, currentVersion);
+      if (parsed) return parsed;
+      lastError = 'Invalid release metadata payload';
     }
-    const list = (await res.json()) as GithubReleaseApiItem[];
-    const published = Array.isArray(list)
-      ? list
-          .filter((r) => r && !r.draft && typeof r.tag_name === 'string')
-          .sort((a, b) => compareAppSemver(b.tag_name || '', a.tag_name || ''))
-      : [];
-    const latest = published[0] ?? null;
-    if (!latest) {
-      return {
-        status: 'up-to-date',
-        currentVersion,
-        latestVersion: currentVersion,
-        tagName: `v${currentVersion}`,
-        apkDownloadUrl: null,
-        apkFileName: null,
-        apkSizeBytes: 0,
-        releaseUrl: `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases`,
-        releaseNotes: null,
-        publishedAt: null,
-        checkedAtIso: new Date().toISOString(),
-        error: null,
-      };
-    }
-    const parsed = buildResultFromGithub(latest, currentVersion);
-    if (parsed) return parsed;
-    throw new Error('Invalid release metadata payload');
   } catch (err) {
-    return {
-      status: 'error',
-      currentVersion,
-      latestVersion: null,
-      tagName: null,
-      apkDownloadUrl: null,
-      apkFileName: null,
-      apkSizeBytes: 0,
-      releaseUrl: `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases`,
-      releaseNotes: null,
-      publishedAt: null,
-      checkedAtIso: new Date().toISOString(),
-      error: err instanceof Error ? err.message : 'Unable to check for updates',
-    };
+    lastError = err instanceof Error ? err.message : 'Unable to check for updates';
   }
+
+  // 3. Last-resort zero-rate-limit fallback: GitHub releases.atom feed
+  try {
+    const atomUrl = `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases.atom`;
+    const atomRes = await fetchWithTimeout(fetchFn, atomUrl, {
+      headers: { Accept: 'application/atom+xml, application/xml, text/xml' },
+      cache: 'no-store',
+    });
+    if (atomRes.ok) {
+      const xml = await atomRes.text();
+      const parsedAtom = buildResultFromAtomXml(xml, currentVersion);
+      if (parsedAtom) return parsedAtom;
+    }
+  } catch {
+    // Ignore CORS or network failures on third-tier fallback
+  }
+
+  if (edgeCandidate) {
+    return edgeCandidate;
+  }
+
+  return {
+    status: 'error',
+    currentVersion,
+    latestVersion: null,
+    tagName: null,
+    apkDownloadUrl: null,
+    apkFileName: null,
+    apkSizeBytes: 0,
+    releaseUrl: `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases`,
+    releaseNotes: null,
+    publishedAt: null,
+    checkedAtIso: new Date().toISOString(),
+    error: lastError || 'Unable to check for updates',
+  };
 }
 
 /**
