@@ -158,10 +158,30 @@ interface DeliveryScannerResponse {
 }
 
 const CACHE_TTL_MS = 60_000;
+const MAX_SCANNER_CACHE_ENTRIES = 24;
 const panelResponseCache = new Map<string, { ts: number; data: unknown }>();
+
+function setScannerCacheEntry(key: string, data: unknown, nowMs = Date.now()): void {
+  if (panelResponseCache.has(key)) {
+    panelResponseCache.delete(key);
+  }
+  panelResponseCache.set(key, { ts: nowMs, data });
+  if (panelResponseCache.size > MAX_SCANNER_CACHE_ENTRIES) {
+    for (const [k, entry] of panelResponseCache.entries()) {
+      if (nowMs - entry.ts >= CACHE_TTL_MS || panelResponseCache.size > MAX_SCANNER_CACHE_ENTRIES) {
+        panelResponseCache.delete(k);
+        if (panelResponseCache.size <= MAX_SCANNER_CACHE_ENTRIES) break;
+      }
+    }
+  }
+}
 
 export function clearMobileInstitutionalScannerCache(): void {
   panelResponseCache.clear();
+}
+
+export function getMobileInstitutionalScannerCacheSize(): number {
+  return panelResponseCache.size;
 }
 
 function safeNum(val: number | null | undefined, fallback = 0): number {
@@ -347,7 +367,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
         if (!active) return;
         const prov = String((json as { dataProvenance?: string } | null)?.dataProvenance ?? '').toUpperCase();
         if (prov !== 'UNAVAILABLE') {
-          panelResponseCache.set(cacheKey, { ts: Date.now(), data: json });
+          setScannerCacheEntry(cacheKey, json);
         }
         if (mode === 'sector') setSectorData(json as SectorRotationResponse);
         else if (mode === 'fii-dii') setFiiData(json as FiiDiiResponse);

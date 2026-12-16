@@ -12,10 +12,11 @@ enabled = true
 ALLOWED_ORIGINS = "*"
 JWT_ISSUER = "insiderview-cloud"
 
-# Automatic 6-hour Cron Trigger to purge OHLC hot-buffer candles older than 48 hours (2 days)
-# Keeps D1 storage tiny & guarantees zero Free-Tier quota overrun!
+# Automatic Cloudflare Cron Triggers:
+#  - */5 * * * *: Background FCM price alert evaluator (exits in 1 read when 0 push devices)
+#  - 0 */6 * * *: Purges OHLC/auth/telemetry older than retention & keeps central FYERS token fresh
 [triggers]
-crons = ["0 */6 * * *"]
+crons = ["*/5 * * * *", "0 */6 * * *"]
 
 # Create your free Cloudflare D1 database once with:
 #   npx wrangler d1 create insiderview-sync-db

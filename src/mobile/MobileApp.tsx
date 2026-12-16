@@ -119,12 +119,14 @@ import type {
 import {
   MOBILE_DEFAULT_SYMBOLS,
   buildMobileOptionSymbolEntry,
+  clearFailedQuoteCache,
   fetchMobileOhlcCandles,
   fetchWatchlistLiveQuotes,
   subscribeMobileLiveCandle,
   type MobileSymbolEntry,
   type WatchlistQuoteItem,
 } from './mobileMarketFeed';
+import { pruneRecordWithPriorityKeys, useMobileKeyboardVisible } from './mobileViewportGuard';
 import {
   DEFAULT_GLOBAL_USD_BALANCE,
   DEFAULT_NSE_INR_BALANCE,
@@ -868,6 +870,7 @@ export const MobileApp: React.FC = () => {
     typeof window !== 'undefined' ? window.innerWidth : 1280,
   );
   const isDesktopWeb = viewportWidth >= DESKTOP_BREAKPOINT_PX;
+  const mobileKeyboardOpen = useMobileKeyboardVisible(!isDesktopWeb);
   const isDesktopWebRef = useRef(isDesktopWeb);
   isDesktopWebRef.current = isDesktopWeb;
   const [rightDockOpen, setRightDockOpen] = useState(true);
@@ -1000,6 +1003,8 @@ export const MobileApp: React.FC = () => {
       return 'bell';
     }
   });
+  const alertSoundTypeRef = useRef<AlertSoundType>(alertSoundType);
+  alertSoundTypeRef.current = alertSoundType;
   const handleSelectAlertSound = useCallback((nextSound: AlertSoundType, preview = true) => {
     setAlertSoundType(nextSound);
     try {
@@ -1044,6 +1049,7 @@ export const MobileApp: React.FC = () => {
     };
     const handleOnline = () => {
       streamFailStreakRef.current = 0;
+      clearFailedQuoteCache();
       setIsOnline(true);
       setFeedError(null);
       setOnlineReconnectTick((t) => t + 1);
@@ -1164,20 +1170,46 @@ export const MobileApp: React.FC = () => {
     };
   }, [cloudState.serverUrl, cloudState.user?.id]);
 
+  const showToastRef = useRef<(msg: string, durationMs?: number) => void>(() => {});
+
   useEffect(() => {
     if (!cloudState.token || !cloudState.user) return;
     const token = cloudState.token;
     const serverUrl = cloudState.serverUrl;
     const deviceId = cloudState.deviceId;
-    return registerNativePushTokenListener((pushToken, platform) => {
-      void registerPushDeviceTokenWithCloud({
-        serverUrl,
-        authToken: token,
-        deviceId,
-        pushToken,
-        platform,
-      });
-    });
+    return registerNativePushTokenListener(
+      (pushToken, platform) => {
+        void registerPushDeviceTokenWithCloud({
+          serverUrl,
+          authToken: token,
+          deviceId,
+          pushToken,
+          platform,
+        });
+      },
+      {
+        onNotificationReceived: (payload) => {
+          alertAudioManager.playChime(alertSoundTypeRef.current);
+          const msg = [payload.title, payload.body].filter(Boolean).join(' · ');
+          if (msg) showToastRef.current(msg, 5_000);
+        },
+        onNotificationTapped: (payload) => {
+          if (payload.instrumentId) {
+            setSelectedInstrumentId(payload.instrumentId);
+            setMobilePrimaryTab('chart');
+            return;
+          }
+          if (payload.symbol) {
+            const upper = payload.symbol.trim().toUpperCase();
+            const found = mobileCatalogRef.current.find((s) => s.symbol.toUpperCase() === upper);
+            if (found) {
+              setSelectedInstrumentId(found.id);
+              setMobilePrimaryTab('chart');
+            }
+          }
+        },
+      },
+    );
   }, [cloudState.token, cloudState.user, cloudState.serverUrl, cloudState.deviceId]);
 
   const chartHostRef = useRef<HTMLDivElement | null>(null);
@@ -1495,6 +1527,7 @@ export const MobileApp: React.FC = () => {
       setTriggeredToast((curr) => (curr === msg ? null : curr));
     }, durationMs);
   }, []);
+  showToastRef.current = showToast;
 
   const handleDirectInAppUpdate = useCallback(() => {
     triggerMobileHaptic('success', hapticsEnabled);
@@ -1835,7 +1868,14 @@ export const MobileApp: React.FC = () => {
           buildVisibleQuoteOptions(),
         );
         if (Object.keys(q).length > 0) {
-          setWatchlistQuotes((prev) => ({ ...prev, ...q }));
+          setWatchlistQuotes((prev) =>
+            pruneRecordWithPriorityKeys({ ...prev, ...q }, 400, [
+              activeSymbolRef.current.id,
+              ...favoritesRef.current,
+              ...paperPositionsRef.current.map((p) => p.instrumentId),
+              ...pendingOrdersRef.current.map((o) => o.instrumentId),
+            ]),
+          );
         }
       } catch {
         // Silent retry
@@ -1868,7 +1908,14 @@ export const MobileApp: React.FC = () => {
           buildVisibleQuoteOptions(),
         );
         if (!cancelled && Object.keys(q).length > 0) {
-          setWatchlistQuotes((prev) => ({ ...prev, ...q }));
+          setWatchlistQuotes((prev) =>
+            pruneRecordWithPriorityKeys({ ...prev, ...q }, 400, [
+              activeSymbolRef.current.id,
+              ...favoritesRef.current,
+              ...paperPositionsRef.current.map((p) => p.instrumentId),
+              ...pendingOrdersRef.current.map((o) => o.instrumentId),
+            ]),
+          );
         }
       } catch {
         // Silent retry
@@ -6258,7 +6305,32 @@ export const MobileApp: React.FC = () => {
           }}
         >
           <WifiOff size={13} aria-hidden="true" />
-          <span>No internet connection</span>
+          <span>No internet connection · Showing cached data</span>
+          <button
+            type="button"
+            data-testid="mobile-offline-retry-btn"
+            onClick={() => {
+              clearFailedQuoteCache();
+              if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+                setIsOnline(true);
+                setFeedError(null);
+              }
+              setOnlineReconnectTick((t) => t + 1);
+            }}
+            style={{
+              marginLeft: 4,
+              padding: '2px 8px',
+              borderRadius: 6,
+              border: '1px solid rgba(239, 68, 68, 0.5)',
+              backgroundColor: 'rgba(239, 68, 68, 0.16)',
+              color: isLight ? '#991B1B' : '#FECACA',
+              fontSize: 10.5,
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            Retry
+          </button>
         </div>
       )}
 
@@ -7620,8 +7692,8 @@ export const MobileApp: React.FC = () => {
                 data-testid="mobile-fullscreen-controls"
                 style={{
                   position: 'absolute',
-                  top: 8,
-                  right: 10,
+                  top: 'calc(8px + env(safe-area-inset-top, 0px))',
+                  right: 'calc(10px + env(safe-area-inset-right, 0px))',
                   zIndex: 30,
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -8688,7 +8760,7 @@ export const MobileApp: React.FC = () => {
           )}
 
           {/* Mobile Chart Quick Action Strip: Timeframe · Chart Type · Indicators (with VP) · Draw · Objects · Alerts */}
-          {!mobileFullscreen && mobilePrimaryTab === 'chart' && (
+          {!mobileFullscreen && !mobileKeyboardOpen && mobilePrimaryTab === 'chart' && (
             <div
               data-testid="mobile-chart-tools-strip"
               style={{
@@ -8994,8 +9066,8 @@ export const MobileApp: React.FC = () => {
             </div>
           )}
 
-          {/* TradingView-Style 6-Tab Primary Bottom Navigation Bar */}
-          {!mobileFullscreen && (
+          {/* TradingView-Style 6-Tab Primary Bottom Navigation Bar (auto-hides while soft keyboard is open) */}
+          {!mobileFullscreen && !mobileKeyboardOpen && (
             <nav
               data-testid="mobile-tv-tabbar"
               style={{

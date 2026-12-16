@@ -78,6 +78,12 @@ import {
   registerPushDeviceToken,
   unregisterPushDeviceToken,
 } from './telemetryPush';
+import {
+  evaluateBackgroundAlertsAndPush,
+  getPushStatusForUser,
+  sendPushToUserDevices,
+  sendTestPushToUser,
+} from './pushNotifications';
 import type {
   SyncEntityRecord,
   SyncEntityType,
@@ -1069,6 +1075,68 @@ export async function handleWorkerRequest(
     }
   }
 
+  if (pathname === '/api/push/status' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const status = await getPushStatusForUser(env, session.sub);
+    return jsonResponse(status, 200, cors);
+  }
+
+  if (pathname === '/api/push/test' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    try {
+      const res = await sendTestPushToUser(env, session.sub);
+      return jsonResponse(res, res.ok ? 200 : 400, cors);
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Push test failed' },
+        500,
+        cors,
+      );
+    }
+  }
+
+  if (pathname === '/api/push/send-alert' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{
+      title?: string;
+      body?: string;
+      symbol?: string;
+      instrumentId?: string;
+      alertId?: string;
+    }>(request);
+    const title = String(body?.title || '').trim();
+    const messageBody = String(body?.body || '').trim();
+    if (!title || !messageBody) {
+      return jsonResponse({ ok: false, error: 'title and body are required.' }, 400, cors);
+    }
+    try {
+      const res = await sendPushToUserDevices(env, session.sub, {
+        title,
+        body: messageBody,
+        symbol: body?.symbol,
+        instrumentId: body?.instrumentId,
+        alertId: body?.alertId,
+        kind: 'price_alert',
+      });
+      return jsonResponse(res, 200, cors);
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : 'Push alert dispatch failed' },
+        500,
+        cors,
+      );
+    }
+  }
+
   // 10. Unified Multi-Platform Latest Release Metadata (Web + Windows Desktop + Android APK, 0 D1 reads)
   if (pathname === '/api/app/latest-release' && request.method === 'GET') {
     const owner = 'ibsvishal16';
@@ -1296,21 +1364,29 @@ export default {
   },
 
   /**
-   * Cloudflare Cron Trigger (`0 *\/6 * * *` — every 6 hours):
-   * Automatically purges OHLC candles older than 48 hours from Cloudflare D1 so
-   * historical data lives permanently in each user's local Desktop DuckDB while Cloudflare stays tiny & Free-Tier safe!
+   * Cloudflare Cron Triggers:
+   *  - every 5 min (`*\/5 * * * *`): Evaluates synced alerts for devices with FCM push tokens & sends background pushes
+   *  - every 6 hrs (`0 *\/6 * * *`): Purges expired D1 OHLC/auth/telemetry rows & refreshes central FYERS token
    */
   async scheduled(
-    _controller: { scheduledTime: number; cron: string },
+    controller: { scheduledTime: number; cron: string },
     env: WorkerEnv,
     ctx?: { waitUntil?: (promise: Promise<unknown>) => void },
   ): Promise<void> {
-    const task = Promise.allSettled([
-      pruneExpiredOhlcBuffer(env.DB),
-      pruneExpiredAuthArtifacts(env.DB),
-      pruneExpiredTelemetryEvents(env.DB),
-      ensureCentralFyersTokenFresh(env),
-    ]);
+    const cronExpr = String(controller?.cron || '');
+    const tasks: Promise<unknown>[] = [];
+    if (cronExpr === '*/5 * * * *') {
+      tasks.push(evaluateBackgroundAlertsAndPush(env));
+    } else {
+      tasks.push(
+        pruneExpiredOhlcBuffer(env.DB),
+        pruneExpiredAuthArtifacts(env.DB),
+        pruneExpiredTelemetryEvents(env.DB),
+        ensureCentralFyersTokenFresh(env),
+        evaluateBackgroundAlertsAndPush(env),
+      );
+    }
+    const task = Promise.allSettled(tasks);
     if (ctx?.waitUntil) {
       ctx.waitUntil(task);
     } else {

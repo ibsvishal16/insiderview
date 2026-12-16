@@ -451,6 +451,69 @@ export async function registerPushDeviceTokenWithCloud(opts: {
   }
 }
 
+export interface CloudPushStatusResult {
+  ok: boolean;
+  fcmConfigured: boolean;
+  registeredDevices: number;
+  platforms: string[];
+}
+
+export async function fetchCloudPushStatus(opts: {
+  serverUrl: string;
+  authToken: string;
+  fetchFn?: typeof fetch;
+}): Promise<CloudPushStatusResult | null> {
+  const fetchImpl = opts.fetchFn ?? globalThis.fetch;
+  if (!opts.serverUrl || !opts.authToken || typeof fetchImpl !== 'function') return null;
+  try {
+    const res = await fetchImpl(`${opts.serverUrl.replace(/\/+$/, '')}/api/push/status`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${opts.authToken}`,
+        Accept: 'application/json',
+      },
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as Partial<CloudPushStatusResult>;
+    return {
+      ok: Boolean(json.ok),
+      fcmConfigured: Boolean(json.fcmConfigured),
+      registeredDevices: Number(json.registeredDevices) || 0,
+      platforms: Array.isArray(json.platforms) ? json.platforms.map(String) : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function sendCloudTestPush(opts: {
+  serverUrl: string;
+  authToken: string;
+  fetchFn?: typeof fetch;
+}): Promise<{ ok: boolean; sent: number; reason?: string }> {
+  const fetchImpl = opts.fetchFn ?? globalThis.fetch;
+  if (!opts.serverUrl || !opts.authToken || typeof fetchImpl !== 'function') {
+    return { ok: false, sent: 0, reason: 'not_signed_in' };
+  }
+  try {
+    const res = await fetchImpl(`${opts.serverUrl.replace(/\/+$/, '')}/api/push/test`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${opts.authToken}`,
+        Accept: 'application/json',
+      },
+    });
+    const json = (await res.json().catch(() => ({}))) as { ok?: boolean; sent?: number; reason?: string; error?: string };
+    return {
+      ok: Boolean(res.ok && json.ok),
+      sent: Number(json.sent) || 0,
+      reason: json.reason || json.error,
+    };
+  } catch {
+    return { ok: false, sent: 0, reason: 'network_error' };
+  }
+}
+
 export function __resetMobileTelemetryForTests(): void {
   isInitialized = false;
   chartFirstRenderRecorded = false;

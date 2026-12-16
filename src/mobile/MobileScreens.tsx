@@ -56,7 +56,12 @@ import {
   type MobilePendingOrder,
 } from './MobileOrderLinesOverlay';
 import { getMobileRuntimeLabel, isNativeCapacitorApp, openNativeExternalBrowser } from './mobileNativeBridge';
-import type { MobileTelemetrySnapshot } from './mobileTelemetry';
+import {
+  fetchCloudPushStatus,
+  sendCloudTestPush,
+  type CloudPushStatusResult,
+  type MobileTelemetrySnapshot,
+} from './mobileTelemetry';
 
 export type MobilePrimaryTab = 'watchlist' | 'chart' | 'options' | 'scanner' | 'trade' | 'menu';
 export type MobileThemeMode = 'dark' | 'light' | 'midnight';
@@ -2048,6 +2053,46 @@ export const MobileMenuScreen: React.FC<{
   const [fyersClientId, setFyersClientId] = useState('');
   const [fyersPin, setFyersPin] = useState('');
   const [fyersTotpKey, setFyersTotpKey] = useState('');
+  const [pushStatus, setPushStatus] = useState<CloudPushStatusResult | null>(null);
+  const [pushTestBusy, setPushTestBusy] = useState(false);
+  const [pushTestFeedback, setPushTestFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!cloudState.token) {
+      setPushStatus(null);
+      return;
+    }
+    let active = true;
+    void fetchCloudPushStatus({
+      serverUrl: workerUrl,
+      authToken: cloudState.token,
+    }).then((res) => {
+      if (active && res) setPushStatus(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [workerUrl, cloudState.token]);
+
+  const handleSendCloudPushTest = async () => {
+    if (!cloudState.token || pushTestBusy) return;
+    setPushTestBusy(true);
+    setPushTestFeedback(null);
+    const res = await sendCloudTestPush({
+      serverUrl: workerUrl,
+      authToken: cloudState.token,
+    });
+    setPushTestBusy(false);
+    if (res.ok) {
+      setPushTestFeedback(`Background push sent to ${res.sent} device${res.sent === 1 ? '' : 's'}.`);
+    } else if (res.reason === 'fcm_not_configured') {
+      setPushTestFeedback('Add FCM_SERVICE_ACCOUNT_JSON secret on Cloudflare Worker to enable killed-app push.');
+    } else if (res.reason === 'no_registered_devices') {
+      setPushTestFeedback('No Firebase device token registered yet (add google-services.json in Android build).');
+    } else {
+      setPushTestFeedback(`Push test failed (${res.reason || 'unknown'}).`);
+    }
+  };
   const [fyersAuthPasteOpen, setFyersAuthPasteOpen] = useState(false);
   const [fyersAuthCodeInput, setFyersAuthCodeInput] = useState('');
   const fyersPollAbortRef = useRef<AbortController | null>(null);
@@ -2963,6 +3008,82 @@ export const MobileMenuScreen: React.FC<{
             ))}
           </div>
         )}
+
+        {/* Background FCM Push Status (Killed-App Price Alerts) */}
+        <div
+          data-testid="mobile-menu-fcm-status"
+          style={{
+            padding: '8px 9px',
+            borderRadius: 9,
+            backgroundColor: P.inputBg,
+            border: `1px solid ${P.border}`,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <span style={{ fontSize: 11, fontWeight: 700, color: P.textStrong }}>
+              Background Push (FCM)
+            </span>
+            <span
+              style={{
+                fontSize: 9.5,
+                fontWeight: 800,
+                padding: '2px 6px',
+                borderRadius: 999,
+                backgroundColor:
+                  pushStatus?.fcmConfigured && (pushStatus.registeredDevices > 0 || telemetrySnapshot?.diagnostics?.hasFirebaseConfig)
+                    ? 'rgba(16,185,129,0.16)'
+                    : 'rgba(148,163,184,0.14)',
+                color:
+                  pushStatus?.fcmConfigured && (pushStatus.registeredDevices > 0 || telemetrySnapshot?.diagnostics?.hasFirebaseConfig)
+                    ? P.green
+                    : P.muted,
+              }}
+            >
+              {pushStatus?.fcmConfigured && pushStatus.registeredDevices > 0
+                ? `Active · ${pushStatus.registeredDevices} dev`
+                : telemetrySnapshot?.diagnostics?.hasFirebaseConfig
+                  ? 'Firebase Ready'
+                  : 'Local Alerts Only'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ fontSize: 10, color: P.muted, lineHeight: 1.35 }}>
+              {pushStatus?.fcmConfigured && pushStatus.registeredDevices > 0
+                ? 'Price alerts fire even when the app is closed (5-min Edge monitor).'
+                : 'Add Firebase google-services.json + Worker FCM key to enable killed-app push.'}
+            </span>
+            {cloudState.token && (
+              <button
+                type="button"
+                data-testid="mobile-send-fcm-test-btn"
+                disabled={pushTestBusy}
+                onClick={() => void handleSendCloudPushTest()}
+                style={{
+                  padding: '5px 8px',
+                  borderRadius: 7,
+                  border: `1px solid ${P.borderStrong}`,
+                  backgroundColor: P.surfaceAlt,
+                  color: P.textStrong,
+                  fontSize: 10,
+                  fontWeight: 700,
+                  cursor: pushTestBusy ? 'wait' : 'pointer',
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
+                }}
+              >
+                {pushTestBusy ? 'Sending…' : 'Test Push'}
+              </button>
+            )}
+          </div>
+          {pushTestFeedback && (
+            <div style={{ fontSize: 10, color: P.accentText, fontWeight: 600 }}>
+              {pushTestFeedback}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* App Info, Auto-Update + Sign Out */}

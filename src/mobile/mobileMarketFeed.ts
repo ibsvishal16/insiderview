@@ -514,7 +514,29 @@ function isForexWeekendClosedUtc(tsMs: number): boolean {
   return isForexWeekendClosedUtcForAlign(tsMs);
 }
 
+const MAX_FAILED_QUOTE_CACHE = 250;
 const unsupportedQuoteFailUntilMs = new Map<string, number>();
+
+function markQuoteFailedTemporarily(instrumentId: string, ttlMs = 60_000): void {
+  const now = Date.now();
+  unsupportedQuoteFailUntilMs.set(instrumentId, now + ttlMs);
+  if (unsupportedQuoteFailUntilMs.size > MAX_FAILED_QUOTE_CACHE) {
+    for (const [k, until] of unsupportedQuoteFailUntilMs.entries()) {
+      if (until <= now || unsupportedQuoteFailUntilMs.size > MAX_FAILED_QUOTE_CACHE) {
+        unsupportedQuoteFailUntilMs.delete(k);
+        if (unsupportedQuoteFailUntilMs.size <= MAX_FAILED_QUOTE_CACHE) break;
+      }
+    }
+  }
+}
+
+export function clearFailedQuoteCache(): void {
+  unsupportedQuoteFailUntilMs.clear();
+}
+
+export function getFailedQuoteCacheSize(): number {
+  return unsupportedQuoteFailUntilMs.size;
+}
 
 export interface FetchWatchlistLiveQuotesOptions {
   visibleEntryIds?: readonly string[];
@@ -684,7 +706,7 @@ export async function fetchWatchlistLiveQuotes(
             4_500,
           );
           if (!res.ok) {
-            unsupportedQuoteFailUntilMs.set(e.id, Date.now() + 60_000);
+            markQuoteFailedTemporarily(e.id, 60_000);
             return;
           }
           const q = (await res.json()) as {
@@ -705,7 +727,7 @@ export async function fetchWatchlistLiveQuotes(
                   : out[e.id]?.changePct ?? null,
             };
           } else {
-            unsupportedQuoteFailUntilMs.set(e.id, Date.now() + 60_000);
+            markQuoteFailedTemporarily(e.id, 60_000);
           }
         } catch {
           unsupportedQuoteFailUntilMs.set(e.id, Date.now() + 30_000);

@@ -35,6 +35,10 @@
 
         </activity>
 
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="insiderview_price_alerts" />
+
         <provider
             android:name=".UpdateFileProvider"
             android:authorities="${applicationId}.updateprovider"
@@ -51,5 +55,4 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 </manifest>

@@ -171,20 +171,38 @@ jobs:
           npm run build:mobile
           npx cap sync android
 
-      - name: Build Signed Release APK (or fallback Debug APK)
+      - name: Build Signed Direct APK & Google Play AAB (or fallback Debug APK)
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_GOOGLE_SERVICES_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_BASE64 }}
           INSIDERVIEW_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           INSIDERVIEW_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           INSIDERVIEW_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          mkdir -p android-dist
+          mkdir -p android-dist android-play-dist
           sed -i 's/\r$//' android/gradlew
           chmod +x android/gradlew
           export INSIDERVIEW_STORE_PASSWORD="$(printf '%s' "$INSIDERVIEW_STORE_PASSWORD" | tr -d '\r\n')"
           export INSIDERVIEW_KEY_ALIAS="$(printf '%s' "$INSIDERVIEW_KEY_ALIAS" | tr -d '\r\n')"
           export INSIDERVIEW_KEY_PASSWORD="$(printf '%s' "$INSIDERVIEW_KEY_PASSWORD" | tr -d '\r\n')"
+          HAS_FCM_JSON="false"
+          if [[ -n "$ANDROID_GOOGLE_SERVICES_BASE64" ]]; then
+            printf '%s' "$ANDROID_GOOGLE_SERVICES_BASE64" | tr -d '[:space:]' | base64 --decode > android/app/google-services.json
+            if [[ -s android/app/google-services.json ]]; then
+              HAS_FCM_JSON="true"
+              echo "Decoded Firebase google-services.json for FCM background push support."
+            else
+              rm -f android/app/google-services.json
+            fi
+          fi
+          cleanup_android_secrets() {
+            rm -f android/insiderview-release-upload.jks
+            if [[ "$HAS_FCM_JSON" == "true" ]]; then
+              rm -f android/app/google-services.json
+            fi
+          }
+          trap cleanup_android_secrets EXIT
           if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$INSIDERVIEW_STORE_PASSWORD" && -n "$INSIDERVIEW_KEY_ALIAS" && -n "$INSIDERVIEW_KEY_PASSWORD" ]]; then
             set +e
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > android/insiderview-release-upload.jks 2> /tmp/b64.err
@@ -192,29 +210,29 @@ jobs:
             set -e
             if [[ $B64_EC -ne 0 || ! -s android/insiderview-release-upload.jks ]]; then
               B64_ERR="$(tr '\n' ' ' < /tmp/b64.err | cut -c1-200)"
-              echo "::error title=Android Keystore Base64 Failed::base64 decode failed (exit=$B64_EC): $B64_ERR — paste exact 3776-char base64 from github-secrets-copy.txt into ANDROID_KEYSTORE_BASE64"
+              echo "::error title=Android Keystore Base64 Failed::base64 decode failed (exit=$B64_EC): $B64_ERR — paste exact base64 into ANDROID_KEYSTORE_BASE64"
               exit 1
             fi
             ls -lh android/insiderview-release-upload.jks
             export INSIDERVIEW_KEYSTORE_PATH="insiderview-release-upload.jks"
             set +e
-            (cd android && ./gradlew assembleRelease --no-daemon) > /tmp/gradle-build.log 2>&1
+            (cd android && ./gradlew assembleDirectRelease bundlePlayRelease --no-daemon) > /tmp/gradle-build.log 2>&1
             GRADLE_EC=$?
             set -e
             cat /tmp/gradle-build.log
             if [[ $GRADLE_EC -ne 0 ]]; then
               ERR_SUMMARY="$(grep -Ei 'FAILURE:|What went wrong|Exception|error:|keystore|signing|SDK' /tmp/gradle-build.log | head -n 8 | tr '\n' ' ' | cut -c1-450)"
               echo "::error title=Android Gradle Release Failed::$ERR_SUMMARY"
-              rm -f android/insiderview-release-upload.jks
               exit $GRADLE_EC
             fi
-            cp android/app/build/outputs/apk/release/app-release.apk "android-dist/Insiderview-Mobile-${RELEASE_VERSION}.apk"
-            rm -f android/insiderview-release-upload.jks
-            echo "Signed release APK ready: android-dist/Insiderview-Mobile-${RELEASE_VERSION}.apk"
+            cp android/app/build/outputs/apk/direct/release/app-direct-release.apk "android-dist/Insiderview-Mobile-${RELEASE_VERSION}.apk"
+            cp android/app/build/outputs/bundle/playRelease/app-play-release.aab "android-play-dist/Insiderview-Mobile-${RELEASE_VERSION}-play.aab"
+            echo "Signed Direct APK ready: android-dist/Insiderview-Mobile-${RELEASE_VERSION}.apk"
+            echo "Signed Play Store AAB ready: android-play-dist/Insiderview-Mobile-${RELEASE_VERSION}-play.aab"
           else
             echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set — building unsigned debug APK instead. Run 'npm run release:secrets-guide' locally to configure release signing."
-            (cd android && ./gradlew assembleDebug --no-daemon)
-            cp android/app/build/outputs/apk/debug/app-debug.apk "android-dist/Insiderview-Mobile-${RELEASE_VERSION}-debug.apk"
+            (cd android && ./gradlew assembleDirectDebug --no-daemon)
+            cp android/app/build/outputs/apk/direct/debug/app-direct-debug.apk "android-dist/Insiderview-Mobile-${RELEASE_VERSION}-debug.apk"
           fi
 
       - name: Upload Android APK Artifact
@@ -223,6 +241,13 @@ jobs:
           name: android-release
           path: android-dist/*.apk
           if-no-files-found: error
+
+      - name: Upload Google Play AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-play-aab
+          path: android-play-dist/*.aab
+          if-no-files-found: ignore
 
   # ---------------------------------------------------------------------------
   # 4. Cloudflare Worker (Edge API) + Cloudflare Pages (Web App)

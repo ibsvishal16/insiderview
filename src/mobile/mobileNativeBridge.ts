@@ -81,8 +81,19 @@ interface CapacitorWindow extends Window {
         requestPermissions?: () => Promise<{ receive?: string }>;
         register?: () => Promise<void>;
         addListener?: (
-          eventName: 'registration' | 'registrationError' | 'pushNotificationReceived',
-          listenerFunc: (data: { value?: string; error?: string; title?: string; body?: string }) => void,
+          eventName:
+            | 'registration'
+            | 'registrationError'
+            | 'pushNotificationReceived'
+            | 'pushNotificationActionPerformed',
+          listenerFunc: (data: {
+            value?: string;
+            error?: string;
+            title?: string;
+            body?: string;
+            data?: Record<string, string>;
+            notification?: { title?: string; body?: string; data?: Record<string, string> };
+          }) => void,
         ) => Promise<{ remove: () => Promise<void> }> | { remove: () => void };
       };
       App?: {
@@ -883,9 +894,15 @@ export async function showMobileAlertNotification(opts: {
 /**
  * Hooks into @capacitor/push-notifications if installed and Firebase google-services.json
  * is configured on the native build, delivering the FCM/APNs device token for background push alerts.
+ * Strictly gates `PushNotifications.register()` on `hasFirebaseConfig === true` so builds without
+ * google-services.json never trigger a FirebaseApp initialization crash on Android.
  */
 export function registerNativePushTokenListener(
   onToken: (token: string, platform: 'android' | 'ios') => void,
+  handlers?: {
+    onNotificationReceived?: (payload: { title?: string; body?: string; symbol?: string; instrumentId?: string }) => void;
+    onNotificationTapped?: (payload: { symbol?: string; instrumentId?: string }) => void;
+  },
 ): () => void {
   const cap = getCap();
   const pushPlugin = cap?.Plugins?.PushNotifications;
@@ -893,27 +910,66 @@ export function registerNativePushTokenListener(
     return () => {};
   }
   const platform: 'android' | 'ios' = cap.getPlatform?.() === 'ios' ? 'ios' : 'android';
-  let handleRef: { remove: () => void | Promise<void> } | null = null;
+  const handles: Array<{ remove: () => void | Promise<void> }> = [];
   let disposed = false;
 
-  try {
-    const maybeHandle = pushPlugin.addListener('registration', (data) => {
-      if (!disposed && typeof data?.value === 'string' && data.value.trim().length > 10) {
-        onToken(data.value.trim(), platform);
-      }
-    });
-    if (maybeHandle && typeof (maybeHandle as Promise<unknown>).then === 'function') {
+  const trackHandle = (
+    maybeHandle: Promise<{ remove: () => Promise<void> }> | { remove: () => void } | undefined,
+  ) => {
+    if (!maybeHandle) return;
+    if (typeof (maybeHandle as Promise<unknown>).then === 'function') {
       void (maybeHandle as Promise<{ remove: () => Promise<void> }>)
         .then((h) => {
           if (disposed) void Promise.resolve(h.remove()).catch(() => {});
-          else handleRef = h;
+          else handles.push(h);
         })
         .catch(() => {});
-    } else if (maybeHandle && typeof (maybeHandle as { remove?: unknown }).remove === 'function') {
-      handleRef = maybeHandle as { remove: () => void };
+    } else if (typeof (maybeHandle as { remove?: unknown }).remove === 'function') {
+      handles.push(maybeHandle as { remove: () => void });
+    }
+  };
+
+  try {
+    trackHandle(
+      pushPlugin.addListener('registration', (data) => {
+        if (!disposed && typeof data?.value === 'string' && data.value.trim().length > 10) {
+          onToken(data.value.trim(), platform);
+        }
+      }),
+    );
+    if (handlers?.onNotificationReceived) {
+      trackHandle(
+        pushPlugin.addListener('pushNotificationReceived', (data) => {
+          if (disposed) return;
+          handlers.onNotificationReceived?.({
+            title: data?.title,
+            body: data?.body,
+            symbol: data?.data?.symbol,
+            instrumentId: data?.data?.instrumentId,
+          });
+        }),
+      );
+    }
+    if (handlers?.onNotificationTapped) {
+      trackHandle(
+        pushPlugin.addListener('pushNotificationActionPerformed', (data) => {
+          if (disposed) return;
+          const nested = data?.notification?.data || data?.data;
+          handlers.onNotificationTapped?.({
+            symbol: nested?.symbol,
+            instrumentId: nested?.instrumentId,
+          });
+        }),
+      );
     }
     void (async () => {
       try {
+        // Gate Firebase registration on native google-services.json presence so Android never crashes when absent
+        const nativeDiag = await cap.Plugins?.InsiderviewNative?.getRuntimeDiagnostics?.().catch(() => null);
+        if (disposed) return;
+        if (platform === 'android' && nativeDiag && !nativeDiag.hasFirebaseConfig) {
+          return;
+        }
         const perm = await pushPlugin.requestPermissions?.();
         if (!disposed && (!perm || perm.receive === 'granted')) {
           await pushPlugin.register?.();
@@ -928,10 +984,12 @@ export function registerNativePushTokenListener(
 
   return () => {
     disposed = true;
-    try {
-      void handleRef?.remove?.();
-    } catch {
-      // ignore
+    for (const h of handles) {
+      try {
+        void h.remove();
+      } catch {
+        // ignore
+      }
     }
   };
 }

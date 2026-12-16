@@ -191,11 +191,13 @@ automatically in one pipeline:
    - CLOUDFLARE_ACCOUNT_ID = 5b2de38071214bf97fc53ad62ae2ea34
    - CLOUDFLARE_API_TOKEN  = <Cloudflare API Token with Workers Scripts:Edit + Cloudflare Pages:Edit>
 
-2) ANDROID RELEASE SIGNING (Signed in-place update APK):
-   - ANDROID_KEYSTORE_BASE64 = <base64 of android/insiderview-release-upload.jks>
-   - ANDROID_STORE_PASSWORD  = <value from android/keystore.properties>
-   - ANDROID_KEY_ALIAS       = insiderview-upload
-   - ANDROID_KEY_PASSWORD    = <value from android/keystore.properties>
+2) ANDROID RELEASE SIGNING & FIREBASE FCM (Signed Direct APK + Google Play AAB):
+   - ANDROID_KEYSTORE_BASE64        = <base64 of android/insiderview-release-upload.jks>
+   - ANDROID_STORE_PASSWORD         = <value from android/keystore.properties>
+   - ANDROID_KEY_ALIAS              = insiderview-upload
+   - ANDROID_KEY_PASSWORD           = <value from android/keystore.properties>
+   - ANDROID_GOOGLE_SERVICES_BASE64 = <optional base64 of Firebase android/app/google-services.json for killed-app FCM push>
+   - (Cloudflare Worker secret)     = npx wrangler secret put FCM_SERVICE_ACCOUNT_JSON  (inside cloudflare/worker/)
 ${
   hasKeystore
     ? `\n   PowerShell helper to copy ANDROID_KEYSTORE_BASE64 to clipboard:\n   [Convert]::ToBase64String([IO.File]::ReadAllBytes('e:\\Insiderview-Desktop\\android\\insiderview-release-upload.jks')) | Set-Clipboard; Write-Output 'Copied to clipboard!'\n`
@@ -318,15 +320,23 @@ function main() {
   fs.mkdirSync(RELEASE_DIR, { recursive: true });
   const checksumTargets = [];
 
-  // 3. Build Signed Android Release APK
+  // 3. Build Signed Android Release APK (Direct flavor) & Play Store AAB (Play flavor)
   if (!opts.skipAndroid) {
-    runStep('Build Signed Android Release APK', npmCmd, ['run', 'mobile:release']);
-    const builtApk = path.join(ROOT, 'android', 'app', 'build', 'outputs', 'apk', 'release', 'app-release.apk');
+    runStep('Build Signed Android Direct APK', npmCmd, ['run', 'mobile:release']);
+    const builtApk = path.join(ROOT, 'android', 'app', 'build', 'outputs', 'apk', 'direct', 'release', 'app-direct-release.apk');
     if (fs.existsSync(builtApk)) {
       const destApk = path.join(RELEASE_DIR, `Insiderview-Mobile-${effectiveVersion}.apk`);
       fs.copyFileSync(builtApk, destApk);
       checksumTargets.push(destApk);
       console.log(`Copied signed APK -> ${destApk}`);
+    }
+    runStep('Build Signed Google Play App Bundle (.aab)', npmCmd, ['run', 'mobile:aab']);
+    const builtAab = path.join(ROOT, 'android', 'app', 'build', 'outputs', 'bundle', 'playRelease', 'app-play-release.aab');
+    if (fs.existsSync(builtAab)) {
+      const destAab = path.join(RELEASE_DIR, `Insiderview-Mobile-${effectiveVersion}-play.aab`);
+      fs.copyFileSync(builtAab, destAab);
+      checksumTargets.push(destAab);
+      console.log(`Copied signed Play AAB -> ${destAab}`);
     }
   }
 

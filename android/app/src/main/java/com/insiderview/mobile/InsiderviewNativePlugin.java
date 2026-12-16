@@ -297,6 +297,14 @@ public class InsiderviewNativePlugin extends Plugin {
 
     @PluginMethod
     public void installCachedUpdate(PluginCall call) {
+        if (!BuildConfig.ALLOW_SELF_UPDATE) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("stage", "error");
+            ret.put("error", "Updates for Google Play builds are managed through Google Play Store.");
+            call.resolve(ret);
+            return;
+        }
         Context ctx = getContext();
         String version = call.getString("version", "latest");
         File apkFile = getUpdateApkFile(ctx, version);
@@ -343,6 +351,14 @@ public class InsiderviewNativePlugin extends Plugin {
      */
     @PluginMethod
     public void downloadAndInstallUpdate(PluginCall call) {
+        if (!BuildConfig.ALLOW_SELF_UPDATE) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("stage", "error");
+            ret.put("error", "Updates for Google Play builds are managed through Google Play Store.");
+            call.resolve(ret);
+            return;
+        }
         final String urlStr = call.getString("url", "");
         final String version = call.getString("version", "latest");
         if (!isTrustedUpdateUrl(urlStr)) {
@@ -683,7 +699,9 @@ public class InsiderviewNativePlugin extends Plugin {
         ret.put("isDebuggable", isDebuggable);
         ret.put("notificationsEnabled", hasNotificationPermission(ctx));
         ret.put("hasFirebaseConfig", fcmResId != 0);
-        ret.put("canInstallUpdates", canRequestPackageInstallsSafe(ctx));
+        ret.put("canInstallUpdates", BuildConfig.ALLOW_SELF_UPDATE && canRequestPackageInstallsSafe(ctx));
+        ret.put("distributionChannel", BuildConfig.DISTRIBUTION_CHANNEL);
+        ret.put("allowSelfUpdate", BuildConfig.ALLOW_SELF_UPDATE);
         int currentRefreshHz = 60;
         int maxRefreshHz = 60;
         try {

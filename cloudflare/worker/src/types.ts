@@ -36,6 +36,8 @@ export interface WorkerEnv {
   FYERS_REDIRECT_URI?: string;
   FYERS_ACCESS_TOKEN?: string;
   FYERS_REFRESH_TOKEN?: string;
+  /** Optional Cloudflare secret_text: Firebase Service Account JSON for FCM HTTP v1 background push alerts */
+  FCM_SERVICE_ACCOUNT_JSON?: string;
 }
 
 export type SyncEntityType = 'drawing' | 'indicator' | 'alert' | 'watchlist' | 'preference';
