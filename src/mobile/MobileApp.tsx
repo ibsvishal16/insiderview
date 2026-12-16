@@ -5,6 +5,8 @@ import {
   Bell,
   Briefcase,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ChevronsRight,
   Cloud,
   CloudOff,
@@ -460,6 +462,7 @@ interface LocalMobileWorkspace {
   favoritesUpdatedAtMs: number;
   showMobileVolumeProfile: boolean;
   vpConfig: MobileVolumeProfileConfig;
+  quickTradeCollapsed?: boolean;
   hapticsEnabled: boolean;
   chartSettings: ChartSettings;
 }
@@ -517,6 +520,7 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
     favoritesUpdatedAtMs: 0,
     showMobileVolumeProfile: false,
     vpConfig: { ...DEFAULT_MOBILE_VP_CONFIG },
+    quickTradeCollapsed: false,
     hapticsEnabled: true,
     chartSettings: { ...DEFAULT_CHART_SETTINGS },
   };
@@ -606,6 +610,7 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
           : 0,
       showMobileVolumeProfile: vpConfig.vrvp,
       vpConfig,
+      quickTradeCollapsed: Boolean(parsed.quickTradeCollapsed),
       hapticsEnabled: parsed.hapticsEnabled !== false,
       chartSettings: sanitizeChartSettings(parsed.chartSettings, DEFAULT_CHART_SETTINGS),
     };
@@ -910,6 +915,7 @@ export const MobileApp: React.FC = () => {
   const [favorites, setFavorites] = useState<string[]>(initial.favorites);
   const [vpConfig, setVpConfig] = useState<MobileVolumeProfileConfig>(initial.vpConfig);
   const showMobileVolumeProfile = vpConfig.vrvp;
+  const [quickTradeCollapsed, setQuickTradeCollapsed] = useState<boolean>(Boolean(initial.quickTradeCollapsed));
   const [objectTreeScope, setObjectTreeScope] = useState<'chart' | 'all'>('chart');
   const [drawingBarPos, setDrawingBarPos] = useState<{ x: number; y: number } | null>(null);
   const chartMainRef = useRef<HTMLElement | null>(null);
@@ -1570,6 +1576,7 @@ export const MobileApp: React.FC = () => {
       favoritesUpdatedAtMs: favoritesUpdatedAtRef.current,
       showMobileVolumeProfile,
       vpConfig,
+      quickTradeCollapsed,
       hapticsEnabled,
       chartSettings,
     }),
@@ -1591,6 +1598,7 @@ export const MobileApp: React.FC = () => {
       favorites,
       showMobileVolumeProfile,
       vpConfig,
+      quickTradeCollapsed,
       hapticsEnabled,
       chartSettings,
     ],
@@ -6594,8 +6602,45 @@ export const MobileApp: React.FC = () => {
                   pointerEvents: 'none',
                 }}
               >
-                {/* Fixed Mobile Top Sell | Lot Stepper | Buy | Limit (MT5 Chart Lines) Bar — Always Visible */}
+                {/* Collapsible Mobile Top Sell | Lot Stepper | Buy | Limit (MT5 Chart Lines) Bar — Hide & Show Right on Chart */}
                 {!isDesktopWeb && !mobileFullscreen && displayPrice !== null && (
+                  quickTradeCollapsed ? (
+                    <button
+                      type="button"
+                      data-testid="mobile-quick-trade-expand-btn"
+                      aria-label="Show Buy/Sell Trade Bar"
+                      title="Show Buy/Sell Trade Bar"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onTouchStart={(e) => e.stopPropagation()}
+                      onClick={() => {
+                        triggerMobileHaptic('light', hapticsEnabled);
+                        setQuickTradeCollapsed(false);
+                      }}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        padding: '4px 8px',
+                        borderRadius: 999,
+                        backgroundColor: P.surface,
+                        border: `1px solid ${P.borderStrong}`,
+                        color: P.textStrong,
+                        fontSize: 10,
+                        fontWeight: 800,
+                        letterSpacing: '0.02em',
+                        cursor: 'pointer',
+                        pointerEvents: 'auto',
+                        boxShadow: '0 4px 12px rgba(0,0,0,0.34)',
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                        <span style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: '#F23645' }} />
+                        <span style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: '#2962FF' }} />
+                      </span>
+                      <span>B/S</span>
+                      <ChevronRight size={12} color={P.muted} />
+                    </button>
+                  ) : (
                   <div
                     data-testid="mobile-quick-trade-bar"
                     onPointerDown={(e) => e.stopPropagation()}
@@ -6909,7 +6954,35 @@ export const MobileApp: React.FC = () => {
                         L2
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      data-testid="mobile-quick-trade-collapse-btn"
+                      aria-label="Collapse Buy/Sell Bar"
+                      title="Collapse Buy/Sell Bar"
+                      onClick={() => {
+                        triggerMobileHaptic('light', hapticsEnabled);
+                        setQuickTradeCollapsed(true);
+                      }}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: 20,
+                        minHeight: 30,
+                        padding: 0,
+                        borderRadius: 6,
+                        border: `1px solid ${P.border}`,
+                        backgroundColor: P.inputBg,
+                        color: P.muted,
+                        cursor: 'pointer',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <ChevronLeft size={13} />
+                    </button>
                   </div>
+                  )
                 )}
                 {activeTool !== 'cursor' && activeTool !== 'crosshair' && (
                   <div

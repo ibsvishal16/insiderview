@@ -361,6 +361,14 @@ describe('Object Tree (Desktop + Web + Mobile), CoinDCX INR, Mobile Buy/Sell Hid
     fireEvent.click(screen.getByTestId('mobile-quick-lot-plus'));
     expect(quickBar.textContent).toContain('2L (60)');
 
+    // Collapsing top Buy/Sell bar right on the chart hides full bar & shows compact B/S expand pill, then restores in 1 tap!
+    fireEvent.click(screen.getByTestId('mobile-quick-trade-collapse-btn'));
+    expect(screen.queryByTestId('mobile-quick-trade-bar')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mobile-quick-trade-expand-btn')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('mobile-quick-trade-expand-btn'));
+    expect(screen.getByTestId('mobile-quick-trade-bar')).toBeInTheDocument();
+    expect(screen.queryByTestId('mobile-quick-trade-expand-btn')).not.toBeInTheDocument();
+
     // Tapping MT5 LIMIT SL·TP plots Entry + SL + TP lines BEFORE placing the order!
     fireEvent.click(screen.getByTestId('mobile-order-line-btn'));
     expect(screen.getByTestId('mobile-order-lines-overlay')).toBeInTheDocument();
