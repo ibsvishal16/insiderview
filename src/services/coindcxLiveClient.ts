@@ -195,6 +195,25 @@ export async function fetchCoinDcxLiveStatus(
   }
 }
 
+const INSTRUMENT_SPEC_CACHE_TTL_MS = 45_000;
+const clientInstrumentSpecCache = new Map<string, { spec: CoinDcxInstrumentSpec; fetchedAtMs: number }>();
+
+export function peekCachedCoinDcxInstrumentSpec(params: {
+  marketType: CoinDcxMarketType;
+  symbol: string;
+  pair?: string;
+  marginCurrency?: CoinDcxMarginCurrency;
+}): CoinDcxInstrumentSpec | null {
+  const key = `${params.marketType}::${(params.pair || params.symbol).toUpperCase()}::${params.marginCurrency || 'INR'}`;
+  const hit = clientInstrumentSpecCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.fetchedAtMs >= INSTRUMENT_SPEC_CACHE_TTL_MS) {
+    clientInstrumentSpecCache.delete(key);
+    return null;
+  }
+  return hit.spec;
+}
+
 export async function fetchCoinDcxInstrumentSpecClient(
   workerUrl: string,
   authToken: string | null | undefined,
@@ -206,6 +225,9 @@ export async function fetchCoinDcxInstrumentSpecClient(
   },
 ): Promise<CoinDcxInstrumentSpec | null> {
   if (!workerUrl || !authToken) return null;
+  const cached = peekCachedCoinDcxInstrumentSpec(params);
+  if (cached) return cached;
+  const cacheKey = `${params.marketType}::${(params.pair || params.symbol).toUpperCase()}::${params.marginCurrency || 'INR'}`;
   try {
     const qs = new URLSearchParams({
       marketType: params.marketType,
@@ -226,7 +248,11 @@ export async function fetchCoinDcxInstrumentSpecClient(
     );
     if (!res.ok) return null;
     const json = (await res.json()) as { ok?: boolean; spec?: CoinDcxInstrumentSpec };
-    return json.ok && json.spec ? json.spec : null;
+    if (json.ok && json.spec) {
+      clientInstrumentSpecCache.set(cacheKey, { spec: json.spec, fetchedAtMs: Date.now() });
+      return json.spec;
+    }
+    return null;
   } catch {
     return null;
   }

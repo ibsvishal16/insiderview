@@ -190,7 +190,7 @@ function generateSafeClientOrderId(): string {
   return `iv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`.slice(0, 36);
 }
 
-export function clampCoinDcxLeverage(raw: unknown, fallback = 5, maxCap = 20): number {
+export function clampCoinDcxLeverage(raw: unknown, fallback = 5, maxCap = 100): number {
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n) || n < 1) return Math.min(maxCap, fallback);
   return Math.min(maxCap, Math.max(1, n));
@@ -888,7 +888,7 @@ async function loadDecryptedCoinDcxCreds(
       apiKey: raw.apiKey,
       apiSecret: raw.apiSecret,
       defaultMarginCurrency: normalizeCoinDcxMarginCurrency(raw.defaultMarginCurrency, 'INR'),
-      defaultLeverage: clampCoinDcxLeverage(raw.defaultLeverage, 5, 20),
+      defaultLeverage: clampCoinDcxLeverage(raw.defaultLeverage, 5, 100),
       defaultMarginMode: normalizeCoinDcxMarginMode(raw.defaultMarginMode, 'isolated'),
       clientLabel: String(raw.clientLabel || row.client_label || maskBrokerLabel(raw.apiKey)),
       savedAtMs: Number(raw.savedAtMs || row.connected_at_ms || Date.now()),
@@ -963,7 +963,7 @@ export async function connectCoinDcxLiveAccount(
   }
 
   const defaultMarginCurrency = normalizeCoinDcxMarginCurrency(input?.defaultMarginCurrency, 'INR');
-  const defaultLeverage = clampCoinDcxLeverage(input?.defaultLeverage, 5, 20);
+  const defaultLeverage = clampCoinDcxLeverage(input?.defaultLeverage, 5, 100);
   const defaultMarginMode = normalizeCoinDcxMarginMode(input?.defaultMarginMode, 'isolated');
 
   let clientLabel = maskBrokerLabel(apiKey);
@@ -1062,7 +1062,7 @@ export async function updateCoinDcxLivePreferences(
     ),
     defaultLeverage:
       input.defaultLeverage !== undefined
-        ? clampCoinDcxLeverage(input.defaultLeverage, creds.defaultLeverage, 20)
+        ? clampCoinDcxLeverage(input.defaultLeverage, creds.defaultLeverage, 100)
         : creds.defaultLeverage,
     defaultMarginMode: normalizeCoinDcxMarginMode(input.defaultMarginMode, creds.defaultMarginMode),
   };

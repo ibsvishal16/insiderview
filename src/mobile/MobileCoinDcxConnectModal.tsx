@@ -13,7 +13,7 @@ import { openNativeExternalBrowser, triggerMobileHaptic } from './mobileNativeBr
 import { useSheetSwipeDismiss } from './useSheetSwipeDismiss';
 import type { MobilePalette } from './MobileScreens';
 
-const LEVERAGE_PRESETS = [1, 2, 3, 5, 10, 15, 20] as const;
+const LEVERAGE_PRESETS = [1, 2, 5, 10, 20, 25, 50, 75, 100] as const;
 
 export const MobileCoinDcxConnectModal: React.FC<{
   open: boolean;
@@ -397,11 +397,21 @@ export const MobileCoinDcxConnectModal: React.FC<{
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span style={{ fontSize: 11.5, fontWeight: 700, color: P.textStrong }}>
-                  Default Futures Leverage
+                  Default Futures Leverage (up to 100x)
                 </span>
                 <span style={{ fontSize: 12, fontWeight: 800, color: '#F59E0B' }}>{leverage}x</span>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 4 }}>
+              <input
+                type="range"
+                aria-label="Default Futures Leverage"
+                min={1}
+                max={100}
+                step={1}
+                value={leverage}
+                onChange={(e) => setLeverage(Math.min(100, Math.max(1, Math.round(Number(e.target.value) || 1))))}
+                style={{ width: '100%', accentColor: '#F59E0B', cursor: 'pointer' }}
+              />
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(9, 1fr)', gap: 3 }}>
                 {LEVERAGE_PRESETS.map((lv) => {
                   const active = leverage === lv;
                   return (
@@ -410,12 +420,12 @@ export const MobileCoinDcxConnectModal: React.FC<{
                       type="button"
                       onClick={() => setLeverage(lv)}
                       style={{
-                        padding: '5px 2px',
+                        padding: '5px 1px',
                         borderRadius: 7,
                         border: `1px solid ${active ? '#F59E0B' : P.border}`,
                         backgroundColor: active ? 'rgba(245,158,11,0.18)' : P.surface,
                         color: active ? '#F59E0B' : P.text,
-                        fontSize: 10.5,
+                        fontSize: 10,
                         fontWeight: 800,
                         cursor: 'pointer',
                       }}

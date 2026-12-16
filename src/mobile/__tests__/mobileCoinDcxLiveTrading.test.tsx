@@ -27,6 +27,7 @@ import { calculateMobileEntryFeeAndMargin } from '../../services/trading/MobileP
 import { buildOptionMarketDepth } from '../../services/trading/DualPaperAccounts';
 import { resolveCoinDcxLiveMarketType } from '../../services/coindcxLiveClient';
 import {
+  buildDynamicCoinDcxLeveragePresets,
   MobileCoinDcxLivePanel,
   MobileCoinDcxOrderConfirmModal,
 } from '../MobileCoinDcxLivePanel';
@@ -909,5 +910,140 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     expect(spotMkt.status).toBe(200);
     expect(spotMkt.body.ok).toBe(true);
     expect(spotMkt.body.orderId).toBe('spot_mkt_1');
+
+    // 5. Supports up to 100x CoinDCX Futures leverage when contract spec allows 100x
+    const spec100x: CoinDcxInstrumentSpec = {
+      ...BTC_FUTURES_INR_SPEC,
+      maxLeverageLong: 100,
+      maxLeverageShort: 100,
+    };
+    const audit100x = computeCoinDcxOrderAudit({
+      spec: spec100x,
+      side: 'BUY',
+      orderType: 'MARKET',
+      quantity: 0.01,
+      price: 43800,
+      leverage: 100,
+      marginCurrency: 'INR',
+      marginMode: 'isolated',
+      availableWalletBalance: 15000,
+    });
+    expect(audit100x.valid).toBe(true);
+    expect(audit100x.effectiveLeverage).toBe(100);
+    expect(audit100x.maxLeverageAllowed).toBe(100);
+    expect(audit100x.initialMarginWallet).toBe(464.28);
+
+    const onConfirm100x = vi.fn();
+    render(
+      <MobileCoinDcxOrderConfirmModal
+        request={{
+          marketType: 'FUTURES',
+          symbol: 'BTCUSDT',
+          pair: 'B-BTC_USDT',
+          side: 'BUY',
+          orderType: 'MARKET',
+          quantity: 0.01,
+          price: 43800,
+          pricePrecision: 1,
+        }}
+        palette={DARK_PALETTE}
+        account={{
+          ok: true,
+          connected: true,
+          usdtInrRate: 106,
+          spotBalances: [],
+          futuresWallets: [
+            {
+              id: 'w1',
+              currency: 'INR',
+              balance: 15000,
+              lockedBalance: 0,
+              crossOrderMargin: 0,
+              crossUserMargin: 0,
+            },
+          ],
+          positions: [],
+          orders: [],
+          fetchedAtMs: Date.now(),
+          warnings: [],
+        }}
+        defaultMarginCurrency="INR"
+        defaultLeverage={50}
+        defaultMarginMode="isolated"
+        initialSpec={spec100x}
+        submitting={false}
+        onConfirm={onConfirm100x}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '100x' }));
+    expect(screen.getByTestId('mobile-coindcx-audit-margin').textContent).toContain('464.28');
+
+    // 6. Per-script dynamic leverage presets tailor directly to each pair's real CoinDCX limit
+    expect(buildDynamicCoinDcxLeveragePresets(5)).toEqual([1, 2, 3, 4, 5]);
+    expect(buildDynamicCoinDcxLeveragePresets(10)).toEqual([1, 2, 3, 5, 7, 10]);
+    expect(buildDynamicCoinDcxLeveragePresets(20)).toEqual([1, 2, 5, 10, 15, 20]);
+    expect(buildDynamicCoinDcxLeveragePresets(25)).toEqual([1, 2, 5, 10, 15, 20, 25]);
+    expect(buildDynamicCoinDcxLeveragePresets(50)).toEqual([1, 2, 5, 10, 20, 25, 35, 50]);
+    expect(buildDynamicCoinDcxLeveragePresets(100)).toEqual([1, 2, 5, 10, 20, 25, 50, 75, 100]);
+
+    const sol5xSpec: CoinDcxInstrumentSpec = {
+      ...BTC_FUTURES_INR_SPEC,
+      pair: 'B-SOL_USDT',
+      symbol: 'SOLUSDT',
+      baseCurrency: 'SOL',
+      maxLeverageLong: 5,
+      maxLeverageShort: 5,
+      minNotional: 6,
+    };
+
+    const { unmount } = render(
+      <MobileCoinDcxOrderConfirmModal
+        request={{
+          marketType: 'FUTURES',
+          symbol: 'SOLUSDT',
+          pair: 'B-SOL_USDT',
+          side: 'BUY',
+          orderType: 'MARKET',
+          quantity: 1,
+          price: 55,
+          pricePrecision: 2,
+        }}
+        palette={DARK_PALETTE}
+        account={{
+          ok: true,
+          connected: true,
+          usdtInrRate: 106,
+          spotBalances: [],
+          futuresWallets: [
+            {
+              id: 'w1',
+              currency: 'INR',
+              balance: 15000,
+              lockedBalance: 0,
+              crossOrderMargin: 0,
+              crossUserMargin: 0,
+            },
+          ],
+          positions: [],
+          orders: [],
+          fetchedAtMs: Date.now(),
+          warnings: [],
+        }}
+        defaultMarginCurrency="INR"
+        defaultLeverage={50}
+        defaultMarginMode="isolated"
+        initialSpec={sol5xSpec}
+        submitting={false}
+        onConfirm={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const presetRow = screen.getAllByTestId('mobile-coindcx-confirm-lev-presets').slice(-1)[0];
+    expect(presetRow.textContent).toContain('5x');
+    expect(presetRow.textContent).not.toContain('25x');
+    expect(presetRow.textContent).not.toContain('100x');
+    expect(screen.getAllByTestId('mobile-coindcx-pair-max-lev').slice(-1)[0].textContent).toContain('B-SOL_USDT Max: 5x');
+    unmount();
   });
 });

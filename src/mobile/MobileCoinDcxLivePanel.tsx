@@ -36,7 +36,37 @@ export interface MobileCoinDcxOrderConfirmRequest {
   tpPrice?: number | null;
 }
 
-const CONFIRM_LEVERAGE_PRESETS = [1, 2, 3, 5, 10, 15, 20] as const;
+const CANDIDATE_LEVERAGE_STEPS = [1, 2, 3, 4, 5, 7, 10, 15, 20, 25, 35, 50, 75, 100] as const;
+
+/**
+ * Generates clean preset leverage pills tailored strictly to that exact CoinDCX script's
+ * live `maxLeverageAllowed` (e.g. SOL 5x -> [1,2,3,4,5], BTC 20x -> [1,2,5,10,15,20], BNB 25x -> [1,2,5,10,15,20,25]).
+ */
+export function buildDynamicCoinDcxLeveragePresets(maxLeverage: number): number[] {
+  const maxInt = Math.max(1, Math.min(200, Math.floor(Number(maxLeverage) || 1)));
+  let pool: number[];
+  if (maxInt <= 5) {
+    pool = [1, 2, 3, 4, 5].filter((v) => v <= maxInt);
+  } else if (maxInt <= 12) {
+    pool = [1, 2, 3, 5, 7, 10, 12].filter((v) => v <= maxInt);
+  } else if (maxInt <= 25) {
+    pool = [1, 2, 5, 10, 15, 20, 25].filter((v) => v <= maxInt);
+  } else if (maxInt <= 50) {
+    pool = [1, 2, 5, 10, 20, 25, 35, 50].filter((v) => v <= maxInt);
+  } else {
+    pool = [1, 2, 5, 10, 20, 25, 50, 75, 100].filter((v) => v <= maxInt);
+  }
+  if (!pool.includes(maxInt)) {
+    pool = [...pool.filter((v) => v < maxInt), maxInt];
+  }
+  // Keep at most 9 cleanly spaced buttons ending on exact maxInt
+  if (pool.length > 9) {
+    pool = [...pool.slice(0, 8), maxInt];
+  }
+  return Array.from(new Set(pool)).sort((a, b) => a - b);
+}
+
+void CANDIDATE_LEVERAGE_STEPS;
 
 function currencySymbol(ccy: string): string {
   return ccy.toUpperCase() === 'INR' ? '₹' : '$';
@@ -100,7 +130,11 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
     if (!request) return;
     setMarginCurrency(defaultMarginCurrency);
     setMarginMode(defaultMarginMode);
-    setLeverage(defaultLeverage);
+    const initMaxLev =
+      initialSpec && initialSpec.marketType === 'FUTURES'
+        ? Math.max(1, Math.floor(request.side === 'BUY' ? initialSpec.maxLeverageLong : initialSpec.maxLeverageShort))
+        : 100;
+    setLeverage(Math.min(initMaxLev, Math.max(1, defaultLeverage)));
     setQtyDraft(String(request.quantity));
     setLiveSpec(initialSpec);
     clientOrderIdRef.current = `iv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`.slice(0, 36);
@@ -113,7 +147,14 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
   }, [request, qtyDraft, leverage, marginCurrency, marginMode]);
 
   useEffect(() => {
-    if (!request || initialSpec || !workerUrl || !authToken) return;
+    if (!request || !workerUrl || !authToken) return;
+    if (initialSpec && initialSpec.marginCurrency === marginCurrency) {
+      const maxLev = Math.max(1, Math.floor(request.side === 'BUY' ? initialSpec.maxLeverageLong : initialSpec.maxLeverageShort));
+      setLiveSpec(initialSpec);
+      setLeverage((prev) => Math.min(maxLev, Math.max(1, prev)));
+      setLoadingSpec(false);
+      return;
+    }
     let active = true;
     setLiveSpec(null);
     setLoadingSpec(true);
@@ -175,8 +216,8 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
       minPrice: 0,
       maxPrice: 0,
       minNotional: isFut ? 10 : inferredQuote === 'INR' ? 100 : 5,
-      maxLeverageLong: isFut ? 20 : 1,
-      maxLeverageShort: isFut ? 20 : 1,
+      maxLeverageLong: isFut ? 100 : 1,
+      maxLeverageShort: isFut ? 100 : 1,
       makerFeePct: isFut ? 0.0236 : inferredQuote === 'INR' ? 0.59 : 0.2006,
       takerFeePct: isFut ? 0.059 : inferredQuote === 'INR' ? 0.59 : 0.2006,
       safetyPercentage: isFut ? 1.5 : 0,
@@ -232,6 +273,10 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
   const wSym = currencySymbol(audit.walletCurrency);
   const qSym = currencySymbol(effectiveSpec.quoteCurrency);
   const canConfirm = !submitting && !loadingSpec && audit.valid;
+  const dynamicLeveragePresets = useMemo(
+    () => buildDynamicCoinDcxLeveragePresets(audit.maxLeverageAllowed),
+    [audit.maxLeverageAllowed],
+  );
 
   return (
     <div
@@ -579,26 +624,61 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 4 }}>
-              {CONFIRM_LEVERAGE_PRESETS.map((lv) => {
-                const disabledLev = lv > audit.maxLeverageAllowed;
-                const active = leverage === lv;
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10.5 }}>
+              <span data-testid="mobile-coindcx-pair-max-lev" style={{ color: P.muted, fontWeight: 700 }}>
+                {loadingSpec
+                  ? `Checking ${effectiveSpec.pair} max leverage...`
+                  : `${effectiveSpec.pair} Max: ${audit.maxLeverageAllowed}x${
+                      effectiveSpec.maxLeverageLong !== effectiveSpec.maxLeverageShort
+                        ? ` (L ${Math.floor(effectiveSpec.maxLeverageLong)}x / S ${Math.floor(effectiveSpec.maxLeverageShort)}x)`
+                        : ''
+                    }`}
+              </span>
+              <span style={{ color: '#F59E0B', fontWeight: 900 }}>{audit.effectiveLeverage}x</span>
+            </div>
+
+            <input
+              type="range"
+              aria-label="Order Leverage"
+              data-testid="mobile-coindcx-confirm-lev-slider"
+              disabled={loadingSpec || audit.maxLeverageAllowed <= 1}
+              min={1}
+              max={Math.max(1, audit.maxLeverageAllowed)}
+              step={1}
+              value={Math.min(Math.max(1, leverage), Math.max(1, audit.maxLeverageAllowed))}
+              onChange={(e) => {
+                const next = Math.round(Number(e.target.value) || 1);
+                setLeverage(Math.min(Math.max(1, audit.maxLeverageAllowed), Math.max(1, next)));
+              }}
+              style={{ width: '100%', accentColor: '#F59E0B', cursor: loadingSpec ? 'wait' : 'pointer' }}
+            />
+
+            <div
+              data-testid="mobile-coindcx-confirm-lev-presets"
+              style={{
+                display: 'grid',
+                gridTemplateColumns: `repeat(${Math.max(1, dynamicLeveragePresets.length)}, 1fr)`,
+                gap: 4,
+              }}
+            >
+              {dynamicLeveragePresets.map((lv) => {
+                const active = audit.effectiveLeverage === lv;
                 return (
                   <button
                     key={lv}
                     type="button"
-                    disabled={disabledLev}
+                    disabled={loadingSpec}
                     onClick={() => setLeverage(lv)}
                     style={{
                       padding: '5px 2px',
                       borderRadius: 7,
                       border: `1px solid ${active ? '#F59E0B' : P.border}`,
                       backgroundColor: active ? 'rgba(245,158,11,0.18)' : P.inputBg,
-                      color: disabledLev ? P.muted : active ? '#F59E0B' : P.text,
-                      opacity: disabledLev ? 0.35 : 1,
+                      color: active ? '#F59E0B' : P.text,
+                      opacity: loadingSpec ? 0.5 : 1,
                       fontSize: 10.5,
                       fontWeight: 800,
-                      cursor: disabledLev ? 'not-allowed' : 'pointer',
+                      cursor: loadingSpec ? 'wait' : 'pointer',
                     }}
                   >
                     {lv}x

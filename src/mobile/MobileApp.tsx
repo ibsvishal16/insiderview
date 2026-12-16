@@ -162,8 +162,10 @@ import {
 import {
   cancelCoinDcxLiveOrderRequest,
   exitCoinDcxLivePosition,
+  fetchCoinDcxInstrumentSpecClient,
   fetchCoinDcxLiveAccountSnapshot,
   fetchCoinDcxLiveStatus,
+  peekCachedCoinDcxInstrumentSpec,
   resolveCoinDcxLiveMarketType,
   submitCoinDcxLiveOrder,
   type CoinDcxLiveAccount,
@@ -172,6 +174,7 @@ import {
   type CoinDcxMarginMode,
   type CoinDcxMarketType,
 } from '../services/coindcxLiveClient';
+import type { CoinDcxInstrumentSpec } from '../services/trading/CoinDcxRealMath';
 import type {
   MobileOptionLeg,
   MobileOptionStrikeRow,
@@ -1060,6 +1063,7 @@ export const MobileApp: React.FC = () => {
   const [coinDcxLiveStatus, setCoinDcxLiveStatus] = useState<CoinDcxLiveStatus | null>(null);
   const [coinDcxLiveAccount, setCoinDcxLiveAccount] = useState<CoinDcxLiveAccount | null>(null);
   const [coinDcxLiveLoading, setCoinDcxLiveLoading] = useState(false);
+  const [activeCoinDcxFuturesSpec, setActiveCoinDcxFuturesSpec] = useState<CoinDcxInstrumentSpec | null>(null);
   const coinDcxRefreshSeqRef = useRef(0);
   const inFlightCoinDcxExitIdsRef = useRef<Set<string>>(new Set());
   const inFlightCoinDcxCancelIdsRef = useRef<Set<string>>(new Set());
@@ -4094,6 +4098,60 @@ export const MobileApp: React.FC = () => {
   }, [allowCoinDcxRealTrading, coinDcxLiveStatus?.connected, activeSymbol]);
 
   const isCoinDcxLiveActiveOnChart = activeCoinDcxLiveMarket !== null && coinDcxExecutionMode === 'LIVE';
+
+  useEffect(() => {
+    if (
+      !allowCoinDcxRealTrading ||
+      !cloudState.token ||
+      !coinDcxLiveStatus?.connected ||
+      activeCoinDcxLiveMarket !== 'FUTURES'
+    ) {
+      setActiveCoinDcxFuturesSpec(null);
+      return;
+    }
+    const marginCurrency = coinDcxLiveStatus.defaultMarginCurrency || 'INR';
+    const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+    const cached = peekCachedCoinDcxInstrumentSpec({
+      marketType: 'FUTURES',
+      symbol: activeSymbol.symbol,
+      pair: activeSymbol.providerPair,
+      marginCurrency,
+    });
+    if (cached) {
+      setActiveCoinDcxFuturesSpec(cached);
+      return;
+    }
+    let active = true;
+    void fetchCoinDcxInstrumentSpecClient(workerUrl, cloudState.token, {
+      marketType: 'FUTURES',
+      symbol: activeSymbol.symbol,
+      pair: activeSymbol.providerPair,
+      marginCurrency,
+    }).then((spec) => {
+      if (active) setActiveCoinDcxFuturesSpec(spec);
+    });
+    return () => {
+      active = false;
+    };
+  }, [
+    allowCoinDcxRealTrading,
+    cloudState.token,
+    cloudState.serverUrl,
+    coinDcxLiveStatus?.connected,
+    coinDcxLiveStatus?.defaultMarginCurrency,
+    activeCoinDcxLiveMarket,
+    activeSymbol.symbol,
+    activeSymbol.providerPair,
+  ]);
+
+  const activeCoinDcxMaxLeverage = useMemo(() => {
+    if (activeCoinDcxLiveMarket !== 'FUTURES' || !activeCoinDcxFuturesSpec) return null;
+    const maxL = Math.max(
+      1,
+      Math.floor(Math.max(activeCoinDcxFuturesSpec.maxLeverageLong, activeCoinDcxFuturesSpec.maxLeverageShort)),
+    );
+    return Number.isFinite(maxL) ? maxL : null;
+  }, [activeCoinDcxLiveMarket, activeCoinDcxFuturesSpec]);
 
   const requestCoinDcxLiveOrderConfirmation = useCallback(
     (req: MobileCoinDcxOrderConfirmRequest) => {
@@ -7370,7 +7428,13 @@ export const MobileApp: React.FC = () => {
                       >
                         <span>{isCoinDcxLiveActiveOnChart ? 'LIVE' : 'PAPER'}</span>
                         <span style={{ fontSize: 8, opacity: 0.9 }}>
-                          {isCoinDcxLiveActiveOnChart ? 'REAL' : 'SIM'}
+                          {isCoinDcxLiveActiveOnChart
+                            ? activeCoinDcxMaxLeverage
+                              ? `MAX ${activeCoinDcxMaxLeverage}x`
+                              : 'REAL'
+                            : activeCoinDcxMaxLeverage
+                              ? `${activeCoinDcxMaxLeverage}x SIM`
+                              : 'SIM'}
                         </span>
                       </button>
                     )}
@@ -11237,6 +11301,14 @@ export const MobileApp: React.FC = () => {
             defaultMarginCurrency={coinDcxLiveStatus?.defaultMarginCurrency || 'INR'}
             defaultLeverage={coinDcxLiveStatus?.defaultLeverage || 5}
             defaultMarginMode={coinDcxLiveStatus?.defaultMarginMode || 'isolated'}
+            initialSpec={
+              pendingCoinDcxConfirm?.marketType === 'FUTURES' &&
+              activeCoinDcxFuturesSpec &&
+              activeCoinDcxFuturesSpec.symbol.toUpperCase() ===
+                pendingCoinDcxConfirm.symbol.replace(/^COINDCX_FUTURES:/i, '').toUpperCase()
+                ? activeCoinDcxFuturesSpec
+                : null
+            }
             submitting={coinDcxSubmittingOrder}
             onConfirm={(opts) => void handleExecuteConfirmedCoinDcxOrder(opts)}
             onClose={() => {
