@@ -344,20 +344,33 @@ describe('Object Tree (Desktop + Web + Mobile), CoinDCX INR, Mobile Buy/Sell Hid
       mobileView = render(<MobileApp />);
     });
 
-    // Bottom Buy/Sell Bar is visible -> click Hide -> disappears and shows 1-tap restore pill -> click restore -> back!
-    expect(screen.getByTestId('mobile-dhan-option-trade-bar')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('mobile-dhan-hide-trade-bar-btn'));
+    // Bottom Option Buy/Sell bar is REMOVED; Top Quick Buy/Sell bar is ALWAYS FIXED (no hide button!)
     expect(screen.queryByTestId('mobile-dhan-option-trade-bar')).not.toBeInTheDocument();
-    expect(screen.getByTestId('mobile-dhan-show-trade-bar-btn')).toBeInTheDocument();
+    expect(screen.queryByTestId('mobile-dhan-hide-trade-bar-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mobile-quick-trade-hide-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mobile-nav-vp')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId('mobile-dhan-show-trade-bar-btn'));
-    expect(screen.getByTestId('mobile-dhan-option-trade-bar')).toBeInTheDocument();
+    // Chart Type button is now in the bottom tools strip alongside Timeframe, Indicators, Draw, Objects, Alerts
+    const toolsStrip = screen.getByTestId('mobile-chart-tools-strip');
+    expect(toolsStrip.querySelector('[data-testid="mobile-chart-type-btn"]')).toBeTruthy();
 
-    // Quick Buy/Sell inline Hide works too
-    if (screen.queryByTestId('mobile-quick-trade-bar')) {
-      fireEvent.click(screen.getByTestId('mobile-quick-trade-hide-btn'));
-      expect(screen.queryByTestId('mobile-quick-trade-bar')).not.toBeInTheDocument();
-    }
+    // Top Quick Buy/Sell bar displays symbol-aware lot size (NSE BANKNIFTY Option = 1L / 30 qty) & MT5 Limit button
+    const quickBar = screen.getByTestId('mobile-quick-trade-bar');
+    expect(quickBar.textContent).toContain('1L (30)');
+    expect(screen.getByTestId('mobile-quick-lot-unit').textContent).toContain('NSE (₹)');
+    fireEvent.click(screen.getByTestId('mobile-quick-lot-plus'));
+    expect(quickBar.textContent).toContain('2L (60)');
+
+    // Tapping MT5 LIMIT SL·TP plots Entry + SL + TP lines BEFORE placing the order!
+    fireEvent.click(screen.getByTestId('mobile-order-line-btn'));
+    expect(screen.getByTestId('mobile-order-lines-overlay')).toBeInTheDocument();
+    expect(screen.getByTestId('mobile-order-line-draft-entry')).toBeInTheDocument();
+    expect(screen.getByTestId('mobile-order-line-draft-sl')).toBeInTheDocument();
+    expect(screen.getByTestId('mobile-order-line-draft-tp')).toBeInTheDocument();
+
+    // Confirming places the Limit order cleanly & closes draft planner
+    fireEvent.click(screen.getByTestId('mobile-order-line-confirm-btn'));
+    expect(screen.queryByTestId('mobile-order-line-draft-entry')).not.toBeInTheDocument();
 
     // Open Mobile Object Tree bottom sheet from bottom chart tools strip
     fireEvent.click(screen.getByTestId('mobile-nav-objects'));

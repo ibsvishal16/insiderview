@@ -284,7 +284,8 @@ describe('Web Terminal Historical Pagination, IndexedDB Cache & Responsive Deskt
     fireEvent.click(screen.getByTestId('mobile-ct-opt-heikin-ashi'));
     expect(screen.getByTestId('mobile-nav-draw')).toBeInTheDocument();
     expect(screen.getByTestId('mobile-nav-alerts')).toBeInTheDocument();
-    expect(screen.getByTestId('mobile-nav-vp')).toBeInTheDocument();
+    // VP button removed from bottom chart strip (Volume Profile is accessed from Indicators menu)
+    expect(screen.queryByTestId('mobile-nav-vp')).not.toBeInTheDocument();
     expect(screen.getByTestId('mobile-tv-tabbar')).toBeInTheDocument();
     expect(screen.queryByTestId('web-left-drawing-rail')).not.toBeInTheDocument();
 

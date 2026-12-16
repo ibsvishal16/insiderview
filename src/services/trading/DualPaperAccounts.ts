@@ -135,6 +135,8 @@ export interface SyncedPaperPosition {
   /** Units per lot (e.g. NIFTY = 75, BANKNIFTY = 30) */
   lotSize?: number;
   entryPrice: number;
+  slPrice?: number | null;
+  tpPrice?: number | null;
   marginUsed?: number;
   /** Real broker entry brokerage/commission + statutory taxes in account currency */
   entryFee?: number;
@@ -163,7 +165,7 @@ export interface SyncedPaperClosedTrade {
   grossPnl?: number;
   /** Total round-trip brokerage, commission & statutory taxes */
   feesPaid?: number;
-  reason?: 'CLOSE_MARKET' | 'EXPIRY';
+  reason?: 'CLOSE_MARKET' | 'EXPIRY' | 'SL' | 'TP';
   closedAtMs: number;
 }
 

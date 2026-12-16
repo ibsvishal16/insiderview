@@ -329,6 +329,36 @@ describe('MobileOptionChainScreen (NSE & CoinDCX only)', () => {
               signal: 'STRONG_ACCUMULATION',
               accumulationScore: 88,
             },
+            {
+              symbol: 'TCS',
+              closePrice: 4120.0,
+              priceChgPct: 1.12,
+              delivPct: 72.1,
+              avg5dDelivPct: 58.2,
+              delivDeltaPct: 13.9,
+              tradedQty: 800_000,
+              delivQty: 576_800,
+              volRatio: 1.65,
+              delivValueCr: 237.6,
+              turnoverCr: 329.6,
+              signal: 'STRONG_ACCUMULATION',
+              accumulationScore: 91,
+            },
+            {
+              symbol: 'HDFCBANK',
+              closePrice: 1742.0,
+              priceChgPct: 0.75,
+              delivPct: 64.5,
+              avg5dDelivPct: 55.0,
+              delivDeltaPct: 9.5,
+              tradedQty: 2_000_000,
+              delivQty: 1_290_000,
+              volRatio: 1.44,
+              delivValueCr: 224.7,
+              turnoverCr: 348.4,
+              signal: 'HIGH_DELIVERY',
+              accumulationScore: 81,
+            },
           ],
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -350,10 +380,33 @@ describe('MobileOptionChainScreen (NSE & CoinDCX only)', () => {
 
     await waitFor(() => {
       expect(screen.getByText('RELIANCE')).toBeTruthy();
+      expect(screen.getByText('TCS')).toBeTruthy();
+      expect(screen.getByText('HDFCBANK')).toBeTruthy();
     });
     expect(screen.getByTestId('mobile-scanner-inline-status').textContent).toContain(
       'Using last NSE Bhavcopy snapshot.',
     );
+
+    // 1. Delivery % Dropdown switches 40 -> 60% and queries backend with minDelivPct=60
+    fireEvent.change(screen.getByTestId('mobile-delivery-minpct-select'), { target: { value: '60' } });
+    await waitFor(() => {
+      expect(seenUrls.some((u) => u.includes('minDelivPct=60'))).toBe(true);
+    });
+
+    // 2. Sector Dropdown filters cleanly to IT (shows TCS only, hides RELIANCE & HDFCBANK)
+    fireEvent.change(screen.getByTestId('mobile-delivery-sector-select'), { target: { value: 'IT' } });
+    expect(screen.getByText('TCS')).toBeTruthy();
+    expect(screen.queryByText('RELIANCE')).toBeNull();
+    expect(screen.queryByText('HDFCBANK')).toBeNull();
+
+    // Switch Sector to Bank -> shows HDFCBANK only
+    fireEvent.change(screen.getByTestId('mobile-delivery-sector-select'), { target: { value: 'BANK' } });
+    expect(screen.getByText('HDFCBANK')).toBeTruthy();
+    expect(screen.queryByText('TCS')).toBeNull();
+
+    // Switch back to All Sectors -> shows all stocks again
+    fireEvent.change(screen.getByTestId('mobile-delivery-sector-select'), { target: { value: 'ALL' } });
+    expect(screen.getByText('RELIANCE')).toBeTruthy();
 
     fireEvent.click(screen.getByTestId('mobile-delivery-filter-strong_accumulation'));
     await waitFor(() => {

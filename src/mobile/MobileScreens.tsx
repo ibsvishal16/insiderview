@@ -1,8 +1,6 @@
 import React, { Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   ArrowDownToLine,
-  BarChart3,
   Bell,
   Briefcase,
   CheckCircle2,
@@ -53,6 +51,10 @@ import {
 import { APP_VERSION } from '../utils/appVersion';
 import type { MobileUpdateCheckResult } from './mobileAppUpdater';
 import type { MobileSymbolEntry, WatchlistQuoteItem } from './mobileMarketFeed';
+import {
+  formatPendingOrderTypeLabel,
+  type MobilePendingOrder,
+} from './MobileOrderLinesOverlay';
 import { getMobileRuntimeLabel, isNativeCapacitorApp, openNativeExternalBrowser } from './mobileNativeBridge';
 import type { MobileTelemetrySnapshot } from './mobileTelemetry';
 
@@ -95,6 +97,8 @@ export interface MobilePaperPosition {
   entryFee?: number;
   multiplier?: number;
   entryPrice: number;
+  slPrice?: number | null;
+  tpPrice?: number | null;
   openedAtMs: number;
   pricePrecision?: number;
   optionMeta?: SyncedOptionContractMeta;
@@ -115,7 +119,7 @@ export interface MobileClosedTrade {
   pnl: number;
   grossPnl?: number;
   feesPaid?: number;
-  reason?: 'CLOSE_MARKET' | 'EXPIRY';
+  reason?: 'CLOSE_MARKET' | 'EXPIRY' | 'SL' | 'TP';
   closedAtMs: number;
 }
 
@@ -1087,10 +1091,12 @@ export const MobileTradeAlertsScreen: React.FC<{
   paperEquity: number;
   openUnrealizedPnl: number;
   positions: MobilePaperPosition[];
+  pendingOrders?: MobilePendingOrder[];
   closedTrades: MobileClosedTrade[];
   quotes: Record<string, WatchlistQuoteItem>;
   nowMs?: number;
   onClosePosition: (pos: MobilePaperPosition) => void;
+  onCancelPendingOrder?: (orderId: string) => void;
   onResetPaperAccount: (accountId: PaperAccountId) => void;
   onSetPaperAccountBalance?: (accountId: PaperAccountId, newBalance: number) => void;
   onOpenChartSymbol: (instrumentId: string) => void;
@@ -1104,10 +1110,12 @@ export const MobileTradeAlertsScreen: React.FC<{
   onSelectPaperAccount,
   paperWallets,
   positions,
+  pendingOrders = [],
   closedTrades,
   quotes,
   nowMs,
   onClosePosition,
+  onCancelPendingOrder,
   onResetPaperAccount,
   onSetPaperAccountBalance,
   onOpenChartSymbol,
@@ -1163,6 +1171,19 @@ export const MobileTradeAlertsScreen: React.FC<{
           }) === activePaperAccountId,
       ),
     [positions, activePaperAccountId],
+  );
+
+  const accountPendingOrders = useMemo(
+    () =>
+      pendingOrders.filter(
+        (o) =>
+          normalizePaperAccountId(o.accountId, {
+            instrumentId: o.instrumentId,
+            symbol: o.symbol,
+            currency: o.currency,
+          }) === activePaperAccountId,
+      ),
+    [pendingOrders, activePaperAccountId],
   );
 
   const accountClosedTrades = useMemo(
@@ -1568,6 +1589,96 @@ export const MobileTradeAlertsScreen: React.FC<{
               </div>
             </div>
 
+            {/* Pending Limit / Stop Orders (Filtered strictly to Selected Broker!) */}
+            {accountPendingOrders.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: P.muted, textTransform: 'uppercase' }}>
+                  {activeMeta.label} · Pending Limit Orders ({accountPendingOrders.length})
+                </div>
+                {accountPendingOrders.map((ord) => (
+                  <div
+                    key={ord.id}
+                    data-testid={`mobile-paper-pending-${ord.id}`}
+                    style={{
+                      padding: '10px 11px',
+                      borderRadius: 10,
+                      backgroundColor: P.surface,
+                      border: `1px dashed ${ord.side === 'LONG' ? 'rgba(56,189,248,0.55)' : 'rgba(251,113,133,0.55)'}`,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenChartSymbol(ord.instrumentId)}
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        padding: 0,
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 3,
+                        minWidth: 0,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 13, color: P.textStrong }}>{ord.symbol}</strong>
+                        <span
+                          style={{
+                            fontSize: 9.5,
+                            fontWeight: 800,
+                            padding: '2px 6px',
+                            borderRadius: 4,
+                            backgroundColor: ord.side === 'LONG' ? 'rgba(56,189,248,0.16)' : 'rgba(251,113,133,0.16)',
+                            color: ord.side === 'LONG' ? '#38BDF8' : '#FB7185',
+                          }}
+                        >
+                          {formatPendingOrderTypeLabel(ord.orderType)} ·{' '}
+                          {ord.lots && ord.lotSize && ord.lotSize > 1
+                            ? `${ord.lots}L (${ord.qty})`
+                            : ord.accountId === 'exness_usd'
+                              ? `${ord.qty}L`
+                              : ord.qty}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: P.muted, fontVariantNumeric: 'tabular-nums' }}>
+                        Entry <b style={{ color: P.textStrong }}>{formatCompactPrice(ord.limitPrice, ord.pricePrecision)}</b>
+                        {typeof ord.slPrice === 'number' && ord.slPrice > 0 && (
+                          <> · <span style={{ color: P.red }}>SL {formatCompactPrice(ord.slPrice, ord.pricePrecision)}</span></>
+                        )}
+                        {typeof ord.tpPrice === 'number' && ord.tpPrice > 0 && (
+                          <> · <span style={{ color: P.green }}>TP {formatCompactPrice(ord.tpPrice, ord.pricePrecision)}</span></>
+                        )}
+                      </div>
+                    </button>
+                    {onCancelPendingOrder && (
+                      <button
+                        type="button"
+                        onClick={() => onCancelPendingOrder(ord.id)}
+                        style={{
+                          padding: '5px 10px',
+                          borderRadius: 6,
+                          border: `1px solid ${P.borderStrong}`,
+                          backgroundColor: P.surfaceAlt,
+                          color: sem.dangerText,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          flexShrink: 0,
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* Open Positions List (Filtered strictly to Selected Broker!) */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
               <div style={{ fontSize: 11, fontWeight: 700, color: P.muted, textTransform: 'uppercase' }}>
@@ -1696,6 +1807,21 @@ export const MobileTradeAlertsScreen: React.FC<{
                             Gross {formatPaperCurrency(evalRes.grossPnl, posCcy, true)} · {evalRes.brokerLabel} Fees{' '}
                             <b style={{ color: sem.warningText }}>-{formatPaperCurrency(evalRes.totalFees, posCcy)}</b>
                           </span>
+                          {(pos.slPrice || pos.tpPrice) && (
+                            <span style={{ fontSize: 10, color: P.muted, fontVariantNumeric: 'tabular-nums' }}>
+                              {pos.slPrice ? (
+                                <span style={{ color: P.red, fontWeight: 700 }}>
+                                  SL {formatCompactPrice(pos.slPrice, prec)}
+                                </span>
+                              ) : null}
+                              {pos.slPrice && pos.tpPrice ? ' · ' : ''}
+                              {pos.tpPrice ? (
+                                <span style={{ color: P.green, fontWeight: 700 }}>
+                                  TP {formatCompactPrice(pos.tpPrice, prec)}
+                                </span>
+                              ) : null}
+                            </span>
+                          )}
                         </div>
                         <button
                           type="button"
@@ -1821,12 +1947,12 @@ export const MobileMenuScreen: React.FC<{
   cloudState: CloudSyncState;
   theme: MobileThemeMode;
   onChangeTheme: (t: MobileThemeMode) => void;
-  showQuickTradeOverlay: boolean;
-  onToggleQuickTradeOverlay: () => void;
+  showQuickTradeOverlay?: boolean;
+  onToggleQuickTradeOverlay?: () => void;
   showBottomTradeBar?: boolean;
   onToggleBottomTradeBar?: () => void;
-  showVolumeProfile: boolean;
-  onToggleVolumeProfile: () => void;
+  showVolumeProfile?: boolean;
+  onToggleVolumeProfile?: () => void;
   hapticsEnabled: boolean;
   onToggleHaptics: () => void;
   notificationsEnabled?: boolean;
@@ -1848,12 +1974,6 @@ export const MobileMenuScreen: React.FC<{
   cloudState,
   theme,
   onChangeTheme,
-  showQuickTradeOverlay,
-  onToggleQuickTradeOverlay,
-  showBottomTradeBar = true,
-  onToggleBottomTradeBar,
-  showVolumeProfile,
-  onToggleVolumeProfile,
   hapticsEnabled,
   onToggleHaptics,
   notificationsEnabled = false,
@@ -2629,34 +2749,6 @@ export const MobileMenuScreen: React.FC<{
       >
         <div style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>Chart &amp; Native Preferences</div>
         {[
-          {
-            id: 'vp',
-            label: 'Volume Profile (VRVP) Overlay',
-            desc: 'Right-edge visible range histogram & POC',
-            icon: BarChart3,
-            active: showVolumeProfile,
-            onToggle: onToggleVolumeProfile,
-          },
-          {
-            id: 'quicktrade',
-            label: 'Chart Quick Buy / Sell Bar',
-            desc: '1-tap simulated Buy & Sell pills on chart',
-            icon: Activity,
-            active: showQuickTradeOverlay,
-            onToggle: onToggleQuickTradeOverlay,
-          },
-          ...(onToggleBottomTradeBar
-            ? [
-                {
-                  id: 'bottomtradebar',
-                  label: 'Bottom Option Buy / Sell Bar',
-                  desc: 'Show Sell / Lot / Buy order strip below option charts',
-                  icon: Briefcase,
-                  active: showBottomTradeBar,
-                  onToggle: onToggleBottomTradeBar,
-                },
-              ]
-            : []),
           {
             id: 'haptics',
             label: 'Haptic Tactile Feedback',

@@ -129,7 +129,6 @@ import {
   PAPER_ACCOUNT_IDS,
   PAPER_ACCOUNT_META,
   buildMobileOptionInstrumentId,
-  calculateIndianBrokerMargin,
   createDefaultPaperWallets,
   formatPaperCurrency,
   getIndianLotSize,
@@ -157,6 +156,18 @@ import type {
   MobileOptionsProvider,
 } from './MobileOptionChainScreen';
 import { MobileDrawingOverlay, type MobileDrawingToolId } from './MobileDrawingOverlay';
+import {
+  MobileOrderLinesOverlay,
+  computeDefaultOrderPlan,
+  formatMobileOrderLotSummary,
+  formatMobileOrderQtyDisplay,
+  formatPendingOrderTypeLabel,
+  getMobileSymbolOrderSizing,
+  resolvePendingOrderType,
+  stepMobileOrderQty,
+  type MobileDraftOrderPlan,
+  type MobilePendingOrder,
+} from './MobileOrderLinesOverlay';
 import {
   MobileCandleSettingsModal,
   MobileDrawingAlertModal,
@@ -442,14 +453,13 @@ interface LocalMobileWorkspace {
   activePaperAccountId: PaperAccountId;
   paperAccountsUpdatedAtMs: number;
   paperPositions: WebPaperPosition[];
+  pendingOrders?: MobilePendingOrder[];
   closedTrades: MobileClosedTrade[];
   customOptionSymbols: MobileSymbolEntry[];
   favorites: string[];
   favoritesUpdatedAtMs: number;
   showMobileVolumeProfile: boolean;
   vpConfig: MobileVolumeProfileConfig;
-  showMobileQuickTrade: boolean;
-  showMobileBottomTradeBar: boolean;
   hapticsEnabled: boolean;
   chartSettings: ChartSettings;
 }
@@ -500,14 +510,13 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
     activePaperAccountId: 'exness_usd',
     paperAccountsUpdatedAtMs: 0,
     paperPositions: [],
+    pendingOrders: [],
     closedTrades: [],
     customOptionSymbols: [],
     favorites: [...DEFAULT_MOBILE_FAVORITES],
     favoritesUpdatedAtMs: 0,
     showMobileVolumeProfile: false,
     vpConfig: { ...DEFAULT_MOBILE_VP_CONFIG },
-    showMobileQuickTrade: true,
-    showMobileBottomTradeBar: true,
     hapticsEnabled: true,
     chartSettings: { ...DEFAULT_CHART_SETTINGS },
   };
@@ -587,6 +596,7 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
           ? parsed.paperAccountsUpdatedAtMs
           : 0,
       paperPositions: normalizedPositions,
+      pendingOrders: Array.isArray(parsed.pendingOrders) ? parsed.pendingOrders : [],
       closedTrades: normalizedClosedTrades,
       customOptionSymbols: Array.isArray(parsed.customOptionSymbols) ? parsed.customOptionSymbols.slice(0, 24) : [],
       favorites: Array.isArray(parsed.favorites) ? parsed.favorites : fallback.favorites,
@@ -596,8 +606,6 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
           : 0,
       showMobileVolumeProfile: vpConfig.vrvp,
       vpConfig,
-      showMobileQuickTrade: parsed.showMobileQuickTrade !== false,
-      showMobileBottomTradeBar: parsed.showMobileBottomTradeBar !== false,
       hapticsEnabled: parsed.hapticsEnabled !== false,
       chartSettings: sanitizeChartSettings(parsed.chartSettings, DEFAULT_CHART_SETTINGS),
     };
@@ -881,12 +889,17 @@ export const MobileApp: React.FC = () => {
   const [paperPositions, setPaperPositions] = useState<WebPaperPosition[]>(initial.paperPositions);
   const paperPositionsRef = useRef<WebPaperPosition[]>(paperPositions);
   paperPositionsRef.current = paperPositions;
+  const [pendingOrders, setPendingOrders] = useState<MobilePendingOrder[]>(initial.pendingOrders ?? []);
+  const pendingOrdersRef = useRef<MobilePendingOrder[]>(pendingOrders);
+  pendingOrdersRef.current = pendingOrders;
+  const [draftOrderPlan, setDraftOrderPlan] = useState<MobileDraftOrderPlan | null>(null);
+  const [mobileOrderQty, setMobileOrderQty] = useState<number>(0.1);
+  const [mobileOrderQtyText, setMobileOrderQtyText] = useState<string>('0.10');
   const [paperEvalNowMs, setPaperEvalNowMs] = useState<number>(() => Date.now());
   const [closedTrades, setClosedTrades] = useState<MobileClosedTrade[]>(initial.closedTrades);
   const closedTradesRef = useRef<MobileClosedTrade[]>(closedTrades);
   closedTradesRef.current = closedTrades;
   const [customOptionSymbols, setCustomOptionSymbols] = useState<MobileSymbolEntry[]>(initial.customOptionSymbols);
-  const [chartOptionLots, setChartOptionLots] = useState<number>(1);
   const [chartDepthSheetOpen, setChartDepthSheetOpen] = useState<boolean>(false);
   const [paperQtyInput, setPaperQtyInput] = useState('0.1');
   const [mobilePrimaryTab, setMobilePrimaryTab] = useState<MobilePrimaryTab>('chart');
@@ -898,17 +911,6 @@ export const MobileApp: React.FC = () => {
   const [favorites, setFavorites] = useState<string[]>(initial.favorites);
   const [vpConfig, setVpConfig] = useState<MobileVolumeProfileConfig>(initial.vpConfig);
   const showMobileVolumeProfile = vpConfig.vrvp;
-  const setShowMobileVolumeProfile = useCallback(
-    (updater: boolean | ((prev: boolean) => boolean)) => {
-      setVpConfig((prev) => ({
-        ...prev,
-        vrvp: typeof updater === 'function' ? updater(prev.vrvp) : updater,
-      }));
-    },
-    [],
-  );
-  const [showMobileQuickTrade, setShowMobileQuickTrade] = useState(initial.showMobileQuickTrade);
-  const [showMobileBottomTradeBar, setShowMobileBottomTradeBar] = useState(initial.showMobileBottomTradeBar);
   const [objectTreeScope, setObjectTreeScope] = useState<'chart' | 'all'>('chart');
   const [drawingBarPos, setDrawingBarPos] = useState<{ x: number; y: number } | null>(null);
   const chartMainRef = useRef<HTMLElement | null>(null);
@@ -1368,8 +1370,17 @@ export const MobileApp: React.FC = () => {
   const activeSymbolRef = useRef<MobileSymbolEntry>(activeSymbol);
   activeSymbolRef.current = activeSymbol;
 
+  const activeOrderSizing = useMemo(
+    () => getMobileSymbolOrderSizing(activeSymbol, liveActiveQuote?.price ?? watchlistQuotes[activeSymbol.id]?.price ?? null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeSymbol.id, activeSymbol.provider, activeSymbol.productType, activeSymbol.optionMeta?.lotSize],
+  );
+
   useEffect(() => {
-    setChartOptionLots(1);
+    const defSizing = getMobileSymbolOrderSizing(activeSymbolRef.current, null);
+    setMobileOrderQty(defSizing.defaultQty);
+    setMobileOrderQtyText(formatMobileOrderQtyDisplay(defSizing.defaultQty, defSizing));
+    setDraftOrderPlan(null);
     setChartDepthSheetOpen(false);
   }, [selectedInstrumentId]);
 
@@ -1550,14 +1561,13 @@ export const MobileApp: React.FC = () => {
       activePaperAccountId,
       paperAccountsUpdatedAtMs: paperAccountsUpdatedAtRef.current,
       paperPositions,
+      pendingOrders,
       closedTrades,
       customOptionSymbols: customOptionSymbols.slice(0, 24),
       favorites,
       favoritesUpdatedAtMs: favoritesUpdatedAtRef.current,
       showMobileVolumeProfile,
       vpConfig,
-      showMobileQuickTrade,
-      showMobileBottomTradeBar,
       hapticsEnabled,
       chartSettings,
     }),
@@ -1573,13 +1583,12 @@ export const MobileApp: React.FC = () => {
       paperWallets,
       activePaperAccountId,
       paperPositions,
+      pendingOrders,
       closedTrades,
       customOptionSymbols,
       favorites,
       showMobileVolumeProfile,
       vpConfig,
-      showMobileQuickTrade,
-      showMobileBottomTradeBar,
       hapticsEnabled,
       chartSettings,
     ],
@@ -3408,7 +3417,6 @@ export const MobileApp: React.FC = () => {
       const entry = registerOptionSymbolEntry(meta);
       setActivePaperAccountId(isNse ? 'nse_inr' : 'coindcx_usd');
       setSelectedInstrumentId(entry.id);
-      setChartOptionLots(1);
       setMobilePrimaryTab('chart');
     },
     [hapticsEnabled, registerOptionSymbolEntry],
@@ -3601,65 +3609,78 @@ export const MobileApp: React.FC = () => {
     });
   }, [hapticsEnabled]);
 
-  const handlePlacePaperTrade = (side: 'LONG' | 'SHORT', qtyOrLotsOverride?: number) => {
-    const isOption = activeSymbol.productType === 'OPTIONS' || Boolean(activeSymbol.optionMeta);
+  const handlePlacePaperTrade = (
+    side: 'LONG' | 'SHORT',
+    qtyOrLotsOverride?: number,
+    orderOpts?: {
+      slPrice?: number | null;
+      tpPrice?: number | null;
+      entryPriceOverride?: number;
+      symbolOverride?: MobileSymbolEntry;
+      silentPrefix?: string;
+    },
+  ): boolean => {
+    const targetSym = orderOpts?.symbolOverride ?? activeSymbol;
+    const isOption = targetSym.productType === 'OPTIONS' || Boolean(targetSym.optionMeta);
     const quotePx =
-      isOption && side === 'LONG' && liveActiveQuote?.ask && liveActiveQuote.ask > 0
-        ? liveActiveQuote.ask
-        : isOption && side === 'SHORT' && liveActiveQuote?.bid && liveActiveQuote.bid > 0
-          ? liveActiveQuote.bid
-          : liveQuotePrice;
+      orderOpts?.entryPriceOverride !== undefined
+        ? orderOpts.entryPriceOverride
+        : isOption && side === 'LONG' && liveActiveQuote?.ask && liveActiveQuote.ask > 0
+          ? liveActiveQuote.ask
+          : isOption && side === 'SHORT' && liveActiveQuote?.bid && liveActiveQuote.bid > 0
+            ? liveActiveQuote.bid
+            : liveQuotePrice;
     const px = quotePx ?? latestBar?.close ?? null;
-    const rawQty = qtyOrLotsOverride !== undefined ? qtyOrLotsOverride : Number(paperQtyInput);
-    if (px === null || !Number.isFinite(px) || px <= 0 || !Number.isFinite(rawQty) || rawQty <= 0) return;
+    const rawQty = qtyOrLotsOverride !== undefined ? qtyOrLotsOverride : mobileOrderQty || Number(paperQtyInput);
+    if (px === null || !Number.isFinite(px) || px <= 0 || !Number.isFinite(rawQty) || rawQty <= 0) return false;
 
     const accountId = resolvePaperAccountIdForInstrument({
-      instrumentId: activeSymbol.id,
-      symbol: activeSymbol.symbol,
-      provider: activeSymbol.provider,
-      category: activeSymbol.category,
+      instrumentId: targetSym.id,
+      symbol: targetSym.symbol,
+      provider: targetSym.provider,
+      category: targetSym.category,
     });
     const isNse = accountId === 'nse_inr';
     const currency: 'INR' | 'USD' = getPaperAccountCurrency(accountId);
     const lotSize = isOption
       ? isNse
-        ? activeSymbol.optionMeta?.lotSize && activeSymbol.optionMeta.lotSize > 1
-          ? Math.round(activeSymbol.optionMeta.lotSize)
-          : getIndianLotSize(activeSymbol.optionMeta?.underlying || activeSymbol.symbol, true)
-        : Math.max(1, activeSymbol.optionMeta?.lotSize || 1)
+        ? targetSym.optionMeta?.lotSize && targetSym.optionMeta.lotSize > 1
+          ? Math.round(targetSym.optionMeta.lotSize)
+          : getIndianLotSize(targetSym.optionMeta?.underlying || targetSym.symbol, true)
+        : Math.max(1, targetSym.optionMeta?.lotSize || 1)
       : 1;
     const lots = isNse && isOption ? Math.max(1, Math.round(rawQty)) : undefined;
     const totalQty = isNse && isOption ? lots! * lotSize : isNse ? Math.max(1, Math.round(rawQty)) : rawQty;
     const nowMs = Date.now();
-    const optionMetaWithTiming: SyncedOptionContractMeta | undefined = activeSymbol.optionMeta
+    const optionMetaWithTiming: SyncedOptionContractMeta | undefined = targetSym.optionMeta
       ? {
-          ...activeSymbol.optionMeta,
+          ...targetSym.optionMeta,
           ltp: px,
-          expiryMs: resolveOptionExpiryMs(activeSymbol.optionMeta, nowMs),
+          expiryMs: resolveOptionExpiryMs(targetSym.optionMeta, nowMs),
           entrySpotPrice:
-            activeSymbol.optionMeta.entrySpotPrice && activeSymbol.optionMeta.entrySpotPrice > 0
-              ? activeSymbol.optionMeta.entrySpotPrice
-              : resolveOptionUnderlyingSpot(activeSymbol.optionMeta, activeSymbol.id, px, watchlistQuotes),
+            targetSym.optionMeta.entrySpotPrice && targetSym.optionMeta.entrySpotPrice > 0
+              ? targetSym.optionMeta.entrySpotPrice
+              : resolveOptionUnderlyingSpot(targetSym.optionMeta, targetSym.id, px, watchlistQuotesRef.current),
         }
       : undefined;
 
     const { entryFee, marginRequired: marginUsed, displayMultiplier } = calculateMobileEntryFeeAndMargin({
       accountId,
-      instrumentId: activeSymbol.id,
-      symbol: activeSymbol.symbol,
+      instrumentId: targetSym.id,
+      symbol: targetSym.symbol,
       side,
       price: px,
       qty: totalQty,
       lots,
       lotSize: isOption ? lotSize : undefined,
       optionMeta: optionMetaWithTiming,
-      quotes: watchlistQuotes,
-      activeSymbolId: activeSymbol.id,
+      quotes: watchlistQuotesRef.current,
+      activeSymbolId: activeSymbolRef.current.id,
       activeLivePrice: px,
     });
 
-    const wallet = paperWallets[accountId];
-    const usedInAccount = paperPositions
+    const wallet = paperWalletsRef.current[accountId];
+    const usedInAccount = paperPositionsRef.current
       .filter(
         (p) =>
           (p.accountId ??
@@ -3681,8 +3702,17 @@ export const MobileApp: React.FC = () => {
         `Insufficient ${PAPER_ACCOUNT_META[accountId].shortLabel} margin (${formatPaperCurrency(avail, currency)} available)`,
         3_800,
       );
-      return;
+      return false;
     }
+
+    const cleanSl =
+      typeof orderOpts?.slPrice === 'number' && Number.isFinite(orderOpts.slPrice) && orderOpts.slPrice > 0
+        ? orderOpts.slPrice
+        : null;
+    const cleanTp =
+      typeof orderOpts?.tpPrice === 'number' && Number.isFinite(orderOpts.tpPrice) && orderOpts.tpPrice > 0
+        ? orderOpts.tpPrice
+        : null;
 
     paperAccountsUpdatedAtRef.current = nowMs;
     triggerMobileHaptic('success', hapticsEnabled);
@@ -3690,40 +3720,194 @@ export const MobileApp: React.FC = () => {
       id: `pos_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       accountId,
       currency,
-      instrumentId: activeSymbol.id,
-      symbol: activeSymbol.symbol,
-      displayName: activeSymbol.displayName,
+      instrumentId: targetSym.id,
+      symbol: targetSym.symbol,
+      displayName: targetSym.displayName,
       side,
       qty: totalQty,
       lots,
       lotSize: isOption ? lotSize : undefined,
       entryPrice: px,
+      slPrice: cleanSl,
+      tpPrice: cleanTp,
       marginUsed,
       entryFee,
       multiplier: displayMultiplier,
       openedAtMs: nowMs,
-      pricePrecision: activeSymbol.pricePrecision,
+      pricePrecision: targetSym.pricePrecision,
       optionMeta: optionMetaWithTiming,
     };
     setActivePaperAccountId(accountId);
     setPaperPositions((prev) => [pos, ...prev]);
-    const qtyLabel = lots ? `${lots}L (${totalQty} qty)` : `${totalQty}`;
+    const qtyLabel = lots
+      ? `${lots}L (${totalQty} qty)`
+      : accountId === 'exness_usd'
+        ? `${totalQty} Lot`
+        : `${totalQty}`;
+    const slTpNote = [
+      cleanSl ? `SL ${cleanSl.toFixed(targetSym.pricePrecision)}` : '',
+      cleanTp ? `TP ${cleanTp.toFixed(targetSym.pricePrecision)}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const prefix = orderOpts?.silentPrefix ? `${orderOpts.silentPrefix} · ` : '';
     showToast(
-      `${PAPER_ACCOUNT_META[accountId].shortLabel} · ${side === 'LONG' ? 'Bought' : 'Sold'} ${qtyLabel} ${activeSymbol.symbol} @ ${currency === 'INR' ? '₹' : '$'}${px.toFixed(activeSymbol.pricePrecision)} · Fee ${formatPaperCurrency(entryFee, currency)}`,
-      3_500,
+      `${prefix}${PAPER_ACCOUNT_META[accountId].shortLabel} · ${side === 'LONG' ? 'Bought' : 'Sold'} ${qtyLabel} ${targetSym.symbol} @ ${currency === 'INR' ? '₹' : '$'}${px.toFixed(targetSym.pricePrecision)}${slTpNote ? ` (${slTpNote})` : ''}`,
+      3_800,
+    );
+    return true;
+  };
+
+  const handleConfirmDraftOrderPlan = (plan: MobileDraftOrderPlan) => {
+    const livePx = liveQuotePrice ?? latestBar?.close ?? plan.entryPrice;
+    if (!Number.isFinite(livePx) || livePx <= 0 || !Number.isFinite(plan.entryPrice) || plan.entryPrice <= 0) return;
+
+    if (plan.slPrice !== null) {
+      const slBad = plan.side === 'LONG' ? plan.slPrice >= plan.entryPrice : plan.slPrice <= plan.entryPrice;
+      if (slBad) {
+        triggerMobileHaptic('medium', hapticsEnabled);
+        showToast(
+          plan.side === 'LONG'
+            ? 'Stop Loss must be below Entry price for BUY.'
+            : 'Stop Loss must be above Entry price for SELL.',
+          3_200,
+        );
+        return;
+      }
+    }
+    if (plan.tpPrice !== null) {
+      const tpBad = plan.side === 'LONG' ? plan.tpPrice <= plan.entryPrice : plan.tpPrice >= plan.entryPrice;
+      if (tpBad) {
+        triggerMobileHaptic('medium', hapticsEnabled);
+        showToast(
+          plan.side === 'LONG'
+            ? 'Take Profit must be above Entry price for BUY.'
+            : 'Take Profit must be below Entry price for SELL.',
+          3_200,
+        );
+        return;
+      }
+    }
+
+    const tick = activeSymbol.pipSize > 0 ? activeSymbol.pipSize : Math.pow(10, -activeSymbol.pricePrecision);
+    const isEffectivelyMarket = plan.orderMode === 'MARKET' || Math.abs(plan.entryPrice - livePx) <= tick * 1.5;
+
+    if (isEffectivelyMarket) {
+      const ok = handlePlacePaperTrade(plan.side, mobileOrderQty, {
+        slPrice: plan.slPrice,
+        tpPrice: plan.tpPrice,
+      });
+      if (ok) setDraftOrderPlan(null);
+      return;
+    }
+
+    const accountId = resolvePaperAccountIdForInstrument({
+      instrumentId: activeSymbol.id,
+      symbol: activeSymbol.symbol,
+      provider: activeSymbol.provider,
+      category: activeSymbol.category,
+    });
+    const isNse = accountId === 'nse_inr';
+    const isOption = activeSymbol.productType === 'OPTIONS' || Boolean(activeSymbol.optionMeta);
+    const lotSize = isOption
+      ? isNse
+        ? activeSymbol.optionMeta?.lotSize && activeSymbol.optionMeta.lotSize > 1
+          ? Math.round(activeSymbol.optionMeta.lotSize)
+          : getIndianLotSize(activeSymbol.optionMeta?.underlying || activeSymbol.symbol, true)
+        : Math.max(1, activeSymbol.optionMeta?.lotSize || 1)
+      : 1;
+    const lots = isNse && isOption ? Math.max(1, Math.round(mobileOrderQty)) : undefined;
+    const totalQty = isNse && isOption ? lots! * lotSize : isNse ? Math.max(1, Math.round(mobileOrderQty)) : mobileOrderQty;
+    const orderType = resolvePendingOrderType(plan.side, plan.entryPrice, livePx);
+    const nowMs = Date.now();
+    const pending: MobilePendingOrder = {
+      id: `ord_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      accountId,
+      currency: getPaperAccountCurrency(accountId),
+      instrumentId: activeSymbol.id,
+      symbol: activeSymbol.symbol,
+      displayName: activeSymbol.displayName,
+      side: plan.side,
+      orderType,
+      qty: totalQty,
+      lots,
+      lotSize: isOption ? lotSize : undefined,
+      limitPrice: plan.entryPrice,
+      slPrice: plan.slPrice,
+      tpPrice: plan.tpPrice,
+      pricePrecision: activeSymbol.pricePrecision,
+      createdAtMs: nowMs,
+      optionMeta: activeSymbol.optionMeta,
+    };
+    triggerMobileHaptic('success', hapticsEnabled);
+    setActivePaperAccountId(accountId);
+    setPendingOrders((prev) => [pending, ...prev]);
+    setDraftOrderPlan(null);
+    showToast(
+      `${PAPER_ACCOUNT_META[accountId].shortLabel} · ${formatPendingOrderTypeLabel(orderType)} ${formatMobileOrderLotSummary(mobileOrderQty, activeOrderSizing)} @ ${plan.entryPrice.toFixed(activeSymbol.pricePrecision)} placed`,
+      3_800,
     );
   };
 
-  const handleClosePaperPosition = (pos: WebPaperPosition) => {
+  const handleCancelPendingOrder = useCallback(
+    (orderId: string) => {
+      triggerMobileHaptic('light', hapticsEnabled);
+      setPendingOrders((prev) => prev.filter((o) => o.id !== orderId));
+      showToast('Pending limit order cancelled.', 2_200);
+    },
+    [hapticsEnabled, showToast],
+  );
+
+  const handleUpdatePendingOrder = useCallback(
+    (orderId: string, patch: Partial<Pick<MobilePendingOrder, 'limitPrice' | 'slPrice' | 'tpPrice'>>) => {
+      setPendingOrders((prev) =>
+        prev.map((o) => {
+          if (o.id !== orderId) return o;
+          const nextLimit = patch.limitPrice ?? o.limitPrice;
+          const livePx =
+            isSameInstrumentId(o.instrumentId, activeSymbolRef.current.id)
+              ? liveQuotePriceRef.current ?? latestBarCloseRef.current ?? nextLimit
+              : watchlistQuotesRef.current[o.instrumentId]?.price ?? nextLimit;
+          return {
+            ...o,
+            ...patch,
+            orderType:
+              patch.limitPrice !== undefined
+                ? resolvePendingOrderType(o.side, nextLimit, livePx)
+                : o.orderType,
+          };
+        }),
+      );
+    },
+    [],
+  );
+
+  const handleUpdatePositionSlTp = useCallback(
+    (posId: string, patch: { slPrice?: number | null; tpPrice?: number | null }) => {
+      setPaperPositions((prev) =>
+        prev.map((p) => (p.id === posId ? { ...p, ...patch } : p)),
+      );
+    },
+    [],
+  );
+
+  const handleClosePaperPosition = (
+    pos: WebPaperPosition,
+    reason: 'CLOSE_MARKET' | 'SL' | 'TP' = 'CLOSE_MARKET',
+    exitPriceOverride?: number,
+  ) => {
     triggerMobileHaptic('medium', hapticsEnabled);
     const nowMs = Date.now();
     const evalRes = evaluateMobilePositionLive(pos, {
-      activeSymbolId: activeSymbol.id,
-      activeLivePrice: liveQuotePrice ?? latestBar?.close,
-      quotes: watchlistQuotes,
+      activeSymbolId: activeSymbolRef.current.id,
+      activeLivePrice:
+        exitPriceOverride !== undefined
+          ? exitPriceOverride
+          : liveQuotePriceRef.current ?? latestBarCloseRef.current,
+      quotes: watchlistQuotesRef.current,
       nowMs,
     });
-    const exitPx = evalRes.markPrice;
+    const exitPx = exitPriceOverride ?? evalRes.markPrice;
     const roundedNetPnl = evalRes.netPnl;
     const accId = evalRes.accountId;
     const currency = evalRes.accountCurrency;
@@ -3754,13 +3938,14 @@ export const MobileApp: React.FC = () => {
         pnl: roundedNetPnl,
         grossPnl: evalRes.grossPnl,
         feesPaid: evalRes.totalFees,
-        reason: evalRes.optionAnalytics?.isExpired ? 'EXPIRY' : 'CLOSE_MARKET',
+        reason: evalRes.optionAnalytics?.isExpired ? 'EXPIRY' : reason,
         closedAtMs: nowMs,
       },
       ...prev.slice(0, 59),
     ]);
+    const reasonTag = reason === 'SL' ? 'Stop Loss Hit' : reason === 'TP' ? 'Take Profit Hit' : 'Closed';
     showToast(
-      `Closed ${pos.symbol} · Net P&L ${formatPaperCurrency(roundedNetPnl, currency, true)} (Fees ${formatPaperCurrency(evalRes.totalFees, currency)})`,
+      `${reasonTag} ${pos.symbol} · Net P&L ${formatPaperCurrency(roundedNetPnl, currency, true)} (Fees ${formatPaperCurrency(evalRes.totalFees, currency)})`,
       3_500,
     );
   };
@@ -4212,6 +4397,105 @@ export const MobileApp: React.FC = () => {
     }, 1000);
     return () => window.clearInterval(id);
   }, [hasOpenOptionPositions, showToast]);
+
+  // Live Pending Limit/Stop Order Fill + Open Position SL / TP Auto-Execution Engine
+  const handlePlacePaperTradeRef = useRef(handlePlacePaperTrade);
+  handlePlacePaperTradeRef.current = handlePlacePaperTrade;
+  const handleClosePaperPositionRef = useRef(handleClosePaperPosition);
+  handleClosePaperPositionRef.current = handleClosePaperPosition;
+
+  useEffect(() => {
+    const activePx = liveQuotePrice ?? latestBar?.close ?? null;
+    const activeId = activeSymbol.id;
+
+    // 1. Check Pending Limit / Stop Orders for fill
+    const currentPending = pendingOrdersRef.current;
+    if (currentPending.length > 0) {
+      const triggeredOrders: Array<{ ord: MobilePendingOrder; fillPx: number }> = [];
+      for (const ord of currentPending) {
+        const px = isSameInstrumentId(ord.instrumentId, activeId)
+          ? activePx
+          : watchlistQuotes[ord.instrumentId]?.price ?? null;
+        if (px === null || !Number.isFinite(px) || px <= 0) continue;
+        const hit =
+          (ord.orderType === 'BUY_LIMIT' && px <= ord.limitPrice) ||
+          (ord.orderType === 'BUY_STOP' && px >= ord.limitPrice) ||
+          (ord.orderType === 'SELL_LIMIT' && px >= ord.limitPrice) ||
+          (ord.orderType === 'SELL_STOP' && px <= ord.limitPrice);
+        if (hit) {
+          triggeredOrders.push({ ord, fillPx: ord.limitPrice });
+        }
+      }
+      if (triggeredOrders.length > 0) {
+        const triggeredIds = new Set(triggeredOrders.map((t) => t.ord.id));
+        setPendingOrders((prev) => prev.filter((o) => !triggeredIds.has(o.id)));
+        for (const { ord, fillPx } of triggeredOrders) {
+          const symEntry =
+            customOptionSymbols.find((s) => isSameInstrumentId(s.id, ord.instrumentId)) ??
+            mobileCatalogRef.current.find((s) => isSameInstrumentId(s.id, ord.instrumentId)) ?? {
+              id: ord.instrumentId,
+              symbol: ord.symbol,
+              displayName: ord.displayName || ord.symbol,
+              provider:
+                ord.accountId === 'nse_inr'
+                  ? 'FYERS'
+                  : ord.accountId === 'exness_usd'
+                    ? 'EXNESS_API'
+                    : ord.accountId === 'coindcx_usd'
+                      ? 'COINDCX_SPOT'
+                      : 'BINANCE_SPOT',
+              productType: ord.optionMeta ? ('OPTIONS' as const) : ('SPOT' as const),
+              category:
+                ord.accountId === 'nse_inr'
+                  ? ('INDIAN' as const)
+                  : ord.accountId === 'exness_usd'
+                    ? ('FOREX' as const)
+                    : ('CRYPTO' as const),
+              pricePrecision: ord.pricePrecision,
+              pipSize: Math.pow(10, -ord.pricePrecision),
+              optionMeta: ord.optionMeta,
+            };
+          const qtyForOrder =
+            ord.lots && ord.lotSize && ord.lotSize > 1 ? ord.lots : ord.qty;
+          handlePlacePaperTradeRef.current(ord.side, qtyForOrder, {
+            slPrice: ord.slPrice ?? null,
+            tpPrice: ord.tpPrice ?? null,
+            entryPriceOverride: fillPx,
+            symbolOverride: symEntry,
+            silentPrefix: `${formatPendingOrderTypeLabel(ord.orderType)} Filled`,
+          });
+        }
+      }
+    }
+
+    // 2. Check Open Positions for Stop Loss / Take Profit auto-exit
+    const currentPositions = paperPositionsRef.current;
+    if (currentPositions.length > 0) {
+      for (const pos of currentPositions) {
+        const hasSl = typeof pos.slPrice === 'number' && Number.isFinite(pos.slPrice) && pos.slPrice > 0;
+        const hasTp = typeof pos.tpPrice === 'number' && Number.isFinite(pos.tpPrice) && pos.tpPrice > 0;
+        if (!hasSl && !hasTp) continue;
+        const px = isSameInstrumentId(pos.instrumentId, activeId)
+          ? activePx
+          : watchlistQuotes[pos.instrumentId]?.price ?? null;
+        if (px === null || !Number.isFinite(px) || px <= 0) continue;
+
+        if (pos.side === 'LONG') {
+          if (hasSl && px <= pos.slPrice!) {
+            handleClosePaperPositionRef.current(pos, 'SL', pos.slPrice!);
+          } else if (hasTp && px >= pos.tpPrice!) {
+            handleClosePaperPositionRef.current(pos, 'TP', pos.tpPrice!);
+          }
+        } else {
+          if (hasSl && px >= pos.slPrice!) {
+            handleClosePaperPositionRef.current(pos, 'SL', pos.slPrice!);
+          } else if (hasTp && px <= pos.tpPrice!) {
+            handleClosePaperPositionRef.current(pos, 'TP', pos.tpPrice!);
+          }
+        }
+      }
+    }
+  }, [liveQuotePrice, latestBar?.close, watchlistQuotes, activeSymbol.id, customOptionSymbols]);
 
   const openUnrealizedPnl = useMemo(() => {
     let total = 0;
@@ -5331,7 +5615,7 @@ export const MobileApp: React.FC = () => {
           </div>
         )}
 
-        {/* Symbol Picker Button */}
+        {/* Symbol Picker Button (Enlarged spacious search bar on Mobile since Chart Type moved to Bottom Strip!) */}
         <button
           type="button"
           data-testid="mobile-symbol-btn"
@@ -5340,20 +5624,35 @@ export const MobileApp: React.FC = () => {
           style={{
             display: 'inline-flex',
             alignItems: 'center',
-            gap: 6,
-            padding: '5px 10px',
-            borderRadius: 7,
+            justifyContent: isDesktopWeb ? 'center' : 'flex-start',
+            gap: isDesktopWeb ? 6 : 8,
+            padding: isDesktopWeb ? '5px 10px' : '7px 12px',
+            borderRadius: isDesktopWeb ? 7 : 9,
             border: `1px solid ${P.borderStrong}`,
             backgroundColor: P.surfaceAlt,
             color: P.textStrong,
-            fontSize: 12.5,
-            fontWeight: 700,
+            fontSize: isDesktopWeb ? 12.5 : 13.5,
+            fontWeight: 800,
             cursor: 'pointer',
-            flexShrink: 0,
+            flex: isDesktopWeb ? undefined : '1 1 auto',
+            minWidth: isDesktopWeb ? undefined : 132,
+            maxWidth: isDesktopWeb ? undefined : 240,
+            flexShrink: isDesktopWeb ? 0 : 1,
+            overflow: 'hidden',
           }}
         >
-          <Search size={13} color="#38BDF8" />
-          <span>{activeSymbol.symbol}</span>
+          <Search size={isDesktopWeb ? 13 : 15} color="#38BDF8" style={{ flexShrink: 0 }} />
+          <span
+            style={{
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              flex: isDesktopWeb ? undefined : 1,
+              textAlign: 'left',
+            }}
+          >
+            {activeSymbol.symbol}
+          </span>
           {isDesktopWeb && (
             <span style={{ fontSize: 10, color: P.muted, fontWeight: 600 }}>
               {activeSymbol.category}
@@ -5448,7 +5747,8 @@ export const MobileApp: React.FC = () => {
         </div>
         )}
 
-        {/* Chart / Candle Type Icon Button + Dropdown */}
+        {/* Chart / Candle Type Icon Button + Dropdown (Desktop Web Top Bar — shifted to Bottom Bar on Mobile!) */}
+        {isDesktopWeb && (
         <div style={{ position: 'relative', flexShrink: 0 }}>
           <button
             type="button"
@@ -5537,6 +5837,7 @@ export const MobileApp: React.FC = () => {
             </>
           )}
         </div>
+        )}
 
         {/* Mobile Indicators & Timeframe moved cleanly to Bottom Chart Bar */}
 
@@ -5972,10 +6273,12 @@ export const MobileApp: React.FC = () => {
             paperEquity={paperEquity}
             openUnrealizedPnl={openUnrealizedPnl}
             positions={paperPositions}
+            pendingOrders={pendingOrders}
             closedTrades={closedTrades}
             quotes={watchlistQuotes}
             nowMs={paperEvalNowMs}
             onClosePosition={handleClosePaperPosition}
+            onCancelPendingOrder={handleCancelPendingOrder}
             onResetPaperAccount={handleResetPaperAccount}
             onSetPaperAccountBalance={handleSetPaperAccountBalance}
             onOpenChartSymbol={(id) => {
@@ -5996,21 +6299,6 @@ export const MobileApp: React.FC = () => {
             onChangeTheme={(nextTheme) => {
               triggerMobileHaptic('light', hapticsEnabled);
               setAppTheme(nextTheme);
-            }}
-            showQuickTradeOverlay={showMobileQuickTrade}
-            onToggleQuickTradeOverlay={() => {
-              triggerMobileHaptic('light', hapticsEnabled);
-              setShowMobileQuickTrade((v) => !v);
-            }}
-            showBottomTradeBar={showMobileBottomTradeBar}
-            onToggleBottomTradeBar={() => {
-              triggerMobileHaptic('light', hapticsEnabled);
-              setShowMobileBottomTradeBar((v) => !v);
-            }}
-            showVolumeProfile={showMobileVolumeProfile}
-            onToggleVolumeProfile={() => {
-              triggerMobileHaptic('light', hapticsEnabled);
-              setShowMobileVolumeProfile((v) => !v);
             }}
             hapticsEnabled={hapticsEnabled}
             onToggleHaptics={() => setHapticsEnabled((v) => !v)}
@@ -6201,8 +6489,8 @@ export const MobileApp: React.FC = () => {
           }}
         >
           <main ref={chartMainRef} style={{ flex: 1, position: 'relative', overflow: 'hidden', minHeight: 220 }}>
-            {/* Clean Chart Top-Left: Quick Buy / Sell Bar + Drawing Hint (when drawing) + Active Indicator Chips */}
-            {((!isDesktopWeb && showMobileQuickTrade && !mobileFullscreen && displayPrice !== null) ||
+            {/* Clean Chart Top-Left: FIXED Quick Buy/Sell + Symbol Lot Size + MT5 Order Line Bar + Active Indicator Chips */}
+            {((!isDesktopWeb && !mobileFullscreen && displayPrice !== null) ||
               (activeTool !== 'cursor' && activeTool !== 'crosshair') ||
               indicators.length > 0) && (
               <div
@@ -6210,17 +6498,17 @@ export const MobileApp: React.FC = () => {
                   position: 'absolute',
                   top: 8,
                   left: 10,
-                  zIndex: 18,
+                  zIndex: 23,
                   display: 'flex',
                   flexDirection: 'column',
                   alignItems: 'flex-start',
                   gap: 5,
-                  maxWidth: 'calc(100% - 88px)',
+                  maxWidth: 'calc(100% - 76px)',
                   pointerEvents: 'none',
                 }}
               >
-                {/* Mobile TradingView-Style Left-Top Quick Sell / Buy Buttons */}
-                {!isDesktopWeb && showMobileQuickTrade && !mobileFullscreen && displayPrice !== null && (
+                {/* Fixed Mobile Top Sell | Lot Stepper | Buy | Limit (MT5 Chart Lines) Bar — Always Visible */}
+                {!isDesktopWeb && !mobileFullscreen && displayPrice !== null && (
                   <div
                     data-testid="mobile-quick-trade-bar"
                     onPointerDown={(e) => e.stopPropagation()}
@@ -6228,14 +6516,15 @@ export const MobileApp: React.FC = () => {
                     style={{
                       display: 'inline-flex',
                       alignItems: 'center',
-                      gap: 4,
-                      padding: 2.5,
-                      borderRadius: 8,
+                      gap: 3,
+                      padding: 3,
+                      borderRadius: 9,
                       backgroundColor: P.legendBg,
                       border: `1px solid ${P.borderStrong}`,
                       backdropFilter: 'blur(6px)',
                       pointerEvents: 'auto',
-                      boxShadow: '0 4px 12px rgba(0,0,0,0.28)',
+                      boxShadow: '0 4px 14px rgba(0,0,0,0.32)',
+                      maxWidth: '100%',
                     }}
                   >
                     <button
@@ -6244,90 +6533,267 @@ export const MobileApp: React.FC = () => {
                       onClick={() => {
                         setSelectedDrawingId(null);
                         setDrawingSettingsOpen(false);
-                        handlePlacePaperTrade('SHORT', activeSymbol.optionMeta ? chartOptionLots : undefined);
+                        if (draftOrderPlan && isSameInstrumentId(draftOrderPlan.instrumentId, activeSymbol.id)) {
+                          const plan = computeDefaultOrderPlan(activeSymbol, 'SHORT', displayPrice, 'LIMIT');
+                          setDraftOrderPlan(plan);
+                          return;
+                        }
+                        handlePlacePaperTrade('SHORT', mobileOrderQty);
                       }}
                       style={{
                         display: 'inline-flex',
                         flexDirection: 'column',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        minWidth: 62,
-                        padding: '3px 8px',
+                        minWidth: 56,
+                        padding: '3px 6px',
                         borderRadius: 6,
                         border: 'none',
                         backgroundColor: '#F23645',
                         color: '#FFFFFF',
                         cursor: 'pointer',
-                        lineHeight: 1.15,
+                        lineHeight: 1.12,
                       }}
                     >
-                      <span style={{ fontSize: 8.5, fontWeight: 700, opacity: 0.92, letterSpacing: '0.04em' }}>
-                        SELL
+                      <span style={{ fontSize: 8, fontWeight: 800, opacity: 0.94, letterSpacing: '0.03em' }}>
+                        SELL · {formatMobileOrderLotSummary(mobileOrderQty, activeOrderSizing)}
                       </span>
                       <span style={{ fontSize: 10.5, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
-                        {(activeSymbol.optionMeta?.bid && activeSymbol.optionMeta.bid > 0
-                          ? activeSymbol.optionMeta.bid
-                          : displayPrice
+                        {(liveActiveQuote?.bid && liveActiveQuote.bid > 0
+                          ? liveActiveQuote.bid
+                          : activeSymbol.optionMeta?.bid && activeSymbol.optionMeta.bid > 0
+                            ? activeSymbol.optionMeta.bid
+                            : displayPrice
                         ).toFixed(activeSymbol.pricePrecision)}
                       </span>
                     </button>
+
+                    {/* Symbol-Aware Lot / Qty Stepper */}
+                    <div
+                      data-testid="mobile-quick-lot-stepper"
+                      style={{
+                        display: 'inline-flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        gap: 1,
+                        padding: '1px 2px',
+                        borderRadius: 6,
+                        backgroundColor: P.inputBg,
+                        border: `1px solid ${P.border}`,
+                      }}
+                    >
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 1 }}>
+                        <button
+                          type="button"
+                          data-testid="mobile-quick-lot-minus"
+                          aria-label="Decrease Lot Size"
+                          onClick={() => {
+                            triggerMobileHaptic('light', hapticsEnabled);
+                            const next = stepMobileOrderQty(mobileOrderQty, -1, activeOrderSizing);
+                            setMobileOrderQty(next);
+                            setMobileOrderQtyText(formatMobileOrderQtyDisplay(next, activeOrderSizing));
+                          }}
+                          style={{
+                            width: 19,
+                            height: 20,
+                            borderRadius: 4,
+                            border: 'none',
+                            backgroundColor: P.surfaceAlt,
+                            color: P.textStrong,
+                            display: 'grid',
+                            placeItems: 'center',
+                            cursor: 'pointer',
+                            padding: 0,
+                          }}
+                        >
+                          <Minus size={10} />
+                        </button>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          data-testid="mobile-quick-lot-input"
+                          aria-label="Order Lot Size"
+                          value={mobileOrderQtyText}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setMobileOrderQtyText(raw);
+                            const parsed = parseFloat(raw);
+                            if (Number.isFinite(parsed) && parsed > 0) {
+                              setMobileOrderQty(Math.max(activeOrderSizing.min, Math.min(activeOrderSizing.max, parsed)));
+                            }
+                          }}
+                          onBlur={() => {
+                            const parsed = parseFloat(mobileOrderQtyText);
+                            const safe =
+                              Number.isFinite(parsed) && parsed > 0
+                                ? Math.max(activeOrderSizing.min, Math.min(activeOrderSizing.max, parsed))
+                                : activeOrderSizing.defaultQty;
+                            setMobileOrderQty(safe);
+                            setMobileOrderQtyText(formatMobileOrderQtyDisplay(safe, activeOrderSizing));
+                          }}
+                          style={{
+                            width: 36,
+                            height: 20,
+                            border: 'none',
+                            background: 'transparent',
+                            color: P.textStrong,
+                            fontSize: 10.5,
+                            fontWeight: 800,
+                            textAlign: 'center',
+                            fontVariantNumeric: 'tabular-nums',
+                            outline: 'none',
+                            padding: 0,
+                          }}
+                        />
+                        <button
+                          type="button"
+                          data-testid="mobile-quick-lot-plus"
+                          aria-label="Increase Lot Size"
+                          onClick={() => {
+                            triggerMobileHaptic('light', hapticsEnabled);
+                            const next = stepMobileOrderQty(mobileOrderQty, 1, activeOrderSizing);
+                            setMobileOrderQty(next);
+                            setMobileOrderQtyText(formatMobileOrderQtyDisplay(next, activeOrderSizing));
+                          }}
+                          style={{
+                            width: 19,
+                            height: 20,
+                            borderRadius: 4,
+                            border: 'none',
+                            backgroundColor: P.surfaceAlt,
+                            color: P.textStrong,
+                            display: 'grid',
+                            placeItems: 'center',
+                            cursor: 'pointer',
+                            padding: 0,
+                          }}
+                        >
+                          <Plus size={10} />
+                        </button>
+                      </div>
+                      <span
+                        data-testid="mobile-quick-lot-unit"
+                        style={{
+                          fontSize: 7.5,
+                          fontWeight: 700,
+                          color: P.muted,
+                          lineHeight: 1,
+                          paddingBottom: 1,
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {activeOrderSizing.exchangeShortLabel} · {activeOrderSizing.unitLabel}
+                      </span>
+                    </div>
+
                     <button
                       type="button"
                       data-testid="mobile-quick-buy-btn"
                       onClick={() => {
                         setSelectedDrawingId(null);
                         setDrawingSettingsOpen(false);
-                        handlePlacePaperTrade('LONG', activeSymbol.optionMeta ? chartOptionLots : undefined);
+                        if (draftOrderPlan && isSameInstrumentId(draftOrderPlan.instrumentId, activeSymbol.id)) {
+                          const plan = computeDefaultOrderPlan(activeSymbol, 'LONG', displayPrice, 'LIMIT');
+                          setDraftOrderPlan(plan);
+                          return;
+                        }
+                        handlePlacePaperTrade('LONG', mobileOrderQty);
                       }}
                       style={{
                         display: 'inline-flex',
                         flexDirection: 'column',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        minWidth: 62,
-                        padding: '3px 8px',
+                        minWidth: 56,
+                        padding: '3px 6px',
                         borderRadius: 6,
                         border: 'none',
                         backgroundColor: '#2962FF',
                         color: '#FFFFFF',
                         cursor: 'pointer',
-                        lineHeight: 1.15,
+                        lineHeight: 1.12,
                       }}
                     >
-                      <span style={{ fontSize: 8.5, fontWeight: 700, opacity: 0.92, letterSpacing: '0.04em' }}>
-                        BUY
+                      <span style={{ fontSize: 8, fontWeight: 800, opacity: 0.94, letterSpacing: '0.03em' }}>
+                        BUY · {formatMobileOrderLotSummary(mobileOrderQty, activeOrderSizing)}
                       </span>
                       <span style={{ fontSize: 10.5, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
-                        {(activeSymbol.optionMeta?.ask && activeSymbol.optionMeta.ask > 0
-                          ? activeSymbol.optionMeta.ask
-                          : displayPrice
+                        {(liveActiveQuote?.ask && liveActiveQuote.ask > 0
+                          ? liveActiveQuote.ask
+                          : activeSymbol.optionMeta?.ask && activeSymbol.optionMeta.ask > 0
+                            ? activeSymbol.optionMeta.ask
+                            : displayPrice
                         ).toFixed(activeSymbol.pricePrecision)}
                       </span>
                     </button>
+
+                    {/* MT5-Style Interactive Limit + SL/TP Chart Order Lines Toggle */}
                     <button
                       type="button"
-                      data-testid="mobile-quick-trade-hide-btn"
-                      aria-label="Hide Quick Buy/Sell"
-                      title="Hide Quick Buy/Sell"
+                      data-testid="mobile-order-line-btn"
+                      aria-label="Plot Limit Order with SL and TP Lines"
+                      title="Plot MT5 Limit Order + SL/TP Lines on Chart"
                       onClick={() => {
                         triggerMobileHaptic('light', hapticsEnabled);
-                        setShowMobileQuickTrade(false);
+                        setSelectedDrawingId(null);
+                        setDrawingSettingsOpen(false);
+                        setDraftOrderPlan((prev) => {
+                          if (prev && isSameInstrumentId(prev.instrumentId, activeSymbol.id)) {
+                            return null;
+                          }
+                          return computeDefaultOrderPlan(activeSymbol, 'LONG', displayPrice, 'LIMIT');
+                        });
                       }}
                       style={{
                         display: 'inline-flex',
+                        flexDirection: 'column',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        width: 22,
-                        height: 28,
+                        padding: '3px 6px',
+                        minHeight: 30,
                         borderRadius: 6,
-                        border: `1px solid ${P.borderStrong}`,
-                        backgroundColor: P.surfaceAlt,
-                        color: P.muted,
+                        border: `1px solid ${draftOrderPlan ? '#38BDF8' : P.borderStrong}`,
+                        backgroundColor: draftOrderPlan ? 'rgba(56,189,248,0.22)' : P.surfaceAlt,
+                        color: draftOrderPlan ? '#38BDF8' : P.textStrong,
+                        fontSize: 8.5,
+                        fontWeight: 800,
+                        lineHeight: 1.1,
                         cursor: 'pointer',
+                        whiteSpace: 'nowrap',
                       }}
                     >
-                      <EyeOff size={11} />
+                      <span>LIMIT</span>
+                      <span style={{ fontSize: 7.5, opacity: 0.85 }}>SL·TP</span>
                     </button>
+
+                    {activeSymbol.optionMeta && (
+                      <button
+                        type="button"
+                        data-testid="mobile-option-depth-pill"
+                        aria-label="Option Market Depth"
+                        title="Option Market Depth"
+                        onClick={() => {
+                          triggerMobileHaptic('light', hapticsEnabled);
+                          setChartDepthSheetOpen(true);
+                        }}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          padding: '3px 6px',
+                          minHeight: 30,
+                          borderRadius: 6,
+                          border: `1px solid ${chartDepthSheetOpen ? P.accent : P.borderStrong}`,
+                          backgroundColor: chartDepthSheetOpen ? P.accentSoft : P.surfaceAlt,
+                          color: chartDepthSheetOpen ? P.accentText : P.muted,
+                          fontSize: 8.5,
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        L2
+                      </button>
+                    )}
                   </div>
                 )}
                 {activeTool !== 'cursor' && activeTool !== 'crosshair' && (
@@ -6795,41 +7261,6 @@ export const MobileApp: React.FC = () => {
               </div>
             )}
 
-            {/* Compact 1-tap restore chip when Mobile Bottom Buy/Sell Bar is hidden on an Option Strike Chart */}
-            {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'chart' && activeSymbol.optionMeta && !showMobileBottomTradeBar && (
-              <button
-                type="button"
-                data-testid="mobile-dhan-show-trade-bar-btn"
-                onPointerDown={(e) => e.stopPropagation()}
-                onTouchStart={(e) => e.stopPropagation()}
-                onClick={() => {
-                  triggerMobileHaptic('light', hapticsEnabled);
-                  setShowMobileBottomTradeBar(true);
-                }}
-                style={{
-                  position: 'absolute',
-                  bottom: 34,
-                  right: 10,
-                  zIndex: 22,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '5px 10px',
-                  borderRadius: 999,
-                  border: `1px solid ${P.accent}`,
-                  backgroundColor: P.surface,
-                  color: P.accentText,
-                  fontSize: 11,
-                  fontWeight: 800,
-                  boxShadow: '0 6px 18px rgba(0,0,0,0.42)',
-                  cursor: 'pointer',
-                }}
-              >
-                <Eye size={12} />
-                <span>Buy / Sell ▴</span>
-              </button>
-            )}
-
             <div
               ref={chartHostRef}
               data-testid="mobile-chart-host"
@@ -7057,6 +7488,26 @@ export const MobileApp: React.FC = () => {
                 </button>
               </div>
             )}
+
+            {/* MetaTrader 5-Style Interactive Limit Order, Pending Order & Open Position SL/TP Chart Lines */}
+            <MobileOrderLinesOverlay
+              controller={chartController}
+              activeSymbol={activeSymbol}
+              livePrice={displayPrice}
+              orderQty={mobileOrderQty}
+              sizing={activeOrderSizing}
+              quotes={watchlistQuotes}
+              hapticsEnabled={hapticsEnabled}
+              draftPlan={draftOrderPlan}
+              onUpdateDraftPlan={setDraftOrderPlan}
+              onConfirmDraftPlan={handleConfirmDraftOrderPlan}
+              pendingOrders={pendingOrders}
+              onUpdatePendingOrder={handleUpdatePendingOrder}
+              onCancelPendingOrder={handleCancelPendingOrder}
+              openPositions={paperPositions}
+              onUpdatePositionSlTp={handleUpdatePositionSlTp}
+              onClosePosition={handleClosePaperPosition}
+            />
 
             <MobileDrawingOverlay
               controller={chartController}
@@ -8050,314 +8501,7 @@ export const MobileApp: React.FC = () => {
             </>
           )}
 
-          {/* Dhan-Style Option Strike Bottom Bar: Position · Orders · Depth · Chain · Hide + Sell | - 1 + (qty) | Buy */}
-          {!mobileFullscreen && mobilePrimaryTab === 'chart' && activeSymbol.optionMeta && showMobileBottomTradeBar && (() => {
-            const optMeta = activeSymbol.optionMeta;
-            const isCoinDcxOpt = optMeta.provider === 'COINDCX' || activeSymbol.id.startsWith('COINDCX_OPT:');
-            const optAccountId: PaperAccountId = isCoinDcxOpt ? 'coindcx_usd' : 'nse_inr';
-            const optCurrency: 'INR' | 'USD' = getPaperAccountCurrency(optAccountId);
-            const lotSz = isCoinDcxOpt ? Math.max(1, optMeta.lotSize || 1) : optMeta.lotSize || getIndianLotSize(optMeta.underlying, true);
-            const totalQty = chartOptionLots * lotSz;
-            const liveLtp = displayPrice ?? optMeta.ltp;
-            const buyMargin = isCoinDcxOpt
-              ? Math.round(liveLtp * totalQty * 100) / 100
-              : calculateIndianBrokerMargin({
-                  side: 'LONG',
-                  price: liveLtp,
-                  lots: chartOptionLots,
-                  lotSize: lotSz,
-                  isOption: true,
-                  strike: optMeta.strike,
-                });
-            const scopedOpenCount = paperPositions.filter(
-              (p) =>
-                (p.accountId ??
-                  resolvePaperAccountIdForInstrument({
-                    instrumentId: p.instrumentId,
-                    symbol: p.symbol,
-                    currency: p.currency,
-                  })) === optAccountId,
-            ).length;
-            return (
-              <div
-                data-testid="mobile-dhan-option-trade-bar"
-                style={{
-                  backgroundColor: P.surface,
-                  borderTop: `1px solid ${P.borderStrong}`,
-                  zIndex: 39,
-                  flexShrink: 0,
-                }}
-              >
-                {/* Top 5 Quick Actions: Position | Orders | Depth | Chain | Hide */}
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(5, minmax(0, 1fr))',
-                    borderBottom: `1px solid ${P.border}`,
-                  }}
-                >
-                  <button
-                    type="button"
-                    data-testid="mobile-dhan-bar-position"
-                    onClick={() => {
-                      triggerMobileHaptic('light', hapticsEnabled);
-                      setActivePaperAccountId(optAccountId);
-                      setMobilePrimaryTab('trade');
-                    }}
-                    style={{
-                      padding: '6px 4px',
-                      border: 'none',
-                      borderRight: `1px solid ${P.border}`,
-                      backgroundColor: 'transparent',
-                      color: P.textStrong,
-                      fontSize: 10.5,
-                      fontWeight: 700,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 4,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <span>Position</span>
-                    {scopedOpenCount > 0 && (
-                      <span
-                        style={{
-                          fontSize: 9.5,
-                          fontWeight: 800,
-                          padding: '0 5px',
-                          borderRadius: 999,
-                          backgroundColor: P.accent,
-                          color: '#FFFFFF',
-                        }}
-                      >
-                        {scopedOpenCount}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="mobile-dhan-bar-orders"
-                    onClick={() => {
-                      triggerMobileHaptic('light', hapticsEnabled);
-                      setActivePaperAccountId(optAccountId);
-                      setMobilePrimaryTab('trade');
-                    }}
-                    style={{
-                      padding: '6px 4px',
-                      border: 'none',
-                      borderRight: `1px solid ${P.border}`,
-                      backgroundColor: 'transparent',
-                      color: P.textStrong,
-                      fontSize: 10.5,
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    Orders
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="mobile-dhan-bar-depth"
-                    onClick={() => {
-                      triggerMobileHaptic('light', hapticsEnabled);
-                      setChartDepthSheetOpen(true);
-                    }}
-                    style={{
-                      padding: '6px 4px',
-                      border: 'none',
-                      borderRight: `1px solid ${P.border}`,
-                      backgroundColor: chartDepthSheetOpen ? P.accentSoft : 'transparent',
-                      color: chartDepthSheetOpen ? P.accentText : P.textStrong,
-                      fontSize: 10.5,
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    Depth
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="mobile-dhan-bar-chain"
-                    onClick={() => {
-                      triggerMobileHaptic('light', hapticsEnabled);
-                      setMobilePrimaryTab('options');
-                    }}
-                    style={{
-                      padding: '6px 4px',
-                      border: 'none',
-                      borderRight: `1px solid ${P.border}`,
-                      backgroundColor: 'transparent',
-                      color: P.accentText,
-                      fontSize: 10.5,
-                      fontWeight: 800,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    Chain
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="mobile-dhan-hide-trade-bar-btn"
-                    aria-label="Hide Bottom Buy/Sell Bar"
-                    title="Hide Buy/Sell Bar"
-                    onClick={() => {
-                      triggerMobileHaptic('light', hapticsEnabled);
-                      setShowMobileBottomTradeBar(false);
-                    }}
-                    style={{
-                      padding: '6px 4px',
-                      border: 'none',
-                      backgroundColor: 'transparent',
-                      color: P.muted,
-                      fontSize: 10.5,
-                      fontWeight: 700,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 3,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <EyeOff size={11} />
-                    <span>Hide</span>
-                  </button>
-                </div>
-
-                {/* Bottom Order Row: Sell | - 1 + (qty · ₹margin) | Buy */}
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)',
-                    alignItems: 'center',
-                    gap: 8,
-                    padding: '7px 10px 6px',
-                  }}
-                >
-                  <button
-                    type="button"
-                    data-testid="mobile-dhan-sell-btn"
-                    onClick={() => handlePlacePaperTrade('SHORT', chartOptionLots)}
-                    style={{
-                      height: 38,
-                      borderRadius: 9,
-                      border: 'none',
-                      backgroundColor: '#EF4444',
-                      color: '#FFFFFF',
-                      fontSize: 13.5,
-                      fontWeight: 800,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    Sell
-                  </button>
-
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}>
-                    <div
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 8,
-                        padding: '3px 6px',
-                        borderRadius: 9,
-                        backgroundColor: P.inputBg,
-                        border: `1px solid ${P.borderStrong}`,
-                      }}
-                    >
-                      <button
-                        type="button"
-                        data-testid="mobile-dhan-lot-minus"
-                        aria-label="Decrease lots"
-                        onClick={() => {
-                          triggerMobileHaptic('light', hapticsEnabled);
-                          setChartOptionLots((n) => Math.max(1, n - 1));
-                        }}
-                        style={{
-                          width: 26,
-                          height: 26,
-                          borderRadius: 6,
-                          border: 'none',
-                          backgroundColor: P.surfaceAlt,
-                          color: P.textStrong,
-                          display: 'grid',
-                          placeItems: 'center',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        <Minus size={13} />
-                      </button>
-                      <span
-                        data-testid="mobile-dhan-lot-count"
-                        style={{
-                          minWidth: 24,
-                          textAlign: 'center',
-                          fontSize: 13.5,
-                          fontWeight: 900,
-                          color: P.textStrong,
-                          fontVariantNumeric: 'tabular-nums',
-                        }}
-                      >
-                        {chartOptionLots}
-                      </span>
-                      <button
-                        type="button"
-                        data-testid="mobile-dhan-lot-plus"
-                        aria-label="Increase lots"
-                        onClick={() => {
-                          triggerMobileHaptic('light', hapticsEnabled);
-                          setChartOptionLots((n) => Math.min(100, n + 1));
-                        }}
-                        style={{
-                          width: 26,
-                          height: 26,
-                          borderRadius: 6,
-                          border: 'none',
-                          backgroundColor: P.surfaceAlt,
-                          color: P.textStrong,
-                          display: 'grid',
-                          placeItems: 'center',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        <Plus size={13} />
-                      </button>
-                    </div>
-                    <span
-                      style={{
-                        fontSize: 9.5,
-                        fontWeight: 700,
-                        color: P.muted,
-                        fontVariantNumeric: 'tabular-nums',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {totalQty} qty · {formatPaperCurrency(buyMargin, optCurrency)}
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    data-testid="mobile-dhan-buy-btn"
-                    onClick={() => handlePlacePaperTrade('LONG', chartOptionLots)}
-                    style={{
-                      height: 38,
-                      borderRadius: 9,
-                      border: 'none',
-                      backgroundColor: '#16A34A',
-                      color: '#FFFFFF',
-                      fontSize: 13.5,
-                      fontWeight: 800,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    Buy
-                  </button>
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* Mobile Chart Quick Action Strip: Timeframe · Indicators · Draw · Objects · Alerts · VP */}
+          {/* Mobile Chart Quick Action Strip: Timeframe · Chart Type · Indicators (with VP) · Draw · Objects · Alerts */}
           {!mobileFullscreen && mobilePrimaryTab === 'chart' && (
             <div
               data-testid="mobile-chart-tools-strip"
@@ -8458,7 +8602,99 @@ export const MobileApp: React.FC = () => {
                 )}
               </div>
 
-              {/* 2. Bottom Indicators Icon Button (Previous Top-Bar SlidersHorizontal Icon + active badge) */}
+              {/* 2. Bottom Chart / Candle Type Selector (Moved from Top Bar, opens upward!) */}
+              <div style={{ position: 'relative', display: 'flex' }}>
+                <button
+                  type="button"
+                  data-testid="mobile-chart-type-btn"
+                  aria-label="Chart Type"
+                  title={MOBILE_CHART_TYPES.find((c) => c.id === chartType)?.label || 'Candles'}
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    setActiveSheet('none');
+                    setTimeframeDropdownOpen(false);
+                    setIndicatorsDropdownOpen(false);
+                    setChartTypeDropdownOpen((o) => !o);
+                  }}
+                  style={{
+                    flex: 1,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 3,
+                    padding: '8px 2px',
+                    border: 'none',
+                    backgroundColor: chartTypeDropdownOpen ? P.accentSoft : 'transparent',
+                    color: chartTypeDropdownOpen ? P.accentText : P.textStrong,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <ChartTypeGlyph type={chartType} size={15} color={chartTypeDropdownOpen ? P.accentText : P.textStrong} />
+                  <span style={{ fontSize: 8.5, opacity: 0.75 }}>▴</span>
+                </button>
+
+                {chartTypeDropdownOpen && (
+                  <>
+                    <div
+                      onClick={() => setChartTypeDropdownOpen(false)}
+                      style={{ position: 'fixed', inset: 0, zIndex: 54 }}
+                    />
+                    <div
+                      data-testid="mobile-chart-type-menu"
+                      style={{
+                        position: 'absolute',
+                        bottom: 'calc(100% + 8px)',
+                        left: -12,
+                        zIndex: 56,
+                        minWidth: 168,
+                        padding: 6,
+                        borderRadius: 11,
+                        backgroundColor: P.surface,
+                        border: `1px solid ${P.borderStrong}`,
+                        boxShadow: '0 -12px 32px rgba(0,0,0,0.5)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 3,
+                      }}
+                    >
+                      {MOBILE_CHART_TYPES.map((ct) => {
+                        const active = chartType === ct.id;
+                        return (
+                          <button
+                            key={ct.id}
+                            type="button"
+                            data-testid={`mobile-ct-opt-${ct.id}`}
+                            onClick={() => {
+                              triggerMobileHaptic('light', hapticsEnabled);
+                              setChartType(ct.id);
+                              setChartTypeDropdownOpen(false);
+                            }}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 9,
+                              padding: '7px 10px',
+                              borderRadius: 7,
+                              border: 'none',
+                              backgroundColor: active ? P.accentSoft : 'transparent',
+                              color: active ? P.accentText : P.text,
+                              fontSize: 12,
+                              fontWeight: active ? 700 : 600,
+                              textAlign: 'left',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <ChartTypeGlyph type={ct.id} size={15} color={active ? P.accentText : P.text} />
+                            <span>{ct.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* 3. Bottom Indicators Icon Button (Includes full Volume Profile suite inside!) */}
               <button
                 type="button"
                 data-testid="mobile-nav-indicators"
@@ -8508,7 +8744,7 @@ export const MobileApp: React.FC = () => {
                 )}
               </button>
 
-              {/* 3. Draw · 4. Objects · 5. Alerts */}
+              {/* 4. Draw · 5. Objects · 6. Alerts */}
               {(
                 [
                   { id: 'draw', label: 'Draw', icon: Pencil, badge: 0 },
@@ -8569,32 +8805,6 @@ export const MobileApp: React.FC = () => {
                   </button>
                 );
               })}
-
-              {/* 5. Quick Volume Profile (VRVP) Toggle */}
-              <button
-                type="button"
-                data-testid="mobile-nav-vp"
-                onClick={() => {
-                  triggerMobileHaptic('light', hapticsEnabled);
-                  setShowMobileVolumeProfile((v) => !v);
-                }}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 4,
-                  padding: '8px 2px',
-                  border: 'none',
-                  backgroundColor: showMobileVolumeProfile ? P.accentSoft : 'transparent',
-                  color: showMobileVolumeProfile ? P.accentText : P.muted,
-                  fontSize: 10.5,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                }}
-              >
-                <BarChart3 size={13} />
-                <span>VP</span>
-              </button>
             </div>
           )}
 

@@ -13,6 +13,12 @@ import {
 import { DEFAULT_CLOUD_SYNC_URL } from '../services/cloudSyncClient';
 import type { MobileSymbolEntry } from './mobileMarketFeed';
 import type { MobilePalette } from './MobileScreens';
+import {
+  NSE_DELIVERY_SECTORS,
+  getNseStockPrimarySectorLabel,
+  matchesNseSector,
+  type NseSectorCode,
+} from './nseSectorCatalog';
 
 export type MobileInstitutionalScannerKind = 'sector' | 'fii-dii' | 'delivery';
 
@@ -236,6 +242,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
   const [fiiChartMetric, setFiiChartMetric] = useState<'idx-fut' | 'long-pct' | 'options' | 'cash'>('idx-fut');
   const [selectedFiiDayIdx, setSelectedFiiDayIdx] = useState<number | null>(null);
   const [minDelivPct, setMinDelivPct] = useState<40 | 50 | 60>(40);
+  const [delivSectorFilter, setDelivSectorFilter] = useState<NseSectorCode>('ALL');
   const [delivSignalFilter, setDelivSignalFilter] = useState<
     'ALL' | 'STRONG_ACCUMULATION' | 'HIGH_DELIVERY' | 'DISTRIBUTION'
   >('ALL');
@@ -250,6 +257,28 @@ export const MobileInstitutionalScannerPanels: React.FC<{
 
   const prevRefreshSignalRef = useRef(refreshSignal);
   const prevManualNonceRef = useRef(manualNonce);
+
+  // Hoist Delivery sector filtering hooks above mode early returns (Rules of Hooks safe!)
+  const allDeliveryItems = deliveryData?.items ?? [];
+  const deliverySectorMatchCounts = useMemo(() => {
+    const counts: Partial<Record<NseSectorCode, number>> = { ALL: allDeliveryItems.length };
+    for (const sec of NSE_DELIVERY_SECTORS) {
+      if (sec.id === 'ALL') continue;
+      let c = 0;
+      for (const it of allDeliveryItems) {
+        if (matchesNseSector(it.symbol, sec.id)) c += 1;
+      }
+      counts[sec.id] = c;
+    }
+    return counts;
+  }, [allDeliveryItems]);
+  const filteredDeliveryItems = useMemo(
+    () =>
+      delivSectorFilter === 'ALL'
+        ? allDeliveryItems
+        : allDeliveryItems.filter((it) => matchesNseSector(it.symbol, delivSectorFilter)),
+    [allDeliveryItems, delivSectorFilter],
+  );
 
   const favSet = useMemo(() => new Set(favorites), [favorites]);
   const symbolLookup = useMemo(() => {
@@ -1654,9 +1683,13 @@ export const MobileInstitutionalScannerPanels: React.FC<{
   // ---------------------------------------------------------------------------
   // 3. NSE EOD DELIVERY ACCUMULATION SCANNER
   // ---------------------------------------------------------------------------
-  const items = deliveryData?.items ?? [];
+  const allItems = allDeliveryItems;
   const delivSum = deliveryData?.summary;
-  const fallback = renderSkeletonOrError(items.length > 0);
+  const sectorMatchCounts = deliverySectorMatchCounts;
+  const items = filteredDeliveryItems;
+  const activeSectorLabel =
+    NSE_DELIVERY_SECTORS.find((s) => s.id === delivSectorFilter)?.shortLabel ?? 'All';
+  const fallback = renderSkeletonOrError(allItems.length > 0);
   const visibleItems = items.slice(0, delivVisible);
 
   return (
@@ -1664,7 +1697,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
       data-testid="mobile-scanner-delivery-panel"
       style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}
     >
-      {/* Filters */}
+      {/* Filters: Row 1 = Delivery % Dropdown + Sector Dropdown; Row 2 = Signal Filter Pills */}
       <div
         style={{
           padding: '8px 12px',
@@ -1675,69 +1708,103 @@ export const MobileInstitutionalScannerPanels: React.FC<{
           backgroundColor: P.surface,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-          <div style={{ display: 'flex', gap: 5 }}>
-            {([40, 50, 60] as const).map((pct) => {
-              const active = minDelivPct === pct;
+        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(108px, 0.9fr) minmax(0, 1.35fr)', gap: 7 }}>
+          <select
+            aria-label="Minimum Delivery Percentage"
+            data-testid="mobile-delivery-minpct-select"
+            value={minDelivPct}
+            onChange={(e) => {
+              const next = Number(e.target.value);
+              if (next === 40 || next === 50 || next === 60) {
+                setMinDelivPct(next);
+                setDelivVisible(40);
+              }
+            }}
+            style={{
+              width: '100%',
+              padding: '6px 8px',
+              borderRadius: 8,
+              border: `1px solid ${P.borderStrong}`,
+              backgroundColor: P.inputBg,
+              color: P.textStrong,
+              fontSize: 11.5,
+              fontWeight: 700,
+              cursor: 'pointer',
+              outline: 'none',
+            }}
+          >
+            <option value={40}>Deliv ≥ 40%</option>
+            <option value={50}>Deliv ≥ 50%</option>
+            <option value={60}>Deliv ≥ 60%</option>
+          </select>
+
+          <select
+            aria-label="Filter by NSE Sector"
+            data-testid="mobile-delivery-sector-select"
+            value={delivSectorFilter}
+            onChange={(e) => {
+              setDelivSectorFilter(e.target.value as NseSectorCode);
+              setDelivVisible(40);
+            }}
+            style={{
+              width: '100%',
+              padding: '6px 8px',
+              borderRadius: 8,
+              border: `1px solid ${delivSectorFilter !== 'ALL' ? P.accent : P.borderStrong}`,
+              backgroundColor: delivSectorFilter !== 'ALL' ? P.accentSoft : P.inputBg,
+              color: delivSectorFilter !== 'ALL' ? P.accentText : P.textStrong,
+              fontSize: 11.5,
+              fontWeight: 700,
+              cursor: 'pointer',
+              outline: 'none',
+            }}
+          >
+            {NSE_DELIVERY_SECTORS.map((sec) => {
+              const cnt = sectorMatchCounts[sec.id] ?? 0;
               return (
-                <button
-                  key={pct}
-                  type="button"
-                  onClick={() => {
-                    setMinDelivPct(pct);
-                    setDelivVisible(40);
-                  }}
-                  style={{
-                    padding: '4px 8px',
-                    borderRadius: 7,
-                    border: `1px solid ${active ? P.accent : P.border}`,
-                    backgroundColor: active ? P.accentSoft : P.surfaceAlt,
-                    color: active ? P.accentText : P.text,
-                    fontSize: 10.5,
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                  }}
-                >
-                  ≥{pct}%
-                </button>
+                <option key={sec.id} value={sec.id} style={{ backgroundColor: P.surface, color: P.textStrong }}>
+                  {allItems.length > 0 ? `${sec.label} (${cnt})` : sec.label}
+                </option>
               );
             })}
-          </div>
-          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-            {(
-              [
-                { id: 'ALL', label: 'All' },
-                { id: 'STRONG_ACCUMULATION', label: 'Strong' },
-                { id: 'HIGH_DELIVERY', label: 'High Deliv' },
-                { id: 'DISTRIBUTION', label: 'Dist' },
-              ] as const
-            ).map((s) => {
-              const active = delivSignalFilter === s.id;
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  data-testid={`mobile-delivery-filter-${s.id.toLowerCase()}`}
-                  onClick={() => {
-                    setDelivSignalFilter(s.id);
-                    setDelivVisible(40);
-                  }}
-                  style={{
-                    padding: '4px 7px',
-                    borderRadius: 7,
-                    border: `1px solid ${active ? P.accent : P.border}`,
-                    backgroundColor: active ? P.accentSoft : P.surfaceAlt,
-                    color: active ? P.accentText : P.text,
-                    fontSize: 10,
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {s.label}
-                </button>
-              );
-            })}
-          </div>
+          </select>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 5 }}>
+          {(
+            [
+              { id: 'ALL', label: 'All' },
+              { id: 'STRONG_ACCUMULATION', label: 'Strong' },
+              { id: 'HIGH_DELIVERY', label: 'High Deliv' },
+              { id: 'DISTRIBUTION', label: 'Dist' },
+            ] as const
+          ).map((s) => {
+            const active = delivSignalFilter === s.id;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                data-testid={`mobile-delivery-filter-${s.id.toLowerCase()}`}
+                onClick={() => {
+                  setDelivSignalFilter(s.id);
+                  setDelivVisible(40);
+                }}
+                style={{
+                  padding: '5px 4px',
+                  borderRadius: 7,
+                  border: `1px solid ${active ? P.accent : P.border}`,
+                  backgroundColor: active ? P.accentSoft : P.surfaceAlt,
+                  color: active ? P.accentText : P.text,
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {s.label}
+              </button>
+            );
+          })}
         </div>
 
         {/* Compact Summary Row */}
@@ -1755,24 +1822,27 @@ export const MobileInstitutionalScannerPanels: React.FC<{
           >
             <span>
               <Layers size={11} style={{ verticalAlign: '-1px', marginRight: 4 }} />
-              {safeNum(delivSum.matchedCount, 0)}/{safeNum(delivSum.scannedCount, 0)} F&amp;O · Avg{' '}
-              {safeNum(delivSum.avgDelivPct, 0).toFixed(1)}%
+              {delivSectorFilter === 'ALL'
+                ? `${safeNum(delivSum.matchedCount, 0)}/${safeNum(delivSum.scannedCount, 0)} F&O · Avg ${safeNum(delivSum.avgDelivPct, 0).toFixed(1)}%`
+                : `${items.length}/${allItems.length} in ${activeSectorLabel}`}
             </span>
             <span style={{ color: P.green, fontWeight: 700 }}>
-              Strong: {safeNum(delivSum.strongAccumulationCount, 0)}
+              Strong: {delivSectorFilter === 'ALL' ? safeNum(delivSum.strongAccumulationCount, 0) : items.filter((it) => String(it.signal || '').toUpperCase().includes('STRONG')).length}
               {deliveryData?.tradeDate ? ` · ${deliveryData.tradeDate}` : ''}
             </span>
           </div>
         )}
       </div>
 
-      {items.length > 0 && renderInlineStatusBanner(deliveryData?.statusReason, deliveryData?.dataProvenance)}
+      {allItems.length > 0 && renderInlineStatusBanner(deliveryData?.statusReason, deliveryData?.dataProvenance)}
 
       {fallback || (
         <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
           {visibleItems.length === 0 && (
             <div style={{ padding: 24, textAlign: 'center', fontSize: 12.5, color: P.muted }}>
-              {deliveryData?.statusReason || 'No NSE stocks matched the selected Delivery % filter.'}
+              {delivSectorFilter !== 'ALL'
+                ? `No ${activeSectorLabel} stocks matched ≥${minDelivPct}% delivery filter.`
+                : deliveryData?.statusReason || 'No NSE stocks matched the selected Delivery % filter.'}
             </div>
           )}
           {visibleItems.map((item) => {
@@ -1789,6 +1859,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
             const isUp = priceChgPct >= 0;
             const sig = formatDeliverySignal(item.signal);
             const sigStyle = toneColors(sig.tone);
+            const secBadge = getNseStockPrimarySectorLabel(item.symbol);
             const barWidth = Math.min(100, Math.max(8, Math.round(delivPct)));
             return (
               <div
@@ -1812,7 +1883,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                       <span style={{ fontSize: 13.5, fontWeight: 800, color: P.textStrong }}>{item.symbol}</span>
                       <span
                         style={{
@@ -1826,6 +1897,20 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                       >
                         {sig.text}
                       </span>
+                      {secBadge && (
+                        <span
+                          style={{
+                            fontSize: 9,
+                            fontWeight: 700,
+                            padding: '2px 5px',
+                            borderRadius: 5,
+                            backgroundColor: P.surfaceAlt,
+                            color: P.muted,
+                          }}
+                        >
+                          {secBadge}
+                        </span>
+                      )}
                     </div>
                     <div style={{ fontSize: 10.5, color: P.muted, fontVariantNumeric: 'tabular-nums', marginTop: 2 }}>
                       Deliv <strong style={{ color: P.textStrong }}>{delivPct.toFixed(1)}%</strong> (5D{' '}
