@@ -1161,7 +1161,8 @@ export const MobileScannerScreen: React.FC<{
         </Suspense>
       ) : (
         /* Movers Scanner Cards */
-        <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', WebkitOverflowScrolling: 'touch', padding: 12 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {visibleRanked.map((s) => {
           const q = quotes[s.id];
           const pct = typeof q?.changePct === 'number' && Number.isFinite(q.changePct) ? q.changePct : null;
@@ -1309,7 +1310,8 @@ export const MobileScannerScreen: React.FC<{
             </button>
           </div>
         )}
-      </div>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -1687,7 +1689,8 @@ export const MobileTradeAlertsScreen: React.FC<{
         )}
       </div>
 
-      <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', WebkitOverflowScrolling: 'touch', padding: 12 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {subTab === 'alerts' ? (
           renderAlertsBody()
         ) : (
@@ -2248,6 +2251,7 @@ export const MobileTradeAlertsScreen: React.FC<{
             )}
           </>
         )}
+        </div>
       </div>
     </div>
   );
@@ -2362,21 +2366,21 @@ export const MobileMenuScreen: React.FC<{
   const appVersionLabel = telemetrySnapshot?.diagnostics?.versionName || APP_VERSION;
 
   return (
+    <>
     <div
       data-testid="mobile-screen-menu"
-      className="iv-tab-enter"
       style={{
         flex: 1,
+        minHeight: 0,
         overflowY: 'auto',
+        WebkitOverflowScrolling: 'touch',
         backgroundColor: P.bg,
         padding: 14,
         paddingTop: 'calc(14px + env(safe-area-inset-top, 0px))',
-        paddingBottom: 24,
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 14,
+        paddingBottom: 28,
       }}
     >
+      <div className="iv-tab-enter" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {/* 1. Profile & Cloud Sync Card */}
       <div
         style={{
@@ -2562,95 +2566,110 @@ export const MobileMenuScreen: React.FC<{
         </div>
       )}
 
-      {/* 3. Indian Brokers (Clean Collapsible Dropdown) */}
-      <div
-        data-testid="mobile-menu-indian-brokers"
-        style={{
-          borderRadius: 14,
-          backgroundColor: P.surface,
-          border: `1px solid ${P.border}`,
-          overflow: 'hidden',
-          display: 'flex',
-          flexDirection: 'column',
-        }}
-      >
-        <button
-          type="button"
-          data-testid="mobile-menu-indian-brokers-toggle"
-          aria-expanded={brokersOpen}
-          onClick={() => setBrokersOpen((prev) => !prev)}
+      {/* 3. Indian Brokers (Non-shrinking Collapsible Dropdown Section) */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 7, flexShrink: 0 }}>
+        <span
           style={{
-            width: '100%',
-            padding: '12px',
-            background: 'transparent',
-            border: 'none',
-            borderBottom: brokersOpen ? `1px solid ${P.border}` : 'none',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            textAlign: 'left',
-            cursor: 'pointer',
+            fontSize: 11,
+            fontWeight: 800,
+            color: P.muted,
+            textTransform: 'uppercase',
+            letterSpacing: '0.05em',
+            padding: '0 2px',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-            <div
-              style={{
-                width: 32,
-                height: 32,
-                borderRadius: 9,
-                backgroundColor: linkedBrokerCount > 0 ? 'rgba(16,185,129,0.14)' : P.accentSoft,
-                color: linkedBrokerCount > 0 ? P.green : P.accentText,
-                display: 'grid',
-                placeItems: 'center',
-                flexShrink: 0,
-              }}
-            >
-              <Link2 size={15} />
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 800, color: P.textStrong }}>
-                Indian Brokers
-              </div>
+          Indian Brokers · Read-Only Sync
+        </span>
+        <div
+          data-testid="mobile-menu-indian-brokers"
+          style={{
+            borderRadius: 14,
+            backgroundColor: P.surface,
+            border: `1px solid ${brokersOpen ? P.accent : P.borderStrong}`,
+            overflow: 'hidden',
+            display: 'flex',
+            flexDirection: 'column',
+            flexShrink: 0,
+          }}
+        >
+          <button
+            type="button"
+            data-testid="mobile-menu-indian-brokers-toggle"
+            aria-expanded={brokersOpen}
+            onClick={() => setBrokersOpen((prev) => !prev)}
+            style={{
+              width: '100%',
+              minHeight: 58,
+              padding: '12px',
+              background: 'transparent',
+              border: 'none',
+              borderBottom: brokersOpen ? `1px solid ${P.border}` : 'none',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              textAlign: 'left',
+              cursor: 'pointer',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
               <div
                 style={{
-                  fontSize: 10.5,
-                  color: P.muted,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
+                  width: 34,
+                  height: 34,
+                  borderRadius: 9,
+                  backgroundColor: linkedBrokerCount > 0 ? 'rgba(16,185,129,0.14)' : P.accentSoft,
+                  color: linkedBrokerCount > 0 ? P.green : P.accentText,
+                  display: 'grid',
+                  placeItems: 'center',
+                  flexShrink: 0,
                 }}
               >
-                {linkedBrokerCount > 0
-                  ? brokerConnections
-                      .filter((b) => b.connected)
-                      .map((b) => b.shortName)
-                      .join(', ')
-                  : 'Dhan · Upstox · FYERS · Zerodha +4'}
+                <Link2 size={16} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 800, color: P.textStrong }}>
+                  Connect Indian Brokers
+                </div>
+                <div
+                  style={{
+                    fontSize: 11,
+                    color: P.muted,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {linkedBrokerCount > 0
+                    ? brokerConnections
+                        .filter((b) => b.connected)
+                        .map((b) => b.shortName)
+                        .join(', ')
+                    : 'Dhan · Upstox · FYERS · Zerodha · Groww +3'}
+                </div>
               </div>
             </div>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            <span
-              style={{
-                fontSize: 10,
-                fontWeight: 800,
-                padding: '3px 7px',
-                borderRadius: 999,
-                backgroundColor: linkedBrokerCount > 0 ? 'rgba(16,185,129,0.14)' : P.inputBg,
-                border: `1px solid ${linkedBrokerCount > 0 ? 'rgba(16,185,129,0.38)' : P.border}`,
-                color: linkedBrokerCount > 0 ? P.green : P.muted,
-              }}
-            >
-              {linkedBrokerCount} / {INDIAN_BROKERS_LIST.length}
-            </span>
-            {brokersOpen ? (
-              <ChevronUp size={16} color={P.muted} />
-            ) : (
-              <ChevronDown size={16} color={P.muted} />
-            )}
-          </div>
-        </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <span
+                style={{
+                  fontSize: 10,
+                  fontWeight: 800,
+                  padding: '3px 7px',
+                  borderRadius: 999,
+                  backgroundColor: linkedBrokerCount > 0 ? 'rgba(16,185,129,0.14)' : P.surfaceAlt,
+                  border: `1px solid ${linkedBrokerCount > 0 ? 'rgba(16,185,129,0.38)' : P.borderStrong}`,
+                  color: linkedBrokerCount > 0 ? P.green : P.accentText,
+                }}
+              >
+                {linkedBrokerCount} / {INDIAN_BROKERS_LIST.length}
+              </span>
+              {brokersOpen ? (
+                <ChevronUp size={16} color={P.accentText} />
+              ) : (
+                <ChevronDown size={16} color={P.accentText} />
+              )}
+            </div>
+          </button>
 
         {brokersOpen && (
           <div
@@ -2731,6 +2750,7 @@ export const MobileMenuScreen: React.FC<{
             })}
           </div>
         )}
+        </div>
       </div>
 
       {/* 4. Appearance & Preferences */}
@@ -3064,11 +3084,14 @@ export const MobileMenuScreen: React.FC<{
           justifyContent: 'center',
           gap: 7,
           cursor: 'pointer',
+          flexShrink: 0,
         }}
       >
         <LogOut size={15} />
         Sign Out
       </button>
+      </div>
+    </div>
 
       {/* 8-Broker Direct Connect Bottom Sheet */}
       <MobileBrokerConnectModal
@@ -3197,6 +3220,6 @@ export const MobileMenuScreen: React.FC<{
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 });

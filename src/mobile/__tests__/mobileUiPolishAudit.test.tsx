@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import {
+  MobileMenuScreen,
   MobileTradeAlertsScreen,
   MobileWatchlistScreen,
   type MobilePalette,
@@ -263,5 +264,52 @@ describe('Mobile UI Polish Audit — Swipe Physics, Sparklines & Theme Contrast'
     const badge = screen.getByText(/BUY LIMIT/i);
     // Light theme infoIcon is #0284C7 => rgb(2, 132, 199), never washed-out #38BDF8
     expect(badge.style.color).toBe('rgb(2, 132, 199)');
+  });
+
+  it('prevents CSS Flexbox from collapsing the Indian Brokers dropdown inside MobileMenuScreen', () => {
+    render(
+      <MobileMenuScreen
+        palette={DARK_PALETTE}
+        cloudState={{
+          serverUrl: 'https://worker.example.com',
+          user: { id: 'u1', email: 'trader@example.com', displayName: 'Trader' },
+          token: null,
+          deviceId: 'dev_test',
+          autoSyncEnabled: true,
+          lastSyncedAtMs: Date.now(),
+          syncing: false,
+          lastSyncError: null,
+          tombstones: {},
+        }}
+        theme="dark"
+        onChangeTheme={vi.fn()}
+        hapticsEnabled={true}
+        onToggleHaptics={vi.fn()}
+        drawingsCount={3}
+        indicatorsCount={2}
+        alertsCount={1}
+        favoritesCount={4}
+        onSignOut={vi.fn()}
+      />,
+    );
+
+    const menuRoot = screen.getByTestId('mobile-screen-menu');
+    // Outer scroll host must NOT be flex-direction: column (prevents Chromium overflow:hidden 0px squash)
+    expect(menuRoot.style.display).not.toBe('flex');
+    expect(menuRoot.style.overflowY).toBe('auto');
+    expect(['0', '0px']).toContain(menuRoot.style.minHeight);
+
+    const brokersCard = screen.getByTestId('mobile-menu-indian-brokers');
+    expect(brokersCard.style.flexShrink).toBe('0');
+
+    const toggle = screen.getByTestId('mobile-menu-indian-brokers-toggle');
+    expect(toggle.style.minHeight).toBe('58px');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('mobile-menu-indian-brokers-list')).toBeInTheDocument();
+    expect(screen.getByTestId('mobile-broker-card-dhan')).toBeInTheDocument();
+    expect(screen.getByTestId('mobile-broker-card-sahi')).toBeInTheDocument();
   });
 });
