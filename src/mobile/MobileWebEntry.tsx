@@ -1,6 +1,13 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
-import { sharedCloudSyncClient, type CloudSyncState } from '../services/cloudSyncClient';
+import {
+  DEFAULT_CLOUD_SYNC_URL,
+  sharedCloudSyncClient,
+  type CloudSyncState,
+} from '../services/cloudSyncClient';
+import { APP_VERSION } from '../utils/appVersion';
 import { MobileAuthGate, isMobileJwtExpired } from './MobileAuthGate';
+import { MobileErrorBoundary } from './MobileErrorBoundary';
+import { initMobileTelemetry } from './mobileTelemetry';
 
 const LazyMobileApp = lazy(() =>
   import('./MobileApp').then((m) => ({ default: m.MobileApp })),
@@ -36,6 +43,10 @@ export const MobileWebEntry: React.FC = () => {
   );
 
   useEffect(() => {
+    initMobileTelemetry({
+      serverUrl: DEFAULT_CLOUD_SYNC_URL,
+      appVersion: APP_VERSION,
+    });
     return sharedCloudSyncClient.subscribe((next) => {
       setCloudState(next);
     });
@@ -47,18 +58,22 @@ export const MobileWebEntry: React.FC = () => {
 
   if (!isAuthenticated) {
     return (
-      <MobileAuthGate
-        onAuthenticated={() => {
-          setCloudState(sharedCloudSyncClient.getState());
-        }}
-      />
+      <MobileErrorBoundary>
+        <MobileAuthGate
+          onAuthenticated={() => {
+            setCloudState(sharedCloudSyncClient.getState());
+          }}
+        />
+      </MobileErrorBoundary>
     );
   }
 
   return (
-    <Suspense fallback={mobileChartFallback}>
-      <LazyMobileApp />
-    </Suspense>
+    <MobileErrorBoundary>
+      <Suspense fallback={mobileChartFallback}>
+        <LazyMobileApp />
+      </Suspense>
+    </MobileErrorBoundary>
   );
 };
 

@@ -16,11 +16,11 @@ import type { MobileOptionLeg, MobileOptionStrikeRow, MobileOptionsProvider } fr
 import {
   buildMobileOptionInstrumentId,
   buildOptionMarketDepth,
-  calculateIndianBrokerMargin,
   formatIndianOptionContractTitle,
   formatPaperCurrency,
   getIndianLotSize,
 } from '../services/trading/DualPaperAccounts';
+import { calculateMobileEntryFeeAndMargin } from '../services/trading/MobilePaperBrokerEngine';
 import { triggerMobileHaptic } from './mobileNativeBridge';
 import {
   fetchFyersCentralDepthFromWorker,
@@ -36,9 +36,11 @@ export interface MobileOptionStrikeSheetProps {
   spotPrice: number;
   lotSize?: number;
   workerBaseUrl?: string;
+  isOnline?: boolean;
   isLiveMarket: boolean;
   hapticsEnabled: boolean;
   isFavorite?: boolean;
+  isFavoriteForId?: (instrumentId: string) => boolean;
   onClose: () => void;
   onOpenStrikeChart: (leg: MobileOptionLeg, lotSize: number) => void;
   onOpenUnderlyingChart: () => void;
@@ -47,7 +49,7 @@ export interface MobileOptionStrikeSheetProps {
     side: 'LONG' | 'SHORT';
     lots: number;
     lotSize: number;
-  }) => void;
+  }) => boolean | void;
   onCreateStrikeAlert?: (strike: number) => void;
   onToggleFavorite?: (instrumentId: string) => void;
 }
@@ -61,9 +63,11 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
   spotPrice,
   lotSize: lotSizeProp,
   workerBaseUrl,
+  isOnline = true,
   isLiveMarket,
   hapticsEnabled,
   isFavorite = false,
+  isFavoriteForId,
   onClose,
   onOpenStrikeChart,
   onOpenUnderlyingChart,
@@ -76,30 +80,64 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
   const [depthOpen, setDepthOpen] = useState<boolean>(true);
   const [liveFyersDepth, setLiveFyersDepth] = useState<FyersCentralDepthResponse | null>(null);
 
+  useEffect(() => {
+    setActiveSide(initialSide);
+  }, [initialSide, row.strike, provider, underlying]);
+
+  // Escape key dismissal for accessibility & desktop web ergonomics
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   const isNse = provider === 'NSE';
+  const effectiveLiveMarket = isOnline && isLiveMarket;
   const leg = activeSide === 'CALL' ? row.call : row.put;
 
-  // Fetch genuine 5-level Exchange L2 Market Depth from Central FYERS Hub when NSE contract is open
+  // Fetch & poll genuine 5-level Exchange L2 Market Depth from Central FYERS Hub when NSE contract is open & online
   useEffect(() => {
     setLiveFyersDepth(null);
-    if (!isNse || !workerBaseUrl) return;
+    if (!isNse || !workerBaseUrl || !isOnline || !depthOpen) return;
     const rawSym = String(leg.symbol || '').trim();
     if (!rawSym || !/^(?:NSE|BSE|MCX):/i.test(rawSym)) return;
 
-    const controller = new AbortController();
     let cancelled = false;
-    void fetchFyersCentralDepthFromWorker(workerBaseUrl, rawSym, controller.signal).then((res) => {
+    let timerId: number | null = null;
+    let activeAbort: AbortController | null = null;
+
+    const pullDepth = async () => {
+      if (cancelled || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
+      activeAbort?.abort();
+      const controller = new AbortController();
+      activeAbort = controller;
+      const res = await fetchFyersCentralDepthFromWorker(workerBaseUrl, rawSym, controller.signal, effectiveLiveMarket);
       if (!cancelled && res) {
         setLiveFyersDepth(res);
       }
-    });
+      if (!cancelled && effectiveLiveMarket && typeof window !== 'undefined') {
+        timerId = window.setTimeout(() => {
+          void pullDepth();
+        }, 3_000);
+      }
+    };
+
+    void pullDepth();
     return () => {
       cancelled = true;
-      controller.abort();
+      activeAbort?.abort();
+      if (timerId !== null && typeof window !== 'undefined') window.clearTimeout(timerId);
     };
-  }, [isNse, workerBaseUrl, leg.symbol]);
+  }, [isNse, workerBaseUrl, isOnline, depthOpen, effectiveLiveMarket, leg.symbol]);
+
   const lotSize = useMemo(
-    () => (isNse ? lotSizeProp || getIndianLotSize(underlying, true) : 1),
+    () => (isNse ? (lotSizeProp && lotSizeProp > 1 ? Math.round(lotSizeProp) : getIndianLotSize(underlying, true)) : 1),
     [isNse, lotSizeProp, underlying],
   );
   const totalQty = lots * lotSize;
@@ -130,6 +168,8 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
     [provider, underlying, leg.expiry, leg.strike, activeSide],
   );
 
+  const resolvedFavorite = isFavoriteForId ? isFavoriteForId(optInstrumentId) : isFavorite;
+
   const fallbackDepth = useMemo(
     () =>
       buildOptionMarketDepth({
@@ -145,52 +185,107 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
     [leg.ltp, leg.bid, leg.ask, leg.oi, leg.volume, lotSize, leg.iv, leg.strike],
   );
   const depth = liveFyersDepth ?? fallbackDepth;
-  const effectiveLtp = liveFyersDepth && liveFyersDepth.ltp > 0 ? liveFyersDepth.ltp : leg.ltp;
+  const effectiveLtp =
+    liveFyersDepth && Number.isFinite(liveFyersDepth.ltp) && liveFyersDepth.ltp > 0
+      ? liveFyersDepth.ltp
+      : Number.isFinite(leg.ltp)
+        ? leg.ltp
+        : 0;
+  const effectiveLeg = useMemo<MobileOptionLeg>(
+    () => ({
+      ...leg,
+      ltp: effectiveLtp,
+      bid:
+        liveFyersDepth?.bids?.[0]?.price && liveFyersDepth.bids[0].price > 0
+          ? liveFyersDepth.bids[0].price
+          : leg.bid,
+      ask:
+        liveFyersDepth?.asks?.[0]?.price && liveFyersDepth.asks[0].price > 0
+          ? liveFyersDepth.asks[0].price
+          : leg.ask,
+    }),
+    [leg, effectiveLtp, liveFyersDepth],
+  );
+  const canTrade = Number.isFinite(effectiveLtp) && effectiveLtp > 0;
 
   const buyMargin = useMemo(
     () =>
-      isNse
-        ? calculateIndianBrokerMargin({
+      canTrade
+        ? calculateMobileEntryFeeAndMargin({
+            accountId: isNse ? 'nse_inr' : 'coindcx_usd',
+            instrumentId: optInstrumentId,
+            symbol: contractTitle,
             side: 'LONG',
-            price: leg.ltp,
+            price: effectiveLtp,
+            qty: totalQty,
             lots,
             lotSize,
-            isOption: true,
-            strike: leg.strike,
-          })
-        : Math.round(leg.ltp * lots * 100) / 100,
-    [isNse, leg.ltp, lots, lotSize, leg.strike],
+            optionMeta: {
+              provider,
+              underlying,
+              expiry: leg.expiry,
+              strike: leg.strike,
+              side: activeSide,
+              lotSize,
+              ltp: effectiveLtp,
+              iv: leg.iv,
+            },
+          }).marginRequired
+        : 0,
+    [canTrade, isNse, optInstrumentId, contractTitle, effectiveLtp, totalQty, lots, lotSize, provider, underlying, leg.expiry, leg.strike, leg.iv, activeSide],
   );
 
   const sellMargin = useMemo(
     () =>
-      isNse
-        ? calculateIndianBrokerMargin({
+      canTrade
+        ? calculateMobileEntryFeeAndMargin({
+            accountId: isNse ? 'nse_inr' : 'coindcx_usd',
+            instrumentId: optInstrumentId,
+            symbol: contractTitle,
             side: 'SHORT',
-            price: leg.ltp,
+            price: effectiveLtp,
+            qty: totalQty,
             lots,
             lotSize,
-            isOption: true,
-            strike: leg.strike,
-          })
-        : Math.round(leg.ltp * lots * 100) / 100,
-    [isNse, leg.ltp, lots, lotSize, leg.strike],
+            optionMeta: {
+              provider,
+              underlying,
+              expiry: leg.expiry,
+              strike: leg.strike,
+              side: activeSide,
+              lotSize,
+              ltp: effectiveLtp,
+              iv: leg.iv,
+            },
+          }).marginRequired
+        : 0,
+    [canTrade, isNse, optInstrumentId, contractTitle, effectiveLtp, totalQty, lots, lotSize, provider, underlying, leg.expiry, leg.strike, leg.iv, activeSide],
   );
 
-  const currency: 'INR' | 'USD' = isNse ? 'INR' : 'USD';
-  const fmtPx = (v: number) => (v > 0 ? v.toFixed(2) : '—');
-  const changePositive = depth.change >= 0;
+  const currency: 'INR' | 'USD' = 'INR';
+  const qtyLocale = isNse ? 'en-IN' : 'en-US';
+  const fmtPx = (v: number) => {
+    if (!Number.isFinite(v) || v <= 0) return '—';
+    if (!isNse && v < 1) return v.toFixed(4);
+    return v.toFixed(2);
+  };
+  const safeChange = Number.isFinite(depth.change) ? depth.change : 0;
+  const safeChangePct = Number.isFinite(depth.changePct) ? depth.changePct : 0;
+  const changePositive = safeChange >= 0;
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={contractTitle}
       data-testid="mobile-options-strike-modal"
       onClick={onClose}
       style={{
         position: 'fixed',
         inset: 0,
         zIndex: 82,
-        backgroundColor: 'rgba(6, 10, 18, 0.66)',
-        backdropFilter: 'blur(3px)',
+        backgroundColor: 'rgba(6, 10, 18, 0.72)',
+        overscrollBehavior: 'contain',
         display: 'flex',
         alignItems: 'flex-end',
         justifyContent: 'center',
@@ -201,9 +296,10 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
         style={{
           width: '100%',
           maxWidth: 460,
-          maxHeight: '90vh',
+          maxHeight: '90dvh',
           overflowY: 'auto',
           WebkitOverflowScrolling: 'touch',
+          overscrollBehavior: 'contain',
           backgroundColor: P.surface,
           borderTop: `1px solid ${P.borderStrong}`,
           borderRadius: '18px 18px 0 0',
@@ -231,7 +327,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                 onClick={() => {
                   triggerMobileHaptic('light', hapticsEnabled);
                   onClose();
-                  onOpenStrikeChart(leg, lotSize);
+                  onOpenStrikeChart(effectiveLeg, lotSize);
                 }}
                 style={{
                   width: 22,
@@ -265,8 +361,8 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                 }}
               >
                 {changePositive ? '+' : ''}
-                {depth.change.toFixed(2)} ({changePositive ? '+' : ''}
-                {depth.changePct.toFixed(2)}%) {changePositive ? '↗' : '↘'}
+                {safeChange.toFixed(2)} ({changePositive ? '+' : ''}
+                {safeChangePct.toFixed(2)}%) {changePositive ? '↗' : '↘'}
               </span>
             </div>
 
@@ -276,13 +372,13 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                   width: 6,
                   height: 6,
                   borderRadius: 99,
-                  backgroundColor: isLiveMarket ? P.green : P.muted,
+                  backgroundColor: effectiveLiveMarket ? P.green : P.muted,
                   display: 'inline-block',
                 }}
               />
-              <span>{isLiveMarket ? `LIVE from ${provider}` : `CLOSED from ${provider}`}</span>
+              <span>{!isOnline ? `OFFLINE · ${provider}` : effectiveLiveMarket ? `LIVE from ${provider}` : `CLOSED from ${provider}`}</span>
               <span>·</span>
-              <span>Spot {spotPrice > 0 ? spotPrice.toFixed(2) : '—'}</span>
+              <span>Spot {Number.isFinite(spotPrice) && spotPrice > 0 ? fmtPx(spotPrice) : '—'}</span>
             </div>
           </div>
 
@@ -311,8 +407,8 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
           {(
             [
-              { side: 'CALL', label: `CALL (CE) · ${fmtPx(row.call.ltp)}`, color: P.red },
-              { side: 'PUT', label: `PUT (PE) · ${fmtPx(row.put.ltp)}`, color: P.green },
+              { side: 'CALL', label: `CALL (CE) · ${fmtPx(activeSide === 'CALL' ? effectiveLtp : row.call.ltp)}`, color: P.red },
+              { side: 'PUT', label: `PUT (PE) · ${fmtPx(activeSide === 'PUT' ? effectiveLtp : row.put.ltp)}`, color: P.green },
             ] as const
           ).map((tab) => {
             const active = activeSide === tab.side;
@@ -386,11 +482,11 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
           }}
         >
           {[
-            { label: 'IV', val: leg.iv > 0 ? `${leg.iv.toFixed(1)}%` : '—', color: '#F59E0B' },
-            { label: 'Delta Δ', val: leg.delta ? leg.delta.toFixed(2) : '—', color: P.green },
-            { label: 'Theta Θ', val: leg.theta ? leg.theta.toFixed(1) : '—', color: P.red },
-            { label: 'Gamma Γ', val: leg.gamma ? leg.gamma.toFixed(4) : '—', color: '#38BDF8' },
-            { label: 'Vega ν', val: leg.vega ? leg.vega.toFixed(2) : '—', color: P.accentText },
+            { label: 'IV', val: Number.isFinite(leg.iv) && leg.iv > 0 ? `${leg.iv.toFixed(1)}%` : '—', color: '#F59E0B' },
+            { label: 'Delta Δ', val: Number.isFinite(leg.delta) ? leg.delta.toFixed(2) : '—', color: leg.delta < 0 ? P.red : P.green },
+            { label: 'Theta Θ', val: Number.isFinite(leg.theta) ? leg.theta.toFixed(1) : '—', color: P.red },
+            { label: 'Gamma Γ', val: Number.isFinite(leg.gamma) ? leg.gamma.toFixed(4) : '—', color: '#38BDF8' },
+            { label: 'Vega ν', val: Number.isFinite(leg.vega) ? leg.vega.toFixed(2) : '—', color: P.accentText },
           ].map((g) => (
             <div key={g.label}>
               <div style={{ fontSize: 9, color: P.muted, fontWeight: 700 }}>{g.label}</div>
@@ -439,7 +535,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                   color: liveFyersDepth ? P.green : P.muted,
                 }}
               >
-                {liveFyersDepth ? 'LIVE L2 · FYERS' : 'Live Bid/Ask Ladder'}
+                {liveFyersDepth ? 'LIVE L2 · FYERS' : 'Indicative Depth'}
               </span>
             </div>
             {depthOpen ? <ChevronUp size={15} color={P.muted} /> : <ChevronDown size={15} color={P.muted} />}
@@ -478,10 +574,10 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                     >
                       <span style={{ color: P.muted }}>{b.orders}</span>
                       <span style={{ textAlign: 'right', color: P.text, fontWeight: 600 }}>
-                        {b.qty.toLocaleString('en-IN')}
+                        {b.qty.toLocaleString(qtyLocale)}
                       </span>
                       <span style={{ textAlign: 'right', color: P.green, fontWeight: 800 }}>
-                        {b.price.toFixed(2)}
+                        {fmtPx(b.price)}
                       </span>
                     </div>
                   ))}
@@ -497,7 +593,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                     }}
                   >
                     <span>Total</span>
-                    <span>{depth.totalBidQty.toLocaleString('en-IN')}</span>
+                    <span>{depth.totalBidQty.toLocaleString(qtyLocale)}</span>
                   </div>
                 </div>
 
@@ -529,9 +625,9 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                         padding: '2px 0',
                       }}
                     >
-                      <span style={{ color: P.red, fontWeight: 800 }}>{a.price.toFixed(2)}</span>
+                      <span style={{ color: P.red, fontWeight: 800 }}>{fmtPx(a.price)}</span>
                       <span style={{ textAlign: 'right', color: P.text, fontWeight: 600 }}>
-                        {a.qty.toLocaleString('en-IN')}
+                        {a.qty.toLocaleString(qtyLocale)}
                       </span>
                       <span style={{ textAlign: 'right', color: P.muted }}>{a.orders}</span>
                     </div>
@@ -547,7 +643,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                       color: P.textStrong,
                     }}
                   >
-                    <span>{depth.totalAskQty.toLocaleString('en-IN')}</span>
+                    <span>{depth.totalAskQty.toLocaleString(qtyLocale)}</span>
                     <span>Total</span>
                   </div>
                 </div>
@@ -579,9 +675,10 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                       alignItems: 'center',
                       paddingLeft: 6,
                       whiteSpace: 'nowrap',
+                      overflow: 'hidden',
                     }}
                   >
-                    {depth.bidPct.toFixed(1)}%
+                    {depth.bidPct >= 14 ? `${depth.bidPct.toFixed(1)}%` : ''}
                   </div>
                   <div
                     style={{
@@ -592,9 +689,10 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                       justifyContent: 'flex-end',
                       paddingRight: 6,
                       whiteSpace: 'nowrap',
+                      overflow: 'hidden',
                     }}
                   >
-                    {depth.askPct.toFixed(1)}%
+                    {depth.askPct >= 14 ? `${depth.askPct.toFixed(1)}%` : ''}
                   </div>
                 </div>
               </div>
@@ -641,9 +739,9 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
             style={{
               padding: '8px 6px',
               borderRadius: 10,
-              border: `1px solid ${isFavorite ? '#F59E0B' : P.border}`,
-              backgroundColor: isFavorite ? 'rgba(245, 158, 11, 0.14)' : P.surfaceAlt,
-              color: isFavorite ? '#F59E0B' : P.text,
+              border: `1px solid ${resolvedFavorite ? '#F59E0B' : P.border}`,
+              backgroundColor: resolvedFavorite ? 'rgba(245, 158, 11, 0.14)' : P.surfaceAlt,
+              color: resolvedFavorite ? '#F59E0B' : P.text,
               display: 'flex',
               flexDirection: 'column',
               alignItems: 'center',
@@ -653,8 +751,8 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
               cursor: 'pointer',
             }}
           >
-            <Star size={16} fill={isFavorite ? '#F59E0B' : 'none'} />
-            <span>{isFavorite ? 'Saved' : 'Watchlist'}</span>
+            <Star size={16} fill={resolvedFavorite ? '#F59E0B' : 'none'} />
+            <span>{resolvedFavorite ? 'Saved' : 'Watchlist'}</span>
           </button>
 
           <button
@@ -690,7 +788,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
             onClick={() => {
               triggerMobileHaptic('medium', hapticsEnabled);
               onClose();
-              onOpenStrikeChart(leg, lotSize);
+              onOpenStrikeChart(effectiveLeg, lotSize);
             }}
             style={{
               padding: '8px 6px',
@@ -785,21 +883,21 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
           <button
             type="button"
             data-testid="strike-sheet-sell-btn"
-            disabled={leg.ltp <= 0}
+            disabled={!canTrade}
             onClick={() => {
               triggerMobileHaptic('medium', hapticsEnabled);
-              onPlacePaperOrder({ leg, side: 'SHORT', lots, lotSize });
-              onClose();
+              const accepted = onPlacePaperOrder({ leg: effectiveLeg, side: 'SHORT', lots, lotSize });
+              if (accepted !== false) onClose();
             }}
             style={{
               height: 44,
               borderRadius: 10,
               border: 'none',
-              backgroundColor: leg.ltp > 0 ? '#EF4444' : 'rgba(239, 68, 68, 0.45)',
+              backgroundColor: canTrade ? '#EF4444' : 'rgba(239, 68, 68, 0.45)',
               color: '#FFFFFF',
               fontSize: 14,
               fontWeight: 800,
-              cursor: leg.ltp > 0 ? 'pointer' : 'not-allowed',
+              cursor: canTrade ? 'pointer' : 'not-allowed',
               display: 'inline-flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -812,21 +910,21 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
           <button
             type="button"
             data-testid="strike-sheet-buy-btn"
-            disabled={leg.ltp <= 0}
+            disabled={!canTrade}
             onClick={() => {
               triggerMobileHaptic('success', hapticsEnabled);
-              onPlacePaperOrder({ leg, side: 'LONG', lots, lotSize });
-              onClose();
+              const accepted = onPlacePaperOrder({ leg: effectiveLeg, side: 'LONG', lots, lotSize });
+              if (accepted !== false) onClose();
             }}
             style={{
               height: 44,
               borderRadius: 10,
               border: 'none',
-              backgroundColor: leg.ltp > 0 ? '#16A34A' : 'rgba(22, 163, 74, 0.45)',
+              backgroundColor: canTrade ? '#16A34A' : 'rgba(22, 163, 74, 0.45)',
               color: '#FFFFFF',
               fontSize: 14,
               fontWeight: 800,
-              cursor: leg.ltp > 0 ? 'pointer' : 'not-allowed',
+              cursor: canTrade ? 'pointer' : 'not-allowed',
               display: 'inline-flex',
               alignItems: 'center',
               justifyContent: 'center',

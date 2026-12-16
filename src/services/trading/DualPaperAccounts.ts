@@ -7,7 +7,7 @@
  *                   (NIFTY 75, BANKNIFTY 30, FINNIFTY 65, MIDCPNIFTY 120, stock F&O lots) and realistic
  *                   option buying premium / option selling SPAN+Exposure margin rules.
  *  - `exness_usd`:  Exness / Forex & Metals Account in US Dollars ($100,000 default).
- *  - `coindcx_usd`: CoinDCX Spot, Futures & Crypto Options Account in USD/USDT ($100,000 default).
+ *  - `coindcx_usd`: CoinDCX Spot, Futures & Crypto Options Account in Indian Rupees (₹5,00,000 default).
  *  - `binance_usd`: Binance Spot & Futures / Global Crypto Account in USD/USDT ($100,000 default).
  */
 
@@ -31,7 +31,20 @@ export interface PaperAccountMeta {
 }
 
 export const DEFAULT_NSE_INR_BALANCE = 500_000;
+export const DEFAULT_COINDCX_INR_BALANCE = DEFAULT_NSE_INR_BALANCE;
 export const DEFAULT_GLOBAL_USD_BALANCE = 100_000;
+
+export function getPaperAccountCurrency(accountId: PaperAccountId): 'INR' | 'USD' {
+  return accountId === 'nse_inr' || accountId === 'coindcx_usd' ? 'INR' : 'USD';
+}
+
+export function getPaperAccountDefaultBalance(
+  accountId: PaperAccountId,
+  usdDefault = DEFAULT_GLOBAL_USD_BALANCE,
+  inrDefault = DEFAULT_NSE_INR_BALANCE,
+): number {
+  return getPaperAccountCurrency(accountId) === 'INR' ? inrDefault : usdDefault;
+}
 
 export const PAPER_ACCOUNT_META: Readonly<Record<PaperAccountId, PaperAccountMeta>> = {
   nse_inr: {
@@ -54,10 +67,10 @@ export const PAPER_ACCOUNT_META: Readonly<Record<PaperAccountId, PaperAccountMet
   },
   coindcx_usd: {
     id: 'coindcx_usd',
-    label: 'CoinDCX ($)',
-    shortLabel: 'CoinDCX ($)',
-    currency: 'USD',
-    defaultBalance: DEFAULT_GLOBAL_USD_BALANCE,
+    label: 'CoinDCX (₹)',
+    shortLabel: 'CoinDCX (₹)',
+    currency: 'INR',
+    defaultBalance: DEFAULT_COINDCX_INR_BALANCE,
     accent: '#A855F7',
     accentSoft: 'rgba(168, 85, 247, 0.16)',
   },
@@ -99,6 +112,10 @@ export interface SyncedOptionContractMeta {
   volume?: number;
   bid?: number;
   ask?: number;
+  /** Exact UTC settlement timestamp in ms (NSE 15:30 IST / Crypto 08:00 UTC) for continuous Black-Scholes Theta decay */
+  expiryMs?: number;
+  /** Live underlying spot price captured at option entry for anchored Delta/Gamma/Theta repricing */
+  entrySpotPrice?: number;
   /** Exact canonical FYERS contract symbol (e.g. `NSE:BANKNIFTY26DEC64300PE`) for real exchange OHLC & 5-level L2 depth */
   fyersContractSymbol?: string;
 }
@@ -119,6 +136,10 @@ export interface SyncedPaperPosition {
   lotSize?: number;
   entryPrice: number;
   marginUsed?: number;
+  /** Real broker entry brokerage/commission + statutory taxes in account currency */
+  entryFee?: number;
+  /** Broker contract multiplier (e.g. 100,000 FX, 100 oz Gold, 75 NIFTY) */
+  multiplier?: number;
   openedAtMs: number;
   pricePrecision?: number;
   optionMeta?: SyncedOptionContractMeta;
@@ -136,7 +157,13 @@ export interface SyncedPaperClosedTrade {
   lotSize?: number;
   entryPrice: number;
   exitPrice: number;
+  /** Realized Net P&L in account currency (after brokerage & taxes) */
   pnl: number;
+  /** Realized Gross P&L before fees */
+  grossPnl?: number;
+  /** Total round-trip brokerage, commission & statutory taxes */
+  feesPaid?: number;
+  reason?: 'CLOSE_MARKET' | 'EXPIRY';
   closedAtMs: number;
 }
 
@@ -207,9 +234,9 @@ export function createDefaultPaperWallets(
     coindcx_usd: {
       id: 'coindcx_usd',
       label: PAPER_ACCOUNT_META.coindcx_usd.label,
-      currency: 'USD',
-      initialBalance: usdDefault,
-      balance: usdDefault,
+      currency: 'INR',
+      initialBalance: inrDefault,
+      balance: inrDefault,
       updatedAtMs: nowMs,
     },
     binance_usd: {
@@ -263,15 +290,21 @@ export function normalizePaperWalletsRecord(
     const src = rec[id] ?? (id === 'exness_usd' ? legacyGlobal : undefined);
     if (src && typeof src.balance === 'number' && Number.isFinite(src.balance)) {
       const meta = PAPER_ACCOUNT_META[id];
+      const isUntouchedLegacyCoinDcxUsd =
+        id === 'coindcx_usd' &&
+        src.currency === 'USD' &&
+        src.balance === DEFAULT_GLOBAL_USD_BALANCE &&
+        (src.initialBalance === undefined || src.initialBalance === DEFAULT_GLOBAL_USD_BALANCE);
       out[id] = {
         id,
         label: meta.label,
         currency: meta.currency,
-        initialBalance:
-          typeof src.initialBalance === 'number' && Number.isFinite(src.initialBalance)
+        initialBalance: isUntouchedLegacyCoinDcxUsd
+          ? defaults[id].initialBalance
+          : typeof src.initialBalance === 'number' && Number.isFinite(src.initialBalance)
             ? src.initialBalance
             : defaults[id].initialBalance,
-        balance: src.balance,
+        balance: isUntouchedLegacyCoinDcxUsd ? defaults[id].balance : src.balance,
         updatedAtMs:
           typeof src.updatedAtMs === 'number' && Number.isFinite(src.updatedAtMs)
             ? src.updatedAtMs
@@ -310,7 +343,7 @@ export function getIndianLotSize(underlyingOrSymbol: string, isOption = true): n
 
 /**
  * Deterministically routes every instrument to its exact broker wallet:
- *  - CoinDCX Spot/Futures/Options -> `coindcx_usd` ($)
+ *  - CoinDCX Spot/Futures/Options -> `coindcx_usd` (₹)
  *  - Binance Spot/Futures/Deribit -> `binance_usd` ($)
  *  - NSE/FYERS/BSE/MCX/Indian F&O -> `nse_inr` (₹)
  *  - Exness/Forex/Metals          -> `exness_usd` ($)

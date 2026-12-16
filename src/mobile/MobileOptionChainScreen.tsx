@@ -14,7 +14,7 @@ import type { MobileSymbolEntry } from './mobileMarketFeed';
 import { triggerMobileHaptic } from './mobileNativeBridge';
 import { isNseMarketOpenIst } from './mobileTimeframeAlign';
 import { MobileOptionStrikeSheet } from './MobileOptionStrikeSheet';
-import { buildMobileOptionInstrumentId } from '../services/trading/DualPaperAccounts';
+import { getIndianLotSize } from '../services/trading/DualPaperAccounts';
 
 export type MobileOptionsProvider = 'NSE' | 'COINDCX';
 export type MobileOptionsColumnView = 'oi' | 'greeks';
@@ -226,16 +226,11 @@ export const COINDCX_OPTION_UNDERLYINGS: readonly string[] = [
 ];
 
 const COINDCX_OPTION_SET = new Set<string>(COINDCX_OPTION_UNDERLYINGS);
-const NSE_LOT_DEFAULTS: Readonly<Record<string, number>> = {
-  NIFTY: 75,
-  BANKNIFTY: 30,
-  FINNIFTY: 65,
-  MIDCPNIFTY: 120,
-  NIFTYNXT50: 25,
-};
 
 const MAX_CHAIN_CACHE = 16;
 const CHAIN_FRESH_TTL_MS = 12_000;
+const CHAIN_MAX_STALE_ONLINE_MS = 5 * 60_000;
+const CHAIN_MAX_STALE_OFFLINE_MS = 60 * 60_000;
 
 interface CachedChainEntry {
   snapshot: MobileOptionChainSnapshot;
@@ -243,16 +238,35 @@ interface CachedChainEntry {
 }
 
 const mobileChainCache = new Map<string, CachedChainEntry>();
+const mobileChainNearPointer = new Map<string, string>();
 
 export function clearMobileOptionChainCache(): void {
   mobileChainCache.clear();
+  mobileChainNearPointer.clear();
 }
 
-function setChainCache(key: string, snapshot: MobileOptionChainSnapshot): void {
-  if (mobileChainCache.has(key)) {
-    mobileChainCache.delete(key);
+function getChainCache(key: string, isOnline = true): CachedChainEntry | undefined {
+  const resolvedKey = mobileChainNearPointer.get(key) ?? key;
+  const hit = mobileChainCache.get(resolvedKey);
+  if (!hit) return undefined;
+  const maxAge = isOnline ? CHAIN_MAX_STALE_ONLINE_MS : CHAIN_MAX_STALE_OFFLINE_MS;
+  if (Date.now() - hit.fetchedAtMs > maxAge) {
+    mobileChainCache.delete(resolvedKey);
+    if (resolvedKey !== key) mobileChainNearPointer.delete(key);
+    return undefined;
   }
-  mobileChainCache.set(key, { snapshot, fetchedAtMs: Date.now() });
+  return hit;
+}
+
+function setChainCache(key: string, snapshot: MobileOptionChainSnapshot, canonicalExpiryKey?: string): void {
+  const storageKey = canonicalExpiryKey || key;
+  if (mobileChainCache.has(storageKey)) {
+    mobileChainCache.delete(storageKey);
+  }
+  mobileChainCache.set(storageKey, { snapshot, fetchedAtMs: Date.now() });
+  if (canonicalExpiryKey && canonicalExpiryKey !== key) {
+    mobileChainNearPointer.set(key, canonicalExpiryKey);
+  }
   while (mobileChainCache.size > MAX_CHAIN_CACHE) {
     const oldest = mobileChainCache.keys().next().value;
     if (oldest !== undefined) mobileChainCache.delete(oldest);
@@ -262,9 +276,11 @@ function setChainCache(key: string, snapshot: MobileOptionChainSnapshot): void {
 
 export function normalizeMobileOptionUnderlying(raw: string, provider: MobileOptionsProvider): string {
   let clean = (raw || '').trim().toUpperCase();
-  clean = clean.replace(/^(?:NSE:|BSE:|MCX:|FYERS:|COINDCX:|BINANCE:)(?:INDEX:|STOCK:|FUTURES:|SPOT:)?/i, '');
+  clean = clean.replace(
+    /^(?:NSE(?:_OPT)?|BSE(?:_OPT)?|MCX|FYERS|COINDCX(?:_SPOT|_FUTURES|_OPT)?|BINANCE(?:_SPOT|_FUTURES)?):(?:INDEX:|STOCK:|FUTURES:|SPOT:|OPTIONS:)?/i,
+    '',
+  );
   clean = clean.replace(/(?:-INDEX|-EQ)$/i, '');
-  clean = clean.replace(/^B-/, '').replace(/_?USDT$|_?USD$|_?INR$/i, '').replace(/_/g, '');
 
   if (provider === 'NSE') {
     if (!clean || clean === 'NIFTY50' || clean === 'NIFTY 50' || clean === 'NIFTY 50 INDEX') return 'NIFTY';
@@ -275,6 +291,7 @@ export function normalizeMobileOptionUnderlying(raw: string, provider: MobileOpt
     return clean;
   }
 
+  clean = clean.replace(/^B-/, '').replace(/(?:_?USDT|_?USDC|_?USD|_?INR|_?PERP)$/i, '').replace(/_/g, '');
   return COINDCX_OPTION_SET.has(clean) ? clean : 'BTC';
 }
 
@@ -402,6 +419,8 @@ async function fetchOptionChainFromWorker(params: {
     qs.set('spot_price', String(params.spotHint));
   }
 
+  if (params.signal?.aborted) return null;
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 11_000);
   const onParentAbort = () => controller.abort();
@@ -415,7 +434,10 @@ async function fetchOptionChainFromWorker(params: {
     if (!res.ok) return null;
     const data = (await res.json()) as MobileOptionChainSnapshot;
     if (data && typeof data === 'object' && Array.isArray(data.strikes)) {
-      return data;
+      const cleanStrikes = data.strikes.filter(
+        (r) => r && Number.isFinite(r.strike) && r.call && r.put,
+      );
+      return { ...data, strikes: cleanStrikes };
     }
     return null;
   } catch {
@@ -449,7 +471,8 @@ export interface MobileOptionChainScreenProps {
     side: 'LONG' | 'SHORT';
     lots: number;
     lotSize: number;
-  }) => void;
+    spotPrice?: number;
+  }) => boolean | void;
   onToggleOptionFavorite?: (instrumentId: string) => void;
   onCreateStrikeAlert?: (params: {
     provider: MobileOptionsProvider;
@@ -486,38 +509,51 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   const [nseSearchInput, setNseSearchInput] = useState('');
 
   const [snapshot, setSnapshot] = useState<MobileOptionChainSnapshot | null>(() => {
-    const cached = mobileChainCache.get(`${initialCtx.provider}:${initialCtx.underlying}:NEAR`);
+    const cached = getChainCache(`${initialCtx.provider}:${initialCtx.underlying}:NEAR`, isOnline);
     return cached?.snapshot ?? null;
   });
   const [loading, setLoading] = useState<boolean>(!snapshot);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [detailTarget, setDetailTarget] = useState<{ row: MobileOptionStrikeRow; side: 'CALL' | 'PUT' } | null>(null);
+  const [detailTarget, setDetailTarget] = useState<{ strike: number; side: 'CALL' | 'PUT'; fallbackRow: MobileOptionStrikeRow } | null>(null);
+  const [marketStatusTick, setMarketStatusTick] = useState<number>(0);
 
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const atmRowRef = useRef<HTMLElement | null>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
+  const requestIdRef = useRef<number>(0);
   const hasAutoCenteredKeyRef = useRef<string>('');
+  const activeSymbolRef = useRef(activeSymbol);
+  activeSymbolRef.current = activeSymbol;
+  const activeSpotPriceRef = useRef(activeSpotPrice);
+  activeSpotPriceRef.current = activeSpotPrice;
 
   const isNse = provider === 'NSE';
   const isLight = P.bg.toUpperCase() === '#FFFFFF' || P.bg.toUpperCase() === '#F8FAFC';
 
-  const scrollToAtm = useCallback((smooth = true) => {
+  const scrollToAtm = useCallback((smooth = true): boolean => {
     const container = listScrollRef.current;
     const atmEl = atmRowRef.current;
-    if (!container || !atmEl) return;
-    const targetTop = Math.max(0, atmEl.offsetTop - container.clientHeight * 0.42);
+    if (!container || !atmEl) return false;
+    const containerRect = container.getBoundingClientRect();
+    const atmRect = atmEl.getBoundingClientRect();
+    const relTop =
+      containerRect.height > 0 && atmRect.height > 0
+        ? atmRect.top - containerRect.top + container.scrollTop
+        : atmEl.offsetTop;
+    const targetTop = Math.max(0, relTop - Math.max(0, container.clientHeight - (atmEl.offsetHeight || 44)) * 0.45);
     if (typeof container.scrollTo === 'function') {
       container.scrollTo({ top: targetTop, behavior: smooth ? 'smooth' : 'auto' });
     } else {
       container.scrollTop = targetTop;
     }
+    return true;
   }, []);
 
   const loadChain = useCallback(
     async (opts?: { force?: boolean; silent?: boolean }) => {
       const cacheKey = `${provider}:${underlying}:${selectedExpiry || 'NEAR'}`;
-      const cached = mobileChainCache.get(cacheKey);
+      const cached = getChainCache(cacheKey, isOnline);
 
       if (!isOnline) {
         if (cached) {
@@ -535,6 +571,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
         setSnapshot(cached.snapshot);
         setErrorMsg(null);
         setLoading(false);
+        setIsRefreshing(false);
         return;
       }
 
@@ -545,71 +582,93 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
       activeAbortRef.current?.abort();
       const controller = new AbortController();
       activeAbortRef.current = controller;
+      const myReqId = (requestIdRef.current += 1);
 
       if (!opts?.silent) {
         if (!cached) setLoading(true);
         setIsRefreshing(true);
       }
 
-      const activeCtx = resolveMobileOptionContext(activeSymbol);
-      const spotHint =
-        activeCtx.provider === provider &&
-        activeCtx.underlying === underlying &&
-        typeof activeSpotPrice === 'number' &&
-        Number.isFinite(activeSpotPrice) &&
-        activeSpotPrice > 0
-          ? activeSpotPrice
-          : undefined;
+      try {
+        const activeCtx = resolveMobileOptionContext(activeSymbolRef.current);
+        const liveSpotHint = activeSpotPriceRef.current;
+        const spotHint =
+          activeCtx.provider === provider &&
+          activeCtx.underlying === underlying &&
+          typeof liveSpotHint === 'number' &&
+          Number.isFinite(liveSpotHint) &&
+          liveSpotHint > 0
+            ? liveSpotHint
+            : undefined;
 
-      let result = await fetchOptionChainFromWorker({
-        workerBaseUrl,
-        provider,
-        underlying,
-        expiry: selectedExpiry || undefined,
-        spotHint,
-        signal: controller.signal,
-      });
+        let result = await fetchOptionChainFromWorker({
+          workerBaseUrl,
+          provider,
+          underlying,
+          expiry: selectedExpiry || undefined,
+          spotHint,
+          signal: controller.signal,
+        });
 
-      // Single silent retry on transient NSE Akamai hiccup
-      if (
-        !controller.signal.aborted &&
-        provider === 'NSE' &&
-        (!result || (result.status === 'UNAVAILABLE' && result.strikes.length === 0))
-      ) {
-        await new Promise((r) => setTimeout(r, 850));
-        if (!controller.signal.aborted) {
-          const retry = await fetchOptionChainFromWorker({
-            workerBaseUrl,
-            provider,
-            underlying,
-            expiry: selectedExpiry || undefined,
-            spotHint,
-            signal: controller.signal,
+        // Single abort-aware silent retry on transient NSE Akamai hiccup
+        if (
+          !controller.signal.aborted &&
+          provider === 'NSE' &&
+          (!result || (result.status === 'UNAVAILABLE' && result.strikes.length === 0))
+        ) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 850);
+            controller.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
           });
-          if (retry) result = retry;
+          if (!controller.signal.aborted) {
+            const retry = await fetchOptionChainFromWorker({
+              workerBaseUrl,
+              provider,
+              underlying,
+              expiry: selectedExpiry || undefined,
+              spotHint,
+              signal: controller.signal,
+            });
+            if (retry) result = retry;
+          }
+        }
+
+        if (controller.signal.aborted || myReqId !== requestIdRef.current) return;
+
+        if (result && result.strikes.length > 0) {
+          const canonicalKey = result.selectedExpiry ? `${provider}:${underlying}:${result.selectedExpiry}` : undefined;
+          setChainCache(cacheKey, result, canonicalKey);
+          setSnapshot(result);
+          setErrorMsg(null);
+        } else if (result) {
+          setSnapshot((prev) =>
+            prev &&
+            prev.provider === provider &&
+            prev.underlying === underlying &&
+            (!selectedExpiry || prev.selectedExpiry === selectedExpiry) &&
+            prev.strikes.length > 0
+              ? prev
+              : result,
+          );
+          setErrorMsg(result.statusReason || `Option chain currently unavailable for ${underlying}.`);
+        } else {
+          setErrorMsg(`Unable to load ${provider} option chain for ${underlying}.`);
+        }
+      } finally {
+        if (myReqId === requestIdRef.current) {
+          setLoading(false);
+          setIsRefreshing(false);
         }
       }
-
-      if (controller.signal.aborted) return;
-
-      if (result && result.strikes.length > 0) {
-        setChainCache(cacheKey, result);
-        if (result.selectedExpiry) {
-          setChainCache(`${provider}:${underlying}:${result.selectedExpiry}`, result);
-        }
-        setSnapshot(result);
-        setErrorMsg(null);
-      } else if (result) {
-        setSnapshot((prev) => (prev && prev.provider === provider && prev.underlying === underlying && prev.strikes.length > 0 ? prev : result));
-        setErrorMsg(result.statusReason || `Option chain currently unavailable for ${underlying}.`);
-      } else {
-        setErrorMsg(`Unable to load ${provider} option chain for ${underlying}.`);
-      }
-
-      setLoading(false);
-      setIsRefreshing(false);
     },
-    [provider, underlying, selectedExpiry, isOnline, workerBaseUrl, activeSymbol, activeSpotPrice],
+    [provider, underlying, selectedExpiry, isOnline, workerBaseUrl],
   );
 
   // Trigger fetch on provider/underlying/expiry change or reconnect
@@ -620,17 +679,49 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     };
   }, [loadChain]);
 
-  // Lightweight visibility-aware polling ONLY while Options tab is mounted, online, and exchange is open
+  // Self-scheduling post-completion polling + 09:15/15:30 IST transition detector + visibility resume refresh
   useEffect(() => {
     if (!isOnline) return;
-    if (provider === 'NSE' && !isNseMarketOpenIst()) return;
-    const intervalMs = provider === 'NSE' ? 15_000 : 12_000;
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      if (provider === 'NSE' && !isNseMarketOpenIst()) return;
-      void loadChain({ force: true, silent: true });
-    }, intervalMs);
-    return () => window.clearInterval(timer);
+    let disposed = false;
+    let pollTimer: number | null = null;
+
+    const scheduleNext = () => {
+      if (disposed || typeof window === 'undefined') return;
+      const nseOpen = provider !== 'NSE' || isNseMarketOpenIst();
+      const delayMs = !nseOpen ? 30_000 : provider === 'NSE' ? 15_000 : 12_000;
+      pollTimer = window.setTimeout(async () => {
+        if (disposed) return;
+        setMarketStatusTick((n) => n + 1);
+        const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const openNow = provider !== 'NSE' || isNseMarketOpenIst();
+        if (!hidden && openNow) {
+          await loadChain({ force: true, silent: true });
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+
+    const onVisibility = () => {
+      if (disposed || typeof document === 'undefined') return;
+      if (document.visibilityState === 'visible') {
+        setMarketStatusTick((n) => n + 1);
+        if (provider !== 'NSE' || isNseMarketOpenIst()) {
+          void loadChain({ force: true, silent: true });
+        }
+      }
+    };
+
+    scheduleNext();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      disposed = true;
+      if (pollTimer !== null && typeof window !== 'undefined') window.clearTimeout(pollTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
   }, [isOnline, provider, loadChain]);
 
   const visibleStrikes = useMemo(() => {
@@ -672,35 +763,69 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   }, [visibleStrikes]);
 
   const formatStrikePcr = (callOi: number, putOi: number): string => {
-    if (callOi <= 0) return putOi > 0 ? '∞' : '—';
-    const r = putOi / callOi;
+    const safeCall = Number.isFinite(callOi) ? callOi : 0;
+    const safePut = Number.isFinite(putOi) && putOi > 0 ? putOi : 0;
+    if (safeCall <= 0) return safePut > 0 ? '∞' : '—';
+    const r = safePut / safeCall;
+    if (!Number.isFinite(r)) return '—';
     return r >= 10 ? r.toFixed(1) : r.toFixed(2);
   };
 
-  // Auto-center ATM row once per chain load
+  // Guaranteed ATM strike & exact Spot Divider index (handles spotPrice > atmStrike accurately)
+  const { atmStrikeValue, spotDividerIdx } = useMemo(() => {
+    if (visibleStrikes.length === 0) return { atmStrikeValue: null as number | null, spotDividerIdx: -1 };
+    const spot = snapshot?.spotPrice ?? 0;
+    const marked = visibleStrikes.find((r) => r.isAtm);
+    let atmVal = marked ? marked.strike : visibleStrikes[Math.floor(visibleStrikes.length / 2)].strike;
+    if (!marked && spot > 0) {
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const r of visibleStrikes) {
+        const d = Math.abs(r.strike - spot);
+        if (d < bestDist) {
+          bestDist = d;
+          atmVal = r.strike;
+        }
+      }
+    }
+    let divIdx = -1;
+    if (spot > 0) {
+      divIdx = visibleStrikes.findIndex((r) => r.strike >= spot);
+      if (divIdx === -1) divIdx = visibleStrikes.length - 1;
+    }
+    return { atmStrikeValue: atmVal, spotDividerIdx: divIdx };
+  }, [visibleStrikes, snapshot?.spotPrice]);
+
+  const setAtmRowRef = useCallback((el: HTMLElement | null) => {
+    atmRowRef.current = el;
+  }, []);
+
+  // Auto-center ATM row once per chain/pane load (sets lock inside rAF so cancelled frames never skip centering)
   useEffect(() => {
     if (!snapshot || visibleStrikes.length === 0) return;
-    const centerKey = `${snapshot.provider}:${snapshot.underlying}:${snapshot.selectedExpiry}:${strikeWindow}`;
+    const centerKey = `${snapshot.provider}:${snapshot.underlying}:${snapshot.selectedExpiry}:${strikeWindow}:${chainPane}:${activeOnlyStrikes}`;
     if (hasAutoCenteredKeyRef.current === centerKey) return;
-    hasAutoCenteredKeyRef.current = centerKey;
-    const raf = window.requestAnimationFrame(() => scrollToAtm(false));
+    const raf = window.requestAnimationFrame(() => {
+      if (scrollToAtm(false)) {
+        hasAutoCenteredKeyRef.current = centerKey;
+      }
+    });
     return () => window.cancelAnimationFrame(raf);
-  }, [snapshot, visibleStrikes.length, strikeWindow, scrollToAtm]);
+  }, [snapshot, visibleStrikes.length, strikeWindow, chainPane, activeOnlyStrikes, scrollToAtm]);
 
   const maxOiInView = useMemo(() => {
     let maxOi = 1;
     for (const row of visibleStrikes) {
-      if (row.call.oi > maxOi) maxOi = row.call.oi;
-      if (row.put.oi > maxOi) maxOi = row.put.oi;
+      if (Number.isFinite(row.call.oi) && row.call.oi > maxOi) maxOi = row.call.oi;
+      if (Number.isFinite(row.put.oi) && row.put.oi > maxOi) maxOi = row.put.oi;
     }
     return maxOi;
   }, [visibleStrikes]);
 
   const oiBarSplit = useMemo(() => {
-    const callOi = Math.max(0, snapshot?.totalCallOi ?? 0);
-    const putOi = Math.max(0, snapshot?.totalPutOi ?? 0);
+    const callOi = Number.isFinite(snapshot?.totalCallOi) ? Math.max(0, snapshot!.totalCallOi) : 0;
+    const putOi = Number.isFinite(snapshot?.totalPutOi) ? Math.max(0, snapshot!.totalPutOi) : 0;
     const total = callOi + putOi;
-    if (total <= 0) return { callPct: 50, putPct: 50 };
+    if (!Number.isFinite(total) || total <= 0) return { callPct: 50, putPct: 50 };
     const callPct = Math.max(5, Math.min(95, Math.round((callOi / total) * 100)));
     return { callPct, putPct: 100 - callPct };
   }, [snapshot?.totalCallOi, snapshot?.totalPutOi]);
@@ -715,7 +840,8 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     setNseSearchInput('');
     setDetailTarget(null);
     setErrorMsg(null);
-    const cached = mobileChainCache.get(`${next}:${next === 'NSE' ? 'NIFTY' : 'BTC'}:NEAR`);
+    setIsRefreshing(false);
+    const cached = getChainCache(`${next}:${next === 'NSE' ? 'NIFTY' : 'BTC'}:NEAR`, isOnline);
     setSnapshot(cached?.snapshot ?? null);
     setLoading(!cached);
   };
@@ -733,18 +859,22 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     setNseSearchInput('');
     setDetailTarget(null);
     setErrorMsg(null);
-    const cached = mobileChainCache.get(`${provider}:${norm}:NEAR`);
+    setIsRefreshing(false);
+    const cached = getChainCache(`${provider}:${norm}:NEAR`, isOnline);
     setSnapshot(cached?.snapshot ?? null);
     setLoading(!cached);
   };
 
   const handleSelectExpiry = (code: string) => {
-    if (code === selectedExpiry) return;
+    if (code === activeExpiryCode) return;
     triggerMobileHaptic('light', hapticsEnabled);
     setSelectedExpiry(code);
     setDetailTarget(null);
-    const cached = mobileChainCache.get(`${provider}:${underlying}:${code}`);
-    if (cached) setSnapshot(cached.snapshot);
+    setErrorMsg(null);
+    setIsRefreshing(false);
+    const cached = getChainCache(`${provider}:${underlying}:${code}`, isOnline);
+    setSnapshot(cached?.snapshot ?? null);
+    setLoading(!cached);
   };
 
   const underlyingsList = useMemo(() => {
@@ -770,11 +900,16 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   }, [snapshot]);
 
   const activeExpiryCode = selectedExpiry || snapshot?.selectedExpiry || expiriesList[0]?.code || '';
-  const lotSize = isNse ? (snapshot?.contractMultiplier || NSE_LOT_DEFAULTS[underlying] || 1) : 1;
-  const pcr = snapshot?.pcrRatio ?? 0;
+  const lotSize = isNse
+    ? snapshot?.contractMultiplier && snapshot.contractMultiplier > 1
+      ? Math.round(snapshot.contractMultiplier)
+      : getIndianLotSize(underlying, true)
+    : 1;
+  const pcr = Number.isFinite(snapshot?.pcrRatio) && (snapshot?.pcrRatio ?? 0) > 0 ? snapshot!.pcrRatio : 0;
   const pcrColor = pcr >= 1.1 ? P.green : pcr > 0 && pcr <= 0.8 ? P.red : P.textStrong;
   const pcrTone = pcr >= 1.1 ? 'Bullish' : pcr > 0 && pcr <= 0.8 ? 'Bearish' : 'Neutral';
 
+  void marketStatusTick;
   const isNseClosed = isNse && !isNseMarketOpenIst();
   const statusBadge = !isOnline
     ? { label: 'OFFLINE', bg: 'rgba(239, 68, 68, 0.16)', color: '#F87171' }
@@ -1350,20 +1485,19 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
               onClick={() => {
                 triggerMobileHaptic('light', hapticsEnabled);
                 setColumnView('greeks');
-                setChainPane('calls');
               }}
               style={{
                 padding: '3px 8px',
                 borderRadius: 6,
-                border: `1px solid ${P.border}`,
-                backgroundColor: 'rgba(245, 158, 11, 0.12)',
-                color: '#F59E0B',
+                border: `1px solid ${columnView === 'greeks' ? '#F59E0B' : P.border}`,
+                backgroundColor: columnView === 'greeks' ? 'rgba(245, 158, 11, 0.16)' : 'transparent',
+                color: columnView === 'greeks' ? '#F59E0B' : P.muted,
                 fontSize: 10.5,
                 fontWeight: 800,
                 cursor: 'pointer',
               }}
             >
-              Full Greeks (Δ Θ Γ ν) →
+              Greeks (Δ · IV)
             </button>
           </div>
         ) : (
@@ -1462,6 +1596,43 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
         </div>
       )}
 
+      {/* Inline non-blocking error banner when prior strikes are still on screen */}
+      {errorMsg && visibleStrikes.length > 0 && (
+        <div
+          data-testid="mobile-options-inline-error"
+          style={{
+            padding: '5px 10px',
+            backgroundColor: 'rgba(239, 68, 68, 0.14)',
+            borderBottom: '1px solid rgba(239, 68, 68, 0.35)',
+            color: '#FCA5A5',
+            fontSize: 10.5,
+            fontWeight: 700,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{errorMsg}</span>
+          <button
+            type="button"
+            onClick={() => void loadChain({ force: true, silent: false })}
+            style={{
+              border: 'none',
+              background: 'transparent',
+              color: P.accentText,
+              fontSize: 10.5,
+              fontWeight: 800,
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* ==================== 5. SINGLE SMOOTH-SCROLL OPTION CHAIN & FULL GREEKS TABLE ==================== */}
       <div
         ref={listScrollRef}
@@ -1469,10 +1640,11 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
         style={{
           flex: 1,
           minHeight: 0,
-          overflow: 'auto',
+          overflowY: 'auto',
+          overflowX: chainPane === 'center' ? 'hidden' : 'auto',
           WebkitOverflowScrolling: 'touch',
           overscrollBehavior: 'contain',
-          touchAction: 'pan-x pan-y',
+          touchAction: chainPane === 'center' ? 'pan-y' : 'pan-x pan-y',
         }}
       >
         {loading && visibleStrikes.length === 0 ? (
@@ -1534,7 +1706,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
             )}
           </div>
         ) : chainPane === 'center' ? (
-          visibleStrikes.map((row) => {
+          visibleStrikes.map((row, idx) => {
             const callBarPct = Math.min(100, Math.round((row.call.oi / maxOiInView) * 100));
             const putBarPct = Math.min(100, Math.round((row.put.oi / maxOiInView) * 100));
             const isCallWall = snapshot?.callGammaWallStrike === row.strike;
@@ -1551,7 +1723,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
 
             return (
               <React.Fragment key={row.strike}>
-                {row.isAtm && snapshot && snapshot.spotPrice > 0 && (
+                {idx === spotDividerIdx && snapshot && snapshot.spotPrice > 0 && (
                   <div
                     data-testid="mobile-options-spot-divider"
                     style={{
@@ -1583,8 +1755,12 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                 )}
 
                 <div
-                  ref={row.isAtm ? (el) => { atmRowRef.current = el; } : undefined}
+                  ref={row.strike === atmStrikeValue ? setAtmRowRef : undefined}
                   data-testid={`mobile-options-row-${row.strike}`}
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    setDetailTarget({ strike: row.strike, side: 'CALL', fallbackRow: row });
+                  }}
                   style={{
                     width: '100%',
                     display: 'grid',
@@ -1603,9 +1779,10 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                   <div
                     role="button"
                     tabIndex={0}
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       triggerMobileHaptic('light', hapticsEnabled);
-                      setDetailTarget({ row, side: 'CALL' });
+                      setDetailTarget({ strike: row.strike, side: 'CALL', fallbackRow: row });
                     }}
                     style={{
                       position: 'relative',
@@ -1679,9 +1856,10 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                   <div
                     role="button"
                     tabIndex={0}
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       triggerMobileHaptic('light', hapticsEnabled);
-                      setDetailTarget({ row, side: 'CALL' });
+                      setDetailTarget({ strike: row.strike, side: 'CALL', fallbackRow: row });
                     }}
                     style={{
                       height: '100%',
@@ -1722,9 +1900,10 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                   <div
                     role="button"
                     tabIndex={0}
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       triggerMobileHaptic('light', hapticsEnabled);
-                      setDetailTarget({ row, side: 'CALL' });
+                      setDetailTarget({ strike: row.strike, side: 'CALL', fallbackRow: row });
                     }}
                     style={{
                       height: '100%',
@@ -1771,9 +1950,10 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                   <div
                     role="button"
                     tabIndex={0}
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       triggerMobileHaptic('light', hapticsEnabled);
-                      setDetailTarget({ row, side: 'PUT' });
+                      setDetailTarget({ strike: row.strike, side: 'PUT', fallbackRow: row });
                     }}
                     style={{
                       height: '100%',
@@ -1814,9 +1994,10 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                   <div
                     role="button"
                     tabIndex={0}
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       triggerMobileHaptic('light', hapticsEnabled);
-                      setDetailTarget({ row, side: 'PUT' });
+                      setDetailTarget({ strike: row.strike, side: 'PUT', fallbackRow: row });
                     }}
                     style={{
                       position: 'relative',
@@ -1953,7 +2134,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
             </div>
 
             {/* Smooth-Scroll Full Greeks Rows */}
-            {visibleStrikes.map((row) => {
+            {visibleStrikes.map((row, idx) => {
               const isPutPane = chainPane === 'puts';
               const leg = isPutPane ? row.put : row.call;
               const strikePcr = formatStrikePcr(row.call.oi, row.put.oi);
@@ -1970,7 +2151,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
 
               return (
                 <React.Fragment key={row.strike}>
-                  {row.isAtm && snapshot && snapshot.spotPrice > 0 && (
+                  {idx === spotDividerIdx && snapshot && snapshot.spotPrice > 0 && (
                     <div
                       data-testid="mobile-options-spot-divider"
                       style={{
@@ -2001,13 +2182,20 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                     </div>
                   )}
 
-                  <button
-                    ref={row.isAtm ? (el) => { atmRowRef.current = el; } : undefined}
-                    type="button"
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    ref={row.strike === atmStrikeValue ? setAtmRowRef : undefined}
                     data-testid={`mobile-options-row-${row.strike}`}
                     onClick={() => {
                       triggerMobileHaptic('light', hapticsEnabled);
-                      setDetailTarget({ row, side: isPutPane ? 'PUT' : 'CALL' });
+                      setDetailTarget({ strike: row.strike, side: isPutPane ? 'PUT' : 'CALL', fallbackRow: row });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setDetailTarget({ strike: row.strike, side: isPutPane ? 'PUT' : 'CALL', fallbackRow: row });
+                      }
                     }}
                     style={{
                       width: '100%',
@@ -2015,7 +2203,6 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       alignItems: 'stretch',
                       minHeight: 46,
                       padding: 0,
-                      border: 'none',
                       borderBottom: `1px solid ${P.border}`,
                       backgroundColor: rowItmBg,
                       color: P.text,
@@ -2023,7 +2210,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       fontVariantNumeric: 'tabular-nums',
                     }}
                   >
-                    {/* Sticky Left Strike + PCR */}
+                    {/* Sticky Left Strike + PCR (Opaque base prevents scrolled Greeks bleed-through) */}
                     <div
                       style={{
                         position: 'sticky',
@@ -2032,7 +2219,8 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                         width: 74,
                         flexShrink: 0,
                         padding: '6px 4px',
-                        backgroundColor: row.isAtm ? P.accentSoft : P.surface,
+                        backgroundColor: P.surface,
+                        backgroundImage: row.isAtm ? `linear-gradient(${P.accentSoft}, ${P.accentSoft})` : undefined,
                         borderRight: `1px solid ${P.borderStrong}`,
                         display: 'flex',
                         flexDirection: 'column',
@@ -2052,7 +2240,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                         {formatOptionPremium(leg.ltp, isNse)}
                       </span>
                       <span style={{ fontSize: 8.5, color: P.muted }}>
-                        {leg.isItm ? 'ITM' : row.isAtm ? 'ATM' : 'OTM'}
+                        {row.isAtm ? 'ATM' : leg.isItm ? 'ITM' : 'OTM'}
                       </span>
                     </div>
 
@@ -2096,7 +2284,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                       <span style={{ fontSize: 11, fontWeight: 700, color: P.textStrong }}>
                         {formatCompactOi(leg.oi, isNse)}
                       </span>
-                      <span style={{ fontSize: 9, fontWeight: 600, color: leg.oiChange >= 0 ? P.green : P.red }}>
+                      <span style={{ fontSize: 9, fontWeight: 600, color: leg.oiChange > 0 ? P.green : leg.oiChange < 0 ? P.red : P.muted }}>
                         {leg.oiChange > 0 ? '+' : ''}
                         {formatCompactOi(leg.oiChange, isNse)}
                       </span>
@@ -2108,7 +2296,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                         {formatCompactOi(leg.volume, isNse)}
                       </span>
                     </div>
-                  </button>
+                  </div>
                 </React.Fragment>
               );
             })}
@@ -2194,66 +2382,64 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
       )}
 
       {/* ==================== 6. DHAN-STYLE OPTION STRIKE SHEET + 5-LEVEL MARKET DEPTH ==================== */}
-      {detailTarget && (
-        <MobileOptionStrikeSheet
-          palette={P}
-          provider={provider}
-          underlying={underlying}
-          row={detailTarget.row}
-          initialSide={detailTarget.side}
-          spotPrice={snapshot?.spotPrice ?? detailTarget.row.strike}
-          lotSize={lotSize}
-          workerBaseUrl={workerBaseUrl}
-          isLiveMarket={isNse ? isNseMarketOpenIst() : true}
-          hapticsEnabled={hapticsEnabled}
-          isFavorite={favorites.includes(
-            buildMobileOptionInstrumentId({
-              provider,
-              underlying,
-              expiry: detailTarget.side === 'CALL' ? detailTarget.row.call.expiry : detailTarget.row.put.expiry,
-              strike: detailTarget.row.strike,
-              side: detailTarget.side,
-            }),
-          )}
-          onClose={() => setDetailTarget(null)}
-          onOpenStrikeChart={(leg, resolvedLotSize) => {
-            if (onOpenOptionStrikeChart) {
-              onOpenOptionStrikeChart({
+      {detailTarget && (() => {
+        const liveRow =
+          snapshot?.strikes.find((r) => Math.abs(r.strike - detailTarget.strike) < 0.0001) ?? detailTarget.fallbackRow;
+        return (
+          <MobileOptionStrikeSheet
+            palette={P}
+            provider={provider}
+            underlying={underlying}
+            row={liveRow}
+            initialSide={detailTarget.side}
+            spotPrice={snapshot?.spotPrice ?? liveRow.strike}
+            lotSize={lotSize}
+            workerBaseUrl={workerBaseUrl}
+            isOnline={isOnline}
+            isLiveMarket={isOnline && (isNse ? isNseMarketOpenIst() : true)}
+            hapticsEnabled={hapticsEnabled}
+            isFavoriteForId={(id) => favorites.includes(id)}
+            onClose={() => setDetailTarget(null)}
+            onOpenStrikeChart={(leg, resolvedLotSize) => {
+              if (onOpenOptionStrikeChart) {
+                onOpenOptionStrikeChart({
+                  provider,
+                  underlying,
+                  leg,
+                  lotSize: resolvedLotSize,
+                  spotPrice: snapshot?.spotPrice ?? leg.strike,
+                });
+              } else {
+                onOpenUnderlyingChart(provider, underlying);
+              }
+            }}
+            onOpenUnderlyingChart={() => onOpenUnderlyingChart(provider, underlying)}
+            onPlacePaperOrder={({ leg, side, lots, lotSize: resolvedLotSize }) => {
+              return onPlaceOptionPaperOrder?.({
                 provider,
                 underlying,
                 leg,
+                side,
+                lots,
                 lotSize: resolvedLotSize,
                 spotPrice: snapshot?.spotPrice ?? leg.strike,
               });
-            } else {
-              onOpenUnderlyingChart(provider, underlying);
+            }}
+            onCreateStrikeAlert={
+              onCreateStrikeAlert
+                ? (strike) =>
+                    onCreateStrikeAlert({
+                      provider,
+                      underlying,
+                      strike,
+                      spotPrice: snapshot?.spotPrice ?? strike,
+                    })
+                : undefined
             }
-          }}
-          onOpenUnderlyingChart={() => onOpenUnderlyingChart(provider, underlying)}
-          onPlacePaperOrder={({ leg, side, lots, lotSize: resolvedLotSize }) => {
-            onPlaceOptionPaperOrder?.({
-              provider,
-              underlying,
-              leg,
-              side,
-              lots,
-              lotSize: resolvedLotSize,
-            });
-          }}
-          onCreateStrikeAlert={
-            onCreateStrikeAlert
-              ? (strike) =>
-                  onCreateStrikeAlert({
-                    provider,
-                    underlying,
-                    strike,
-                    spotPrice: snapshot?.spotPrice ?? strike,
-                  })
-              : undefined
-          }
-          onToggleFavorite={onToggleOptionFavorite}
-        />
-      )}
+            onToggleFavorite={onToggleOptionFavorite}
+          />
+        );
+      })()}
     </div>
   );
 });

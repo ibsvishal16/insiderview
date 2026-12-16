@@ -10,6 +10,7 @@
 
 import {
   getNativeRuntimeDiagnostics,
+  isNativeCapacitorApp,
   type MobileRuntimeDiagnostics,
 } from './mobileNativeBridge';
 import { APP_VERSION } from '../utils/appVersion';
@@ -55,6 +56,7 @@ export interface MobileTelemetrySnapshot {
 const TELEMETRY_QUEUE_KEY = 'insiderview_mobile_telemetry_queue_v1';
 const MAX_QUEUE_SIZE = 25;
 const DEDUP_WINDOW_MS = 30_000;
+const MAX_TELEMETRY_PAYLOAD_BYTES = 7_200; // Edge Worker enforces 8_192 byte cap
 
 let serverBaseUrl = '';
 let configuredAppVersion = APP_VERSION;
@@ -67,9 +69,22 @@ let sessionErrorCount = 0;
 let lastFlushOk: boolean | null = null;
 let cachedDiagnostics: MobileRuntimeDiagnostics | null = null;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let flushInFlight = false;
 let memoryQueue: MobileTelemetryEvent[] = [];
 let storageLoaded = false;
 const recentErrorFingerprints = new Map<string, number>();
+
+function resolveCurrentPlatform(): 'android' | 'ios' | 'web' {
+  if (cachedDiagnostics?.platform) return cachedDiagnostics.platform;
+  return isNativeCapacitorApp() ? 'android' : 'web';
+}
+
+function measureUtf8Bytes(str: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str).byteLength;
+  }
+  return str.length * 2;
+}
 
 export function scrubTelemetryText(input: string, maxLen = 600): string {
   if (!input) return '';
@@ -78,8 +93,8 @@ export function scrubTelemetryText(input: string, maxLen = 600): string {
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
     // Redact Bearer auth tokens
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
-    // Redact Resend / generic API keys
-    .replace(/\b(?:re|sk|pk|AIza)[_-]?[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]')
+    // Redact Resend / Stripe / Google API keys (require delimiter after short prefixes so JS identifiers like `renderChartFrame` aren't corrupted)
+    .replace(/\b(?:(?:re|sk|pk)[_-][A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,})\b/g, '[REDACTED_KEY]')
     // Redact email addresses
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
     // Redact inline password/secret key-value pairs
@@ -155,37 +170,73 @@ function scheduleFlush(delayMs: number): void {
   }, delayMs);
 }
 
+function buildBoundedTelemetryPayload(queue: MobileTelemetryEvent[]): {
+  batchCount: number;
+  body: string;
+} {
+  const diagnostics = cachedDiagnostics
+    ? {
+        platform: cachedDiagnostics.platform,
+        versionName: cachedDiagnostics.versionName,
+        versionCode: cachedDiagnostics.versionCode,
+        sdkInt: cachedDiagnostics.sdkInt,
+        model: cachedDiagnostics.model,
+        isDebuggable: cachedDiagnostics.isDebuggable,
+        hasFirebaseConfig: cachedDiagnostics.hasFirebaseConfig,
+      }
+    : undefined;
+
+  const batch: MobileTelemetryEvent[] = [];
+  let serialized = '';
+  const limit = Math.min(10, queue.length);
+  for (let i = 0; i < limit; i += 1) {
+    const candidate = [...batch, queue[i]];
+    const nextBody = JSON.stringify({ events: candidate, diagnostics });
+    if (measureUtf8Bytes(nextBody) <= MAX_TELEMETRY_PAYLOAD_BYTES) {
+      batch.push(queue[i]);
+      serialized = nextBody;
+      continue;
+    }
+    if (batch.length === 0) {
+      // Single event exceeded budget — trim stack & message so it never deadlocks the queue with HTTP 413
+      const item = queue[i];
+      const rawStack = item.stack;
+      const trimmed: MobileTelemetryEvent = {
+        ...item,
+        message: scrubTelemetryText(item.message, 220),
+        stack: rawStack ? scrubTelemetryText(rawStack, 320) : undefined,
+      };
+      batch.push(trimmed);
+      serialized = JSON.stringify({ events: batch, diagnostics });
+    }
+    break;
+  }
+  return { batchCount: batch.length, body: serialized };
+}
+
 export async function flushMobileTelemetry(
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<boolean> {
   if (!serverBaseUrl || typeof fetchFn !== 'function') return false;
+  if (flushInFlight) return false;
   const queue = loadQueue();
   if (queue.length === 0) return true;
 
-  // Snapshot and drain up to 10 events per batch (keeps payload well under 8 KB)
-  const batch = queue.slice(0, 10);
-  const remaining = queue.slice(batch.length);
+  const { batchCount, body } = buildBoundedTelemetryPayload(queue);
+  if (batchCount === 0) return true;
+
+  flushInFlight = true;
   try {
     const res = await fetchFn(`${serverBaseUrl.replace(/\/+$/, '')}/api/telemetry/report`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        events: batch,
-        diagnostics: cachedDiagnostics
-          ? {
-              platform: cachedDiagnostics.platform,
-              versionName: cachedDiagnostics.versionName,
-              versionCode: cachedDiagnostics.versionCode,
-              sdkInt: cachedDiagnostics.sdkInt,
-              model: cachedDiagnostics.model,
-              isDebuggable: cachedDiagnostics.isDebuggable,
-              hasFirebaseConfig: cachedDiagnostics.hasFirebaseConfig,
-            }
-          : undefined,
-      }),
+      body,
       keepalive: true,
     });
     if (res.ok) {
+      // Slice against live queue so events appended during the in-flight POST are never lost
+      const latestQueue = loadQueue();
+      const remaining = latestQueue.slice(batchCount);
       saveQueue(remaining);
       lastFlushOk = true;
       if (remaining.length > 0) {
@@ -193,11 +244,24 @@ export async function flushMobileTelemetry(
       }
       return true;
     }
+    // Drop non-retryable 400/413 poison batches so offline queue never deadlocks permanently
+    if (res.status === 413 || res.status === 400) {
+      const latestQueue = loadQueue();
+      const remaining = latestQueue.slice(batchCount);
+      saveQueue(remaining);
+      lastFlushOk = false;
+      if (remaining.length > 0) {
+        scheduleFlush(1_500);
+      }
+      return false;
+    }
     lastFlushOk = false;
     return false;
   } catch {
     lastFlushOk = false;
     return false;
+  } finally {
+    flushInFlight = false;
   }
 }
 
@@ -228,7 +292,7 @@ export function recordTelemetryError(
     stack: cleanStack,
     tsMs: now,
     appVersion: configuredAppVersion,
-    platform: cachedDiagnostics?.platform ?? 'web',
+    platform: resolveCurrentPlatform(),
     metrics: {
       ...metrics,
       longTaskCount,
@@ -294,6 +358,18 @@ export function initMobileTelemetry(opts: {
     recordTelemetryError('unhandled_rejection', msg, stack);
   });
 
+  window.addEventListener('online', () => {
+    if (loadQueue().length > 0) {
+      scheduleFlush(500);
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    if (loadQueue().length > 0) {
+      void flushMobileTelemetry();
+    }
+  });
+
   // Flush any previously queued offline crash reports shortly after launch
   if (loadQueue().length > 0) {
     scheduleFlush(4_000);
@@ -314,7 +390,7 @@ export function markMobileChartFirstRender(symbol: string, barsCount: number): n
     message: `Chart interactive (${scrubTelemetryText(symbol, 32)})`,
     tsMs: Date.now(),
     appVersion: configuredAppVersion,
-    platform: cachedDiagnostics?.platform ?? 'web',
+    platform: resolveCurrentPlatform(),
     metrics: {
       ttidMs: ttid ?? undefined,
       longTaskCount,
@@ -388,6 +464,7 @@ export function __resetMobileTelemetryForTests(): void {
   recentErrorFingerprints.clear();
   memoryQueue = [];
   storageLoaded = false;
+  flushInFlight = false;
   if (flushTimer !== null) {
     clearTimeout(flushTimer);
     flushTimer = null;

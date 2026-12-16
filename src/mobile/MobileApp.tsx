@@ -11,9 +11,11 @@ import {
   Eye,
   EyeOff,
   Flame,
+  GripVertical,
   History,
   Layers,
   List,
+  ListTree,
   Lock,
   LogOut,
   Maximize2,
@@ -39,7 +41,12 @@ import {
 } from 'lucide-react';
 import { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../chart-engine/chart-settings';
-import type { ChartDrawingObject } from '../chart-engine/drawing-tools';
+import {
+  formatDrawingInstrumentBadge,
+  getDrawingSummaryText,
+  getDrawingToolLabel,
+  type ChartDrawingObject,
+} from '../chart-engine/drawing-tools';
 import {
   DEFAULT_CLOUD_SYNC_URL,
   isSameInstrumentId,
@@ -51,6 +58,7 @@ import {
 import {
   checkConditionTriggered,
   evaluateIndicatorAlertCondition,
+  interpolateTrendlinePriceAtTime,
 } from '../utils/alertEngine';
 import {
   ALERT_SOUND_OPTIONS,
@@ -64,6 +72,7 @@ import {
   getMobileCandleCloseTimeMs,
   isMobileLiveTickPlausible,
   isMobileMarketOpen,
+  isNseMarketOpenIst,
   sanitizeAndAlignMobileCandles,
   timeframeToMobileMs,
 } from './mobileTimeframeAlign';
@@ -124,6 +133,8 @@ import {
   createDefaultPaperWallets,
   formatPaperCurrency,
   getIndianLotSize,
+  getPaperAccountCurrency,
+  getPaperAccountDefaultBalance,
   normalizePaperAccountId,
   normalizePaperWalletsRecord,
   parseMobileOptionInstrumentId,
@@ -133,6 +144,12 @@ import {
   type PaperAccountWallet,
   type SyncedOptionContractMeta,
 } from '../services/trading/DualPaperAccounts';
+import {
+  calculateMobileEntryFeeAndMargin,
+  evaluateMobilePositionLive,
+  resolveOptionExpiryMs,
+  resolveOptionUnderlyingSpot,
+} from '../services/trading/MobilePaperBrokerEngine';
 import { MobileOptionStrikeSheet } from './MobileOptionStrikeSheet';
 import type {
   MobileOptionLeg,
@@ -160,6 +177,7 @@ const LazyMobileOptionChainScreen = lazy(() =>
   })),
 );
 import { MobileAuthGate, isMobileJwtExpired } from './MobileAuthGate';
+import { MobileErrorBoundary } from './MobileErrorBoundary';
 import {
   MobileMenuScreen,
   MobileScannerScreen,
@@ -206,7 +224,7 @@ import {
   saveCachedWebCandles,
 } from './webHistoryCache';
 
-type BottomSheetTab = 'none' | 'draw' | 'indicators' | 'alerts';
+type BottomSheetTab = 'none' | 'draw' | 'indicators' | 'alerts' | 'objects';
 type RightDockTab = 'watchlist' | 'alerts' | 'objects';
 type WebTheme = MobileThemeMode;
 
@@ -431,6 +449,7 @@ interface LocalMobileWorkspace {
   showMobileVolumeProfile: boolean;
   vpConfig: MobileVolumeProfileConfig;
   showMobileQuickTrade: boolean;
+  showMobileBottomTradeBar: boolean;
   hapticsEnabled: boolean;
   chartSettings: ChartSettings;
 }
@@ -488,6 +507,7 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
     showMobileVolumeProfile: false,
     vpConfig: { ...DEFAULT_MOBILE_VP_CONFIG },
     showMobileQuickTrade: true,
+    showMobileBottomTradeBar: true,
     hapticsEnabled: true,
     chartSettings: { ...DEFAULT_CHART_SETTINGS },
   };
@@ -533,7 +553,7 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
           return {
             ...p,
             accountId,
-            currency: accountId === 'nse_inr' ? 'INR' : 'USD',
+            currency: getPaperAccountCurrency(accountId),
           };
         })
       : [];
@@ -547,7 +567,7 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
           return {
             ...t,
             accountId,
-            currency: accountId === 'nse_inr' ? 'INR' : 'USD',
+            currency: getPaperAccountCurrency(accountId),
           };
         })
       : [];
@@ -577,6 +597,7 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
       showMobileVolumeProfile: vpConfig.vrvp,
       vpConfig,
       showMobileQuickTrade: parsed.showMobileQuickTrade !== false,
+      showMobileBottomTradeBar: parsed.showMobileBottomTradeBar !== false,
       hapticsEnabled: parsed.hapticsEnabled !== false,
       chartSettings: sanitizeChartSettings(parsed.chartSettings, DEFAULT_CHART_SETTINGS),
     };
@@ -745,16 +766,17 @@ const MobileScrollToLatestButton: React.FC<{
     useEffect(() => {
       if (!controller) return;
       const checkRange = (range?: { from: number; to: number } | null) => {
+        const effectiveRange = range ?? controller.getVisibleLogicalRange();
         const total = candlesCountRef.current;
-        if (!range || total < 16) {
+        if (!effectiveRange || total < 16) {
           setShowJump(false);
           return;
         }
         const lastIdx = total - 1;
         setShowJump((prev) => {
           // Show arrow once user has scrolled >12 bars back into history; hide when back within 5 bars of live price
-          if (range.to < lastIdx - 12) return true;
-          if (range.to >= lastIdx - 5) return false;
+          if (effectiveRange.to < lastIdx - 12) return true;
+          if (effectiveRange.to >= lastIdx - 5) return false;
           return prev;
         });
       };
@@ -859,6 +881,7 @@ export const MobileApp: React.FC = () => {
   const [paperPositions, setPaperPositions] = useState<WebPaperPosition[]>(initial.paperPositions);
   const paperPositionsRef = useRef<WebPaperPosition[]>(paperPositions);
   paperPositionsRef.current = paperPositions;
+  const [paperEvalNowMs, setPaperEvalNowMs] = useState<number>(() => Date.now());
   const [closedTrades, setClosedTrades] = useState<MobileClosedTrade[]>(initial.closedTrades);
   const closedTradesRef = useRef<MobileClosedTrade[]>(closedTrades);
   closedTradesRef.current = closedTrades;
@@ -885,6 +908,19 @@ export const MobileApp: React.FC = () => {
     [],
   );
   const [showMobileQuickTrade, setShowMobileQuickTrade] = useState(initial.showMobileQuickTrade);
+  const [showMobileBottomTradeBar, setShowMobileBottomTradeBar] = useState(initial.showMobileBottomTradeBar);
+  const [objectTreeScope, setObjectTreeScope] = useState<'chart' | 'all'>('chart');
+  const [drawingBarPos, setDrawingBarPos] = useState<{ x: number; y: number } | null>(null);
+  const chartMainRef = useRef<HTMLElement | null>(null);
+  const drawingBarRef = useRef<HTMLDivElement | null>(null);
+  const drawingBarDragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    pointerId: number | null;
+  }>({ active: false, startX: 0, startY: 0, originX: 0, originY: 0, pointerId: null });
   const [hapticsEnabled, setHapticsEnabled] = useState(initial.hapticsEnabled);
 
   // Candles + Infinite Left-Scroll History Backfill state
@@ -1033,7 +1069,9 @@ export const MobileApp: React.FC = () => {
     const handleDiscoveredUpdate = (res: MobileUpdateCheckResult) => {
       if (!active) return;
       setMobileAppUpdate(res);
-      if (res.status === 'update-available' && res.latestVersion) {
+      // On native Android, only trigger automatic update popups/notifications once the APK binary is actually attached
+      const canAutoPrompt = !isNativeCapacitorApp() || Boolean(res.apkDownloadUrl);
+      if (res.status === 'update-available' && res.latestVersion && canAutoPrompt) {
         const ver = res.latestVersion;
         if (dismissedUpdateVersionRef.current !== ver) {
           setUpdateModalOpen(true);
@@ -1065,7 +1103,7 @@ export const MobileApp: React.FC = () => {
       void checkForMobileAppUpdate({
         currentVersion: versionOverride || nativeVersionRef.current,
         serverUrl: cloudState.serverUrl,
-        forceRefresh: true,
+        forceRefresh: force,
       })
         .then(handleDiscoveredUpdate)
         .catch(() => {});
@@ -1160,7 +1198,14 @@ export const MobileApp: React.FC = () => {
   const livePriceSpanRef = useRef<HTMLSpanElement | null>(null);
   const liveTickDotRef = useRef<HTMLSpanElement | null>(null);
   const candlesRef = useRef<CanonicalCandle[]>([]);
-  candlesRef.current = candles;
+  const canvasNeedsSyncRef = useRef(false);
+  const backfillAbortRef = useRef<AbortController | null>(null);
+  const indicatorAlertLastValRef = useRef<Map<string, number>>(new Map());
+  const nonActiveAlertCooldownRef = useRef<Map<string, number>>(new Map());
+  const preserveDrawingSelectionRef = useRef(false);
+  const evaluateActiveAlertsRef = useRef<(latest: CanonicalCandle, series: CanonicalCandle[]) => void>(() => {});
+  const paperDrawerOpenRef = useRef(paperDrawerOpen);
+  paperDrawerOpenRef.current = paperDrawerOpen;
   const drawingsRef = useRef<ChartDrawingObject[]>(drawings);
   drawingsRef.current = drawings;
   const indicatorsRef = useRef<IndicatorConfig[]>(indicators);
@@ -1512,6 +1557,7 @@ export const MobileApp: React.FC = () => {
       showMobileVolumeProfile,
       vpConfig,
       showMobileQuickTrade,
+      showMobileBottomTradeBar,
       hapticsEnabled,
       chartSettings,
     }),
@@ -1533,6 +1579,7 @@ export const MobileApp: React.FC = () => {
       showMobileVolumeProfile,
       vpConfig,
       showMobileQuickTrade,
+      showMobileBottomTradeBar,
       hapticsEnabled,
       chartSettings,
     ],
@@ -1633,18 +1680,48 @@ export const MobileApp: React.FC = () => {
     return registerAndroidHardwareBack(() => backHandlerRef.current());
   }, []);
 
-  // Re-measure chart container cleanly when returning to Chart tab or toggling Landscape Fullscreen
+  // Re-measure chart container & replay missed live bars when returning to Chart tab, Fullscreen, or Foreground
   useEffect(() => {
-    if (isDesktopWeb || mobilePrimaryTab !== 'chart') return;
-    const rafId = window.requestAnimationFrame(() => {
+    const syncChartCanvas = () => {
+      const visibleNow =
+        isDesktopWebRef.current || mobileFullscreenRef.current || mobilePrimaryTabRef.current === 'chart';
+      if (!visibleNow || (typeof document !== 'undefined' && document.hidden)) return;
       const el = chartHostRef.current;
-      if (el && controllerRef.current) {
+      const ctrl = controllerRef.current;
+      if (el && ctrl) {
         const w = Math.floor(el.clientWidth);
         const h = Math.floor(el.clientHeight);
-        if (w > 20 && h > 20) controllerRef.current.resize(w, h);
+        if (w > 20 && h > 20) ctrl.resize(w, h);
+        if (canvasNeedsSyncRef.current && candlesRef.current.length > 0) {
+          canvasNeedsSyncRef.current = false;
+          const sym = activeSymbolRef.current;
+          const prevRange = ctrl.getVisibleLogicalRange();
+          ctrl.setCandles(candlesRef.current, {
+            pricePrecision: sym.pricePrecision,
+            pipSize: sym.pipSize,
+            chartType: chartTypeRef.current,
+            initialLogicalRange: prevRange ?? null,
+          });
+          ctrl.setIndicators(indicatorsRef.current, sym.provider);
+        }
       }
-    });
-    return () => window.cancelAnimationFrame(rafId);
+    };
+
+    const rafId = window.requestAnimationFrame(syncChartCanvas);
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        window.requestAnimationFrame(syncChartCanvas);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVis);
+    }
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVis);
+      }
+    };
   }, [isDesktopWeb, mobilePrimaryTab, mobileFullscreen]);
 
   // Always keep TradingView-style silent automatic 3-platform Cloud Sync enabled
@@ -1694,16 +1771,30 @@ export const MobileApp: React.FC = () => {
       : mobilePrimaryTabRef.current === 'watchlist' ||
         mobilePrimaryTabRef.current === 'scanner' ||
         mobilePrimaryTabRef.current === 'trade';
+    const activeAlertIds = alertsRef.current
+      .filter((a) => a.status === 'ACTIVE')
+      .map((a) => a.instrumentId);
     const visibleIds = Array.from(
       new Set<string>([
         activeSymbolRef.current.id,
         ...favoritesRef.current,
         ...paperPositions.map((p) => p.instrumentId),
+        ...activeAlertIds,
       ]),
     );
-    return isListScreen
-      ? { visibleEntryIds: visibleIds }
-      : { visibleEntryIds: visibleIds, scopes: ['CRYPTO'] as ('CRYPTO' | 'FOREX' | 'NSE')[] };
+    if (isListScreen) {
+      return { visibleEntryIds: visibleIds };
+    }
+    const scopes = new Set<'CRYPTO' | 'FOREX' | 'NSE'>(['CRYPTO']);
+    for (const id of visibleIds) {
+      const up = id.toUpperCase();
+      if (up.startsWith('FYERS:') || up.startsWith('NSE:') || up.startsWith('NSE_OPT:') || up.startsWith('BSE')) {
+        scopes.add('NSE');
+      } else if (up.startsWith('EXNESS:') || up.startsWith('SWISSQUOTE:') || up.startsWith('FOREX:')) {
+        scopes.add('FOREX');
+      }
+    }
+    return { visibleEntryIds: visibleIds, scopes: Array.from(scopes) };
   }, [rightDockOpen, paperPositions]);
 
   const refreshWatchlistQuotesNow = useCallback(
@@ -1785,31 +1876,43 @@ export const MobileApp: React.FC = () => {
 
     const earliest = current[0];
     const requestKey = activeSeriesKeyRef.current;
+    const sym = activeSymbolRef.current;
+    backfillAbortRef.current?.abort();
+    const backfillCtrl = new AbortController();
+    backfillAbortRef.current = backfillCtrl;
     backfillInFlightRef.current = true;
     setBackfillingHistory(true);
 
     try {
       const olderRes = await fetchMobileOhlcCandles(
-        activeSymbol,
+        sym,
         timeframe,
         effectiveWorkerUrl,
         BACKFILL_CHUNK_LIMIT,
         undefined,
         earliest.openTimeMs - 1,
+        backfillCtrl.signal,
       );
       // Guard against stale async completion after user switched symbol/timeframe
-      if (activeSeriesKeyRef.current !== requestKey) return;
+      if (backfillCtrl.signal.aborted || activeSeriesKeyRef.current !== requestKey) return;
 
       const latestCurrent = candlesRef.current;
-      const { merged: rawMerged, prependedCount } = mergeAndDedupeCandles(
+      const prevEarliestMs = latestCurrent.length > 0 ? latestCurrent[0].openTimeMs : earliest.openTimeMs;
+      const { merged: rawMerged } = mergeAndDedupeCandles(
         olderRes.candles,
         latestCurrent,
         MAX_LOADED_CANDLES,
-        { timeframe, instrumentId: activeSymbol.id },
+        { timeframe, instrumentId: sym.id },
       );
-      const merged = sanitizeAndAlignMobileCandles(rawMerged, activeSymbol, timeframe);
+      const merged = sanitizeAndAlignMobileCandles(rawMerged, sym, timeframe);
+      // Measure actual prepended count AFTER sanitization so logical range shift is exact
+      let actualPrependedCount = 0;
+      for (const bar of merged) {
+        if (bar.openTimeMs < prevEarliestMs) actualPrependedCount += 1;
+        else break;
+      }
 
-      if (prependedCount <= 0) {
+      if (actualPrependedCount <= 0) {
         hasMoreHistoryRef.current = false;
         setHasMoreHistory(false);
         return;
@@ -1820,22 +1923,24 @@ export const MobileApp: React.FC = () => {
       candlesRef.current = merged;
       setCandles(merged);
       ctrl?.setCandles(merged, {
-        pricePrecision: activeSymbol.pricePrecision,
-        pipSize: activeSymbol.pipSize,
+        pricePrecision: sym.pricePrecision,
+        pipSize: sym.pipSize,
         chartType: chartTypeRef.current,
         initialLogicalRange: prevRange
-          ? { from: prevRange.from + prependedCount, to: prevRange.to + prependedCount }
+          ? { from: prevRange.from + actualPrependedCount, to: prevRange.to + actualPrependedCount }
           : null,
       });
-      ctrl?.setIndicators(indicatorsRef.current, activeSymbol.provider);
-      void saveCachedWebCandles(activeSymbol.id, timeframe, merged);
+      ctrl?.setIndicators(indicatorsRef.current, sym.provider);
+      void saveCachedWebCandles(sym.id, timeframe, merged);
     } catch {
       // Non-fatal backfill retry on next scroll
     } finally {
-      backfillInFlightRef.current = false;
-      setBackfillingHistory(false);
+      if (activeSeriesKeyRef.current === requestKey) {
+        backfillInFlightRef.current = false;
+        setBackfillingHistory(false);
+      }
     }
-  }, [activeSymbol, timeframe, effectiveWorkerUrl]);
+  }, [timeframe, effectiveWorkerUrl]);
 
   const loadOlderHistoryRef = useRef(loadOlderHistory);
   loadOlderHistoryRef.current = loadOlderHistory;
@@ -1917,6 +2022,10 @@ export const MobileApp: React.FC = () => {
   }, [selectedDrawingId]);
 
   useEffect(() => {
+    if (preserveDrawingSelectionRef.current) {
+      preserveDrawingSelectionRef.current = false;
+      return;
+    }
     setSelectedDrawingId(null);
     setDrawingSettingsOpen(false);
     setDrawingAlertModalOpen(false);
@@ -1930,7 +2039,7 @@ export const MobileApp: React.FC = () => {
     }
   }, [activeTool]);
 
-  // Evaluate active price & indicator alerts on every live candle update (pure & StrictMode-safe)
+  // Evaluate active price, trendline & indicator alerts on every live candle update (pure & StrictMode-safe)
   const evaluateActiveAlerts = useCallback(
     (latest: CanonicalCandle, series: CanonicalCandle[]) => {
       const prevPx = prevCloseRef.current;
@@ -1944,28 +2053,34 @@ export const MobileApp: React.FC = () => {
       const toasts: string[] = [];
       let triggeredSound: AlertSoundType | null = null;
       const nowMs = Date.now();
+      const barTimeSec = Math.floor(latest.openTimeMs / 1000);
       const next = curr.map((al) => {
         if (al.status !== 'ACTIVE' || !isSameInstrumentId(al.instrumentId, activeSymbol.id)) return al;
         const barKey = lastTriggeredAlertBarRef.current.get(al.id);
         if (al.triggerMode === 'every_time' && barKey === latest.openTimeMs) return al;
 
         let hit = false;
-        let evalVal: number | undefined = al.lastEvaluatedIndicatorValue;
+        let evalVal: number | undefined = indicatorAlertLastValRef.current.get(al.id) ?? al.lastEvaluatedIndicatorValue;
         const kind = normalizeAlertSourceKind(al.sourceKind);
-        if (kind === 'price' || kind === 'drawing_trendline') {
+        if (kind === 'price') {
           hit = checkConditionTriggered(al.condition, prevPx, latest.close, al.targetPrice);
+        } else if (kind === 'drawing_trendline') {
+          const projected = interpolateTrendlinePriceAtTime(al.trendlineAnchor, barTimeSec);
+          const effectiveTarget = projected !== null ? projected : al.targetPrice;
+          hit = checkConditionTriggered(al.condition, prevPx, latest.close, effectiveTarget);
         } else {
-          const evalRes = evaluateIndicatorAlertCondition({ ...al, sourceKind: kind }, series);
+          const evalRes = evaluateIndicatorAlertCondition(
+            { ...al, sourceKind: kind, lastEvaluatedIndicatorValue: evalVal },
+            series,
+          );
           hit = evalRes.triggered;
           if (evalRes.currentValue !== null && Number.isFinite(evalRes.currentValue)) {
             evalVal = evalRes.currentValue;
+            // Store ephemeral indicator tracking in ref (prevents 4.5Hz setAlerts -> localStorage & Cloud Sync storms)
+            indicatorAlertLastValRef.current.set(al.id, evalRes.currentValue);
           }
         }
         if (!hit) {
-          if (evalVal !== undefined && evalVal !== al.lastEvaluatedIndicatorValue) {
-            changed = true;
-            return { ...al, lastEvaluatedIndicatorValue: evalVal };
-          }
           return al;
         }
         changed = true;
@@ -2006,6 +2121,7 @@ export const MobileApp: React.FC = () => {
     },
     [activeSymbol.id, activeSymbol.symbol, activeSymbol.pricePrecision, alertSoundType, hapticsEnabled, showToast],
   );
+  evaluateActiveAlertsRef.current = evaluateActiveAlerts;
 
   // Also evaluate active price alerts for non-active symbols whenever bulk watchlistQuotes update
   useEffect(() => {
@@ -2015,6 +2131,7 @@ export const MobileApp: React.FC = () => {
     const toasts: string[] = [];
     let triggeredSound: AlertSoundType | null = null;
     const nowMs = Date.now();
+    const nextPrevPrices: Record<string, number> = {};
     const next = curr.map((al) => {
       if (
         al.status !== 'ACTIVE' ||
@@ -2034,11 +2151,16 @@ export const MobileApp: React.FC = () => {
         }
       }
       if (livePx === null || !Number.isFinite(livePx) || livePx <= 0) return al;
+      nextPrevPrices[normId] = livePx;
       const prevPx = prevQuotePricesRef.current[normId] ?? null;
-      prevQuotePricesRef.current[normId] = livePx;
       if (prevPx === null) return al;
+      if (al.triggerMode === 'every_time') {
+        const lastFired = nonActiveAlertCooldownRef.current.get(al.id) ?? 0;
+        if (nowMs - lastFired < 60_000) return al;
+      }
       if (!checkConditionTriggered(al.condition, prevPx, livePx, al.targetPrice)) return al;
       changed = true;
+      nonActiveAlertCooldownRef.current.set(al.id, nowMs);
       if (al.playSound !== false && !triggeredSound) {
         triggeredSound = normalizeAlertSoundType(al.soundType, alertSoundType);
       }
@@ -2051,6 +2173,10 @@ export const MobileApp: React.FC = () => {
         updatedAtMs: nowMs,
       };
     });
+    // Update previous quote snapshot AFTER evaluating all alerts so multiple alerts on the same symbol all fire
+    for (const [normId, px] of Object.entries(nextPrevPrices)) {
+      prevQuotePricesRef.current[normId] = px;
+    }
     if (changed) setAlerts(next);
     if (toasts.length > 0) {
       if (triggeredSound) {
@@ -2066,6 +2192,7 @@ export const MobileApp: React.FC = () => {
   }, [watchlistQuotes, activeSymbol.id, alertSoundType, hapticsEnabled, showToast]);
 
   // Hydrate IndexedDB cache -> fetch fresh 500 bars -> open live WS/Edge stream
+  const activeOptionFyersContract = activeSymbol.optionMeta?.fyersContractSymbol ?? '';
   useEffect(() => {
     if (!isAuthenticated) return;
     let cancelled = false;
@@ -2074,7 +2201,10 @@ export const MobileApp: React.FC = () => {
     activeSeriesKeyRef.current = seriesKey;
     isChartHydratedRef.current = false;
     hasMoreHistoryRef.current = true;
+    backfillAbortRef.current?.abort();
+    backfillAbortRef.current = null;
     backfillInFlightRef.current = false;
+    canvasNeedsSyncRef.current = false;
     // Synchronously purge previous symbol/timeframe candles so live ticks can never contaminate a new series
     const abortController = new AbortController();
     candlesRef.current = [];
@@ -2152,13 +2282,13 @@ export const MobileApp: React.FC = () => {
         setCandles((prev) => {
           if (prev.length === 0) return [bar];
           const last = prev[prev.length - 1];
-          const updated =
-            last.openTimeMs === bar.openTimeMs
-              ? [...prev.slice(0, -1), bar]
-              : [...prev, bar].slice(-MAX_LOADED_CANDLES);
-          evaluateActiveAlerts(bar, updated);
-          return updated;
+          if (bar.openTimeMs < last.openTimeMs) return prev;
+          return last.openTimeMs === bar.openTimeMs
+            ? [...prev.slice(0, -1), bar]
+            : [...prev, bar].slice(-MAX_LOADED_CANDLES);
         });
+        // Run alert side effects strictly OUTSIDE React state updater (StrictMode-pure)
+        evaluateActiveAlertsRef.current(bar, candlesRef.current);
       }
       const latestPx = qTick?.price ?? bar?.close ?? null;
       if (latestPx !== null && Number.isFinite(latestPx) && latestPx > 0) {
@@ -2192,6 +2322,7 @@ export const MobileApp: React.FC = () => {
       animRafId = null;
       if (cancelled || !targetBar) return;
       if (typeof document !== 'undefined' && (document.hidden || !isChartVisibleNow())) {
+        canvasNeedsSyncRef.current = true;
         return;
       }
       const ctrl = controllerRef.current;
@@ -2229,6 +2360,7 @@ export const MobileApp: React.FC = () => {
     const scheduleCanvasCandlePaint = (liveBar: CanonicalCandle) => {
       targetBar = liveBar;
       if (typeof document !== 'undefined' && (document.hidden || !isChartVisibleNow())) {
+        canvasNeedsSyncRef.current = true;
         return;
       }
       const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -2298,6 +2430,10 @@ export const MobileApp: React.FC = () => {
           isRollover = true;
         } else {
           const last = curr[curr.length - 1];
+          if (liveBar.openTimeMs < last.openTimeMs) {
+            // Drop stale out-of-order live bar so it never corrupts canvas or candles state
+            return;
+          }
           if (last.openTimeMs === liveBar.openTimeMs) {
             curr[curr.length - 1] = liveBar;
           } else if (liveBar.openTimeMs > last.openTimeMs) {
@@ -2340,7 +2476,7 @@ export const MobileApp: React.FC = () => {
             streamFailStreakRef.current += 1;
             if (
               (typeof navigator !== 'undefined' && navigator.onLine === false) ||
-              streamFailStreakRef.current >= 2
+              streamFailStreakRef.current >= 5
             ) {
               setIsOnline(false);
             }
@@ -2536,6 +2672,8 @@ export const MobileApp: React.FC = () => {
     return () => {
       cancelled = true;
       abortController.abort();
+      backfillAbortRef.current?.abort();
+      backfillAbortRef.current = null;
       if (hydrateUnlockTimer !== null) window.clearTimeout(hydrateUnlockTimer);
       if (animRafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(animRafId);
@@ -2545,7 +2683,7 @@ export const MobileApp: React.FC = () => {
       }
       stopLive();
     };
-  }, [isAuthenticated, activeSymbol, timeframe, effectiveWorkerUrl, onlineReconnectTick]);
+  }, [isAuthenticated, activeSymbol.id, activeOptionFyersContract, timeframe, effectiveWorkerUrl, onlineReconnectTick]);
 
   // Build live snapshot dynamically at push time & run delta Two-Way Cloud Sync across Desktop, Web & Mobile
   const buildCloudSnapshot = useCallback((): CloudSyncLocalSnapshot => {
@@ -2587,7 +2725,7 @@ export const MobileApp: React.FC = () => {
               return {
                 id: p.id,
                 accountId: accId,
-                currency: p.currency === 'INR' || accId === 'nse_inr' ? 'INR' : 'USD',
+                currency: getPaperAccountCurrency(accId) === 'INR' || p.currency === 'INR' ? 'INR' : 'USD',
                 instrumentId: p.instrumentId,
                 symbol: p.symbol,
                 displayName: p.displayName,
@@ -2597,6 +2735,8 @@ export const MobileApp: React.FC = () => {
                 lotSize: p.lotSize,
                 entryPrice: p.entryPrice,
                 marginUsed: p.marginUsed,
+                entryFee: p.entryFee,
+                multiplier: p.multiplier,
                 openedAtMs: p.openedAtMs,
                 pricePrecision: p.pricePrecision,
                 optionMeta: p.optionMeta,
@@ -2613,7 +2753,7 @@ export const MobileApp: React.FC = () => {
               return {
                 id: t.id,
                 accountId: accId,
-                currency: t.currency === 'INR' || accId === 'nse_inr' ? 'INR' : 'USD',
+                currency: getPaperAccountCurrency(accId) === 'INR' || t.currency === 'INR' ? 'INR' : 'USD',
                 instrumentId: t.instrumentId,
                 symbol: t.symbol,
                 side: t.side,
@@ -2623,6 +2763,9 @@ export const MobileApp: React.FC = () => {
                 entryPrice: t.entryPrice,
                 exitPrice: t.exitPrice,
                 pnl: t.pnl,
+                grossPnl: t.grossPnl,
+                feesPaid: t.feesPaid,
+                reason: t.reason,
                 closedAtMs: t.closedAtMs,
               };
             }),
@@ -2922,6 +3065,67 @@ export const MobileApp: React.FC = () => {
     setDrawingAlertModalOpen(false);
   };
 
+  const handleClearAllDrawings = () => {
+    const removedIds = drawings.map((d) => d.id);
+    if (removedIds.length > 0) {
+      const removedSet = new Set(removedIds);
+      const linkedAlertIds = alertsRef.current
+        .filter((a) => a.drawingId && removedSet.has(a.drawingId))
+        .map((a) => a.id);
+      sharedCloudSyncClient.recordLocalDeletions([
+        ...removedIds.map((entityKey) => ({ entityType: 'drawing' as const, entityKey })),
+        ...linkedAlertIds.map((entityKey) => ({ entityType: 'alert' as const, entityKey })),
+      ]);
+      if (linkedAlertIds.length > 0) {
+        setAlerts((prev) => prev.filter((a) => !a.drawingId || !removedSet.has(a.drawingId)));
+      }
+    }
+    setDrawings([]);
+    setSelectedDrawingId(null);
+    setDrawingAlertModalOpen(false);
+  };
+
+  const startDrawingBarDrag = (clientX: number, clientY: number, pointerId: number | null) => {
+    let originX = drawingBarPos?.x ?? 16;
+    let originY = drawingBarPos?.y ?? 120;
+    if (drawingBarPos === null && chartMainRef.current && drawingBarRef.current) {
+      const mainRect = chartMainRef.current.getBoundingClientRect();
+      const barRect = drawingBarRef.current.getBoundingClientRect();
+      if (barRect.width > 0 || mainRect.width > 0) {
+        originX = barRect.left - mainRect.left;
+        originY = barRect.top - mainRect.top;
+      }
+    }
+    drawingBarDragRef.current = {
+      active: true,
+      startX: clientX,
+      startY: clientY,
+      originX,
+      originY,
+      pointerId,
+    };
+  };
+
+  const applyDrawingBarDragMove = (clientX: number, clientY: number) => {
+    const st = drawingBarDragRef.current;
+    if (!st.active) return;
+    const rawX = st.originX + (clientX - st.startX);
+    const rawY = st.originY + (clientY - st.startY);
+    const mainRect = chartMainRef.current?.getBoundingClientRect();
+    const barRect = drawingBarRef.current?.getBoundingClientRect();
+    const maxX =
+      mainRect && mainRect.width > 0
+        ? Math.max(6, mainRect.width - (barRect && barRect.width > 0 ? barRect.width : 220) - 6)
+        : Number.POSITIVE_INFINITY;
+    const maxY =
+      mainRect && mainRect.height > 0
+        ? Math.max(6, mainRect.height - (barRect && barRect.height > 0 ? barRect.height : 44) - 6)
+        : Number.POSITIVE_INFINITY;
+    const clampedX = Math.max(6, Math.min(maxX, rawX));
+    const clampedY = Math.max(6, Math.min(maxY, rawY));
+    setDrawingBarPos({ x: Math.round(clampedX), y: Math.round(clampedY) });
+  };
+
   const handleAddIndicator = (tpl: (typeof MOBILE_INDICATOR_TEMPLATES)[number]) => {
     const nowMs = Date.now();
     const next: IndicatorConfig = {
@@ -3170,7 +3374,8 @@ export const MobileApp: React.FC = () => {
     }) => {
       triggerMobileHaptic('light', hapticsEnabled);
       const isNse = payload.provider === 'NSE';
-      const meta: SyncedOptionContractMeta = {
+      const nowMs = Date.now();
+      const baseMeta: SyncedOptionContractMeta = {
         provider: payload.provider,
         underlying: payload.underlying.toUpperCase(),
         expiry: payload.leg.expiry,
@@ -3190,10 +3395,15 @@ export const MobileApp: React.FC = () => {
         volume: payload.leg.volume,
         bid: payload.leg.bid,
         ask: payload.leg.ask,
+        entrySpotPrice: Number.isFinite(payload.spotPrice) && payload.spotPrice > 0 ? payload.spotPrice : undefined,
         fyersContractSymbol:
           isNse && /^(?:NSE|BSE|MCX):/i.test(String(payload.leg.symbol || '').trim())
             ? String(payload.leg.symbol).trim().toUpperCase()
             : undefined,
+      };
+      const meta: SyncedOptionContractMeta = {
+        ...baseMeta,
+        expiryMs: resolveOptionExpiryMs(baseMeta, nowMs),
       };
       const entry = registerOptionSymbolEntry(meta);
       setActivePaperAccountId(isNse ? 'nse_inr' : 'coindcx_usd');
@@ -3212,30 +3422,69 @@ export const MobileApp: React.FC = () => {
       side: 'LONG' | 'SHORT';
       lots: number;
       lotSize: number;
-    }) => {
+      spotPrice?: number;
+    }): boolean => {
       const px = payload.leg.ltp;
       if (!Number.isFinite(px) || px <= 0) {
         showToast('Live option LTP unavailable for this strike.', 3_000);
-        return;
+        return false;
       }
+      const nowMs = Date.now();
       const isNse = payload.provider === 'NSE';
       const accountId: PaperAccountId = isNse ? 'nse_inr' : 'coindcx_usd';
-      const currency: 'INR' | 'USD' = isNse ? 'INR' : 'USD';
+      const currency: 'INR' | 'USD' = getPaperAccountCurrency(accountId);
       const safeLots = Math.max(1, Math.round(payload.lots || 1));
       const safeLotSize = isNse
-        ? Math.max(1, Math.round(payload.lotSize || getIndianLotSize(payload.underlying, true)))
+        ? payload.lotSize && payload.lotSize > 1
+          ? Math.round(payload.lotSize)
+          : getIndianLotSize(payload.underlying, true)
         : 1;
       const totalQty = safeLots * safeLotSize;
-      const marginUsed = isNse
-        ? calculateIndianBrokerMargin({
-            side: payload.side,
-            price: px,
-            lots: safeLots,
-            lotSize: safeLotSize,
-            isOption: true,
-            strike: payload.leg.strike,
-          })
-        : Math.round(px * totalQty * 100) / 100;
+
+      const baseMeta: SyncedOptionContractMeta = {
+        provider: payload.provider,
+        underlying: payload.underlying.toUpperCase(),
+        expiry: payload.leg.expiry,
+        expiryFormatted: payload.leg.expiryDateFormatted || payload.leg.expiry,
+        strike: payload.leg.strike,
+        side: payload.leg.side,
+        lotSize: safeLotSize,
+        ltp: px,
+        iv: payload.leg.iv,
+        delta: payload.leg.delta,
+        theta: payload.leg.theta,
+        gamma: payload.leg.gamma,
+        vega: payload.leg.vega,
+        oi: payload.leg.oi,
+        volume: payload.leg.volume,
+        bid: payload.leg.bid,
+        ask: payload.leg.ask,
+        entrySpotPrice:
+          typeof payload.spotPrice === 'number' && Number.isFinite(payload.spotPrice) && payload.spotPrice > 0
+            ? payload.spotPrice
+            : undefined,
+        fyersContractSymbol:
+          isNse && /^(?:NSE|BSE|MCX):/i.test(String(payload.leg.symbol || '').trim())
+            ? String(payload.leg.symbol).trim().toUpperCase()
+            : undefined,
+      };
+      const meta: SyncedOptionContractMeta = {
+        ...baseMeta,
+        expiryMs: resolveOptionExpiryMs(baseMeta, nowMs),
+      };
+      const entry = registerOptionSymbolEntry(meta);
+
+      const { entryFee, marginRequired: marginUsed, displayMultiplier } = calculateMobileEntryFeeAndMargin({
+        accountId,
+        instrumentId: entry.id,
+        symbol: entry.symbol,
+        side: payload.side,
+        price: px,
+        qty: totalQty,
+        lots: safeLots,
+        lotSize: safeLotSize,
+        optionMeta: meta,
+      });
 
       const wallet = paperWalletsRef.current[accountId];
       const usedInAccount = paperPositionsRef.current
@@ -3260,35 +3509,9 @@ export const MobileApp: React.FC = () => {
           `Insufficient ${PAPER_ACCOUNT_META[accountId].shortLabel} margin · Need ${formatPaperCurrency(marginUsed, currency)} (Avail ${formatPaperCurrency(avail, currency)})`,
           4_000,
         );
-        return;
+        return false;
       }
 
-      const meta: SyncedOptionContractMeta = {
-        provider: payload.provider,
-        underlying: payload.underlying.toUpperCase(),
-        expiry: payload.leg.expiry,
-        expiryFormatted: payload.leg.expiryDateFormatted || payload.leg.expiry,
-        strike: payload.leg.strike,
-        side: payload.leg.side,
-        lotSize: safeLotSize,
-        ltp: px,
-        iv: payload.leg.iv,
-        delta: payload.leg.delta,
-        theta: payload.leg.theta,
-        gamma: payload.leg.gamma,
-        vega: payload.leg.vega,
-        oi: payload.leg.oi,
-        volume: payload.leg.volume,
-        bid: payload.leg.bid,
-        ask: payload.leg.ask,
-        fyersContractSymbol:
-          isNse && /^(?:NSE|BSE|MCX):/i.test(String(payload.leg.symbol || '').trim())
-            ? String(payload.leg.symbol).trim().toUpperCase()
-            : undefined,
-      };
-      const entry = registerOptionSymbolEntry(meta);
-
-      const nowMs = Date.now();
       paperAccountsUpdatedAtRef.current = nowMs;
       triggerMobileHaptic('success', hapticsEnabled);
       const pos: WebPaperPosition = {
@@ -3304,6 +3527,8 @@ export const MobileApp: React.FC = () => {
         lotSize: safeLotSize,
         entryPrice: px,
         marginUsed,
+        entryFee,
+        multiplier: displayMultiplier,
         openedAtMs: nowMs,
         pricePrecision: 2,
         optionMeta: meta,
@@ -3311,9 +3536,10 @@ export const MobileApp: React.FC = () => {
       setActivePaperAccountId(accountId);
       setPaperPositions((prev) => [pos, ...prev]);
       showToast(
-        `${payload.side === 'LONG' ? 'Bought' : 'Sold'} ${safeLots}L (${totalQty} qty) ${entry.symbol} @ ${formatPaperCurrency(px, currency)}`,
+        `${payload.side === 'LONG' ? 'Bought' : 'Sold'} ${safeLots}L (${totalQty} qty) ${entry.symbol} @ ${formatPaperCurrency(px, currency)} · Fee ${formatPaperCurrency(entryFee, currency)}`,
         3_800,
       );
+      return true;
     },
     [hapticsEnabled, registerOptionSymbolEntry, showToast],
   );
@@ -3376,7 +3602,14 @@ export const MobileApp: React.FC = () => {
   }, [hapticsEnabled]);
 
   const handlePlacePaperTrade = (side: 'LONG' | 'SHORT', qtyOrLotsOverride?: number) => {
-    const px = liveQuotePrice ?? latestBar?.close ?? null;
+    const isOption = activeSymbol.productType === 'OPTIONS' || Boolean(activeSymbol.optionMeta);
+    const quotePx =
+      isOption && side === 'LONG' && liveActiveQuote?.ask && liveActiveQuote.ask > 0
+        ? liveActiveQuote.ask
+        : isOption && side === 'SHORT' && liveActiveQuote?.bid && liveActiveQuote.bid > 0
+          ? liveActiveQuote.bid
+          : liveQuotePrice;
+    const px = quotePx ?? latestBar?.close ?? null;
     const rawQty = qtyOrLotsOverride !== undefined ? qtyOrLotsOverride : Number(paperQtyInput);
     if (px === null || !Number.isFinite(px) || px <= 0 || !Number.isFinite(rawQty) || rawQty <= 0) return;
 
@@ -3387,25 +3620,43 @@ export const MobileApp: React.FC = () => {
       category: activeSymbol.category,
     });
     const isNse = accountId === 'nse_inr';
-    const currency: 'INR' | 'USD' = isNse ? 'INR' : 'USD';
-    const isOption = activeSymbol.productType === 'OPTIONS' || Boolean(activeSymbol.optionMeta);
+    const currency: 'INR' | 'USD' = getPaperAccountCurrency(accountId);
     const lotSize = isOption
       ? isNse
-        ? activeSymbol.optionMeta?.lotSize || getIndianLotSize(activeSymbol.optionMeta?.underlying || activeSymbol.symbol, true)
+        ? activeSymbol.optionMeta?.lotSize && activeSymbol.optionMeta.lotSize > 1
+          ? Math.round(activeSymbol.optionMeta.lotSize)
+          : getIndianLotSize(activeSymbol.optionMeta?.underlying || activeSymbol.symbol, true)
         : Math.max(1, activeSymbol.optionMeta?.lotSize || 1)
       : 1;
     const lots = isNse && isOption ? Math.max(1, Math.round(rawQty)) : undefined;
     const totalQty = isNse && isOption ? lots! * lotSize : isNse ? Math.max(1, Math.round(rawQty)) : rawQty;
-    const marginUsed = isNse
-      ? calculateIndianBrokerMargin({
-          side,
-          price: px,
-          lots: isOption ? lots! : totalQty,
-          lotSize: isOption ? lotSize : 1,
-          isOption,
-          strike: activeSymbol.optionMeta?.strike,
-        })
-      : Math.round(px * totalQty * 100) / 100;
+    const nowMs = Date.now();
+    const optionMetaWithTiming: SyncedOptionContractMeta | undefined = activeSymbol.optionMeta
+      ? {
+          ...activeSymbol.optionMeta,
+          ltp: px,
+          expiryMs: resolveOptionExpiryMs(activeSymbol.optionMeta, nowMs),
+          entrySpotPrice:
+            activeSymbol.optionMeta.entrySpotPrice && activeSymbol.optionMeta.entrySpotPrice > 0
+              ? activeSymbol.optionMeta.entrySpotPrice
+              : resolveOptionUnderlyingSpot(activeSymbol.optionMeta, activeSymbol.id, px, watchlistQuotes),
+        }
+      : undefined;
+
+    const { entryFee, marginRequired: marginUsed, displayMultiplier } = calculateMobileEntryFeeAndMargin({
+      accountId,
+      instrumentId: activeSymbol.id,
+      symbol: activeSymbol.symbol,
+      side,
+      price: px,
+      qty: totalQty,
+      lots,
+      lotSize: isOption ? lotSize : undefined,
+      optionMeta: optionMetaWithTiming,
+      quotes: watchlistQuotes,
+      activeSymbolId: activeSymbol.id,
+      activeLivePrice: px,
+    });
 
     const wallet = paperWallets[accountId];
     const usedInAccount = paperPositions
@@ -3433,7 +3684,6 @@ export const MobileApp: React.FC = () => {
       return;
     }
 
-    const nowMs = Date.now();
     paperAccountsUpdatedAtRef.current = nowMs;
     triggerMobileHaptic('success', hapticsEnabled);
     const pos: WebPaperPosition = {
@@ -3449,57 +3699,41 @@ export const MobileApp: React.FC = () => {
       lotSize: isOption ? lotSize : undefined,
       entryPrice: px,
       marginUsed,
+      entryFee,
+      multiplier: displayMultiplier,
       openedAtMs: nowMs,
       pricePrecision: activeSymbol.pricePrecision,
-      optionMeta: activeSymbol.optionMeta ? { ...activeSymbol.optionMeta, ltp: px } : undefined,
+      optionMeta: optionMetaWithTiming,
     };
     setActivePaperAccountId(accountId);
     setPaperPositions((prev) => [pos, ...prev]);
     const qtyLabel = lots ? `${lots}L (${totalQty} qty)` : `${totalQty}`;
     showToast(
-      `${PAPER_ACCOUNT_META[accountId].shortLabel} · ${side === 'LONG' ? 'Bought' : 'Sold'} ${qtyLabel} ${activeSymbol.symbol} @ ${isNse ? '₹' : '$'}${px.toFixed(activeSymbol.pricePrecision)}`,
+      `${PAPER_ACCOUNT_META[accountId].shortLabel} · ${side === 'LONG' ? 'Bought' : 'Sold'} ${qtyLabel} ${activeSymbol.symbol} @ ${currency === 'INR' ? '₹' : '$'}${px.toFixed(activeSymbol.pricePrecision)} · Fee ${formatPaperCurrency(entryFee, currency)}`,
       3_500,
     );
   };
 
   const handleClosePaperPosition = (pos: WebPaperPosition) => {
     triggerMobileHaptic('medium', hapticsEnabled);
-    let currentPx: number | undefined;
-    if (isSameInstrumentId(pos.instrumentId, activeSymbol.id)) {
-      currentPx = liveQuotePrice ?? latestBar?.close;
-    } else {
-      currentPx = watchlistQuotes[pos.instrumentId]?.price;
-      if (currentPx === undefined) {
-        for (const [k, q] of Object.entries(watchlistQuotes)) {
-          if (isSameInstrumentId(k, pos.instrumentId)) {
-            currentPx = q.price;
-            break;
-          }
-        }
-      }
-    }
-    const exitPx = currentPx !== undefined && Number.isFinite(currentPx) && currentPx > 0 ? currentPx : pos.entryPrice;
-    const pnl =
-      pos.side === 'LONG'
-        ? (exitPx - pos.entryPrice) * pos.qty
-        : (pos.entryPrice - exitPx) * pos.qty;
-    const roundedPnl = Math.round(pnl * 100) / 100;
-    const accId: PaperAccountId =
-      pos.accountId ??
-      resolvePaperAccountIdForInstrument({
-        instrumentId: pos.instrumentId,
-        symbol: pos.symbol,
-        currency: pos.currency,
-      });
-    const currency: 'INR' | 'USD' = accId === 'nse_inr' ? 'INR' : 'USD';
     const nowMs = Date.now();
+    const evalRes = evaluateMobilePositionLive(pos, {
+      activeSymbolId: activeSymbol.id,
+      activeLivePrice: liveQuotePrice ?? latestBar?.close,
+      quotes: watchlistQuotes,
+      nowMs,
+    });
+    const exitPx = evalRes.markPrice;
+    const roundedNetPnl = evalRes.netPnl;
+    const accId = evalRes.accountId;
+    const currency = evalRes.accountCurrency;
     paperAccountsUpdatedAtRef.current = nowMs;
 
     setPaperWallets((prev) => ({
       ...prev,
       [accId]: {
         ...prev[accId],
-        balance: Math.round((prev[accId].balance + roundedPnl) * 100) / 100,
+        balance: Math.round((prev[accId].balance + roundedNetPnl) * 100) / 100,
         updatedAtMs: nowMs,
       },
     }));
@@ -3517,14 +3751,17 @@ export const MobileApp: React.FC = () => {
         lotSize: pos.lotSize,
         entryPrice: pos.entryPrice,
         exitPrice: exitPx,
-        pnl: roundedPnl,
+        pnl: roundedNetPnl,
+        grossPnl: evalRes.grossPnl,
+        feesPaid: evalRes.totalFees,
+        reason: evalRes.optionAnalytics?.isExpired ? 'EXPIRY' : 'CLOSE_MARKET',
         closedAtMs: nowMs,
       },
       ...prev.slice(0, 59),
     ]);
     showToast(
-      `Closed ${pos.symbol} · P&L ${formatPaperCurrency(roundedPnl, currency, true)}`,
-      3_200,
+      `Closed ${pos.symbol} · Net P&L ${formatPaperCurrency(roundedNetPnl, currency, true)} (Fees ${formatPaperCurrency(evalRes.totalFees, currency)})`,
+      3_500,
     );
   };
 
@@ -3533,7 +3770,7 @@ export const MobileApp: React.FC = () => {
       triggerMobileHaptic('medium', hapticsEnabled);
       const nowMs = Date.now();
       paperAccountsUpdatedAtRef.current = nowMs;
-      const defaultBal = accountId === 'nse_inr' ? DEFAULT_NSE_INR_BALANCE : DEFAULT_GLOBAL_USD_BALANCE;
+      const defaultBal = getPaperAccountDefaultBalance(accountId);
       setPaperWallets((prev) => ({
         ...prev,
         [accountId]: {
@@ -3598,52 +3835,63 @@ export const MobileApp: React.FC = () => {
   );
 
   // Live option LTP poller for open NSE_OPT & COINDCX_OPT positions so MTM P&L stays fresh on Trade tab & Drawer
+  const openOptionTargetSignature = useMemo(() => {
+    const keys = new Set<string>();
+    for (const p of paperPositions) {
+      if (!p.instrumentId.startsWith('NSE_OPT:') && !p.instrumentId.startsWith('COINDCX_OPT:')) continue;
+      const parsed = parseMobileOptionInstrumentId(p.instrumentId);
+      const prov = p.optionMeta?.provider || parsed?.provider || (p.instrumentId.startsWith('COINDCX_OPT:') ? 'COINDCX' : 'NSE');
+      const und = (p.optionMeta?.underlying || parsed?.underlying || '').toUpperCase();
+      const exp = (p.optionMeta?.expiry || parsed?.expiry || '').trim();
+      if (und) keys.add(`${prov}|${und}|${exp}`);
+    }
+    return Array.from(keys).sort().join(';;');
+  }, [paperPositions]);
+
   useEffect(() => {
-    if (!isOnline || !effectiveWorkerUrl) return;
-    const openOptionPositions = paperPositions.filter(
-      (p) => p.instrumentId.startsWith('NSE_OPT:') || p.instrumentId.startsWith('COINDCX_OPT:'),
-    );
-    if (openOptionPositions.length === 0) return;
+    if (!isOnline || !effectiveWorkerUrl || !openOptionTargetSignature) return;
+    const targetTriples = openOptionTargetSignature.split(';;').filter(Boolean);
+    if (targetTriples.length === 0) return;
 
     let cancelled = false;
-    const targetPairs = Array.from(
-      new Set(
-        openOptionPositions
-          .map((p) => {
-            const parsed = parseMobileOptionInstrumentId(p.instrumentId);
-            const prov = p.optionMeta?.provider || parsed?.provider || (p.instrumentId.startsWith('COINDCX_OPT:') ? 'COINDCX' : 'NSE');
-            const und = p.optionMeta?.underlying || parsed?.underlying || '';
-            return und ? `${prov}:${und.toUpperCase()}` : '';
-          })
-          .filter(Boolean),
-      ),
-    );
+    const abortCtrl = new AbortController();
 
     const pollOptionMtms = async () => {
-      for (const pairKey of targetPairs) {
-        if (cancelled) return;
-        const [prov, und] = pairKey.split(':');
+      const openOptionPositions = paperPositionsRef.current.filter(
+        (p) => p.instrumentId.startsWith('NSE_OPT:') || p.instrumentId.startsWith('COINDCX_OPT:'),
+      );
+      if (openOptionPositions.length === 0) return;
+
+      for (const tripleKey of targetTriples) {
+        if (cancelled || abortCtrl.signal.aborted) return;
+        const [prov, und, exp] = tripleKey.split('|');
         if (!prov || !und) continue;
+        if (prov === 'NSE' && !isNseMarketOpenIst()) continue;
         try {
-          const url = `${effectiveWorkerUrl}/api/options/chain?provider=${encodeURIComponent(prov)}&underlying=${encodeURIComponent(und)}`;
-          const r = await fetch(url, { cache: 'no-store' });
+          const expParam = exp ? `&expiry=${encodeURIComponent(exp)}` : '';
+          const url = `${effectiveWorkerUrl}/api/options/chain?provider=${encodeURIComponent(prov)}&underlying=${encodeURIComponent(und)}${expParam}`;
+          const r = await fetch(url, { cache: 'no-store', signal: abortCtrl.signal });
           if (!r.ok || cancelled) continue;
           const json = (await r.json()) as {
-            ok?: boolean;
+            status?: string;
             strikes?: Array<{
               strike?: number;
-              call?: { ltp?: number; expiry?: string };
-              put?: { ltp?: number; expiry?: string };
+              call?: { ltp?: number; bid?: number; ask?: number; expiry?: string };
+              put?: { ltp?: number; bid?: number; ask?: number; expiry?: string };
             }>;
           };
-          if (!json?.ok || !Array.isArray(json.strikes)) continue;
+          if (!json || json.status === 'UNAVAILABLE' || !Array.isArray(json.strikes) || json.strikes.length === 0) {
+            continue;
+          }
           const updates: Record<string, WatchlistQuoteItem> = {};
           for (const pos of openOptionPositions) {
             const parsed = parseMobileOptionInstrumentId(pos.instrumentId);
             const targetProv =
               pos.optionMeta?.provider || parsed?.provider || (pos.instrumentId.startsWith('COINDCX_OPT:') ? 'COINDCX' : 'NSE');
             const targetUnd = (pos.optionMeta?.underlying || parsed?.underlying || '').toUpperCase();
-            if (targetProv !== prov || targetUnd !== und.toUpperCase()) continue;
+            const targetExp = (pos.optionMeta?.expiry || parsed?.expiry || '').trim();
+            if (targetProv !== prov || targetUnd !== und) continue;
+            if (exp && targetExp && targetExp !== exp) continue;
             const targetStrike = pos.optionMeta?.strike ?? parsed?.strike;
             const targetSide = pos.optionMeta?.side ?? parsed?.side;
             const row = json.strikes.find((st) => Math.abs(Number(st.strike) - Number(targetStrike)) < 0.0001);
@@ -3673,9 +3921,10 @@ export const MobileApp: React.FC = () => {
     }, 12_000);
     return () => {
       cancelled = true;
+      abortCtrl.abort();
       window.clearInterval(timer);
     };
-  }, [isOnline, effectiveWorkerUrl, paperPositions]);
+  }, [isOnline, effectiveWorkerUrl, openOptionTargetSignature]);
 
   const handleCloudAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3879,36 +4128,105 @@ export const MobileApp: React.FC = () => {
     );
   }, [indicatorSearch]);
 
+  // Continuous 1-second Black-Scholes Theta time-decay clock + Auto-Expiry Settlement for open option positions
+  const hasOpenOptionPositions = useMemo(
+    () => paperPositions.some((p) => Boolean(p.optionMeta)),
+    [paperPositions],
+  );
+  const liveQuotePriceRef = useRef<number | null>(liveQuotePrice);
+  liveQuotePriceRef.current = liveQuotePrice;
+  const latestBarCloseRef = useRef<number | undefined>(latestBar?.close);
+  latestBarCloseRef.current = latestBar?.close;
+  const watchlistQuotesRef = useRef(watchlistQuotes);
+  watchlistQuotesRef.current = watchlistQuotes;
+
+  useEffect(() => {
+    if (!hasOpenOptionPositions) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      // Only trigger React re-render for live Theta countdown when Trade UI / Paper Drawer is visible
+      const tradeUiVisible =
+        (typeof document === 'undefined' || !document.hidden) &&
+        (mobilePrimaryTabRef.current === 'trade' || (isDesktopWebRef.current && paperDrawerOpenRef.current));
+      if (tradeUiVisible) {
+        setPaperEvalNowMs(now);
+      }
+
+      // Always run Auto-Expiry settlement every second (even when viewing Chart tab)
+      const currentPositions = paperPositionsRef.current;
+      const expiredPositions = currentPositions.filter(
+        (p) => p.optionMeta && now >= resolveOptionExpiryMs(p.optionMeta, p.openedAtMs),
+      );
+      if (expiredPositions.length > 0) {
+        const expiredIds = new Set(expiredPositions.map((p) => p.id));
+        const walletDeltas: Partial<Record<PaperAccountId, number>> = {};
+        const settledTrades: MobileClosedTrade[] = [];
+        for (const pos of expiredPositions) {
+          const evalRes = evaluateMobilePositionLive(pos, {
+            activeSymbolId: activeSymbolRef.current.id,
+            activeLivePrice: liveQuotePriceRef.current ?? latestBarCloseRef.current,
+            quotes: watchlistQuotesRef.current,
+            nowMs: now,
+          });
+          walletDeltas[evalRes.accountId] = (walletDeltas[evalRes.accountId] ?? 0) + evalRes.netPnl;
+          settledTrades.push({
+            id: `tr_exp_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            accountId: evalRes.accountId,
+            currency: evalRes.accountCurrency,
+            instrumentId: pos.instrumentId,
+            symbol: pos.symbol,
+            side: pos.side,
+            qty: pos.qty,
+            lots: pos.lots,
+            lotSize: pos.lotSize,
+            entryPrice: pos.entryPrice,
+            exitPrice: evalRes.markPrice,
+            pnl: evalRes.netPnl,
+            grossPnl: evalRes.grossPnl,
+            feesPaid: evalRes.totalFees,
+            reason: 'EXPIRY',
+            closedAtMs: now,
+          });
+        }
+        paperAccountsUpdatedAtRef.current = now;
+        setPaperPositions((prev) => prev.filter((p) => !expiredIds.has(p.id)));
+        setPaperWallets((prev) => {
+          const next = { ...prev };
+          for (const [aid, delta] of Object.entries(walletDeltas) as Array<[PaperAccountId, number]>) {
+            next[aid] = {
+              ...next[aid],
+              balance: Math.round((next[aid].balance + delta) * 100) / 100,
+              updatedAtMs: now,
+            };
+          }
+          return next;
+        });
+        setClosedTrades((prev) => [...settledTrades, ...prev].slice(0, 60));
+        setPaperEvalNowMs(now);
+        const first = settledTrades[0];
+        showToast(
+          `Option expired & settled: ${first.symbol} @ ${first.exitPrice.toFixed(2)} · Net ${formatPaperCurrency(first.pnl, first.currency || 'INR', true)}`,
+          4_500,
+        );
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [hasOpenOptionPositions, showToast]);
+
   const openUnrealizedPnl = useMemo(() => {
     let total = 0;
     for (const pos of paperPositions) {
-      const posAccId =
-        pos.accountId ??
-        resolvePaperAccountIdForInstrument({
-          instrumentId: pos.instrumentId,
-          symbol: pos.symbol,
-          currency: pos.currency,
-        });
-      if (posAccId !== activePaperAccountId) continue;
-      let px: number | undefined;
-      if (isSameInstrumentId(pos.instrumentId, activeSymbol.id)) {
-        px = liveQuotePrice ?? latestBar?.close;
-      } else {
-        px = watchlistQuotes[pos.instrumentId]?.price;
-        if (px === undefined) {
-          for (const [k, q] of Object.entries(watchlistQuotes)) {
-            if (isSameInstrumentId(k, pos.instrumentId)) {
-              px = q.price;
-              break;
-            }
-          }
-        }
-      }
-      const mark = px !== undefined && Number.isFinite(px) && px > 0 ? px : pos.entryPrice;
-      total += pos.side === 'LONG' ? (mark - pos.entryPrice) * pos.qty : (pos.entryPrice - mark) * pos.qty;
+      const evalRes = evaluateMobilePositionLive(pos, {
+        activeSymbolId: activeSymbol.id,
+        activeLivePrice: liveQuotePrice ?? latestBar?.close,
+        quotes: watchlistQuotes,
+        nowMs: paperEvalNowMs,
+      });
+      if (evalRes.accountId !== activePaperAccountId) continue;
+      total += evalRes.netPnl;
     }
-    return total;
-  }, [paperPositions, activePaperAccountId, activeSymbol.id, liveQuotePrice, latestBar?.close, watchlistQuotes]);
+    return Math.round(total * 100) / 100;
+  }, [paperPositions, activePaperAccountId, activeSymbol.id, liveQuotePrice, latestBar?.close, watchlistQuotes, paperEvalNowMs]);
 
   const activeOptionChartRow: MobileOptionStrikeRow | null = useMemo(() => {
     const meta = activeSymbol.optionMeta;
@@ -4208,6 +4526,458 @@ export const MobileApp: React.FC = () => {
       )}
     </div>
   );
+
+  // Reusable Object Tree Panel (used inside Desktop Web Right Dock & Mobile Object Tree Sheet)
+  const renderObjectTreeBody = () => {
+    const displayedDrawings = (objectTreeScope === 'all' ? drawings : symbolDrawings)
+      .slice()
+      .sort((a, b) => (b.updatedAtMs ?? b.createdAtMs ?? 0) - (a.updatedAtMs ?? a.createdAtMs ?? 0));
+
+    const handleSelectObjectTreeDrawing = (d: ChartDrawingObject) => {
+      triggerMobileHaptic('light', hapticsEnabled);
+      if (!isSameInstrumentId(d.instrumentId, activeSymbol.id)) {
+        // Preserve selected drawing across instrument switch so the tapped object stays highlighted
+        preserveDrawingSelectionRef.current = true;
+        const targetEntry =
+          customOptionSymbols.find((s) => isSameInstrumentId(s.id, d.instrumentId)) ??
+          mobileCatalog.find((s) => isSameInstrumentId(s.id, d.instrumentId));
+        if (targetEntry) {
+          setSelectedInstrumentId(targetEntry.id);
+        } else {
+          setSelectedInstrumentId(d.instrumentId);
+        }
+      }
+      setSelectedDrawingId(d.id);
+      if (!isDesktopWeb) {
+        setActiveSheet('none');
+      }
+    };
+
+    return (
+      <div
+        data-testid="object-tree-panel-body"
+        style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+      >
+        {/* Scope Switcher: This Chart vs All Charts */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: '1fr 1fr',
+            gap: 4,
+            padding: 3,
+            borderRadius: 8,
+            backgroundColor: P.inputBg,
+            border: `1px solid ${P.borderStrong}`,
+          }}
+        >
+          <button
+            type="button"
+            data-testid="mobile-object-tree-scope-chart"
+            onClick={() => setObjectTreeScope('chart')}
+            style={{
+              padding: '5px 6px',
+              borderRadius: 6,
+              border: 'none',
+              backgroundColor: objectTreeScope === 'chart' ? P.accentSoft : 'transparent',
+              color: objectTreeScope === 'chart' ? P.accentText : P.muted,
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            This Chart ({symbolDrawings.length})
+          </button>
+          <button
+            type="button"
+            data-testid="mobile-object-tree-scope-all"
+            onClick={() => setObjectTreeScope('all')}
+            style={{
+              padding: '5px 6px',
+              borderRadius: 6,
+              border: 'none',
+              backgroundColor: objectTreeScope === 'all' ? P.accentSoft : 'transparent',
+              color: objectTreeScope === 'all' ? P.accentText : P.muted,
+              fontSize: 11,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            All Charts ({drawings.length})
+          </button>
+        </div>
+
+        {/* Drawings List Section */}
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 6 }}>
+            <span style={{ fontSize: 11, fontWeight: 700, color: P.muted }}>
+              DRAWINGS ({displayedDrawings.length})
+            </span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                data-testid="mobile-object-tree-toggle-hide-all"
+                onClick={() => {
+                  triggerMobileHaptic('light', hapticsEnabled);
+                  setDrawingsHidden((h) => !h);
+                }}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '2px 7px',
+                  borderRadius: 6,
+                  border: `1px solid ${drawingsHidden ? '#F59E0B' : P.borderStrong}`,
+                  backgroundColor: drawingsHidden ? 'rgba(245,158,11,0.16)' : P.surfaceAlt,
+                  color: drawingsHidden ? '#FBBF24' : P.text,
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                {drawingsHidden ? <EyeOff size={11} /> : <Eye size={11} />}
+                <span>{drawingsHidden ? 'Hidden' : 'Visible'}</span>
+              </button>
+              {displayedDrawings.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="mobile-object-tree-clear-all"
+                  onClick={() => {
+                    triggerMobileHaptic('medium', hapticsEnabled);
+                    if (objectTreeScope === 'all') handleClearAllDrawings();
+                    else handleClearSymbolDrawings();
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 3,
+                    padding: '2px 7px',
+                    borderRadius: 6,
+                    border: '1px solid rgba(239,68,68,0.45)',
+                    backgroundColor: 'rgba(239,68,68,0.12)',
+                    color: '#F87171',
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Trash2 size={11} />
+                  <span>Clear All</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {displayedDrawings.length === 0 ? (
+            <div
+              data-testid="mobile-object-tree-empty"
+              style={{
+                padding: '12px 10px',
+                borderRadius: 8,
+                backgroundColor: P.inputBg,
+                border: `1px dashed ${P.borderStrong}`,
+                fontSize: 11.5,
+                color: P.muted,
+                textAlign: 'center',
+              }}
+            >
+              <div>
+                {objectTreeScope === 'chart'
+                  ? `No drawings on ${activeSymbol.symbol}.`
+                  : 'No drawings saved yet.'}
+              </div>
+              {objectTreeScope === 'chart' && drawings.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setObjectTreeScope('all')}
+                  style={{
+                    marginTop: 6,
+                    border: 'none',
+                    background: 'transparent',
+                    color: P.accentText,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    textDecoration: 'underline',
+                  }}
+                >
+                  View all {drawings.length} drawing{drawings.length > 1 ? 's' : ''}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {displayedDrawings.map((d) => {
+                const isSelected = selectedDrawingId === d.id;
+                const isVisible = d.visible !== false;
+                const summary = getDrawingSummaryText(d);
+                const symBadge = formatDrawingInstrumentBadge(d.instrumentId);
+                return (
+                  <div
+                    key={d.id}
+                    data-testid={`object-tree-drawing-${d.id}`}
+                    onClick={() => handleSelectObjectTreeDrawing(d)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 6,
+                      padding: '7px 8px',
+                      borderRadius: 8,
+                      backgroundColor: isSelected ? P.accentSoft : P.inputBg,
+                      border: `1px solid ${isSelected ? P.accent : P.borderStrong}`,
+                      opacity: isVisible ? 1 : 0.55,
+                      fontSize: 11.5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flex: 1 }}>
+                      <span
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: 999,
+                          backgroundColor: d.color || '#38BDF8',
+                          flexShrink: 0,
+                        }}
+                      />
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            fontWeight: 700,
+                            color: P.textStrong,
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                        >
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {getDrawingToolLabel(d.tool)}
+                          </span>
+                          {objectTreeScope === 'all' && (
+                            <span
+                              style={{
+                                fontSize: 9.5,
+                                fontWeight: 700,
+                                padding: '1px 5px',
+                                borderRadius: 4,
+                                backgroundColor: P.surfaceAlt,
+                                color: P.muted,
+                                flexShrink: 0,
+                              }}
+                            >
+                              {symBadge}
+                            </span>
+                          )}
+                        </div>
+                        {summary && (
+                          <div
+                            style={{
+                              fontSize: 10,
+                              color: P.muted,
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            {summary}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        data-testid={`object-tree-visible-${d.id}`}
+                        aria-label={isVisible ? 'Hide Drawing' : 'Show Drawing'}
+                        title={isVisible ? 'Hide Drawing' : 'Show Drawing'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          triggerMobileHaptic('light', hapticsEnabled);
+                          handleUpdateDrawing({ ...d, visible: !isVisible });
+                        }}
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color: isVisible ? P.muted : '#FBBF24',
+                          cursor: 'pointer',
+                          padding: 4,
+                        }}
+                      >
+                        {isVisible ? <Eye size={13} /> : <EyeOff size={13} />}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`object-tree-lock-${d.id}`}
+                        aria-label={d.locked ? 'Unlock Drawing' : 'Lock Drawing'}
+                        title={d.locked ? 'Unlock Drawing' : 'Lock Drawing'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          triggerMobileHaptic('light', hapticsEnabled);
+                          handleUpdateDrawing({ ...d, locked: !d.locked });
+                        }}
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color: d.locked ? '#FBBF24' : P.muted,
+                          cursor: 'pointer',
+                          padding: 4,
+                        }}
+                      >
+                        {d.locked ? <Lock size={13} /> : <Unlock size={13} />}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`object-tree-settings-${d.id}`}
+                        aria-label="Drawing Settings"
+                        title="Drawing Settings"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSelectObjectTreeDrawing(d);
+                          setDrawingSettingsOpen(true);
+                        }}
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color: P.accentText,
+                          cursor: 'pointer',
+                          padding: 4,
+                        }}
+                      >
+                        <Settings size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`object-tree-delete-${d.id}`}
+                        aria-label="Delete Drawing"
+                        title="Delete Drawing"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          triggerMobileHaptic('light', hapticsEnabled);
+                          handleDeleteDrawing(d.id);
+                        }}
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color: '#F87171',
+                          cursor: 'pointer',
+                          padding: 4,
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Active Indicators Section */}
+        <div style={{ paddingTop: 10, borderTop: `1px solid ${P.border}` }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+            <span style={{ fontSize: 11, fontWeight: 700, color: P.muted }}>ACTIVE INDICATORS ({indicators.length})</span>
+            <button
+              type="button"
+              onClick={() => {
+                if (isDesktopWeb) {
+                  setIndicatorsModalOpen(true);
+                } else {
+                  setActiveSheet('none');
+                  setIndicatorsDropdownOpen(true);
+                }
+              }}
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: P.accentText,
+                fontSize: 11,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              + Add
+            </button>
+          </div>
+          {indicators.length === 0 ? (
+            <div style={{ fontSize: 11, color: P.muted }}>No active indicators on this chart.</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {indicators.map((ind) => (
+                <div
+                  key={ind.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    backgroundColor: P.inputBg,
+                    border: `1px solid ${P.borderStrong}`,
+                    fontSize: 11.5,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                    <span style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: ind.color || '#38BDF8', flexShrink: 0 }} />
+                    <span style={{ fontWeight: 600, color: ind.enabled ? P.textStrong : P.muted }}>{ind.name}</span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                    {isDesktopWeb && (
+                      <select
+                        aria-label={`MTF for ${ind.name}`}
+                        value={ind.mtfTimeframe || 'chart'}
+                        onChange={(e) => {
+                          const nextTf = e.target.value as IndicatorMtfTimeframe;
+                          const nowMs = Date.now();
+                          setIndicators((prev) =>
+                            prev.map((it) => (it.id === ind.id ? { ...it, mtfTimeframe: nextTf, updatedAtMs: nowMs } : it)),
+                          );
+                        }}
+                        style={{
+                          backgroundColor: P.surfaceAlt,
+                          border: `1px solid ${P.borderStrong}`,
+                          borderRadius: 4,
+                          color: P.text,
+                          fontSize: 10,
+                          padding: '2px 4px',
+                        }}
+                      >
+                        <option value="chart">Chart</option>
+                        <option value="15m">15m</option>
+                        <option value="1h">1h</option>
+                        <option value="4h">4h</option>
+                        <option value="1D">1D</option>
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleToggleIndicatorVisible(ind.id)}
+                      style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer', padding: 2 }}
+                    >
+                      {ind.enabled ? <Eye size={12} /> : <EyeOff size={12} />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteIndicator(ind.id)}
+                      style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 2 }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   // Reusable Alerts Panel (used inside Desktop Right Dock & Mobile Alerts Sheet)
   const renderAlertsBody = () => (
@@ -5119,68 +5889,73 @@ export const MobileApp: React.FC = () => {
         )}
 
         {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'options' && (
-          <Suspense
-            fallback={
-              <div
-                style={{
-                  flex: 1,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  backgroundColor: P.bg,
-                  color: P.muted,
-                  fontSize: 12.5,
-                }}
-              >
-                Loading Options…
-              </div>
-            }
-          >
-            <LazyMobileOptionChainScreen
-              palette={P}
-              workerBaseUrl={effectiveWorkerUrl}
-              activeSymbol={activeSymbol}
-              activeSpotPrice={displayPrice}
-              isOnline={isOnline}
-              hapticsEnabled={hapticsEnabled}
-              favorites={favorites}
-              onOpenUnderlyingChart={handleOpenOptionUnderlyingChart}
-              onOpenOptionStrikeChart={handleOpenOptionStrikeChart}
-              onPlaceOptionPaperOrder={handlePlaceOptionPaperOrder}
-              onToggleOptionFavorite={handleToggleFavorite}
-              onCreateStrikeAlert={handleCreateOptionStrikeAlert}
-            />
-          </Suspense>
+          <MobileErrorBoundary sectionName="Option Chain">
+            <Suspense
+              fallback={
+                <div
+                  style={{
+                    flex: 1,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: P.bg,
+                    color: P.muted,
+                    fontSize: 12.5,
+                  }}
+                >
+                  Loading Options…
+                </div>
+              }
+            >
+              <LazyMobileOptionChainScreen
+                palette={P}
+                workerBaseUrl={effectiveWorkerUrl}
+                activeSymbol={activeSymbol}
+                activeSpotPrice={displayPrice}
+                isOnline={isOnline}
+                hapticsEnabled={hapticsEnabled}
+                favorites={favorites}
+                onOpenUnderlyingChart={handleOpenOptionUnderlyingChart}
+                onOpenOptionStrikeChart={handleOpenOptionStrikeChart}
+                onPlaceOptionPaperOrder={handlePlaceOptionPaperOrder}
+                onToggleOptionFavorite={handleToggleFavorite}
+                onCreateStrikeAlert={handleCreateOptionStrikeAlert}
+              />
+            </Suspense>
+          </MobileErrorBoundary>
         )}
 
         {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'scanner' && (
-          <MobileScannerScreen
-            palette={P}
-            symbols={mobileCatalog}
-            quotes={watchlistQuotes}
-            favorites={favorites}
-            serverUrl={cloudState.serverUrl}
-            onToggleFavorite={handleToggleFavorite}
-            onRefreshQuotes={() => {
-              void loadFullMobileCatalog(true);
-            }}
-            onSelectSymbol={(id) => {
-              triggerMobileHaptic('light', hapticsEnabled);
-              const existing = mobileCatalog.find(
-                (s) => s.id === id || isSameInstrumentId(s.id, id),
-              );
-              if (existing) {
-                setSelectedInstrumentId(existing.id);
-              } else if (id.startsWith('FYERS:STOCK:') || id.startsWith('NSE:')) {
-                const sym = id.replace(/^(FYERS:STOCK:|NSE:)/, '').trim();
-                const resolved = resolveOptionUnderlyingInstrument('NSE', sym);
-                setSelectedInstrumentId(resolved?.id ?? id);
-              } else {
-                setSelectedInstrumentId(id);
-              }
-              setMobilePrimaryTab('chart');
-            }}
-          />
+          <MobileErrorBoundary sectionName="Market Scanner">
+            <MobileScannerScreen
+              palette={P}
+              symbols={mobileCatalog}
+              quotes={watchlistQuotes}
+              favorites={favorites}
+              serverUrl={cloudState.serverUrl}
+              onToggleFavorite={handleToggleFavorite}
+              onRefreshQuotes={() => {
+                void loadFullMobileCatalog(true);
+                void refreshWatchlistQuotesNow(true);
+              }}
+              onSelectSymbol={(id) => {
+                triggerMobileHaptic('light', hapticsEnabled);
+                const existing = mobileCatalog.find(
+                  (s) => s.id === id || isSameInstrumentId(s.id, id),
+                );
+                if (existing) {
+                  setSelectedInstrumentId(existing.id);
+                } else if (id.startsWith('FYERS:STOCK:') || id.startsWith('NSE:')) {
+                  const sym = id.replace(/^(FYERS:STOCK:|NSE:)/, '').trim();
+                  const resolved = resolveOptionUnderlyingInstrument('NSE', sym);
+                  setSelectedInstrumentId(resolved?.id ?? id);
+                } else {
+                  setSelectedInstrumentId(id);
+                }
+                setMobilePrimaryTab('chart');
+              }}
+            />
+          </MobileErrorBoundary>
         )}
 
         {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'trade' && (
@@ -5199,6 +5974,7 @@ export const MobileApp: React.FC = () => {
             positions={paperPositions}
             closedTrades={closedTrades}
             quotes={watchlistQuotes}
+            nowMs={paperEvalNowMs}
             onClosePosition={handleClosePaperPosition}
             onResetPaperAccount={handleResetPaperAccount}
             onSetPaperAccountBalance={handleSetPaperAccountBalance}
@@ -5225,6 +6001,11 @@ export const MobileApp: React.FC = () => {
             onToggleQuickTradeOverlay={() => {
               triggerMobileHaptic('light', hapticsEnabled);
               setShowMobileQuickTrade((v) => !v);
+            }}
+            showBottomTradeBar={showMobileBottomTradeBar}
+            onToggleBottomTradeBar={() => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setShowMobileBottomTradeBar((v) => !v);
             }}
             showVolumeProfile={showMobileVolumeProfile}
             onToggleVolumeProfile={() => {
@@ -5293,6 +6074,9 @@ export const MobileApp: React.FC = () => {
             alertsCount={alerts.length}
             favoritesCount={favorites.length}
             onSignOut={handleSignOut}
+            onManualRetrySync={() => {
+              void runCloudSync();
+            }}
           />
         )}
         {/* 1. LEFT VERTICAL DRAWING TOOLS RAIL (Desktop Web >= 960px) */}
@@ -5416,7 +6200,7 @@ export const MobileApp: React.FC = () => {
             overflow: 'hidden',
           }}
         >
-          <main style={{ flex: 1, position: 'relative', overflow: 'hidden', minHeight: 220 }}>
+          <main ref={chartMainRef} style={{ flex: 1, position: 'relative', overflow: 'hidden', minHeight: 220 }}>
             {/* Clean Chart Top-Left: Quick Buy / Sell Bar + Drawing Hint (when drawing) + Active Indicator Chips */}
             {((!isDesktopWeb && showMobileQuickTrade && !mobileFullscreen && displayPrice !== null) ||
               (activeTool !== 'cursor' && activeTool !== 'crosshair') ||
@@ -5519,6 +6303,30 @@ export const MobileApp: React.FC = () => {
                           : displayPrice
                         ).toFixed(activeSymbol.pricePrecision)}
                       </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="mobile-quick-trade-hide-btn"
+                      aria-label="Hide Quick Buy/Sell"
+                      title="Hide Quick Buy/Sell"
+                      onClick={() => {
+                        triggerMobileHaptic('light', hapticsEnabled);
+                        setShowMobileQuickTrade(false);
+                      }}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: 22,
+                        height: 28,
+                        borderRadius: 6,
+                        border: `1px solid ${P.borderStrong}`,
+                        backgroundColor: P.surfaceAlt,
+                        color: P.muted,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <EyeOff size={11} />
                     </button>
                   </div>
                 )}
@@ -5675,14 +6483,15 @@ export const MobileApp: React.FC = () => {
 
             {selectedDrawing && (
               <div
+                ref={drawingBarRef}
                 data-testid="mobile-selected-drawing-bar"
                 onPointerDown={(e) => e.stopPropagation()}
                 onTouchStart={(e) => e.stopPropagation()}
                 style={{
                   position: 'absolute',
-                  bottom: 84,
-                  left: '50%',
-                  transform: 'translateX(-50%)',
+                  ...(drawingBarPos
+                    ? { left: drawingBarPos.x, top: drawingBarPos.y, bottom: 'auto', transform: 'none' }
+                    : { bottom: 84, left: '50%', transform: 'translateX(-50%)' }),
                   zIndex: 25,
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -5694,6 +6503,74 @@ export const MobileApp: React.FC = () => {
                   boxShadow: '0 8px 24px rgba(0,0,0,0.48)',
                 }}
               >
+                {/* Touch Drag Handle — Movable anywhere across chart */}
+                <div
+                  data-testid="mobile-drawing-bar-drag-handle"
+                  role="slider"
+                  aria-label="Drag to move tool settings bar"
+                  aria-valuetext={drawingBarPos ? `${drawingBarPos.x}, ${drawingBarPos.y}` : 'default'}
+                  title="Drag to move toolbar"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    startDrawingBarDrag(e.clientX, e.clientY, e.pointerId);
+                    try {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    } catch {
+                      // Non-fatal in synthetic environments
+                    }
+                  }}
+                  onPointerMove={(e) => {
+                    if (!drawingBarDragRef.current.active) return;
+                    e.stopPropagation();
+                    applyDrawingBarDragMove(e.clientX, e.clientY);
+                  }}
+                  onPointerUp={(e) => {
+                    if (!drawingBarDragRef.current.active) return;
+                    e.stopPropagation();
+                    drawingBarDragRef.current.active = false;
+                    try {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    } catch {
+                      // Non-fatal
+                    }
+                  }}
+                  onPointerCancel={() => {
+                    drawingBarDragRef.current.active = false;
+                  }}
+                  onTouchStart={(e) => {
+                    const t = e.touches[0];
+                    if (!t) return;
+                    e.stopPropagation();
+                    startDrawingBarDrag(t.clientX, t.clientY, null);
+                  }}
+                  onTouchMove={(e) => {
+                    const t = e.touches[0];
+                    if (!t || !drawingBarDragRef.current.active) return;
+                    e.stopPropagation();
+                    applyDrawingBarDragMove(t.clientX, t.clientY);
+                  }}
+                  onTouchEnd={() => {
+                    drawingBarDragRef.current.active = false;
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: 22,
+                    height: 32,
+                    borderRadius: 7,
+                    backgroundColor: P.surfaceAlt,
+                    border: `1px solid ${P.border}`,
+                    color: P.muted,
+                    cursor: 'grab',
+                    touchAction: 'none',
+                    userSelect: 'none',
+                    flexShrink: 0,
+                  }}
+                >
+                  <GripVertical size={14} aria-hidden="true" />
+                </div>
+
                 {/* Color Swatch Icon */}
                 <button
                   type="button"
@@ -5918,6 +6795,41 @@ export const MobileApp: React.FC = () => {
               </div>
             )}
 
+            {/* Compact 1-tap restore chip when Mobile Bottom Buy/Sell Bar is hidden on an Option Strike Chart */}
+            {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'chart' && activeSymbol.optionMeta && !showMobileBottomTradeBar && (
+              <button
+                type="button"
+                data-testid="mobile-dhan-show-trade-bar-btn"
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                onClick={() => {
+                  triggerMobileHaptic('light', hapticsEnabled);
+                  setShowMobileBottomTradeBar(true);
+                }}
+                style={{
+                  position: 'absolute',
+                  bottom: 34,
+                  right: 10,
+                  zIndex: 22,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '5px 10px',
+                  borderRadius: 999,
+                  border: `1px solid ${P.accent}`,
+                  backgroundColor: P.surface,
+                  color: P.accentText,
+                  fontSize: 11,
+                  fontWeight: 800,
+                  boxShadow: '0 6px 18px rgba(0,0,0,0.42)',
+                  cursor: 'pointer',
+                }}
+              >
+                <Eye size={12} />
+                <span>Buy / Sell ▴</span>
+              </button>
+            )}
+
             <div
               ref={chartHostRef}
               data-testid="mobile-chart-host"
@@ -6069,15 +6981,17 @@ export const MobileApp: React.FC = () => {
 
             {/* Chart-Synchronized 60-FPS Volume Profile Suite (Lazy-mounted when any VP mode is enabled) */}
             {activeVpCount > 0 && (
-              <Suspense fallback={null}>
-                <LazyMobileVolumeProfileOverlay
-                  controller={chartController}
-                  candles={candles}
-                  config={vpConfig}
-                  pricePrecision={activeSymbol.pricePrecision}
-                  provider={activeSymbol.provider}
-                />
-              </Suspense>
+              <MobileErrorBoundary sectionName="Volume Profile">
+                <Suspense fallback={null}>
+                  <LazyMobileVolumeProfileOverlay
+                    controller={chartController}
+                    candles={candles}
+                    config={vpConfig}
+                    pricePrecision={activeSymbol.pricePrecision}
+                    provider={activeSymbol.provider}
+                  />
+                </Suspense>
+              </MobileErrorBoundary>
             )}
 
             {/* Quick Buy / Sell bar moved to chart top-left overlay stack */}
@@ -6309,36 +7223,21 @@ export const MobileApp: React.FC = () => {
                   return (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                       {activeDrawerPositions.map((pos) => {
-                        let markPx: number | undefined;
-                        if (isSameInstrumentId(pos.instrumentId, activeSymbol.id)) {
-                          markPx = liveQuotePrice ?? latestBar?.close;
-                        } else {
-                          markPx = watchlistQuotes[pos.instrumentId]?.price;
-                          if (markPx === undefined) {
-                            for (const [k, q] of Object.entries(watchlistQuotes)) {
-                              if (isSameInstrumentId(k, pos.instrumentId)) {
-                                markPx = q.price;
-                                break;
-                              }
-                            }
-                          }
-                        }
-                        const mark =
-                          markPx !== undefined && Number.isFinite(markPx) && markPx > 0
-                            ? markPx
-                            : pos.entryPrice;
+                        const evalRes = evaluateMobilePositionLive(pos, {
+                          activeSymbolId: activeSymbol.id,
+                          activeLivePrice: liveQuotePrice ?? latestBar?.close,
+                          quotes: watchlistQuotes,
+                          nowMs: paperEvalNowMs,
+                        });
                         const dec = pos.pricePrecision ?? 2;
-                        const posCurr = pos.currency === 'INR' || pos.accountId === 'nse_inr' ? 'INR' : 'USD';
-                        const pnl =
-                          pos.side === 'LONG'
-                            ? (mark - pos.entryPrice) * pos.qty
-                            : (pos.entryPrice - mark) * pos.qty;
+                        const posCurr = evalRes.accountCurrency;
+                        const opt = evalRes.optionAnalytics;
                         return (
                           <div
                             key={pos.id}
                             style={{
                               display: 'grid',
-                              gridTemplateColumns: '140px 64px 100px 100px 100px 1fr auto',
+                              gridTemplateColumns: '150px 58px 90px 92px 92px 1fr auto',
                               alignItems: 'center',
                               gap: 8,
                               padding: '5px 8px',
@@ -6348,16 +7247,34 @@ export const MobileApp: React.FC = () => {
                               fontSize: 11.5,
                             }}
                           >
-                            <strong style={{ color: P.textStrong }}>{pos.symbol}</strong>
+                            <strong style={{ color: P.textStrong, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {pos.symbol}
+                            </strong>
                             <span style={{ color: pos.side === 'LONG' ? P.green : P.red, fontWeight: 700 }}>
                               {pos.side}
                             </span>
                             <span>{pos.lots ? `${pos.lots}L (${pos.qty})` : `Qty ${pos.qty}`}</span>
                             <span>Entry {pos.entryPrice.toFixed(dec)}</span>
-                            <span>Mark {mark.toFixed(dec)}</span>
-                            <span style={{ color: pnl >= 0 ? P.green : P.red, fontWeight: 700 }}>
-                              {formatPaperCurrency(pnl, posCurr, true)}
-                            </span>
+                            <span>Mark {evalRes.markPrice.toFixed(dec)}</span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <span style={{ color: evalRes.netPnl >= 0 ? P.green : P.red, fontWeight: 700 }}>
+                                {formatPaperCurrency(evalRes.netPnl, posCurr, true)}
+                              </span>
+                              <span style={{ fontSize: 10, color: P.muted }}>
+                                Fees {formatPaperCurrency(evalRes.totalFees, posCurr)}
+                              </span>
+                              {opt && (
+                                <span
+                                  style={{
+                                    fontSize: 10,
+                                    color: opt.thetaDecayPnl >= 0 ? P.green : '#F59E0B',
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  Θ {formatPaperCurrency(opt.positionThetaPerDay, posCurr, true)}/d · Decay {formatPaperCurrency(opt.thetaDecayPnl, posCurr, true)}
+                                </span>
+                              )}
+                            </div>
                             <button
                               type="button"
                               onClick={() => handleClosePaperPosition(pos)}
@@ -6550,144 +7467,10 @@ export const MobileApp: React.FC = () => {
               </div>
             )}
 
-            {/* TAB 3: OBJECTS (Indicators + Drawings) */}
+            {/* TAB 3: OBJECTS (Drawings + Active Indicators Object Tree) */}
             {rightDockTab === 'objects' && (
-              <div style={{ flex: 1, overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                    <span style={{ fontSize: 11, fontWeight: 700, color: P.muted }}>ACTIVE INDICATORS ({indicators.length})</span>
-                    <button
-                      type="button"
-                      onClick={() => setIndicatorsModalOpen(true)}
-                      style={{
-                        border: 'none',
-                        background: 'transparent',
-                        color: P.accentText,
-                        fontSize: 11,
-                        fontWeight: 700,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      + Add
-                    </button>
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                    {indicators.map((ind) => (
-                      <div
-                        key={ind.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 6,
-                          padding: '6px 8px',
-                          borderRadius: 6,
-                          backgroundColor: P.inputBg,
-                          border: `1px solid ${P.borderStrong}`,
-                          fontSize: 11.5,
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                          <span style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: ind.color || '#38BDF8', flexShrink: 0 }} />
-                          <span style={{ fontWeight: 600, color: ind.enabled ? P.textStrong : P.muted }}>{ind.name}</span>
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                          <select
-                            aria-label={`MTF for ${ind.name}`}
-                            value={ind.mtfTimeframe || 'chart'}
-                            onChange={(e) => {
-                              const nextTf = e.target.value as IndicatorMtfTimeframe;
-                              const nowMs = Date.now();
-                              setIndicators((prev) =>
-                                prev.map((it) => (it.id === ind.id ? { ...it, mtfTimeframe: nextTf, updatedAtMs: nowMs } : it)),
-                              );
-                            }}
-                            style={{
-                              backgroundColor: P.surfaceAlt,
-                              border: `1px solid ${P.borderStrong}`,
-                              borderRadius: 4,
-                              color: P.text,
-                              fontSize: 10,
-                              padding: '2px 4px',
-                            }}
-                          >
-                            <option value="chart">Chart</option>
-                            <option value="15m">15m</option>
-                            <option value="1h">1h</option>
-                            <option value="4h">4h</option>
-                            <option value="1D">1D</option>
-                          </select>
-                          <button
-                            type="button"
-                            onClick={() => handleToggleIndicatorVisible(ind.id)}
-                            style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer', padding: 2 }}
-                          >
-                            {ind.enabled ? <Eye size={12} /> : <EyeOff size={12} />}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteIndicator(ind.id)}
-                            style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 2 }}
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                    <span style={{ fontSize: 11, fontWeight: 700, color: P.muted }}>DRAWINGS ({symbolDrawings.length})</span>
-                    {symbolDrawings.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleClearSymbolDrawings}
-                        style={{ border: 'none', background: 'transparent', color: '#F87171', fontSize: 11, cursor: 'pointer' }}
-                      >
-                        Clear All
-                      </button>
-                    )}
-                  </div>
-                  {symbolDrawings.length === 0 ? (
-                    <div style={{ fontSize: 11, color: P.muted }}>
-                      Pick any tool from the left rail to draw on {activeSymbol.symbol}.
-                    </div>
-                  ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                      {symbolDrawings.map((d) => (
-                        <div
-                          key={d.id}
-                          onClick={() => setSelectedDrawingId(d.id)}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            padding: '6px 8px',
-                            borderRadius: 6,
-                            backgroundColor: selectedDrawingId === d.id ? P.accentSoft : P.inputBg,
-                            border: `1px solid ${selectedDrawingId === d.id ? P.accent : P.borderStrong}`,
-                            fontSize: 11.5,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <span style={{ fontWeight: 600, textTransform: 'capitalize' }}>{d.tool}</span>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteDrawing(d.id);
-                            }}
-                            style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer' }}
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
+              <div style={{ flex: 1, overflowY: 'auto', padding: 10 }}>
+                {renderObjectTreeBody()}
               </div>
             )}
           </aside>
@@ -6738,7 +7521,7 @@ export const MobileApp: React.FC = () => {
               }}
             >
               <Briefcase size={11} />
-              <span>Paper ({activePaperAccountId === 'nse_inr' ? '₹' : '$'})</span>
+              <span>Paper ({getPaperAccountCurrency(activePaperAccountId) === 'INR' ? '₹' : '$'})</span>
               {paperPositions.length > 0 && (
                 <span style={{ color: openUnrealizedPnl >= 0 ? P.green : P.red }}>
                   ({formatPaperCurrency(openUnrealizedPnl, paperWallets[activePaperAccountId].currency, true)})
@@ -6800,7 +7583,9 @@ export const MobileApp: React.FC = () => {
                   <strong style={{ fontSize: 13, color: P.textStrong }}>
                     {activeSheet === 'draw'
                       ? 'Drawing Tools'
-                      : `Alerts (${activeAlertsForSymbol.length})`}
+                      : activeSheet === 'objects'
+                        ? `Object Tree (${drawings.length})`
+                        : `Alerts (${activeAlertsForSymbol.length})`}
                   </strong>
                   <button
                     type="button"
@@ -6851,8 +7636,35 @@ export const MobileApp: React.FC = () => {
                       })}
                     </div>
 
-                    {/* Icon-Only Drawing Utility Row: Hide/Show · Undo · Load History · Clear All */}
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 7 }}>
+                    {/* Icon-Only Drawing Utility Row: Object Tree · Hide/Show · Undo · Load History · Clear All */}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 7 }}>
+                      <button
+                        type="button"
+                        data-testid="mobile-draw-open-objects-btn"
+                        aria-label="Open Object Tree"
+                        title="Object Tree (All Drawings)"
+                        onClick={() => {
+                          triggerMobileHaptic('light', hapticsEnabled);
+                          setActiveSheet('objects');
+                        }}
+                        style={{
+                          height: 36,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 4,
+                          borderRadius: 8,
+                          border: `1px solid ${P.accent}`,
+                          backgroundColor: P.accentSoft,
+                          color: P.accentText,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <ListTree size={16} />
+                        {drawings.length > 0 && <span>{drawings.length}</span>}
+                      </button>
                       <button
                         type="button"
                         aria-label={drawingsHidden ? 'Show Drawings' : 'Hide Drawings'}
@@ -6937,6 +7749,7 @@ export const MobileApp: React.FC = () => {
                   </div>
                 )}
 
+                {activeSheet === 'objects' && renderObjectTreeBody()}
                 {activeSheet === 'alerts' && renderAlertsBody()}
               </section>
             </>
@@ -7237,12 +8050,12 @@ export const MobileApp: React.FC = () => {
             </>
           )}
 
-          {/* Dhan-Style Option Strike Bottom Bar: Position · Orders · Depth · Chain + Sell | - 1 + (qty) | Buy */}
-          {!mobileFullscreen && mobilePrimaryTab === 'chart' && activeSymbol.optionMeta && (() => {
+          {/* Dhan-Style Option Strike Bottom Bar: Position · Orders · Depth · Chain · Hide + Sell | - 1 + (qty) | Buy */}
+          {!mobileFullscreen && mobilePrimaryTab === 'chart' && activeSymbol.optionMeta && showMobileBottomTradeBar && (() => {
             const optMeta = activeSymbol.optionMeta;
             const isCoinDcxOpt = optMeta.provider === 'COINDCX' || activeSymbol.id.startsWith('COINDCX_OPT:');
-            const optCurrency: 'INR' | 'USD' = isCoinDcxOpt ? 'USD' : 'INR';
             const optAccountId: PaperAccountId = isCoinDcxOpt ? 'coindcx_usd' : 'nse_inr';
+            const optCurrency: 'INR' | 'USD' = getPaperAccountCurrency(optAccountId);
             const lotSz = isCoinDcxOpt ? Math.max(1, optMeta.lotSize || 1) : optMeta.lotSize || getIndianLotSize(optMeta.underlying, true);
             const totalQty = chartOptionLots * lotSz;
             const liveLtp = displayPrice ?? optMeta.ltp;
@@ -7275,11 +8088,11 @@ export const MobileApp: React.FC = () => {
                   flexShrink: 0,
                 }}
               >
-                {/* Top 4 Quick Actions: Position | Orders | Depth | Chain */}
+                {/* Top 5 Quick Actions: Position | Orders | Depth | Chain | Hide */}
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                    gridTemplateColumns: 'repeat(5, minmax(0, 1fr))',
                     borderBottom: `1px solid ${P.border}`,
                   }}
                 >
@@ -7373,6 +8186,7 @@ export const MobileApp: React.FC = () => {
                     style={{
                       padding: '6px 4px',
                       border: 'none',
+                      borderRight: `1px solid ${P.border}`,
                       backgroundColor: 'transparent',
                       color: P.accentText,
                       fontSize: 10.5,
@@ -7381,6 +8195,32 @@ export const MobileApp: React.FC = () => {
                     }}
                   >
                     Chain
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mobile-dhan-hide-trade-bar-btn"
+                    aria-label="Hide Bottom Buy/Sell Bar"
+                    title="Hide Buy/Sell Bar"
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setShowMobileBottomTradeBar(false);
+                    }}
+                    style={{
+                      padding: '6px 4px',
+                      border: 'none',
+                      backgroundColor: 'transparent',
+                      color: P.muted,
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 3,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <EyeOff size={11} />
+                    <span>Hide</span>
                   </button>
                 </div>
 
@@ -7517,14 +8357,14 @@ export const MobileApp: React.FC = () => {
             );
           })()}
 
-          {/* Mobile Chart Quick Action Strip: Timeframe · Indicators (Icon) · Draw · Alerts · VP (Zero manual Sync — Auto-Sync always ON!) */}
+          {/* Mobile Chart Quick Action Strip: Timeframe · Indicators · Draw · Objects · Alerts · VP */}
           {!mobileFullscreen && mobilePrimaryTab === 'chart' && (
             <div
               data-testid="mobile-chart-tools-strip"
               style={{
                 position: 'relative',
                 display: 'grid',
-                gridTemplateColumns: 'repeat(5, 1fr)',
+                gridTemplateColumns: 'repeat(6, 1fr)',
                 backgroundColor: P.surfaceAlt,
                 borderTop: `1px solid ${P.border}`,
                 zIndex: 39,
@@ -7668,11 +8508,12 @@ export const MobileApp: React.FC = () => {
                 )}
               </button>
 
-              {/* 3. Draw · 4. Alerts */}
+              {/* 3. Draw · 4. Objects · 5. Alerts */}
               {(
                 [
-                  { id: 'draw', label: 'Draw', icon: Pencil },
-                  { id: 'alerts', label: 'Alerts', icon: Bell },
+                  { id: 'draw', label: 'Draw', icon: Pencil, badge: 0 },
+                  { id: 'objects', label: 'Objects', icon: ListTree, badge: symbolDrawings.length },
+                  { id: 'alerts', label: 'Alerts', icon: Bell, badge: 0 },
                 ] as const
               ).map((tool) => {
                 const Icon = tool.icon;
@@ -7690,21 +8531,41 @@ export const MobileApp: React.FC = () => {
                       setActiveSheet((prev) => (prev === tool.id ? 'none' : tool.id));
                     }}
                     style={{
+                      position: 'relative',
                       display: 'inline-flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      gap: 4,
+                      gap: 3,
                       padding: '8px 2px',
                       border: 'none',
                       backgroundColor: active ? P.accentSoft : 'transparent',
                       color: active ? P.accentText : P.muted,
-                      fontSize: 10.5,
+                      fontSize: 10,
                       fontWeight: 700,
                       cursor: 'pointer',
                     }}
                   >
                     <Icon size={13} />
                     <span>{tool.label}</span>
+                    {tool.badge > 0 && (
+                      <span
+                        style={{
+                          minWidth: 14,
+                          height: 14,
+                          padding: '0 3px',
+                          borderRadius: 999,
+                          backgroundColor: P.accent,
+                          color: '#FFFFFF',
+                          fontSize: 8.5,
+                          fontWeight: 800,
+                          display: 'inline-grid',
+                          placeItems: 'center',
+                          lineHeight: 1,
+                        }}
+                      >
+                        {tool.badge}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -8618,6 +9479,12 @@ export const MobileApp: React.FC = () => {
           activeSymbol.optionMeta.provider === 'COINDCX' || activeSymbol.id.startsWith('COINDCX_OPT:')
             ? 'COINDCX'
             : 'NSE';
+        const resolvedSpot = resolveOptionUnderlyingSpot(
+          activeSymbol.optionMeta,
+          activeSymbol.id,
+          displayPrice ?? activeSymbol.optionMeta.ltp,
+          watchlistQuotes,
+        );
         return (
           <MobileOptionStrikeSheet
             palette={P}
@@ -8625,10 +9492,11 @@ export const MobileApp: React.FC = () => {
             underlying={activeSymbol.optionMeta.underlying}
             row={activeOptionChartRow}
             initialSide={activeSymbol.optionMeta.side}
-            spotPrice={activeSymbol.optionMeta.strike}
+            spotPrice={resolvedSpot > 0 ? resolvedSpot : activeSymbol.optionMeta.strike}
             lotSize={activeSymbol.optionMeta.lotSize}
             workerBaseUrl={cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL}
             isLiveMarket={isMarketOpen}
+            isOnline={isOnline}
             hapticsEnabled={hapticsEnabled}
             isFavorite={favorites.includes(
               buildMobileOptionInstrumentId({
@@ -8639,6 +9507,7 @@ export const MobileApp: React.FC = () => {
                 side: activeSymbol.optionMeta.side,
               }),
             )}
+            isFavoriteForId={(id) => favorites.includes(id)}
             onClose={() => setChartDepthSheetOpen(false)}
             onOpenStrikeChart={(leg, lotSize) => {
               setChartDepthSheetOpen(false);
@@ -8647,14 +9516,14 @@ export const MobileApp: React.FC = () => {
                 underlying: activeSymbol.optionMeta!.underlying,
                 leg,
                 lotSize,
-                spotPrice: activeSymbol.optionMeta!.strike,
+                spotPrice: resolvedSpot > 0 ? resolvedSpot : activeSymbol.optionMeta!.strike,
               });
             }}
             onOpenUnderlyingChart={() => {
               setChartDepthSheetOpen(false);
               handleOpenOptionUnderlyingChart(sheetProvider, activeSymbol.optionMeta!.underlying);
             }}
-            onPlacePaperOrder={({ leg, side, lots, lotSize }) => {
+            onPlacePaperOrder={({ leg, side, lots, lotSize }) =>
               handlePlaceOptionPaperOrder({
                 provider: sheetProvider,
                 underlying: activeSymbol.optionMeta!.underlying,
@@ -8662,14 +9531,15 @@ export const MobileApp: React.FC = () => {
                 side,
                 lots,
                 lotSize,
-              });
-            }}
+                spotPrice: resolvedSpot > 0 ? resolvedSpot : activeSymbol.optionMeta!.strike,
+              })
+            }
             onCreateStrikeAlert={(strike) => {
               handleCreateOptionStrikeAlert({
                 provider: sheetProvider,
                 underlying: activeSymbol.optionMeta!.underlying,
                 strike,
-                spotPrice: activeSymbol.optionMeta!.strike,
+                spotPrice: resolvedSpot > 0 ? resolvedSpot : activeSymbol.optionMeta!.strike,
               });
             }}
             onToggleFavorite={handleToggleFavorite}

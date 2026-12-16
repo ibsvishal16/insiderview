@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowDownToLine,
@@ -46,6 +46,10 @@ import {
   type PaperAccountWallet,
   type SyncedOptionContractMeta,
 } from '../services/trading/DualPaperAccounts';
+import {
+  evaluateMobilePositionLive,
+  type MobilePositionLiveValuation,
+} from '../services/trading/MobilePaperBrokerEngine';
 import { APP_VERSION } from '../utils/appVersion';
 import type { MobileUpdateCheckResult } from './mobileAppUpdater';
 import type { MobileSymbolEntry, WatchlistQuoteItem } from './mobileMarketFeed';
@@ -88,6 +92,8 @@ export interface MobilePaperPosition {
   lots?: number;
   lotSize?: number;
   marginUsed?: number;
+  entryFee?: number;
+  multiplier?: number;
   entryPrice: number;
   openedAtMs: number;
   pricePrecision?: number;
@@ -107,6 +113,9 @@ export interface MobileClosedTrade {
   entryPrice: number;
   exitPrice: number;
   pnl: number;
+  grossPnl?: number;
+  feesPaid?: number;
+  reason?: 'CLOSE_MARKET' | 'EXPIRY';
   closedAtMs: number;
 }
 
@@ -201,6 +210,7 @@ export const MobileWatchlistScreen: React.FC<{
   isRefreshing = false,
 }) => {
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [category, setCategory] = useState<MobileWatchlistCategory>('ALL');
   const [sortBy, setSortBy] = useState<MobileWatchlistSort>('default');
   const [visibleLimit, setVisibleLimit] = useState(120);
@@ -209,8 +219,8 @@ export const MobileWatchlistScreen: React.FC<{
   const favSet = useMemo(() => new Set(favorites), [favorites]);
 
   const filteredRows = useMemo(
-    () => filterAndSortWatchlistSymbols(symbols, quotes, favSet, category, query, 'default'),
-    [symbols, favSet, category, query, quotes],
+    () => filterAndSortWatchlistSymbols(symbols, {}, favSet, category, deferredQuery, 'default'),
+    [symbols, favSet, category, deferredQuery],
   );
 
   const rows = useMemo(() => {
@@ -612,6 +622,9 @@ export const MobileScannerScreen: React.FC<{
   const favSet = useMemo(() => new Set(favorites), [favorites]);
 
   const breadth = useMemo(() => {
+    if (scannerTab !== 'movers') {
+      return { adv: 0, dec: 0, hasData: false, advPct: 50 };
+    }
     let adv = 0;
     let dec = 0;
     for (const s of symbols) {
@@ -628,9 +641,10 @@ export const MobileScannerScreen: React.FC<{
       hasData: count > 0,
       advPct: count > 0 ? Math.round((adv / count) * 100) : 50,
     };
-  }, [symbols, quotes]);
+  }, [scannerTab, symbols, quotes]);
 
   const ranked = useMemo(() => {
+    if (scannerTab !== 'movers') return [];
     const pool =
       filter === 'forex'
         ? symbols.filter((s) => s.category === 'FOREX' || s.category === 'METALS')
@@ -653,7 +667,7 @@ export const MobileScannerScreen: React.FC<{
       if (filter === 'losers') return pa - pb;
       return Math.abs(pb) - Math.abs(pa);
     });
-  }, [symbols, quotes, filter]);
+  }, [scannerTab, symbols, quotes, filter]);
 
   const visibleRanked = useMemo(() => ranked.slice(0, visibleLimit), [ranked, visibleLimit]);
   const hasLiveQuotes = breadth.hasData || Object.keys(quotes).length > 0;
@@ -1075,6 +1089,7 @@ export const MobileTradeAlertsScreen: React.FC<{
   positions: MobilePaperPosition[];
   closedTrades: MobileClosedTrade[];
   quotes: Record<string, WatchlistQuoteItem>;
+  nowMs?: number;
   onClosePosition: (pos: MobilePaperPosition) => void;
   onResetPaperAccount: (accountId: PaperAccountId) => void;
   onSetPaperAccountBalance?: (accountId: PaperAccountId, newBalance: number) => void;
@@ -1091,6 +1106,7 @@ export const MobileTradeAlertsScreen: React.FC<{
   positions,
   closedTrades,
   quotes,
+  nowMs,
   onClosePosition,
   onResetPaperAccount,
   onSetPaperAccountBalance,
@@ -1100,8 +1116,36 @@ export const MobileTradeAlertsScreen: React.FC<{
 }) => {
   const [subTab, setSubTab] = useState<'trade' | 'alerts'>('trade');
   const [confirmReset, setConfirmReset] = useState(false);
+  const confirmResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [editingBalance, setEditingBalance] = useState(false);
   const [balanceDraft, setBalanceDraft] = useState('');
+  const [localNowMs, setLocalNowMs] = useState<number>(() => Date.now());
+  const effectiveNowMs = nowMs ?? localNowMs;
+
+  useEffect(() => {
+    setConfirmReset(false);
+    if (confirmResetTimerRef.current !== null) {
+      clearTimeout(confirmResetTimerRef.current);
+      confirmResetTimerRef.current = null;
+    }
+  }, [activePaperAccountId]);
+
+  useEffect(() => {
+    return () => {
+      if (confirmResetTimerRef.current !== null) {
+        clearTimeout(confirmResetTimerRef.current);
+        confirmResetTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (nowMs !== undefined || subTab !== 'trade') return;
+    const hasOpt = positions.some((p) => Boolean(p.optionMeta));
+    if (!hasOpt) return;
+    const timer = window.setInterval(() => setLocalNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [nowMs, subTab, positions]);
 
   const sem = resolveSemanticColors(P);
   const activeMeta = PAPER_ACCOUNT_META[activePaperAccountId];
@@ -1152,16 +1196,35 @@ export const MobileTradeAlertsScreen: React.FC<{
     return counts;
   }, [positions]);
 
-  const accountUnrealizedPnl = useMemo(() => {
-    let sum = 0;
+  const evaluatedPositions = useMemo(() => {
+    const map = new Map<string, MobilePositionLiveValuation>();
+    if (subTab !== 'trade') return map;
     for (const pos of accountPositions) {
-      const isCur = isSameInstrumentId(pos.instrumentId, activeSymbol.id);
-      const mark = isCur ? livePrice ?? pos.entryPrice : quotes[pos.instrumentId]?.price ?? pos.entryPrice;
-      const pnl = pos.side === 'LONG' ? (mark - pos.entryPrice) * pos.qty : (pos.entryPrice - mark) * pos.qty;
-      if (Number.isFinite(pnl)) sum += pnl;
+      map.set(
+        pos.id,
+        evaluateMobilePositionLive(pos, {
+          activeSymbolId: activeSymbol.id,
+          activeLivePrice: livePrice,
+          quotes,
+          nowMs: effectiveNowMs,
+        }),
+      );
     }
-    return Math.round(sum * 100) / 100;
-  }, [accountPositions, activeSymbol.id, livePrice, quotes]);
+    return map;
+  }, [subTab, accountPositions, activeSymbol.id, livePrice, quotes, effectiveNowMs]);
+
+  const { accountUnrealizedPnl, accountEstFees } = useMemo(() => {
+    let netSum = 0;
+    let feesSum = 0;
+    for (const val of evaluatedPositions.values()) {
+      if (Number.isFinite(val.netPnl)) netSum += val.netPnl;
+      if (Number.isFinite(val.totalFees)) feesSum += val.totalFees;
+    }
+    return {
+      accountUnrealizedPnl: Math.round(netSum * 100) / 100,
+      accountEstFees: Math.round(feesSum * 100) / 100,
+    };
+  }, [evaluatedPositions]);
 
   const usedMargin = useMemo(
     () =>
@@ -1218,8 +1281,18 @@ export const MobileTradeAlertsScreen: React.FC<{
               onClick={() => {
                 if (!confirmReset) {
                   setConfirmReset(true);
-                  setTimeout(() => setConfirmReset(false), 3000);
+                  if (confirmResetTimerRef.current !== null) {
+                    clearTimeout(confirmResetTimerRef.current);
+                  }
+                  confirmResetTimerRef.current = setTimeout(() => {
+                    confirmResetTimerRef.current = null;
+                    setConfirmReset(false);
+                  }, 3000);
                   return;
+                }
+                if (confirmResetTimerRef.current !== null) {
+                  clearTimeout(confirmResetTimerRef.current);
+                  confirmResetTimerRef.current = null;
                 }
                 setConfirmReset(false);
                 onResetPaperAccount(activePaperAccountId);
@@ -1484,6 +1557,14 @@ export const MobileTradeAlertsScreen: React.FC<{
                   <span style={{ color: P.muted }}>Used Margin: </span>
                   <strong style={{ color: P.textStrong }}>{formatPaperCurrency(usedMargin, currency)}</strong>
                 </div>
+                {accountEstFees > 0 && (
+                  <div style={{ gridColumn: '1 / -1', display: 'flex', justifyContent: 'space-between', color: P.muted, fontSize: 10.5 }}>
+                    <span>Real Broker Charges &amp; Taxes (Est. RT)</span>
+                    <strong data-testid="mobile-account-est-fees" style={{ color: sem.warningText }}>
+                      -{formatPaperCurrency(accountEstFees, currency)}
+                    </strong>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1509,24 +1590,29 @@ export const MobileTradeAlertsScreen: React.FC<{
               ) : (
                 accountPositions.map((pos) => {
                   const isCurrent = isSameInstrumentId(pos.instrumentId, activeSymbol.id);
-                  const mark = isCurrent
-                    ? livePrice ?? pos.entryPrice
-                    : quotes[pos.instrumentId]?.price ?? pos.entryPrice;
-                  const pnl =
-                    pos.side === 'LONG'
-                      ? (mark - pos.entryPrice) * pos.qty
-                      : (pos.entryPrice - mark) * pos.qty;
-                  const posCcy: 'INR' | 'USD' = pos.currency ?? currency;
+                  const evalRes =
+                    evaluatedPositions.get(pos.id) ??
+                    evaluateMobilePositionLive(pos, {
+                      activeSymbolId: activeSymbol.id,
+                      activeLivePrice: livePrice,
+                      quotes,
+                      nowMs: effectiveNowMs,
+                    });
+                  const mark = evalRes.markPrice;
+                  const pnl = evalRes.netPnl;
+                  const posCcy: 'INR' | 'USD' = evalRes.accountCurrency;
+                  const opt = evalRes.optionAnalytics;
                   const prec =
                     pos.pricePrecision ??
                     (isCurrent
                       ? activeSymbol.pricePrecision
-                      : pos.instrumentId.startsWith('EXNESS_API')
+                      : pos.instrumentId.startsWith('EXNESS')
                         ? 5
                         : 2);
                   return (
                     <div
                       key={pos.id}
+                      data-testid={`mobile-paper-pos-${pos.id}`}
                       style={{
                         padding: 11,
                         borderRadius: 10,
@@ -1534,7 +1620,7 @@ export const MobileTradeAlertsScreen: React.FC<{
                         border: `1px solid ${P.border}`,
                         display: 'flex',
                         flexDirection: 'column',
-                        gap: 8,
+                        gap: 7,
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -1568,25 +1654,49 @@ export const MobileTradeAlertsScreen: React.FC<{
                             {pos.side === 'LONG' ? 'BUY' : 'SELL'} ·{' '}
                             {pos.lots && pos.lotSize && pos.lotSize > 1
                               ? `${pos.lots}L (${pos.qty})`
-                              : pos.qty}
+                              : evalRes.accountId === 'exness_usd'
+                                ? `${pos.qty}L`
+                                : pos.qty}
                           </span>
                         </button>
-                        <strong
-                          style={{
-                            fontSize: 14,
-                            color: pnl >= 0 ? P.green : P.red,
-                            fontVariantNumeric: 'tabular-nums',
-                            flexShrink: 0,
-                          }}
-                        >
-                          {formatPaperCurrency(pnl, posCcy, true)}
-                        </strong>
+                        <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                          <strong
+                            data-testid={`mobile-pos-net-pnl-${pos.id}`}
+                            style={{
+                              fontSize: 14,
+                              color: pnl >= 0 ? P.green : P.red,
+                              fontVariantNumeric: 'tabular-nums',
+                              display: 'block',
+                            }}
+                          >
+                            {formatPaperCurrency(pnl, posCcy, true)}
+                          </strong>
+                          <span
+                            style={{
+                              fontSize: 9.5,
+                              color: P.muted,
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            Net ({evalRes.pnlPercent >= 0 ? '+' : ''}{evalRes.pnlPercent.toFixed(1)}%)
+                          </span>
+                        </div>
                       </div>
+
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: P.muted }}>
-                        <span style={{ fontVariantNumeric: 'tabular-nums' }}>
-                          Avg <b style={{ color: P.text }}>{formatCompactPrice(pos.entryPrice, prec)}</b> → LTP{' '}
-                          <b style={{ color: P.text }}>{formatCompactPrice(mark, prec)}</b>
-                        </span>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                          <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                            Avg <b style={{ color: P.text }}>{formatCompactPrice(pos.entryPrice, prec)}</b> → Mark{' '}
+                            <b style={{ color: P.text }}>{formatCompactPrice(mark, prec)}</b>
+                          </span>
+                          <span
+                            data-testid={`mobile-pos-fees-${pos.id}`}
+                            style={{ fontSize: 10, color: P.muted, fontVariantNumeric: 'tabular-nums' }}
+                          >
+                            Gross {formatPaperCurrency(evalRes.grossPnl, posCcy, true)} · {evalRes.brokerLabel} Fees{' '}
+                            <b style={{ color: sem.warningText }}>-{formatPaperCurrency(evalRes.totalFees, posCcy)}</b>
+                          </span>
+                        </div>
                         <button
                           type="button"
                           onClick={() => onClosePosition(pos)}
@@ -1605,6 +1715,35 @@ export const MobileTradeAlertsScreen: React.FC<{
                           Exit
                         </button>
                       </div>
+
+                      {opt && (
+                        <div
+                          data-testid={`mobile-pos-theta-${pos.id}`}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                            padding: '5px 8px',
+                            borderRadius: 7,
+                            backgroundColor: P.inputBg,
+                            border: `1px solid ${P.border}`,
+                            fontSize: 10,
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
+                          <span style={{ color: opt.positionThetaPerDay >= 0 ? P.green : sem.warningText, fontWeight: 700 }}>
+                            Θ {formatPaperCurrency(opt.positionThetaPerDay, posCcy, true)}/d
+                          </span>
+                          <span style={{ color: opt.thetaDecayPnl >= 0 ? P.green : P.red, fontWeight: 700 }}>
+                            Time Decay: {formatPaperCurrency(opt.thetaDecayPnl, posCcy, true)}
+                          </span>
+                          <span style={{ color: P.muted }}>
+                            Δ {opt.delta.toFixed(2)} · {opt.dteLabel}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   );
                 })
@@ -1633,10 +1772,32 @@ export const MobileTradeAlertsScreen: React.FC<{
                         fontSize: 11.5,
                       }}
                     >
-                      <span>
-                        <b style={{ color: P.textStrong }}>{t.symbol}</b> · {t.side === 'LONG' ? 'BUY' : 'SELL'}{' '}
-                        {t.lots && t.lotSize && t.lotSize > 1 ? `${t.lots}L (${t.qty})` : t.qty}
-                      </span>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                        <span>
+                          <b style={{ color: P.textStrong }}>{t.symbol}</b> · {t.side === 'LONG' ? 'BUY' : 'SELL'}{' '}
+                          {t.lots && t.lotSize && t.lotSize > 1 ? `${t.lots}L (${t.qty})` : t.qty}
+                          {t.reason === 'EXPIRY' && (
+                            <span
+                              style={{
+                                marginLeft: 5,
+                                fontSize: 9,
+                                fontWeight: 800,
+                                padding: '1px 5px',
+                                borderRadius: 4,
+                                backgroundColor: 'rgba(245,158,11,0.18)',
+                                color: sem.warningText,
+                              }}
+                            >
+                              EXPIRY
+                            </span>
+                          )}
+                        </span>
+                        {typeof t.feesPaid === 'number' && t.feesPaid > 0 && (
+                          <span style={{ fontSize: 10, color: P.muted, fontVariantNumeric: 'tabular-nums' }}>
+                            Fees {formatPaperCurrency(t.feesPaid, tradeCcy)}
+                          </span>
+                        )}
+                      </div>
                       <span style={{ fontWeight: 700, color: t.pnl >= 0 ? P.green : P.red, fontVariantNumeric: 'tabular-nums' }}>
                         {formatPaperCurrency(t.pnl, tradeCcy, true)}
                       </span>
@@ -1662,6 +1823,8 @@ export const MobileMenuScreen: React.FC<{
   onChangeTheme: (t: MobileThemeMode) => void;
   showQuickTradeOverlay: boolean;
   onToggleQuickTradeOverlay: () => void;
+  showBottomTradeBar?: boolean;
+  onToggleBottomTradeBar?: () => void;
   showVolumeProfile: boolean;
   onToggleVolumeProfile: () => void;
   hapticsEnabled: boolean;
@@ -1687,6 +1850,8 @@ export const MobileMenuScreen: React.FC<{
   onChangeTheme,
   showQuickTradeOverlay,
   onToggleQuickTradeOverlay,
+  showBottomTradeBar = true,
+  onToggleBottomTradeBar,
   showVolumeProfile,
   onToggleVolumeProfile,
   hapticsEnabled,
@@ -1725,6 +1890,7 @@ export const MobileMenuScreen: React.FC<{
   const [fyersTotpKey, setFyersTotpKey] = useState('');
   const [fyersAuthPasteOpen, setFyersAuthPasteOpen] = useState(false);
   const [fyersAuthCodeInput, setFyersAuthCodeInput] = useState('');
+  const fyersPollAbortRef = useRef<AbortController | null>(null);
 
   const loadFyersStatus = useCallback(async (signal?: AbortSignal) => {
     const res = await fetchFyersCentralStatus(workerUrl, signal);
@@ -1736,7 +1902,11 @@ export const MobileMenuScreen: React.FC<{
   useEffect(() => {
     const controller = new AbortController();
     void loadFyersStatus(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      fyersPollAbortRef.current?.abort();
+      fyersPollAbortRef.current = null;
+    };
   }, [loadFyersStatus]);
 
   const handleSaveCentralFyers = async () => {
@@ -1782,24 +1952,44 @@ export const MobileMenuScreen: React.FC<{
       setFyersFeedback({ ok: false, text: 'Sign in to Cloud Sync first.' });
       return;
     }
+    fyersPollAbortRef.current?.abort();
+    const pollController = new AbortController();
+    fyersPollAbortRef.current = pollController;
+    const prevGeneratedAtMs = fyersStatus?.generatedAtMs ?? 0;
+    const wasAlreadyConnected = Boolean(fyersStatus?.connected);
+
     setFyersBusy(true);
     setFyersFeedback(null);
     const start = await startFyersCentralOAuth(workerUrl, cloudState.token);
+    if (pollController.signal.aborted) return;
     if (!start.ok || !start.authUrl) {
       setFyersBusy(false);
       setFyersFeedback({ ok: false, text: start.error || 'Could not start FYERS OAuth.' });
       return;
     }
     await openNativeExternalBrowser(start.authUrl);
+    if (pollController.signal.aborted) return;
     if (start.isWorkerCallback) {
       setFyersAuthPasteOpen(false);
       setFyersFeedback({ ok: true, text: 'Approve FYERS login in browser — auto-connecting...' });
       for (let i = 0; i < 45; i += 1) {
-        await new Promise((r) => setTimeout(r, 2_000));
-        const latest = await fetchFyersCentralStatus(workerUrl);
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 2_000);
+          const onAbort = () => {
+            clearTimeout(t);
+            resolve();
+          };
+          pollController.signal.addEventListener('abort', onAbort, { once: true });
+        });
+        if (pollController.signal.aborted) return;
+        const latest = await fetchFyersCentralStatus(workerUrl, pollController.signal);
+        if (pollController.signal.aborted) return;
         if (latest) {
           setFyersStatus(latest);
-          if (latest.connected) {
+          const isFreshToken =
+            !wasAlreadyConnected ||
+            (typeof latest.generatedAtMs === 'number' && latest.generatedAtMs > prevGeneratedAtMs);
+          if (latest.connected && isFreshToken) {
             setFyersBusy(false);
             setFyersFeedback({
               ok: true,
@@ -1809,7 +1999,13 @@ export const MobileMenuScreen: React.FC<{
           }
         }
       }
-      setFyersBusy(false);
+      if (!pollController.signal.aborted) {
+        setFyersBusy(false);
+        setFyersFeedback({
+          ok: false,
+          text: 'FYERS login approval timed out. If you approved in browser, tap Refresh Status.',
+        });
+      }
     } else {
       setFyersBusy(false);
       setFyersAuthPasteOpen(true);
@@ -2449,6 +2645,18 @@ export const MobileMenuScreen: React.FC<{
             active: showQuickTradeOverlay,
             onToggle: onToggleQuickTradeOverlay,
           },
+          ...(onToggleBottomTradeBar
+            ? [
+                {
+                  id: 'bottomtradebar',
+                  label: 'Bottom Option Buy / Sell Bar',
+                  desc: 'Show Sell / Lot / Buy order strip below option charts',
+                  icon: Briefcase,
+                  active: showBottomTradeBar,
+                  onToggle: onToggleBottomTradeBar,
+                },
+              ]
+            : []),
           {
             id: 'haptics',
             label: 'Haptic Tactile Feedback',

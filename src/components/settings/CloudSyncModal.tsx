@@ -20,6 +20,7 @@ import {
 import {
   PAPER_ACCOUNT_IDS,
   PAPER_ACCOUNT_META,
+  getPaperAccountCurrency,
   normalizePaperAccountId,
   normalizePaperWalletsRecord,
   type CloudSyncedPaperAccountsSnapshot,
@@ -79,7 +80,7 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
             return {
               id: p.id,
               accountId: accId,
-              currency: accId === 'nse_inr' || p.currency === 'INR' ? 'INR' : 'USD',
+              currency: getPaperAccountCurrency(accId) === 'INR' || p.currency === 'INR' ? 'INR' : 'USD',
               instrumentId: p.instrumentId,
               symbol: p.symbol,
               side: p.side === 'SELL' ? 'SHORT' : 'LONG',
@@ -118,7 +119,7 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
             return {
               id: t.id,
               accountId: accId,
-              currency: accId === 'nse_inr' || t.currency === 'INR' ? 'INR' : 'USD',
+              currency: getPaperAccountCurrency(accId) === 'INR' || t.currency === 'INR' ? 'INR' : 'USD',
               instrumentId: t.instrumentId,
               symbol: t.symbol,
               side: t.side === 'SELL' ? 'SHORT' : 'LONG',
@@ -209,7 +210,7 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
           unrealizedPnl: Math.round(rawPnl * 100) / 100,
           unrealizedPnlPercent: Math.round(pct * 100) / 100,
           multiplier: mult,
-          currency: acctId === 'nse_inr' ? 'INR' : 'USD',
+          currency: getPaperAccountCurrency(acctId),
           exchange: exchangeForAccount(acctId),
           optionDetails: p.optionMeta
             ? {
@@ -254,7 +255,7 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
           realizedPnlPercent: Math.round(pct * 100) / 100,
           reason: 'CLOSE_MARKET',
           multiplier: mult,
-          currency: acctId === 'nse_inr' ? 'INR' : 'USD',
+          currency: getPaperAccountCurrency(acctId),
           exchange: exchangeForAccount(acctId),
         };
       });

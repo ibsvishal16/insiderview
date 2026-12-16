@@ -425,13 +425,13 @@ describe('MobileTradeAlertsScreen 4-Broker Tabs & Quick Order Panel Removal', ()
         activePaperAccountId="coindcx_usd"
         onSelectPaperAccount={onSelectPaperAccount}
         paperWallets={createDefaultPaperWallets(100_000, 500_000, 1)}
-        paperEquity={100_000}
+        paperEquity={500_000}
         openUnrealizedPnl={0}
         positions={[
           {
             id: 'p_cdx',
             accountId: 'coindcx_usd',
-            currency: 'USD',
+            currency: 'INR',
             instrumentId: 'COINDCX_OPT:BTC:18DEC2026:95000:CE',
             symbol: 'BTC 18 DEC 95000 C',
             side: 'LONG',
@@ -464,6 +464,7 @@ describe('MobileTradeAlertsScreen 4-Broker Tabs & Quick Order Panel Removal', ()
     expect(screen.getByTestId('mobile-paper-acct-nse_inr')).toBeTruthy();
     expect(screen.getByTestId('mobile-paper-acct-exness_usd')).toBeTruthy();
     expect(screen.getByTestId('mobile-paper-acct-coindcx_usd')).toBeTruthy();
+    expect(screen.getByTestId('mobile-paper-acct-coindcx_usd').textContent).toContain('CoinDCX (₹)');
     expect(screen.getByTestId('mobile-paper-acct-binance_usd')).toBeTruthy();
 
     // Quick Order BTCUSDT panel must be removed
@@ -482,7 +483,7 @@ describe('MobileTradeAlertsScreen 4-Broker Tabs & Quick Order Panel Removal', ()
 describe('Desktop 4-Broker Paper Accounts Isolation & Cloud Sync Round-Trip', () => {
   beforeEach(() => {
     useAppStore.getState().resetPaperAccount(DEFAULT_GLOBAL_USD_BALANCE, 'exness_usd');
-    useAppStore.getState().resetPaperAccount(DEFAULT_GLOBAL_USD_BALANCE, 'coindcx_usd');
+    useAppStore.getState().resetPaperAccount(DEFAULT_NSE_INR_BALANCE, 'coindcx_usd');
     useAppStore.getState().resetPaperAccount(DEFAULT_GLOBAL_USD_BALANCE, 'binance_usd');
     useAppStore.getState().resetPaperAccount(DEFAULT_NSE_INR_BALANCE, 'nse_inr');
     useAppStore.getState().switchPaperAccount('exness_usd');
@@ -492,7 +493,7 @@ describe('Desktop 4-Broker Paper Accounts Isolation & Cloud Sync Round-Trip', ()
     const store = useAppStore.getState();
     store.setPaperAccountBalance(750_000, 'nse_inr');
     store.setPaperAccountBalance(125_000, 'exness_usd');
-    store.setPaperAccountBalance(85_000, 'coindcx_usd');
+    store.setPaperAccountBalance(385_000, 'coindcx_usd');
     store.setPaperAccountBalance(150_000, 'binance_usd');
 
     store.switchPaperAccount('nse_inr');
@@ -500,8 +501,8 @@ describe('Desktop 4-Broker Paper Accounts Isolation & Cloud Sync Round-Trip', ()
     expect(useAppStore.getState().paperAccount.balance).toBe(750_000);
 
     store.switchPaperAccount('coindcx_usd');
-    expect(useAppStore.getState().paperAccount.currency).toBe('USD');
-    expect(useAppStore.getState().paperAccount.balance).toBe(85_000);
+    expect(useAppStore.getState().paperAccount.currency).toBe('INR');
+    expect(useAppStore.getState().paperAccount.balance).toBe(385_000);
 
     store.switchPaperAccount('binance_usd');
     expect(useAppStore.getState().paperAccount.balance).toBe(150_000);
@@ -513,19 +514,20 @@ describe('Desktop 4-Broker Paper Accounts Isolation & Cloud Sync Round-Trip', ()
     store.resetPaperAccount(DEFAULT_NSE_INR_BALANCE, 'nse_inr');
     expect(useAppStore.getState().paperAccountsById.nse_inr.balance).toBe(DEFAULT_NSE_INR_BALANCE);
     expect(useAppStore.getState().paperAccountsById.exness_usd.balance).toBe(125_000);
-    expect(useAppStore.getState().paperAccountsById.coindcx_usd.balance).toBe(85_000);
+    expect(useAppStore.getState().paperAccountsById.coindcx_usd.balance).toBe(385_000);
     expect(useAppStore.getState().paperAccountsById.binance_usd.balance).toBe(150_000);
 
     // Verify Cloud Sync snapshot contains all 4 wallets & applies newer remote updates cleanly
     const snap = buildDesktopSyncSnapshot();
     expect(snap.paperAccounts?.accounts.nse_inr.balance).toBe(DEFAULT_NSE_INR_BALANCE);
     expect(snap.paperAccounts?.accounts.exness_usd.balance).toBe(125_000);
-    expect(snap.paperAccounts?.accounts.coindcx_usd.balance).toBe(85_000);
+    expect(snap.paperAccounts?.accounts.coindcx_usd.balance).toBe(385_000);
+    expect(snap.paperAccounts?.accounts.coindcx_usd.currency).toBe('INR');
     expect(snap.paperAccounts?.accounts.binance_usd.balance).toBe(150_000);
 
     const newerMs = (snap.paperAccounts?.updatedAtMs || Date.now()) + 5_000;
     const remoteWallets = createDefaultPaperWallets(140_000, 620_000, newerMs);
-    remoteWallets.coindcx_usd.balance = 92_500;
+    remoteWallets.coindcx_usd.balance = 492_500;
     remoteWallets.binance_usd.balance = 177_000;
     const didMutate = applyMergedCloudSnapshotToDesktopStore({
       ...snap,
@@ -549,7 +551,7 @@ describe('Desktop 4-Broker Paper Accounts Isolation & Cloud Sync Round-Trip', ()
           {
             id: 'pos_mobile_cdx_1',
             accountId: 'coindcx_usd',
-            currency: 'USD',
+            currency: 'INR',
             instrumentId: 'COINDCX_OPT:BTC:18DEC2026:95000:CE',
             symbol: 'BTC 18 DEC 95000 C',
             side: 'LONG',
@@ -569,10 +571,12 @@ describe('Desktop 4-Broker Paper Accounts Isolation & Cloud Sync Round-Trip', ()
     const updated = useAppStore.getState();
     expect(updated.paperAccountsById.nse_inr.balance).toBe(620_000);
     expect(updated.paperAccountsById.exness_usd.balance).toBe(140_000);
-    expect(updated.paperAccountsById.coindcx_usd.balance).toBe(92_500);
+    expect(updated.paperAccountsById.coindcx_usd.balance).toBe(492_500);
+    expect(updated.paperAccountsById.coindcx_usd.currency).toBe('INR');
     expect(updated.paperAccountsById.binance_usd.balance).toBe(177_000);
     expect(updated.paperPositions).toHaveLength(2);
     expect(updated.paperPositions[0].accountId).toBe('nse_inr');
     expect(updated.paperPositions[1].accountId).toBe('coindcx_usd');
+    expect(updated.paperPositions[1].currency).toBe('INR');
   });
 });

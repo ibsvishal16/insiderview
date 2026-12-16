@@ -292,18 +292,26 @@ export async function fetchFyersCentralDepthFromWorker(
   serverUrl: string,
   symbol: string,
   signal?: AbortSignal,
+  live = false,
 ): Promise<FyersCentralDepthResponse | null> {
   const base = cleanBaseUrl(serverUrl);
   const sym = String(symbol || '').trim();
   if (!base || !sym || typeof fetch !== 'function') return null;
+  if (signal?.aborted) return null;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 6_000);
+  const onParentAbort = () => controller.abort();
+  signal?.addEventListener('abort', onParentAbort, { once: true });
 
   try {
     const res = await fetch(
-      `${base}/api/market/depth?provider=FYERS&symbol=${encodeURIComponent(sym)}`,
+      `${base}/api/market/depth?provider=FYERS&symbol=${encodeURIComponent(sym)}${live ? '&live=1' : ''}`,
       {
         method: 'GET',
         headers: { Accept: 'application/json' },
-        signal,
+        cache: live ? 'no-store' : 'default',
+        signal: controller.signal,
       },
     );
     if (!res.ok) return null;
@@ -319,6 +327,9 @@ export async function fetchFyersCentralDepthFromWorker(
     return null;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', onParentAbort);
   }
 }
 

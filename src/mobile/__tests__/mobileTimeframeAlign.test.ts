@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { CanonicalCandle, Timeframe } from '../../types/market';
 import {
   alignMobileCandleBucketOpenMs,
@@ -233,31 +233,37 @@ describe('Mobile Market-Aware Timeframe Alignment & Spike Sanitization', () => {
     expect(nse4h[1].openTimeMs).toBe(Date.UTC(2026, 11, 14, 7, 45, 0)); // 13:15 IST
 
     // 3. Forex NY 4h alignment + Swissquote live stitch (100% no-lag tail)
-    const fxMock = async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('swissquote.com')) {
+    // Pin clock to Monday Dec 14 2026 10:30 UTC (within the 76h Friday-close weekend reopen window)
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 11, 14, 10, 30, 0));
+    try {
+      const fxMock = async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('swissquote.com')) {
+          return new Response(
+            JSON.stringify([{ ts: Date.now(), spreadProfilePrices: [{ bid: 2.0058, ask: 2.006 }] }]),
+            { status: 200 },
+          );
+        }
+        // Lagging Dukascopy 1HOUR ending Friday evening before weekend reopen
         return new Response(
-          JSON.stringify([{ ts: Date.now(), spreadProfilePrices: [{ bid: 2.0058, ask: 2.006 }] }]),
+          `cb(${JSON.stringify([
+            [Date.UTC(2026, 11, 11, 14, 0, 0), 2.001, 2.004, 2.0, 2.003, 50],
+            [Date.UTC(2026, 11, 11, 18, 0, 0), 2.003, 2.005, 2.002, 2.004, 60],
+          ])})`,
           { status: 200 },
         );
-      }
-      // Lagging Dukascopy 1HOUR ending several days/hours earlier
-      return new Response(
-        `cb(${JSON.stringify([
-          [Date.UTC(2026, 11, 11, 14, 0, 0), 2.001, 2.004, 2.0, 2.003, 50],
-          [Date.UTC(2026, 11, 11, 18, 0, 0), 2.003, 2.005, 2.002, 2.004, 60],
-        ])})`,
-        { status: 200 },
+      };
+      const fx4h = await fetchCloudCandles(
+        { provider: 'EXNESS_API', symbol: 'EURNZD', timeframe: '4h', limit: 10, alignMode: 'mobile' },
+        fxMock as never,
       );
-    };
-    const fx4h = await fetchCloudCandles(
-      { provider: 'EXNESS_API', symbol: 'EURNZD', timeframe: '4h', limit: 10, alignMode: 'mobile' },
-      fxMock as never,
-    );
-    expect(fx4h.length).toBeGreaterThanOrEqual(2);
-    // Notice 14:00 & 18:00 Dec 11 winter EST align to 14:00 UTC and 18:00 UTC (22:00 UTC - 8h, 22:00 UTC - 4h)
-    expect(fx4h[0].openTimeMs).toBe(Date.UTC(2026, 11, 11, 14, 0, 0));
-    expect(fx4h[fx4h.length - 1].close).toBeCloseTo(2.0059, 4);
+      expect(fx4h.length).toBeGreaterThanOrEqual(2);
+      // Notice 14:00 & 18:00 Dec 11 winter EST align to 14:00 UTC and 18:00 UTC (22:00 UTC - 8h, 22:00 UTC - 4h)
+      expect(fx4h[0].openTimeMs).toBe(Date.UTC(2026, 11, 11, 14, 0, 0));
+      expect(fx4h[fx4h.length - 1].close).toBeCloseTo(2.0059, 4);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it('detects NSE & Forex market-closed windows accurately while keeping Crypto 24/7 open', () => {

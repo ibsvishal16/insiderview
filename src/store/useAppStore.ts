@@ -36,6 +36,8 @@ import {
   DEFAULT_NSE_INR_BALANCE,
   PAPER_ACCOUNT_IDS,
   PAPER_ACCOUNT_META,
+  getPaperAccountCurrency,
+  getPaperAccountDefaultBalance,
   normalizePaperAccountId,
   type PaperAccountId,
 } from '../services/trading/DualPaperAccounts';
@@ -598,7 +600,7 @@ function createDefaultDesktopPaperAccounts(): Record<PaperAccountId, PaperAccoun
   return {
     nse_inr: { ...DEFAULT_NSE_PAPER_ACCOUNT },
     exness_usd: { ...DEFAULT_PAPER_ACCOUNT },
-    coindcx_usd: { ...DEFAULT_PAPER_ACCOUNT },
+    coindcx_usd: { ...DEFAULT_NSE_PAPER_ACCOUNT },
     binance_usd: { ...DEFAULT_PAPER_ACCOUNT },
   };
 }
@@ -648,11 +650,18 @@ function loadInitialPaperTrading(): {
                   ? legacyGlobal
                   : undefined);
             if (src && typeof src.balance === 'number') {
-              accountsById[id] = {
-                ...defaults[id],
-                ...src,
-                currency: meta.currency,
-              };
+              const isUntouchedLegacyCoinDcxUsd =
+                id === 'coindcx_usd' &&
+                src.currency === 'USD' &&
+                src.balance === DEFAULT_GLOBAL_USD_BALANCE &&
+                (src.initialBalance === undefined || src.initialBalance === DEFAULT_GLOBAL_USD_BALANCE);
+              accountsById[id] = isUntouchedLegacyCoinDcxUsd
+                ? { ...defaults[id] }
+                : {
+                    ...defaults[id],
+                    ...src,
+                    currency: meta.currency,
+                  };
             }
           }
           const activeId: PaperAccountId = normalizePaperAccountId(parsed.activePaperAccountId);
@@ -5810,7 +5819,7 @@ export const useAppStore = create<AppState>((set) => {
           orderAccountId === prev.activePaperAccountId
             ? prev.paperAccount
             : (prev.paperAccountsById[orderAccountId] ?? prev.paperAccount);
-        const acctCurr = baseTargetAcct.currency || (orderAccountId === 'nse_inr' ? 'INR' : 'USD');
+        const acctCurr = baseTargetAcct.currency || getPaperAccountCurrency(orderAccountId);
         const feeInAcctCurr = convertAmountToAccountCurrency(entryFee, resolvedCurrency, acctCurr, prev.tickerSnapshots);
         const scopedPositions = nextPositions.filter((p) => resolveDesktopPaperAccountId(p) === orderAccountId);
         const totalUnrealizedAcct = sumPositionsUnrealizedInAccountCurrency(
@@ -6023,7 +6032,7 @@ export const useAppStore = create<AppState>((set) => {
         posAccountId === prev.activePaperAccountId
           ? prev.paperAccount
           : (prev.paperAccountsById[posAccountId] ?? prev.paperAccount);
-      const acctCurr = basePosAccount.currency || (posAccountId === 'nse_inr' ? 'INR' : 'USD');
+      const acctCurr = basePosAccount.currency || getPaperAccountCurrency(posAccountId);
       const realizedInAcctCurr = convertAmountToAccountCurrency(
         realizedPnl,
         posCurrency,
@@ -6217,7 +6226,7 @@ export const useAppStore = create<AppState>((set) => {
       const targetId: PaperAccountId = normalizePaperAccountId(accountId);
       const baseAcct =
         prev.paperAccountsById[targetId] ??
-        (targetId === 'nse_inr' ? DEFAULT_NSE_PAPER_ACCOUNT : DEFAULT_PAPER_ACCOUNT);
+        (getPaperAccountCurrency(targetId) === 'INR' ? DEFAULT_NSE_PAPER_ACCOUNT : DEFAULT_PAPER_ACCOUNT);
       const scopedPositions = prev.paperPositions.filter((p) => resolveDesktopPaperAccountId(p) === targetId);
       const totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
         scopedPositions,
@@ -6251,20 +6260,18 @@ export const useAppStore = create<AppState>((set) => {
   resetPaperAccount: (initialBalance, accountId) =>
     set((prev) => {
       const targetId: PaperAccountId = accountId ?? prev.activePaperAccountId;
-      const isNse = targetId === 'nse_inr';
+      const targetCurrency = getPaperAccountCurrency(targetId);
       const defaultBal =
         typeof initialBalance === 'number' && Number.isFinite(initialBalance)
           ? initialBalance
-          : isNse
-            ? DEFAULT_NSE_INR_BALANCE
-            : DEFAULT_GLOBAL_USD_BALANCE;
+          : getPaperAccountDefaultBalance(targetId);
       const now = Date.now();
       smartDomAtmRuntimeMap.clear();
       const resetAcct: PaperAccount = {
         initialBalance: defaultBal,
         balance: defaultBal,
         equity: defaultBal,
-        currency: isNse ? 'INR' : 'USD',
+        currency: targetCurrency,
       };
       const nextPositions = prev.paperPositions.filter((p) => resolveDesktopPaperAccountId(p) !== targetId);
       const nextOrders = prev.paperOrders.filter((o) => resolveDesktopPaperAccountId(o) !== targetId);
@@ -6292,7 +6299,7 @@ export const useAppStore = create<AppState>((set) => {
         targetId === prev.activePaperAccountId
           ? prev.paperAccount
           : (prev.paperAccountsById[targetId] ?? prev.paperAccount);
-      const fallbackVal = targetId === 'nse_inr' ? DEFAULT_NSE_INR_BALANCE : DEFAULT_GLOBAL_USD_BALANCE;
+      const fallbackVal = getPaperAccountDefaultBalance(targetId);
       const clamped = Math.max(1, Math.min(100_000_000, Number.isFinite(newBalance) ? newBalance : fallbackVal));
       const diff = clamped - baseAcct.balance;
       const now = Date.now();

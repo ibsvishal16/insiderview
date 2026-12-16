@@ -40,10 +40,9 @@ import type {
   TradingBrokerAccountSummary,
 } from '../../types/market';
 import {
-  DEFAULT_GLOBAL_USD_BALANCE,
-  DEFAULT_NSE_INR_BALANCE,
   PAPER_ACCOUNT_IDS,
   PAPER_ACCOUNT_META,
+  getPaperAccountDefaultBalance,
   normalizePaperAccountId,
   type PaperAccountId,
 } from '../../services/trading/DualPaperAccounts';
@@ -1439,7 +1438,7 @@ export const BottomTradingPanel: React.FC = () => {
             <button
               type="button"
               data-testid="paper-reset-btn"
-              title="Reset Account to $100,000"
+              title={`Reset Account to ${PAPER_ACCOUNT_META[activePaperAccountId].currency === 'INR' ? '₹5,00,000' : '$100,000'}`}
               onClick={() => setConfirmReset(true)}
               style={{
                 display: 'flex',
@@ -1464,7 +1463,7 @@ export const BottomTradingPanel: React.FC = () => {
                 data-testid="paper-confirm-reset-btn"
                 onClick={() => {
                   resetPaperAccount(
-                    activePaperAccountId === 'nse_inr' ? DEFAULT_NSE_INR_BALANCE : DEFAULT_GLOBAL_USD_BALANCE,
+                    getPaperAccountDefaultBalance(activePaperAccountId),
                     activePaperAccountId,
                   );
                   setConfirmReset(false);

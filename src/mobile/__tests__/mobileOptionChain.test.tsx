@@ -14,6 +14,10 @@ import {
 } from '../MobileOptionChainScreen';
 import type { MobilePalette } from '../MobileScreens';
 import type { MobileSymbolEntry } from '../mobileMarketFeed';
+import {
+  MobileInstitutionalScannerPanels,
+  clearMobileInstitutionalScannerCache,
+} from '../MobileInstitutionalScannerPanels';
 
 const DARK_PALETTE: MobilePalette = {
   bg: '#0B0F19',
@@ -234,7 +238,7 @@ describe('MobileOptionChainScreen (NSE & CoinDCX only)', () => {
     const atmStrike = 25300 + 12 * 50;
     fireEvent.click(screen.getByTestId(`mobile-options-row-${atmStrike}`));
     expect(screen.getByTestId('mobile-options-strike-modal')).toBeTruthy();
-    fireEvent.click(screen.getByTestId('mobile-options-strike-alert-btn'));
+    fireEvent.click(screen.getByTestId('strike-sheet-alert-btn'));
     expect(onCreateAlert).toHaveBeenCalledWith(
       expect.objectContaining({ provider: 'NSE', underlying: 'NIFTY', strike: atmStrike }),
     );
@@ -253,10 +257,10 @@ describe('MobileOptionChainScreen (NSE & CoinDCX only)', () => {
     fireEvent.click(screen.getByTestId('mobile-options-pane-puts'));
     expect(screen.getByTestId('mobile-options-showing-puts')).toBeTruthy();
     expect(screen.getByTestId('mobile-options-expanded-puts')).toBeTruthy();
-    expect(screen.getByText('Delta')).toBeTruthy();
-    expect(screen.getByText('Vega')).toBeTruthy();
+    expect(screen.getByText(/Delta/)).toBeTruthy();
+    expect(screen.getByText(/Vega/)).toBeTruthy();
 
-    fireEvent.click(screen.getByTestId('mobile-options-pane-back'));
+    fireEvent.click(screen.getByTestId('mobile-options-pane-center'));
     fireEvent.click(screen.getByTestId('mobile-options-pane-calls'));
     expect(screen.getByTestId('mobile-options-showing-calls')).toBeTruthy();
     expect(screen.getByTestId('mobile-options-expanded-calls')).toBeTruthy();
@@ -286,5 +290,75 @@ describe('MobileOptionChainScreen (NSE & CoinDCX only)', () => {
     });
     expect(screen.getByTestId('mobile-options-status-badge').textContent).toBe('OFFLINE');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('Delivery Scanner sends STRONG_ACCUMULATION (never ACCUMULATION) and survives null/NaN fields cleanly', async () => {
+    clearMobileInstitutionalScannerCache();
+    const seenUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      seenUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          universe: 'FO',
+          minDelivPct: 40,
+          tradeDate: '2026-12-15',
+          dataProvenance: 'UNAVAILABLE',
+          statusReason: 'Using last NSE Bhavcopy snapshot.',
+          summary: {
+            scannedCount: 185,
+            matchedCount: 1,
+            strongAccumulationCount: 1,
+            highDeliveryCount: 0,
+            distributionCount: 0,
+            avgDelivPct: Number.NaN,
+          },
+          items: [
+            {
+              symbol: 'RELIANCE',
+              closePrice: 2945.5,
+              priceChgPct: 1.85,
+              delivPct: 68.4,
+              avg5dDelivPct: Number.NaN,
+              delivDeltaPct: 12.1,
+              tradedQty: 1_200_000,
+              delivQty: 820_800,
+              volRatio: 1.92,
+              delivValueCr: 241.7,
+              turnoverCr: 353.4,
+              signal: 'STRONG_ACCUMULATION',
+              accumulationScore: 88,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <MobileInstitutionalScannerPanels
+        mode="delivery"
+        palette={DARK_PALETTE}
+        serverUrl="https://edge.test"
+        symbols={[]}
+        favorites={[]}
+        onToggleFavorite={() => {}}
+        onSelectSymbol={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('RELIANCE')).toBeTruthy();
+    });
+    expect(screen.getByTestId('mobile-scanner-inline-status').textContent).toContain(
+      'Using last NSE Bhavcopy snapshot.',
+    );
+
+    fireEvent.click(screen.getByTestId('mobile-delivery-filter-strong_accumulation'));
+    await waitFor(() => {
+      expect(seenUrls.some((u) => u.includes('signalFilter=STRONG_ACCUMULATION'))).toBe(true);
+    });
+    expect(seenUrls.some((u) => u.includes('signalFilter=ACCUMULATION'))).toBe(false);
   });
 });

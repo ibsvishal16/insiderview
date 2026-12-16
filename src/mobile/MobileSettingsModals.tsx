@@ -5,6 +5,7 @@ import {
   Bell,
   Check,
   Droplets,
+  GripHorizontal,
   Lock,
   PaintBucket,
   Palette,
@@ -103,6 +104,40 @@ export const MobileDrawingSettingsModal: React.FC<{
 }> = memo(({ open, drawing, palette: P, onUpdate, onDelete, onClose, onBackdropClose, hasLinkedAlert, onOpenAlert }) => {
   const colorRafRef = useRef<number | null>(null);
   const lastColorEmitRef = useRef<number>(0);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const dragStateRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    pointerId: number | null;
+  }>({ active: false, startX: 0, startY: 0, originX: 0, originY: 0, pointerId: null });
+
+  useEffect(() => {
+    if (open) {
+      setDragOffset({ x: 0, y: 0 });
+      dragStateRef.current.active = false;
+    }
+  }, [open, drawing?.id]);
+
+  const applySheetDragMove = (clientX: number, clientY: number) => {
+    const st = dragStateRef.current;
+    if (!st.active) return;
+    const rawX = st.originX + (clientX - st.startX);
+    const rawY = st.originY + (clientY - st.startY);
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 420;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const rect = sheetRef.current?.getBoundingClientRect();
+    const sheetW = rect && rect.width > 0 ? rect.width : Math.min(420, vw - 16);
+    const sheetH = rect && rect.height > 0 ? rect.height : Math.min(420, vh * 0.65);
+    const maxDx = Math.max(40, Math.floor((vw - sheetW) / 2) + 80);
+    const maxUp = Math.max(120, Math.floor(vh - sheetH - 16));
+    const clampedX = Math.max(-maxDx, Math.min(maxDx, rawX));
+    const clampedY = Math.max(-maxUp, Math.min(120, rawY));
+    setDragOffset({ x: Math.round(clampedX), y: Math.round(clampedY) });
+  };
 
   useEffect(() => {
     return () => {
@@ -184,6 +219,8 @@ export const MobileDrawingSettingsModal: React.FC<{
       }}
     >
       <div
+        ref={sheetRef}
+        data-testid="mobile-drawing-settings-sheet"
         onPointerDown={(e) => e.stopPropagation()}
         style={{
           width: '100%',
@@ -195,12 +232,98 @@ export const MobileDrawingSettingsModal: React.FC<{
           backgroundColor: P.surface,
           border: `1px solid ${P.borderStrong}`,
           boxShadow: '0 -12px 40px rgba(0,0,0,0.55)',
-          padding: '14px 14px calc(14px + env(safe-area-inset-bottom, 0px))',
+          padding: '8px 14px calc(14px + env(safe-area-inset-bottom, 0px))',
           display: 'flex',
           flexDirection: 'column',
           gap: 12,
+          transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)`,
+          willChange: 'transform',
         }}
       >
+        {/* Touch-Movable Drag Handle Bar */}
+        <div
+          data-testid="mobile-drawing-settings-drag-handle"
+          role="slider"
+          aria-label="Drag to move tool settings"
+          aria-valuetext={`${dragOffset.x}, ${dragOffset.y}`}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            dragStateRef.current = {
+              active: true,
+              startX: e.clientX,
+              startY: e.clientY,
+              originX: dragOffset.x,
+              originY: dragOffset.y,
+              pointerId: e.pointerId,
+            };
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // Non-fatal in synthetic environments
+            }
+          }}
+          onPointerMove={(e) => {
+            if (!dragStateRef.current.active) return;
+            e.stopPropagation();
+            applySheetDragMove(e.clientX, e.clientY);
+          }}
+          onPointerUp={(e) => {
+            if (!dragStateRef.current.active) return;
+            e.stopPropagation();
+            dragStateRef.current.active = false;
+            try {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            } catch {
+              // Non-fatal
+            }
+          }}
+          onPointerCancel={() => {
+            dragStateRef.current.active = false;
+          }}
+          onTouchStart={(e) => {
+            const t = e.touches[0];
+            if (!t) return;
+            e.stopPropagation();
+            dragStateRef.current = {
+              active: true,
+              startX: t.clientX,
+              startY: t.clientY,
+              originX: dragOffset.x,
+              originY: dragOffset.y,
+              pointerId: null,
+            };
+          }}
+          onTouchMove={(e) => {
+            const t = e.touches[0];
+            if (!t || !dragStateRef.current.active) return;
+            e.stopPropagation();
+            applySheetDragMove(t.clientX, t.clientY);
+          }}
+          onTouchEnd={() => {
+            dragStateRef.current.active = false;
+          }}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+            padding: '5px 0 3px',
+            cursor: 'grab',
+            touchAction: 'none',
+            userSelect: 'none',
+            color: P.muted,
+          }}
+        >
+          <span
+            style={{
+              width: 36,
+              height: 4,
+              borderRadius: 99,
+              backgroundColor: P.borderStrong,
+            }}
+          />
+          <GripHorizontal size={14} aria-hidden="true" />
+        </div>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span

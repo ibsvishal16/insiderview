@@ -725,9 +725,8 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     expect(buttons).toEqual([
       'right-dock-tab-watchlist',
       'right-dock-tab-alerts',
-      'right-dock-tab-orderbook',
-      'right-dock-tab-timesales',
       'chart-layers-dropdown-btn',
+      'right-dock-tab-objects',
     ]);
 
     // Resize width -> click active Watchlist tab to collapse -> click Alerts to expand & restore width

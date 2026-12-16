@@ -25,7 +25,7 @@ const NSE_OPEN_UTC_MIN_IN_IST_DAY = 9 * 60 + 15; // 09:15 IST
 const NSE_CLOSE_UTC_MIN_IN_IST_DAY = 15 * 60 + 30; // 15:30 IST
 const MONDAY_EPOCH_MS = Date.UTC(1970, 0, 5, 0, 0, 0);
 
-const CRYPTO_247_SYMBOLS = new Set([
+export const CRYPTO_247_SYMBOLS = new Set([
   'BTCUSD',
   'ETHUSD',
   'SOLUSD',
@@ -35,6 +35,17 @@ const CRYPTO_247_SYMBOLS = new Set([
   'DOGEUSD',
   'ADAUSD',
 ]);
+
+export function isMobileOptionEntry(
+  entry: Partial<Pick<MobileAlignEntryLike, 'id' | 'symbol' | 'provider'>>,
+): boolean {
+  const upperId = String(entry.id || '').trim().toUpperCase();
+  if (upperId.startsWith('NSE_OPT:') || upperId.startsWith('COINDCX_OPT:') || upperId.startsWith('BSE_OPT:')) {
+    return true;
+  }
+  const sym = String(entry.symbol || '').trim().toUpperCase();
+  return /\s+(?:CE|PE|CALL|PUT|C|P)$/.test(sym) && /\d/.test(sym);
+}
 
 export function resolveMobileMarketAlignKind(
   entry: Pick<MobileAlignEntryLike, 'provider' | 'symbol'>,
@@ -118,7 +129,7 @@ export function isNseMarketOpenIst(tsMs = Date.now()): boolean {
   const dow = ist.getUTCDay();
   if (dow === 0 || dow === 6) return false;
   const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return mins >= NSE_OPEN_UTC_MIN_IN_IST_DAY && mins <= NSE_CLOSE_UTC_MIN_IN_IST_DAY + 1;
+  return mins >= NSE_OPEN_UTC_MIN_IN_IST_DAY && mins < NSE_CLOSE_UTC_MIN_IN_IST_DAY;
 }
 
 export function isForexWeekendClosedUtcForAlign(tsMs = Date.now()): boolean {
@@ -423,11 +434,15 @@ export function formatMobileCandleCountdown(
 export function isMobileLiveTickPlausible(
   prevPrice: number | null | undefined,
   nextPrice: number,
-  entry: Pick<MobileAlignEntryLike, 'provider' | 'symbol'>,
+  entry: Pick<MobileAlignEntryLike, 'provider' | 'symbol'> & { id?: string },
 ): boolean {
   if (!Number.isFinite(nextPrice) || nextPrice <= 0) return false;
   if (typeof prevPrice !== 'number' || !Number.isFinite(prevPrice) || prevPrice <= 0) {
     return true;
+  }
+  // Option strikes (especially expiry-day / low-premium NSE & CoinDCX options) routinely jump >15%-200%
+  if (isMobileOptionEntry(entry)) {
+    return Math.abs(nextPrice - prevPrice) / prevPrice <= 4.0;
   }
   const kind = resolveMobileMarketAlignKind(entry);
   const maxJumpRatio = kind === 'CRYPTO_UTC' ? 0.40 : 0.15;
@@ -449,7 +464,8 @@ export function sanitizeAndAlignMobileCandles(
 ): CanonicalCandle[] {
   if (!Array.isArray(candles) || candles.length === 0) return [];
   const kind = resolveMobileMarketAlignKind(entry);
-  const isTraditional = kind !== 'CRYPTO_UTC';
+  const isOption = isMobileOptionEntry(entry);
+  const isTraditional = kind !== 'CRYPTO_UTC' && !isOption;
 
   const validOwned: CanonicalCandle[] = [];
   for (const c of candles) {
@@ -479,7 +495,7 @@ export function sanitizeAndAlignMobileCandles(
 
   // Local-neighbor isolated-spike filter (preserves multi-year 1W/1M/12M trend history
   // while rejecting 1-2 bar cross-symbol contaminations like EURNZD 2.005 -> XRP 0.78).
-  const spikeLimit = isTraditional ? 0.35 : 0.65;
+  const spikeLimit = isOption ? 4.0 : isTraditional ? 0.35 : 0.65;
   const isOutlierRatio = (a: number, b: number, limit: number) =>
     a > 0 && b > 0 && (a / b > 1 + limit || b / a > 1 + limit);
   const neighborConsistent = (a: number, b: number) =>
@@ -503,7 +519,7 @@ export function sanitizeAndAlignMobileCandles(
   }
   if (sorted.length === 0) return [];
 
-  const maxWickDeviation = isTraditional ? 0.18 : 0.60;
+  const maxWickDeviation = isOption ? 4.0 : isTraditional ? 0.18 : 0.60;
 
   for (let i = 0; i < sorted.length; i += 1) {
     const raw = sorted[i];
@@ -549,11 +565,12 @@ export function sanitizeAndAlignMobileCandles(
         _lastSubOpenTimeMs: raw.openTimeMs,
       } as CanonicalCandle & { _lastSubOpenTimeMs?: number });
     } else {
-      const existingTyped = existing as CanonicalCandle & { _lastSubOpenTimeMs?: number };
+      const existingTyped = existing as CanonicalCandle & { _lastSubOpenTimeMs?: number; _subBarCount?: number };
       const preferIncoming =
         raw.source !== 'idb_cache' &&
         (existing.source === 'idb_cache' || raw.ingestedAt >= existing.ingestedAt);
-      if (raw.openTimeMs === existingTyped._lastSubOpenTimeMs && preferIncoming) {
+      const isSingleSubBar = (existingTyped._subBarCount ?? 1) <= 1;
+      if (raw.openTimeMs === existingTyped._lastSubOpenTimeMs && preferIncoming && isSingleSubBar) {
         buckets.set(bucketOpen, {
           ...raw,
           instrumentId: entry.id ?? raw.instrumentId,
@@ -565,7 +582,8 @@ export function sanitizeAndAlignMobileCandles(
           low: l,
           close: c,
           _lastSubOpenTimeMs: raw.openTimeMs,
-        } as CanonicalCandle & { _lastSubOpenTimeMs?: number });
+          _subBarCount: 1,
+        } as CanonicalCandle & { _lastSubOpenTimeMs?: number; _subBarCount?: number });
       } else {
         existing.high = Math.max(existing.high, h);
         existing.low = Math.min(existing.low, l);
@@ -575,6 +593,7 @@ export function sanitizeAndAlignMobileCandles(
         if (raw.openTimeMs !== existingTyped._lastSubOpenTimeMs) {
           existing.volume = (Number.isFinite(existing.volume) ? existing.volume : 0) + (Number.isFinite(raw.volume) ? raw.volume : 0);
           existingTyped._lastSubOpenTimeMs = raw.openTimeMs;
+          existingTyped._subBarCount = (existingTyped._subBarCount ?? 1) + 1;
         } else {
           existing.volume = Math.max(existing.volume, raw.volume);
         }

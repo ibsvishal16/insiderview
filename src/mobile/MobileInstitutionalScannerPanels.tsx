@@ -158,6 +158,10 @@ export function clearMobileInstitutionalScannerCache(): void {
   panelResponseCache.clear();
 }
 
+function safeNum(val: number | null | undefined, fallback = 0): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
 function formatSignedPct(val: number | null | undefined): string {
   if (typeof val !== 'number' || !Number.isFinite(val)) return '--';
   return `${val >= 0 ? '+' : ''}${val.toFixed(2)}%`;
@@ -232,7 +236,9 @@ export const MobileInstitutionalScannerPanels: React.FC<{
   const [fiiChartMetric, setFiiChartMetric] = useState<'idx-fut' | 'long-pct' | 'options' | 'cash'>('idx-fut');
   const [selectedFiiDayIdx, setSelectedFiiDayIdx] = useState<number | null>(null);
   const [minDelivPct, setMinDelivPct] = useState<40 | 50 | 60>(40);
-  const [delivSignalFilter, setDelivSignalFilter] = useState<'ALL' | 'ACCUMULATION' | 'DISTRIBUTION'>('ALL');
+  const [delivSignalFilter, setDelivSignalFilter] = useState<
+    'ALL' | 'STRONG_ACCUMULATION' | 'HIGH_DELIVERY' | 'DISTRIBUTION'
+  >('ALL');
   const [delivVisible, setDelivVisible] = useState(40);
   const [manualNonce, setManualNonce] = useState(0);
 
@@ -243,6 +249,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
   const [deliveryData, setDeliveryData] = useState<DeliveryScannerResponse | null>(null);
 
   const prevRefreshSignalRef = useRef(refreshSignal);
+  const prevManualNonceRef = useRef(manualNonce);
 
   const favSet = useMemo(() => new Set(favorites), [favorites]);
   const symbolLookup = useMemo(() => {
@@ -274,7 +281,9 @@ export const MobileInstitutionalScannerPanels: React.FC<{
   useEffect(() => {
     const bypassFromParent = refreshSignal !== prevRefreshSignalRef.current;
     prevRefreshSignalRef.current = refreshSignal;
-    const bypassCache = bypassFromParent || manualNonce > 0;
+    const bypassFromManual = manualNonce !== prevManualNonceRef.current;
+    prevManualNonceRef.current = manualNonce;
+    const bypassCache = bypassFromParent || bypassFromManual;
     const cacheKey = `${baseUrl}|${requestPath}`;
 
     if (!bypassCache) {
@@ -291,6 +300,11 @@ export const MobileInstitutionalScannerPanels: React.FC<{
 
     const controller = new AbortController();
     let active = true;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 15_000);
     setLoading(true);
     setError(null);
 
@@ -302,29 +316,37 @@ export const MobileInstitutionalScannerPanels: React.FC<{
       })
       .then((json) => {
         if (!active) return;
-        panelResponseCache.set(cacheKey, { ts: Date.now(), data: json });
+        const prov = String((json as { dataProvenance?: string } | null)?.dataProvenance ?? '').toUpperCase();
+        if (prov !== 'UNAVAILABLE') {
+          panelResponseCache.set(cacheKey, { ts: Date.now(), data: json });
+        }
         if (mode === 'sector') setSectorData(json as SectorRotationResponse);
         else if (mode === 'fii-dii') setFiiData(json as FiiDiiResponse);
         else setDeliveryData(json as DeliveryScannerResponse);
         setError(null);
       })
       .catch((err) => {
-        if (!active || (err instanceof Error && err.name === 'AbortError')) return;
+        if (!active) return;
+        if (!timedOut && err instanceof Error && err.name === 'AbortError') return;
         const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
         setError(
           offline
             ? 'No internet connection — connect to refresh NSE scanner data.'
-            : err instanceof Error
-              ? err.message
-              : 'Unable to load scanner data',
+            : timedOut
+              ? 'Scanner request timed out (15s). Tap Retry to refresh.'
+              : err instanceof Error
+                ? err.message
+                : 'Unable to load scanner data',
         );
       })
       .finally(() => {
+        clearTimeout(timeoutId);
         if (active) setLoading(false);
       });
 
     return () => {
       active = false;
+      clearTimeout(timeoutId);
       controller.abort();
     };
   }, [baseUrl, requestPath, mode, refreshSignal, manualNonce]);
@@ -335,6 +357,57 @@ export const MobileInstitutionalScannerPanels: React.FC<{
     if (tone === 'amber') return { bg: 'rgba(245, 158, 11, 0.16)', fg: '#F59E0B' };
     if (tone === 'red') return { bg: 'rgba(242, 54, 69, 0.15)', fg: P.red };
     return { bg: P.surfaceAlt, fg: P.muted };
+  };
+
+  const renderInlineStatusBanner = (
+    statusReason?: string | null,
+    dataProvenance?: string,
+  ) => {
+    const notice =
+      error ||
+      (String(dataProvenance || '').toUpperCase() === 'UNAVAILABLE'
+        ? statusReason || 'Live NSE feed temporarily unavailable — showing last available snapshot.'
+        : statusReason || null);
+    if (!notice) return null;
+    const isErr = Boolean(error) || String(dataProvenance || '').toUpperCase() === 'UNAVAILABLE';
+    return (
+      <div
+        data-testid="mobile-scanner-inline-status"
+        style={{
+          margin: '8px 12px 0',
+          padding: '7px 10px',
+          borderRadius: 9,
+          backgroundColor: isErr ? 'rgba(245, 158, 11, 0.12)' : P.surfaceAlt,
+          border: `1px solid ${isErr ? 'rgba(245, 158, 11, 0.35)' : P.border}`,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          fontSize: 11,
+          color: isErr ? '#F59E0B' : P.muted,
+          fontWeight: 600,
+        }}
+      >
+        <span style={{ flex: 1, minWidth: 0 }}>{notice}</span>
+        <button
+          type="button"
+          onClick={forceRefresh}
+          style={{
+            padding: '4px 8px',
+            borderRadius: 6,
+            border: `1px solid ${P.accent}`,
+            backgroundColor: P.accentSoft,
+            color: P.accentText,
+            fontSize: 10.5,
+            fontWeight: 700,
+            cursor: 'pointer',
+            flexShrink: 0,
+          }}
+        >
+          Retry
+        </button>
+      </div>
+    );
   };
 
   const renderSkeletonOrError = (hasData: boolean) => {
@@ -455,6 +528,8 @@ export const MobileInstitutionalScannerPanels: React.FC<{
           </div>
         </div>
 
+        {sectors.length > 0 && renderInlineStatusBanner(sectorData?.statusReason, sectorData?.dataProvenance)}
+
         {fallback || (
           <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 9 }}>
             {/* Top Benchmark + VIX + Flow Breadth */}
@@ -469,11 +544,19 @@ export const MobileInstitutionalScannerPanels: React.FC<{
               >
                 <div style={{ fontSize: 10, color: P.muted, fontWeight: 700 }}>NIFTY 50</div>
                 <div style={{ fontSize: 13, fontWeight: 800, color: P.textStrong, fontVariantNumeric: 'tabular-nums', marginTop: 2 }}>
-                  {bench?.last ? bench.last.toLocaleString('en-IN', { maximumFractionDigits: 1 }) : '--'}
+                  {typeof bench?.last === 'number' && Number.isFinite(bench.last)
+                    ? bench.last.toLocaleString('en-IN', { maximumFractionDigits: 1 })
+                    : '--'}
                 </div>
-                <div style={{ fontSize: 11, fontWeight: 700, color: (bench?.pct1d ?? 0) >= 0 ? P.green : P.red }}>
-                  {formatSignedPct(sectorTf === '1W' ? bench?.pct1w : sectorTf === '1M' ? bench?.pct1m : bench?.pct1d)}
-                </div>
+                {(() => {
+                  const activeBenchPct =
+                    sectorTf === '1W' ? bench?.pct1w : sectorTf === '1M' ? bench?.pct1m : bench?.pct1d;
+                  return (
+                    <div style={{ fontSize: 11, fontWeight: 700, color: safeNum(activeBenchPct, 0) >= 0 ? P.green : P.red }}>
+                      {formatSignedPct(activeBenchPct)}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div
@@ -486,9 +569,9 @@ export const MobileInstitutionalScannerPanels: React.FC<{
               >
                 <div style={{ fontSize: 10, color: P.muted, fontWeight: 700 }}>INDIA VIX</div>
                 <div style={{ fontSize: 13, fontWeight: 800, color: P.textStrong, fontVariantNumeric: 'tabular-nums', marginTop: 2 }}>
-                  {vix?.last ? vix.last.toFixed(2) : '--'}
+                  {typeof vix?.last === 'number' && Number.isFinite(vix.last) ? vix.last.toFixed(2) : '--'}
                 </div>
-                <div style={{ fontSize: 11, fontWeight: 700, color: (vix?.pct1d ?? 0) > 0 ? '#F59E0B' : P.green }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: safeNum(vix?.pct1d, 0) > 0 ? '#F59E0B' : P.green }}>
                   {formatSignedPct(vix?.pct1d)}
                 </div>
               </div>
@@ -533,13 +616,15 @@ export const MobileInstitutionalScannerPanels: React.FC<{
               const plotH = H - padT - padB;
 
               const getTrend = (s: SectorRotationItem) =>
-                typeof s.trendRs === 'number' && Number.isFinite(s.trendRs) ? s.trendRs : s.activeRs;
+                typeof s.trendRs === 'number' && Number.isFinite(s.trendRs)
+                  ? s.trendRs
+                  : safeNum(s.activeRs, 0);
               const getMom = (s: SectorRotationItem) =>
                 typeof s.momentumRs === 'number' && Number.isFinite(s.momentumRs)
                   ? s.momentumRs
                   : Number.isFinite(s.pct1d)
                     ? s.pct1d - (Number.isFinite(s.pct1w) ? s.pct1w * 0.2 : 0)
-                    : s.activeRs;
+                    : safeNum(s.activeRs, 0);
 
               let maxAbsX = 2.0;
               let maxAbsY = 1.8;
@@ -547,8 +632,8 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                 maxAbsX = Math.max(maxAbsX, Math.abs(getTrend(s)) * 1.2);
                 maxAbsY = Math.max(maxAbsY, Math.abs(getMom(s)) * 1.25);
               }
-              const toX = (v: number) => padL + ((v + maxAbsX) / (2 * maxAbsX)) * plotW;
-              const toY = (v: number) => padT + (1 - (v + maxAbsY) / (2 * maxAbsY)) * plotH;
+              const toX = (v: number) => padL + ((safeNum(v, 0) + maxAbsX) / (2 * maxAbsX)) * plotW;
+              const toY = (v: number) => padT + (1 - (safeNum(v, 0) + maxAbsY) / (2 * maxAbsY)) * plotH;
               const midX = toX(0);
               const midY = toY(0);
 
@@ -562,7 +647,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                 return '#F23645';
               };
 
-              const sortedByRs = [...sectors].sort((a, b) => b.activeRs - a.activeRs);
+              const sortedByRs = [...sectors].sort((a, b) => safeNum(b.activeRs, 0) - safeNum(a.activeRs, 0));
               let maxAbsRs = 0.5;
               for (const s of sortedByRs) {
                 if (Number.isFinite(s.activeRs)) {
@@ -705,8 +790,9 @@ export const MobileInstitutionalScannerPanels: React.FC<{
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                       {sortedByRs.slice(0, 12).map((sec) => {
-                        const isPos = sec.activeRs >= 0;
-                        const halfPct = Math.min(48, Math.max(3, (Math.abs(sec.activeRs) / maxAbsRs) * 48));
+                        const rsVal = safeNum(sec.activeRs, 0);
+                        const isPos = rsVal >= 0;
+                        const halfPct = Math.min(48, Math.max(3, (Math.abs(rsVal) / maxAbsRs) * 48));
                         const isSel = activeSec?.index === sec.index;
                         return (
                           <button
@@ -930,7 +1016,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
     const hasAny = Boolean(sum || cash || participants.length > 0 || history.length > 0);
     const fallback = renderSkeletonOrError(hasAny);
 
-    const fiiLongPct = Math.max(0, Math.min(100, Number(sum?.fiiIdxFutLongPct ?? 50)));
+    const fiiLongPct = Math.max(0, Math.min(100, safeNum(sum?.fiiIdxFutLongPct, 50)));
     const fiiBias = String(sum?.fiiIdxFutBias || 'NEUTRAL').toUpperCase();
     const biasTone = fiiBias.includes('BULL') ? 'green' : fiiBias.includes('BEAR') ? 'red' : 'amber';
     const biasStyle = toneColors(biasTone);
@@ -987,6 +1073,8 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                 : 'NSE Institutional'}
           </div>
         </div>
+
+        {hasAny && renderInlineStatusBanner(fiiData?.statusReason, fiiData?.dataProvenance)}
 
         {fallback || (
           <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1615,11 +1703,12 @@ export const MobileInstitutionalScannerPanels: React.FC<{
               );
             })}
           </div>
-          <div style={{ display: 'flex', gap: 5 }}>
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
             {(
               [
                 { id: 'ALL', label: 'All' },
-                { id: 'ACCUMULATION', label: 'Accum' },
+                { id: 'STRONG_ACCUMULATION', label: 'Strong' },
+                { id: 'HIGH_DELIVERY', label: 'High Deliv' },
                 { id: 'DISTRIBUTION', label: 'Dist' },
               ] as const
             ).map((s) => {
@@ -1628,17 +1717,18 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                 <button
                   key={s.id}
                   type="button"
+                  data-testid={`mobile-delivery-filter-${s.id.toLowerCase()}`}
                   onClick={() => {
                     setDelivSignalFilter(s.id);
                     setDelivVisible(40);
                   }}
                   style={{
-                    padding: '4px 8px',
+                    padding: '4px 7px',
                     borderRadius: 7,
                     border: `1px solid ${active ? P.accent : P.border}`,
                     backgroundColor: active ? P.accentSoft : P.surfaceAlt,
                     color: active ? P.accentText : P.text,
-                    fontSize: 10.5,
+                    fontSize: 10,
                     fontWeight: 700,
                     cursor: 'pointer',
                   }}
@@ -1665,30 +1755,41 @@ export const MobileInstitutionalScannerPanels: React.FC<{
           >
             <span>
               <Layers size={11} style={{ verticalAlign: '-1px', marginRight: 4 }} />
-              {delivSum.matchedCount}/{delivSum.scannedCount} F&amp;O · Avg {delivSum.avgDelivPct.toFixed(1)}%
+              {safeNum(delivSum.matchedCount, 0)}/{safeNum(delivSum.scannedCount, 0)} F&amp;O · Avg{' '}
+              {safeNum(delivSum.avgDelivPct, 0).toFixed(1)}%
             </span>
             <span style={{ color: P.green, fontWeight: 700 }}>
-              Strong: {delivSum.strongAccumulationCount}
+              Strong: {safeNum(delivSum.strongAccumulationCount, 0)}
               {deliveryData?.tradeDate ? ` · ${deliveryData.tradeDate}` : ''}
             </span>
           </div>
         )}
       </div>
 
+      {items.length > 0 && renderInlineStatusBanner(deliveryData?.statusReason, deliveryData?.dataProvenance)}
+
       {fallback || (
         <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
           {visibleItems.length === 0 && (
             <div style={{ padding: 24, textAlign: 'center', fontSize: 12.5, color: P.muted }}>
-              No NSE stocks matched the selected Delivery % filter.
+              {deliveryData?.statusReason || 'No NSE stocks matched the selected Delivery % filter.'}
             </div>
           )}
           {visibleItems.map((item) => {
             const instId = resolveNseInstrumentId(item.symbol, symbolLookup);
             const isFav = favSet.has(instId);
-            const isUp = item.priceChgPct >= 0;
+            const priceChgPct = safeNum(item.priceChgPct, 0);
+            const delivPct = safeNum(item.delivPct, 0);
+            const avg5dDelivPct = safeNum(item.avg5dDelivPct, 0);
+            const delivDeltaPct = safeNum(item.delivDeltaPct, 0);
+            const closePrice = safeNum(item.closePrice, 0);
+            const volRatio = safeNum(item.volRatio, 0);
+            const delivValueCr = safeNum(item.delivValueCr, 0);
+            const accumulationScore = safeNum(item.accumulationScore, 0);
+            const isUp = priceChgPct >= 0;
             const sig = formatDeliverySignal(item.signal);
             const sigStyle = toneColors(sig.tone);
-            const barWidth = Math.min(100, Math.max(8, Math.round(item.delivPct)));
+            const barWidth = Math.min(100, Math.max(8, Math.round(delivPct)));
             return (
               <div
                 key={item.symbol}
@@ -1727,11 +1828,11 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                       </span>
                     </div>
                     <div style={{ fontSize: 10.5, color: P.muted, fontVariantNumeric: 'tabular-nums', marginTop: 2 }}>
-                      Deliv <strong style={{ color: P.textStrong }}>{item.delivPct.toFixed(1)}%</strong> (5D{' '}
-                      {item.avg5dDelivPct.toFixed(1)}%,{' '}
-                      <span style={{ color: item.delivDeltaPct >= 0 ? P.green : P.red, fontWeight: 700 }}>
-                        {item.delivDeltaPct >= 0 ? '+' : ''}
-                        {item.delivDeltaPct.toFixed(1)}%
+                      Deliv <strong style={{ color: P.textStrong }}>{delivPct.toFixed(1)}%</strong> (5D{' '}
+                      {avg5dDelivPct.toFixed(1)}%,{' '}
+                      <span style={{ color: delivDeltaPct >= 0 ? P.green : P.red, fontWeight: 700 }}>
+                        {delivDeltaPct >= 0 ? '+' : ''}
+                        {delivDeltaPct.toFixed(1)}%
                       </span>
                       )
                     </div>
@@ -1740,7 +1841,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                   <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexShrink: 0 }}>
                     <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>
                       <div style={{ fontSize: 13, fontWeight: 800, color: P.textStrong }}>
-                        ₹{item.closePrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                        ₹{closePrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                       </div>
                       <div style={{ fontSize: 11, fontWeight: 700, color: isUp ? P.green : P.red }}>
                         {formatSignedPct(item.priceChgPct)}
@@ -1792,9 +1893,9 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                     fontWeight: 600,
                   }}
                 >
-                  <span>Vol {item.volRatio.toFixed(2)}x</span>
-                  <span>Deliv ₹{item.delivValueCr.toFixed(1)} Cr</span>
-                  <span style={{ color: P.accentText, fontWeight: 800 }}>Score {Math.round(item.accumulationScore)}</span>
+                  <span>Vol {volRatio.toFixed(2)}x</span>
+                  <span>Deliv ₹{delivValueCr.toFixed(1)} Cr</span>
+                  <span style={{ color: P.accentText, fontWeight: 800 }}>Score {Math.round(accumulationScore)}</span>
                 </div>
               </div>
             );

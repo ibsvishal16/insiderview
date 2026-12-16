@@ -19,6 +19,7 @@ import {
   type SyncedOptionContractMeta,
 } from '../services/trading/DualPaperAccounts';
 import {
+  CRYPTO_247_SYMBOLS,
   alignMobileCandleBucketOpenMs,
   getMobileCandleCloseTimeMs,
   isForexWeekendClosedUtcForAlign,
@@ -282,12 +283,14 @@ export async function fetchMobileOhlcCandles(
             };
           }
         }
-      } catch {
+      } catch (err) {
+        if (signal?.aborted) throw err;
         // Fall through cleanly to underlying + Black-Scholes derived candles
       }
     }
 
     if (cleanWorkerOpt) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const uQs = new URLSearchParams({
         provider: isCoinDcxOpt ? 'BINANCE_SPOT' : 'FYERS',
         symbol: underlyingQuerySym,
@@ -303,12 +306,20 @@ export async function fetchMobileOhlcCandles(
       });
       if (expiry) ocQs.set('expiry', expiry);
 
-      const [uRes, ocRes] = await Promise.allSettled([
+      const requests: Array<Promise<Response>> = [
         fetchWithTimeout(fetchFn, `${cleanWorkerOpt}/api/market/candles?${uQs.toString()}`, 10_000, signal),
-        fetchWithTimeout(fetchFn, `${cleanWorkerOpt}/api/options/chain?${ocQs.toString()}`, 9_000, signal),
-      ]);
+      ];
+      if (!safeEndTimeMs) {
+        requests.push(
+          fetchWithTimeout(fetchFn, `${cleanWorkerOpt}/api/options/chain?${ocQs.toString()}`, 9_000, signal),
+        );
+      }
+      const settled = await Promise.allSettled(requests);
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const uRes = settled[0];
+      const ocRes = settled[1];
 
-      if (uRes.status === 'fulfilled' && uRes.value.ok) {
+      if (uRes && uRes.status === 'fulfilled' && uRes.value.ok) {
         try {
           const uJson = (await uRes.value.json()) as {
             ok?: boolean;
@@ -322,7 +333,7 @@ export async function fetchMobileOhlcCandles(
         }
       }
 
-      if (ocRes.status === 'fulfilled' && ocRes.value.ok) {
+      if (ocRes && ocRes.status === 'fulfilled' && ocRes.value.ok) {
         try {
           const ocJson = (await ocRes.value.json()) as {
             strikes?: Array<{
@@ -345,8 +356,12 @@ export async function fetchMobileOhlcCandles(
       symbol: canonicalOptSym,
       timeframe,
       limit: Math.min(limit, 300),
-      basePrice: liveLtp,
+      basePrice: safeEndTimeMs ? undefined : liveLtp,
       iv: liveIv,
+      strikeOverride: strike > 0 ? strike : undefined,
+      optionTypeOverride: side,
+      expiryMsOverride: meta?.expiryMs,
+      skipLiveAnchor: Boolean(safeEndTimeMs),
       underlyingCandles: underlyingBars.length > 0 ? underlyingBars : undefined,
     });
 
@@ -438,6 +453,7 @@ export async function fetchMobileOhlcCandles(
         workerErrorDetail = ` (HTTP ${res.status})`;
       }
     } catch (err) {
+      if (signal?.aborted) throw err;
       workerErrorDetail = err instanceof Error ? ` (${err.message})` : '';
       // Fall back to direct Binance public REST for Crypto
     }
@@ -584,18 +600,13 @@ export async function fetchWatchlistLiveQuotes(
     }
   }
 
-  // 2. Direct Binance Vision 24hr batch fallback only for Binance-compatible USDT/BTC spot pairs
+  // 2. Direct Binance Vision 24hr batch fallback strictly for Binance Spot pairs (avoids HTTP 400 on CoinDCX-only tokens)
   const wantCryptoScope = !allowedScopes || allowedScopes.has('CRYPTO');
   const missingSpotSymbols = wantCryptoScope
     ? Array.from(
         new Set(
           entries
-            .filter(
-              (e) =>
-                !out[e.id] &&
-                (e.provider === 'BINANCE_SPOT' ||
-                  (e.provider === 'COINDCX_SPOT' && /(USDT|BTC|ETH|USDC|BNB)$/.test(e.symbol) && !e.symbol.endsWith('INR'))),
-            )
+            .filter((e) => !out[e.id] && e.provider === 'BINANCE_SPOT')
             .map((e) => e.symbol),
         ),
       )
@@ -753,7 +764,7 @@ export function subscribeMobileLiveCandle(
   let closed = false;
   const cleanWorker = cloudWorkerUrl.trim().replace(/\/+$/, '');
   const symUpper = entry.symbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const isCryptoCfd = entry.provider === 'EXNESS_API' && (symUpper === 'BTCUSD' || symUpper === 'ETHUSD');
+  const isCryptoCfd = entry.provider === 'EXNESS_API' && CRYPTO_247_SYMBOLS.has(symUpper);
   const isForex = entry.provider === 'EXNESS_API' && !isCryptoCfd;
   const isNse = entry.provider === 'FYERS' || entry.provider === 'NSE';
 
@@ -863,16 +874,25 @@ export function subscribeMobileLiveCandle(
     const strike = entry.optionMeta?.strike || parsedOptStream?.strike || 0;
     const side: 'CALL' | 'PUT' = entry.optionMeta?.side || parsedOptStream?.side || 'CALL';
     let optPollTimer: number | null = null;
+    let optInFlight = false;
+    let optAbort: AbortController | null = null;
+    let lastCumOptionVol: number | null = null;
 
     const pollOptionLtp = async () => {
-      if (closed || !cleanWorker || !appIsActive) return;
+      if (closed || !cleanWorker || !appIsActive || optInFlight) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (!isCoinDcxOpt && !isNseMarketOpenIst()) return;
+      optInFlight = true;
+      const ac = new AbortController();
+      optAbort = ac;
+      const timeoutId = typeof window !== 'undefined' ? window.setTimeout(() => ac.abort(), 8_000) : null;
       try {
         // Fast 1-symbol live FYERS quote when canonical FYERS option symbol is known
         const fyersSym = !isCoinDcxOpt ? entry.optionMeta?.fyersContractSymbol : undefined;
         if (fyersSym) {
           const qRes = await fetch(
             `${cleanWorker}/api/market/quote?provider=FYERS&symbol=${encodeURIComponent(fyersSym)}&live=1`,
-            { headers: { Accept: 'application/json' } },
+            { headers: { Accept: 'application/json' }, signal: ac.signal },
           );
           if (qRes.ok && !closed) {
             const qJson = (await qRes.json()) as {
@@ -901,6 +921,7 @@ export function subscribeMobileLiveCandle(
         if (expiry) qs.set('expiry', expiry);
         const res = await fetch(`${cleanWorker}/api/options/chain?${qs.toString()}`, {
           headers: { Accept: 'application/json' },
+          signal: ac.signal,
         });
         if (!res.ok || closed) return;
         const data = (await res.json()) as {
@@ -913,9 +934,17 @@ export function subscribeMobileLiveCandle(
         const row = data.strikes?.find((r) => Math.abs(r.strike - strike) < 0.0001);
         const leg = side === 'CALL' ? row?.call : row?.put;
         if (leg && typeof leg.ltp === 'number' && leg.ltp > 0) {
+          const nextCumVol = Number(leg.volume);
+          let deltaVol = 0;
+          if (Number.isFinite(nextCumVol) && nextCumVol >= 0) {
+            if (lastCumOptionVol !== null && nextCumVol > lastCumOptionVol) {
+              deltaVol = nextCumVol - lastCumOptionVol;
+            }
+            lastCumOptionVol = nextCumVol;
+          }
           applyLivePriceTick(
             leg.ltp,
-            Number(leg.volume) || 0,
+            deltaVol,
             Date.now(),
             typeof leg.bid === 'number' ? leg.bid : null,
             typeof leg.ask === 'number' ? leg.ask : null,
@@ -925,13 +954,16 @@ export function subscribeMobileLiveCandle(
         }
       } catch {
         // non-fatal
+      } finally {
+        if (timeoutId !== null && typeof window !== 'undefined') window.clearTimeout(timeoutId);
+        if (optAbort === ac) optAbort = null;
+        optInFlight = false;
       }
     };
 
     void pollOptionLtp();
     if (typeof window !== 'undefined') {
       optPollTimer = window.setInterval(() => {
-        if (!isCoinDcxOpt && !isNseMarketOpenIst()) return;
         void pollOptionLtp();
       }, 6_000);
     }
@@ -943,6 +975,7 @@ export function subscribeMobileLiveCandle(
 
     return () => {
       closed = true;
+      optAbort?.abort();
       if (optPollTimer !== null && typeof window !== 'undefined') {
         window.clearInterval(optPollTimer);
       }
@@ -963,6 +996,17 @@ export function subscribeMobileLiveCandle(
     return false;
   };
 
+  const pollOnceGuard = () =>
+    closed || !appIsActive || (typeof document !== 'undefined' && document.hidden) || (typeof navigator !== 'undefined' && navigator.onLine === false);
+
+  let sessionWakeTimer: number | null = null;
+  const stopSessionWakeTimer = () => {
+    if (sessionWakeTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(sessionWakeTimer);
+      sessionWakeTimer = null;
+    }
+  };
+
   const stopWorkerQuotePoller = () => {
     if (pollTimer !== null && typeof window !== 'undefined') {
       window.clearInterval(pollTimer);
@@ -971,6 +1015,7 @@ export function subscribeMobileLiveCandle(
   };
 
   const stopWorkerSseStream = () => {
+    stopSessionWakeTimer();
     if (sseReconnectTimer !== null && typeof window !== 'undefined') {
       window.clearTimeout(sseReconnectTimer);
       sseReconnectTimer = null;
@@ -993,7 +1038,7 @@ export function subscribeMobileLiveCandle(
     if (entry.provider === 'DERIBIT') return;
     let inFlight = false;
     const pollOnce = async () => {
-      if (closed || !appIsActive || inFlight || (typeof document !== 'undefined' && document.hidden)) return;
+      if (pollOnceGuard() || inFlight) return;
       if (isMarketClosedNow()) return;
       inFlight = true;
       try {
@@ -1006,7 +1051,7 @@ export function subscribeMobileLiveCandle(
           `${cleanWorker}/api/market/quote?provider=${encodeURIComponent(entry.provider)}&symbol=${encodeURIComponent(entry.symbol)}${pairQ}&live=1`,
           4_500,
         );
-        if (!res.ok) return;
+        if (!res.ok || closed) return;
         const q = (await res.json()) as {
           ok?: boolean;
           price?: number;
@@ -1014,7 +1059,7 @@ export function subscribeMobileLiveCandle(
           ask?: number | null;
           updatedAtMs?: number;
         };
-        if (!q.ok || typeof q.price !== 'number' || !Number.isFinite(q.price) || q.price <= 0) return;
+        if (closed || !q.ok || typeof q.price !== 'number' || !Number.isFinite(q.price) || q.price <= 0) return;
         callbacks?.onStateChange?.('CONNECTED', 'REST_FALLBACK');
         applyLivePriceTick(
           q.price,
@@ -1025,7 +1070,9 @@ export function subscribeMobileLiveCandle(
           'cloudflare_edge',
         );
       } catch {
-        callbacks?.onStateChange?.('RECONNECTING', 'REST_FALLBACK');
+        if (!closed) {
+          callbacks?.onStateChange?.('RECONNECTING', 'REST_FALLBACK');
+        }
       } finally {
         inFlight = false;
       }
@@ -1036,13 +1083,22 @@ export function subscribeMobileLiveCandle(
 
   const startWorkerSseOrPoller = () => {
     if (closed || !appIsActive || !cleanWorker || typeof window === 'undefined' || entry.provider === 'DERIBIT') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (typeof EventSource === 'undefined') {
       startWorkerQuotePoller();
       return;
     }
     if (sseSource) return;
     if (typeof document !== 'undefined' && document.hidden) return;
-    if (isMarketClosedNow()) return;
+    if (isMarketClosedNow()) {
+      if (sessionWakeTimer === null) {
+        sessionWakeTimer = window.setTimeout(() => {
+          sessionWakeTimer = null;
+          if (!closed && appIsActive) startWorkerSseOrPoller();
+        }, 30_000);
+      }
+      return;
+    }
 
     const pairQ =
       entry.providerPair && (entry.provider === 'COINDCX_SPOT' || entry.provider === 'COINDCX_FUTURES')
@@ -1400,6 +1456,7 @@ export function subscribeMobileLiveCandle(
                 if (!isMobileLiveTickPlausible(prevSame.close, close, entry)) return;
                 markTickReceived();
                 const openTimeMs = alignMobileCandleBucketOpenMs(rawOpenTimeMs, timeframe, entry);
+                if (openTimeMs < prevSame.openTimeMs) return;
                 const nowMs = Date.now();
                 const isSameBar = prevSame.openTimeMs === openTimeMs;
                 const kVolRaw = Number(k.v ?? 0);
@@ -1415,7 +1472,7 @@ export function subscribeMobileLiveCandle(
                   high: isSameBar ? Math.max(kHigh, prevSame.high) : kHigh,
                   low: isSameBar ? Math.min(kLow, prevSame.low) : kLow,
                   close,
-                  volume: isSameBar ? Math.max(kVol, prevSame.volume) : kVol,
+                  volume: kVol > 0 ? kVol : isSameBar ? prevSame.volume : 0,
                   isComplete: Boolean(k.x),
                   source: 'binance_ws',
                   ingestedAt: new Date(nowMs).toISOString(),
@@ -1563,8 +1620,18 @@ export function subscribeMobileLiveCandle(
         connectWs();
       }
     };
+    const onOffline = () => {
+      if (closed) return;
+      if (reconnectTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      closeCurrentSocket();
+      stopAllEdgeFallbacks();
+    };
     if (typeof window !== 'undefined') {
       window.addEventListener('online', onOnline);
+      window.addEventListener('offline', onOffline);
     }
     const disposeAppState = registerMobileAppStateChange((isActive) => {
       if (closed) return;
@@ -1594,6 +1661,7 @@ export function subscribeMobileLiveCandle(
       stopAllEdgeFallbacks();
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', onOnline);
+        window.removeEventListener('offline', onOffline);
         if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       }
     };
@@ -1606,8 +1674,14 @@ export function subscribeMobileLiveCandle(
       startWorkerSseOrPoller();
     }
   };
+  const onOfflineForexNse = () => {
+    if (!closed) {
+      stopAllEdgeFallbacks();
+    }
+  };
   if (typeof window !== 'undefined') {
     window.addEventListener('online', onOnlineForexNse);
+    window.addEventListener('offline', onOfflineForexNse);
   }
   const disposeForexAppState = registerMobileAppStateChange((isActive) => {
     if (closed) return;
@@ -1628,6 +1702,7 @@ export function subscribeMobileLiveCandle(
     stopAllEdgeFallbacks();
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', onOnlineForexNse);
+      window.removeEventListener('offline', onOfflineForexNse);
     }
   };
 }

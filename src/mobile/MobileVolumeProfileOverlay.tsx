@@ -139,6 +139,8 @@ interface DevelopingCurvePrices {
 
 interface CachedViewportCompute {
   sig: string;
+  structuralSig: string;
+  computedAtMs: number;
   visibleStats: ProfileBinStats | null;
   dayGroups: SessionGroupComputed[];
   weekGroups: SessionGroupComputed[];
@@ -255,6 +257,7 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
   ({ controller, candles, config, pricePrecision, provider = '' }) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const computeCacheRef = useRef<CachedViewportCompute | null>(null);
+    const lastDrawnSigRef = useRef<string>('');
     const rafIdRef = useRef<number | null>(null);
 
     const anyEnabled =
@@ -296,15 +299,21 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
       const dpr = Math.max(1, Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1));
       const devW = Math.round(cssW * dpr);
       const devH = Math.round(cssH * dpr);
-      if (canvas.width !== devW) canvas.width = devW;
-      if (canvas.height !== devH) canvas.height = devH;
+      const sizeChanged = canvas.width !== devW || canvas.height !== devH;
 
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, cssW, cssH);
-
-      if (!ctrl || !active || barList.length < 3) return;
+      if (!ctrl || !active || barList.length < 3) {
+        if (lastDrawnSigRef.current !== 'EMPTY' || sizeChanged) {
+          if (canvas.width !== devW) canvas.width = devW;
+          if (canvas.height !== devH) canvas.height = devH;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, cssW, cssH);
+          }
+          lastDrawnSigRef.current = 'EMPTY';
+        }
+        return;
+      }
 
       const bounds = ctrl.getPlotAreaBounds();
       if (bounds.width <= 10 || bounds.height <= 10) return;
@@ -323,10 +332,17 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
       const isNse = prov === 'FYERS' || prov === 'NSE';
       const lastVisible = barList[toIdx];
       const activeKey = `${cfg.vrvp ? 1 : 0}${cfg.svp ? 1 : 0}${cfg.pvp ? 1 : 0}${cfg.vdp ? 1 : 0}${cfg.developingLevels ? 1 : 0}${cfg.tpo ? 1 : 0}`;
-      const sig = `${fromIdx}:${toIdx}:${barList.length}:${isNse ? 1 : 0}:${activeKey}:${lastVisible.openTimeMs}:${lastVisible.close.toFixed(4)}:${lastVisible.volume.toFixed(2)}`;
+      const structuralSig = `${fromIdx}:${toIdx}:${barList.length}:${isNse ? 1 : 0}:${activeKey}:${lastVisible.openTimeMs}`;
+      const sig = `${structuralSig}:${lastVisible.close.toFixed(4)}:${lastVisible.volume.toFixed(2)}`;
+      const viewportSig = ctrl.getViewportSyncSignature?.() ?? `${fromIdx}:${toIdx}:${bounds.width}:${bounds.height}`;
+      const nowMs = Date.now();
 
       let computed = computeCacheRef.current;
-      if (!computed || computed.sig !== sig) {
+      if (
+        !computed ||
+        computed.structuralSig !== structuralSig ||
+        (computed.sig !== sig && nowMs - computed.computedAtMs >= 1_000)
+      ) {
         const visibleSlice = barList.slice(fromIdx, toIdx + 1);
         const visibleStats = cfg.vrvp || cfg.vdp ? computeProfileBins(visibleSlice, 34, 'volume') : null;
         const needDayVol = cfg.svp || cfg.developingLevels;
@@ -338,9 +354,32 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
           ? buildSessionGroups(visibleSlice, 'week', isNse, true, false)
           : [];
         const developingCurves = cfg.developingLevels ? buildDevelopingCurves(dayGroups) : [];
-        computed = { sig, visibleStats, dayGroups, weekGroups, developingCurves };
+        computed = {
+          sig,
+          structuralSig,
+          computedAtMs: nowMs,
+          visibleStats,
+          dayGroups,
+          weekGroups,
+          developingCurves,
+        };
         computeCacheRef.current = computed;
       }
+
+      // Skip redundant full canvas clear + repaint when viewport & bin data are unchanged (e.g. crosshair moves)
+      const fullDrawSig = `${viewportSig}|${computed.sig}|${devW}x${devH}|${prec}`;
+      if (!sizeChanged && lastDrawnSigRef.current === fullDrawSig) {
+        return;
+      }
+      lastDrawnSigRef.current = fullDrawSig;
+
+      if (canvas.width !== devW) canvas.width = devW;
+      if (canvas.height !== devH) canvas.height = devH;
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
 
       const plotLeft = bounds.left;
       const plotTop = bounds.top;
@@ -490,19 +529,21 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
 
           if (showLabels) {
             const labelStr = `${styleMode === 'delta' ? 'Δ-POC ' : styleMode === 'tpo' ? 'TPO ' : 'POC '}${pocPrice.toFixed(prec)}`;
+            ctx.font = '700 9px system-ui, -apple-system, Roboto, sans-serif';
+            const measuredW = typeof ctx.measureText === 'function' ? ctx.measureText(labelStr).width : labelStr.length * 5.6;
+            const boxW = Math.min(Math.max(66, Math.ceil(measuredW) + 10), Math.max(72, bounds.width - 8));
             const boxX = Math.max(
               plotLeft + 4,
-              Math.min(plotRight - 92, anchorMode === 'right_edge' ? plotRight - 92 : anchorX + 4),
+              Math.min(plotRight - boxW - 4, anchorMode === 'right_edge' ? plotRight - boxW - 4 : anchorX + 4),
             );
             const boxY = Math.max(plotTop + 2, Math.min(plotBottom - 16, pocY - 15));
             ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-            ctx.fillRect(boxX, boxY, 88, 14);
+            ctx.fillRect(boxX, boxY, boxW, 14);
             ctx.strokeStyle = '#F59E0B';
             ctx.lineWidth = 0.7;
-            ctx.strokeRect(boxX, boxY, 88, 14);
+            ctx.strokeRect(boxX, boxY, boxW, 14);
             ctx.fillStyle = '#FBBF24';
-            ctx.font = '700 9px system-ui, -apple-system, Roboto, sans-serif';
-            ctx.fillText(labelStr, boxX + 4, boxY + 10);
+            ctx.fillText(labelStr, boxX + 5, boxY + 10);
           }
         }
       };
@@ -641,6 +682,19 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
         }
       };
     }, [controller, anyEnabled]);
+
+    // Release GPU canvas backing store cleanly on unmount
+    useEffect(() => {
+      return () => {
+        const c = canvasRef.current;
+        if (c) {
+          c.width = 0;
+          c.height = 0;
+        }
+        computeCacheRef.current = null;
+        lastDrawnSigRef.current = '';
+      };
+    }, []);
 
     if (!controller || !anyEnabled || candles.length < 3) return null;
 

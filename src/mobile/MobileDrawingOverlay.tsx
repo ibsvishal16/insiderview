@@ -117,6 +117,7 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
   const pendingDraftMoveRef = useRef<{ x: number; y: number } | null>(null);
   const draftMoveRafRef = useRef<number | null>(null);
   const repaintRafIdRef = useRef<number | null>(null);
+  const lastViewportSigRef = useRef<string>('');
   const winDragCleanupRef = useRef<(() => void) | null>(null);
   const lastBodyTapRef = useRef<{ id: string; timeMs: number; x: number; y: number }>({
     id: '',
@@ -135,6 +136,14 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
   };
 
   useEffect(() => {
+    if (dragRef.current) {
+      finishActiveDragRef.current(dragRef.current.pointerId);
+    }
+    if (draftMoveRafRef.current !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(draftMoveRafRef.current);
+      draftMoveRafRef.current = null;
+    }
+    pendingDraftMoveRef.current = null;
     setDraftPoints([]);
     setHoverPoint(null);
     setPendingTextPoint(null);
@@ -177,17 +186,34 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
     };
   }, [controller]);
 
+  const hasRenderableDrawings = drawings.some(
+    (d) =>
+      d.visible !== false &&
+      (isSameInstrumentId(d.instrumentId, instrumentId) ||
+        d.instrumentId === `SYM:${instrumentId.split(':').pop() || ''}`),
+  );
+  const shouldTrackViewportPaint = hasRenderableDrawings || draftPoints.length > 0 || isDragActive;
+
   // Repaint SVG drawings once per animation frame in lockstep with chart pan/zoom/candles
+  // (skipped completely when no drawings exist on this chart or viewport signature hasn't changed!)
   useEffect(() => {
-    if (!controller) return;
+    if (!controller || !shouldTrackViewportPaint) return;
+    lastViewportSigRef.current = controller.getViewportSyncSignature?.() ?? '';
     const scheduleRepaint = () => {
       if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
-        setRenderTick((t) => (t + 1) % 1_000_000);
+        const sig = controller.getViewportSyncSignature?.() ?? '';
+        if (!sig || sig !== lastViewportSigRef.current) {
+          lastViewportSigRef.current = sig;
+          setRenderTick((t) => (t + 1) % 1_000_000);
+        }
         return;
       }
       if (repaintRafIdRef.current !== null) return;
       repaintRafIdRef.current = window.requestAnimationFrame(() => {
         repaintRafIdRef.current = null;
+        const sig = controller.getViewportSyncSignature?.() ?? '';
+        if (sig && sig === lastViewportSigRef.current) return;
+        lastViewportSigRef.current = sig;
         setRenderTick((t) => (t + 1) % 1_000_000);
       });
     };
@@ -203,7 +229,7 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
         repaintRafIdRef.current = null;
       }
     };
-  }, [controller]);
+  }, [controller, shouldTrackViewportPaint]);
 
   const toChartPoint = (clientX: number, clientY: number, clampInside = false): ChartPoint | null => {
     if (!controller || !svgRef.current) return null;
@@ -669,6 +695,11 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (draftMoveRafRef.current !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(draftMoveRafRef.current);
+      draftMoveRafRef.current = null;
+    }
+    pendingDraftMoveRef.current = null;
     if (dragRef.current) {
       finishActiveDrag(e.pointerId);
       return;
@@ -917,7 +948,11 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
         <g key={d.id} opacity={opacity}>
           <g
             onPointerDown={(e) => startBodyDrag(e, d)}
-            style={{ pointerEvents: isSelectMode ? (d.locked ? 'stroke' : 'all') : 'none', touchAction: 'none', cursor: d.locked ? 'pointer' : 'move' }}
+            style={{
+              pointerEvents: isSelectMode ? (isSelected && !d.locked ? 'all' : 'stroke') : 'none',
+              touchAction: 'none',
+              cursor: d.locked ? 'pointer' : 'move',
+            }}
           >
             {d.showFill !== false && (
               <rect
@@ -1159,10 +1194,32 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
       }
       const pAnchor = toSvgPoint(d.points[0].timeSec, d.points[0].price);
       if (vwapPts.length >= 2) {
+        // Clip Anchored VWAP polyline to visible viewport window + decimate for 60 FPS SVG rendering
+        const visRange = controller.getVisibleLogicalRange();
+        let visStartSec = -Infinity;
+        let visEndSec = Infinity;
+        if (visRange && candles.length > 0) {
+          const loIdx = Math.max(0, Math.floor(visRange.from) - 2);
+          const hiIdx = Math.min(candles.length - 1, Math.ceil(visRange.to) + 2);
+          if (loIdx <= hiIdx) {
+            visStartSec = Math.floor(candles[loIdx].openTimeMs / 1000);
+            visEndSec = Math.floor(candles[hiIdx].openTimeMs / 1000);
+          }
+        }
+        const clippedPts = vwapPts.filter((vp) => vp.timeSec >= visStartSec && vp.timeSec <= visEndSec);
+        const sourcePts = clippedPts.length >= 2 ? clippedPts : vwapPts;
+        const maxPolyPts = Math.max(120, Math.round(bounds.width * 1.5));
+        const stride = sourcePts.length > maxPolyPts ? Math.ceil(sourcePts.length / maxPolyPts) : 1;
         const pts: string[] = [];
-        for (const vp of vwapPts) {
+        for (let i = 0; i < sourcePts.length; i += stride) {
+          const vp = sourcePts[i];
           const coord = toSvgPoint(vp.timeSec, vp.price);
           if (coord) pts.push(`${coord.x.toFixed(1)},${coord.y.toFixed(1)}`);
+        }
+        if (stride > 1 && sourcePts.length > 0) {
+          const lastVp = sourcePts[sourcePts.length - 1];
+          const lastCoord = toSvgPoint(lastVp.timeSec, lastVp.price);
+          if (lastCoord) pts.push(`${lastCoord.x.toFixed(1)},${lastCoord.y.toFixed(1)}`);
         }
         if (pts.length >= 2) {
           return {
@@ -1452,15 +1509,21 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
           <g key={d.id} opacity={opacity}>
             <g
               onPointerDown={(e) => startBodyDrag(e, d)}
-              style={{ pointerEvents: boxPointerStyle, touchAction: 'none', cursor: 'move' }}
+              style={{
+                pointerEvents: isSelectMode ? (isSelected && !d.locked ? 'all' : 'stroke') : 'none',
+                touchAction: 'none',
+                cursor: 'move',
+              }}
             >
-              <rect
-                x={xStart}
-                y={Math.min(p1.y, p2.y)}
-                width={Math.max(4, xEnd - xStart)}
-                height={Math.max(8, Math.abs(p2.y - p1.y))}
-                fill="transparent"
-              />
+              {isSelected && (
+                <rect
+                  x={xStart}
+                  y={Math.min(p1.y, p2.y)}
+                  width={Math.max(4, xEnd - xStart)}
+                  height={Math.max(8, Math.abs(p2.y - p1.y))}
+                  fill="transparent"
+                />
+              )}
               {fibRatios.map((lv) => {
                 const ratio = lv.ratio;
                 const levelPrice = d.points[1].price - priceDiff * ratio;
@@ -1469,6 +1532,14 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
                 const lvCol = lv.color || (ratio === 0.5 || ratio === 0.618 ? '#F59E0B' : color);
                 return (
                   <g key={ratio}>
+                    <line
+                      x1={xStart}
+                      y1={ly}
+                      x2={xEnd}
+                      y2={ly}
+                      stroke="transparent"
+                      strokeWidth={22}
+                    />
                     <line
                       x1={xStart}
                       y1={ly}
@@ -1503,15 +1574,31 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
     let y2 = p2.y;
     if (Math.abs(p2.x - p1.x) > 0.5) {
       const slope = (p2.y - p1.y) / (p2.x - p1.x);
-      if (d.tool === 'ray' || d.extendRight || d.extendAll) {
-        const edgeX = d.tool === 'ray' ? (p2.x > p1.x ? rightAxisX : bounds.left) : rightAxisX;
+      if (d.tool === 'ray') {
+        const edgeX = p2.x > p1.x ? rightAxisX : bounds.left;
         x2 = edgeX;
         y2 = p1.y + slope * (edgeX - p1.x);
-      }
-      if (d.extendLeft || d.extendAll) {
-        const edgeLeftX = bounds.left;
-        x1 = edgeLeftX;
-        y1 = p1.y + slope * (edgeLeftX - p1.x);
+        if (d.extendLeft || d.extendAll) {
+          const oppEdgeX = p2.x > p1.x ? bounds.left : rightAxisX;
+          x1 = oppEdgeX;
+          y1 = p1.y + slope * (oppEdgeX - p1.x);
+        }
+      } else {
+        // Normalize left-to-right endpoints so right-to-left drawn trendlines extend cleanly
+        const leftPt = p1.x <= p2.x ? p1 : p2;
+        const rightPt = p1.x <= p2.x ? p2 : p1;
+        x1 = leftPt.x;
+        y1 = leftPt.y;
+        x2 = rightPt.x;
+        y2 = rightPt.y;
+        if (d.extendRight || d.extendAll) {
+          x2 = rightAxisX;
+          y2 = leftPt.y + slope * (rightAxisX - leftPt.x);
+        }
+        if (d.extendLeft || d.extendAll) {
+          x1 = bounds.left;
+          y1 = leftPt.y + slope * (bounds.left - leftPt.x);
+        }
       }
     }
 
@@ -1581,8 +1668,16 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={(e) => {
+          if (draftMoveRafRef.current !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+            window.cancelAnimationFrame(draftMoveRafRef.current);
+            draftMoveRafRef.current = null;
+          }
+          pendingDraftMoveRef.current = null;
           isBrushDrawingRef.current = false;
+          brushPointsRef.current = [];
           pressDraftStartPxRef.current = null;
+          setDraftPoints([]);
+          setHoverPoint(null);
           if (dragRef.current) finishActiveDrag(e.pointerId);
         }}
         style={{

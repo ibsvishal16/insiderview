@@ -211,7 +211,7 @@ export function registerNativeUpdateProgressListener(
   let disposed = false;
   try {
     const maybePromise = nativePlugin.addListener('updateDownloadProgress', (data) => {
-      if (!data) return;
+      if (disposed || !data) return;
       onProgress({
         stage: data.stage || 'downloading',
         progress: Number(data.progress) || 0,
@@ -221,13 +221,15 @@ export function registerNativeUpdateProgressListener(
       });
     });
     if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-      void (maybePromise as Promise<{ remove: () => Promise<void> }>).then((h) => {
-        if (disposed) {
-          void h.remove();
-        } else {
-          handleRef = h;
-        }
-      });
+      void (maybePromise as Promise<{ remove: () => Promise<void> }>)
+        .then((h) => {
+          if (disposed) {
+            void Promise.resolve(h.remove()).catch(() => {});
+          } else {
+            handleRef = h;
+          }
+        })
+        .catch(() => {});
     } else if (maybePromise && typeof (maybePromise as { remove?: unknown }).remove === 'function') {
       handleRef = maybePromise as { remove: () => void };
     }
@@ -401,6 +403,7 @@ export function registerAndroidHardwareBack(onBack: () => boolean): () => void {
   let disposed = false;
   try {
     const maybePromise = appPlugin.addListener('backButton', (data) => {
+      if (disposed) return;
       const handled = onBack();
       if (handled) return;
       if (data?.canGoBack && window.history.length > 1) {
@@ -414,13 +417,15 @@ export function registerAndroidHardwareBack(onBack: () => boolean): () => void {
       }
     });
     if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-      void (maybePromise as Promise<{ remove: () => Promise<void> }>).then((h) => {
-        if (disposed) {
-          void h.remove();
-        } else {
-          handleRef = h;
-        }
-      });
+      void (maybePromise as Promise<{ remove: () => Promise<void> }>)
+        .then((h) => {
+          if (disposed) {
+            void Promise.resolve(h.remove()).catch(() => {});
+          } else {
+            handleRef = h;
+          }
+        })
+        .catch(() => {});
     } else if (maybePromise && typeof (maybePromise as { remove?: unknown }).remove === 'function') {
       handleRef = maybePromise as { remove: () => void };
     }
@@ -441,10 +446,20 @@ export function registerMobileAppStateChange(onChange: (isActive: boolean) => vo
   const appPlugin = getCap()?.Plugins?.App;
   let handleRef: { remove: () => void | Promise<void> } | null = null;
   let disposed = false;
+  // Deduplicate simultaneous Capacitor `appStateChange` + DOM `visibilitychange` events on Android resume
+  let lastActive: boolean | null =
+    typeof document !== 'undefined' ? !document.hidden : null;
+
+  const emitActive = (nextActive: boolean) => {
+    if (disposed) return;
+    if (lastActive === nextActive) return;
+    lastActive = nextActive;
+    onChange(nextActive);
+  };
 
   const onVis = () => {
     if (typeof document !== 'undefined') {
-      onChange(!document.hidden);
+      emitActive(!document.hidden);
     }
   };
   if (typeof document !== 'undefined') {
@@ -455,17 +470,19 @@ export function registerMobileAppStateChange(onChange: (isActive: boolean) => vo
     try {
       const maybePromise = appPlugin.addListener('appStateChange', (data) => {
         if (typeof data?.isActive === 'boolean') {
-          onChange(data.isActive);
+          emitActive(data.isActive);
         }
       });
       if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-        void (maybePromise as Promise<{ remove: () => Promise<void> }>).then((h) => {
-          if (disposed) {
-            void h.remove();
-          } else {
-            handleRef = h;
-          }
-        });
+        void (maybePromise as Promise<{ remove: () => Promise<void> }>)
+          .then((h) => {
+            if (disposed) {
+              void Promise.resolve(h.remove()).catch(() => {});
+            } else {
+              handleRef = h;
+            }
+          })
+          .catch(() => {});
       } else if (maybePromise && typeof (maybePromise as { remove?: unknown }).remove === 'function') {
         handleRef = maybePromise as { remove: () => void };
       }
@@ -496,18 +513,20 @@ export function registerMobileAppUrlOpen(onUrl: (url: string) => void): () => vo
   let disposed = false;
   try {
     const maybePromise = appPlugin.addListener('appUrlOpen', (data) => {
-      if (typeof data?.url === 'string' && data.url) {
+      if (!disposed && typeof data?.url === 'string' && data.url) {
         onUrl(data.url);
       }
     });
     if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-      void (maybePromise as Promise<{ remove: () => Promise<void> }>).then((h) => {
-        if (disposed) {
-          void h.remove();
-        } else {
-          handleRef = h;
-        }
-      });
+      void (maybePromise as Promise<{ remove: () => Promise<void> }>)
+        .then((h) => {
+          if (disposed) {
+            void Promise.resolve(h.remove()).catch(() => {});
+          } else {
+            handleRef = h;
+          }
+        })
+        .catch(() => {});
     } else if (maybePromise && typeof (maybePromise as { remove?: unknown }).remove === 'function') {
       handleRef = maybePromise as { remove: () => void };
     }
@@ -574,6 +593,7 @@ export async function runMobileGoogleOAuthFlow(opts: {
       });
 
       const deadline = Math.min(init.expiresAtMs, Date.now() + 180_000);
+      let consecutiveTransientErrors = 0;
       while (!abortRef.current && Date.now() < deadline) {
         await new Promise<void>((resolve) => {
           const t = setTimeout(() => {
@@ -587,7 +607,20 @@ export async function runMobileGoogleOAuthFlow(opts: {
           };
         });
         if (abortRef.current) break;
-        const poll = await cloudClient.pollGoogleOAuth(init.state);
+        let poll;
+        try {
+          poll = await cloudClient.pollGoogleOAuth(init.state);
+          consecutiveTransientErrors = 0;
+        } catch (err) {
+          // Android frequently suspends background network sockets while user is in Chrome Custom Tab
+          consecutiveTransientErrors += 1;
+          if (consecutiveTransientErrors >= 8) {
+            onInfo?.(null);
+            onError?.(err instanceof Error ? err.message : 'Network interrupted during Google Sign-In.');
+            return;
+          }
+          continue;
+        }
         if (poll.status === 'pending') continue;
         if (poll.status === 'completed') {
           onAuthenticated();
@@ -596,6 +629,10 @@ export async function runMobileGoogleOAuthFlow(opts: {
         onInfo?.(null);
         onError?.(poll.error || 'Google Sign-In did not complete.');
         return;
+      }
+      if (!abortRef.current) {
+        onInfo?.(null);
+        onError?.('Google Sign-In timed out. Please try again.');
       }
       return;
     }
@@ -644,29 +681,51 @@ export async function runMobileGoogleOAuthFlow(opts: {
 
     const deadline = Math.min(init.expiresAtMs, Date.now() + 180_000);
     let closedGracePolls = 0;
+    let consecutiveTransientErrors = 0;
+    let completed = false;
     while (!abortRef.current && !resolvedViaMsg && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 900));
       if (abortRef.current || resolvedViaMsg) break;
       const wasClosed = Boolean(popup && popup.closed);
-      const poll = await cloudClient.pollGoogleOAuth(init.state);
+      let poll;
+      try {
+        poll = await cloudClient.pollGoogleOAuth(init.state);
+        consecutiveTransientErrors = 0;
+      } catch (err) {
+        consecutiveTransientErrors += 1;
+        if (consecutiveTransientErrors >= 6) {
+          onInfo?.(null);
+          onError?.(err instanceof Error ? err.message : 'Network interrupted during Google Sign-In.');
+          completed = true;
+          break;
+        }
+        continue;
+      }
       if (poll.status === 'pending') {
         if (wasClosed) {
           closedGracePolls += 1;
           if (closedGracePolls >= 2) {
             onInfo?.(null);
             onError?.('Google Sign-In window was closed before completing.');
+            completed = true;
             break;
           }
         }
         continue;
       }
       if (poll.status === 'completed') {
+        completed = true;
         onAuthenticated();
         break;
       }
+      completed = true;
       onInfo?.(null);
       onError?.(poll.error || 'Google Sign-In did not complete.');
       break;
+    }
+    if (!abortRef.current && !resolvedViaMsg && !completed) {
+      onInfo?.(null);
+      onError?.('Google Sign-In timed out. Please try again.');
     }
   } catch (err) {
     if (popup && !popup.closed) {
@@ -830,10 +889,12 @@ export function registerNativePushTokenListener(
       }
     });
     if (maybeHandle && typeof (maybeHandle as Promise<unknown>).then === 'function') {
-      void (maybeHandle as Promise<{ remove: () => Promise<void> }>).then((h) => {
-        if (disposed) void h.remove();
-        else handleRef = h;
-      });
+      void (maybeHandle as Promise<{ remove: () => Promise<void> }>)
+        .then((h) => {
+          if (disposed) void Promise.resolve(h.remove()).catch(() => {});
+          else handleRef = h;
+        })
+        .catch(() => {});
     } else if (maybeHandle && typeof (maybeHandle as { remove?: unknown }).remove === 'function') {
       handleRef = maybeHandle as { remove: () => void };
     }

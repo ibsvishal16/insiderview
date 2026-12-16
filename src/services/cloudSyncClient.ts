@@ -18,6 +18,7 @@ import type {
   UserWatchlistCollection,
 } from '../types/market';
 import {
+  getPaperAccountCurrency,
   normalizePaperAccountId,
   normalizePaperWalletsRecord,
   type CloudSyncedPaperAccountsSnapshot,
@@ -451,7 +452,7 @@ export function mergeRemoteEntitiesIntoSnapshot(
                   return {
                     ...p,
                     accountId: acctId,
-                    currency: acctId === 'nse_inr' ? 'INR' : 'USD',
+                    currency: getPaperAccountCurrency(acctId),
                   };
                 })
               : [],
@@ -465,7 +466,7 @@ export function mergeRemoteEntitiesIntoSnapshot(
                   return {
                     ...t,
                     accountId: acctId,
-                    currency: acctId === 'nse_inr' ? 'INR' : 'USD',
+                    currency: getPaperAccountCurrency(acctId),
                   };
                 })
               : [],

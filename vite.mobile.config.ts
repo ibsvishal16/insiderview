@@ -34,6 +34,14 @@ export default defineConfig({
             fs.rmSync(target, { force: true });
           }
         }
+        // Remove manifest link from APK index.html since manifest.webmanifest is web-only
+        if (fs.existsSync(dstHtml)) {
+          const html = fs.readFileSync(dstHtml, 'utf8');
+          const cleaned = html.replace(/\s*<link[^>]*rel=["']manifest["'][^>]*>\s*/gi, '\n');
+          if (cleaned !== html) {
+            fs.writeFileSync(dstHtml, cleaned, 'utf8');
+          }
+        }
       },
     },
   ],
@@ -54,7 +62,7 @@ export default defineConfig({
     outDir: 'dist-mobile',
     emptyOutDir: true,
     sourcemap: false,
-    target: 'es2022',
+    target: ['es2020', 'chrome87', 'safari14'],
     minify: 'esbuild',
     rollupOptions: {
       input: {
@@ -64,7 +72,9 @@ export default defineConfig({
         manualChunks(id) {
           if (id.includes('node_modules')) {
             if (id.includes('lucide-react')) return 'vendor-icons';
-            if (id.includes('react')) return 'vendor-react';
+            if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) {
+              return 'vendor-react';
+            }
             return 'vendor-misc';
           }
           if (id.includes('/src/chart-engine/') || id.includes('\\src\\chart-engine\\')) {

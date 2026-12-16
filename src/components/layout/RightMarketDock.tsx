@@ -9,6 +9,7 @@ import {
   FolderPlus,
   Layers,
   List,
+  ListTree,
   LogOut,
   MoreHorizontal,
   Pencil,
@@ -19,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { AlertsPanel } from './AlertsPanel';
+import { ObjectTreePanel } from './ObjectTreePanel';
 import { TradingSessionsSettingsModal } from '../settings/TradingSessionsSettingsModal';
 import { backendClient } from '../../services/backend-client';
 import {
@@ -46,6 +48,7 @@ const DOCK_TABS: Array<{
 }> = [
   { id: 'watchlist', label: 'List', title: 'Watchlist', Icon: List },
   { id: 'alerts', label: 'Alerts', title: 'Alerts', Icon: Bell },
+  { id: 'objects', label: 'Objects', title: 'Object Tree', Icon: ListTree },
 ];
 
 function formatPrice(value: number | undefined, precision: number): string {
@@ -1955,6 +1958,7 @@ export const RightMarketDock: React.FC = () => {
             </div>
             {effectiveRightDockTab === 'watchlist' && renderWatchlistContent()}
             {effectiveRightDockTab === 'alerts' && <AlertsPanel />}
+            {effectiveRightDockTab === 'objects' && <ObjectTreePanel />}
             {effectiveRightDockTab === 'profile' && renderProfileContent()}
           </div>
         )}

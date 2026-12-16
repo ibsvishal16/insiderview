@@ -3336,6 +3336,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         ? []
         : drawings.filter(
             (d) =>
+              d.visible !== false &&
               (isSameInstrumentId(d.instrumentId, currentInstrumentKey) ||
                 d.instrumentId === selectedSymbol ||
                 d.instrumentId === `SYM:${selectedSymbol}`) &&

@@ -12,6 +12,22 @@ initMobileTelemetry({
   appVersion: APP_VERSION,
 });
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event) => {
+    event.preventDefault();
+    try {
+      const key = 'iv_mobile_chunk_reload_ts';
+      const last = Number(sessionStorage.getItem(key) || '0');
+      if (Date.now() - last > 15_000) {
+        sessionStorage.setItem(key, String(Date.now()));
+        window.location.reload();
+      }
+    } catch {
+      window.location.reload();
+    }
+  });
+}
+
 if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
   if (isNativeCapacitorApp()) {
     navigator.serviceWorker

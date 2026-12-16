@@ -62,6 +62,16 @@ public class InsiderviewNativePlugin extends Plugin {
         updateExecutor.execute(this::pruneStaleUpdateCache);
     }
 
+    @Override
+    protected void handleOnDestroy() {
+        super.handleOnDestroy();
+        try {
+            updateExecutor.shutdownNow();
+        } catch (Exception ignored) {
+            // ignore
+        }
+    }
+
     private void pruneStaleUpdateCache() {
         try {
             Context ctx = getContext();
@@ -83,7 +93,9 @@ public class InsiderviewNativePlugin extends Plugin {
             for (File f : files) {
                 if (!f.isFile()) continue;
                 String name = f.getName();
-                boolean isAlreadyInstalled = !installedVersion.isEmpty() && name.contains(installedVersion);
+                boolean isAlreadyInstalled =
+                    !installedVersion.isEmpty() &&
+                    name.equals("insiderview-update-" + installedVersion + ".apk");
                 boolean isStale = name.endsWith(".part") || (now - f.lastModified() > 60L * 60L * 1000L);
                 if (isAlreadyInstalled || isStale) {
                     //noinspection ResultOfMethodCallIgnored
@@ -157,17 +169,33 @@ public class InsiderviewNativePlugin extends Plugin {
         return new File(dir, "insiderview-update-" + safeVer + ".apk");
     }
 
-    private boolean isValidApkZipHeader(File file) {
+    private boolean isValidApkArchive(Context ctx, File file) {
         if (file == null || !file.exists() || file.length() < MIN_VALID_APK_BYTES) {
             return false;
         }
         try (FileInputStream fis = new FileInputStream(file)) {
             byte[] magic = new byte[4];
             if (fis.read(magic) != 4) return false;
-            return magic[0] == 0x50 && magic[1] == 0x4B && magic[2] == 0x03 && magic[3] == 0x04;
+            if (magic[0] != 0x50 || magic[1] != 0x4B || magic[2] != 0x03 || magic[3] != 0x04) {
+                return false;
+            }
         } catch (Exception e) {
             return false;
         }
+        if (ctx != null) {
+            try {
+                PackageInfo archiveInfo = ctx.getPackageManager().getPackageArchiveInfo(file.getAbsolutePath(), 0);
+                if (archiveInfo == null || archiveInfo.packageName == null) {
+                    return false;
+                }
+                if (!ctx.getPackageName().equals(archiveInfo.packageName)) {
+                    return false;
+                }
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void emitUpdateProgress(String stage, int progress, long downloadedBytes, long totalBytes, String errorMsg) {
@@ -209,13 +237,27 @@ public class InsiderviewNativePlugin extends Plugin {
                 try {
                     activity.startActivity(intent);
                 } catch (Exception ex) {
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(intent);
+                    try {
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(intent);
+                    } catch (Exception fallbackEx) {
+                        emitUpdateProgress(
+                            "error",
+                            0,
+                            0,
+                            0,
+                            "Unable to open Android Package Installer: " + fallbackEx.getMessage()
+                        );
+                    }
                 }
             });
         } else {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(intent);
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+            } catch (Exception ex) {
+                emitUpdateProgress("error", 0, 0, 0, "Unable to open Android Package Installer: " + ex.getMessage());
+            }
         }
     }
 
@@ -256,7 +298,11 @@ public class InsiderviewNativePlugin extends Plugin {
         Context ctx = getContext();
         String version = call.getString("version", "latest");
         File apkFile = getUpdateApkFile(ctx, version);
-        if (!isValidApkZipHeader(apkFile)) {
+        if (!isValidApkArchive(ctx, apkFile)) {
+            if (apkFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                apkFile.delete();
+            }
             JSObject ret = new JSObject();
             ret.put("ok", false);
             ret.put("stage", "not_cached");
@@ -320,7 +366,11 @@ public class InsiderviewNativePlugin extends Plugin {
             File partFile = new File(targetFile.getAbsolutePath() + ".part");
             try {
                 // Fast-path: if already cached and valid, skip re-downloading!
-                if (!isValidApkZipHeader(targetFile)) {
+                if (!isValidApkArchive(ctx, targetFile)) {
+                    if (targetFile.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        targetFile.delete();
+                    }
                     // Remove older cached APKs before downloading new version
                     File cacheDir = targetFile.getParentFile();
                     if (cacheDir != null && cacheDir.exists()) {
@@ -362,8 +412,8 @@ public class InsiderviewNativePlugin extends Plugin {
                             }
                             URL resolved = new URL(u, location);
                             currentUrl = resolved.toString();
-                            if (!currentUrl.startsWith("https://")) {
-                                throw new Exception("Blocked non-HTTPS update redirect.");
+                            if (!isTrustedUpdateUrl(currentUrl)) {
+                                throw new Exception("Blocked untrusted update redirect.");
                             }
                             continue;
                         }
@@ -409,7 +459,14 @@ public class InsiderviewNativePlugin extends Plugin {
                     }
 
                     emitUpdateProgress("verifying", 99, downloadedBytes, Math.max(totalBytes, downloadedBytes), null);
-                    if (!isValidApkZipHeader(partFile)) {
+                    if (totalBytes > 0 && downloadedBytes != totalBytes) {
+                        //noinspection ResultOfMethodCallIgnored
+                        partFile.delete();
+                        throw new Exception(
+                            "Incomplete APK download (" + downloadedBytes + " / " + totalBytes + " bytes)."
+                        );
+                    }
+                    if (!isValidApkArchive(ctx, partFile)) {
                         //noinspection ResultOfMethodCallIgnored
                         partFile.delete();
                         throw new Exception("Downloaded update file failed APK integrity verification.");
@@ -489,12 +546,17 @@ public class InsiderviewNativePlugin extends Plugin {
             orientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
         }
         final int targetOrientation = orientation;
-        if (getActivity() == null) {
+        final Activity act = getActivity();
+        if (act == null || act.isFinishing() || act.isDestroyed()) {
             call.reject("Activity unavailable");
             return;
         }
-        getActivity().runOnUiThread(() -> {
-            getActivity().setRequestedOrientation(targetOrientation);
+        act.runOnUiThread(() -> {
+            if (act.isFinishing() || act.isDestroyed()) {
+                call.reject("Activity unavailable");
+                return;
+            }
+            act.setRequestedOrientation(targetOrientation);
             JSObject ret = new JSObject();
             ret.put("ok", true);
             call.resolve(ret);

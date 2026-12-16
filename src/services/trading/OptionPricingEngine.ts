@@ -973,6 +973,12 @@ export function generateOptionCandles(params: {
   }>;
   iv?: number;
   riskFreeRate?: number;
+  /** Optional explicit contract overrides (avoids string-splitting bugs on hyphenated underlyings or numeric NSE expiries) */
+  strikeOverride?: number;
+  optionTypeOverride?: 'CALL' | 'PUT';
+  expiryMsOverride?: number;
+  /** Skip anchoring last historical bar to live basePrice when backfilling older chunks */
+  skipLiveAnchor?: boolean;
 }): Array<{
   instrumentId: string;
   symbol: string;
@@ -989,7 +995,19 @@ export function generateOptionCandles(params: {
   isComplete: boolean;
   source: string;
 }> {
-  const parsed = parseOptionContract(params.symbol);
+  const parsedRaw = parseOptionContract(params.symbol);
+  const parsed = {
+    ...parsedRaw,
+    strike:
+      typeof params.strikeOverride === 'number' && Number.isFinite(params.strikeOverride) && params.strikeOverride > 0
+        ? params.strikeOverride
+        : parsedRaw.strike,
+    optionType: params.optionTypeOverride ?? parsedRaw.optionType,
+    expiryMs:
+      typeof params.expiryMsOverride === 'number' && Number.isFinite(params.expiryMsOverride) && params.expiryMsOverride > 0
+        ? params.expiryMsOverride
+        : parsedRaw.expiryMs,
+  };
   const count = Math.min(params.limit ?? 120, 350);
   const tfMs: Record<string, number> = {
     '1s': 1000,
@@ -1004,9 +1022,12 @@ export function generateOptionCandles(params: {
     '1h': 3600000,
     '2h': 7200000,
     '4h': 14400000,
+    '8h': 28800000,
+    '12h': 43200000,
     '1D': 86400000,
     '1W': 604800000,
     '1M': 2592000000,
+    '12M': 31536000000,
   };
   const interval = tfMs[params.timeframe] || 60000;
   const cachedMeta = getOptionStrikeMeta(params.symbol);
@@ -1059,7 +1080,7 @@ export function generateOptionCandles(params: {
       };
     });
 
-    if (effectiveBasePrice && effectiveBasePrice > 0 && mappedBars.length > 0) {
+    if (!params.skipLiveAnchor && effectiveBasePrice && effectiveBasePrice > 0 && mappedBars.length > 0) {
       const optDec = effectiveBasePrice < 1 ? 4 : 2;
       const minPx = effectiveBasePrice < 1 ? 0.0001 : 0.01;
       const lastRaw = mappedBars[mappedBars.length - 1];

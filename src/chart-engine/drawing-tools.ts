@@ -481,6 +481,47 @@ export const DRAWING_TOOLS_META: ReadonlyArray<{
   { id: 'frdp', label: 'Fixed Range Delta Profile', group: 'annotate', pointsRequired: 2, description: 'Analyze net delta order flow profile over a fixed bar range' },
 ] as const;
 
+export function getDrawingToolLabel(tool: DrawingToolId | string): string {
+  const meta = DRAWING_TOOLS_META.find((m) => m.id === tool);
+  if (meta) return meta.label;
+  return String(tool || 'Drawing')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/^./, (c) => c.toUpperCase());
+}
+
+export function getDrawingSummaryText(drawing: ChartDrawingObject): string {
+  const customText = typeof drawing.text === 'string' ? drawing.text.trim() : '';
+  if (customText) {
+    return customText.length > 34 ? `${customText.slice(0, 33)}…` : customText;
+  }
+  const firstPrice = drawing.points?.[0]?.price;
+  if (typeof firstPrice === 'number' && Number.isFinite(firstPrice)) {
+    const abs = Math.abs(firstPrice);
+    const decimals = abs >= 1000 ? 2 : abs >= 10 ? 2 : abs >= 1 ? 4 : 5;
+    if (drawing.points.length >= 2 && Number.isFinite(drawing.points[1]?.price)) {
+      const p2 = drawing.points[1].price;
+      if (Math.abs(p2 - firstPrice) > 1e-9) {
+        return `${firstPrice.toFixed(decimals)} → ${p2.toFixed(decimals)}`;
+      }
+    }
+    return `@ ${firstPrice.toFixed(decimals)}`;
+  }
+  return '';
+}
+
+export function formatDrawingInstrumentBadge(instrumentId: string): string {
+  const raw = String(instrumentId || '').trim();
+  if (!raw) return 'Chart';
+  if (raw.startsWith('NSE_OPT:') || raw.startsWith('COINDCX_OPT:')) {
+    const parts = raw.split(':');
+    if (parts.length >= 5) {
+      return `${parts[1]} ${parts[3]} ${parts[4]}`;
+    }
+  }
+  const lastSegment = raw.includes(':') ? raw.slice(raw.lastIndexOf(':') + 1) : raw;
+  return lastSegment.replace(/-INDEX$|-EQ$/i, '');
+}
+
 export function snapPriceToNearestOhlc(
   rawPrice: number,
   timeSec: number,

@@ -110,6 +110,23 @@ function buildResultFromGithub(
   };
 }
 
+const UPDATE_FETCH_TIMEOUT_MS = 10_000;
+
+async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs = UPDATE_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Checks Cloudflare Edge (rate-limit-proof, 5-min cached) first and falls back to
  * GitHub Releases API to discover newer Android APK / unified Insiderview releases.
@@ -127,7 +144,7 @@ export async function checkForMobileAppUpdate(opts?: {
 
   // 1. Primary: Cloudflare Edge unified release endpoint (avoids GitHub 60/hr mobile CGNAT rate limit)
   try {
-    const res = await fetchFn(edgeUrl, {
+    const res = await fetchWithTimeout(fetchFn, edgeUrl, {
       headers: { Accept: 'application/json' },
       cache: 'no-store',
     });
@@ -143,7 +160,7 @@ export async function checkForMobileAppUpdate(opts?: {
   // 2. Fallback: Direct GitHub Releases API (sorted by true numeric semver so beta.11 > beta.9)
   try {
     const ghUrl = `https://api.github.com/repos/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases?per_page=25`;
-    const res = await fetchFn(ghUrl, {
+    const res = await fetchWithTimeout(fetchFn, ghUrl, {
       headers: {
         Accept: 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28',

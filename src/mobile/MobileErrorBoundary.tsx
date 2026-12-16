@@ -3,6 +3,7 @@ import { recordTelemetryError } from './mobileTelemetry';
 
 interface MobileErrorBoundaryProps {
   children: React.ReactNode;
+  sectionName?: string;
 }
 
 interface MobileErrorBoundaryState {
@@ -34,6 +35,10 @@ export class MobileErrorBoundary extends React.Component<
     );
   }
 
+  handleRetrySection = (): void => {
+    this.setState({ hasError: false, errorMessage: '' });
+  };
+
   handleReload = (): void => {
     try {
       window.location.reload();
@@ -51,13 +56,24 @@ export class MobileErrorBoundary extends React.Component<
       const toRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i += 1) {
         const key = localStorage.key(i);
-        if (key && key.startsWith('insiderview_') && !keepKeys.has(key)) {
+        if (
+          key &&
+          (key.startsWith('insiderview_') || key.startsWith('iv_mobile_')) &&
+          !keepKeys.has(key)
+        ) {
           toRemove.push(key);
         }
       }
       toRemove.forEach((k) => localStorage.removeItem(k));
     } catch {
       // Ignore storage failures
+    }
+    try {
+      if (typeof indexedDB !== 'undefined' && typeof indexedDB.deleteDatabase === 'function') {
+        indexedDB.deleteDatabase('insiderview_web_ohlc_v1');
+      }
+    } catch {
+      // Ignore IndexedDB failures
     }
     this.handleReload();
   };
@@ -67,11 +83,13 @@ export class MobileErrorBoundary extends React.Component<
       return this.props.children;
     }
 
+    const isSection = Boolean(this.props.sectionName);
     return (
       <div
-        data-testid="mobile-error-boundary"
+        data-testid={isSection ? 'mobile-section-error-boundary' : 'mobile-error-boundary'}
         style={{
-          minHeight: '100dvh',
+          minHeight: isSection ? 220 : '100dvh',
+          flex: isSection ? 1 : undefined,
           width: '100%',
           backgroundColor: '#0B0F19',
           color: '#E2E8F0',
@@ -98,10 +116,12 @@ export class MobileErrorBoundary extends React.Component<
           }}
         >
           <div style={{ fontSize: 16, fontWeight: 800, color: '#F8FAFC' }}>
-            Insiderview Terminal Interrupted
+            {isSection ? `${this.props.sectionName} Interrupted` : 'Insiderview Terminal Interrupted'}
           </div>
           <div style={{ fontSize: 12.5, color: '#94A3B8', lineHeight: 1.5 }}>
-            A recovery snapshot was logged automatically. Your account &amp; cloud-synced workspace are safe.
+            {isSection
+              ? 'This panel hit a rendering error. Your active chart and workspace remain safe.'
+              : 'A recovery snapshot was logged automatically. Your account & cloud-synced workspace are safe.'}
           </div>
           <div
             style={{
@@ -121,7 +141,7 @@ export class MobileErrorBoundary extends React.Component<
             <button
               type="button"
               data-testid="mobile-error-reload-btn"
-              onClick={this.handleReload}
+              onClick={isSection ? this.handleRetrySection : this.handleReload}
               style={{
                 flex: 1,
                 padding: '10px 12px',
@@ -134,7 +154,7 @@ export class MobileErrorBoundary extends React.Component<
                 cursor: 'pointer',
               }}
             >
-              Reload Terminal
+              {isSection ? 'Retry Panel' : 'Reload Terminal'}
             </button>
             <button
               type="button"

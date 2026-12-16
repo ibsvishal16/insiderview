@@ -1281,6 +1281,7 @@ export type UIStyleId = 'aura' | 'bento';
 export type RightDockTab =
   | 'watchlist'
   | 'alerts'
+  | 'objects'
   | 'indicators'
   | 'orderbook'
   | 'timesales'

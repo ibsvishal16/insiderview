@@ -69,6 +69,14 @@ function openHistoryDb(): Promise<IDBDatabase | null> {
       req.onblocked = () => finish(null);
       req.onsuccess = () => {
         const db = req.result;
+        if (settled) {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
         db.onclose = () => {
           dbPromise = null;
         };
@@ -121,12 +129,27 @@ function webCacheTfToMs(tf: Timeframe | string): number {
 
 function classifyCacheMarketKind(instrumentId: string): 'CRYPTO' | 'FOREX' | 'NSE' {
   const upper = String(instrumentId || '').trim().toUpperCase();
-  if (upper.startsWith('FYERS:') || upper.startsWith('NSE:') || upper.startsWith('BSE:')) {
+  if (
+    upper.startsWith('FYERS:') ||
+    upper.startsWith('NSE:') ||
+    upper.startsWith('NSE_OPT:') ||
+    upper.startsWith('BSE:') ||
+    upper.startsWith('BSE_OPT:')
+  ) {
     return 'NSE';
   }
   if (upper.startsWith('EXNESS:') || upper.startsWith('EXNESS_API:') || upper.includes(':FOREX:')) {
     const bare = (upper.split(':').pop() || '').replace(/[^A-Z0-9]/g, '');
-    if (bare === 'BTCUSD' || bare === 'ETHUSD' || bare === 'SOLUSD' || bare === 'XRPUSD') {
+    if (
+      bare === 'BTCUSD' ||
+      bare === 'ETHUSD' ||
+      bare === 'SOLUSD' ||
+      bare === 'XRPUSD' ||
+      bare === 'BNBUSD' ||
+      bare === 'LTCUSD' ||
+      bare === 'DOGEUSD' ||
+      bare === 'ADAUSD'
+    ) {
       return 'CRYPTO';
     }
     return 'FOREX';
@@ -317,8 +340,18 @@ export function sanitizeCachedCandlesForSeries(
   );
   if (valid.length < 3) return valid;
 
+  const upperId = instrumentId.toUpperCase();
+  const isOption = upperId.startsWith('NSE_OPT:') || upperId.startsWith('COINDCX_OPT:') || upperId.startsWith('BSE_OPT:');
+  if (isOption) {
+    // Option premiums routinely move 30%-200%+ intraday/on expiry — never clip valid option wicks/spikes
+    return trimToLatestContiguousSegment(valid, timeframe, instrumentId);
+  }
   const isCrypto =
-    instrumentId.startsWith('BINANCE_') || instrumentId.startsWith('COINDCX_') || instrumentId.startsWith('DERIBIT:');
+    upperId.startsWith('BINANCE_') ||
+    upperId.startsWith('BINANCE:') ||
+    upperId.startsWith('COINDCX_') ||
+    upperId.startsWith('COINDCX:') ||
+    upperId.startsWith('DERIBIT:');
   const spikeLimit = isCrypto ? 0.65 : 0.35;
   const isOutlierRatio = (a: number, b: number) => a > 0 && b > 0 && (a / b > 1 + spikeLimit || b / a > 1 + spikeLimit);
   const neighborConsistent = (a: number, b: number) =>
@@ -374,20 +407,37 @@ async function pruneOldIdbSeries(db: IDBDatabase, forceHalfEvict = false): Promi
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const all = (req.result as CachedSeriesRecord[] | undefined) || [];
-        const cutoff = Date.now() - IDB_SERIES_TTL_MS;
-        const staleKeys = all.filter((r) => !r.updatedAtMs || r.updatedAtMs < cutoff).map((r) => r.key);
-        const remaining = all
-          .filter((r) => !staleKeys.includes(r.key))
-          .sort((a, b) => (a.updatedAtMs || 0) - (b.updatedAtMs || 0));
-        const extraDropCount = forceHalfEvict
-          ? Math.max(1, Math.floor(remaining.length / 2))
-          : Math.max(0, remaining.length - MAX_IDB_SERIES);
-        for (const k of staleKeys) store.delete(k);
+      const cutoff = Date.now() - IDB_SERIES_TTL_MS;
+      const entries: Array<{ key: string; updatedAtMs: number }> = [];
+      const staleKeys: string[] = [];
+
+      // Stream cursor metadata without holding full candle arrays in memory simultaneously
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const rec = cursor.value as Partial<CachedSeriesRecord> | undefined;
+          const k = typeof rec?.key === 'string' ? rec.key : String(cursor.key);
+          const ts = typeof rec?.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs) ? rec.updatedAtMs : 0;
+          if (!ts || ts < cutoff) {
+            staleKeys.push(k);
+          } else {
+            entries.push({ key: k, updatedAtMs: ts });
+          }
+          cursor.continue();
+          return;
+        }
+        for (const k of staleKeys) {
+          store.delete(k);
+        }
+        if (entries.length === 0) return;
+        entries.sort((a, b) => a.updatedAtMs - b.updatedAtMs);
+        const rawDropCount = forceHalfEvict
+          ? Math.max(1, Math.floor(entries.length / 2))
+          : Math.max(0, entries.length - MAX_IDB_SERIES);
+        const extraDropCount = Math.min(entries.length, rawDropCount);
         for (let i = 0; i < extraDropCount; i += 1) {
-          store.delete(remaining[i].key);
+          store.delete(entries[i].key);
         }
       };
       tx.oncomplete = () => resolve();
@@ -404,8 +454,9 @@ export async function loadCachedWebCandles(
   timeframe: Timeframe,
 ): Promise<CanonicalCandle[]> {
   const key = makeSeriesCacheKey(instrumentId, timeframe);
+  const cutoff = Date.now() - IDB_SERIES_TTL_MS;
   const mem = memoryFallback.get(key);
-  if (mem && mem.candles.length > 0) {
+  if (mem && mem.candles.length > 0 && (!mem.updatedAtMs || mem.updatedAtMs >= cutoff)) {
     setMemoryLru(key, mem);
     return sanitizeCachedCandlesForSeries(mem.candles, instrumentId, timeframe);
   }
@@ -420,7 +471,12 @@ export async function loadCachedWebCandles(
       const req = store.get(key);
       req.onsuccess = () => {
         const rec = req.result as CachedSeriesRecord | undefined;
-        if (rec && Array.isArray(rec.candles) && rec.candles.length > 0) {
+        if (
+          rec &&
+          Array.isArray(rec.candles) &&
+          rec.candles.length > 0 &&
+          (!rec.updatedAtMs || rec.updatedAtMs >= cutoff)
+        ) {
           const cleaned = sanitizeCachedCandlesForSeries(rec.candles, instrumentId, timeframe);
           setMemoryLru(key, { ...rec, candles: cleaned });
           resolve(cleaned);
