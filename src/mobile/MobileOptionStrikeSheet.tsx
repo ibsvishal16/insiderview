@@ -22,6 +22,7 @@ import {
 } from '../services/trading/DualPaperAccounts';
 import { calculateMobileEntryFeeAndMargin } from '../services/trading/MobilePaperBrokerEngine';
 import { triggerMobileHaptic } from './mobileNativeBridge';
+import { useSheetSwipeDismiss } from './useSheetSwipeDismiss';
 import {
   fetchFyersCentralDepthFromWorker,
   type FyersCentralDepthResponse,
@@ -79,6 +80,10 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
   const [lots, setLots] = useState<number>(1);
   const [depthOpen, setDepthOpen] = useState<boolean>(true);
   const [liveFyersDepth, setLiveFyersDepth] = useState<FyersCentralDepthResponse | null>(null);
+  const sheetSwipe = useSheetSwipeDismiss(onClose, {
+    resetKey: `${provider}:${underlying}:${row.strike}`,
+    onWillDismiss: () => triggerMobileHaptic('light', hapticsEnabled),
+  });
 
   useEffect(() => {
     setActiveSide(initialSide);
@@ -279,6 +284,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
       aria-modal="true"
       aria-label={contractTitle}
       data-testid="mobile-options-strike-modal"
+      className="iv-backdrop-enter"
       onClick={onClose}
       style={{
         position: 'fixed',
@@ -292,7 +298,9 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
       }}
     >
       <div
+        className="iv-sheet-enter"
         onClick={(e) => e.stopPropagation()}
+        {...sheetSwipe.containerTouchHandlers}
         style={{
           width: '100%',
           maxWidth: 460,
@@ -303,15 +311,33 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
           backgroundColor: P.surface,
           borderTop: `1px solid ${P.borderStrong}`,
           borderRadius: '18px 18px 0 0',
-          padding: '14px 14px calc(14px + env(safe-area-inset-bottom, 0px))',
+          padding: '6px 14px calc(14px + env(safe-area-inset-bottom, 0px))',
           display: 'flex',
           flexDirection: 'column',
           gap: 11,
           boxShadow: '0 -16px 44px rgba(0, 0, 0, 0.52)',
           fontVariantNumeric: 'tabular-nums',
+          ...sheetSwipe.dragStyle,
         }}
       >
-        {/* Top Handle + Contract Header (Dhan Style) */}
+        {/* Bottom-sheet Drag Handle */}
+        <div
+          {...sheetSwipe.handleTouchHandlers}
+          data-testid="strike-sheet-drag-handle"
+          style={{ padding: '4px 0 2px', cursor: 'grab', touchAction: 'none', flexShrink: 0 }}
+        >
+          <div
+            aria-hidden="true"
+            style={{
+              width: 38,
+              height: 4,
+              borderRadius: 999,
+              backgroundColor: P.borderStrong,
+              margin: '0 auto',
+            }}
+          />
+        </div>
+        {/* Contract Header (Dhan Style) */}
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
           <div style={{ minWidth: 0, flex: 1 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -330,9 +356,9 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                   onOpenStrikeChart(effectiveLeg, lotSize);
                 }}
                 style={{
-                  width: 22,
-                  height: 22,
-                  borderRadius: 6,
+                  width: 28,
+                  height: 28,
+                  borderRadius: 7,
                   border: '1px solid rgba(245, 158, 11, 0.45)',
                   backgroundColor: 'rgba(245, 158, 11, 0.16)',
                   color: '#F59E0B',
@@ -342,7 +368,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                   flexShrink: 0,
                 }}
               >
-                <ExternalLink size={12} />
+                <ExternalLink size={13} />
               </button>
             </div>
 
@@ -387,8 +413,8 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
             aria-label="Close Strike Details"
             onClick={onClose}
             style={{
-              width: 30,
-              height: 30,
+              width: 34,
+              height: 34,
               borderRadius: 99,
               border: `1px solid ${P.borderStrong}`,
               backgroundColor: P.surfaceAlt,
@@ -399,7 +425,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
               flexShrink: 0,
             }}
           >
-            <X size={15} />
+            <X size={16} />
           </button>
         </div>
 

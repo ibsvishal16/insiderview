@@ -402,8 +402,8 @@ export const MobileInstitutionalScannerPanels: React.FC<{
 
   const toneColors = (tone: 'green' | 'cyan' | 'amber' | 'red' | 'muted') => {
     if (tone === 'green') return { bg: 'rgba(16, 185, 129, 0.14)', fg: P.green };
-    if (tone === 'cyan') return { bg: 'rgba(56, 189, 248, 0.14)', fg: '#38BDF8' };
-    if (tone === 'amber') return { bg: 'rgba(245, 158, 11, 0.16)', fg: '#F59E0B' };
+    if (tone === 'cyan') return { bg: 'rgba(56, 189, 248, 0.14)', fg: P.infoIcon ?? '#38BDF8' };
+    if (tone === 'amber') return { bg: 'rgba(245, 158, 11, 0.16)', fg: P.warningText ?? '#F59E0B' };
     if (tone === 'red') return { bg: 'rgba(242, 54, 69, 0.15)', fg: P.red };
     return { bg: P.surfaceAlt, fg: P.muted };
   };
@@ -745,10 +745,10 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                       <line x1={midX} y1={padT} x2={midX} y2={H - padB} stroke={P.borderStrong} strokeDasharray="3 3" strokeWidth="1" />
 
                       {/* Quadrant Labels */}
-                      <text x={padL + 5} y={padT + 11} fill="#60A5FA" fontSize="8" fontWeight="700">IMPROVING (Inflow)</text>
-                      <text x={W - padR - 5} y={padT + 11} textAnchor="end" fill="#10B981" fontSize="8" fontWeight="700">LEADING (Strong)</text>
-                      <text x={padL + 5} y={H - padB - 5} fill="#F87171" fontSize="8" fontWeight="700">LAGGING (Outflow)</text>
-                      <text x={W - padR - 5} y={H - padB - 5} textAnchor="end" fill="#F59E0B" fontSize="8" fontWeight="700">WEAKENING</text>
+                      <text x={padL + 5} y={padT + 11} fill={P.infoIcon ?? '#60A5FA'} fontSize="8" fontWeight="700">IMPROVING (Inflow)</text>
+                      <text x={W - padR - 5} y={padT + 11} textAnchor="end" fill={P.green} fontSize="8" fontWeight="700">LEADING (Strong)</text>
+                      <text x={padL + 5} y={H - padB - 5} fill={P.red} fontSize="8" fontWeight="700">LAGGING (Outflow)</text>
+                      <text x={W - padR - 5} y={H - padB - 5} textAnchor="end" fill={P.warningText ?? '#F59E0B'} fontSize="8" fontWeight="700">WEAKENING</text>
 
                       {/* Sector Dots */}
                       {sectors.map((s) => {
@@ -1280,7 +1280,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                   {
                     key: 'fiiLong',
                     label: 'FII Long %',
-                    color: '#38BDF8',
+                    color: P.infoIcon ?? '#38BDF8',
                     values: chrono.map((d) =>
                       typeof d.fno?.fiiFutIdxLongPct === 'number' ? d.fno.fiiFutIdxLongPct : null,
                     ),
@@ -1288,7 +1288,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                   {
                     key: 'clientLong',
                     label: 'Client Long %',
-                    color: '#F59E0B',
+                    color: P.warningText ?? '#F59E0B',
                     values: chrono.map((d) =>
                       typeof d.fno?.clientFutIdxLongPct === 'number' ? d.fno.clientFutIdxLongPct : null,
                     ),

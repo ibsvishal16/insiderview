@@ -315,14 +315,14 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
         style={{
           width: '100%',
           maxWidth: 420,
-          backgroundColor: 'rgba(15, 21, 35, 0.94)',
-          border: '1px solid rgba(51, 65, 85, 0.72)',
-          borderRadius: 16,
-          padding: '22px 20px',
-          boxShadow: '0 24px 60px rgba(0, 0, 0, 0.65)',
+          background: 'linear-gradient(180deg, rgba(18, 26, 44, 0.96) 0%, rgba(11, 17, 30, 0.98) 100%)',
+          border: '1px solid rgba(71, 85, 105, 0.65)',
+          borderRadius: 18,
+          padding: '24px 20px',
+          boxShadow: '0 24px 64px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.06)',
           display: 'flex',
           flexDirection: 'column',
-          gap: 14,
+          gap: 15,
         }}
       >
         {/* Brand Header */}
@@ -391,12 +391,13 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
               setInfoMsg(null);
             }}
             style={{
-              padding: '8px 0',
+              minHeight: 40,
+              padding: '9px 0',
               borderRadius: 8,
               border: 'none',
               backgroundColor: tab === 'login' ? '#2962FF' : 'transparent',
               color: tab === 'login' ? '#FFFFFF' : '#94A3B8',
-              fontSize: 12.5,
+              fontSize: 13,
               fontWeight: 700,
               cursor: 'pointer',
             }}
@@ -412,12 +413,13 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
               setInfoMsg(null);
             }}
             style={{
-              padding: '8px 0',
+              minHeight: 40,
+              padding: '9px 0',
               borderRadius: 8,
               border: 'none',
               backgroundColor: tab === 'register' ? '#2962FF' : 'transparent',
               color: tab === 'register' ? '#FFFFFF' : '#94A3B8',
-              fontSize: 12.5,
+              fontSize: 13,
               fontWeight: 700,
               cursor: 'pointer',
             }}
@@ -437,12 +439,13 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
             justifyContent: 'center',
             gap: 10,
             width: '100%',
-            padding: '11px 14px',
-            borderRadius: 10,
+            minHeight: 46,
+            padding: '12px 14px',
+            borderRadius: 11,
             border: '1px solid #334155',
             backgroundColor: '#131B2E',
             color: '#F8FAFC',
-            fontSize: 13.5,
+            fontSize: 14,
             fontWeight: 600,
             cursor: 'pointer',
           }}
@@ -561,13 +564,14 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                   placeholder="Your Name"
                   style={{
                     width: '100%',
+                    minHeight: 44,
                     boxSizing: 'border-box',
                     backgroundColor: '#0A0F1C',
                     border: '1px solid #334155',
-                    borderRadius: 9,
-                    padding: '10px 12px 10px 34px',
+                    borderRadius: 10,
+                    padding: '11px 12px 11px 36px',
                     color: '#F8FAFC',
-                    fontSize: 13.5,
+                    fontSize: 14,
                   }}
                 />
               </div>
@@ -592,13 +596,14 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                 autoComplete="email"
                 style={{
                   width: '100%',
+                  minHeight: 44,
                   boxSizing: 'border-box',
                   backgroundColor: '#0A0F1C',
                   border: '1px solid #334155',
-                  borderRadius: 9,
-                  padding: '10px 12px 10px 34px',
+                  borderRadius: 10,
+                  padding: '11px 12px 11px 36px',
                   color: '#F8FAFC',
-                  fontSize: 13.5,
+                  fontSize: 14,
                 }}
               />
             </div>
@@ -620,11 +625,12 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                 placeholder="000000"
                 style={{
                   width: '100%',
+                  minHeight: 46,
                   boxSizing: 'border-box',
                   backgroundColor: '#0A0F1C',
                   border: '1px solid #38BDF8',
-                  borderRadius: 9,
-                  padding: '10px 12px',
+                  borderRadius: 10,
+                  padding: '11px 12px',
                   color: '#38BDF8',
                   fontSize: 18,
                   fontWeight: 800,
@@ -686,13 +692,14 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                   autoComplete={tab === 'register' ? 'new-password' : 'current-password'}
                   style={{
                     width: '100%',
+                    minHeight: 44,
                     boxSizing: 'border-box',
                     backgroundColor: '#0A0F1C',
                     border: '1px solid #334155',
-                    borderRadius: 9,
-                    padding: '10px 38px 10px 34px',
+                    borderRadius: 10,
+                    padding: '11px 42px 11px 36px',
                     color: '#F8FAFC',
-                    fontSize: 13.5,
+                    fontSize: 14,
                   }}
                 />
                 <button
@@ -701,14 +708,18 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                   aria-label={showPassword ? 'Hide password' : 'Show password'}
                   style={{
                     position: 'absolute',
-                    right: 10,
+                    right: 6,
                     top: '50%',
                     transform: 'translateY(-50%)',
+                    width: 34,
+                    height: 34,
+                    display: 'grid',
+                    placeItems: 'center',
                     background: 'none',
                     border: 'none',
                     color: '#94A3B8',
                     cursor: 'pointer',
-                    padding: 2,
+                    padding: 0,
                   }}
                 >
                   {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
@@ -737,13 +748,14 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                     autoComplete="new-password"
                     style={{
                       width: '100%',
+                      minHeight: 44,
                       boxSizing: 'border-box',
                       backgroundColor: '#0A0F1C',
                       border: '1px solid #334155',
-                      borderRadius: 9,
-                      padding: '10px 12px 10px 34px',
+                      borderRadius: 10,
+                      padding: '11px 12px 11px 36px',
                       color: '#F8FAFC',
-                      fontSize: 13.5,
+                      fontSize: 14,
                     }}
                   />
                 </div>
@@ -823,15 +835,16 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
             data-testid="mobile-auth-submit-btn"
             style={{
               width: '100%',
-              padding: '12px 16px',
-              borderRadius: 10,
+              minHeight: 46,
+              padding: '13px 16px',
+              borderRadius: 11,
               border: 'none',
               background: 'linear-gradient(135deg, #2962FF 0%, #4F46E5 100%)',
               color: '#FFFFFF',
-              fontSize: 14,
+              fontSize: 14.5,
               fontWeight: 700,
               cursor: busy ? 'wait' : 'pointer',
-              boxShadow: '0 8px 22px rgba(41, 98, 255, 0.35)',
+              boxShadow: '0 8px 24px rgba(41, 98, 255, 0.38)',
               opacity: busy ? 0.7 : 1,
             }}
           >

@@ -511,6 +511,9 @@ export interface WatchlistQuoteItem {
   ask?: number | null;
   changePct: number | null;
   volume?: number;
+  open?: number;
+  high?: number;
+  low?: number;
 }
 
 function isForexWeekendClosedUtc(tsMs: number): boolean {
@@ -650,6 +653,9 @@ export async function fetchWatchlistLiveQuotes(
           lastPrice?: string;
           bidPrice?: string;
           askPrice?: string;
+          openPrice?: string;
+          highPrice?: string;
+          lowPrice?: string;
           volume?: string;
           priceChangePercent?: string;
         }>;
@@ -663,6 +669,9 @@ export async function fetchWatchlistLiveQuotes(
                 const pct = Number(hit.priceChangePercent);
                 const bid = Number(hit.bidPrice);
                 const ask = Number(hit.askPrice);
+                const openPx = Number(hit.openPrice);
+                const highPx = Number(hit.highPrice);
+                const lowPx = Number(hit.lowPrice);
                 const vol = Number(hit.volume);
                 if (Number.isFinite(px) && px > 0) {
                   out[e.id] = {
@@ -671,6 +680,9 @@ export async function fetchWatchlistLiveQuotes(
                     ask: Number.isFinite(ask) && ask > 0 ? ask : null,
                     changePct: Number.isFinite(pct) ? pct : null,
                     volume: Number.isFinite(vol) && vol >= 0 ? vol : 0,
+                    open: Number.isFinite(openPx) && openPx > 0 ? openPx : undefined,
+                    high: Number.isFinite(highPx) && highPx > 0 ? highPx : undefined,
+                    low: Number.isFinite(lowPx) && lowPx > 0 ? lowPx : undefined,
                   };
                 }
               }

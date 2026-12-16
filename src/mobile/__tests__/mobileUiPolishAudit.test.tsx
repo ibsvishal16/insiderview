@@ -1,0 +1,267 @@
+import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import {
+  MobileTradeAlertsScreen,
+  MobileWatchlistScreen,
+  type MobilePalette,
+} from '../MobileScreens';
+import { MobileOptionStrikeSheet } from '../MobileOptionStrikeSheet';
+import { MobileBrokerConnectModal } from '../MobileBrokerConnectModal';
+import type { MobileSymbolEntry } from '../mobileMarketFeed';
+import { createDefaultPaperWallets } from '../../services/trading/DualPaperAccounts';
+
+const DARK_PALETTE: MobilePalette = {
+  bg: '#0B0F19',
+  surface: '#131722',
+  surfaceAlt: '#1A2030',
+  inputBg: '#0B0F19',
+  border: '#1E2536',
+  borderStrong: '#2A3245',
+  text: '#E5E7EB',
+  textStrong: '#F8FAFC',
+  muted: '#94A3B8',
+  accent: '#2962FF',
+  accentSoft: 'rgba(41, 98, 255, 0.18)',
+  accentText: '#93C5FD',
+  green: '#26A69A',
+  red: '#EF5350',
+  legendBg: 'rgba(11, 15, 25, 0.78)',
+  dangerText: '#FCA5A5',
+  warningText: '#F59E0B',
+  infoIcon: '#38BDF8',
+};
+
+const LIGHT_PALETTE: MobilePalette = {
+  bg: '#F8FAFC',
+  surface: '#FFFFFF',
+  surfaceAlt: '#F1F5F9',
+  inputBg: '#FFFFFF',
+  border: '#E2E8F0',
+  borderStrong: '#CBD5E1',
+  text: '#0F172A',
+  textStrong: '#020617',
+  muted: '#64748B',
+  accent: '#2962FF',
+  accentSoft: 'rgba(41, 98, 255, 0.10)',
+  accentText: '#1D4ED8',
+  green: '#059669',
+  red: '#DC2626',
+  legendBg: 'rgba(255, 255, 255, 0.88)',
+  dangerText: '#B91C1C',
+  warningText: '#B45309',
+  infoIcon: '#0284C7',
+};
+
+const TEST_SYMBOLS: MobileSymbolEntry[] = [
+  {
+    id: 'BINANCE:SPOT:BTCUSDT',
+    symbol: 'BTCUSDT',
+    displayName: 'Bitcoin / Tether Spot',
+    provider: 'BINANCE_SPOT',
+    productType: 'SPOT',
+    category: 'CRYPTO',
+    pricePrecision: 2,
+    pipSize: 0.01,
+  },
+  {
+    id: 'COINDCX:FUTURES:ETHUSDT',
+    symbol: 'ETHUSDT',
+    displayName: 'Ethereum Perp',
+    provider: 'COINDCX_FUTURES',
+    productType: 'FUTURES',
+    category: 'CRYPTO',
+    pricePrecision: 2,
+    pipSize: 0.01,
+  },
+];
+
+describe('Mobile UI Polish Audit — Swipe Physics, Sparklines & Theme Contrast', () => {
+  it('supports downward swipe-to-dismiss on MobileOptionStrikeSheet while snapping back on short drags', () => {
+    const onClose = vi.fn();
+    render(
+      <MobileOptionStrikeSheet
+        palette={DARK_PALETTE}
+        provider="NSE"
+        underlying="NIFTY"
+        spotPrice={24500}
+        isLiveMarket={true}
+        hapticsEnabled={false}
+        initialSide="CALL"
+        row={{
+          strike: 24500,
+          isAtm: true,
+          distanceFromSpotPct: 0,
+          call: {
+            symbol: 'NIFTY26DEC24500CE',
+            strike: 24500,
+            side: 'CALL',
+            expiry: '26DEC2026',
+            dte: 4,
+            ltp: 184.5,
+            bid: 184.0,
+            ask: 185.0,
+            iv: 14.2,
+            delta: 0.52,
+            theta: -18.4,
+            gamma: 0.002,
+            vega: 11.2,
+            oi: 250000,
+            oiChange: 12000,
+            oiChangePct: 5.04,
+            volume: 880000,
+            isItm: true,
+          },
+          put: {
+            symbol: 'NIFTY26DEC24500PE',
+            strike: 24500,
+            side: 'PUT',
+            expiry: '26DEC2026',
+            dte: 4,
+            ltp: 162.2,
+            bid: 161.8,
+            ask: 162.6,
+            iv: 14.8,
+            delta: -0.48,
+            theta: -17.9,
+            gamma: 0.002,
+            vega: 11.1,
+            oi: 210000,
+            oiChange: -4000,
+            oiChangePct: -1.8,
+            volume: 740000,
+            isItm: false,
+          },
+        }}
+        onClose={onClose}
+        onOpenStrikeChart={vi.fn()}
+        onOpenUnderlyingChart={vi.fn()}
+        onPlacePaperOrder={vi.fn()}
+      />,
+    );
+
+    const handle = screen.getByTestId('strike-sheet-drag-handle');
+    // Short drag (+20px) snaps back cleanly without closing
+    fireEvent.touchStart(handle, { touches: [{ clientY: 100 }] });
+    fireEvent.touchMove(handle, { touches: [{ clientY: 120 }] });
+    fireEvent.touchEnd(handle);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Downward swipe >= 72px dismisses sheet cleanly
+    fireEvent.touchStart(handle, { touches: [{ clientY: 100 }] });
+    fireEvent.touchMove(handle, { touches: [{ clientY: 195 }] });
+    fireEvent.touchEnd(handle);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports downward swipe-to-dismiss on MobileBrokerConnectModal', () => {
+    const onClose = vi.fn();
+    render(
+      <MobileBrokerConnectModal
+        open={true}
+        brokerId="dhan"
+        palette={DARK_PALETTE}
+        workerUrl="https://worker.example.com"
+        authToken="jwt-token"
+        connection={null}
+        hapticsEnabled={false}
+        onUpdated={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    const handle = screen.getByTestId('broker-sheet-drag-handle');
+    fireEvent.touchStart(handle, { touches: [{ clientY: 120 }] });
+    fireEvent.touchMove(handle, { touches: [{ clientY: 220 }] });
+    fireEvent.touchEnd(handle);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows shimmer skeletons before Watchlist quotes arrive and renders real OHLC mini sparklines once populated', () => {
+    const { rerender } = render(
+      <MobileWatchlistScreen
+        palette={LIGHT_PALETTE}
+        symbols={TEST_SYMBOLS}
+        activeInstrumentId={TEST_SYMBOLS[0].id}
+        quotes={{}}
+        favorites={[]}
+        onToggleFavorite={vi.fn()}
+        onSelectSymbol={vi.fn()}
+        onRefreshQuotes={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('watchlist-price-skeleton-BINANCE:SPOT:BTCUSDT')).toBeInTheDocument();
+    expect(screen.queryByTestId('watchlist-sparkline')).not.toBeInTheDocument();
+
+    rerender(
+      <MobileWatchlistScreen
+        palette={LIGHT_PALETTE}
+        symbols={TEST_SYMBOLS}
+        activeInstrumentId={TEST_SYMBOLS[0].id}
+        quotes={{
+          'BINANCE:SPOT:BTCUSDT': {
+            price: 94250,
+            open: 92100,
+            high: 94800,
+            low: 91800,
+            changePct: 2.33,
+          },
+        }}
+        favorites={[]}
+        onToggleFavorite={vi.fn()}
+        onSelectSymbol={vi.fn()}
+        onRefreshQuotes={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId('watchlist-price-skeleton-BINANCE:SPOT:BTCUSDT')).not.toBeInTheDocument();
+    expect(screen.getByTestId('watchlist-sparkline')).toBeInTheDocument();
+    expect(screen.getByText('94250.00')).toBeInTheDocument();
+    expect(screen.getByText('+2.33%')).toBeInTheDocument();
+  });
+
+  it('uses high-contrast Light-theme semantic colors on Pending Orders in MobileTradeAlertsScreen', () => {
+    render(
+      <MobileTradeAlertsScreen
+        palette={LIGHT_PALETTE}
+        activeSymbol={TEST_SYMBOLS[0]}
+        livePrice={94250}
+        activePaperAccountId="binance_usd"
+        onSelectPaperAccount={vi.fn()}
+        paperWallets={createDefaultPaperWallets()}
+        paperEquity={100000}
+        openUnrealizedPnl={0}
+        positions={[]}
+        pendingOrders={[
+          {
+            id: 'ord_light_1',
+            accountId: 'binance_usd',
+            currency: 'USD',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
+            symbol: 'BTCUSDT',
+            side: 'LONG',
+            orderType: 'BUY_LIMIT',
+            qty: 0.1,
+            limitPrice: 93500,
+            slPrice: 92500,
+            tpPrice: 96000,
+            pricePrecision: 2,
+            createdAtMs: Date.now() - 5000,
+          },
+        ]}
+        closedTrades={[]}
+        quotes={{ 'BINANCE:SPOT:BTCUSDT': { price: 94250, changePct: 1.5 } }}
+        onClosePosition={vi.fn()}
+        onCancelPendingOrder={vi.fn()}
+        onResetPaperAccount={vi.fn()}
+        onOpenChartSymbol={vi.fn()}
+        alertsCount={0}
+        renderAlertsBody={() => null}
+      />,
+    );
+
+    const badge = screen.getByText(/BUY LIMIT/i);
+    // Light theme infoIcon is #0284C7 => rgb(2, 132, 199), never washed-out #38BDF8
+    expect(badge.style.color).toBe('rgb(2, 132, 199)');
+  });
+});

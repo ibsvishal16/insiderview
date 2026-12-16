@@ -321,7 +321,12 @@ describe('Web Terminal Historical Pagination, IndexedDB Cache & Responsive Deskt
     fireEvent.click(screen.getByTestId('mobile-exit-fullscreen-btn'));
     expect(screen.getByTestId('mobile-tv-tabbar')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId('mobile-header-logout-btn'));
+    // Header should no longer expose an accidental red Logout button right next to Fullscreen
+    expect(screen.queryByTestId('mobile-header-logout-btn')).not.toBeInTheDocument();
+
+    // Sign out safely from the Menu tab
+    fireEvent.click(screen.getByTestId('mobile-tab-menu'));
+    fireEvent.click(screen.getByTestId('mobile-menu-logout-btn'));
     expect(screen.getByTestId('mobile-auth-screen')).toBeInTheDocument();
     mobileRender!.unmount();
     sharedCloudSyncClient.logout();

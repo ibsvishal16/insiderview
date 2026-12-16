@@ -193,6 +193,7 @@ const LazyMobileOptionChainScreen = lazy(() =>
 );
 import { MobileAuthGate, isMobileJwtExpired } from './MobileAuthGate';
 import { MobileErrorBoundary } from './MobileErrorBoundary';
+import { useSheetSwipeDismiss } from './useSheetSwipeDismiss';
 import {
   MobileMenuScreen,
   MobileScannerScreen,
@@ -1499,9 +1500,21 @@ export const MobileApp: React.FC = () => {
       green: isLight ? '#059669' : '#26A69A',
       red: isLight ? '#DC2626' : '#EF5350',
       legendBg: isLight ? 'rgba(255, 255, 255, 0.88)' : isMidnight ? 'rgba(5, 7, 11, 0.82)' : 'rgba(11, 15, 25, 0.78)',
+      dangerText: isLight ? '#B91C1C' : '#FCA5A5',
+      warningText: isLight ? '#B45309' : '#F59E0B',
+      infoIcon: isLight ? '#0284C7' : '#38BDF8',
     }),
     [isLight, isMidnight],
   );
+
+  const bottomSheetSwipe = useSheetSwipeDismiss(() => setActiveSheet('none'), {
+    resetKey: activeSheet,
+    onWillDismiss: () => triggerMobileHaptic('light', hapticsEnabled),
+  });
+  const indicatorsSheetSwipe = useSheetSwipeDismiss(() => setIndicatorsDropdownOpen(false), {
+    resetKey: indicatorsDropdownOpen,
+    onWillDismiss: () => triggerMobileHaptic('light', hapticsEnabled),
+  });
 
   // Responsive viewport listener + orientation/keyboard resize + Ctrl+K / Escape shortcuts
   useEffect(() => {
@@ -5784,6 +5797,18 @@ export const MobileApp: React.FC = () => {
         userSelect: 'none',
       }}
     >
+      <style>{`
+        @keyframes ivShimmer { 0%, 100% { opacity: 0.38; } 50% { opacity: 0.9; } }
+        @keyframes ivSheetSlideUp { from { opacity: 0; transform: translate3d(0, 26px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
+        @keyframes ivBackdropFade { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes ivTabEnter { from { opacity: 0.72; transform: translate3d(0, 5px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
+        .iv-sheet-enter { animation: ivSheetSlideUp 200ms cubic-bezier(0.22, 1, 0.36, 1); }
+        .iv-backdrop-enter { animation: ivBackdropFade 160ms ease-out; }
+        .iv-tab-enter { animation: ivTabEnter 150ms cubic-bezier(0.22, 1, 0.36, 1); }
+        @media (prefers-reduced-motion: reduce) {
+          .iv-sheet-enter, .iv-backdrop-enter, .iv-tab-enter { animation: none !important; }
+        }
+      `}</style>
       {triggeredToast && (
         <div
           data-testid="mobile-triggered-toast"
@@ -5882,7 +5907,8 @@ export const MobileApp: React.FC = () => {
             justifyContent: isDesktopWeb ? 'center' : 'flex-start',
             gap: isDesktopWeb ? 6 : 8,
             padding: isDesktopWeb ? '5px 10px' : '7px 12px',
-            borderRadius: isDesktopWeb ? 7 : 9,
+            minHeight: isDesktopWeb ? undefined : 36,
+            borderRadius: isDesktopWeb ? 7 : 10,
             border: `1px solid ${P.borderStrong}`,
             backgroundColor: P.surfaceAlt,
             color: P.textStrong,
@@ -5896,7 +5922,7 @@ export const MobileApp: React.FC = () => {
             overflow: 'hidden',
           }}
         >
-          <Search size={isDesktopWeb ? 13 : 15} color="#38BDF8" style={{ flexShrink: 0 }} />
+          <Search size={isDesktopWeb ? 13 : 15} color={P.infoIcon} style={{ flexShrink: 0 }} />
           <span
             style={{
               overflow: 'hidden',
@@ -6332,40 +6358,17 @@ export const MobileApp: React.FC = () => {
                 display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                width: 28,
-                height: 28,
-                borderRadius: 999,
+                width: 34,
+                height: 34,
+                borderRadius: 9,
                 border: `1px solid ${P.borderStrong}`,
                 backgroundColor: P.surfaceAlt,
                 color: P.text,
                 cursor: 'pointer',
+                flexShrink: 0,
               }}
             >
-              <Maximize2 size={12} />
-            </button>
-          )}
-
-          {!isDesktopWeb && cloudState.user && (
-            <button
-              type="button"
-              data-testid="mobile-header-logout-btn"
-              title="Sign Out"
-              aria-label="Sign Out"
-              onClick={handleSignOut}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                width: 28,
-                height: 28,
-                borderRadius: 999,
-                border: '1px solid rgba(239,68,68,0.4)',
-                backgroundColor: 'rgba(239,68,68,0.1)',
-                color: '#FCA5A5',
-                cursor: 'pointer',
-              }}
-            >
-              <LogOut size={12} />
+              <Maximize2 size={14} />
             </button>
           )}
 
@@ -6815,13 +6818,14 @@ export const MobileApp: React.FC = () => {
                       style={{
                         display: 'inline-flex',
                         alignItems: 'center',
-                        gap: 4,
-                        padding: '4px 8px',
+                        gap: 5,
+                        minHeight: 34,
+                        padding: '6px 10px',
                         borderRadius: 999,
                         backgroundColor: P.surface,
                         border: `1px solid ${P.borderStrong}`,
                         color: P.textStrong,
-                        fontSize: 10,
+                        fontSize: 10.5,
                         fontWeight: 800,
                         letterSpacing: '0.02em',
                         cursor: 'pointer',
@@ -6834,7 +6838,7 @@ export const MobileApp: React.FC = () => {
                         <span style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: '#2962FF' }} />
                       </span>
                       <span>B/S</span>
-                      <ChevronRight size={12} color={P.muted} />
+                      <ChevronRight size={13} color={P.muted} />
                     </button>
                   ) : (
                   <div
@@ -6844,14 +6848,16 @@ export const MobileApp: React.FC = () => {
                     style={{
                       display: 'inline-flex',
                       alignItems: 'center',
-                      gap: 3,
-                      padding: 3,
-                      borderRadius: 9,
+                      gap: 4,
+                      padding: 4,
+                      borderRadius: 10,
                       backgroundColor: P.surface,
                       border: `1px solid ${P.borderStrong}`,
                       pointerEvents: 'auto',
-                      boxShadow: '0 4px 14px rgba(0,0,0,0.34)',
-                      maxWidth: '100%',
+                      boxShadow: isLight ? '0 4px 14px rgba(15,23,42,0.14)' : '0 4px 14px rgba(0,0,0,0.34)',
+                      maxWidth: 'calc(100vw - 16px)',
+                      overflowX: 'auto',
+                      scrollbarWidth: 'none',
                     }}
                   >
                     <button
@@ -6885,20 +6891,21 @@ export const MobileApp: React.FC = () => {
                         flexDirection: 'column',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        minWidth: 48,
-                        padding: '3px 5px',
-                        borderRadius: 6,
+                        minWidth: 54,
+                        minHeight: 36,
+                        padding: '4px 8px',
+                        borderRadius: 7,
                         border: 'none',
                         backgroundColor: '#F23645',
                         color: '#FFFFFF',
                         cursor: 'pointer',
-                        lineHeight: 1.12,
+                        lineHeight: 1.15,
                       }}
                     >
-                      <span style={{ fontSize: 8, fontWeight: 900, opacity: 0.94, letterSpacing: '0.04em' }}>
+                      <span style={{ fontSize: 9.5, fontWeight: 900, opacity: 0.95, letterSpacing: '0.04em' }}>
                         SELL
                       </span>
-                      <span style={{ fontSize: 10, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
+                      <span style={{ fontSize: 11, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
                         {(liveActiveQuote?.bid && liveActiveQuote.bid > 0
                           ? liveActiveQuote.bid
                           : activeSymbol.optionMeta?.bid && activeSymbol.optionMeta.bid > 0
@@ -6915,14 +6922,14 @@ export const MobileApp: React.FC = () => {
                         display: 'inline-flex',
                         flexDirection: 'column',
                         alignItems: 'center',
-                        gap: 1,
-                        padding: '1px 2px',
-                        borderRadius: 6,
+                        gap: 2,
+                        padding: '2px 4px',
+                        borderRadius: 7,
                         backgroundColor: P.inputBg,
                         border: `1px solid ${P.border}`,
                       }}
                     >
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 1 }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
                         <button
                           type="button"
                           data-testid="mobile-quick-lot-minus"
@@ -6934,9 +6941,9 @@ export const MobileApp: React.FC = () => {
                             setMobileOrderQtyText(formatMobileOrderQtyDisplay(next, activeOrderSizing));
                           }}
                           style={{
-                            width: 19,
-                            height: 20,
-                            borderRadius: 4,
+                            width: 24,
+                            height: 22,
+                            borderRadius: 5,
                             border: 'none',
                             backgroundColor: P.surfaceAlt,
                             color: P.textStrong,
@@ -6946,7 +6953,7 @@ export const MobileApp: React.FC = () => {
                             padding: 0,
                           }}
                         >
-                          <Minus size={10} />
+                          <Minus size={11} />
                         </button>
                         <input
                           type="text"
@@ -6975,12 +6982,12 @@ export const MobileApp: React.FC = () => {
                             setMobileOrderQtyText(formatMobileOrderQtyDisplay(safe, activeOrderSizing));
                           }}
                           style={{
-                            width: 34,
-                            height: 20,
+                            width: 38,
+                            height: 22,
                             border: 'none',
                             background: 'transparent',
                             color: P.textStrong,
-                            fontSize: 10.5,
+                            fontSize: 11,
                             fontWeight: 800,
                             textAlign: 'center',
                             fontVariantNumeric: 'tabular-nums',
@@ -6999,9 +7006,9 @@ export const MobileApp: React.FC = () => {
                             setMobileOrderQtyText(formatMobileOrderQtyDisplay(next, activeOrderSizing));
                           }}
                           style={{
-                            width: 19,
-                            height: 20,
-                            borderRadius: 4,
+                            width: 24,
+                            height: 22,
+                            borderRadius: 5,
                             border: 'none',
                             backgroundColor: P.surfaceAlt,
                             color: P.textStrong,
@@ -7011,16 +7018,16 @@ export const MobileApp: React.FC = () => {
                             padding: 0,
                           }}
                         >
-                          <Plus size={10} />
+                          <Plus size={11} />
                         </button>
                       </div>
                       <span
                         data-testid="mobile-quick-lot-unit"
                         style={{
-                          fontSize: 7.5,
+                          fontSize: 9,
                           fontWeight: 700,
                           color: P.muted,
-                          lineHeight: 1,
+                          lineHeight: 1.05,
                           paddingBottom: 1,
                           whiteSpace: 'nowrap',
                         }}
@@ -7060,20 +7067,21 @@ export const MobileApp: React.FC = () => {
                         flexDirection: 'column',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        minWidth: 48,
-                        padding: '3px 5px',
-                        borderRadius: 6,
+                        minWidth: 54,
+                        minHeight: 36,
+                        padding: '4px 8px',
+                        borderRadius: 7,
                         border: 'none',
                         backgroundColor: '#2962FF',
                         color: '#FFFFFF',
                         cursor: 'pointer',
-                        lineHeight: 1.12,
+                        lineHeight: 1.15,
                       }}
                     >
-                      <span style={{ fontSize: 8, fontWeight: 900, opacity: 0.94, letterSpacing: '0.04em' }}>
+                      <span style={{ fontSize: 9.5, fontWeight: 900, opacity: 0.95, letterSpacing: '0.04em' }}>
                         BUY
                       </span>
-                      <span style={{ fontSize: 10, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
+                      <span style={{ fontSize: 11, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
                         {(liveActiveQuote?.ask && liveActiveQuote.ask > 0
                           ? liveActiveQuote.ask
                           : activeSymbol.optionMeta?.ask && activeSymbol.optionMeta.ask > 0
@@ -7105,21 +7113,21 @@ export const MobileApp: React.FC = () => {
                         flexDirection: 'column',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        padding: '3px 6px',
-                        minHeight: 30,
-                        borderRadius: 6,
-                        border: `1px solid ${draftOrderPlan ? '#38BDF8' : P.borderStrong}`,
-                        backgroundColor: draftOrderPlan ? 'rgba(56,189,248,0.22)' : P.surfaceAlt,
-                        color: draftOrderPlan ? '#38BDF8' : P.textStrong,
-                        fontSize: 8.5,
+                        padding: '4px 8px',
+                        minHeight: 36,
+                        borderRadius: 7,
+                        border: `1px solid ${draftOrderPlan ? P.infoIcon : P.borderStrong}`,
+                        backgroundColor: draftOrderPlan ? (isLight ? 'rgba(2,132,199,0.12)' : 'rgba(56,189,248,0.22)') : P.surfaceAlt,
+                        color: draftOrderPlan ? P.infoIcon : P.textStrong,
+                        fontSize: 9.5,
                         fontWeight: 800,
-                        lineHeight: 1.1,
+                        lineHeight: 1.12,
                         cursor: 'pointer',
                         whiteSpace: 'nowrap',
                       }}
                     >
                       <span>LIMIT</span>
-                      <span style={{ fontSize: 7.5, opacity: 0.85 }}>SL·TP</span>
+                      <span style={{ fontSize: 8.5, opacity: 0.88 }}>SL·TP</span>
                     </button>
 
                     {activeSymbol.optionMeta && (
@@ -7136,13 +7144,13 @@ export const MobileApp: React.FC = () => {
                           display: 'inline-flex',
                           alignItems: 'center',
                           justifyContent: 'center',
-                          padding: '3px 6px',
-                          minHeight: 30,
-                          borderRadius: 6,
+                          padding: '4px 8px',
+                          minHeight: 36,
+                          borderRadius: 7,
                           border: `1px solid ${chartDepthSheetOpen ? P.accent : P.borderStrong}`,
                           backgroundColor: chartDepthSheetOpen ? P.accentSoft : P.surfaceAlt,
                           color: chartDepthSheetOpen ? P.accentText : P.muted,
-                          fontSize: 8.5,
+                          fontSize: 10,
                           fontWeight: 800,
                           cursor: 'pointer',
                         }}
@@ -7164,10 +7172,10 @@ export const MobileApp: React.FC = () => {
                         display: 'inline-flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        width: 20,
-                        minHeight: 30,
+                        width: 24,
+                        minHeight: 36,
                         padding: 0,
-                        borderRadius: 6,
+                        borderRadius: 7,
                         border: `1px solid ${P.border}`,
                         backgroundColor: P.inputBg,
                         color: P.muted,
@@ -7175,7 +7183,7 @@ export const MobileApp: React.FC = () => {
                         flexShrink: 0,
                       }}
                     >
-                      <ChevronLeft size={13} />
+                      <ChevronLeft size={14} />
                     </button>
                   </div>
                   )
@@ -7285,9 +7293,62 @@ export const MobileApp: React.FC = () => {
               </div>
             )}
 
-            {/* Silent TradingView-style left-scroll historical backfill (no intrusive banner) */}
+            {/* Silent TradingView-style left-scroll historical backfill + Initial Candle Shimmer Skeleton */}
             {void backfillingHistory}
-            {void loadingCandles}
+            {loadingCandles && candles.length === 0 && (
+              <div
+                data-testid="mobile-chart-loading-skeleton"
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  zIndex: 9,
+                  pointerEvents: 'none',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 14,
+                  padding: '24px 36px',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-end',
+                    gap: 8,
+                    height: 92,
+                  }}
+                >
+                  {[36, 54, 42, 68, 52, 74, 62, 84, 58, 70, 48, 64, 78, 56].map((barH, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        width: 7,
+                        height: barH,
+                        borderRadius: 3,
+                        marginBottom: (idx % 4) * 7,
+                        backgroundColor: idx % 3 === 1 ? 'rgba(242, 54, 69, 0.24)' : 'rgba(8, 153, 129, 0.28)',
+                        animation: 'ivShimmer 1.3s ease-in-out infinite',
+                        animationDelay: `${idx * 65}ms`,
+                      }}
+                    />
+                  ))}
+                </div>
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 700,
+                    color: P.muted,
+                    padding: '4px 10px',
+                    borderRadius: 999,
+                    backgroundColor: P.surfaceAlt,
+                    border: `1px solid ${P.border}`,
+                  }}
+                >
+                  Loading {activeSymbol.symbol} candles…
+                </span>
+              </div>
+            )}
 
             {/* Subtle Desktop-Style Bottom-Left Insiderview Watermark */}
             <div
@@ -8391,11 +8452,14 @@ export const MobileApp: React.FC = () => {
           {activeSheet !== 'none' && !mobileFullscreen && mobilePrimaryTab === 'chart' && (
             <>
               <div
+                className="iv-backdrop-enter"
                 onClick={() => setActiveSheet('none')}
-                style={{ position: 'fixed', inset: 0, zIndex: 53, backgroundColor: 'rgba(2, 6, 23, 0.36)' }}
+                style={{ position: 'fixed', inset: 0, zIndex: 53, backgroundColor: isLight ? 'rgba(15, 23, 42, 0.28)' : 'rgba(2, 6, 23, 0.36)' }}
               />
               <section
                 data-testid={`mobile-sheet-${activeSheet}`}
+                className="iv-sheet-enter"
+                {...bottomSheetSwipe.containerTouchHandlers}
                 style={{
                   position: 'fixed',
                   bottom: 'calc(94px + env(safe-area-inset-bottom, 0px))',
@@ -8406,27 +8470,55 @@ export const MobileApp: React.FC = () => {
                   overscrollBehavior: 'contain',
                   backgroundColor: P.surface,
                   borderTop: `1px solid ${P.borderStrong}`,
-                  borderRadius: '14px 14px 0 0',
-                  boxShadow: '0 -12px 36px rgba(0,0,0,0.48)',
-                  padding: '12px 14px',
+                  borderRadius: '16px 16px 0 0',
+                  boxShadow: isLight ? '0 -10px 30px rgba(15,23,42,0.16)' : '0 -12px 36px rgba(0,0,0,0.48)',
+                  padding: '6px 14px 14px',
                   zIndex: 55,
+                  ...bottomSheetSwipe.dragStyle,
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-                  <strong style={{ fontSize: 13, color: P.textStrong }}>
-                    {activeSheet === 'draw'
-                      ? 'Drawing Tools'
-                      : activeSheet === 'objects'
-                        ? `Object Tree (${drawings.length})`
-                        : `Alerts (${activeAlertsForSymbol.length})`}
-                  </strong>
-                  <button
-                    type="button"
-                    onClick={() => setActiveSheet('none')}
-                    style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer' }}
-                  >
-                    <X size={15} />
-                  </button>
+                <div
+                  {...bottomSheetSwipe.handleTouchHandlers}
+                  data-testid="mobile-sheet-drag-handle"
+                  style={{ padding: '4px 0 8px', cursor: 'grab', touchAction: 'none' }}
+                >
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      width: 38,
+                      height: 4,
+                      borderRadius: 999,
+                      backgroundColor: P.borderStrong,
+                      margin: '0 auto 8px',
+                    }}
+                  />
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <strong style={{ fontSize: 13.5, fontWeight: 800, color: P.textStrong }}>
+                      {activeSheet === 'draw'
+                        ? 'Drawing Tools'
+                        : activeSheet === 'objects'
+                          ? `Object Tree (${drawings.length})`
+                          : `Alerts (${activeAlertsForSymbol.length})`}
+                    </strong>
+                    <button
+                      type="button"
+                      aria-label="Close Sheet"
+                      onClick={() => setActiveSheet('none')}
+                      style={{
+                        width: 32,
+                        height: 32,
+                        borderRadius: 8,
+                        backgroundColor: P.surfaceAlt,
+                        border: `1px solid ${P.border}`,
+                        color: P.muted,
+                        display: 'grid',
+                        placeItems: 'center',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
                 </div>
 
                 {activeSheet === 'draw' && (
@@ -8572,7 +8664,7 @@ export const MobileApp: React.FC = () => {
                           borderRadius: 8,
                           border: '1px solid rgba(239,68,68,0.45)',
                           backgroundColor: 'rgba(239,68,68,0.12)',
-                          color: '#FCA5A5',
+                          color: P.dangerText,
                           cursor: 'pointer',
                         }}
                       >
@@ -8592,11 +8684,14 @@ export const MobileApp: React.FC = () => {
           {!mobileFullscreen && mobilePrimaryTab === 'chart' && indicatorsDropdownOpen && (
             <>
               <div
+                className="iv-backdrop-enter"
                 onClick={() => setIndicatorsDropdownOpen(false)}
                 style={{ position: 'fixed', inset: 0, zIndex: 54 }}
               />
               <div
                 data-testid="mobile-indicators-menu"
+                className="iv-sheet-enter"
+                {...indicatorsSheetSwipe.containerTouchHandlers}
                 style={{
                   position: 'fixed',
                   bottom: 'calc(98px + env(safe-area-inset-bottom, 0px))',
@@ -8606,16 +8701,32 @@ export const MobileApp: React.FC = () => {
                   margin: '0 auto',
                   maxHeight: '64vh',
                   zIndex: 56,
-                  borderRadius: 12,
+                  borderRadius: '16px 16px 0 0',
                   backgroundColor: P.surface,
                   border: `1px solid ${P.borderStrong}`,
-                  boxShadow: '0 -12px 36px rgba(0,0,0,0.55)',
+                  boxShadow: isLight ? '0 -10px 30px rgba(15,23,42,0.16)' : '0 -12px 36px rgba(0,0,0,0.55)',
                   display: 'flex',
                   flexDirection: 'column',
                   overflow: 'hidden',
+                  ...indicatorsSheetSwipe.dragStyle,
                 }}
               >
-                <div style={{ padding: '10px 10px 8px', borderBottom: `1px solid ${P.border}`, display: 'flex', flexDirection: 'column', gap: 7 }}>
+                <div style={{ padding: '6px 10px 8px', borderBottom: `1px solid ${P.border}`, display: 'flex', flexDirection: 'column', gap: 7 }}>
+                  <div
+                    {...indicatorsSheetSwipe.handleTouchHandlers}
+                    style={{ padding: '4px 0', touchAction: 'none', cursor: 'grab' }}
+                  >
+                    <div
+                      aria-hidden="true"
+                      style={{
+                        width: 38,
+                        height: 4,
+                        borderRadius: 999,
+                        backgroundColor: P.borderStrong,
+                        margin: '0 auto',
+                      }}
+                    />
+                  </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <div
                       style={{
@@ -8915,11 +9026,12 @@ export const MobileApp: React.FC = () => {
                     alignItems: 'center',
                     justifyContent: 'center',
                     gap: 3,
+                    minHeight: 40,
                     padding: '8px 2px',
                     border: 'none',
                     backgroundColor: timeframeDropdownOpen ? P.accentSoft : 'transparent',
                     color: timeframeDropdownOpen ? P.accentText : P.textStrong,
-                    fontSize: 11.5,
+                    fontSize: 12,
                     fontWeight: 800,
                     cursor: 'pointer',
                   }}
@@ -9004,6 +9116,7 @@ export const MobileApp: React.FC = () => {
                     alignItems: 'center',
                     justifyContent: 'center',
                     gap: 3,
+                    minHeight: 40,
                     padding: '8px 2px',
                     border: 'none',
                     backgroundColor: chartTypeDropdownOpen ? P.accentSoft : 'transparent',
@@ -9094,14 +9207,15 @@ export const MobileApp: React.FC = () => {
                   display: 'inline-flex',
                   alignItems: 'center',
                   justifyContent: 'center',
+                  minHeight: 40,
                   padding: '8px 2px',
                   border: 'none',
                   backgroundColor: indicatorsDropdownOpen ? P.accentSoft : 'transparent',
-                  color: indicatorsDropdownOpen ? P.accentText : '#38BDF8',
+                  color: indicatorsDropdownOpen ? P.accentText : P.infoIcon,
                   cursor: 'pointer',
                 }}
               >
-                <SlidersHorizontal size={16} color={indicatorsDropdownOpen ? P.accentText : '#38BDF8'} />
+                <SlidersHorizontal size={16} color={indicatorsDropdownOpen ? P.accentText : P.infoIcon} />
                 {enabledIndicatorCount > 0 && (
                   <span
                     style={{
@@ -9153,12 +9267,13 @@ export const MobileApp: React.FC = () => {
                       display: 'inline-flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      gap: 3,
+                      gap: 4,
+                      minHeight: 40,
                       padding: '8px 2px',
                       border: 'none',
                       backgroundColor: active ? P.accentSoft : 'transparent',
                       color: active ? P.accentText : P.muted,
-                      fontSize: 10,
+                      fontSize: 10.5,
                       fontWeight: 700,
                       cursor: 'pointer',
                     }}
@@ -9236,17 +9351,18 @@ export const MobileApp: React.FC = () => {
                       alignItems: 'center',
                       justifyContent: 'center',
                       gap: 3,
-                      padding: '8px 1px',
+                      minHeight: 54,
+                      padding: '8px 2px',
                       border: 'none',
-                      borderTop: `2px solid ${active ? P.accent : 'transparent'}`,
+                      borderTop: `2.5px solid ${active ? P.accent : 'transparent'}`,
                       backgroundColor: 'transparent',
                       color: active ? P.accentText : P.muted,
-                      fontSize: 9.5,
+                      fontSize: 10,
                       fontWeight: active ? 700 : 600,
                       cursor: 'pointer',
                     }}
                   >
-                    <Icon size={16} />
+                    <Icon size={17} />
                     <span>{tab.label}</span>
                     {tab.badge > 0 && (
                       <span
@@ -9381,11 +9497,12 @@ export const MobileApp: React.FC = () => {
       {cloudModalOpen && (
         <div
           data-testid="web-cloud-sync-modal"
+          className="iv-backdrop-enter"
           style={{
             position: 'fixed',
             inset: 0,
             zIndex: 62,
-            backgroundColor: 'rgba(6, 10, 18, 0.72)',
+            backgroundColor: isLight ? 'rgba(15, 23, 42, 0.36)' : 'rgba(6, 10, 18, 0.72)',
             backdropFilter: 'blur(3px)',
             display: 'flex',
             alignItems: 'center',
@@ -9395,6 +9512,7 @@ export const MobileApp: React.FC = () => {
           onClick={() => setCloudModalOpen(false)}
         >
           <div
+            className="iv-sheet-enter"
             onClick={(e) => e.stopPropagation()}
             style={{
               width: '100%',
@@ -9403,7 +9521,7 @@ export const MobileApp: React.FC = () => {
               border: `1px solid ${P.borderStrong}`,
               borderRadius: 12,
               overflow: 'hidden',
-              boxShadow: '0 24px 64px rgba(0,0,0,0.55)',
+              boxShadow: isLight ? '0 20px 48px rgba(15,23,42,0.18)' : '0 24px 64px rgba(0,0,0,0.55)',
             }}
           >
             <div
@@ -9416,7 +9534,7 @@ export const MobileApp: React.FC = () => {
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Cloud size={16} color="#38BDF8" />
+                <Cloud size={16} color={P.infoIcon} />
                 <div>
                   <div style={{ fontSize: 13.5, fontWeight: 700, color: P.textStrong }}>
                     Insiderview Cloud Sync
@@ -9442,11 +9560,12 @@ export const MobileApp: React.FC = () => {
       {/* ==================== SYMBOL SEARCH MODAL ==================== */}
       {symbolPickerOpen && (
         <div
+          className="iv-backdrop-enter"
           style={{
             position: 'fixed',
             inset: 0,
             zIndex: 65,
-            backgroundColor: 'rgba(6, 10, 18, 0.78)',
+            backgroundColor: isLight ? 'rgba(15, 23, 42, 0.36)' : 'rgba(6, 10, 18, 0.78)',
             backdropFilter: 'blur(3px)',
             display: 'flex',
             alignItems: 'center',
@@ -9456,21 +9575,22 @@ export const MobileApp: React.FC = () => {
           onClick={() => setSymbolPickerOpen(false)}
         >
           <div
+            className="iv-sheet-enter"
             onClick={(e) => e.stopPropagation()}
             style={{
               width: '100%',
               maxWidth: 460,
-              maxHeight: '78vh',
+              maxHeight: '80vh',
               backgroundColor: P.surface,
               border: `1px solid ${P.borderStrong}`,
-              borderRadius: 12,
+              borderRadius: 16,
               display: 'flex',
               flexDirection: 'column',
               overflow: 'hidden',
-              boxShadow: '0 24px 64px rgba(0,0,0,0.55)',
+              boxShadow: isLight ? '0 20px 48px rgba(15,23,42,0.18)' : '0 24px 64px rgba(0,0,0,0.55)',
             }}
           >
-            <div style={{ padding: 12, borderBottom: `1px solid ${P.border}`, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ padding: '12px 12px 10px', borderBottom: `1px solid ${P.border}`, display: 'flex', flexDirection: 'column', gap: 9 }}>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                 <input
                   type="text"
@@ -9480,12 +9600,13 @@ export const MobileApp: React.FC = () => {
                   placeholder={`Search ${mobileCatalog.length.toLocaleString()} scripts (Binance, CoinDCX, Forex, NSE)...`}
                   style={{
                     flex: 1,
+                    minHeight: 40,
                     backgroundColor: P.inputBg,
                     border: `1px solid ${P.borderStrong}`,
-                    borderRadius: 8,
-                    padding: '8px 10px',
+                    borderRadius: 10,
+                    padding: '9px 12px',
                     color: P.textStrong,
-                    fontSize: 13,
+                    fontSize: 13.5,
                   }}
                 />
                 <button
@@ -9495,23 +9616,36 @@ export const MobileApp: React.FC = () => {
                   style={{
                     background: P.surfaceAlt,
                     border: `1px solid ${P.borderStrong}`,
-                    borderRadius: 7,
-                    width: 32,
-                    height: 32,
+                    borderRadius: 9,
+                    width: 36,
+                    height: 36,
                     display: 'grid',
                     placeItems: 'center',
                     color: catalogRefreshing ? P.accentText : P.muted,
                     cursor: 'pointer',
+                    flexShrink: 0,
                   }}
                 >
-                  <RefreshCw size={14} />
+                  <RefreshCw size={15} />
                 </button>
                 <button
                   type="button"
+                  aria-label="Close Symbol Search"
                   onClick={() => setSymbolPickerOpen(false)}
-                  style={{ background: 'transparent', border: 'none', color: P.muted, cursor: 'pointer' }}
+                  style={{
+                    width: 36,
+                    height: 36,
+                    borderRadius: 9,
+                    border: `1px solid ${P.border}`,
+                    backgroundColor: P.inputBg,
+                    color: P.muted,
+                    display: 'grid',
+                    placeItems: 'center',
+                    cursor: 'pointer',
+                    flexShrink: 0,
+                  }}
                 >
-                  <X size={18} />
+                  <X size={17} />
                 </button>
               </div>
               <div style={{ display: 'flex', gap: 5, overflowX: 'auto', alignItems: 'center' }}>
@@ -9637,9 +9771,10 @@ export const MobileApp: React.FC = () => {
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
-                    padding: '9px 12px',
-                    borderRadius: 8,
-                    border: `1px solid ${s.id === activeSymbol.id ? P.accent : 'transparent'}`,
+                    minHeight: 48,
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    border: `1px solid ${s.id === activeSymbol.id ? P.accent : P.border}`,
                     backgroundColor: s.id === activeSymbol.id ? P.accentSoft : P.inputBg,
                     color: P.textStrong,
                     textAlign: 'left',

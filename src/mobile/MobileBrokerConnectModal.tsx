@@ -11,6 +11,7 @@ import {
   type UserBrokerConnectionItem,
 } from '../services/userBrokerClient';
 import { openNativeExternalBrowser, triggerMobileHaptic } from './mobileNativeBridge';
+import { useSheetSwipeDismiss } from './useSheetSwipeDismiss';
 import type { MobilePalette } from './MobileScreens';
 
 export const MobileBrokerConnectModal: React.FC<{
@@ -43,6 +44,10 @@ export const MobileBrokerConnectModal: React.FC<{
   const [authCodeOrUrl, setAuthCodeOrUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const sheetSwipe = useSheetSwipeDismiss(onClose, {
+    resetKey: `${open}:${brokerId}`,
+    onWillDismiss: () => triggerMobileHaptic('light', hapticsEnabled),
+  });
 
   useEffect(() => {
     if (!open || !broker) return;
@@ -141,6 +146,7 @@ export const MobileBrokerConnectModal: React.FC<{
   return (
     <div
       data-testid="mobile-broker-connect-modal"
+      className="iv-backdrop-enter"
       onClick={onClose}
       style={{
         position: 'fixed',
@@ -153,7 +159,9 @@ export const MobileBrokerConnectModal: React.FC<{
       }}
     >
       <div
+        className="iv-sheet-enter"
         onClick={(e) => e.stopPropagation()}
+        {...sheetSwipe.containerTouchHandlers}
         style={{
           width: '100%',
           maxWidth: 480,
@@ -162,13 +170,31 @@ export const MobileBrokerConnectModal: React.FC<{
           backgroundColor: P.surface,
           borderTop: `1px solid ${P.borderStrong}`,
           borderRadius: '16px 16px 0 0',
-          padding: '14px 14px calc(18px + env(safe-area-inset-bottom, 0px))',
+          padding: '6px 14px calc(18px + env(safe-area-inset-bottom, 0px))',
           display: 'flex',
           flexDirection: 'column',
           gap: 10,
           boxShadow: '0 -14px 40px rgba(0,0,0,0.55)',
+          ...sheetSwipe.dragStyle,
         }}
       >
+        {/* Bottom-sheet Drag Handle */}
+        <div
+          {...sheetSwipe.handleTouchHandlers}
+          data-testid="broker-sheet-drag-handle"
+          style={{ padding: '4px 0 2px', cursor: 'grab', touchAction: 'none', flexShrink: 0 }}
+        >
+          <div
+            aria-hidden="true"
+            style={{
+              width: 38,
+              height: 4,
+              borderRadius: 999,
+              backgroundColor: P.borderStrong,
+              margin: '0 auto',
+            }}
+          />
+        </div>
         {/* Header */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -203,18 +229,19 @@ export const MobileBrokerConnectModal: React.FC<{
             aria-label="Close Broker Connect"
             onClick={onClose}
             style={{
-              width: 28,
-              height: 28,
-              borderRadius: 8,
+              width: 34,
+              height: 34,
+              borderRadius: 9,
               border: `1px solid ${P.border}`,
               backgroundColor: P.inputBg,
               color: P.muted,
               display: 'grid',
               placeItems: 'center',
               cursor: 'pointer',
+              flexShrink: 0,
             }}
           >
-            <X size={15} />
+            <X size={16} />
           </button>
         </div>
 

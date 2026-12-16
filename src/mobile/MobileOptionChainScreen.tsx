@@ -912,14 +912,14 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   void marketStatusTick;
   const isNseClosed = isNse && !isNseMarketOpenIst();
   const statusBadge = !isOnline
-    ? { label: 'OFFLINE', bg: 'rgba(239, 68, 68, 0.16)', color: '#F87171' }
+    ? { label: 'OFFLINE', bg: 'rgba(239, 68, 68, 0.16)', color: P.dangerText ?? (isLight ? '#B91C1C' : '#F87171') }
     : isRefreshing
       ? { label: 'SYNCING', bg: P.accentSoft, color: P.accentText }
       : isNseClosed
-        ? { label: 'CLOSED', bg: 'rgba(100, 116, 139, 0.22)', color: '#94A3B8' }
+        ? { label: 'CLOSED', bg: 'rgba(100, 116, 139, 0.22)', color: P.muted }
         : snapshot?.status === 'LIVE'
           ? { label: 'LIVE', bg: 'rgba(16, 185, 129, 0.15)', color: P.green }
-          : { label: snapshot?.status || 'WAIT', bg: 'rgba(245, 158, 11, 0.16)', color: '#F59E0B' };
+          : { label: snapshot?.status || 'WAIT', bg: 'rgba(245, 158, 11, 0.16)', color: P.warningText ?? (isLight ? '#B45309' : '#F59E0B') };
 
   const itmCallBg = isLight ? 'rgba(239, 68, 68, 0.055)' : 'rgba(239, 68, 68, 0.075)';
   const itmPutBg = isLight ? 'rgba(16, 185, 129, 0.055)' : 'rgba(16, 185, 129, 0.075)';
@@ -927,6 +927,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   return (
     <div
       data-testid="mobile-screen-options"
+      className="iv-tab-enter"
       style={{
         flex: 1,
         display: 'flex',
@@ -1604,7 +1605,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
             padding: '5px 10px',
             backgroundColor: 'rgba(239, 68, 68, 0.14)',
             borderBottom: '1px solid rgba(239, 68, 68, 0.35)',
-            color: '#FCA5A5',
+            color: P.dangerText ?? (isLight ? '#B91C1C' : '#FCA5A5'),
             fontSize: 10.5,
             fontWeight: 700,
             display: 'flex',

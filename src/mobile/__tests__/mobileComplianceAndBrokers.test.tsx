@@ -301,7 +301,13 @@ describe('Play Store Compliance (A2/A3) & Public 8-Broker BYO Connect (A4)', () 
         />,
       );
 
-      // All 8 requested Indian brokers must be visible in Menu
+      // Indian Brokers renders as a clean collapsed dropdown first, then expands to show all 8 brokers
+      const brokerToggle = screen.getByTestId('mobile-menu-indian-brokers-toggle');
+      expect(brokerToggle).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.queryByTestId('mobile-broker-card-dhan')).not.toBeInTheDocument();
+
+      fireEvent.click(brokerToggle);
+      expect(brokerToggle).toHaveAttribute('aria-expanded', 'true');
       for (const id of ['dhan', 'upstox', 'fyers', 'zerodha', 'groww', 'samco', 'fivepaisa', 'sahi']) {
         expect(screen.getByTestId(`mobile-broker-card-${id}`)).toBeInTheDocument();
       }

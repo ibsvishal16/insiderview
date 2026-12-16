@@ -4,9 +4,12 @@ import {
   Bell,
   Briefcase,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   FileText,
   Flame,
+  Link2,
   LogOut,
   Moon,
   RefreshCw,
@@ -207,6 +210,120 @@ export function filterAndSortWatchlistSymbols(
 /* ============================================================================
  * 1. WATCHLIST SCREEN (TradingView Mobile Signature Watchlist)
  * ============================================================================ */
+
+/**
+ * Compact zero-jitter SVG intraday momentum curve & high-low range micro-bar
+ * built purely from live quote OHLC / changePct fields.
+ */
+const WatchlistMiniSparkline: React.FC<{
+  quote: WatchlistQuoteItem | undefined;
+  pct: number | null;
+  isUp: boolean;
+  P: MobilePalette;
+}> = memo(({ quote, pct, isUp, P }) => {
+  if (!quote) {
+    return (
+      <span
+        aria-hidden="true"
+        style={{
+          display: 'inline-block',
+          width: 36,
+          height: 12,
+          borderRadius: 4,
+          backgroundColor: P.surfaceAlt,
+          animation: 'ivWatchlistPulse 1.3s ease-in-out infinite',
+        }}
+      />
+    );
+  }
+
+  const stroke = pct === null || Math.abs(pct) < 0.005 ? P.muted : isUp ? P.green : P.red;
+  const px = quote.price;
+  const openPx =
+    typeof quote.open === 'number' && quote.open > 0
+      ? quote.open
+      : pct !== null && 1 + pct / 100 > 0.05
+        ? px / (1 + pct / 100)
+        : px;
+
+  const hasRange =
+    typeof quote.high === 'number' &&
+    typeof quote.low === 'number' &&
+    quote.high > quote.low;
+
+  let ys: number[];
+  if (hasRange) {
+    const hi = quote.high!;
+    const lo = quote.low!;
+    const span = Math.max(1e-9, hi - lo);
+    const mid1 = isUp ? lo : hi;
+    const mid2 = isUp ? hi : lo;
+    const raw = [openPx, mid1, mid2, px];
+    ys = raw.map((v) => 14 - ((v - lo) / span) * 11);
+  } else {
+    const mag = Math.min(1, Math.abs(pct ?? 0) / 4.5);
+    const delta = 5.5 * (0.3 + 0.7 * mag);
+    if (pct === null || Math.abs(pct) < 0.005) {
+      ys = [8, 8, 8, 8];
+    } else if (isUp) {
+      ys = [8 + delta * 0.85, 8 + delta * 0.35, 8 - delta * 0.45, 8 - delta];
+    } else {
+      ys = [8 - delta * 0.85, 8 - delta * 0.35, 8 + delta * 0.45, 8 + delta];
+    }
+  }
+
+  const xs = [2, 13, 25, 36];
+  const d = `M ${xs[0]} ${ys[0].toFixed(1)} L ${xs[1]} ${ys[1].toFixed(1)} L ${xs[2]} ${ys[2].toFixed(1)} L ${xs[3]} ${ys[3].toFixed(1)}`;
+  const areaD = `${d} L 36 16 L 2 16 Z`;
+  const rangeRatio = hasRange
+    ? Math.max(0.05, Math.min(0.95, (px - quote.low!) / (quote.high! - quote.low!)))
+    : null;
+
+  return (
+    <div
+      data-testid="watchlist-sparkline"
+      aria-hidden="true"
+      style={{
+        width: 38,
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: 2,
+      }}
+    >
+      <svg width="38" height="16" viewBox="0 0 38 16" fill="none" style={{ display: 'block', overflow: 'visible' }}>
+        <path d={areaD} fill={stroke} fillOpacity="0.14" />
+        <path d={d} stroke={stroke} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        <circle cx={xs[3]} cy={ys[3].toFixed(1)} r="1.8" fill={stroke} />
+      </svg>
+      {rangeRatio !== null && (
+        <div
+          style={{
+            position: 'relative',
+            width: 34,
+            height: 2,
+            borderRadius: 99,
+            backgroundColor: P.borderStrong,
+          }}
+        >
+          <span
+            style={{
+              position: 'absolute',
+              left: `${(rangeRatio * 100).toFixed(0)}%`,
+              top: '50%',
+              transform: 'translate(-50%, -50%)',
+              width: 4,
+              height: 4,
+              borderRadius: 99,
+              backgroundColor: stroke,
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+});
+
 export const MobileWatchlistScreen: React.FC<{
   palette: MobilePalette;
   symbols: readonly MobileSymbolEntry[];
@@ -279,6 +396,7 @@ export const MobileWatchlistScreen: React.FC<{
   return (
     <div
       data-testid="mobile-screen-watchlist"
+      className="iv-tab-enter"
       style={{
         flex: 1,
         display: 'flex',
@@ -288,6 +406,7 @@ export const MobileWatchlistScreen: React.FC<{
         overflow: 'hidden',
       }}
     >
+      <style>{'@keyframes ivWatchlistPulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 0.85; } }'}</style>
       {/* Top Header */}
       <div
         style={{
@@ -318,12 +437,13 @@ export const MobileWatchlistScreen: React.FC<{
                 )
               }
               style={{
-                padding: '6px 10px',
-                borderRadius: 8,
+                minHeight: 34,
+                padding: '6px 12px',
+                borderRadius: 9,
                 border: `1px solid ${sortBy !== 'default' ? P.accent : P.borderStrong}`,
                 backgroundColor: sortBy !== 'default' ? P.accentSoft : P.surfaceAlt,
                 color: sortBy !== 'default' ? P.accentText : P.text,
-                fontSize: 11,
+                fontSize: 11.5,
                 fontWeight: 700,
                 cursor: 'pointer',
                 whiteSpace: 'nowrap',
@@ -503,9 +623,9 @@ export const MobileWatchlistScreen: React.FC<{
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: '1fr auto 74px',
-          gap: 10,
-          padding: '7px 14px',
+          gridTemplateColumns: 'minmax(0, 1fr) 40px auto 68px',
+          gap: 6,
+          padding: '7px 12px',
           borderBottom: `1px solid ${P.border}`,
           fontSize: 10.5,
           fontWeight: 700,
@@ -515,6 +635,7 @@ export const MobileWatchlistScreen: React.FC<{
         }}
       >
         <span>Symbol</span>
+        <span style={{ textAlign: 'center' }}>Trend</span>
         <span style={{ textAlign: 'right' }}>Last</span>
         <span style={{ textAlign: 'right' }}>Chg %</span>
       </div>
@@ -547,10 +668,10 @@ export const MobileWatchlistScreen: React.FC<{
                   }}
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: '1fr auto 74px',
+                    gridTemplateColumns: 'minmax(0, 1fr) 40px auto 68px',
                     alignItems: 'center',
-                    gap: 8,
-                    padding: '11px 14px',
+                    gap: 6,
+                    padding: '10px 12px',
                     borderBottom: `1px solid ${P.border}`,
                     backgroundColor: isSelected ? P.accentSoft : 'transparent',
                     cursor: 'pointer',
@@ -620,6 +741,10 @@ export const MobileWatchlistScreen: React.FC<{
                     </div>
                   </div>
 
+                  <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', flexShrink: 0 }}>
+                    <WatchlistMiniSparkline quote={q} pct={pct} isUp={isUp} P={P} />
+                  </div>
+
                   <div
                     style={{
                       textAlign: 'right',
@@ -629,19 +754,36 @@ export const MobileWatchlistScreen: React.FC<{
                       color: P.textStrong,
                       whiteSpace: 'nowrap',
                       flexShrink: 0,
+                      display: 'flex',
+                      justifyContent: 'flex-end',
                     }}
                   >
-                    {q ? formatCompactPrice(q.price, s.pricePrecision) : '—'}
+                    {q ? (
+                      formatCompactPrice(q.price, s.pricePrecision)
+                    ) : (
+                      <span
+                        data-testid={`watchlist-price-skeleton-${s.id}`}
+                        aria-label="Loading quote"
+                        style={{
+                          display: 'inline-block',
+                          width: 54,
+                          height: 14,
+                          borderRadius: 4,
+                          backgroundColor: P.surfaceAlt,
+                          animation: 'ivWatchlistPulse 1.3s ease-in-out infinite',
+                        }}
+                      />
+                    )}
                   </div>
 
                   <div style={{ display: 'flex', justifyContent: 'flex-end', flexShrink: 0 }}>
                     <span
                       style={{
-                        minWidth: 66,
+                        minWidth: 68,
                         textAlign: 'center',
-                        padding: '5px 7px',
-                        borderRadius: 6,
-                        fontSize: 12,
+                        padding: '5px 8px',
+                        borderRadius: 7,
+                        fontSize: pct === null ? 10.5 : 12,
                         fontWeight: 700,
                         fontVariantNumeric: 'tabular-nums',
                         whiteSpace: 'nowrap',
@@ -773,6 +915,7 @@ export const MobileScannerScreen: React.FC<{
   return (
     <div
       data-testid="mobile-screen-scanner"
+      className="iv-tab-enter"
       style={{
         flex: 1,
         display: 'flex',
@@ -1366,6 +1509,7 @@ export const MobileTradeAlertsScreen: React.FC<{
   return (
     <div
       data-testid="mobile-screen-trade"
+      className="iv-tab-enter"
       style={{
         flex: 1,
         display: 'flex',
@@ -1736,7 +1880,7 @@ export const MobileTradeAlertsScreen: React.FC<{
                             padding: '2px 6px',
                             borderRadius: 4,
                             backgroundColor: ord.side === 'LONG' ? 'rgba(56,189,248,0.16)' : 'rgba(251,113,133,0.16)',
-                            color: ord.side === 'LONG' ? '#38BDF8' : '#FB7185',
+                            color: ord.side === 'LONG' ? sem.infoIcon : sem.dangerText,
                           }}
                         >
                           {formatPendingOrderTypeLabel(ord.orderType)} ·{' '}
@@ -1827,15 +1971,18 @@ export const MobileTradeAlertsScreen: React.FC<{
                       key={pos.id}
                       data-testid={`mobile-paper-pos-${pos.id}`}
                       style={{
-                        padding: 11,
-                        borderRadius: 10,
+                        padding: '12px 12px',
+                        borderRadius: 12,
                         backgroundColor: P.surface,
                         border: `1px solid ${P.border}`,
+                        borderLeft: `3px solid ${pos.side === 'LONG' ? P.green : P.red}`,
                         display: 'flex',
                         flexDirection: 'column',
-                        gap: 7,
+                        gap: 8,
+                        boxShadow: '0 2px 10px rgba(0,0,0,0.16)',
                       }}
                     >
+                      {/* Zone 1: Header (Symbol + Direction Badge | Net P&L + ROE%) */}
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                         <button
                           type="button"
@@ -1851,13 +1998,15 @@ export const MobileTradeAlertsScreen: React.FC<{
                             minWidth: 0,
                           }}
                         >
-                          <strong style={{ fontSize: 13.5, color: P.textStrong, textAlign: 'left' }}>{pos.symbol}</strong>
+                          <strong style={{ fontSize: 14, color: P.textStrong, textAlign: 'left', letterSpacing: '-0.01em' }}>
+                            {pos.symbol}
+                          </strong>
                           <span
                             style={{
                               fontSize: 10,
                               fontWeight: 800,
-                              padding: '2px 6px',
-                              borderRadius: 4,
+                              padding: '2.5px 7px',
+                              borderRadius: 5,
                               backgroundColor:
                                 pos.side === 'LONG' ? 'rgba(8,153,129,0.18)' : 'rgba(242,54,69,0.18)',
                               color: pos.side === 'LONG' ? P.green : P.red,
@@ -1876,17 +2025,20 @@ export const MobileTradeAlertsScreen: React.FC<{
                           <strong
                             data-testid={`mobile-pos-net-pnl-${pos.id}`}
                             style={{
-                              fontSize: 14,
+                              fontSize: 15,
+                              fontWeight: 800,
                               color: pnl >= 0 ? P.green : P.red,
                               fontVariantNumeric: 'tabular-nums',
                               display: 'block',
+                              lineHeight: 1.15,
                             }}
                           >
                             {formatPaperCurrency(pnl, posCcy, true)}
                           </strong>
                           <span
                             style={{
-                              fontSize: 9.5,
+                              fontSize: 10,
+                              fontWeight: 600,
                               color: P.muted,
                               fontVariantNumeric: 'tabular-nums',
                             }}
@@ -1896,46 +2048,73 @@ export const MobileTradeAlertsScreen: React.FC<{
                         </div>
                       </div>
 
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: P.muted }}>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                      {/* Zone 2: Price Transition + Fees & Risk Pills + Exit CTA */}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 11.5, color: P.muted }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: 1 }}>
                           <span style={{ fontVariantNumeric: 'tabular-nums' }}>
-                            Avg <b style={{ color: P.text }}>{formatCompactPrice(pos.entryPrice, prec)}</b> → Mark{' '}
-                            <b style={{ color: P.text }}>{formatCompactPrice(mark, prec)}</b>
+                            Avg <b style={{ color: P.textStrong }}>{formatCompactPrice(pos.entryPrice, prec)}</b> → Mark{' '}
+                            <b style={{ color: P.textStrong }}>{formatCompactPrice(mark, prec)}</b>
                           </span>
-                          <span
-                            data-testid={`mobile-pos-fees-${pos.id}`}
-                            style={{ fontSize: 10, color: P.muted, fontVariantNumeric: 'tabular-nums' }}
-                          >
-                            Gross {formatPaperCurrency(evalRes.grossPnl, posCcy, true)} · {evalRes.brokerLabel} Fees{' '}
-                            <b style={{ color: sem.warningText }}>-{formatPaperCurrency(evalRes.totalFees, posCcy)}</b>
-                          </span>
-                          {(pos.slPrice || pos.tpPrice) && (
-                            <span style={{ fontSize: 10, color: P.muted, fontVariantNumeric: 'tabular-nums' }}>
-                              {pos.slPrice ? (
-                                <span style={{ color: P.red, fontWeight: 700 }}>
-                                  SL {formatCompactPrice(pos.slPrice, prec)}
-                                </span>
-                              ) : null}
-                              {pos.slPrice && pos.tpPrice ? ' · ' : ''}
-                              {pos.tpPrice ? (
-                                <span style={{ color: P.green, fontWeight: 700 }}>
-                                  TP {formatCompactPrice(pos.tpPrice, prec)}
-                                </span>
-                              ) : null}
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5 }}>
+                            <span
+                              data-testid={`mobile-pos-fees-${pos.id}`}
+                              style={{
+                                fontSize: 10,
+                                color: P.muted,
+                                fontVariantNumeric: 'tabular-nums',
+                                padding: '2px 6px',
+                                borderRadius: 5,
+                                backgroundColor: P.inputBg,
+                                border: `1px solid ${P.border}`,
+                              }}
+                            >
+                              Gross {formatPaperCurrency(evalRes.grossPnl, posCcy, true)} · {evalRes.brokerLabel} Fees{' '}
+                              <b style={{ color: sem.warningText }}>-{formatPaperCurrency(evalRes.totalFees, posCcy)}</b>
                             </span>
-                          )}
+                            {pos.slPrice ? (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  color: P.red,
+                                  padding: '2px 6px',
+                                  borderRadius: 5,
+                                  backgroundColor: 'rgba(242,54,69,0.1)',
+                                  fontVariantNumeric: 'tabular-nums',
+                                }}
+                              >
+                                SL {formatCompactPrice(pos.slPrice, prec)}
+                              </span>
+                            ) : null}
+                            {pos.tpPrice ? (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  color: P.green,
+                                  padding: '2px 6px',
+                                  borderRadius: 5,
+                                  backgroundColor: 'rgba(8,153,129,0.1)',
+                                  fontVariantNumeric: 'tabular-nums',
+                                }}
+                              >
+                                TP {formatCompactPrice(pos.tpPrice, prec)}
+                              </span>
+                            ) : null}
+                          </div>
                         </div>
                         <button
                           type="button"
                           onClick={() => onClosePosition(pos)}
                           style={{
-                            padding: '5px 12px',
-                            borderRadius: 6,
+                            minHeight: 34,
+                            padding: '6px 14px',
+                            borderRadius: 8,
                             border: `1px solid ${P.borderStrong}`,
                             backgroundColor: P.surfaceAlt,
                             color: P.textStrong,
-                            fontSize: 11.5,
-                            fontWeight: 700,
+                            fontSize: 12,
+                            fontWeight: 800,
                             cursor: 'pointer',
                             flexShrink: 0,
                           }}
@@ -1944,6 +2123,7 @@ export const MobileTradeAlertsScreen: React.FC<{
                         </button>
                       </div>
 
+                      {/* Zone 3: Option Time Decay & Greeks Footer */}
                       {opt && (
                         <div
                           data-testid={`mobile-pos-theta-${pos.id}`}
@@ -1953,11 +2133,11 @@ export const MobileTradeAlertsScreen: React.FC<{
                             justifyContent: 'space-between',
                             flexWrap: 'wrap',
                             gap: 6,
-                            padding: '5px 8px',
-                            borderRadius: 7,
+                            padding: '6px 9px',
+                            borderRadius: 8,
                             backgroundColor: P.inputBg,
                             border: `1px solid ${P.border}`,
-                            fontSize: 10,
+                            fontSize: 10.5,
                             fontVariantNumeric: 'tabular-nums',
                           }}
                         >
@@ -1967,7 +2147,7 @@ export const MobileTradeAlertsScreen: React.FC<{
                           <span style={{ color: opt.thetaDecayPnl >= 0 ? P.green : P.red, fontWeight: 700 }}>
                             Time Decay: {formatPaperCurrency(opt.thetaDecayPnl, posCcy, true)}
                           </span>
-                          <span style={{ color: P.muted }}>
+                          <span style={{ color: P.muted, fontWeight: 600 }}>
                             Δ {opt.delta.toFixed(2)} · {opt.dteLabel}
                           </span>
                         </div>
@@ -2128,6 +2308,7 @@ export const MobileMenuScreen: React.FC<{
 }) => {
   const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
   const [brokerConnections, setBrokerConnections] = useState<UserBrokerConnectionItem[]>([]);
+  const [brokersOpen, setBrokersOpen] = useState(false);
   const [selectedBrokerId, setSelectedBrokerId] = useState<IndianBrokerId | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
@@ -2183,6 +2364,7 @@ export const MobileMenuScreen: React.FC<{
   return (
     <div
       data-testid="mobile-screen-menu"
+      className="iv-tab-enter"
       style={{
         flex: 1,
         overflowY: 'auto',
@@ -2380,110 +2562,175 @@ export const MobileMenuScreen: React.FC<{
         </div>
       )}
 
-      {/* 3. Trading Brokers */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
-          <span
-            style={{
-              fontSize: 11,
-              fontWeight: 800,
-              color: P.muted,
-              textTransform: 'uppercase',
-              letterSpacing: '0.05em',
-            }}
-          >
-            Indian Brokers
-          </span>
-          <span
-            style={{
-              fontSize: 10.5,
-              fontWeight: 700,
-              color: linkedBrokerCount > 0 ? P.green : P.muted,
-            }}
-          >
-            {linkedBrokerCount} / {INDIAN_BROKERS_LIST.length} Linked
-          </span>
-        </div>
-        <div
-          data-testid="mobile-menu-indian-brokers"
+      {/* 3. Indian Brokers (Clean Collapsible Dropdown) */}
+      <div
+        data-testid="mobile-menu-indian-brokers"
+        style={{
+          borderRadius: 14,
+          backgroundColor: P.surface,
+          border: `1px solid ${P.border}`,
+          overflow: 'hidden',
+          display: 'flex',
+          flexDirection: 'column',
+        }}
+      >
+        <button
+          type="button"
+          data-testid="mobile-menu-indian-brokers-toggle"
+          aria-expanded={brokersOpen}
+          onClick={() => setBrokersOpen((prev) => !prev)}
           style={{
-            padding: 10,
-            borderRadius: 14,
-            backgroundColor: P.surface,
-            border: `1px solid ${P.border}`,
-            display: 'grid',
-            gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-            gap: 7,
+            width: '100%',
+            padding: '12px',
+            background: 'transparent',
+            border: 'none',
+            borderBottom: brokersOpen ? `1px solid ${P.border}` : 'none',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            textAlign: 'left',
+            cursor: 'pointer',
           }}
         >
-          {INDIAN_BROKERS_LIST.map((broker) => {
-            const conn = brokerConnections.find((c) => c.brokerId === broker.id);
-            const isLinked = Boolean(conn?.connected);
-            return (
-              <button
-                key={broker.id}
-                type="button"
-                data-testid={`mobile-broker-card-${broker.id}`}
-                onClick={() => setSelectedBrokerId(broker.id)}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <div
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: 9,
+                backgroundColor: linkedBrokerCount > 0 ? 'rgba(16,185,129,0.14)' : P.accentSoft,
+                color: linkedBrokerCount > 0 ? P.green : P.accentText,
+                display: 'grid',
+                placeItems: 'center',
+                flexShrink: 0,
+              }}
+            >
+              <Link2 size={15} />
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 800, color: P.textStrong }}>
+                Indian Brokers
+              </div>
+              <div
                 style={{
-                  padding: '9px 10px',
-                  borderRadius: 10,
-                  border: `1px solid ${isLinked ? broker.accentColor : P.border}`,
-                  backgroundColor: isLinked ? `${broker.accentColor}16` : P.inputBg,
-                  color: P.textStrong,
-                  textAlign: 'left',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 6,
-                  minWidth: 0,
+                  fontSize: 10.5,
+                  color: P.muted,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
                 }}
               >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span
+                {linkedBrokerCount > 0
+                  ? brokerConnections
+                      .filter((b) => b.connected)
+                      .map((b) => b.shortName)
+                      .join(', ')
+                  : 'Dhan · Upstox · FYERS · Zerodha +4'}
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <span
+              style={{
+                fontSize: 10,
+                fontWeight: 800,
+                padding: '3px 7px',
+                borderRadius: 999,
+                backgroundColor: linkedBrokerCount > 0 ? 'rgba(16,185,129,0.14)' : P.inputBg,
+                border: `1px solid ${linkedBrokerCount > 0 ? 'rgba(16,185,129,0.38)' : P.border}`,
+                color: linkedBrokerCount > 0 ? P.green : P.muted,
+              }}
+            >
+              {linkedBrokerCount} / {INDIAN_BROKERS_LIST.length}
+            </span>
+            {brokersOpen ? (
+              <ChevronUp size={16} color={P.muted} />
+            ) : (
+              <ChevronDown size={16} color={P.muted} />
+            )}
+          </div>
+        </button>
+
+        {brokersOpen && (
+          <div
+            data-testid="mobile-menu-indian-brokers-list"
+            style={{
+              padding: 10,
+              display: 'grid',
+              gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+              gap: 7,
+            }}
+          >
+            {INDIAN_BROKERS_LIST.map((broker) => {
+              const conn = brokerConnections.find((c) => c.brokerId === broker.id);
+              const isLinked = Boolean(conn?.connected);
+              return (
+                <button
+                  key={broker.id}
+                  type="button"
+                  data-testid={`mobile-broker-card-${broker.id}`}
+                  onClick={() => setSelectedBrokerId(broker.id)}
+                  style={{
+                    padding: '9px 10px',
+                    borderRadius: 10,
+                    border: `1px solid ${isLinked ? broker.accentColor : P.border}`,
+                    backgroundColor: isLinked ? `${broker.accentColor}16` : P.inputBg,
+                    color: P.textStrong,
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    minWidth: 0,
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 99,
+                          backgroundColor: broker.accentColor,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 800,
+                          color: P.textStrong,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {broker.shortName}
+                      </span>
+                    </div>
+                    <div
                       style={{
-                        width: 7,
-                        height: 7,
-                        borderRadius: 99,
-                        backgroundColor: broker.accentColor,
-                        flexShrink: 0,
-                      }}
-                    />
-                    <span
-                      style={{
-                        fontSize: 12,
-                        fontWeight: 800,
-                        color: P.textStrong,
+                        fontSize: 10,
+                        color: isLinked ? P.green : P.muted,
+                        fontWeight: isLinked ? 700 : 500,
+                        marginTop: 2,
+                        paddingLeft: 13,
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
                       }}
                     >
-                      {broker.shortName}
-                    </span>
+                      {isLinked ? (conn?.isPrimary ? 'Primary' : 'Connected') : 'Connect'}
+                    </div>
                   </div>
-                  <div
-                    style={{
-                      fontSize: 10,
-                      color: isLinked ? P.green : P.muted,
-                      fontWeight: isLinked ? 700 : 500,
-                      marginTop: 2,
-                      paddingLeft: 13,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {isLinked ? (conn?.isPrimary ? 'Primary' : 'Connected') : 'Connect'}
-                  </div>
-                </div>
-                <ChevronRight size={14} color={isLinked ? P.green : P.muted} style={{ flexShrink: 0 }} />
-              </button>
-            );
-          })}
-        </div>
+                  <ChevronRight size={14} color={isLinked ? P.green : P.muted} style={{ flexShrink: 0 }} />
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* 4. Appearance & Preferences */}
