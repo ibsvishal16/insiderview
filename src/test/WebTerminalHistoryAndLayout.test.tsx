@@ -317,9 +317,25 @@ describe('Web Terminal Historical Pagination, IndexedDB Cache & Responsive Deskt
     fireEvent.click(screen.getByTestId('mobile-tab-chart'));
     fireEvent.click(screen.getByTestId('mobile-header-fullscreen-btn'));
     expect(screen.getByTestId('mobile-fullscreen-controls')).toBeInTheDocument();
+    expect(screen.getByTestId('mobile-fullscreen-symbol-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('mobile-fullscreen-drawing-rail')).toBeInTheDocument();
     expect(screen.queryByTestId('mobile-tv-tabbar')).not.toBeInTheDocument();
+
+    // Selecting a drawing tool from the Fullscreen vertical rail + opening Draw sheet both work in Fullscreen
+    fireEvent.click(screen.getByTestId('mobile-fs-tool-trendline'));
+    expect(screen.getByText(/Tap chart to place Trend Line/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('mobile-fullscreen-draw-btn'));
+    expect(screen.getByTestId('mobile-sheet-draw')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('mobile-fs-tool-cursor'));
+
+    // Fullscreen Symbol Search box opens searchable catalog cleanly
+    fireEvent.click(screen.getByTestId('mobile-fullscreen-symbol-btn'));
+    expect(screen.getByPlaceholderText(/Search .*scripts/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('Close Symbol Search'));
+
     fireEvent.click(screen.getByTestId('mobile-exit-fullscreen-btn'));
     expect(screen.getByTestId('mobile-tv-tabbar')).toBeInTheDocument();
+    expect(screen.queryByTestId('mobile-fullscreen-drawing-rail')).not.toBeInTheDocument();
 
     // Header should no longer expose an accidental red Logout button right next to Fullscreen
     expect(screen.queryByTestId('mobile-header-logout-btn')).not.toBeInTheDocument();
