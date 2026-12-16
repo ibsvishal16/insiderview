@@ -135,8 +135,6 @@ const VALID_ENTITY_TYPES = new Set<SyncEntityType>([
   'preference',
 ]);
 
-const DEFAULT_DEV_JWT_SECRET = 'insiderview-local-dev-jwt-secret-change-in-production';
-
 function buildCorsHeaders(env: WorkerEnv, request: Request): Record<string, string> {
   const configured = (env.ALLOWED_ORIGINS || '*').trim();
   const reqOrigin = request.headers.get('Origin') || '*';
@@ -187,9 +185,11 @@ async function readJsonBody<T>(request: Request): Promise<T | null> {
 }
 
 function getJwtSecret(env: WorkerEnv): string {
-  return (env.JWT_SECRET && env.JWT_SECRET.trim().length >= 16)
-    ? env.JWT_SECRET.trim()
-    : DEFAULT_DEV_JWT_SECRET;
+  const secret = String(env.JWT_SECRET || '').trim();
+  if (secret.length < 16) {
+    throw new Error('Server JWT_SECRET is not configured.');
+  }
+  return secret;
 }
 
 function getJwtIssuer(env: WorkerEnv): string {
@@ -1375,7 +1375,7 @@ export async function handleWorkerRequest(
   if (pathname === '/api/coindcx/status' && request.method === 'GET') {
     const session = await authenticateRequest(request, env);
     if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     const status = await getCoinDcxLiveStatus(env, session.sub);
     return jsonResponse({ ok: true, status }, 200, cors, { 'Cache-Control': 'no-store' });
@@ -1383,7 +1383,7 @@ export async function handleWorkerRequest(
   if (pathname === '/api/coindcx/connect' && request.method === 'POST') {
     const session = await authenticateRequest(request, env);
     if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     const body = await readJsonBody<{
       apiKey?: string;
@@ -1392,40 +1392,53 @@ export async function handleWorkerRequest(
       defaultLeverage?: number;
       defaultMarginMode?: string;
     }>(request);
-    const res = await connectCoinDcxLiveAccount(env, session.sub, body || {}, fetchFn);
+    if (!body) {
+      return jsonResponse({ ok: false, error: 'Invalid JSON request body.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    const res = await connectCoinDcxLiveAccount(env, session.sub, body, fetchFn);
     return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
   if (pathname === '/api/coindcx/preferences' && request.method === 'POST') {
     const session = await authenticateRequest(request, env);
     if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     const body = await readJsonBody<{
       defaultMarginCurrency?: string;
       defaultLeverage?: number;
       defaultMarginMode?: string;
     }>(request);
-    const res = await updateCoinDcxLivePreferences(env, session.sub, body || {});
+    if (!body || typeof body !== 'object') {
+      return jsonResponse({ ok: false, error: 'Invalid JSON request body.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    const res = await updateCoinDcxLivePreferences(env, session.sub, body);
     return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
   if (pathname === '/api/coindcx/instrument' && request.method === 'GET') {
-    const session = await authenticateRequest(request, env);
-    if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
-    }
+    // Public CoinDCX exchange contract metadata (leverage tiers, tick/step, FX) — safe to serve for both Live & Paper Futures
     const marketType: CoinDcxMarketType =
       (url.searchParams.get('marketType') || 'FUTURES').toUpperCase() === 'SPOT' ? 'SPOT' : 'FUTURES';
-    const symbol = url.searchParams.get('symbol') || '';
-    const pair = url.searchParams.get('pair') || undefined;
+    const symbol = (url.searchParams.get('symbol') || '').trim();
+    const pair = (url.searchParams.get('pair') || '').trim() || undefined;
+    if (!symbol && !pair) {
+      return jsonResponse({ ok: false, error: 'symbol or pair query parameter is required.' }, 400, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
     const marginCurrency: CoinDcxMarginCurrency =
       (url.searchParams.get('marginCurrency') || 'INR').toUpperCase() === 'USDT' ? 'USDT' : 'INR';
     const spec = await fetchCoinDcxInstrumentSpec({ marketType, symbol, pair, marginCurrency }, fetchFn);
-    return jsonResponse({ ok: true, spec }, 200, cors, { 'Cache-Control': 'no-store' });
+    return jsonResponse(
+      { ok: true, spec },
+      200,
+      cors,
+      { 'Cache-Control': spec.source === 'COINDCX_LIVE_SPEC' ? 'public, max-age=20' : 'no-store' },
+    );
   }
   if (pathname === '/api/coindcx/disconnect' && request.method === 'DELETE') {
     const session = await authenticateRequest(request, env);
     if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     const res = await disconnectCoinDcxLiveAccount(env, session.sub);
     return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
@@ -1433,7 +1446,7 @@ export async function handleWorkerRequest(
   if (pathname === '/api/coindcx/account' && request.method === 'GET') {
     const session = await authenticateRequest(request, env);
     if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     const spotMarket = url.searchParams.get('spotMarket') || undefined;
     const res = await fetchCoinDcxLiveAccount(env, session.sub, customFetchFn, { spotMarket });
@@ -1442,7 +1455,7 @@ export async function handleWorkerRequest(
   if (pathname === '/api/coindcx/order' && request.method === 'POST') {
     const session = await authenticateRequest(request, env);
     if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     const body = await readJsonBody<{
       marketType?: CoinDcxMarketType;
@@ -1455,13 +1468,16 @@ export async function handleWorkerRequest(
       leverage?: number;
       marginCurrency?: CoinDcxMarginCurrency;
       marginMode?: CoinDcxMarginMode;
-      slPrice?: number | null;
-      tpPrice?: number | null;
+      slPrice?: number | string | null;
+      tpPrice?: number | string | null;
       clientOrderId?: string;
     }>(request);
-    const rawMkt = String(body?.marketType ?? '').trim().toUpperCase();
-    const rawSide = String(body?.side ?? '').trim().toUpperCase();
-    const rawOrderType = String(body?.orderType ?? '').trim().toUpperCase();
+    if (!body) {
+      return jsonResponse({ ok: false, error: 'Invalid JSON request body.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    const rawMkt = String(body.marketType ?? '').trim().toUpperCase();
+    const rawSide = String(body.side ?? '').trim().toUpperCase();
+    const rawOrderType = String(body.orderType ?? '').trim().toUpperCase();
     if (rawMkt !== 'SPOT' && rawMkt !== 'FUTURES') {
       return jsonResponse({ ok: false, error: 'Invalid marketType: must be SPOT or FUTURES.' }, 400, cors, { 'Cache-Control': 'no-store' });
     }
@@ -1471,23 +1487,55 @@ export async function handleWorkerRequest(
     if (rawOrderType !== 'MARKET' && rawOrderType !== 'LIMIT') {
       return jsonResponse({ ok: false, error: 'Invalid orderType: must be MARKET or LIMIT.' }, 400, cors, { 'Cache-Control': 'no-store' });
     }
+    let validatedMarginCcy: CoinDcxMarginCurrency | undefined;
+    if (body.marginCurrency !== undefined && body.marginCurrency !== null && String(body.marginCurrency).trim() !== '') {
+      const ccyUp = String(body.marginCurrency).trim().toUpperCase();
+      if (ccyUp !== 'INR' && ccyUp !== 'USDT') {
+        return jsonResponse({ ok: false, error: 'Invalid marginCurrency: must be INR or USDT.' }, 400, cors, { 'Cache-Control': 'no-store' });
+      }
+      validatedMarginCcy = ccyUp;
+    }
+    let validatedMarginMode: CoinDcxMarginMode | undefined;
+    if (body.marginMode !== undefined && body.marginMode !== null && String(body.marginMode).trim() !== '') {
+      const mmLow = String(body.marginMode).trim().toLowerCase();
+      if (mmLow !== 'isolated' && mmLow !== 'crossed' && mmLow !== 'cross') {
+        return jsonResponse({ ok: false, error: 'Invalid marginMode: must be isolated or crossed.' }, 400, cors, { 'Cache-Control': 'no-store' });
+      }
+      validatedMarginMode = mmLow === 'isolated' ? 'isolated' : 'crossed';
+    }
+    let parsedSl: number | null = null;
+    if (body.slPrice !== undefined && body.slPrice !== null && String(body.slPrice).trim() !== '') {
+      const n = Number(body.slPrice);
+      if (!Number.isFinite(n) || n <= 0) {
+        return jsonResponse({ ok: false, error: 'Invalid slPrice: must be a positive number.' }, 400, cors, { 'Cache-Control': 'no-store' });
+      }
+      parsedSl = n;
+    }
+    let parsedTp: number | null = null;
+    if (body.tpPrice !== undefined && body.tpPrice !== null && String(body.tpPrice).trim() !== '') {
+      const n = Number(body.tpPrice);
+      if (!Number.isFinite(n) || n <= 0) {
+        return jsonResponse({ ok: false, error: 'Invalid tpPrice: must be a positive number.' }, 400, cors, { 'Cache-Control': 'no-store' });
+      }
+      parsedTp = n;
+    }
     const res = await placeCoinDcxLiveOrder(
       env,
       session.sub,
       {
         marketType: rawMkt,
-        symbol: String(body?.symbol || ''),
-        pair: body?.pair,
+        symbol: String(body.symbol || ''),
+        pair: body.pair,
         side: rawSide,
         orderType: rawOrderType,
-        quantity: Number(body?.quantity ?? 0),
-        price: body?.price !== undefined ? Number(body.price) : undefined,
-        leverage: body?.leverage !== undefined ? Number(body.leverage) : undefined,
-        marginCurrency: body?.marginCurrency,
-        marginMode: body?.marginMode,
-        slPrice: body?.slPrice ?? null,
-        tpPrice: body?.tpPrice ?? null,
-        clientOrderId: body?.clientOrderId,
+        quantity: Number(body.quantity ?? 0),
+        price: body.price !== undefined ? Number(body.price) : undefined,
+        leverage: body.leverage !== undefined ? Number(body.leverage) : undefined,
+        marginCurrency: validatedMarginCcy,
+        marginMode: validatedMarginMode,
+        slPrice: parsedSl,
+        tpPrice: parsedTp,
+        clientOrderId: body.clientOrderId,
       },
       fetchFn,
     );
@@ -1496,7 +1544,7 @@ export async function handleWorkerRequest(
   if (pathname === '/api/coindcx/position/exit' && request.method === 'POST') {
     const session = await authenticateRequest(request, env);
     if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     const body = await readJsonBody<{ positionId?: string }>(request);
     const res = await exitCoinDcxFuturesPosition(env, session.sub, String(body?.positionId || ''), fetchFn);
@@ -1505,18 +1553,41 @@ export async function handleWorkerRequest(
   if (pathname === '/api/coindcx/position/tpsl' && request.method === 'POST') {
     const session = await authenticateRequest(request, env);
     if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
-    const body = await readJsonBody<{ positionId?: string; slPrice?: number | null; tpPrice?: number | null }>(
-      request,
-    );
+    const body = await readJsonBody<{
+      positionId?: string;
+      pair?: string;
+      slPrice?: number | string | null;
+      tpPrice?: number | string | null;
+    }>(request);
+    if (!body) {
+      return jsonResponse({ ok: false, error: 'Invalid JSON request body.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    let parsedSl: number | null = null;
+    if (body.slPrice !== undefined && body.slPrice !== null && String(body.slPrice).trim() !== '') {
+      const n = Number(body.slPrice);
+      if (!Number.isFinite(n) || n <= 0) {
+        return jsonResponse({ ok: false, error: 'Invalid slPrice: must be a positive number.' }, 400, cors, { 'Cache-Control': 'no-store' });
+      }
+      parsedSl = n;
+    }
+    let parsedTp: number | null = null;
+    if (body.tpPrice !== undefined && body.tpPrice !== null && String(body.tpPrice).trim() !== '') {
+      const n = Number(body.tpPrice);
+      if (!Number.isFinite(n) || n <= 0) {
+        return jsonResponse({ ok: false, error: 'Invalid tpPrice: must be a positive number.' }, 400, cors, { 'Cache-Control': 'no-store' });
+      }
+      parsedTp = n;
+    }
     const res = await setCoinDcxFuturesPositionTpSl(
       env,
       session.sub,
       {
-        positionId: String(body?.positionId || ''),
-        slPrice: body?.slPrice ?? null,
-        tpPrice: body?.tpPrice ?? null,
+        positionId: String(body.positionId || ''),
+        pair: typeof body.pair === 'string' ? body.pair : undefined,
+        slPrice: parsedSl,
+        tpPrice: parsedTp,
       },
       fetchFn,
     );
@@ -1525,7 +1596,7 @@ export async function handleWorkerRequest(
   if (pathname === '/api/coindcx/order/cancel' && request.method === 'POST') {
     const session = await authenticateRequest(request, env);
     if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     const body = await readJsonBody<{ orderId?: string; marketType?: CoinDcxMarketType }>(request);
     const cancelMktRaw = String(body?.marketType ?? 'FUTURES').trim().toUpperCase();
@@ -1590,6 +1661,7 @@ export default {
           url.pathname === '/api/market/instruments' ||
           url.pathname === '/api/options/chain' ||
           url.pathname === '/api/app/latest-release' ||
+          url.pathname === '/api/coindcx/instrument' ||
           url.pathname.startsWith('/api/scanner/'));
 
       const edgeCache =
@@ -1637,8 +1709,10 @@ export default {
 
       return await handleWorkerRequest(request, env);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Internal Worker error';
-      return jsonResponse({ ok: false, error: msg }, 500, buildCorsHeaders(env, request));
+      console.error('[insiderview-worker] unhandled error:', err instanceof Error ? err.message : err);
+      return jsonResponse({ ok: false, error: 'Internal server error.' }, 500, buildCorsHeaders(env, request), {
+        'Cache-Control': 'no-store',
+      });
     }
   },
 

@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useState } from 'react';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, ExternalLink, KeyRound, ShieldAlert, ShieldCheck, Trash2, X } from 'lucide-react';
 import {
   COINDCX_API_DASHBOARD_URL,
@@ -13,7 +13,7 @@ import { openNativeExternalBrowser, triggerMobileHaptic } from './mobileNativeBr
 import { useSheetSwipeDismiss } from './useSheetSwipeDismiss';
 import type { MobilePalette } from './MobileScreens';
 
-const LEVERAGE_PRESETS = [1, 2, 5, 10, 20, 25, 50, 75, 100] as const;
+const LEVERAGE_PRESETS = [1, 2, 5, 10, 20, 50, 100, 150] as const;
 
 export const MobileCoinDcxConnectModal: React.FC<{
   open: boolean;
@@ -46,10 +46,18 @@ export const MobileCoinDcxConnectModal: React.FC<{
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const sheetSwipe = useSheetSwipeDismiss(onClose, {
-    resetKey: `coindcx:${open}`,
-    onWillDismiss: () => triggerMobileHaptic('light', hapticsEnabled),
-  });
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+
+  const sheetSwipe = useSheetSwipeDismiss(
+    () => {
+      if (!busyRef.current) onClose();
+    },
+    {
+      resetKey: `coindcx:${open}`,
+      onWillDismiss: () => triggerMobileHaptic('light', hapticsEnabled),
+    },
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -251,7 +259,10 @@ export const MobileCoinDcxConnectModal: React.FC<{
           <button
             type="button"
             aria-label="Close CoinDCX API Modal"
-            onClick={onClose}
+            disabled={busy}
+            onClick={() => {
+              if (!busy) onClose();
+            }}
             style={{
               width: 32,
               height: 32,
@@ -261,7 +272,8 @@ export const MobileCoinDcxConnectModal: React.FC<{
               color: P.text,
               display: 'grid',
               placeItems: 'center',
-              cursor: 'pointer',
+              cursor: busy ? 'not-allowed' : 'pointer',
+              opacity: busy ? 0.5 : 1,
             }}
           >
             <X size={16} />
@@ -344,7 +356,12 @@ export const MobileCoinDcxConnectModal: React.FC<{
                       key={ccy}
                       type="button"
                       data-testid={`coindcx-margin-${ccy}`}
-                      onClick={() => setMarginCurrency(ccy)}
+                      onClick={() => {
+                        setMarginCurrency(ccy);
+                        if (ccy === 'INR' && marginMode === 'crossed') {
+                          setMarginMode('isolated');
+                        }
+                      }}
                       style={{
                         padding: '4px 10px',
                         borderRadius: 7,
@@ -370,24 +387,30 @@ export const MobileCoinDcxConnectModal: React.FC<{
               <div style={{ display: 'inline-flex', gap: 5 }}>
                 {(['isolated', 'crossed'] as const).map((mm) => {
                   const active = marginMode === mm;
+                  const disabledCross = mm === 'crossed' && marginCurrency === 'INR';
                   return (
                     <button
                       key={mm}
                       type="button"
                       data-testid={`coindcx-mode-${mm}`}
-                      onClick={() => setMarginMode(mm)}
+                      disabled={disabledCross}
+                      title={disabledCross ? 'Cross margin is supported on USDT Futures only' : undefined}
+                      onClick={() => {
+                        if (!disabledCross) setMarginMode(mm);
+                      }}
                       style={{
                         padding: '4px 10px',
                         borderRadius: 7,
                         border: `1px solid ${active ? '#F59E0B' : P.borderStrong}`,
                         backgroundColor: active ? 'rgba(245,158,11,0.18)' : P.surface,
-                        color: active ? '#F59E0B' : P.text,
+                        color: disabledCross ? P.muted : active ? '#F59E0B' : P.text,
+                        opacity: disabledCross ? 0.45 : 1,
                         fontSize: 11,
                         fontWeight: 800,
-                        cursor: 'pointer',
+                        cursor: disabledCross ? 'not-allowed' : 'pointer',
                       }}
                     >
-                      {mm === 'isolated' ? 'Isolated (Safe)' : 'Cross'}
+                      {mm === 'isolated' ? 'Isolated (Safe)' : disabledCross ? 'Cross (USDT)' : 'Cross'}
                     </button>
                   );
                 })}
@@ -397,21 +420,24 @@ export const MobileCoinDcxConnectModal: React.FC<{
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span style={{ fontSize: 11.5, fontWeight: 700, color: P.textStrong }}>
-                  Default Futures Leverage (up to 100x)
+                  Fallback Default Leverage
                 </span>
                 <span style={{ fontSize: 12, fontWeight: 800, color: '#F59E0B' }}>{leverage}x</span>
+              </div>
+              <div style={{ fontSize: 10.5, color: P.muted, lineHeight: 1.35 }}>
+                Per-script leverage (e.g. BTC 150x, AAVE 100x, TRUMP 30x) is set directly on the Chart Quick Order Bar, Limit Order Lines &amp; Order Sheet.
               </div>
               <input
                 type="range"
                 aria-label="Default Futures Leverage"
                 min={1}
-                max={100}
+                max={150}
                 step={1}
                 value={leverage}
-                onChange={(e) => setLeverage(Math.min(100, Math.max(1, Math.round(Number(e.target.value) || 1))))}
+                onChange={(e) => setLeverage(Math.min(150, Math.max(1, Math.round(Number(e.target.value) || 1))))}
                 style={{ width: '100%', accentColor: '#F59E0B', cursor: 'pointer' }}
               />
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(9, 1fr)', gap: 3 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(8, 1fr)', gap: 3 }}>
                 {LEVERAGE_PRESETS.map((lv) => {
                   const active = leverage === lv;
                   return (

@@ -1,5 +1,5 @@
 import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, GripHorizontal, X } from 'lucide-react';
+import { Check, GripHorizontal, Pencil, X } from 'lucide-react';
 import type { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 import { isSameInstrumentId } from '../services/cloudSyncClient';
 import {
@@ -61,6 +61,8 @@ export interface MobilePendingOrder {
   limitPrice: number;
   slPrice?: number | null;
   tpPrice?: number | null;
+  /** Optional per-symbol CoinDCX Futures leverage saved on placement */
+  leverage?: number;
   pricePrecision: number;
   createdAtMs: number;
   optionMeta?: SyncedOptionContractMeta;
@@ -377,6 +379,10 @@ interface MobileOrderLinesOverlayProps {
   openPositions: MobilePaperPosition[];
   onUpdatePositionSlTp: (posId: string, patch: { slPrice?: number | null; tpPrice?: number | null }) => void;
   onClosePosition: (pos: MobilePaperPosition) => void;
+  /** Active per-symbol CoinDCX Futures leverage pill displayed directly on the Limit Entry Line */
+  activeFuturesLeverage?: number | null;
+  activeFuturesMarginMode?: 'isolated' | 'crossed';
+  onOpenFuturesLeveragePicker?: () => void;
 }
 
 /**
@@ -403,6 +409,9 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
     openPositions,
     onUpdatePositionSlTp,
     onClosePosition,
+    activeFuturesLeverage = null,
+    activeFuturesMarginMode = 'isolated',
+    onOpenFuturesLeveragePicker,
   }) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const [, setRenderTick] = useState(0);
@@ -428,8 +437,14 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
     } | null>(null);
     const activeDragKey = activeDragState?.key ?? null;
 
-    const symbolPendingOrders = pendingOrders.filter((o) => isSameInstrumentId(o.instrumentId, activeSymbol.id));
-    const symbolPositions = openPositions.filter((p) => isSameInstrumentId(p.instrumentId, activeSymbol.id));
+    const symbolPendingOrders = useMemo(
+      () => pendingOrders.filter((o) => isSameInstrumentId(o.instrumentId, activeSymbol.id)),
+      [pendingOrders, activeSymbol.id],
+    );
+    const symbolPositions = useMemo(
+      () => openPositions.filter((p) => isSameInstrumentId(p.instrumentId, activeSymbol.id)),
+      [openPositions, activeSymbol.id],
+    );
     const activeDraft =
       draftPlan && isSameInstrumentId(draftPlan.instrumentId, activeSymbol.id) ? draftPlan : null;
 
@@ -722,13 +737,60 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
       return map;
     }, [symbolPositions, activeSymbol.id, livePrice, quotes]);
 
+    const refLivePrice =
+      livePrice !== null && Number.isFinite(livePrice) && livePrice > 0 ? livePrice : activeDraft?.entryPrice ?? 0;
+
+    // Apply live local 120Hz drag preview without re-rendering parent MobileApp on every pointermove!
+    const previewDraft: MobileDraftOrderPlan | null = useMemo(() => {
+      if (!activeDraft) return null;
+      if (activeDragState?.target.kind === 'draft' && activeDragState.price !== null) {
+        return {
+          ...activeDraft,
+          orderMode: activeDragState.target.field === 'entry' ? 'LIMIT' : activeDraft.orderMode,
+          entryPrice: activeDragState.target.field === 'entry' ? activeDragState.price : activeDraft.entryPrice,
+          slPrice: activeDragState.target.field === 'sl' ? activeDragState.price : activeDraft.slPrice,
+          tpPrice: activeDragState.target.field === 'tp' ? activeDragState.price : activeDraft.tpPrice,
+        };
+      }
+      return activeDraft;
+    }, [activeDraft, activeDragState]);
+
+    const draftSlTpPreviews = useMemo(() => {
+      if (!previewDraft) return { slPreview: null, tpPreview: null };
+      const entryP =
+        previewDraft.orderMode === 'MARKET' && refLivePrice > 0 ? refLivePrice : previewDraft.entryPrice;
+      const slPreview =
+        previewDraft.slPrice !== null
+          ? estimateProjectedOrderPnl({
+              symbol: activeSymbol,
+              side: previewDraft.side,
+              entryPrice: entryP,
+              targetPrice: previewDraft.slPrice,
+              qtyInput: orderQty,
+              sizing,
+              quotes,
+            })
+          : null;
+      const tpPreview =
+        previewDraft.tpPrice !== null
+          ? estimateProjectedOrderPnl({
+              symbol: activeSymbol,
+              side: previewDraft.side,
+              entryPrice: entryP,
+              targetPrice: previewDraft.tpPrice,
+              qtyInput: orderQty,
+              sizing,
+              quotes,
+            })
+          : null;
+      return { slPreview, tpPreview };
+    }, [previewDraft, refLivePrice, activeSymbol, orderQty, sizing, quotes]);
+
     if (!controller || !hasAnything) return null;
 
     const bounds = controller.getPlotAreaBounds();
     if (bounds.width <= 20 || bounds.height <= 20) return null;
     const prec = activeSymbol.pricePrecision;
-    const refLivePrice =
-      livePrice !== null && Number.isFinite(livePrice) && livePrice > 0 ? livePrice : activeDraft?.entryPrice ?? 0;
 
     const toClampedY = (price: number): { y: number; inView: boolean } | null => {
       const py = controller.priceToCoordinate(price);
@@ -784,7 +846,7 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
             }}
           />
 
-          {/* Left Draggable Pill */}
+          {/* Left Draggable Pill (width-constrained so right Place/Cancel/Price actions NEVER clip on 360px screens) */}
           <div
             onPointerDown={
               opts.dragTarget ? (e) => startLineDrag(opts.dragTarget!, opts.keyId, e) : (e) => e.stopPropagation()
@@ -793,15 +855,18 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
             style={{
               position: 'relative',
               marginLeft: 4,
+              minWidth: 0,
+              maxWidth: Math.max(115, bounds.width - 142),
+              overflow: 'hidden',
               display: 'inline-flex',
               alignItems: 'center',
-              gap: 4,
-              padding: '4px 8px',
+              gap: bounds.width < 340 ? 3 : 4,
+              padding: bounds.width < 340 ? '3px 5px' : '4px 8px',
               borderRadius: 6,
               backgroundColor: 'rgba(11, 15, 25, 0.95)',
               border: `1.2px solid ${opts.color}`,
               color: '#F8FAFC',
-              fontSize: 10,
+              fontSize: bounds.width < 340 ? 9.5 : 10,
               fontWeight: 800,
               pointerEvents: 'auto',
               touchAction: 'none',
@@ -810,11 +875,11 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
               whiteSpace: 'nowrap',
             }}
           >
-            {opts.dragTarget && <GripHorizontal size={11} color={opts.color} />}
+            {opts.dragTarget && <GripHorizontal size={11} color={opts.color} style={{ flexShrink: 0 }} />}
             {opts.leftContent}
           </div>
 
-          <div style={{ flex: 1 }} />
+          <div style={{ flex: 1, minWidth: 4 }} />
 
           {/* Right Action / Draggable Price Badge */}
           <div
@@ -823,6 +888,7 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
             style={{
               position: 'relative',
               marginRight: 4,
+              flexShrink: 0,
               display: 'inline-flex',
               alignItems: 'center',
               gap: 3,
@@ -854,19 +920,7 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
     };
 
     const elements: React.ReactNode[] = [];
-
-    // Apply live local 120Hz drag preview without re-rendering parent MobileApp on every pointermove!
-    const previewDraft: MobileDraftOrderPlan | null = activeDraft
-      ? activeDragState?.target.kind === 'draft' && activeDragState.price !== null
-        ? {
-            ...activeDraft,
-            orderMode: activeDragState.target.field === 'entry' ? 'LIMIT' : activeDraft.orderMode,
-            entryPrice: activeDragState.target.field === 'entry' ? activeDragState.price : activeDraft.entryPrice,
-            slPrice: activeDragState.target.field === 'sl' ? activeDragState.price : activeDraft.slPrice,
-            tpPrice: activeDragState.target.field === 'tp' ? activeDragState.price : activeDraft.tpPrice,
-          }
-        : activeDraft
-      : null;
+    const isNarrowPlot = bounds.width < 340;
 
     // 1. PRE-ORDER MT5 VISUAL LIMIT / MARKET PLANNER (Shows Entry + SL + TP BEFORE placing!)
     if (previewDraft) {
@@ -880,32 +934,9 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
             ? 'BUY MKT'
             : 'SELL MKT'
           : formatPendingOrderTypeLabel(resolvePendingOrderType(previewDraft.side, entryP, refLivePrice));
-      const lotText = formatMobileOrderLotSummary(orderQty, sizing);
-
-      const slPreview =
-        previewDraft.slPrice !== null
-          ? estimateProjectedOrderPnl({
-              symbol: activeSymbol,
-              side: previewDraft.side,
-              entryPrice: entryP,
-              targetPrice: previewDraft.slPrice,
-              qtyInput: orderQty,
-              sizing,
-              quotes,
-            })
-          : null;
-      const tpPreview =
-        previewDraft.tpPrice !== null
-          ? estimateProjectedOrderPnl({
-              symbol: activeSymbol,
-              side: previewDraft.side,
-              entryPrice: entryP,
-              targetPrice: previewDraft.tpPrice,
-              qtyInput: orderQty,
-              sizing,
-              quotes,
-            })
-          : null;
+      const fullLotText = formatMobileOrderLotSummary(orderQty, sizing);
+      const lotText = isNarrowPlot ? fullLotText.replace(/\s+(?:Qty|Units)$/i, '') : fullLotText;
+      const { slPreview, tpPreview } = draftSlTpPreviews;
 
       const rrRatio =
         previewDraft.slPrice !== null &&
@@ -1099,6 +1130,39 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
                 {orderTypeLabel}
               </button>
               <span style={{ color: '#CBD5E1', fontSize: 9.5 }}>{lotText}</span>
+              {activeFuturesLeverage !== null && activeFuturesLeverage >= 1 && onOpenFuturesLeveragePicker && (
+                <button
+                  type="button"
+                  data-testid="mobile-order-line-leverage-btn"
+                  aria-label="Set Leverage for Limit Order"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    onOpenFuturesLeveragePicker();
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 3,
+                    padding: '1px 5px',
+                    borderRadius: 4,
+                    border: '1px solid rgba(245,158,11,0.65)',
+                    backgroundColor: 'rgba(245,158,11,0.2)',
+                    color: '#FBBF24',
+                    fontSize: 9,
+                    fontWeight: 900,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <span>
+                    {isNarrowPlot
+                      ? `${activeFuturesLeverage}x`
+                      : `${activeFuturesMarginMode === 'crossed' ? 'X' : 'ISO'} ${activeFuturesLeverage}x`}
+                  </span>
+                  <Pencil size={8.5} />
+                </button>
+              )}
               {previewDraft.slPrice === null && (
                 <button
                   type="button"

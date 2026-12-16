@@ -407,6 +407,8 @@ export function calculateMobileEntryFeeAndMargin(params: {
   qty: number;
   lots?: number;
   lotSize?: number;
+  /** Optional per-symbol leverage override for CoinDCX Futures paper margin */
+  leverage?: number;
   isMaker?: boolean;
   optionMeta?: SyncedOptionContractMeta;
   quotes?: Record<string, MobileQuoteLike>;
@@ -470,7 +472,11 @@ export function calculateMobileEntryFeeAndMargin(params: {
           ? round2(inrNotional)
           : round2(Math.max(inrNotional * 2.5, 10_000 * Math.max(1, params.lots || 1)));
     } else if (resolved.spec.exchangeType === 'COINDCX_FUTURES') {
-      marginRequired = round2(inrNotional / 5); // 5x futures leverage
+      const lev =
+        typeof params.leverage === 'number' && Number.isFinite(params.leverage) && params.leverage >= 1
+          ? Math.min(200, Math.round(params.leverage))
+          : 5;
+      marginRequired = round2(inrNotional / lev);
     } else {
       marginRequired = round2(inrNotional / 5); // 5x intraday spot margin
     }

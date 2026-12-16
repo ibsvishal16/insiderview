@@ -127,6 +127,8 @@ export interface CoinDcxPlaceOrderResponse {
   marginCurrency?: CoinDcxMarginCurrency;
   marginMode?: CoinDcxMarginMode;
   statusText?: string;
+  tpSlAttached?: boolean;
+  tpSlWarning?: string;
   error?: string;
 }
 
@@ -156,17 +158,28 @@ function cleanBase(workerUrl: string): string {
   return workerUrl.trim().replace(/\/+$/, '');
 }
 
-async function fetchCoinDcxClientWithTimeout(
+async function fetchCoinDcxJsonWithTimeout<T>(
   url: string,
-  init: RequestInit,
+  init: RequestInit = {},
   timeoutMs = 12_000,
-): Promise<Response> {
+): Promise<{ ok: boolean; status: number; data: T | null }> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const externalSignal = init.signal;
+  const onExternalAbort = () => controller?.abort();
+  if (externalSignal && controller) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
-    return await fetch(url, { ...init, signal: controller?.signal });
+    const res = await fetch(url, { ...init, signal: controller?.signal ?? externalSignal });
+    const data = (await res.json().catch(() => null)) as T | null;
+    return { ok: res.ok, status: res.status, data };
   } finally {
     if (timer !== null) clearTimeout(timer);
+    if (externalSignal && controller) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -176,7 +189,7 @@ export async function fetchCoinDcxLiveStatus(
 ): Promise<CoinDcxLiveStatus | null> {
   if (!workerUrl || !authToken) return null;
   try {
-    const res = await fetchCoinDcxClientWithTimeout(
+    const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; status?: CoinDcxLiveStatus }>(
       `${cleanBase(workerUrl)}/api/coindcx/status`,
       {
         headers: {
@@ -188,15 +201,30 @@ export async function fetchCoinDcxLiveStatus(
       10_000,
     );
     if (!res.ok) return null;
-    const json = (await res.json()) as { ok?: boolean; status?: CoinDcxLiveStatus };
-    return json.ok && json.status ? json.status : null;
+    return res.data?.ok && res.data.status ? res.data.status : null;
   } catch {
     return null;
   }
 }
 
 const INSTRUMENT_SPEC_CACHE_TTL_MS = 45_000;
+const MAX_CLIENT_SPEC_CACHE_ENTRIES = 100;
 const clientInstrumentSpecCache = new Map<string, { spec: CoinDcxInstrumentSpec; fetchedAtMs: number }>();
+const inFlightSpecRequests = new Map<string, Promise<CoinDcxInstrumentSpec | null>>();
+
+function buildSpecCacheKey(params: {
+  marketType: CoinDcxMarketType;
+  symbol: string;
+  pair?: string;
+  marginCurrency?: CoinDcxMarginCurrency;
+}): string {
+  const cleanPair = (params.pair || params.symbol)
+    .replace(/^COINDCX_(?:FUTURES|SPOT):/i, '')
+    .trim()
+    .toUpperCase();
+  const ccy = params.marketType === 'FUTURES' ? params.marginCurrency || 'INR' : 'SPOT';
+  return `${params.marketType}::${cleanPair}::${ccy}`;
+}
 
 export function peekCachedCoinDcxInstrumentSpec(params: {
   marketType: CoinDcxMarketType;
@@ -204,7 +232,7 @@ export function peekCachedCoinDcxInstrumentSpec(params: {
   pair?: string;
   marginCurrency?: CoinDcxMarginCurrency;
 }): CoinDcxInstrumentSpec | null {
-  const key = `${params.marketType}::${(params.pair || params.symbol).toUpperCase()}::${params.marginCurrency || 'INR'}`;
+  const key = buildSpecCacheKey(params);
   const hit = clientInstrumentSpecCache.get(key);
   if (!hit) return null;
   if (Date.now() - hit.fetchedAtMs >= INSTRUMENT_SPEC_CACHE_TTL_MS) {
@@ -216,7 +244,7 @@ export function peekCachedCoinDcxInstrumentSpec(params: {
 
 export async function fetchCoinDcxInstrumentSpecClient(
   workerUrl: string,
-  authToken: string | null | undefined,
+  _authToken: string | null | undefined,
   params: {
     marketType: CoinDcxMarketType;
     symbol: string;
@@ -224,38 +252,51 @@ export async function fetchCoinDcxInstrumentSpecClient(
     marginCurrency?: CoinDcxMarginCurrency;
   },
 ): Promise<CoinDcxInstrumentSpec | null> {
-  if (!workerUrl || !authToken) return null;
+  if (!workerUrl) return null;
   const cached = peekCachedCoinDcxInstrumentSpec(params);
   if (cached) return cached;
-  const cacheKey = `${params.marketType}::${(params.pair || params.symbol).toUpperCase()}::${params.marginCurrency || 'INR'}`;
-  try {
-    const qs = new URLSearchParams({
-      marketType: params.marketType,
-      symbol: params.symbol,
-    });
-    if (params.pair) qs.set('pair', params.pair);
-    if (params.marginCurrency) qs.set('marginCurrency', params.marginCurrency);
-    const res = await fetchCoinDcxClientWithTimeout(
-      `${cleanBase(workerUrl)}/api/coindcx/instrument?${qs.toString()}`,
-      {
-        headers: {
-          Authorization: `Bearer ${authToken}`,
-          Accept: 'application/json',
+  const cacheKey = buildSpecCacheKey(params);
+  const pending = inFlightSpecRequests.get(cacheKey);
+  if (pending) return pending;
+
+  const task = (async () => {
+    try {
+      const qs = new URLSearchParams({
+        marketType: params.marketType,
+        symbol: params.symbol,
+      });
+      if (params.pair) qs.set('pair', params.pair);
+      if (params.marketType === 'FUTURES' && params.marginCurrency) {
+        qs.set('marginCurrency', params.marginCurrency);
+      }
+      // Public endpoint — omit Authorization so Cloudflare Edge L1 cache absorbs repeated lookups cleanly
+      const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; spec?: CoinDcxInstrumentSpec }>(
+        `${cleanBase(workerUrl)}/api/coindcx/instrument?${qs.toString()}`,
+        {
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
         },
-        cache: 'no-store',
-      },
-      10_000,
-    );
-    if (!res.ok) return null;
-    const json = (await res.json()) as { ok?: boolean; spec?: CoinDcxInstrumentSpec };
-    if (json.ok && json.spec) {
-      clientInstrumentSpecCache.set(cacheKey, { spec: json.spec, fetchedAtMs: Date.now() });
-      return json.spec;
+        10_000,
+      );
+      if (!res.ok) return null;
+      const spec = res.data?.ok && res.data.spec ? res.data.spec : null;
+      if (spec && spec.source === 'COINDCX_LIVE_SPEC') {
+        if (clientInstrumentSpecCache.size >= MAX_CLIENT_SPEC_CACHE_ENTRIES) {
+          const oldest = clientInstrumentSpecCache.keys().next().value;
+          if (oldest) clientInstrumentSpecCache.delete(oldest);
+        }
+        clientInstrumentSpecCache.set(cacheKey, { spec, fetchedAtMs: Date.now() });
+      }
+      return spec;
+    } catch {
+      return null;
+    } finally {
+      inFlightSpecRequests.delete(cacheKey);
     }
-    return null;
-  } catch {
-    return null;
-  }
+  })();
+
+  inFlightSpecRequests.set(cacheKey, task);
+  return task;
 }
 
 export async function connectCoinDcxLiveApi(
@@ -270,7 +311,12 @@ export async function connectCoinDcxLiveApi(
   },
 ): Promise<{ ok: boolean; message?: string; error?: string; status?: CoinDcxLiveStatus }> {
   try {
-    const res = await fetchCoinDcxClientWithTimeout(
+    const res = await fetchCoinDcxJsonWithTimeout<{
+      ok?: boolean;
+      message?: string;
+      error?: string;
+      status?: CoinDcxLiveStatus;
+    }>(
       `${cleanBase(workerUrl)}/api/coindcx/connect`,
       {
         method: 'POST',
@@ -283,17 +329,12 @@ export async function connectCoinDcxLiveApi(
       },
       15_000,
     );
-    const json = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      message?: string;
-      error?: string;
-      status?: CoinDcxLiveStatus;
-    };
+    const json = res.data;
     return {
-      ok: Boolean(res.ok && json.ok),
-      message: json.message,
-      error: json.error || (!res.ok ? `HTTP ${res.status}` : undefined),
-      status: json.status,
+      ok: Boolean(res.ok && json?.ok),
+      message: json?.message,
+      error: json?.error || (!res.ok ? `HTTP ${res.status}` : undefined),
+      status: json?.status,
     };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Network error connecting CoinDCX.' };
@@ -310,7 +351,11 @@ export async function updateCoinDcxLivePrefs(
   },
 ): Promise<{ ok: boolean; status?: CoinDcxLiveStatus; error?: string }> {
   try {
-    const res = await fetchCoinDcxClientWithTimeout(
+    const res = await fetchCoinDcxJsonWithTimeout<{
+      ok?: boolean;
+      status?: CoinDcxLiveStatus;
+      error?: string;
+    }>(
       `${cleanBase(workerUrl)}/api/coindcx/preferences`,
       {
         method: 'POST',
@@ -323,12 +368,12 @@ export async function updateCoinDcxLivePrefs(
       },
       10_000,
     );
-    const json = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      status?: CoinDcxLiveStatus;
-      error?: string;
+    const json = res.data;
+    return {
+      ok: Boolean(res.ok && json?.ok),
+      status: json?.status,
+      error: json?.error || (!res.ok ? `Failed to update preferences (HTTP ${res.status}).` : undefined),
     };
-    return { ok: Boolean(res.ok && json.ok), status: json.status, error: json.error };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Failed to update CoinDCX preferences.' };
   }
@@ -339,7 +384,7 @@ export async function disconnectCoinDcxLiveApi(
   authToken: string,
 ): Promise<{ ok: boolean; message?: string; error?: string }> {
   try {
-    const res = await fetchCoinDcxClientWithTimeout(
+    const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; message?: string; error?: string }>(
       `${cleanBase(workerUrl)}/api/coindcx/disconnect`,
       {
         method: 'DELETE',
@@ -350,8 +395,12 @@ export async function disconnectCoinDcxLiveApi(
       },
       10_000,
     );
-    const json = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; error?: string };
-    return { ok: Boolean(res.ok && json.ok), message: json.message, error: json.error };
+    const json = res.data;
+    return {
+      ok: Boolean(res.ok && json?.ok),
+      message: json?.message,
+      error: json?.error || (!res.ok ? `Failed to disconnect CoinDCX (HTTP ${res.status}).` : undefined),
+    };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Network error disconnecting CoinDCX.' };
   }
@@ -365,7 +414,7 @@ export async function fetchCoinDcxLiveAccountSnapshot(
   if (!workerUrl || !authToken) return null;
   try {
     const qs = opts?.spotMarket ? `?spotMarket=${encodeURIComponent(opts.spotMarket)}` : '';
-    const res = await fetchCoinDcxClientWithTimeout(
+    const res = await fetchCoinDcxJsonWithTimeout<CoinDcxLiveAccount>(
       `${cleanBase(workerUrl)}/api/coindcx/account${qs}`,
       {
         headers: {
@@ -376,8 +425,8 @@ export async function fetchCoinDcxLiveAccountSnapshot(
       },
       12_000,
     );
-    if (!res.ok) return null;
-    return (await res.json()) as CoinDcxLiveAccount;
+    if (!res.ok || !res.data?.ok) return null;
+    return res.data;
   } catch {
     return null;
   }
@@ -389,7 +438,7 @@ export async function submitCoinDcxLiveOrder(
   order: CoinDcxPlaceOrderRequest,
 ): Promise<CoinDcxPlaceOrderResponse> {
   try {
-    const res = await fetchCoinDcxClientWithTimeout(
+    const res = await fetchCoinDcxJsonWithTimeout<CoinDcxPlaceOrderResponse>(
       `${cleanBase(workerUrl)}/api/coindcx/order`,
       {
         method: 'POST',
@@ -402,13 +451,19 @@ export async function submitCoinDcxLiveOrder(
       },
       16_000,
     );
-    const json = (await res.json().catch(() => ({}))) as CoinDcxPlaceOrderResponse;
+    const json = res.data || ({} as CoinDcxPlaceOrderResponse);
     return {
       ...json,
       ok: Boolean(res.ok && json.ok),
       error: json.error || (!res.ok ? `Order rejected (HTTP ${res.status})` : undefined),
     };
   } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return {
+        ok: false,
+        error: 'Order request timed out — check Open Orders & Positions before retrying to avoid duplicate orders.',
+      };
+    }
     return { ok: false, error: err instanceof Error ? err.message : 'Network error placing CoinDCX order.' };
   }
 }
@@ -419,7 +474,7 @@ export async function exitCoinDcxLivePosition(
   positionId: string,
 ): Promise<{ ok: boolean; message?: string; error?: string }> {
   try {
-    const res = await fetchCoinDcxClientWithTimeout(
+    const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; message?: string; error?: string }>(
       `${cleanBase(workerUrl)}/api/coindcx/position/exit`,
       {
         method: 'POST',
@@ -432,8 +487,12 @@ export async function exitCoinDcxLivePosition(
       },
       15_000,
     );
-    const json = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; error?: string };
-    return { ok: Boolean(res.ok && json.ok), message: json.message, error: json.error };
+    const json = res.data;
+    return {
+      ok: Boolean(res.ok && json?.ok),
+      message: json?.message,
+      error: json?.error || (!res.ok ? `Failed to exit position (HTTP ${res.status}).` : undefined),
+    };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Failed to exit position.' };
   }
@@ -442,10 +501,10 @@ export async function exitCoinDcxLivePosition(
 export async function updateCoinDcxLivePositionTpSl(
   workerUrl: string,
   authToken: string,
-  params: { positionId: string; slPrice?: number | null; tpPrice?: number | null },
+  params: { positionId: string; pair?: string; slPrice?: number | null; tpPrice?: number | null },
 ): Promise<{ ok: boolean; message?: string; error?: string }> {
   try {
-    const res = await fetchCoinDcxClientWithTimeout(
+    const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; message?: string; error?: string }>(
       `${cleanBase(workerUrl)}/api/coindcx/position/tpsl`,
       {
         method: 'POST',
@@ -458,8 +517,12 @@ export async function updateCoinDcxLivePositionTpSl(
       },
       15_000,
     );
-    const json = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; error?: string };
-    return { ok: Boolean(res.ok && json.ok), message: json.message, error: json.error };
+    const json = res.data;
+    return {
+      ok: Boolean(res.ok && json?.ok),
+      message: json?.message,
+      error: json?.error || (!res.ok ? `Failed to update TP/SL (HTTP ${res.status}).` : undefined),
+    };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Failed to update TP/SL.' };
   }
@@ -471,7 +534,7 @@ export async function cancelCoinDcxLiveOrderRequest(
   params: { orderId: string; marketType?: CoinDcxMarketType },
 ): Promise<{ ok: boolean; message?: string; error?: string }> {
   try {
-    const res = await fetchCoinDcxClientWithTimeout(
+    const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; message?: string; error?: string }>(
       `${cleanBase(workerUrl)}/api/coindcx/order/cancel`,
       {
         method: 'POST',
@@ -484,8 +547,12 @@ export async function cancelCoinDcxLiveOrderRequest(
       },
       15_000,
     );
-    const json = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; error?: string };
-    return { ok: Boolean(res.ok && json.ok), message: json.message, error: json.error };
+    const json = res.data;
+    return {
+      ok: Boolean(res.ok && json?.ok),
+      message: json?.message,
+      error: json?.error || (!res.ok ? `Failed to cancel order (HTTP ${res.status}).` : undefined),
+    };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Failed to cancel order.' };
   }

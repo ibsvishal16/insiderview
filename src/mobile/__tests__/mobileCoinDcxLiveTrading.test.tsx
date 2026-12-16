@@ -1,3 +1,4 @@
+import React from 'react';
 import crypto from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -5,6 +6,7 @@ import {
   __resetCoinDcxPublicCachesForTests,
   cancelCoinDcxLiveOrder,
   connectCoinDcxLiveAccount,
+  decodeChunkedHttpBodyBytes,
   disconnectCoinDcxLiveAccount,
   exitCoinDcxFuturesPosition,
   fetchCoinDcxLiveAccount,
@@ -21,6 +23,7 @@ import {
   countStepDecimals,
   quantizeDownToStep,
   quantizeNearestTick,
+  resolveCoinDcxEffectiveSafetyMarginPct,
   type CoinDcxInstrumentSpec,
 } from '../../services/trading/CoinDcxRealMath';
 import { calculateMobileEntryFeeAndMargin } from '../../services/trading/MobilePaperBrokerEngine';
@@ -181,10 +184,10 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     expect(audit.estEntryFeeWallet).toBe(27.39);
     expect(audit.totalRequiredWallet).toBe(9312.99);
     expect(audit.estLiquidationPrice).toBe(35697);
-    // Gross SL = (43000 - 43800) * 0.01 = -8 USDT * 106 = -₹848; minus round-trip taker fee ₹54.785 -> -₹902.79
-    expect(audit.estSlPnlWallet).toBe(-902.79);
-    // Gross TP = (45800 - 43800) * 0.01 = +20 USDT * 106 = +₹2,120; minus round-trip fee ₹54.785 -> +₹2,065.21
-    expect(audit.estTpPnlWallet).toBe(2065.21);
+    // Gross SL = (43000 - 43800) * 0.01 = -8 USDT * 106 = -₹848; minus entry fee ₹27.39 + exit fee on 43000 ₹26.89 -> -₹902.28
+    expect(audit.estSlPnlWallet).toBe(-902.28);
+    // Gross TP = (45800 - 43800) * 0.01 = +20 USDT * 106 = +₹2,120; minus entry fee ₹27.39 + exit fee on 45800 ₹28.64 -> +₹2,063.96
+    expect(audit.estTpPnlWallet).toBe(2063.96);
 
     // Block insufficient wallet margin
     const lowMargin = computeCoinDcxOrderAudit({
@@ -271,7 +274,8 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     });
     expect(spotSell.valid).toBe(true);
     expect(spotSell.notionalWallet).toBe(4500);
-    expect(spotSell.estSpotSellTdsWallet).toBe(45);
+    // 1% VDA TDS on net consideration after 0.59% fee (4500 - 26.55 = 4473.45 * 1% = 44.73)
+    expect(spotSell.estSpotSellTdsWallet).toBe(44.73);
     expect(spotSell.warnings.some((w) => /Spot API does not attach automatic SL\/TP/i.test(w))).toBe(true);
     expect(spotSell.warnings.some((w) => /1% VDA TDS/i.test(w))).toBe(true);
 
@@ -429,7 +433,8 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
               liquidation_price: 39200,
               leverage: 10,
               margin_type: 'isolated',
-              locked_margin: 9285.6,
+              // Real CoinDCX `/positions` always reports `locked_margin` in USDT even on INR Futures (87.60 USDT * 106 = ₹9,285.60)
+              locked_margin: 87.6,
               margin_currency_short_name: 'INR',
               settlement_currency_avg_price: 106.0,
             },
@@ -487,12 +492,14 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     expect(conn.body.status?.defaultMarginMode).toBe('isolated');
     expect(String(rows.get('user_1::coindcx_live')?.encrypted_payload)).not.toContain(apiSecret);
 
-    // 2. Fetch live account: MUST use live RT mark price (44300) + INR FX (106) -> (44300-43800)*0.02 = +10 USDT = +₹1,060!
+    // 2. Fetch live account: MUST use live RT mark price (44300) + INR FX (106) -> (44300-43800)*0.02 = +10 USDT = +₹1,060 & ROE +11.42% (consistent USDT/USDT!)
     const acct = await fetchCoinDcxLiveAccount(env, 'user_1', mockFetch, { spotMarket: 'BTCINR' });
     expect(acct.body.usdtInrRate).toBe(106);
     expect(acct.body.positions[0].markPrice).toBe(44300);
     expect(acct.body.positions[0].unrealizedPnlUsdt).toBe(10);
     expect(acct.body.positions[0].unrealizedPnl).toBe(1060);
+    expect(acct.body.positions[0].lockedMargin).toBe(9285.6);
+    expect(acct.body.positions[0].roePct).toBeCloseTo(11.42, 1);
     expect(acct.body.positions[0].marginMode).toBe('isolated');
     expect(acct.body.orders).toHaveLength(1);
     expect(acct.body.orders[0].marketType).toBe('SPOT');
@@ -520,7 +527,7 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     expect(rejectedBadSl.body.ok).toBe(false);
     expect(seenPrivateCalls.length).toBe(callsBeforeBadOrder);
 
-    // 4. Valid Futures Market Order: quantizes qty down (0.0109 -> 0.01), sends position_margin_type & client_order_id, omits time_in_force
+    // 4. Valid Futures Market Order: quantizes qty down (0.0109 -> 0.01), follows official schema (no undocumented SL/TP/client_order_id), and attaches TP/SL via `/positions/create_tpsl`
     const futMarket = await placeCoinDcxLiveOrder(
       env,
       'user_1',
@@ -542,14 +549,19 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     );
     expect(futMarket.body.ok).toBe(true);
     expect(futMarket.body.quantity).toBe(0.01);
+    expect(futMarket.body.tpSlAttached).toBe(true);
     const futCreate = seenPrivateCalls.find((c) => c.url.endsWith('/derivatives/futures/orders/create'))!;
     const nested = futCreate.body.order as Record<string, unknown>;
     expect(nested.total_quantity).toBe(0.01);
     expect(nested.position_margin_type).toBe('isolated');
-    expect(nested.client_order_id).toBe('iv_idemp_001');
+    expect(nested.client_order_id).toBeUndefined();
     expect(nested.time_in_force).toBeUndefined();
-    expect(nested.stop_loss_price).toBe(43000);
-    expect(nested.take_profit_price).toBe(45500.1);
+    expect(nested.stop_loss_price).toBeUndefined();
+    expect(nested.take_profit_price).toBeUndefined();
+    const tpslAttach = seenPrivateCalls.find((c) => c.url.endsWith('/derivatives/futures/positions/create_tpsl'))!;
+    expect(tpslAttach.body.id).toBe('pos_btc_1');
+    expect((tpslAttach.body.stop_loss as Record<string, unknown>).stop_price).toBe('43000');
+    expect((tpslAttach.body.take_profit as Record<string, unknown>).stop_price).toBe('45500.1');
 
     // 5. Spot Limit Order + Cancel + Exit + Disconnect
     const spotLimit = await placeCoinDcxLiveOrder(
@@ -769,6 +781,9 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     fireEvent.click(screen.getByTestId('mobile-coindcx-exit-pos_1'));
     expect(onExit).toHaveBeenCalledWith('pos_1');
 
+    // Live order Cancel requires 2-tap confirmation to prevent accidental cancellation
+    fireEvent.click(screen.getByTestId('mobile-coindcx-cancel-ord_1'));
+    expect(onCancel).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId('mobile-coindcx-cancel-ord_1'));
     expect(onCancel).toHaveBeenCalledWith('ord_1', 'SPOT');
     expect(screen.getByTestId('mobile-coindcx-connect-modal')).toBeTruthy();
@@ -912,10 +927,77 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     expect(spotMkt.body.orderId).toBe('spot_mkt_1');
 
     // 5. Supports up to 100x CoinDCX Futures leverage when contract spec allows 100x
+    const spec150x: CoinDcxInstrumentSpec = {
+      ...BTC_FUTURES_INR_SPEC,
+      livePrice: 42912.6,
+      liveMarkPrice: 42912.6,
+      maxLeverageLong: 20,
+      maxLeverageShort: 20,
+      dynamicPositionLeverageDetails: {
+        '2': 33800000,
+        '5': 19500000,
+        '10': 16250000,
+        '20': 9750000,
+        '50': 650000,
+        '100': 40000,
+        '150': 15000,
+      },
+      dynamicSafetyMarginDetails: {
+        '15000': 0.42,
+        '40000': 0.5,
+        '650000': 1.0,
+      },
+    };
+
+    // Real CoinDCX screenshot math verification: BTC @ 42912.6 at 50x uses 0.42% MMR -> liq ≈ 42234.6 & min pay ≈ ₹187.32
+    const audit50xReal = computeCoinDcxOrderAudit({
+      spec: spec150x,
+      side: 'BUY',
+      orderType: 'MARKET',
+      quantity: 0.002,
+      price: 42912.6,
+      leverage: 50,
+      marginCurrency: 'INR',
+      marginMode: 'isolated',
+      availableWalletBalance: 15000,
+    });
+    expect(audit50xReal.valid).toBe(true);
+    expect(audit50xReal.pairMaxLeverage).toBe(150);
+    expect(audit50xReal.effectiveSafetyMarginPct).toBe(0.42);
+    expect(audit50xReal.minOrderPayWallet).toBeCloseTo(187.32, 0);
+    expect(audit50xReal.estLiquidationPrice).toBeCloseTo(42234.6, 0);
+
+    // Tiered notional bracket guard: $50,000 BTC order at 100x exceeds $40,000 100x cap -> blocks and suggests <= 50x
+    const tooLargeFor100x = computeCoinDcxOrderAudit({
+      spec: spec150x,
+      side: 'BUY',
+      orderType: 'MARKET',
+      quantity: 1.2,
+      price: 42912.6,
+      leverage: 100,
+      marginCurrency: 'INR',
+      marginMode: 'isolated',
+      availableWalletBalance: 500000,
+    });
+    expect(tooLargeFor100x.valid).toBe(false);
+    expect(tooLargeFor100x.maxLeverageAllowed).toBe(50);
+    expect(tooLargeFor100x.blockingErrors.some((e) => /lower leverage to <= 50x/i.test(e))).toBe(true);
+
     const spec100x: CoinDcxInstrumentSpec = {
       ...BTC_FUTURES_INR_SPEC,
-      maxLeverageLong: 100,
-      maxLeverageShort: 100,
+      maxLeverageLong: 20,
+      maxLeverageShort: 20,
+      dynamicPositionLeverageDetails: {
+        '5': 19500000,
+        '10': 16250000,
+        '20': 9750000,
+        '50': 650000,
+        '100': 40000,
+      },
+      dynamicSafetyMarginDetails: {
+        '40000': 0.5,
+        '650000': 1.0,
+      },
     };
     const audit100x = computeCoinDcxOrderAudit({
       spec: spec100x,
@@ -930,10 +1012,11 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     });
     expect(audit100x.valid).toBe(true);
     expect(audit100x.effectiveLeverage).toBe(100);
-    expect(audit100x.maxLeverageAllowed).toBe(100);
+    expect(audit100x.pairMaxLeverage).toBe(100);
     expect(audit100x.initialMarginWallet).toBe(464.28);
 
     const onConfirm100x = vi.fn();
+    const onLeveragePrefsChange = vi.fn();
     render(
       <MobileCoinDcxOrderConfirmModal
         request={{
@@ -941,10 +1024,12 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
           symbol: 'BTCUSDT',
           pair: 'B-BTC_USDT',
           side: 'BUY',
-          orderType: 'MARKET',
+          orderType: 'LIMIT',
           quantity: 0.01,
           price: 43800,
           pricePrecision: 1,
+          slPrice: 43000,
+          tpPrice: 45500,
         }}
         palette={DARK_PALETTE}
         account={{
@@ -971,13 +1056,22 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
         defaultLeverage={50}
         defaultMarginMode="isolated"
         initialSpec={spec100x}
+        onLeveragePrefsChange={onLeveragePrefsChange}
         submitting={false}
         onConfirm={onConfirm100x}
         onClose={vi.fn()}
       />,
     );
+    // Open CoinDCX-style custom leverage picker ("50x Leverage ✎"), pick 100x, apply
+    fireEvent.click(screen.getByTestId('mobile-coindcx-custom-lev-btn'));
+    expect(screen.getByTestId('mobile-coindcx-leverage-picker-modal')).toBeTruthy();
+    expect(screen.getByTestId('mobile-coindcx-picker-max-badge').textContent).toContain('Max 100x');
     fireEvent.click(screen.getByRole('button', { name: '100x' }));
+    fireEvent.click(screen.getByTestId('mobile-coindcx-picker-apply-btn'));
     expect(screen.getByTestId('mobile-coindcx-audit-margin').textContent).toContain('464.28');
+    expect(onLeveragePrefsChange).toHaveBeenCalledWith(
+      expect.objectContaining({ symbol: 'BTCUSDT', leverage: 100 }),
+    );
 
     // 6. Per-script dynamic leverage presets tailor directly to each pair's real CoinDCX limit
     expect(buildDynamicCoinDcxLeveragePresets(5)).toEqual([1, 2, 3, 4, 5]);
@@ -986,6 +1080,22 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     expect(buildDynamicCoinDcxLeveragePresets(25)).toEqual([1, 2, 5, 10, 15, 20, 25]);
     expect(buildDynamicCoinDcxLeveragePresets(50)).toEqual([1, 2, 5, 10, 20, 25, 35, 50]);
     expect(buildDynamicCoinDcxLeveragePresets(100)).toEqual([1, 2, 5, 10, 20, 25, 50, 75, 100]);
+    expect(buildDynamicCoinDcxLeveragePresets(150, [2, 3, 4, 5, 10, 15, 20, 30, 40, 50, 100, 150])).toEqual([
+      5, 10, 20, 50, 100, 150,
+    ]);
+
+    // 7. Paper Trading CoinDCX Futures respects per-symbol leverage override
+    const paperFut50x = calculateMobileEntryFeeAndMargin({
+      accountId: 'coindcx_usd',
+      instrumentId: 'COINDCX_FUTURES:BTCUSDT',
+      symbol: 'BTCUSDT',
+      side: 'LONG',
+      price: 43800,
+      qty: 0.01,
+      leverage: 50,
+      quotes: { 'EXNESS_API:FOREX:USDINR': { price: 100 } },
+    });
+    expect(paperFut50x.marginRequired).toBeCloseTo((43800 * 0.01 * 100) / 50, 1);
 
     const sol5xSpec: CoinDcxInstrumentSpec = {
       ...BTC_FUTURES_INR_SPEC,
@@ -1045,5 +1155,156 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     expect(presetRow.textContent).not.toContain('100x');
     expect(screen.getAllByTestId('mobile-coindcx-pair-max-lev').slice(-1)[0].textContent).toContain('B-SOL_USDT Max: 5x');
     unmount();
+  });
+
+  it('passes deep live-trading audit guards: byte-chunked UTF-8, progressive MMR, INR Cross block, FALLBACK 503 block, TP/SL 200 leg failure, and non-destructive modal edits', async () => {
+    // 1. Strict floor quantization never rounds 0.99999995 up to 1
+    expect(quantizeDownToStep(0.99999995, 1)).toBe(0);
+    expect(quantizeDownToStep(0.00099999995, 0.001)).toBe(0);
+
+    // 2. Byte-accurate HTTP/1.1 chunked decoder handles multibyte UTF-8 ("₹" = 3 bytes) split across chunks + empty 0 terminator
+    const enc = new TextEncoder();
+    const symBytes = enc.encode('{"msg":"₹100"}'); // 16 bytes (14 UTF-16 chars)
+    const part1 = symBytes.subarray(0, 9); // splits the 3-byte ₹ sequence mid-character!
+    const part2 = symBytes.subarray(9);
+    const chunkedStream = new Uint8Array([
+      ...enc.encode(`${part1.byteLength.toString(16)};ext=1\r\n`),
+      ...part1,
+      ...enc.encode(`\r\n${part2.byteLength.toString(16)}\r\n`),
+      ...part2,
+      ...enc.encode('\r\n0\r\n\r\n'),
+    ]);
+    const decoded = decodeChunkedHttpBodyBytes(chunkedStream);
+    expect(decoded).not.toBeNull();
+    expect(new TextDecoder().decode(decoded!)).toBe('{"msg":"₹100"}');
+    const emptyDecoded = decodeChunkedHttpBodyBytes(enc.encode('0\r\n\r\n'));
+    expect(emptyDecoded).not.toBeNull();
+    expect(emptyDecoded!.byteLength).toBe(0);
+
+    // 3. Progressive (marginal) tiered MMR: $50,000 on 15k@0.42%, 40k@0.5%, 650k@1.0% = (15k*0.42 + 25k*0.5 + 10k*1.0)/50k = 0.576%
+    const progSpec: CoinDcxInstrumentSpec = {
+      ...BTC_FUTURES_INR_SPEC,
+      dynamicSafetyMarginDetails: { '15000': 0.42, '40000': 0.5, '650000': 1.0 },
+    };
+    expect(resolveCoinDcxEffectiveSafetyMarginPct(progSpec, 50_000)).toBeCloseTo(0.576, 3);
+
+    // 4. Cross Margin blocked on INR Futures, allowed on USDT Futures with null isolated liquidation price
+    const inrCross = computeCoinDcxOrderAudit({
+      spec: BTC_FUTURES_INR_SPEC,
+      side: 'BUY',
+      orderType: 'MARKET',
+      quantity: 0.01,
+      price: 43800,
+      leverage: 5,
+      marginCurrency: 'INR',
+      marginMode: 'crossed',
+    });
+    expect(inrCross.valid).toBe(false);
+    expect(inrCross.blockingErrors.some((e) => /Cross margin is only supported on USDT/i.test(e))).toBe(true);
+    expect(inrCross.estLiquidationPrice).toBeNull();
+
+    const usdtCross = computeCoinDcxOrderAudit({
+      spec: { ...BTC_FUTURES_INR_SPEC, marginCurrency: 'USDT' },
+      side: 'BUY',
+      orderType: 'MARKET',
+      quantity: 0.01,
+      price: 43800,
+      leverage: 5,
+      marginCurrency: 'USDT',
+      marginMode: 'crossed',
+    });
+    expect(usdtCross.valid).toBe(true);
+    expect(usdtCross.estLiquidationPrice).toBeNull();
+
+    // 5. Server aborts with HTTP 503 when upstream returns FALLBACK spec, and catches HTTP 200 per-leg TP/SL failures
+    const { db } = createInMemoryBrokerD1();
+    const env: WorkerEnv = { DB: db, JWT_SECRET: 'test-jwt-secret-for-coindcx-audit' };
+    const apiKey = 'cdx_audit_key_12345';
+    const apiSecret = 'cdx_audit_sec_12345';
+    const failSpecFetch = vi.fn(async (input: string) => {
+      if (input.endsWith('/exchange/v1/users/info')) {
+        return new Response(JSON.stringify({ coindcx_id: 'cx_aud', first_name: 'Audit' }), { status: 200 });
+      }
+      if (input.endsWith('/exchange/v1/derivatives/futures/positions/create_tpsl')) {
+        return new Response(
+          JSON.stringify({
+            stop_loss: { success: true },
+            take_profit: { success: false, error: 'TP already exists' },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('upstream unavailable', { status: 503 });
+    });
+    await connectCoinDcxLiveAccount(env, 'user_aud', { apiKey, apiSecret }, failSpecFetch);
+    const fallbackBlocked = await placeCoinDcxLiveOrder(
+      env,
+      'user_aud',
+      { marketType: 'FUTURES', symbol: 'DOGEUSDT', side: 'SELL', orderType: 'LIMIT', quantity: 100, price: 0.142 },
+      failSpecFetch,
+    );
+    expect(fallbackBlocked.status).toBe(503);
+    expect(fallbackBlocked.body.ok).toBe(false);
+
+    const tpslLegFail = await setCoinDcxFuturesPositionTpSl(
+      env,
+      'user_aud',
+      { positionId: 'pos_1', slPrice: 43000, tpPrice: 46000 },
+      failSpecFetch,
+    );
+    expect(tpslLegFail.status).toBe(422);
+    expect(tpslLegFail.body.ok).toBe(false);
+    expect(tpslLegFail.body.error).toContain('TP already exists');
+
+    // 6. P0-1 regression: changing leverage inside OrderConfirmModal MUST NOT wipe user's typed Qty when parent updates defaultLeverage prop
+    const ConfirmHarness = () => {
+      const [lev, setLev] = React.useState(5);
+      const req = React.useMemo(
+        () => ({
+          marketType: 'FUTURES' as const,
+          symbol: 'BTCUSDT',
+          pair: 'B-BTC_USDT',
+          side: 'BUY' as const,
+          orderType: 'MARKET' as const,
+          quantity: 0.01,
+          price: 43800,
+          pricePrecision: 1,
+        }),
+        [],
+      );
+      return (
+        <MobileCoinDcxOrderConfirmModal
+          request={req}
+          palette={DARK_PALETTE}
+          account={{
+            ok: true,
+            connected: true,
+            usdtInrRate: 106,
+            spotBalances: [],
+            futuresWallets: [{ id: 'w1', currency: 'INR', balance: 50000, lockedBalance: 0, crossOrderMargin: 0, crossUserMargin: 0 }],
+            positions: [],
+            orders: [],
+            fetchedAtMs: Date.now(),
+            warnings: [],
+          }}
+          defaultMarginCurrency="INR"
+          defaultLeverage={lev}
+          defaultMarginMode="isolated"
+          initialSpec={BTC_FUTURES_INR_SPEC}
+          onLeveragePrefsChange={({ leverage: nextL }) => setLev(nextL)}
+          submitting={false}
+          onConfirm={vi.fn()}
+          onClose={vi.fn()}
+        />
+      );
+    };
+    const { unmount: unmountHarness } = render(<ConfirmHarness />);
+    const qtyInput = screen.getByTestId('mobile-coindcx-confirm-qty-input') as HTMLInputElement;
+    fireEvent.change(qtyInput, { target: { value: '0.025' } });
+    expect(qtyInput.value).toBe('0.025');
+    fireEvent.click(screen.getByRole('button', { name: '3x' }));
+    // Typed custom qty MUST remain 0.025 (never wiped back to 0.01!)
+    expect((screen.getByTestId('mobile-coindcx-confirm-qty-input') as HTMLInputElement).value).toBe('0.025');
+    unmountHarness();
   });
 });

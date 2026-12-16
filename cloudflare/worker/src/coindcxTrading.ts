@@ -26,6 +26,7 @@ import {
 } from './userBrokers';
 import {
   computeCoinDcxOrderAudit,
+  quantizeNearestTick,
   type CoinDcxInstrumentSpec,
   type CoinDcxMarginCurrency,
   type CoinDcxMarginMode,
@@ -162,21 +163,44 @@ export function __resetCoinDcxPublicCachesForTests(): void {
   cachedFuturesSpec.clear();
 }
 
-async function fetchPublicWithTimeout(
+async function fetchPublicJsonWithTimeout<T>(
   fetchFn: BrokerFetchLike,
   url: string,
   timeoutMs = 8_000,
-): Promise<Response> {
+): Promise<{ ok: boolean; status: number; data: T | null }> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
-    return await fetchFn(url, {
+    const res = await fetchFn(url, {
       headers: { Accept: 'application/json', 'User-Agent': 'Insiderview/1.0' },
       signal: controller?.signal,
     });
+    if (!res.ok) {
+      void res.body?.cancel?.().catch(() => {});
+      return { ok: false, status: res.status, data: null };
+    }
+    const data = (await res.json().catch(() => null)) as T | null;
+    return { ok: true, status: res.status, data };
+  } catch {
+    return { ok: false, status: 502, data: null };
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
+}
+
+function parseCoinDcxTimestampMs(raw: unknown, fallbackMs: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const num = Number(raw.trim());
+    if (Number.isFinite(num) && num > 0) {
+      return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+    }
+    const parsed = Date.parse(raw.trim());
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallbackMs;
 }
 
 function generateSafeClientOrderId(): string {
@@ -190,7 +214,7 @@ function generateSafeClientOrderId(): string {
   return `iv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`.slice(0, 36);
 }
 
-export function clampCoinDcxLeverage(raw: unknown, fallback = 5, maxCap = 100): number {
+export function clampCoinDcxLeverage(raw: unknown, fallback = 5, maxCap = 150): number {
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n) || n < 1) return Math.min(maxCap, fallback);
   return Math.min(maxCap, Math.max(1, n));
@@ -295,15 +319,12 @@ export async function fetchCoinDcxUsdtInrRate(
     return cachedUsdtInrFx.rate;
   }
   try {
-    const res = await fetchPublicWithTimeout(
-      fetchFn,
-      `${COINDCX_API_BASE}/exchange/v1/derivatives/futures/data/conversions`,
-      8_000,
-    );
-    if (!res.ok) return cachedUsdtInrFx?.rate ?? null;
-    const raw = (await res.json()) as
+    const res = await fetchPublicJsonWithTimeout<
       | Array<{ symbol?: string; conversion_price?: number | string }>
-      | { value?: Array<{ symbol?: string; conversion_price?: number | string }> };
+      | { value?: Array<{ symbol?: string; conversion_price?: number | string }> }
+    >(fetchFn, `${COINDCX_API_BASE}/exchange/v1/derivatives/futures/data/conversions`, 8_000);
+    if (!res.ok || !res.data) return cachedUsdtInrFx?.rate ?? null;
+    const raw = res.data;
     const list = Array.isArray(raw) ? raw : Array.isArray(raw?.value) ? raw.value : [];
     const hit = list.find((item) => String(item.symbol || '').toUpperCase() === 'USDTINR') ?? list[0];
     const rate = Number(hit?.conversion_price ?? 0);
@@ -325,15 +346,11 @@ export async function fetchCoinDcxFuturesRtMap(
     return cachedFuturesRt.prices;
   }
   try {
-    const res = await fetchPublicWithTimeout(
-      fetchFn,
-      `${COINDCX_PUBLIC_BASE}/market_data/v3/current_prices/futures/rt`,
-      6_000,
-    );
-    if (!res.ok) return cachedFuturesRt?.prices ?? {};
-    const json = (await res.json()) as {
+    const res = await fetchPublicJsonWithTimeout<{
       prices?: Record<string, { ls?: string | number; mp?: string | number }>;
-    };
+    }>(fetchFn, `${COINDCX_PUBLIC_BASE}/market_data/v3/current_prices/futures/rt`, 6_000);
+    if (!res.ok || !res.data) return cachedFuturesRt?.prices ?? {};
+    const json = res.data;
     const out: Record<string, { ls?: number; mp?: number }> = {};
     if (json?.prices && typeof json.prices === 'object') {
       for (const [k, v] of Object.entries(json.prices)) {
@@ -361,9 +378,13 @@ export async function fetchCoinDcxSpotTickerMap(
     return cachedSpotTickers.prices;
   }
   try {
-    const res = await fetchPublicWithTimeout(fetchFn, `${COINDCX_API_BASE}/exchange/ticker`, 6_000);
-    if (!res.ok) return cachedSpotTickers?.prices ?? {};
-    const list = (await res.json()) as Array<{ market?: string; last_price?: string | number }>;
+    const res = await fetchPublicJsonWithTimeout<Array<{ market?: string; last_price?: string | number }>>(
+      fetchFn,
+      `${COINDCX_API_BASE}/exchange/ticker`,
+      6_000,
+    );
+    if (!res.ok || !res.data) return cachedSpotTickers?.prices ?? {};
+    const list = res.data;
     if (Array.isArray(list)) {
       const out: Record<string, number> = {};
       for (const item of list) {
@@ -417,15 +438,32 @@ export async function fetchCoinDcxInstrumentSpec(
 
     try {
       const url = `${COINDCX_API_BASE}/exchange/v1/derivatives/futures/data/instrument?pair=${encodeURIComponent(pair)}&margin_currency_short_name=${encodeURIComponent(marginCurrency)}`;
-      const res = await fetchPublicWithTimeout(fetchFn, url, 8_000);
-      if (res.ok) {
-        const json = (await res.json()) as { instrument?: Record<string, unknown> };
-        const inst = json?.instrument;
+      const res = await fetchPublicJsonWithTimeout<{ instrument?: Record<string, unknown> }>(fetchFn, url, 8_000);
+      if (res.ok && res.data) {
+        const inst = res.data.instrument;
         if (inst && typeof inst === 'object') {
           const finiteOr = (raw: unknown, fb: number) => {
+            if (raw === null || raw === undefined || raw === '') return fb;
             const n = Number(raw);
             return Number.isFinite(n) ? n : fb;
           };
+          const parseNumericMap = (raw: unknown): Record<string, number> | null => {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+            const out: Record<string, number> = {};
+            let count = 0;
+            for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+              const keyTrim = k.trim();
+              const kNum = Number(keyTrim);
+              const num = Number(v);
+              if (keyTrim !== '' && Number.isFinite(kNum) && kNum > 0 && Number.isFinite(num) && num > 0) {
+                out[keyTrim] = num;
+                count += 1;
+              }
+            }
+            return count > 0 ? out : null;
+          };
+          const dynLevMap = parseNumericMap(inst.dynamic_position_leverage_details);
+          const dynSafetyMap = parseNumericMap(inst.dynamic_safety_margin_details);
           const spec: CoinDcxInstrumentSpec = {
             marketType: 'FUTURES',
             pair: String(inst.pair || pair).toUpperCase(),
@@ -452,6 +490,8 @@ export async function fetchCoinDcxInstrumentSpec(
             takerFeePct: finiteOr(inst.taker_fee, 0.059),
             safetyPercentage: finiteOr(inst.safety_percentage, 1.5),
             liquidationFeePct: finiteOr(inst.liquidation_fee, 1.0),
+            dynamicPositionLeverageDetails: dynLevMap,
+            dynamicSafetyMarginDetails: dynSafetyMap,
             source: 'COINDCX_LIVE_SPEC',
           };
           cachedFuturesSpec.set(cacheKey, { spec, fetchedAtMs: now });
@@ -502,13 +542,14 @@ export async function fetchCoinDcxInstrumentSpec(
   let list = cachedSpotMarkets && now - cachedSpotMarkets.fetchedAtMs < 60_000 ? cachedSpotMarkets.list : null;
   if (!list) {
     try {
-      const res = await fetchPublicWithTimeout(fetchFn, `${COINDCX_API_BASE}/exchange/v1/markets_details`, 8_000);
-      if (res.ok) {
-        const json = (await res.json()) as Array<Record<string, unknown>>;
-        if (Array.isArray(json)) {
-          list = json;
-          cachedSpotMarkets = { list, fetchedAtMs: now };
-        }
+      const res = await fetchPublicJsonWithTimeout<Array<Record<string, unknown>>>(
+        fetchFn,
+        `${COINDCX_API_BASE}/exchange/v1/markets_details`,
+        8_000,
+      );
+      if (res.ok && Array.isArray(res.data)) {
+        list = res.data;
+        cachedSpotMarkets = { list, fetchedAtMs: now };
       }
     } catch {
       // non-fatal
@@ -595,37 +636,84 @@ export async function fetchCoinDcxInstrumentSpec(
 }
 
 function extractCoinDcxErrorMessage(payload: unknown, status: number): string {
+  const isCleanMsg = (s: unknown): s is string =>
+    typeof s === 'string' && s.trim().length > 0 && !s.trimStart().startsWith('<');
   if (payload && typeof payload === 'object') {
     const p = payload as {
       message?: string;
       error?: string;
       code?: string | number;
-      errors?: Array<{ message?: string }> | Record<string, string[]>;
+      errors?: Array<{ message?: string }> | Record<string, string[] | string>;
     };
-    if (typeof p.message === 'string' && p.message.trim()) return p.message.trim();
-    if (typeof p.error === 'string' && p.error.trim()) return p.error.trim();
-    if (Array.isArray(p.errors) && p.errors[0]?.message) return String(p.errors[0].message);
+    if (isCleanMsg(p.message)) return p.message.trim();
+    if (isCleanMsg(p.error)) return p.error.trim();
+    if (Array.isArray(p.errors) && isCleanMsg(p.errors[0]?.message)) {
+      return p.errors[0].message!.trim();
+    }
+    if (p.errors && typeof p.errors === 'object' && !Array.isArray(p.errors)) {
+      for (const [field, val] of Object.entries(p.errors)) {
+        const msg = Array.isArray(val) ? val[0] : val;
+        if (isCleanMsg(msg)) return `${field}: ${msg.trim()}`;
+      }
+    }
   }
   if (status === 401) return 'CoinDCX rejected API key or signature (401). Check your Key/Secret.';
   if (status === 403) return 'CoinDCX blocked this request (403). Check API Trade permissions or IP whitelist.';
   if (status === 429) return 'CoinDCX rate limit reached (429). Wait a few seconds and retry.';
+  if (status >= 500) return `CoinDCX upstream unavailable (HTTP ${status}). Retry shortly.`;
   return `CoinDCX API returned HTTP ${status}.`;
 }
 
-function decodeChunkedHttpBody(raw: string): string {
+function indexOfBytes(haystack: Uint8Array, needle: number[], fromIndex = 0): number {
+  const max = haystack.byteLength - needle.length;
+  for (let i = fromIndex; i <= max; i += 1) {
+    let match = true;
+    for (let j = 0; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return i;
+  }
+  return -1;
+}
+
+/**
+ * RFC 9112 §7.1 byte-accurate HTTP/1.1 chunked body decoder on raw `Uint8Array`.
+ * Handles multibyte UTF-8 characters split across chunks, chunk extensions (`;ext`),
+ * and empty terminal `0\r\n\r\n` bodies without UTF-16 slice corruption.
+ */
+export function decodeChunkedHttpBodyBytes(raw: Uint8Array): Uint8Array | null {
+  const parts: Uint8Array[] = [];
+  let total = 0;
   let pos = 0;
-  let out = '';
-  while (pos < raw.length) {
-    const crlf = raw.indexOf('\r\n', pos);
-    if (crlf < 0) break;
-    const sizeHex = raw.slice(pos, crlf).split(';')[0].trim();
+  const asciiDecoder = new TextDecoder('ascii');
+  while (pos < raw.byteLength) {
+    const crlf = indexOfBytes(raw, [13, 10], pos);
+    if (crlf < 0) return null;
+    const sizeLine = asciiDecoder.decode(raw.subarray(pos, crlf));
+    const sizeHex = sizeLine.split(';')[0].trim();
+    if (!/^[0-9a-f]+$/i.test(sizeHex)) return null;
     const size = parseInt(sizeHex, 16);
-    if (!Number.isFinite(size) || size <= 0) break;
+    if (!Number.isFinite(size) || size < 0) return null;
     const start = crlf + 2;
-    out += raw.slice(start, start + size);
+    if (size === 0) {
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {
+        merged.set(p, off);
+        off += p.byteLength;
+      }
+      return merged;
+    }
+    if (start + size + 2 > raw.byteLength) return null;
+    parts.push(raw.subarray(start, start + size));
+    total += size;
+    if (raw[start + size] !== 13 || raw[start + size + 1] !== 10) return null;
     pos = start + size + 2;
   }
-  return out || raw;
+  return null;
 }
 
 /**
@@ -641,6 +729,9 @@ async function callCoinDcxPrivateGetWithBody<T>(
   fetchFn: BrokerFetchLike | undefined,
   opts?: { timeoutMs?: number },
 ): Promise<{ ok: boolean; status: number; data: T | null; error?: string }> {
+  if (/[\r\n]/.test(creds.apiKey) || /[\r\n]/.test(endpointPath)) {
+    return { ok: false, status: 400, data: null, error: 'Invalid CoinDCX request header characters.' };
+  }
   const timestamp = Date.now();
   const jsonBody = JSON.stringify({ ...payloadWithoutTs, timestamp });
   const signature = await signCoinDcxBody(creds.apiSecret, jsonBody);
@@ -668,7 +759,7 @@ async function callCoinDcxPrivateGetWithBody<T>(
         try {
           parsed = JSON.parse(text);
         } catch {
-          parsed = { message: text.slice(0, 240) };
+          parsed = null;
         }
       }
       if (!res.ok) {
@@ -688,6 +779,12 @@ async function callCoinDcxPrivateGetWithBody<T>(
   }
 
   // Production Cloudflare Workers TLS HTTP/1.1 GET with JSON body via `cloudflare:sockets`
+  let socket: {
+    writable: WritableStream<Uint8Array>;
+    readable: ReadableStream<Uint8Array>;
+    close: () => Promise<void>;
+  } | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
   try {
     // Must use static literal specifier so Wrangler/esbuild & workerd bind `cloudflare:sockets` natively
     // @ts-expect-error cloudflare:sockets is a Cloudflare Workers runtime built-in module
@@ -710,6 +807,7 @@ async function callCoinDcxPrivateGetWithBody<T>(
       `Host: api.coindcx.com\r\n` +
       `User-Agent: Insiderview/1.0\r\n` +
       `Accept: application/json\r\n` +
+      `Accept-Encoding: identity\r\n` +
       `Content-Type: application/json\r\n` +
       `Content-Length: ${bodyBytes.byteLength}\r\n` +
       `X-AUTH-APIKEY: ${creds.apiKey}\r\n` +
@@ -717,24 +815,35 @@ async function callCoinDcxPrivateGetWithBody<T>(
       `Connection: close\r\n\r\n` +
       jsonBody;
 
-    const socket = mod.connect({ hostname: 'api.coindcx.com', port: 443 }, { secureTransport: 'on', allowHalfOpen: false });
+    socket = mod.connect({ hostname: 'api.coindcx.com', port: 443 }, { secureTransport: 'on', allowHalfOpen: false });
+    const activeSocket = socket;
     const timeoutMs = opts?.timeoutMs ?? 10_000;
-    const readWithTimeout = async (): Promise<string> => {
-      const writer = socket.writable.getWriter();
-      await writer.write(encoder.encode(reqText));
-      await writer.close();
+    const readAllBytes = async (): Promise<Uint8Array> => {
+      const writer = activeSocket.writable.getWriter();
+      try {
+        await writer.write(encoder.encode(reqText));
+      } finally {
+        writer.releaseLock();
+      }
 
-      const reader = socket.readable.getReader();
+      const reader = activeSocket.readable.getReader();
       const chunks: Uint8Array[] = [];
       let total = 0;
       const maxBytes = 512_000;
-      while (total < maxBytes) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          total += value.byteLength;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) {
+            total += value.byteLength;
+            if (total > maxBytes) {
+              throw new Error('CoinDCX Futures wallets response exceeded maximum size limit.');
+            }
+            chunks.push(value);
+          }
         }
+      } finally {
+        reader.releaseLock();
       }
       const merged = new Uint8Array(total);
       let off = 0;
@@ -742,36 +851,47 @@ async function callCoinDcxPrivateGetWithBody<T>(
         merged.set(c, off);
         off += c.byteLength;
       }
-      return new TextDecoder().decode(merged);
+      return merged;
     };
 
-    const rawResp = await Promise.race([
-      readWithTimeout(),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => {
-          void socket.close().catch(() => {});
-          reject(new Error('CoinDCX Futures wallets request timed out.'));
-        }, timeoutMs),
-      ),
-    ]);
-    await socket.close().catch(() => {});
+    const readPromise = readAllBytes();
+    // Attach no-op rejection handler so timeout race never causes unhandled rejection
+    readPromise.catch(() => {});
 
-    const sepIdx = rawResp.indexOf('\r\n\r\n');
+    const rawBytes = await Promise.race([
+      readPromise,
+      new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          void activeSocket.close().catch(() => {});
+          reject(new Error('CoinDCX Futures wallets request timed out.'));
+        }, timeoutMs);
+      }),
+    ]);
+
+    const sepIdx = indexOfBytes(rawBytes, [13, 10, 13, 10]);
     if (sepIdx < 0) {
       return { ok: false, status: 502, data: null, error: 'Malformed HTTP response from CoinDCX wallets endpoint.' };
     }
-    const headerBlock = rawResp.slice(0, sepIdx);
+    const headerBlock = new TextDecoder('latin1').decode(rawBytes.subarray(0, sepIdx));
     const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})/i.exec(headerBlock);
     const status = statusMatch ? Number(statusMatch[1]) : 502;
-    const isChunked = /transfer-encoding:\s*chunked/i.test(headerBlock);
-    const rawBodyStr = rawResp.slice(sepIdx + 4);
-    const bodyStr = isChunked ? decodeChunkedHttpBody(rawBodyStr) : rawBodyStr;
+    const contentEncMatch = /^content-encoding:\s*(.+)$/im.exec(headerBlock);
+    if (contentEncMatch && !/^\s*identity\s*$/i.test(contentEncMatch[1])) {
+      return { ok: false, status: 502, data: null, error: 'Unsupported compressed response from CoinDCX wallets endpoint.' };
+    }
+    const isChunked = /^transfer-encoding:.*\bchunked\b/im.test(headerBlock);
+    const rawBodyBytes = rawBytes.subarray(sepIdx + 4);
+    const decodedBodyBytes = isChunked ? decodeChunkedHttpBodyBytes(rawBodyBytes) : rawBodyBytes;
+    if (decodedBodyBytes === null) {
+      return { ok: false, status: 502, data: null, error: 'Malformed chunked HTTP response from CoinDCX wallets endpoint.' };
+    }
+    const bodyStr = new TextDecoder('utf-8').decode(decodedBodyBytes);
     let parsed: unknown = null;
     if (bodyStr.trim()) {
       try {
         parsed = JSON.parse(bodyStr);
       } catch {
-        parsed = { message: bodyStr.slice(0, 240) };
+        parsed = null;
       }
     }
     if (status < 200 || status >= 300) {
@@ -785,6 +905,11 @@ async function callCoinDcxPrivateGetWithBody<T>(
       data: null,
       error: err instanceof Error ? err.message : 'CoinDCX Futures wallets request failed.',
     };
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (socket) {
+      await socket.close().catch(() => {});
+    }
   }
 }
 
@@ -821,7 +946,7 @@ async function callCoinDcxPrivate<T>(
         try {
           parsed = JSON.parse(text);
         } catch {
-          parsed = { message: text.slice(0, 240) };
+          parsed = null;
         }
       }
       if (!res.ok) {
@@ -847,9 +972,11 @@ async function callCoinDcxPrivate<T>(
 
   const initialUnit = opts?.timestampUnit ?? 'ms';
   const first = await runOnce(initialUnit);
+  // Never auto-retry Futures order creation (CoinDCX Futures does not deduplicate client_order_id);
+  // only allow timestamp-unit retry on read endpoints or Spot orders with explicit client_order_id.
   const isSafeToRetry =
     !endpointPath.endsWith('/orders/create') ||
-    Boolean((payloadWithoutTs.order as Record<string, unknown> | undefined)?.client_order_id || payloadWithoutTs.client_order_id);
+    (endpointPath === '/exchange/v1/orders/create' && Boolean(payloadWithoutTs.client_order_id));
   if (!first.ok && isSafeToRetry && first.error && /timestamp|epoch/i.test(first.error)) {
     return runOnce(initialUnit === 'ms' ? 'sec' : 'ms');
   }
@@ -888,7 +1015,7 @@ async function loadDecryptedCoinDcxCreds(
       apiKey: raw.apiKey,
       apiSecret: raw.apiSecret,
       defaultMarginCurrency: normalizeCoinDcxMarginCurrency(raw.defaultMarginCurrency, 'INR'),
-      defaultLeverage: clampCoinDcxLeverage(raw.defaultLeverage, 5, 100),
+      defaultLeverage: clampCoinDcxLeverage(raw.defaultLeverage, 5, 150),
       defaultMarginMode: normalizeCoinDcxMarginMode(raw.defaultMarginMode, 'isolated'),
       clientLabel: String(raw.clientLabel || row.client_label || maskBrokerLabel(raw.apiKey)),
       savedAtMs: Number(raw.savedAtMs || row.connected_at_ms || Date.now()),
@@ -963,7 +1090,7 @@ export async function connectCoinDcxLiveAccount(
   }
 
   const defaultMarginCurrency = normalizeCoinDcxMarginCurrency(input?.defaultMarginCurrency, 'INR');
-  const defaultLeverage = clampCoinDcxLeverage(input?.defaultLeverage, 5, 100);
+  const defaultLeverage = clampCoinDcxLeverage(input?.defaultLeverage, 5, 150);
   const defaultMarginMode = normalizeCoinDcxMarginMode(input?.defaultMarginMode, 'isolated');
 
   let clientLabel = maskBrokerLabel(apiKey);
@@ -1062,7 +1189,7 @@ export async function updateCoinDcxLivePreferences(
     ),
     defaultLeverage:
       input.defaultLeverage !== undefined
-        ? clampCoinDcxLeverage(input.defaultLeverage, creds.defaultLeverage, 100)
+        ? clampCoinDcxLeverage(input.defaultLeverage, creds.defaultLeverage, 150)
         : creds.defaultLeverage,
     defaultMarginMode: normalizeCoinDcxMarginMode(input.defaultMarginMode, creds.defaultMarginMode),
   };
@@ -1239,7 +1366,9 @@ export async function fetchCoinDcxLiveAccount(
       const tpRaw = Number(raw.take_profit_trigger ?? 0);
       const slRaw = Number(raw.stop_loss_trigger ?? 0);
       const marginCurrency = String(raw.margin_currency_short_name || creds.defaultMarginCurrency).toUpperCase();
-      const lockedMargin = Number(raw.locked_margin ?? 0) || 0;
+      const marginMode = normalizeCoinDcxMarginMode(raw.margin_type, 'isolated');
+      // CoinDCX official docs: ALL `locked_margin` values in `/positions` are in USDT even for INR Futures!
+      const lockedMarginUsdt = Number(raw.locked_margin ?? 0) || 0;
       const settlementRaw = Number(raw.settlement_currency_avg_price ?? 0);
       const validInrFx =
         Number.isFinite(settlementRaw) && settlementRaw > 10
@@ -1248,19 +1377,31 @@ export async function fetchCoinDcxLiveAccount(
             ? usdtInrRate
             : null;
       const settlementRate = marginCurrency === 'INR' ? (validInrFx ?? 0) : 1;
+      const lockedMargin =
+        marginCurrency === 'INR'
+          ? settlementRate > 0
+            ? Number((lockedMarginUsdt * settlementRate).toFixed(2))
+            : 0
+          : lockedMarginUsdt;
       const unrealizedPnlUsdt =
         avgPrice > 0 && liveMark > 0 ? Number(((liveMark - avgPrice) * activePos).toFixed(4)) : null;
       const rawExchangePnl =
         raw.unrealized_pnl !== undefined && raw.unrealized_pnl !== null && Number.isFinite(Number(raw.unrealized_pnl))
           ? Number(raw.unrealized_pnl)
           : null;
+      // Never mislabel a USDT P&L as INR if INR FX is unavailable
       const unrealizedPnl =
-        unrealizedPnlUsdt !== null && settlementRate > 0
-          ? Number((unrealizedPnlUsdt * settlementRate).toFixed(2))
-          : rawExchangePnl;
+        unrealizedPnlUsdt !== null
+          ? settlementRate > 0
+            ? Number((unrealizedPnlUsdt * settlementRate).toFixed(2))
+            : null
+          : marginCurrency === 'INR'
+            ? null
+            : rawExchangePnl;
+      // Compute ROE strictly in consistent USDT units (prevents ~106x ROE inflation on INR Futures!)
       const roePct =
-        unrealizedPnl !== null && lockedMargin > 0
-          ? Number(((unrealizedPnl / lockedMargin) * 100).toFixed(2))
+        unrealizedPnlUsdt !== null && lockedMarginUsdt > 0
+          ? Number(((unrealizedPnlUsdt / lockedMarginUsdt) * 100).toFixed(2))
           : null;
 
       positions.push({
@@ -1271,9 +1412,10 @@ export async function fetchCoinDcxLiveAccount(
         quantity: Math.abs(activePos),
         avgPrice,
         markPrice: liveMark,
-        liquidationPrice: Number.isFinite(liqRaw) && liqRaw > 0 ? liqRaw : null,
+        // CoinDCX docs: ignore liquidation_price for cross-margined positions
+        liquidationPrice: marginMode === 'crossed' ? null : Number.isFinite(liqRaw) && liqRaw > 0 ? liqRaw : null,
         leverage: Number(raw.leverage ?? 1) || 1,
-        marginMode: normalizeCoinDcxMarginMode(raw.margin_type, 'isolated'),
+        marginMode,
         lockedMargin,
         marginCurrency,
         settlementRate,
@@ -1282,7 +1424,7 @@ export async function fetchCoinDcxLiveAccount(
         roePct,
         takeProfitTrigger: Number.isFinite(tpRaw) && tpRaw > 0 ? tpRaw : null,
         stopLossTrigger: Number.isFinite(slRaw) && slRaw > 0 ? slRaw : null,
-        updatedAtMs: Number(raw.updated_at ?? nowMs) || nowMs,
+        updatedAtMs: parseCoinDcxTimestampMs(raw.updated_at, nowMs),
       });
     }
   } else if (posRes.error) {
@@ -1319,35 +1461,42 @@ export async function fetchCoinDcxLiveAccount(
       marginCurrency: raw.margin_currency_short_name
         ? String(raw.margin_currency_short_name).toUpperCase()
         : null,
-      createdAtMs: Number(raw.created_at ?? nowMs) || nowMs,
+      createdAtMs: parseCoinDcxTimestampMs(raw.created_at, nowMs),
     });
   }
-  if (!ordBuyRes.ok && !ordSellRes.ok && (ordBuyRes.error || ordSellRes.error)) {
-    warnings.push(`Futures orders: ${ordBuyRes.error || ordSellRes.error}`);
+  if (!ordBuyRes.ok && ordBuyRes.error) {
+    warnings.push(`Futures buy orders: ${ordBuyRes.error}`);
+  }
+  if (!ordSellRes.ok && ordSellRes.error) {
+    warnings.push(`Futures sell orders: ${ordSellRes.error}`);
   }
 
-  if (spotOrdRes && spotOrdRes.ok && Array.isArray(spotOrdRes.data?.orders)) {
-    for (const raw of spotOrdRes.data.orders) {
-      const id = String(raw.id || '').trim();
-      if (!id) continue;
-      const mkt = String(raw.market || spotMarketClean).toUpperCase();
-      const sideRaw = String(raw.side || 'buy').trim().toLowerCase();
-      orders.push({
-        id,
-        marketType: 'SPOT',
-        pair: mkt,
-        symbol: mkt,
-        side: sideRaw === 'sell' ? 'SELL' : 'BUY',
-        orderType: String(raw.order_type || 'limit_order'),
-        status: String(raw.status || 'open'),
-        price: Number(raw.price_per_unit ?? 0) || 0,
-        stopPrice: Number(raw.stop_price ?? 0) || null,
-        quantity: Number(raw.total_quantity ?? 0) || 0,
-        remainingQuantity: Number(raw.remaining_quantity ?? raw.total_quantity ?? 0) || 0,
-        leverage: null,
-        marginCurrency: mkt.endsWith('INR') ? 'INR' : 'USDT',
-        createdAtMs: Number(raw.created_at ?? nowMs) || nowMs,
-      });
+  if (spotOrdRes) {
+    if (spotOrdRes.ok && Array.isArray(spotOrdRes.data?.orders)) {
+      for (const raw of spotOrdRes.data.orders) {
+        const id = String(raw.id || '').trim();
+        if (!id) continue;
+        const mkt = String(raw.market || spotMarketClean).toUpperCase();
+        const sideRaw = String(raw.side || 'buy').trim().toLowerCase();
+        orders.push({
+          id,
+          marketType: 'SPOT',
+          pair: mkt,
+          symbol: mkt,
+          side: sideRaw === 'sell' ? 'SELL' : 'BUY',
+          orderType: String(raw.order_type || 'limit_order'),
+          status: String(raw.status || 'open'),
+          price: Number(raw.price_per_unit ?? 0) || 0,
+          stopPrice: Number(raw.stop_price ?? 0) || null,
+          quantity: Number(raw.total_quantity ?? 0) || 0,
+          remainingQuantity: Number(raw.remaining_quantity ?? raw.total_quantity ?? 0) || 0,
+          leverage: null,
+          marginCurrency: mkt.endsWith('INR') ? 'INR' : 'USDT',
+          createdAtMs: parseCoinDcxTimestampMs(raw.created_at, nowMs),
+        });
+      }
+    } else if (!spotOrdRes.ok && spotOrdRes.error) {
+      warnings.push(`Spot orders: ${spotOrdRes.error}`);
     }
   }
 
@@ -1365,6 +1514,77 @@ export async function fetchCoinDcxLiveAccount(
       warnings,
     },
   };
+}
+
+async function claimOrderIdempotencyKey(
+  env: WorkerEnv,
+  userId: string,
+  clientOrderId: string,
+): Promise<{ duplicate: boolean; existingOrderId?: string }> {
+  try {
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS coindcx_order_idempotency (
+         user_id TEXT NOT NULL,
+         client_order_id TEXT NOT NULL,
+         exchange_order_id TEXT,
+         created_at_ms INTEGER NOT NULL,
+         PRIMARY KEY (user_id, client_order_id)
+       )`,
+    ).run();
+    const nowMs = Date.now();
+    // Best-effort purge of entries older than 10 minutes
+    await env.DB.prepare('DELETE FROM coindcx_order_idempotency WHERE created_at_ms < ?')
+      .bind(nowMs - 600_000)
+      .run();
+    const existing = await env.DB.prepare(
+      'SELECT exchange_order_id FROM coindcx_order_idempotency WHERE user_id = ? AND client_order_id = ?',
+    )
+      .bind(userId, clientOrderId)
+      .first<{ exchange_order_id?: string | null }>();
+    if (existing) {
+      return { duplicate: true, existingOrderId: existing.exchange_order_id || undefined };
+    }
+    await env.DB.prepare(
+      'INSERT INTO coindcx_order_idempotency (user_id, client_order_id, exchange_order_id, created_at_ms) VALUES (?, ?, NULL, ?)',
+    )
+      .bind(userId, clientOrderId, nowMs)
+      .run();
+    return { duplicate: false };
+  } catch {
+    // Non-fatal in minimal test mocks that only stub user_broker_connections
+    return { duplicate: false };
+  }
+}
+
+async function finalizeOrderIdempotencyKey(
+  env: WorkerEnv,
+  userId: string,
+  clientOrderId: string,
+  exchangeOrderId: string | null,
+): Promise<void> {
+  try {
+    if (exchangeOrderId) {
+      await env.DB.prepare(
+        'UPDATE coindcx_order_idempotency SET exchange_order_id = ? WHERE user_id = ? AND client_order_id = ?',
+      )
+        .bind(exchangeOrderId, userId, clientOrderId)
+        .run();
+    } else {
+      await env.DB.prepare(
+        'DELETE FROM coindcx_order_idempotency WHERE user_id = ? AND client_order_id = ?',
+      )
+        .bind(userId, clientOrderId)
+        .run();
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+function mapCoinDcxFailureStatus(status: number): number {
+  if (status >= 500) return 502;
+  if (status >= 400 && status < 500) return status;
+  return 400;
 }
 
 export async function placeCoinDcxLiveOrder(
@@ -1388,7 +1608,8 @@ export async function placeCoinDcxLiveOrder(
     marginCurrency?: CoinDcxMarginCurrency;
     marginMode?: CoinDcxMarginMode;
     statusText?: string;
-    raw?: unknown;
+    tpSlAttached?: boolean;
+    tpSlWarning?: string;
     error?: string;
   };
 }> {
@@ -1416,11 +1637,21 @@ export async function placeCoinDcxLiveOrder(
     return { status: 400, body: { ok: false, error: 'Valid CoinDCX Spot market symbol is required.' } };
   }
 
-  // Fetch live CoinDCX instrument spec & enforce exact step/tick/min_notional/max_leverage/SL-TP validation server-side!
+  // Fetch live CoinDCX instrument spec & NEVER place real-money orders using fabricated FALLBACK rules!
   const spec = await fetchCoinDcxInstrumentSpec(
     { marketType, symbol: input.symbol, pair: input.pair, marginCurrency },
     fetchFn,
   );
+  if (spec.source !== 'COINDCX_LIVE_SPEC') {
+    return {
+      status: 503,
+      body: {
+        ok: false,
+        error: `Live CoinDCX contract rules unavailable for ${spec.pair || input.symbol}. Retry in a few seconds.`,
+      },
+    };
+  }
+
   const refPrice =
     orderType === 'LIMIT'
       ? Number(input.price ?? 0)
@@ -1446,7 +1677,22 @@ export async function placeCoinDcxLiveOrder(
     };
   }
 
+  // Server-side D1 idempotency guard (especially critical for Futures where CoinDCX ignores client_order_id)
+  const claim = await claimOrderIdempotencyKey(env, userId, clientOrderId);
+  if (claim.duplicate) {
+    return {
+      status: 409,
+      body: {
+        ok: false,
+        error: claim.existingOrderId
+          ? `Duplicate order prevented (already submitted as ${claim.existingOrderId}). Refresh Open Orders/Positions.`
+          : 'Order submission is already in progress. Refresh Open Orders/Positions before retrying.',
+      },
+    };
+  }
+
   if (marketType === 'FUTURES') {
+    // Official CoinDCX `/derivatives/futures/orders/create` schema (no undocumented stop_loss_price / client_order_id)
     const orderObj: Record<string, unknown> = {
       side: side === 'BUY' ? 'buy' : 'sell',
       pair: spec.pair,
@@ -1455,18 +1701,11 @@ export async function placeCoinDcxLiveOrder(
       leverage: audit.effectiveLeverage,
       margin_currency_short_name: marginCurrency,
       position_margin_type: marginMode,
-      client_order_id: clientOrderId,
       notification: 'no_notification',
     };
     if (orderType === 'LIMIT') {
       orderObj.price = audit.quantizedPrice;
       orderObj.time_in_force = 'good_till_cancel';
-    }
-    if (audit.quantizedTp !== null) {
-      orderObj.take_profit_price = audit.quantizedTp;
-    }
-    if (audit.quantizedSl !== null) {
-      orderObj.stop_loss_price = audit.quantizedSl;
     }
 
     const res = await callCoinDcxPrivate<Array<{ id?: string; status?: string }> | { id?: string; status?: string }>(
@@ -1476,17 +1715,87 @@ export async function placeCoinDcxLiveOrder(
       fetchFn,
     );
     if (!res.ok) {
+      // Only release idempotency key on definitive 4xx exchange rejection (keep locked on 5xx/timeout to prevent dupes)
+      if (res.status >= 400 && res.status < 500) {
+        await finalizeOrderIdempotencyKey(env, userId, clientOrderId, null);
+      }
       return {
-        status: res.status >= 400 && res.status < 500 ? res.status : 400,
+        status: mapCoinDcxFailureStatus(res.status),
         body: { ok: false, error: res.error || 'CoinDCX Futures order rejected.' },
       };
     }
     const first = Array.isArray(res.data) ? res.data[0] : res.data;
+    const exchangeOrderId = String(first?.id || '').trim();
+    if (!exchangeOrderId) {
+      return {
+        status: 502,
+        body: {
+          ok: false,
+          error: 'CoinDCX returned an empty order confirmation — check Open Orders & Positions before retrying.',
+        },
+      };
+    }
+    await finalizeOrderIdempotencyKey(env, userId, clientOrderId, exchangeOrderId);
+
+    // For Futures MARKET entries with requested SL/TP, attach position TP/SL via official `/positions/create_tpsl`
+    let tpSlAttached: boolean | undefined;
+    let tpSlWarning: string | undefined;
+    if (orderType === 'MARKET' && (audit.quantizedSl !== null || audit.quantizedTp !== null)) {
+      const findActivePositionId = async (): Promise<string | null> => {
+        const posRes = await callCoinDcxPrivate<Array<Record<string, unknown>>>(
+          creds,
+          '/exchange/v1/derivatives/futures/positions',
+          {
+            page: '1',
+            size: '30',
+            margin_currency_short_name: ['INR', 'USDT'],
+          },
+          fetchFn,
+          { timeoutMs: 8_000 },
+        );
+        if (!posRes.ok || !Array.isArray(posRes.data)) return null;
+        const match = posRes.data.find((p) => {
+          const pPair = String(p.pair || '').trim().toUpperCase();
+          const pPos = Number(p.active_pos ?? 0);
+          return pPair === spec.pair && Number.isFinite(pPos) && Math.abs(pPos) > 1e-12;
+        });
+        return match?.id ? String(match.id).trim() : null;
+      };
+
+      let posId = await findActivePositionId();
+      if (!posId) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        posId = await findActivePositionId();
+      }
+      if (posId) {
+        const tpslRes = await setCoinDcxFuturesPositionTpSl(
+          env,
+          userId,
+          {
+            positionId: posId,
+            pair: spec.pair,
+            slPrice: audit.quantizedSl,
+            tpPrice: audit.quantizedTp,
+          },
+          fetchFn,
+        );
+        if (tpslRes.body.ok) {
+          tpSlAttached = true;
+        } else {
+          tpSlAttached = false;
+          tpSlWarning = `Order filled (${exchangeOrderId}), but SL/TP attachment failed: ${tpslRes.body.error || 'Set SL/TP immediately in Trade → Live Positions.'}`;
+        }
+      } else {
+        tpSlAttached = false;
+        tpSlWarning = `Order submitted (${exchangeOrderId}), but active position was not yet settled for auto SL/TP — set SL/TP immediately in Trade → Live Positions.`;
+      }
+    }
+
     return {
       status: 200,
       body: {
         ok: true,
-        orderId: String(first?.id || clientOrderId),
+        orderId: exchangeOrderId,
         clientOrderId,
         marketType: 'FUTURES',
         pair: spec.pair,
@@ -1498,7 +1807,8 @@ export async function placeCoinDcxLiveOrder(
         marginCurrency,
         marginMode,
         statusText: String(first?.status || 'open'),
-        raw: first,
+        tpSlAttached,
+        tpSlWarning,
       },
     };
   }
@@ -1522,17 +1832,32 @@ export async function placeCoinDcxLiveOrder(
     status?: string;
   }>(creds, '/exchange/v1/orders/create', spotBody, fetchFn);
   if (!spotRes.ok) {
+    if (spotRes.status >= 400 && spotRes.status < 500) {
+      await finalizeOrderIdempotencyKey(env, userId, clientOrderId, null);
+    }
     return {
-      status: spotRes.status >= 400 && spotRes.status < 500 ? spotRes.status : 400,
+      status: mapCoinDcxFailureStatus(spotRes.status),
       body: { ok: false, error: spotRes.error || 'CoinDCX Spot order rejected.' },
     };
   }
   const firstSpot = Array.isArray(spotRes.data?.orders) ? spotRes.data?.orders[0] : spotRes.data;
+  const exchangeSpotOrderId = String(firstSpot?.id || '').trim();
+  if (!exchangeSpotOrderId) {
+    return {
+      status: 502,
+      body: {
+        ok: false,
+        error: 'CoinDCX returned an empty Spot order confirmation — check Open Orders before retrying.',
+      },
+    };
+  }
+  await finalizeOrderIdempotencyKey(env, userId, clientOrderId, exchangeSpotOrderId);
+
   return {
     status: 200,
     body: {
       ok: true,
-      orderId: String(firstSpot?.id || clientOrderId),
+      orderId: exchangeSpotOrderId,
       clientOrderId,
       marketType: 'SPOT',
       pair: market,
@@ -1541,7 +1866,6 @@ export async function placeCoinDcxLiveOrder(
       quantity: audit.quantizedQty,
       price: orderType === 'LIMIT' ? audit.quantizedPrice : null,
       statusText: String(firstSpot?.status || 'open'),
-      raw: firstSpot,
     },
   };
 }
@@ -1568,7 +1892,7 @@ export async function exitCoinDcxFuturesPosition(
   );
   if (!res.ok) {
     return {
-      status: res.status >= 400 && res.status < 500 ? res.status : 400,
+      status: mapCoinDcxFailureStatus(res.status),
       body: { ok: false, error: res.error || 'Failed to exit CoinDCX Futures position.' },
     };
   }
@@ -1578,15 +1902,29 @@ export async function exitCoinDcxFuturesPosition(
 export async function setCoinDcxFuturesPositionTpSl(
   env: WorkerEnv,
   userId: string,
-  input: { positionId: string; slPrice?: number | null; tpPrice?: number | null },
+  input: { positionId: string; pair?: string; slPrice?: number | null; tpPrice?: number | null },
   fetchFn: BrokerFetchLike = (u, init) => fetch(u, init),
 ): Promise<{ status: number; body: { ok: boolean; message?: string; error?: string } }> {
   const cleanId = String(input.positionId || '').trim();
   if (!cleanId) {
     return { status: 400, body: { ok: false, error: 'positionId is required.' } };
   }
-  const sl = typeof input.slPrice === 'number' && Number.isFinite(input.slPrice) && input.slPrice > 0 ? input.slPrice : null;
-  const tp = typeof input.tpPrice === 'number' && Number.isFinite(input.tpPrice) && input.tpPrice > 0 ? input.tpPrice : null;
+  let sl: number | null = null;
+  if (input.slPrice !== undefined && input.slPrice !== null) {
+    const n = Number(input.slPrice);
+    if (!Number.isFinite(n) || n <= 0) {
+      return { status: 400, body: { ok: false, error: 'Invalid slPrice: must be a positive number.' } };
+    }
+    sl = n;
+  }
+  let tp: number | null = null;
+  if (input.tpPrice !== undefined && input.tpPrice !== null) {
+    const n = Number(input.tpPrice);
+    if (!Number.isFinite(n) || n <= 0) {
+      return { status: 400, body: { ok: false, error: 'Invalid tpPrice: must be a positive number.' } };
+    }
+    tp = n;
+  }
   if (sl === null && tp === null) {
     return { status: 400, body: { ok: false, error: 'Provide slPrice or tpPrice.' } };
   }
@@ -1594,6 +1932,23 @@ export async function setCoinDcxFuturesPositionTpSl(
   if (!creds) {
     return { status: 400, body: { ok: false, error: 'CoinDCX API key is not connected.' } };
   }
+
+  // Quantize SL / TP strictly to live exchange price_increment when pair is known
+  if (input.pair && input.pair.trim()) {
+    try {
+      const spec = await fetchCoinDcxInstrumentSpec(
+        { marketType: 'FUTURES', symbol: input.pair, pair: input.pair, marginCurrency: creds.defaultMarginCurrency },
+        fetchFn,
+      );
+      if (spec.source === 'COINDCX_LIVE_SPEC' && spec.priceIncrement > 0) {
+        if (sl !== null) sl = quantizeNearestTick(sl, spec.priceIncrement);
+        if (tp !== null) tp = quantizeNearestTick(tp, spec.priceIncrement);
+      }
+    } catch {
+      // Non-fatal: fall through with provided numeric trigger prices
+    }
+  }
+
   const payload: Record<string, unknown> = { id: cleanId };
   if (tp !== null) {
     payload.take_profit = { stop_price: String(tp), order_type: 'take_profit_market' };
@@ -1601,18 +1956,36 @@ export async function setCoinDcxFuturesPositionTpSl(
   if (sl !== null) {
     payload.stop_loss = { stop_price: String(sl), order_type: 'stop_market' };
   }
-  const res = await callCoinDcxPrivate<Record<string, unknown>>(
-    creds,
-    '/exchange/v1/derivatives/futures/positions/create_tpsl',
-    payload,
-    fetchFn,
-  );
+  const res = await callCoinDcxPrivate<{
+    stop_loss?: { success?: boolean; error?: string; message?: string };
+    take_profit?: { success?: boolean; error?: string; message?: string };
+    error?: string;
+    message?: string;
+  }>(creds, '/exchange/v1/derivatives/futures/positions/create_tpsl', payload, fetchFn);
   if (!res.ok) {
     return {
-      status: res.status >= 400 && res.status < 500 ? res.status : 400,
+      status: mapCoinDcxFailureStatus(res.status),
       body: { ok: false, error: res.error || 'Failed to update CoinDCX TP/SL.' },
     };
   }
+
+  // CoinDCX returns HTTP 200 even when individual TP or SL leg fails ({ success: false, error: "..." })!
+  const legErrors: string[] = [];
+  const checkLeg = (label: string, leg?: { success?: boolean; error?: string; message?: string }) => {
+    if (!leg || typeof leg !== 'object') return;
+    if (leg.success === false || (typeof leg.error === 'string' && leg.error.trim())) {
+      legErrors.push(`${label}: ${(leg.error || leg.message || 'rejected by CoinDCX').trim()}`);
+    }
+  };
+  if (sl !== null) checkLeg('Stop Loss', res.data?.stop_loss);
+  if (tp !== null) checkLeg('Take Profit', res.data?.take_profit);
+  if (legErrors.length > 0) {
+    return {
+      status: 422,
+      body: { ok: false, error: legErrors.join(' · ') },
+    };
+  }
+
   return { status: 200, body: { ok: true, message: 'CoinDCX position TP/SL updated.' } };
 }
 
@@ -1637,7 +2010,7 @@ export async function cancelCoinDcxLiveOrder(
   const res = await callCoinDcxPrivate<Record<string, unknown>>(creds, path, { id: cleanId }, fetchFn);
   if (!res.ok) {
     return {
-      status: res.status >= 400 && res.status < 500 ? res.status : 400,
+      status: mapCoinDcxFailureStatus(res.status),
       body: { ok: false, error: res.error || 'Failed to cancel CoinDCX order.' },
     };
   }

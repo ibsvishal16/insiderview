@@ -161,6 +161,7 @@ export type MobileWatchlistSegment = 'ALL' | 'FUTURES' | 'SPOT';
 export type MobileWatchlistSort = 'default' | 'gainers' | 'losers';
 
 const symbolSearchBlobCache = new WeakMap<MobileSymbolEntry, string>();
+const NOOP_VOID = () => {};
 
 function getSymbolSearchBlob(s: MobileSymbolEntry): string {
   let blob = symbolSearchBlobCache.get(s);
@@ -1370,10 +1371,20 @@ export const MobileTradeAlertsScreen: React.FC<{
   coinDcxLiveStatus?: CoinDcxLiveStatus | null;
   coinDcxLiveAccount?: CoinDcxLiveAccount | null;
   coinDcxLiveLoading?: boolean;
+  exitingCoinDcxPositionIds?: ReadonlySet<string>;
+  cancellingCoinDcxOrderIds?: ReadonlySet<string>;
+  updatingCoinDcxTpSlIds?: ReadonlySet<string>;
   onRefreshCoinDcxLive?: () => void;
   onOpenCoinDcxConnect?: () => void;
   onExitCoinDcxPosition?: (positionId: string) => void;
+  onUpdateCoinDcxPositionTpSl?: (params: {
+    positionId: string;
+    pair: string;
+    slPrice: number | null;
+    tpPrice: number | null;
+  }) => Promise<boolean> | void;
   onCancelCoinDcxOrder?: (orderId: string, marketType: CoinDcxMarketType) => void;
+  onCoinDcxLiveVisibilityChange?: (visible: boolean) => void;
 }> = memo(({
   palette: P,
   activeSymbol,
@@ -1398,10 +1409,15 @@ export const MobileTradeAlertsScreen: React.FC<{
   coinDcxLiveStatus = null,
   coinDcxLiveAccount = null,
   coinDcxLiveLoading = false,
+  exitingCoinDcxPositionIds,
+  cancellingCoinDcxOrderIds,
+  updatingCoinDcxTpSlIds,
   onRefreshCoinDcxLive,
   onOpenCoinDcxConnect,
   onExitCoinDcxPosition,
+  onUpdateCoinDcxPositionTpSl,
   onCancelCoinDcxOrder,
+  onCoinDcxLiveVisibilityChange,
 }) => {
   const [subTab, setSubTab] = useState<'trade' | 'coindcx_live' | 'alerts'>('trade');
   const [confirmReset, setConfirmReset] = useState(false);
@@ -1418,6 +1434,20 @@ export const MobileTradeAlertsScreen: React.FC<{
       confirmResetTimerRef.current = null;
     }
   }, [activePaperAccountId]);
+
+  useEffect(() => {
+    if (!allowCoinDcxRealTrading && subTab === 'coindcx_live') {
+      setSubTab('trade');
+    }
+  }, [allowCoinDcxRealTrading, subTab]);
+
+  useEffect(() => {
+    const isVisible = allowCoinDcxRealTrading && subTab === 'coindcx_live';
+    onCoinDcxLiveVisibilityChange?.(isVisible);
+    return () => {
+      if (isVisible) onCoinDcxLiveVisibilityChange?.(false);
+    };
+  }, [allowCoinDcxRealTrading, subTab, onCoinDcxLiveVisibilityChange]);
 
   useEffect(() => {
     return () => {
@@ -1661,12 +1691,9 @@ export const MobileTradeAlertsScreen: React.FC<{
             <button
               type="button"
               data-testid="mobile-trade-subtab-coindcx-live"
-              onClick={() => {
-                setSubTab('coindcx_live');
-                if (coinDcxLiveStatus?.connected) {
-                  onRefreshCoinDcxLive?.();
-                }
-              }}
+                onClick={() => {
+                  setSubTab('coindcx_live');
+                }}
               style={{
                 padding: '7px 8px',
                 borderRadius: 9,
@@ -1790,10 +1817,14 @@ export const MobileTradeAlertsScreen: React.FC<{
             status={coinDcxLiveStatus}
             account={coinDcxLiveAccount}
             loading={coinDcxLiveLoading}
-            onRefresh={() => onRefreshCoinDcxLive?.()}
-            onOpenConnectModal={() => onOpenCoinDcxConnect?.()}
-            onExitPosition={(posId) => onExitCoinDcxPosition?.(posId)}
-            onCancelOrder={(orderId, mType) => onCancelCoinDcxOrder?.(orderId, mType)}
+            exitingPositionIds={exitingCoinDcxPositionIds}
+            cancellingOrderIds={cancellingCoinDcxOrderIds}
+            updatingTpSlPositionIds={updatingCoinDcxTpSlIds}
+            onRefresh={onRefreshCoinDcxLive || NOOP_VOID}
+            onOpenConnectModal={onOpenCoinDcxConnect || NOOP_VOID}
+            onExitPosition={onExitCoinDcxPosition || NOOP_VOID}
+            onUpdatePositionTpSl={onUpdateCoinDcxPositionTpSl}
+            onCancelOrder={onCancelCoinDcxOrder || NOOP_VOID}
           />
         ) : (
           <>

@@ -833,8 +833,9 @@ export async function getNativeRuntimeDiagnostics(
     isDebuggable: Boolean(import.meta.env?.DEV),
     notificationsEnabled: webNotifGranted,
     hasFirebaseConfig: false,
-    distributionChannel: 'web',
-    allowSelfUpdate: true,
+    // Fail CLOSED on native Capacitor builds if diagnostics plugin is unavailable (Play Store safety!)
+    distributionChannel: isNative ? 'play' : 'web',
+    allowSelfUpdate: !isNative,
     displayRefreshRateHz: null,
     maxSupportedRefreshRateHz: null,
   };

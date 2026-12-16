@@ -268,7 +268,10 @@ async function sha256Hex(input: string): Promise<string> {
 }
 
 async function deriveUserVaultKey(env: WorkerEnv, userId: string): Promise<CryptoKey> {
-  const secret = (env.JWT_SECRET || 'insiderview-default-dev-secret').trim();
+  const secret = String(env.JWT_SECRET || '').trim();
+  if (secret.length < 16) {
+    throw new Error('Server JWT_SECRET is not configured.');
+  }
   const material = await crypto.subtle.digest(
     'SHA-256',
     encoder.encode(`${secret}::user-broker-vault-v1::${userId}`),

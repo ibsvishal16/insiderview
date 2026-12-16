@@ -156,8 +156,10 @@ import {
 import { MobileOptionStrikeSheet } from './MobileOptionStrikeSheet';
 import { MobileCoinDcxConnectModal } from './MobileCoinDcxConnectModal';
 import {
+  MobileCoinDcxLeveragePickerModal,
   MobileCoinDcxOrderConfirmModal,
   type MobileCoinDcxOrderConfirmRequest,
+  type SavedCoinDcxScriptLeverageSummary,
 } from './MobileCoinDcxLivePanel';
 import {
   cancelCoinDcxLiveOrderRequest,
@@ -168,13 +170,17 @@ import {
   peekCachedCoinDcxInstrumentSpec,
   resolveCoinDcxLiveMarketType,
   submitCoinDcxLiveOrder,
+  updateCoinDcxLivePositionTpSl,
   type CoinDcxLiveAccount,
   type CoinDcxLiveStatus,
   type CoinDcxMarginCurrency,
   type CoinDcxMarginMode,
   type CoinDcxMarketType,
 } from '../services/coindcxLiveClient';
-import type { CoinDcxInstrumentSpec } from '../services/trading/CoinDcxRealMath';
+import {
+  resolveCoinDcxDynamicLeverageInfo,
+  type CoinDcxInstrumentSpec,
+} from '../services/trading/CoinDcxRealMath';
 import type {
   MobileOptionLeg,
   MobileOptionStrikeRow,
@@ -1063,10 +1069,68 @@ export const MobileApp: React.FC = () => {
   const [coinDcxLiveStatus, setCoinDcxLiveStatus] = useState<CoinDcxLiveStatus | null>(null);
   const [coinDcxLiveAccount, setCoinDcxLiveAccount] = useState<CoinDcxLiveAccount | null>(null);
   const [coinDcxLiveLoading, setCoinDcxLiveLoading] = useState(false);
+  const [coinDcxLiveTabVisible, setCoinDcxLiveTabVisible] = useState(false);
   const [activeCoinDcxFuturesSpec, setActiveCoinDcxFuturesSpec] = useState<CoinDcxInstrumentSpec | null>(null);
+  const [activeCoinDcxSpecLoading, setActiveCoinDcxSpecLoading] = useState(false);
+  const [coinDcxLeveragePickerOpen, setCoinDcxLeveragePickerOpen] = useState(false);
+  const closeNestedCoinDcxPickerRef = useRef<(() => boolean) | null>(null);
+  const coinDcxFollowUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [coinDcxScriptLeverages, setCoinDcxScriptLeverages] = useState<
+    Record<
+      string,
+      {
+        leverage: number;
+        marginCurrency: CoinDcxMarginCurrency;
+        marginMode: CoinDcxMarginMode;
+        maxLeverage?: number;
+        updatedAtMs: number;
+      }
+    >
+  >(() => {
+    try {
+      const raw = window.localStorage.getItem('insiderview_coindcx_script_lev_v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const clean: Record<
+        string,
+        {
+          leverage: number;
+          marginCurrency: CoinDcxMarginCurrency;
+          marginMode: CoinDcxMarginMode;
+          maxLeverage?: number;
+          updatedAtMs: number;
+        }
+      > = {};
+      for (const [k, rawVal] of Object.entries(parsed as Record<string, Record<string, unknown>>)) {
+        if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
+        const lv = Math.round(Number(rawVal.leverage));
+        const maxLv = Number(rawVal.maxLeverage);
+        if (k && Number.isFinite(lv) && lv >= 1 && lv <= 200) {
+          const ccy: CoinDcxMarginCurrency = rawVal.marginCurrency === 'USDT' ? 'USDT' : 'INR';
+          const mm: CoinDcxMarginMode =
+            ccy === 'USDT' && rawVal.marginMode === 'crossed' ? 'crossed' : 'isolated';
+          clean[k.toUpperCase()] = {
+            leverage: lv,
+            marginCurrency: ccy,
+            marginMode: mm,
+            maxLeverage: Number.isFinite(maxLv) && maxLv >= 1 && maxLv <= 200 ? Math.floor(maxLv) : undefined,
+            updatedAtMs: Number(rawVal.updatedAtMs) || Date.now(),
+          };
+        }
+      }
+      return clean;
+    } catch {
+      return {};
+    }
+  });
   const coinDcxRefreshSeqRef = useRef(0);
   const inFlightCoinDcxExitIdsRef = useRef<Set<string>>(new Set());
   const inFlightCoinDcxCancelIdsRef = useRef<Set<string>>(new Set());
+  const inFlightCoinDcxTpSlIdsRef = useRef<Set<string>>(new Set());
+  const [exitingCoinDcxPositionIds, setExitingCoinDcxPositionIds] = useState<Set<string>>(() => new Set());
+  const [cancellingCoinDcxOrderIds, setCancellingCoinDcxOrderIds] = useState<Set<string>>(() => new Set());
+  const [updatingCoinDcxTpSlIds, setUpdatingCoinDcxTpSlIds] = useState<Set<string>>(() => new Set());
   const [coinDcxConnectModalOpen, setCoinDcxConnectModalOpen] = useState(false);
   const [coinDcxExecutionMode, setCoinDcxExecutionMode] = useState<'PAPER' | 'LIVE'>('PAPER');
   const [pendingCoinDcxConfirm, setPendingCoinDcxConfirm] = useState<MobileCoinDcxOrderConfirmRequest | null>(null);
@@ -1175,8 +1239,9 @@ export const MobileApp: React.FC = () => {
       .then((diag) => {
         if (!active) return;
         setNotificationsEnabled(diag.notificationsEnabled);
-        const allowRealCdx = diag.distributionChannel !== 'play';
-        const canSelfUpdate = diag.allowSelfUpdate !== false && diag.distributionChannel !== 'play';
+        // Fail CLOSED on native Capacitor builds: explicitly require `direct` channel for real CoinDCX & self-update
+        const allowRealCdx = !diag.isNative || diag.distributionChannel === 'direct';
+        const canSelfUpdate = (!diag.isNative || diag.distributionChannel === 'direct') && diag.allowSelfUpdate !== false;
         setAllowCoinDcxRealTrading(allowRealCdx);
         setAllowSelfUpdate(canSelfUpdate);
         allowSelfUpdateRef.current = canSelfUpdate;
@@ -1507,6 +1572,10 @@ export const MobileApp: React.FC = () => {
     setMobileOrderQtyText(formatMobileOrderQtyDisplay(defSizing.defaultQty, defSizing));
     setDraftOrderPlan(null);
     setChartDepthSheetOpen(false);
+    setCoinDcxLeveragePickerOpen(false);
+    if (!coinDcxSubmittingRef.current) {
+      setPendingCoinDcxConfirm(null);
+    }
   }, [selectedInstrumentId]);
 
   const isMarketOpen = useMemo(
@@ -1808,6 +1877,13 @@ export const MobileApp: React.FC = () => {
 
   // Handle Android hardware Back button cleanly via ref-backed single listener
   backHandlerRef.current = () => {
+    if (closeNestedCoinDcxPickerRef.current?.()) {
+      return true;
+    }
+    if (coinDcxLeveragePickerOpen) {
+      setCoinDcxLeveragePickerOpen(false);
+      return true;
+    }
     if (pendingCoinDcxConfirm) {
       if (!coinDcxSubmittingRef.current) setPendingCoinDcxConfirm(null);
       return true;
@@ -3898,6 +3974,7 @@ export const MobileApp: React.FC = () => {
       symbolOverride?: MobileSymbolEntry;
       silentPrefix?: string;
       isMaker?: boolean;
+      leverage?: number;
     },
   ): boolean => {
     const targetSym = orderOpts?.symbolOverride ?? activeSymbol;
@@ -3944,6 +4021,13 @@ export const MobileApp: React.FC = () => {
         }
       : undefined;
 
+    const normalizedTargetSymKey = targetSym.symbol.replace(/^COINDCX_(?:FUTURES|SPOT):/i, '').toUpperCase();
+    const resolvedPaperLeverage =
+      orderOpts?.leverage ??
+      (resolveCoinDcxLiveMarketType(targetSym) === 'FUTURES'
+        ? coinDcxScriptLeverages[normalizedTargetSymKey]?.leverage ?? coinDcxLiveStatus?.defaultLeverage ?? 5
+        : undefined);
+
     const { entryFee, marginRequired: marginUsed, displayMultiplier } = calculateMobileEntryFeeAndMargin({
       accountId,
       instrumentId: targetSym.id,
@@ -3953,6 +4037,7 @@ export const MobileApp: React.FC = () => {
       qty: totalQty,
       lots,
       lotSize: isOption ? lotSize : undefined,
+      leverage: resolvedPaperLeverage,
       isMaker: Boolean(orderOpts?.isMaker),
       optionMeta: optionMetaWithTiming,
       quotes: watchlistQuotesRef.current,
@@ -4086,30 +4171,176 @@ export const MobileApp: React.FC = () => {
     };
   }, [allowCoinDcxRealTrading, cloudState.token, cloudState.serverUrl]);
 
+  // Cleanup settlement follow-up refresh timer on unmount
+  useEffect(() => {
+    return () => {
+      if (coinDcxFollowUpTimerRef.current !== null) {
+        clearTimeout(coinDcxFollowUpTimerRef.current);
+        coinDcxFollowUpTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const scheduleCoinDcxFollowUpRefresh = useCallback(() => {
+    if (coinDcxFollowUpTimerRef.current !== null) {
+      clearTimeout(coinDcxFollowUpTimerRef.current);
+    }
+    coinDcxFollowUpTimerRef.current = setTimeout(() => {
+      coinDcxFollowUpTimerRef.current = null;
+      void refreshCoinDcxLiveAccount();
+    }, 1_500);
+  }, [refreshCoinDcxLiveAccount]);
+
+  // Poll live CoinDCX positions, wallets & open orders every 7s ONLY while Trade -> CoinDCX Live is visible & foreground
   useEffect(() => {
     if (!allowCoinDcxRealTrading || !cloudState.token || !coinDcxLiveStatus?.connected) return;
-    if (mobilePrimaryTab !== 'trade') return;
+    if (mobilePrimaryTab !== 'trade' || !coinDcxLiveTabVisible) return;
     void refreshCoinDcxLiveAccount();
-  }, [allowCoinDcxRealTrading, cloudState.token, coinDcxLiveStatus?.connected, mobilePrimaryTab, refreshCoinDcxLiveAccount]);
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refreshCoinDcxLiveAccount();
+    }, 7_000);
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void refreshCoinDcxLiveAccount();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
+  }, [
+    allowCoinDcxRealTrading,
+    cloudState.token,
+    coinDcxLiveStatus?.connected,
+    mobilePrimaryTab,
+    coinDcxLiveTabVisible,
+    refreshCoinDcxLiveAccount,
+  ]);
+
+  const activeCoinDcxInstrumentType = useMemo(
+    () => resolveCoinDcxLiveMarketType(activeSymbol),
+    [activeSymbol],
+  );
 
   const activeCoinDcxLiveMarket = useMemo(() => {
     if (!allowCoinDcxRealTrading || !coinDcxLiveStatus?.connected) return null;
-    return resolveCoinDcxLiveMarketType(activeSymbol);
-  }, [allowCoinDcxRealTrading, coinDcxLiveStatus?.connected, activeSymbol]);
+    return activeCoinDcxInstrumentType;
+  }, [allowCoinDcxRealTrading, coinDcxLiveStatus?.connected, activeCoinDcxInstrumentType]);
 
   const isCoinDcxLiveActiveOnChart = activeCoinDcxLiveMarket !== null && coinDcxExecutionMode === 'LIVE';
+  const isActiveCoinDcxFuturesChart = activeCoinDcxInstrumentType === 'FUTURES';
+  const activeCoinDcxScriptKey = useMemo(
+    () => activeSymbol.symbol.replace(/^COINDCX_(?:FUTURES|SPOT):/i, '').toUpperCase(),
+    [activeSymbol.symbol],
+  );
+
+  // Strict symbol-matched spec guard: prevents previous symbol's 150x spec from leaking onto newly selected pair during fetch!
+  const matchedActiveCoinDcxFuturesSpec = useMemo(() => {
+    if (!isActiveCoinDcxFuturesChart || !activeCoinDcxFuturesSpec) return null;
+    const specSym = activeCoinDcxFuturesSpec.symbol.replace(/^COINDCX_FUTURES:/i, '').toUpperCase();
+    return specSym === activeCoinDcxScriptKey ? activeCoinDcxFuturesSpec : null;
+  }, [isActiveCoinDcxFuturesChart, activeCoinDcxFuturesSpec, activeCoinDcxScriptKey]);
+
+  const saveCoinDcxScriptLeveragePref = useCallback(
+    (opts: {
+      symbol: string;
+      leverage: number;
+      marginCurrency: CoinDcxMarginCurrency;
+      marginMode: CoinDcxMarginMode;
+      maxLeverage?: number;
+    }) => {
+      const key = opts.symbol.replace(/^COINDCX_(?:FUTURES|SPOT):/i, '').toUpperCase();
+      if (!key) return;
+      const numLev = Number(opts.leverage);
+      if (!Number.isFinite(numLev)) return;
+      const safeLev = Math.max(1, Math.min(200, Math.round(numLev)));
+      const safeCcy: CoinDcxMarginCurrency = opts.marginCurrency === 'USDT' ? 'USDT' : 'INR';
+      const safeMode: CoinDcxMarginMode = safeCcy === 'USDT' && opts.marginMode === 'crossed' ? 'crossed' : 'isolated';
+      const safeMax =
+        typeof opts.maxLeverage === 'number' && Number.isFinite(opts.maxLeverage) && opts.maxLeverage >= 1 && opts.maxLeverage <= 200
+          ? Math.floor(opts.maxLeverage)
+          : undefined;
+      setCoinDcxScriptLeverages((prev) => {
+        const merged = {
+          ...prev,
+          [key]: {
+            leverage: safeLev,
+            marginCurrency: safeCcy,
+            marginMode: safeMode,
+            maxLeverage: safeMax ?? prev[key]?.maxLeverage,
+            updatedAtMs: Date.now(),
+          },
+        };
+        // LRU cap at 80 scripts to bound localStorage memory cleanly
+        const entries = Object.entries(merged);
+        const bounded =
+          entries.length > 80
+            ? Object.fromEntries(entries.sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs).slice(0, 80))
+            : merged;
+        try {
+          window.localStorage.setItem('insiderview_coindcx_script_lev_v1', JSON.stringify(bounded));
+        } catch {
+          // ignore storage quota
+        }
+        return bounded;
+      });
+    },
+    [],
+  );
+
+  const activeCoinDcxScriptPref = useMemo(() => {
+    const saved = coinDcxScriptLeverages[activeCoinDcxScriptKey];
+    const fallbackCcy: CoinDcxMarginCurrency = coinDcxLiveStatus?.defaultMarginCurrency || 'INR';
+    const fallbackMode: CoinDcxMarginMode = coinDcxLiveStatus?.defaultMarginMode || 'isolated';
+    const fallbackLev = coinDcxLiveStatus?.defaultLeverage || 5;
+    const rawLev = saved?.leverage ?? fallbackLev;
+    const pairMax =
+      matchedActiveCoinDcxFuturesSpec && matchedActiveCoinDcxFuturesSpec.marketType === 'FUTURES'
+        ? resolveCoinDcxDynamicLeverageInfo(matchedActiveCoinDcxFuturesSpec, 'BUY', 0).pairMaxLeverage
+        : null;
+    const clampedLev = pairMax !== null ? Math.min(pairMax, Math.max(1, rawLev)) : Math.max(1, rawLev);
+    const resolvedCcy = saved?.marginCurrency ?? fallbackCcy;
+    const rawMode = saved?.marginMode ?? fallbackMode;
+    const resolvedMode: CoinDcxMarginMode = resolvedCcy === 'INR' && rawMode === 'crossed' ? 'isolated' : rawMode;
+    return {
+      leverage: clampedLev,
+      marginCurrency: resolvedCcy,
+      marginMode: resolvedMode,
+      maxLeverage: pairMax ?? saved?.maxLeverage ?? null,
+    };
+  }, [
+    coinDcxScriptLeverages,
+    activeCoinDcxScriptKey,
+    coinDcxLiveStatus?.defaultMarginCurrency,
+    coinDcxLiveStatus?.defaultMarginMode,
+    coinDcxLiveStatus?.defaultLeverage,
+    matchedActiveCoinDcxFuturesSpec,
+  ]);
+
+  const savedCoinDcxLeverageSummaries = useMemo<SavedCoinDcxScriptLeverageSummary[]>(() => {
+    return Object.entries(coinDcxScriptLeverages)
+      .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
+      .slice(0, 5)
+      .map(([sym, pref]) => ({
+        symbol: sym,
+        leverage: pref.leverage,
+        maxLeverage: pref.maxLeverage,
+      }));
+  }, [coinDcxScriptLeverages]);
 
   useEffect(() => {
-    if (
-      !allowCoinDcxRealTrading ||
-      !cloudState.token ||
-      !coinDcxLiveStatus?.connected ||
-      activeCoinDcxLiveMarket !== 'FUTURES'
-    ) {
+    if (!isActiveCoinDcxFuturesChart) {
       setActiveCoinDcxFuturesSpec(null);
+      setActiveCoinDcxSpecLoading(false);
       return;
     }
-    const marginCurrency = coinDcxLiveStatus.defaultMarginCurrency || 'INR';
+    const marginCurrency = activeCoinDcxScriptPref.marginCurrency || 'INR';
     const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
     const cached = peekCachedCoinDcxInstrumentSpec({
       marketType: 'FUTURES',
@@ -4119,39 +4350,38 @@ export const MobileApp: React.FC = () => {
     });
     if (cached) {
       setActiveCoinDcxFuturesSpec(cached);
+      setActiveCoinDcxSpecLoading(false);
       return;
     }
     let active = true;
+    // Clear stale spec from previous symbol immediately before async fetch!
+    setActiveCoinDcxFuturesSpec(null);
+    setActiveCoinDcxSpecLoading(true);
     void fetchCoinDcxInstrumentSpecClient(workerUrl, cloudState.token, {
       marketType: 'FUTURES',
       symbol: activeSymbol.symbol,
       pair: activeSymbol.providerPair,
       marginCurrency,
-    }).then((spec) => {
-      if (active) setActiveCoinDcxFuturesSpec(spec);
-    });
+    })
+      .then((spec) => {
+        if (active) setActiveCoinDcxFuturesSpec(spec);
+      })
+      .finally(() => {
+        if (active) setActiveCoinDcxSpecLoading(false);
+      });
     return () => {
       active = false;
     };
   }, [
-    allowCoinDcxRealTrading,
     cloudState.token,
     cloudState.serverUrl,
-    coinDcxLiveStatus?.connected,
-    coinDcxLiveStatus?.defaultMarginCurrency,
-    activeCoinDcxLiveMarket,
+    isActiveCoinDcxFuturesChart,
+    activeCoinDcxScriptPref.marginCurrency,
     activeSymbol.symbol,
     activeSymbol.providerPair,
   ]);
 
-  const activeCoinDcxMaxLeverage = useMemo(() => {
-    if (activeCoinDcxLiveMarket !== 'FUTURES' || !activeCoinDcxFuturesSpec) return null;
-    const maxL = Math.max(
-      1,
-      Math.floor(Math.max(activeCoinDcxFuturesSpec.maxLeverageLong, activeCoinDcxFuturesSpec.maxLeverageShort)),
-    );
-    return Number.isFinite(maxL) ? maxL : null;
-  }, [activeCoinDcxLiveMarket, activeCoinDcxFuturesSpec]);
+  const activeCoinDcxMaxLeverage = activeCoinDcxScriptPref.maxLeverage;
 
   const requestCoinDcxLiveOrderConfirmation = useCallback(
     (req: MobileCoinDcxOrderConfirmRequest) => {
@@ -4206,10 +4436,13 @@ export const MobileApp: React.FC = () => {
           setPendingCoinDcxConfirm(null);
           setDraftOrderPlan(null);
           showToast(
-            `CoinDCX LIVE ${req.side} ${res.quantity ?? opts.quantity} ${res.pair || req.symbol} submitted (ID: ${(res.orderId || '').slice(0, 8)})`,
-            4_200,
+            res.tpSlWarning
+              ? res.tpSlWarning
+              : `CoinDCX LIVE ${req.side} ${res.quantity ?? opts.quantity} ${res.pair || req.symbol} submitted (ID: ${(res.orderId || '').slice(0, 8)})${res.tpSlAttached ? ' · TP/SL attached' : ''}`,
+            res.tpSlWarning ? 6_000 : 4_200,
           );
           void refreshCoinDcxLiveAccount();
+          scheduleCoinDcxFollowUpRefresh();
         } else {
           triggerMobileHaptic('medium', hapticsEnabled);
           showToast(`CoinDCX Order Failed: ${res.error || 'Rejected by exchange'}`, 4_500);
@@ -4232,6 +4465,7 @@ export const MobileApp: React.FC = () => {
       hapticsEnabled,
       showToast,
       refreshCoinDcxLiveAccount,
+      scheduleCoinDcxFollowUpRefresh,
     ],
   );
 
@@ -4240,6 +4474,7 @@ export const MobileApp: React.FC = () => {
       const token = cloudState.token;
       if (!token || inFlightCoinDcxExitIdsRef.current.has(positionId)) return;
       inFlightCoinDcxExitIdsRef.current.add(positionId);
+      setExitingCoinDcxPositionIds(new Set(inFlightCoinDcxExitIdsRef.current));
       const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
       try {
         const res = await exitCoinDcxLivePosition(workerUrl, token, positionId);
@@ -4247,6 +4482,7 @@ export const MobileApp: React.FC = () => {
           triggerMobileHaptic('success', hapticsEnabled);
           showToast(res.message || 'CoinDCX position exit submitted.', 3_200);
           void refreshCoinDcxLiveAccount();
+          scheduleCoinDcxFollowUpRefresh();
         } else {
           showToast(`Exit failed: ${res.error || 'Unknown error'}`, 3_800);
         }
@@ -4254,9 +4490,48 @@ export const MobileApp: React.FC = () => {
         showToast(`Exit failed: ${err instanceof Error ? err.message : 'Network error'}`, 3_800);
       } finally {
         inFlightCoinDcxExitIdsRef.current.delete(positionId);
+        setExitingCoinDcxPositionIds(new Set(inFlightCoinDcxExitIdsRef.current));
       }
     },
-    [cloudState.token, cloudState.serverUrl, hapticsEnabled, showToast, refreshCoinDcxLiveAccount],
+    [cloudState.token, cloudState.serverUrl, hapticsEnabled, showToast, refreshCoinDcxLiveAccount, scheduleCoinDcxFollowUpRefresh],
+  );
+
+  const handleUpdateCoinDcxPositionTpSl = useCallback(
+    async (params: {
+      positionId: string;
+      pair: string;
+      slPrice: number | null;
+      tpPrice: number | null;
+    }): Promise<boolean> => {
+      const token = cloudState.token;
+      if (!token || inFlightCoinDcxTpSlIdsRef.current.has(params.positionId)) return false;
+      if (params.slPrice === null && params.tpPrice === null) {
+        showToast('Enter at least Stop Loss or Take Profit price.', 3_000);
+        return false;
+      }
+      inFlightCoinDcxTpSlIdsRef.current.add(params.positionId);
+      setUpdatingCoinDcxTpSlIds(new Set(inFlightCoinDcxTpSlIdsRef.current));
+      const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+      try {
+        const res = await updateCoinDcxLivePositionTpSl(workerUrl, token, params);
+        if (res.ok) {
+          triggerMobileHaptic('success', hapticsEnabled);
+          showToast(res.message || 'CoinDCX position TP/SL updated.', 3_200);
+          void refreshCoinDcxLiveAccount();
+          scheduleCoinDcxFollowUpRefresh();
+          return true;
+        }
+        showToast(`TP/SL failed: ${res.error || 'Rejected by CoinDCX'}`, 4_200);
+        return false;
+      } catch (err) {
+        showToast(`TP/SL failed: ${err instanceof Error ? err.message : 'Network error'}`, 4_000);
+        return false;
+      } finally {
+        inFlightCoinDcxTpSlIdsRef.current.delete(params.positionId);
+        setUpdatingCoinDcxTpSlIds(new Set(inFlightCoinDcxTpSlIdsRef.current));
+      }
+    },
+    [cloudState.token, cloudState.serverUrl, hapticsEnabled, showToast, refreshCoinDcxLiveAccount, scheduleCoinDcxFollowUpRefresh],
   );
 
   const handleCancelCoinDcxOrder = useCallback(
@@ -4264,6 +4539,7 @@ export const MobileApp: React.FC = () => {
       const token = cloudState.token;
       if (!token || inFlightCoinDcxCancelIdsRef.current.has(orderId)) return;
       inFlightCoinDcxCancelIdsRef.current.add(orderId);
+      setCancellingCoinDcxOrderIds(new Set(inFlightCoinDcxCancelIdsRef.current));
       const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
       try {
         const res = await cancelCoinDcxLiveOrderRequest(workerUrl, token, { orderId, marketType });
@@ -4271,6 +4547,7 @@ export const MobileApp: React.FC = () => {
           triggerMobileHaptic('light', hapticsEnabled);
           showToast(res.message || 'CoinDCX order cancelled.', 2_800);
           void refreshCoinDcxLiveAccount();
+          scheduleCoinDcxFollowUpRefresh();
         } else {
           showToast(`Cancel failed: ${res.error || 'Unknown error'}`, 3_500);
         }
@@ -4278,10 +4555,69 @@ export const MobileApp: React.FC = () => {
         showToast(`Cancel failed: ${err instanceof Error ? err.message : 'Network error'}`, 3_500);
       } finally {
         inFlightCoinDcxCancelIdsRef.current.delete(orderId);
+        setCancellingCoinDcxOrderIds(new Set(inFlightCoinDcxCancelIdsRef.current));
       }
     },
-    [cloudState.token, cloudState.serverUrl, hapticsEnabled, showToast, refreshCoinDcxLiveAccount],
+    [cloudState.token, cloudState.serverUrl, hapticsEnabled, showToast, refreshCoinDcxLiveAccount, scheduleCoinDcxFollowUpRefresh],
   );
+
+  const handleOpenCoinDcxLeveragePicker = useCallback(() => {
+    setCoinDcxLeveragePickerOpen(true);
+  }, []);
+  const handleCloseCoinDcxLeveragePicker = useCallback(() => {
+    setCoinDcxLeveragePickerOpen(false);
+  }, []);
+  const handleOpenCoinDcxConnect = useCallback(() => {
+    setCoinDcxConnectModalOpen(true);
+  }, []);
+  const handleCloseCoinDcxConnect = useCallback(() => {
+    setCoinDcxConnectModalOpen(false);
+  }, []);
+  const handleCloseCoinDcxOrderConfirm = useCallback(() => {
+    if (!coinDcxSubmittingRef.current) setPendingCoinDcxConfirm(null);
+  }, []);
+  const handleRefreshCoinDcxLiveVoid = useCallback(() => {
+    void refreshCoinDcxLiveAccount();
+  }, [refreshCoinDcxLiveAccount]);
+  const handleCoinDcxStatusUpdated = useCallback(
+    (next: CoinDcxLiveStatus | null) => {
+      setCoinDcxLiveStatus(next);
+      if (next?.connected) {
+        void refreshCoinDcxLiveAccount();
+      } else {
+        setCoinDcxLiveAccount(null);
+        setCoinDcxExecutionMode('PAPER');
+      }
+    },
+    [refreshCoinDcxLiveAccount],
+  );
+  const handleApplyCoinDcxLeveragePicker = useCallback(
+    ({
+      leverage: nextLev,
+      marginCurrency: nextCcy,
+      marginMode: nextMode,
+    }: {
+      leverage: number;
+      marginCurrency: CoinDcxMarginCurrency;
+      marginMode: CoinDcxMarginMode;
+    }) => {
+      triggerMobileHaptic('success', hapticsEnabled);
+      saveCoinDcxScriptLeveragePref({
+        symbol: activeSymbolRef.current.symbol,
+        leverage: nextLev,
+        marginCurrency: nextCcy,
+        marginMode: nextMode,
+        maxLeverage: activeCoinDcxMaxLeverage ?? undefined,
+      });
+      showToast(
+        `${activeCoinDcxScriptKey}: ${nextMode.toUpperCase()} ${nextLev}x (${nextCcy}) saved`,
+        2_500,
+      );
+    },
+    [hapticsEnabled, saveCoinDcxScriptLeveragePref, activeCoinDcxMaxLeverage, activeCoinDcxScriptKey, showToast],
+  );
+  const emptyPendingOrdersRef = useRef<MobilePendingOrder[]>([]);
+  const emptyPaperPositionsRef = useRef<MobilePaperPosition[]>([]);
 
   const handleConfirmDraftOrderPlan = (plan: MobileDraftOrderPlan) => {
     const livePx = liveQuotePrice ?? latestBar?.close ?? plan.entryPrice;
@@ -4387,6 +4723,7 @@ export const MobileApp: React.FC = () => {
       limitPrice: plan.entryPrice,
       slPrice: plan.slPrice,
       tpPrice: plan.tpPrice,
+      leverage: isActiveCoinDcxFuturesChart ? activeCoinDcxScriptPref.leverage : undefined,
       pricePrecision: activeSymbol.pricePrecision,
       createdAtMs: nowMs,
       optionMeta: activeSymbol.optionMeta,
@@ -5201,6 +5538,7 @@ export const MobileApp: React.FC = () => {
             symbolOverride: symEntry,
             silentPrefix: `${formatPendingOrderTypeLabel(ord.orderType)} Filled`,
             isMaker: ord.orderType === 'BUY_LIMIT' || ord.orderType === 'SELL_LIMIT',
+            leverage: ord.leverage,
           });
           if (!filledOk) {
             showToast(
@@ -7078,10 +7416,15 @@ export const MobileApp: React.FC = () => {
             coinDcxLiveStatus={coinDcxLiveStatus}
             coinDcxLiveAccount={coinDcxLiveAccount}
             coinDcxLiveLoading={coinDcxLiveLoading}
-            onRefreshCoinDcxLive={() => void refreshCoinDcxLiveAccount()}
-            onOpenCoinDcxConnect={() => setCoinDcxConnectModalOpen(true)}
-            onExitCoinDcxPosition={(posId) => void handleExitCoinDcxPosition(posId)}
-            onCancelCoinDcxOrder={(orderId, mType) => void handleCancelCoinDcxOrder(orderId, mType)}
+            exitingCoinDcxPositionIds={exitingCoinDcxPositionIds}
+            cancellingCoinDcxOrderIds={cancellingCoinDcxOrderIds}
+            updatingCoinDcxTpSlIds={updatingCoinDcxTpSlIds}
+            onRefreshCoinDcxLive={handleRefreshCoinDcxLiveVoid}
+            onOpenCoinDcxConnect={handleOpenCoinDcxConnect}
+            onExitCoinDcxPosition={handleExitCoinDcxPosition}
+            onUpdateCoinDcxPositionTpSl={handleUpdateCoinDcxPositionTpSl}
+            onCancelCoinDcxOrder={handleCancelCoinDcxOrder}
+            onCoinDcxLiveVisibilityChange={setCoinDcxLiveTabVisible}
           />
         )}
 
@@ -7397,16 +7740,14 @@ export const MobileApp: React.FC = () => {
                         aria-label="Toggle Paper or Live CoinDCX Trading"
                         onClick={() => {
                           triggerMobileHaptic('medium', hapticsEnabled);
-                          setCoinDcxExecutionMode((prev) => {
-                            const next = prev === 'LIVE' ? 'PAPER' : 'LIVE';
-                            showToast(
-                              next === 'LIVE'
-                                ? 'CoinDCX LIVE REAL MONEY mode active (confirmation required per order).'
-                                : 'Switched back to Paper Trading mode.',
-                              2_800,
-                            );
-                            return next;
-                          });
+                          const next = coinDcxExecutionMode === 'LIVE' ? 'PAPER' : 'LIVE';
+                          setCoinDcxExecutionMode(next);
+                          showToast(
+                            next === 'LIVE'
+                              ? 'CoinDCX LIVE REAL MONEY mode active (confirmation required per order).'
+                              : 'Switched back to Paper Trading mode.',
+                            2_800,
+                          );
                         }}
                         style={{
                           display: 'inline-flex',
@@ -7428,13 +7769,53 @@ export const MobileApp: React.FC = () => {
                       >
                         <span>{isCoinDcxLiveActiveOnChart ? 'LIVE' : 'PAPER'}</span>
                         <span style={{ fontSize: 8, opacity: 0.9 }}>
-                          {isCoinDcxLiveActiveOnChart
-                            ? activeCoinDcxMaxLeverage
-                              ? `MAX ${activeCoinDcxMaxLeverage}x`
-                              : 'REAL'
+                          {isCoinDcxLiveActiveOnChart ? 'REAL' : 'SIM'}
+                        </span>
+                      </button>
+                    )}
+                    {isActiveCoinDcxFuturesChart && (
+                      <button
+                        type="button"
+                        data-testid="mobile-coindcx-leverage-pill"
+                        aria-label="Set Leverage for this CoinDCX Futures Symbol"
+                        onClick={() => {
+                          triggerMobileHaptic('light', hapticsEnabled);
+                          setCoinDcxLeveragePickerOpen(true);
+                        }}
+                        style={{
+                          display: 'inline-flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          minHeight: 36,
+                          padding: '4px 7px',
+                          borderRadius: 7,
+                          border: '1px solid rgba(245,158,11,0.55)',
+                          backgroundColor: 'rgba(245,158,11,0.16)',
+                          color: '#F59E0B',
+                          fontSize: 9.5,
+                          fontWeight: 900,
+                          lineHeight: 1.15,
+                          cursor: 'pointer',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                          <span>
+                            {isCoinDcxLiveActiveOnChart
+                              ? `${activeCoinDcxScriptPref.marginMode === 'crossed' ? 'X' : 'ISO'} ${activeCoinDcxScriptPref.leverage}x`
+                              : `${activeCoinDcxScriptPref.leverage}x`}
+                          </span>
+                          <Pencil size={9} />
+                        </span>
+                        <span style={{ fontSize: 7.5, opacity: 0.9 }}>
+                          {activeCoinDcxSpecLoading
+                            ? 'LOAD...'
                             : activeCoinDcxMaxLeverage
-                              ? `${activeCoinDcxMaxLeverage}x SIM`
-                              : 'SIM'}
+                              ? `MAX ${activeCoinDcxMaxLeverage}x`
+                              : isCoinDcxLiveActiveOnChart
+                                ? activeCoinDcxScriptPref.marginCurrency
+                                : 'LEV'}
                         </span>
                       </button>
                     )}
@@ -8853,12 +9234,17 @@ export const MobileApp: React.FC = () => {
               draftPlan={draftOrderPlan}
               onUpdateDraftPlan={setDraftOrderPlan}
               onConfirmDraftPlan={handleConfirmDraftOrderPlan}
-              pendingOrders={pendingOrders}
+              pendingOrders={isCoinDcxLiveActiveOnChart ? emptyPendingOrdersRef.current : pendingOrders}
               onUpdatePendingOrder={handleUpdatePendingOrder}
               onCancelPendingOrder={handleCancelPendingOrder}
-              openPositions={paperPositions}
+              openPositions={isCoinDcxLiveActiveOnChart ? emptyPaperPositionsRef.current : paperPositions}
               onUpdatePositionSlTp={handleUpdatePositionSlTp}
               onClosePosition={handleClosePaperPosition}
+              activeFuturesLeverage={isActiveCoinDcxFuturesChart ? activeCoinDcxScriptPref.leverage : null}
+              activeFuturesMarginMode={isCoinDcxLiveActiveOnChart ? activeCoinDcxScriptPref.marginMode : 'isolated'}
+              onOpenFuturesLeveragePicker={
+                isActiveCoinDcxFuturesChart ? handleOpenCoinDcxLeveragePicker : undefined
+              }
             />
 
             <MobileDrawingOverlay
@@ -11271,50 +11657,68 @@ export const MobileApp: React.FC = () => {
           />
         );
       })()}
+      {/* ==================== PER-SCRIPT COINDCX FUTURES LEVERAGE PICKER (LIVE + PAPER + LIMIT LINES) ==================== */}
+      {coinDcxLeveragePickerOpen && isActiveCoinDcxFuturesChart && (
+        <MobileCoinDcxLeveragePickerModal
+          open
+          palette={P}
+          symbol={activeSymbol.symbol}
+          pair={matchedActiveCoinDcxFuturesSpec?.pair || activeSymbol.providerPair || activeSymbol.symbol}
+          spec={matchedActiveCoinDcxFuturesSpec}
+          loadingSpec={activeCoinDcxSpecLoading}
+          workerUrl={cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL}
+          side={draftOrderPlan?.side === 'SHORT' ? 'SELL' : 'BUY'}
+          leverage={activeCoinDcxScriptPref.leverage}
+          marginCurrency={activeCoinDcxScriptPref.marginCurrency}
+          marginMode={activeCoinDcxScriptPref.marginMode}
+          showMarginSelectors={allowCoinDcxRealTrading && Boolean(coinDcxLiveStatus?.connected)}
+          savedScriptLeverages={savedCoinDcxLeverageSummaries}
+          onApply={handleApplyCoinDcxLeveragePicker}
+          onClose={handleCloseCoinDcxLeveragePicker}
+        />
+      )}
+
       {/* ==================== COINDCX REAL TRADING API CONNECT & ORDER CONFIRM MODALS ==================== */}
       {allowCoinDcxRealTrading && (
         <>
-          <MobileCoinDcxConnectModal
-            open={coinDcxConnectModalOpen}
-            palette={P}
-            workerUrl={cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL}
-            authToken={cloudState.token}
-            status={coinDcxLiveStatus}
-            hapticsEnabled={hapticsEnabled}
-            onUpdated={(next) => {
-              setCoinDcxLiveStatus(next);
-              if (next?.connected) {
-                void refreshCoinDcxLiveAccount();
-              } else {
-                setCoinDcxLiveAccount(null);
-                setCoinDcxExecutionMode('PAPER');
+          {coinDcxConnectModalOpen && (
+            <MobileCoinDcxConnectModal
+              open
+              palette={P}
+              workerUrl={cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL}
+              authToken={cloudState.token}
+              status={coinDcxLiveStatus}
+              hapticsEnabled={hapticsEnabled}
+              onUpdated={handleCoinDcxStatusUpdated}
+              onClose={handleCloseCoinDcxConnect}
+            />
+          )}
+          {pendingCoinDcxConfirm && (
+            <MobileCoinDcxOrderConfirmModal
+              request={pendingCoinDcxConfirm}
+              palette={P}
+              workerUrl={cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL}
+              authToken={cloudState.token}
+              account={coinDcxLiveAccount}
+              defaultMarginCurrency={activeCoinDcxScriptPref.marginCurrency}
+              defaultLeverage={activeCoinDcxScriptPref.leverage}
+              defaultMarginMode={activeCoinDcxScriptPref.marginMode}
+              initialSpec={
+                pendingCoinDcxConfirm.marketType === 'FUTURES' &&
+                matchedActiveCoinDcxFuturesSpec &&
+                matchedActiveCoinDcxFuturesSpec.symbol.toUpperCase() ===
+                  pendingCoinDcxConfirm.symbol.replace(/^COINDCX_FUTURES:/i, '').toUpperCase()
+                  ? matchedActiveCoinDcxFuturesSpec
+                  : null
               }
-            }}
-            onClose={() => setCoinDcxConnectModalOpen(false)}
-          />
-          <MobileCoinDcxOrderConfirmModal
-            request={pendingCoinDcxConfirm}
-            palette={P}
-            workerUrl={cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL}
-            authToken={cloudState.token}
-            account={coinDcxLiveAccount}
-            defaultMarginCurrency={coinDcxLiveStatus?.defaultMarginCurrency || 'INR'}
-            defaultLeverage={coinDcxLiveStatus?.defaultLeverage || 5}
-            defaultMarginMode={coinDcxLiveStatus?.defaultMarginMode || 'isolated'}
-            initialSpec={
-              pendingCoinDcxConfirm?.marketType === 'FUTURES' &&
-              activeCoinDcxFuturesSpec &&
-              activeCoinDcxFuturesSpec.symbol.toUpperCase() ===
-                pendingCoinDcxConfirm.symbol.replace(/^COINDCX_FUTURES:/i, '').toUpperCase()
-                ? activeCoinDcxFuturesSpec
-                : null
-            }
-            submitting={coinDcxSubmittingOrder}
-            onConfirm={(opts) => void handleExecuteConfirmedCoinDcxOrder(opts)}
-            onClose={() => {
-              if (!coinDcxSubmittingOrder) setPendingCoinDcxConfirm(null);
-            }}
-          />
+              savedScriptLeverages={savedCoinDcxLeverageSummaries}
+              onLeveragePrefsChange={saveCoinDcxScriptLeveragePref}
+              closeNestedPickerRef={closeNestedCoinDcxPickerRef}
+              submitting={coinDcxSubmittingOrder}
+              onConfirm={handleExecuteConfirmedCoinDcxOrder}
+              onClose={handleCloseCoinDcxOrderConfirm}
+            />
+          )}
         </>
       )}
     </div>

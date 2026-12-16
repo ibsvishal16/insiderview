@@ -2,6 +2,9 @@ import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   KeyRound,
+  Minus,
+  Pencil,
+  Plus,
   RefreshCw,
   Settings,
   ShieldAlert,
@@ -19,7 +22,14 @@ import {
   type CoinDcxMarginMode,
   type CoinDcxMarketType,
 } from '../services/coindcxLiveClient';
-import { computeCoinDcxOrderAudit, countStepDecimals } from '../services/trading/CoinDcxRealMath';
+import {
+  computeCoinDcxOrderAudit,
+  countStepDecimals,
+  quantizeDownToStep,
+  resolveCoinDcxDynamicLeverageInfo,
+  resolveCoinDcxEffectiveSafetyMarginPct,
+  resolveCoinDcxMaxNotionalForLeverage,
+} from '../services/trading/CoinDcxRealMath';
 import { useSheetSwipeDismiss } from './useSheetSwipeDismiss';
 import type { MobilePalette } from './MobileScreens';
 
@@ -36,14 +46,34 @@ export interface MobileCoinDcxOrderConfirmRequest {
   tpPrice?: number | null;
 }
 
-const CANDIDATE_LEVERAGE_STEPS = [1, 2, 3, 4, 5, 7, 10, 15, 20, 25, 35, 50, 75, 100] as const;
-
 /**
  * Generates clean preset leverage pills tailored strictly to that exact CoinDCX script's
- * live `maxLeverageAllowed` (e.g. SOL 5x -> [1,2,3,4,5], BTC 20x -> [1,2,5,10,15,20], BNB 25x -> [1,2,5,10,15,20,25]).
+ * live max leverage & dynamic tiers (e.g. SOL 5x -> [1,2,3,4,5], TRUMP 30x -> [2,5,10,15,25,30],
+ * AAVE 100x -> [5,10,20,50,100], BTC 150x -> [5,10,20,50,100,150]).
  */
-export function buildDynamicCoinDcxLeveragePresets(maxLeverage: number): number[] {
+export function buildDynamicCoinDcxLeveragePresets(
+  maxLeverage: number,
+  liveTiers?: number[] | null,
+): number[] {
   const maxInt = Math.max(1, Math.min(200, Math.floor(Number(maxLeverage) || 1)));
+  if (Array.isArray(liveTiers) && liveTiers.length > 0) {
+    const valid = Array.from(
+      new Set(liveTiers.map((n) => Math.floor(n)).filter((n) => Number.isFinite(n) && n >= 1 && n <= maxInt)),
+    ).sort((a, b) => a - b);
+    if (valid.length > 0) {
+      const preferred =
+        maxInt > 50
+          ? [5, 10, 20, 50, 100, 150]
+          : maxInt > 25
+            ? [3, 5, 10, 15, 25, 30, 40, 50]
+            : [1, 2, 3, 5, 10, 15, 20, 25];
+      const picked = preferred.filter((v) => valid.includes(v));
+      const base = picked.length >= 4 ? picked : valid;
+      const withMax = base.includes(maxInt) ? base : [...base.filter((v) => v < maxInt), maxInt];
+      if (withMax.length <= 6) return withMax;
+      return [...withMax.slice(0, 5), maxInt];
+    }
+  }
   let pool: number[];
   if (maxInt <= 5) {
     pool = [1, 2, 3, 4, 5].filter((v) => v <= maxInt);
@@ -53,20 +83,582 @@ export function buildDynamicCoinDcxLeveragePresets(maxLeverage: number): number[
     pool = [1, 2, 5, 10, 15, 20, 25].filter((v) => v <= maxInt);
   } else if (maxInt <= 50) {
     pool = [1, 2, 5, 10, 20, 25, 35, 50].filter((v) => v <= maxInt);
-  } else {
+  } else if (maxInt <= 100) {
     pool = [1, 2, 5, 10, 20, 25, 50, 75, 100].filter((v) => v <= maxInt);
+  } else {
+    pool = [5, 10, 20, 50, 100, 150].filter((v) => v <= maxInt);
   }
   if (!pool.includes(maxInt)) {
     pool = [...pool.filter((v) => v < maxInt), maxInt];
   }
-  // Keep at most 9 cleanly spaced buttons ending on exact maxInt
   if (pool.length > 9) {
     pool = [...pool.slice(0, 8), maxInt];
   }
   return Array.from(new Set(pool)).sort((a, b) => a - b);
 }
 
-void CANDIDATE_LEVERAGE_STEPS;
+function formatCompactMoney(amount: number, sym: string): string {
+  if (!Number.isFinite(amount) || amount <= 0) return `${sym}0`;
+  if (sym === '₹') {
+    if (amount >= 10_000_000) return `₹${(amount / 10_000_000).toFixed(2)}Cr`;
+    if (amount >= 100_000) return `₹${(amount / 100_000).toFixed(2)}L`;
+    return `₹${Math.round(amount).toLocaleString('en-IN')}`;
+  }
+  if (amount >= 1_000_000) return `$${(amount / 1_000_000).toFixed(2)}M`;
+  return `$${Math.round(amount).toLocaleString('en-US')}`;
+}
+
+export interface SavedCoinDcxScriptLeverageSummary {
+  symbol: string;
+  leverage: number;
+  maxLeverage?: number;
+}
+
+function formatPlainDecimal(value: number, decimals: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  const dec = Math.max(0, Math.min(12, Math.floor(decimals)));
+  return value.toFixed(dec).replace(/\.?0+$/, '') || '0';
+}
+
+function ceilToCentString(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '';
+  return (Math.ceil(value * 100 - 1e-9) / 100).toFixed(2);
+}
+
+/**
+ * Per-Script CoinDCX Custom Leverage Picker Bottom Sheet:
+ *  - Shows exact live CoinDCX pair max leverage from `dynamic_position_leverage_details`
+ *    (e.g. BTC/ETH 150x, AAVE/SOL 100x, TRUMP 30x)
+ *  - Includes -/+ stepper, smooth 1x..PairMax slider, dynamic tier pills, live Tier Max Position & MMR card
+ *  - Optional INR/USDT wallet & Isolated/Cross margin selectors when opened directly from Chart / Limit Lines
+ */
+export const MobileCoinDcxLeveragePickerModal: React.FC<{
+  open: boolean;
+  palette: MobilePalette;
+  symbol: string;
+  pair: string;
+  spec: CoinDcxInstrumentSpec | null;
+  loadingSpec?: boolean;
+  workerUrl?: string;
+  side?: 'BUY' | 'SELL';
+  leverage: number;
+  marginCurrency: CoinDcxMarginCurrency;
+  marginMode: CoinDcxMarginMode;
+  showMarginSelectors?: boolean;
+  savedScriptLeverages?: SavedCoinDcxScriptLeverageSummary[];
+  onApply: (opts: {
+    leverage: number;
+    marginCurrency: CoinDcxMarginCurrency;
+    marginMode: CoinDcxMarginMode;
+  }) => void;
+  onClose: () => void;
+}> = memo(({
+  open,
+  palette: P,
+  symbol,
+  pair,
+  spec,
+  loadingSpec = false,
+  workerUrl,
+  side = 'BUY',
+  leverage,
+  marginCurrency,
+  marginMode,
+  showMarginSelectors = false,
+  savedScriptLeverages = [],
+  onApply,
+  onClose,
+}) => {
+  const [draftLev, setDraftLev] = useState<number>(Math.max(1, Math.round(leverage || 5)));
+  const [draftCcy, setDraftCcy] = useState<CoinDcxMarginCurrency>(marginCurrency);
+  const [draftMode, setDraftMode] = useState<CoinDcxMarginMode>(marginMode);
+  const [overrideSpec, setOverrideSpec] = useState<CoinDcxInstrumentSpec | null>(null);
+  const [fetchingCcySpec, setFetchingCcySpec] = useState(false);
+
+  const sheetSwipe = useSheetSwipeDismiss(onClose, {
+    resetKey: `cdx-lev-picker:${open}:${pair}`,
+  });
+
+  const activeSpec = overrideSpec && overrideSpec.marginCurrency === draftCcy ? overrideSpec : spec;
+  const isSpecBusy = loadingSpec || fetchingCcySpec;
+
+  const { pairMaxLeverage, tiers, effectiveSafetyPct } = useMemo(() => {
+    if (!activeSpec) {
+      return { pairMaxLeverage: 100, tiers: [], effectiveSafetyPct: 0.5 };
+    }
+    const info = resolveCoinDcxDynamicLeverageInfo(activeSpec, side, 0);
+    const safety = resolveCoinDcxEffectiveSafetyMarginPct(activeSpec, 1_000);
+    return {
+      pairMaxLeverage: info.pairMaxLeverage,
+      tiers: info.tiers,
+      effectiveSafetyPct: safety,
+    };
+  }, [activeSpec, side]);
+
+  // Reset picker draft ONLY when modal opens or external props change (never when async spec arrives!)
+  useEffect(() => {
+    if (!open) return;
+    const safeMode: CoinDcxMarginMode = marginCurrency === 'INR' && marginMode === 'crossed' ? 'isolated' : marginMode;
+    setDraftLev(Math.max(1, Math.round(leverage || 5)));
+    setDraftCcy(marginCurrency);
+    setDraftMode(safeMode);
+    setOverrideSpec(null);
+  }, [open, leverage, marginCurrency, marginMode]);
+
+  // Refetch matching CoinDCX Futures spec when user toggles INR <-> USDT inside picker
+  useEffect(() => {
+    if (!open || !workerUrl || !showMarginSelectors) return;
+    if (spec && spec.marginCurrency === draftCcy) {
+      setOverrideSpec(null);
+      setFetchingCcySpec(false);
+      return;
+    }
+    let active = true;
+    setFetchingCcySpec(true);
+    void fetchCoinDcxInstrumentSpecClient(workerUrl, null, {
+      marketType: 'FUTURES',
+      symbol,
+      pair,
+      marginCurrency: draftCcy,
+    })
+      .then((sp) => {
+        if (active && sp) setOverrideSpec(sp);
+      })
+      .finally(() => {
+        if (active) setFetchingCcySpec(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, workerUrl, showMarginSelectors, draftCcy, symbol, pair, spec]);
+
+  // Clamp draftLev non-destructively when pairMaxLeverage resolves
+  useEffect(() => {
+    if (!open) return;
+    setDraftLev((prev) => Math.min(pairMaxLeverage, Math.max(1, prev)));
+  }, [open, pairMaxLeverage]);
+
+  const tierPills = useMemo(
+    () =>
+      buildDynamicCoinDcxLeveragePresets(
+        pairMaxLeverage,
+        tiers.length > 0 ? tiers.map((t) => t.leverage) : null,
+      ),
+    [pairMaxLeverage, tiers],
+  );
+
+  const scaleTicks = useMemo(() => {
+    const raw =
+      pairMaxLeverage <= 5
+        ? [1, pairMaxLeverage]
+        : pairMaxLeverage <= 20
+          ? [1, Math.round(pairMaxLeverage / 2), pairMaxLeverage]
+          : pairMaxLeverage <= 50
+            ? [1, 10, 25, pairMaxLeverage]
+            : pairMaxLeverage <= 100
+              ? [1, 25, 50, 75, pairMaxLeverage]
+              : [1, 25, 50, 100, pairMaxLeverage];
+    return Array.from(new Set(raw.filter((t) => t >= 1 && t <= pairMaxLeverage))).sort((a, b) => a - b);
+  }, [pairMaxLeverage]);
+
+  const activeMaxNotionalQuote = useMemo(
+    () => resolveCoinDcxMaxNotionalForLeverage(tiers, draftLev),
+    [tiers, draftLev],
+  );
+  const higherTierHint = useMemo(() => {
+    if (tiers.length === 0) return null;
+    const nextTier = tiers.find((t) => t.leverage > draftLev);
+    return nextTier ?? null;
+  }, [tiers, draftLev]);
+
+  if (!open) return null;
+
+  const hasValidInrFx =
+    draftCcy === 'INR' &&
+    typeof activeSpec?.usdtInrConversionRate === 'number' &&
+    activeSpec.usdtInrConversionRate > 10;
+  const fx = hasValidInrFx ? (activeSpec!.usdtInrConversionRate as number) : 1;
+  // Never mislabel raw USDT amounts as ₹ if live INR FX is not yet loaded
+  const wSym = hasValidInrFx ? '₹' : '$';
+  const cleanSymbol = symbol.replace(/^COINDCX_(?:FUTURES|SPOT):/i, '').toUpperCase();
+  const displayPair = (activeSpec?.pair || pair || cleanSymbol).toUpperCase();
+
+  return (
+    <div
+      data-testid="mobile-coindcx-leverage-picker-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Set Leverage for ${displayPair}`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        zIndex: 10010,
+        backgroundColor: 'rgba(2, 6, 23, 0.78)',
+        backdropFilter: 'blur(4px)',
+        display: 'flex',
+        alignItems: 'flex-end',
+        justifyContent: 'center',
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          width: '100%',
+          maxWidth: 480,
+          maxHeight: '88dvh',
+          overflowY: 'auto',
+          borderTopLeftRadius: 18,
+          borderTopRightRadius: 18,
+          backgroundColor: P.surface,
+          borderTop: '2px solid #F59E0B',
+          boxShadow: '0 -12px 32px rgba(0,0,0,0.55)',
+          padding: '8px 14px calc(16px + env(safe-area-inset-bottom, 0px))',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 11,
+          ...sheetSwipe.dragStyle,
+        }}
+      >
+        <div
+          {...sheetSwipe.handleTouchHandlers}
+          style={{ display: 'flex', justifyContent: 'center', padding: '4px 0', touchAction: 'none' }}
+        >
+          <div style={{ width: 38, height: 4, borderRadius: 99, backgroundColor: P.borderStrong }} />
+        </div>
+
+        {/* Title + Max Leverage Pill */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <span style={{ fontSize: 14, fontWeight: 900, color: P.textStrong, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              Set Leverage · {displayPair}
+            </span>
+          </div>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <span
+              data-testid="mobile-coindcx-picker-max-badge"
+              style={{
+                padding: '3px 8px',
+                borderRadius: 999,
+                backgroundColor: P.inputBg,
+                border: `1px solid ${P.borderStrong}`,
+                color: '#F59E0B',
+                fontSize: 10.5,
+                fontWeight: 800,
+              }}
+            >
+              {isSpecBusy ? 'Loading...' : `Max ${pairMaxLeverage}x`}
+            </span>
+            <button
+              type="button"
+              aria-label="Close Leverage Picker"
+              onClick={onClose}
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: 7,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: P.text,
+                display: 'grid',
+                placeItems: 'center',
+                cursor: 'pointer',
+              }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+
+        {/* Optional Margin Wallet + Mode Controls (when opened from Chart Bar or Limit Lines) */}
+        {showMarginSelectors && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <div style={{ display: 'inline-flex', gap: 4 }}>
+              {(['INR', 'USDT'] as const).map((ccy) => {
+                const active = draftCcy === ccy;
+                return (
+                  <button
+                    key={ccy}
+                    type="button"
+                    data-testid={`mobile-coindcx-picker-ccy-${ccy}`}
+                    onClick={() => {
+                      setDraftCcy(ccy);
+                      if (ccy === 'INR' && draftMode === 'crossed') {
+                        setDraftMode('isolated');
+                      }
+                    }}
+                    style={{
+                      padding: '4px 10px',
+                      borderRadius: 7,
+                      border: `1px solid ${active ? '#F59E0B' : P.borderStrong}`,
+                      backgroundColor: active ? 'rgba(245,158,11,0.18)' : P.inputBg,
+                      color: active ? '#F59E0B' : P.text,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {ccy === 'INR' ? '₹ INR' : '$ USDT'}
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ display: 'inline-flex', gap: 4 }}>
+              {(['isolated', 'crossed'] as const).map((mm) => {
+                const active = draftMode === mm;
+                const disabledCross = mm === 'crossed' && draftCcy === 'INR';
+                return (
+                  <button
+                    key={mm}
+                    type="button"
+                    data-testid={`mobile-coindcx-picker-mode-${mm}`}
+                    disabled={disabledCross}
+                    title={disabledCross ? 'Cross margin is supported on USDT Futures only' : undefined}
+                    onClick={() => {
+                      if (!disabledCross) setDraftMode(mm);
+                    }}
+                    style={{
+                      padding: '4px 10px',
+                      borderRadius: 7,
+                      border: `1px solid ${active ? '#F59E0B' : P.borderStrong}`,
+                      backgroundColor: active ? 'rgba(245,158,11,0.18)' : P.inputBg,
+                      color: disabledCross ? P.muted : active ? '#F59E0B' : P.text,
+                      opacity: disabledCross ? 0.45 : 1,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      cursor: disabledCross ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    {mm === 'isolated' ? 'Isolated' : disabledCross ? 'Cross (USDT)' : 'Cross'}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Centered Large Amber Readout with - / + Steppers */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 18, padding: '4px 0' }}>
+          <button
+            type="button"
+            aria-label="Decrease Leverage"
+            data-testid="mobile-coindcx-picker-minus"
+            disabled={isSpecBusy || draftLev <= 1}
+            onClick={() => setDraftLev((v) => Math.max(1, v - 1))}
+            style={{
+              width: 36,
+              height: 36,
+              borderRadius: 999,
+              border: `1px solid ${P.borderStrong}`,
+              backgroundColor: P.inputBg,
+              color: P.textStrong,
+              display: 'grid',
+              placeItems: 'center',
+              cursor: isSpecBusy || draftLev <= 1 ? 'not-allowed' : 'pointer',
+              opacity: isSpecBusy || draftLev <= 1 ? 0.4 : 1,
+            }}
+          >
+            <Minus size={16} />
+          </button>
+          <div
+            data-testid="mobile-coindcx-picker-value"
+            style={{
+              minWidth: 88,
+              textAlign: 'center',
+              fontSize: 32,
+              fontWeight: 900,
+              color: '#F59E0B',
+              fontVariantNumeric: 'tabular-nums',
+              letterSpacing: '-0.02em',
+            }}
+          >
+            {draftLev}x
+          </div>
+          <button
+            type="button"
+            aria-label="Increase Leverage"
+            data-testid="mobile-coindcx-picker-plus"
+            disabled={isSpecBusy || draftLev >= pairMaxLeverage}
+            onClick={() => setDraftLev((v) => Math.min(pairMaxLeverage, v + 1))}
+            style={{
+              width: 36,
+              height: 36,
+              borderRadius: 999,
+              border: `1px solid ${P.borderStrong}`,
+              backgroundColor: P.inputBg,
+              color: P.textStrong,
+              display: 'grid',
+              placeItems: 'center',
+              cursor: isSpecBusy || draftLev >= pairMaxLeverage ? 'not-allowed' : 'pointer',
+              opacity: isSpecBusy || draftLev >= pairMaxLeverage ? 0.4 : 1,
+            }}
+          >
+            <Plus size={16} />
+          </button>
+        </div>
+
+        {/* Smooth 1x -> PairMax Slider + Scale Labels */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <input
+            type="range"
+            aria-label="Custom Leverage Slider"
+            data-testid="mobile-coindcx-picker-slider"
+            disabled={isSpecBusy || pairMaxLeverage <= 1}
+            min={1}
+            max={Math.max(1, pairMaxLeverage)}
+            step={1}
+            value={Math.min(Math.max(1, draftLev), Math.max(1, pairMaxLeverage))}
+            onChange={(e) => {
+              const next = Math.round(Number(e.target.value) || 1);
+              setDraftLev(Math.min(pairMaxLeverage, Math.max(1, next)));
+            }}
+            style={{ width: '100%', accentColor: '#F59E0B', cursor: isSpecBusy ? 'wait' : 'pointer' }}
+          />
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: P.muted, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+            {scaleTicks.map((t) => (
+              <span key={t}>{t}x</span>
+            ))}
+          </div>
+        </div>
+
+        {/* Dynamic Per-Script Tier Pills */}
+        <div
+          data-testid="mobile-coindcx-picker-tier-pills"
+          style={{
+            display: 'grid',
+            gridTemplateColumns: `repeat(${Math.max(1, tierPills.length)}, 1fr)`,
+            gap: 5,
+          }}
+        >
+          {tierPills.map((lv) => {
+            const active = draftLev === lv;
+            return (
+              <button
+                key={lv}
+                type="button"
+                disabled={isSpecBusy}
+                onClick={() => setDraftLev(lv)}
+                style={{
+                  padding: '7px 2px',
+                  borderRadius: 999,
+                  border: `1px solid ${active ? '#F59E0B' : P.borderStrong}`,
+                  backgroundColor: active ? '#F59E0B' : P.inputBg,
+                  color: active ? '#0B0F19' : P.textStrong,
+                  opacity: isSpecBusy ? 0.5 : 1,
+                  fontSize: 11,
+                  fontWeight: 900,
+                  cursor: isSpecBusy ? 'wait' : 'pointer',
+                }}
+              >
+                {lv}x
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Real CoinDCX Tier Bracket & Maintenance Margin Info Card */}
+        <div
+          data-testid="mobile-coindcx-picker-tier-info"
+          style={{
+            padding: '9px 11px',
+            borderRadius: 10,
+            backgroundColor: 'rgba(245,158,11,0.10)',
+            border: '1px solid rgba(245,158,11,0.34)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 3,
+            fontSize: 11,
+            color: P.text,
+            lineHeight: 1.4,
+          }}
+        >
+          <div style={{ fontWeight: 800, color: '#F59E0B' }}>
+            {activeMaxNotionalQuote !== null
+              ? `${draftLev}x Tier Max Position: ${formatCompactMoney(activeMaxNotionalQuote * fx, wSym)}${draftCcy === 'INR' && fx > 1 ? ` ($${activeMaxNotionalQuote.toLocaleString('en-US')})` : ''}`
+              : `${displayPair} Active Limit: up to ${pairMaxLeverage}x`}
+          </div>
+          <div style={{ fontSize: 10.5, color: P.muted }}>
+            {higherTierHint
+              ? `${higherTierHint.leverage}x Tier Max: ${formatCompactMoney(higherTierHint.maxNotionalQuote * fx, wSym)} · `
+              : ''}
+            Maint. Margin: {effectiveSafetyPct}%
+            {draftLev >= 25 ? ' · Tight liquidation risk' : ''}
+          </div>
+        </div>
+
+        {/* Saved Per-Script Leverages Preview */}
+        {savedScriptLeverages.length > 0 && (
+          <div
+            style={{
+              padding: '8px 10px',
+              borderRadius: 10,
+              backgroundColor: P.inputBg,
+              border: `1px solid ${P.border}`,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 4,
+            }}
+          >
+            <div style={{ fontSize: 10, fontWeight: 800, color: P.muted, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              Saved Per-Script Leverages
+            </div>
+            {savedScriptLeverages.slice(0, 4).map((item) => (
+              <div
+                key={item.symbol}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  fontSize: 11,
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                <span style={{ fontWeight: 800, color: P.textStrong }}>{item.symbol}</span>
+                <span style={{ color: P.muted }}>
+                  Saved: <strong style={{ color: '#F59E0B' }}>{item.leverage}x</strong>
+                  {item.maxLeverage ? ` · Max ${item.maxLeverage}x` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Primary Apply Button */}
+        <button
+          type="button"
+          data-testid="mobile-coindcx-picker-apply-btn"
+          disabled={isSpecBusy}
+          onClick={() => {
+            if (isSpecBusy) return;
+            const finalMode: CoinDcxMarginMode = draftCcy === 'INR' && draftMode === 'crossed' ? 'isolated' : draftMode;
+            onApply({
+              leverage: Math.min(pairMaxLeverage, Math.max(1, draftLev)),
+              marginCurrency: draftCcy,
+              marginMode: finalMode,
+            });
+            onClose();
+          }}
+          style={{
+            width: '100%',
+            padding: '11px 14px',
+            borderRadius: 10,
+            border: 'none',
+            backgroundColor: '#F59E0B',
+            color: '#0B0F19',
+            fontSize: 13,
+            fontWeight: 900,
+            cursor: isSpecBusy ? 'wait' : 'pointer',
+            opacity: isSpecBusy ? 0.55 : 1,
+          }}
+        >
+          {isSpecBusy ? `Loading ${cleanSymbol} Limits...` : `Apply ${draftLev}x for ${cleanSymbol}`}
+        </button>
+      </div>
+    </div>
+  );
+});
 
 function currencySymbol(ccy: string): string {
   return ccy.toUpperCase() === 'INR' ? '₹' : '$';
@@ -91,6 +683,17 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
   defaultMarginMode?: CoinDcxMarginMode;
   /** Optional preloaded live spec (also used in unit tests) */
   initialSpec?: CoinDcxInstrumentSpec | null;
+  savedScriptLeverages?: SavedCoinDcxScriptLeverageSummary[];
+  /** Syncs per-symbol leverage & margin changes back to the chart Quick Bar */
+  onLeveragePrefsChange?: (opts: {
+    symbol: string;
+    leverage: number;
+    marginCurrency: CoinDcxMarginCurrency;
+    marginMode: CoinDcxMarginMode;
+    maxLeverage?: number;
+  }) => void;
+  /** Optional ref populated with a closer for the nested Leverage Picker (Android hardware Back) */
+  closeNestedPickerRef?: React.MutableRefObject<(() => boolean) | null>;
   submitting: boolean;
   onConfirm: (opts: {
     marginCurrency: CoinDcxMarginCurrency;
@@ -110,6 +713,9 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
   defaultLeverage,
   defaultMarginMode = 'isolated',
   initialSpec = null,
+  savedScriptLeverages = [],
+  onLeveragePrefsChange,
+  closeNestedPickerRef,
   submitting,
   onConfirm,
   onClose,
@@ -117,28 +723,75 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
   const [marginCurrency, setMarginCurrency] = useState<CoinDcxMarginCurrency>(defaultMarginCurrency);
   const [marginMode, setMarginMode] = useState<CoinDcxMarginMode>(defaultMarginMode);
   const [leverage, setLeverage] = useState<number>(defaultLeverage);
+  const [inputMode, setInputMode] = useState<'qty' | 'margin'>('qty');
   const [qtyDraft, setQtyDraft] = useState<string>('');
+  const [marginDraft, setMarginDraft] = useState<string>('');
+  const [leveragePickerOpen, setLeveragePickerOpen] = useState(false);
   const [liveSpec, setLiveSpec] = useState<CoinDcxInstrumentSpec | null>(initialSpec);
   const [loadingSpec, setLoadingSpec] = useState(false);
   const clientOrderIdRef = useRef<string>('');
-
-  const sheetSwipe = useSheetSwipeDismiss(onClose, {
-    resetKey: `${request?.symbol}:${request?.side}:${request?.quantity}`,
+  const initDefaultsRef = useRef({
+    defaultMarginCurrency,
+    defaultMarginMode,
+    defaultLeverage,
+    initialSpec,
   });
+  initDefaultsRef.current = {
+    defaultMarginCurrency,
+    defaultMarginMode,
+    defaultLeverage,
+    initialSpec,
+  };
+  const submittingRef = useRef(submitting);
+  submittingRef.current = submitting;
 
+  const sheetSwipe = useSheetSwipeDismiss(
+    () => {
+      if (!submittingRef.current) onClose();
+    },
+    {
+      resetKey: `${request?.symbol}:${request?.side}:${request?.quantity}`,
+    },
+  );
+
+  // Register nested leverage picker closer so Android Back button closes picker before Order Sheet
+  useEffect(() => {
+    if (!closeNestedPickerRef) return;
+    closeNestedPickerRef.current = () => {
+      if (leveragePickerOpen) {
+        setLeveragePickerOpen(false);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      closeNestedPickerRef.current = null;
+    };
+  }, [closeNestedPickerRef, leveragePickerOpen]);
+
+  // Initialize modal state STRICTLY when a new `request` opens — NEVER wipe user's typed Qty/Margin
+  // when leverage/currency/mode callbacks update parent props or async spec resolves!
   useEffect(() => {
     if (!request) return;
-    setMarginCurrency(defaultMarginCurrency);
-    setMarginMode(defaultMarginMode);
+    const defs = initDefaultsRef.current;
+    const safeMode: CoinDcxMarginMode =
+      defs.defaultMarginCurrency === 'INR' && defs.defaultMarginMode === 'crossed'
+        ? 'isolated'
+        : defs.defaultMarginMode;
+    setMarginCurrency(defs.defaultMarginCurrency);
+    setMarginMode(safeMode);
     const initMaxLev =
-      initialSpec && initialSpec.marketType === 'FUTURES'
-        ? Math.max(1, Math.floor(request.side === 'BUY' ? initialSpec.maxLeverageLong : initialSpec.maxLeverageShort))
-        : 100;
-    setLeverage(Math.min(initMaxLev, Math.max(1, defaultLeverage)));
+      defs.initialSpec && defs.initialSpec.marketType === 'FUTURES'
+        ? resolveCoinDcxDynamicLeverageInfo(defs.initialSpec, request.side, 0).pairMaxLeverage
+        : 150;
+    setLeverage(Math.min(initMaxLev, Math.max(1, defs.defaultLeverage)));
+    setInputMode('qty');
     setQtyDraft(String(request.quantity));
-    setLiveSpec(initialSpec);
+    setMarginDraft('');
+    setLeveragePickerOpen(false);
+    setLiveSpec(defs.initialSpec);
     clientOrderIdRef.current = `iv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`.slice(0, 36);
-  }, [request, defaultMarginCurrency, defaultMarginMode, defaultLeverage, initialSpec]);
+  }, [request]);
 
   // Regenerate idempotent clientOrderId whenever user edits parameters inside the modal
   useEffect(() => {
@@ -146,10 +799,20 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
     clientOrderIdRef.current = `iv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`.slice(0, 36);
   }, [request, qtyDraft, leverage, marginCurrency, marginMode]);
 
+  // Late non-destructive hydration when `initialSpec` resolves after open
   useEffect(() => {
-    if (!request || !workerUrl || !authToken) return;
+    if (!request || !initialSpec) return;
+    if (initialSpec.marginCurrency === marginCurrency) {
+      setLiveSpec((prev) => prev ?? initialSpec);
+      const maxLev = resolveCoinDcxDynamicLeverageInfo(initialSpec, request.side, 0).pairMaxLeverage;
+      setLeverage((prev) => Math.min(maxLev, Math.max(1, prev)));
+    }
+  }, [request, initialSpec, marginCurrency]);
+
+  useEffect(() => {
+    if (!request || !workerUrl) return;
     if (initialSpec && initialSpec.marginCurrency === marginCurrency) {
-      const maxLev = Math.max(1, Math.floor(request.side === 'BUY' ? initialSpec.maxLeverageLong : initialSpec.maxLeverageShort));
+      const maxLev = resolveCoinDcxDynamicLeverageInfo(initialSpec, request.side, 0).pairMaxLeverage;
       setLiveSpec(initialSpec);
       setLeverage((prev) => Math.min(maxLev, Math.max(1, prev)));
       setLoadingSpec(false);
@@ -167,7 +830,7 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
       .then((sp) => {
         if (!active || !sp) return;
         setLiveSpec(sp);
-        const maxLev = Math.max(1, Math.floor(request.side === 'BUY' ? sp.maxLeverageLong : sp.maxLeverageShort));
+        const maxLev = resolveCoinDcxDynamicLeverageInfo(sp, request.side, 0).pairMaxLeverage;
         setLeverage((prev) => Math.min(maxLev, Math.max(1, prev)));
       })
       .finally(() => {
@@ -177,6 +840,27 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
       active = false;
     };
   }, [request, initialSpec, workerUrl, authToken, marginCurrency]);
+
+  // Recompute `qtyDraft` cleanly whenever `liveSpec` (with real FX + quantityIncrement) or `leverage` updates in Margin mode
+  useEffect(() => {
+    if (!request || inputMode !== 'margin' || !liveSpec) return;
+    const val = Number(marginDraft);
+    if (!Number.isFinite(val) || val <= 0) return;
+    const isFut = request.marketType === 'FUTURES';
+    const fx =
+      isFut && marginCurrency === 'INR'
+        ? liveSpec.usdtInrConversionRate && liveSpec.usdtInrConversionRate > 10
+          ? liveSpec.usdtInrConversionRate
+          : 0
+        : 1;
+    if (fx <= 0) return;
+    const refP = request.price > 0 ? request.price : Number(liveSpec.liveMarkPrice || liveSpec.livePrice || 0);
+    if (!Number.isFinite(refP) || refP <= 0) return;
+    const targetNotionalQuote = (val * (isFut ? leverage : 1)) / fx;
+    const q = quantizeDownToStep(targetNotionalQuote / refP, liveSpec.quantityIncrement);
+    const dec = countStepDecimals(liveSpec.quantityIncrement);
+    setQtyDraft(q > 0 ? formatPlainDecimal(q, dec) : '0');
+  }, [request, inputMode, liveSpec, marginCurrency, leverage, marginDraft]);
 
   const parsedQty = useMemo(() => {
     const n = Number(qtyDraft);
@@ -216,11 +900,11 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
       minPrice: 0,
       maxPrice: 0,
       minNotional: isFut ? 10 : inferredQuote === 'INR' ? 100 : 5,
-      maxLeverageLong: isFut ? 100 : 1,
-      maxLeverageShort: isFut ? 100 : 1,
+      maxLeverageLong: isFut ? 150 : 1,
+      maxLeverageShort: isFut ? 150 : 1,
       makerFeePct: isFut ? 0.0236 : inferredQuote === 'INR' ? 0.59 : 0.2006,
       takerFeePct: isFut ? 0.059 : inferredQuote === 'INR' ? 0.59 : 0.2006,
-      safetyPercentage: isFut ? 1.5 : 0,
+      safetyPercentage: isFut ? 0.5 : 0,
       liquidationFeePct: isFut ? 1.0 : 0,
       source: 'FALLBACK',
     };
@@ -232,7 +916,6 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
     }
     if (request.marketType === 'FUTURES') {
       const w = account.futuresWallets.find((x) => x.currency.toUpperCase() === marginCurrency);
-      // When futuresWallets loaded cleanly, a missing currency wallet means 0 balance (never bypass balance guard!)
       const hasAnyWalletData = account.futuresWallets.length > 0 || !account.warnings.some((warn) => /Futures wallets/i.test(warn));
       return {
         availableWalletBalance: w ? w.balance : hasAnyWalletData ? 0 : null,
@@ -256,6 +939,7 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
       orderType: request.orderType,
       quantity: parsedQty,
       price: request.price,
+      preferInputPrice: true,
       leverage,
       marginCurrency,
       marginMode,
@@ -266,6 +950,11 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
     });
   }, [request, effectiveSpec, parsedQty, leverage, marginCurrency, marginMode, availableWalletBalance, availableBaseBalance]);
 
+  const quickBaseLeverages = useMemo(() => {
+    const cap = audit?.pairMaxLeverage ?? 5;
+    return [1, 2, 3, 4, 5].filter((v) => v <= cap);
+  }, [audit?.pairMaxLeverage]);
+
   if (!request || !effectiveSpec || !audit) return null;
 
   const isBuy = request.side === 'BUY';
@@ -273,10 +962,88 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
   const wSym = currencySymbol(audit.walletCurrency);
   const qSym = currencySymbol(effectiveSpec.quoteCurrency);
   const canConfirm = !submitting && !loadingSpec && audit.valid;
-  const dynamicLeveragePresets = useMemo(
-    () => buildDynamicCoinDcxLeveragePresets(audit.maxLeverageAllowed),
-    [audit.maxLeverageAllowed],
-  );
+  const isCustomLeverageActive = audit.effectiveLeverage > 5 || audit.pairMaxLeverage > 5;
+
+  const applyMarginAmountInput = (raw: string) => {
+    setMarginDraft(raw);
+    const trimmed = raw.trim();
+    // Avoid flashing red error mid-keystroke while user clears or types "0."
+    if (trimmed === '' || trimmed === '.' || trimmed === '0.') {
+      return;
+    }
+    const val = Number(trimmed);
+    if (!Number.isFinite(val) || val <= 0) {
+      setQtyDraft('0');
+      return;
+    }
+    if (audit.quantizedPrice <= 0) return;
+    if (isFutures && marginCurrency === 'INR' && audit.fxRateApplied <= 10) return;
+    const targetNotionalQuote = (val * (isFutures ? audit.effectiveLeverage : 1)) / audit.fxRateApplied;
+    const rawQty = targetNotionalQuote / audit.quantizedPrice;
+    const q = quantizeDownToStep(rawQty, effectiveSpec.quantityIncrement);
+    const dec = countStepDecimals(effectiveSpec.quantityIncrement);
+    setQtyDraft(q > 0 ? formatPlainDecimal(q, dec) : '0');
+  };
+
+  const applyMinimumValidOrder = () => {
+    if (audit.quantizedPrice <= 0) return;
+    const step = Math.max(effectiveSpec.quantityIncrement, 1e-12);
+    const stepDec = countStepDecimals(step);
+    const minByNotional =
+      effectiveSpec.minNotional > 0
+        ? Math.ceil(effectiveSpec.minNotional / audit.quantizedPrice / step - 1e-10) * step
+        : 0;
+    const rawMin = Math.max(effectiveSpec.minQuantity, minByNotional);
+    setQtyDraft(formatPlainDecimal(rawMin, stepDec));
+    if (inputMode === 'margin') {
+      const minMargin =
+        (rawMin * audit.quantizedPrice * audit.fxRateApplied) / (isFutures ? audit.effectiveLeverage : 1);
+      // Ceil to the cent so floor-quantizing back to qty NEVER drops below minNotional!
+      setMarginDraft(ceilToCentString(minMargin));
+    }
+  };
+
+  const handleSetLeverage = (nextLev: number, nextCcy = marginCurrency, nextMode = marginMode) => {
+    const safeLev = Math.min(audit.pairMaxLeverage, Math.max(1, Math.round(nextLev)));
+    const safeMode: CoinDcxMarginMode = nextCcy === 'INR' && nextMode === 'crossed' ? 'isolated' : nextMode;
+    const ccyChanged = nextCcy !== marginCurrency;
+    setLeverage(safeLev);
+    setMarginCurrency(nextCcy);
+    setMarginMode(safeMode);
+    if (inputMode === 'margin') {
+      if (ccyChanged) {
+        // Re-derive marginDraft in the NEW currency from current quantizedQty instead of dividing by stale FX!
+        const knownInrFx =
+          effectiveSpec.usdtInrConversionRate && effectiveSpec.usdtInrConversionRate > 10
+            ? effectiveSpec.usdtInrConversionRate
+            : account?.usdtInrRate && account.usdtInrRate > 10
+              ? account.usdtInrRate
+              : 0;
+        const targetFx = nextCcy === 'INR' ? knownInrFx : 1;
+        if (targetFx > 0 && audit.quantizedQty > 0 && audit.quantizedPrice > 0) {
+          const nextMargin = (audit.quantizedQty * audit.quantizedPrice * targetFx) / (isFutures ? safeLev : 1);
+          setMarginDraft(ceilToCentString(nextMargin));
+        } else {
+          setInputMode('qty');
+          setMarginDraft('');
+        }
+      } else if (Number(marginDraft) > 0 && audit.quantizedPrice > 0 && audit.fxRateApplied > 0) {
+        if (!(isFutures && nextCcy === 'INR' && audit.fxRateApplied <= 10)) {
+          const targetNotionalQuote = (Number(marginDraft) * (isFutures ? safeLev : 1)) / audit.fxRateApplied;
+          const q = quantizeDownToStep(targetNotionalQuote / audit.quantizedPrice, effectiveSpec.quantityIncrement);
+          const dec = countStepDecimals(effectiveSpec.quantityIncrement);
+          setQtyDraft(q > 0 ? formatPlainDecimal(q, dec) : '0');
+        }
+      }
+    }
+    onLeveragePrefsChange?.({
+      symbol: request.symbol,
+      leverage: safeLev,
+      marginCurrency: nextCcy,
+      marginMode: safeMode,
+      maxLeverage: audit.pairMaxLeverage,
+    });
+  };
 
   return (
     <div
@@ -303,7 +1070,7 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
         style={{
           width: '100%',
           maxWidth: 480,
-          maxHeight: '90dvh',
+          maxHeight: '92dvh',
           overflowY: 'auto',
           borderTopLeftRadius: 18,
           borderTopRightRadius: 18,
@@ -331,24 +1098,24 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 8,
-            padding: '8px 10px',
+            padding: '7px 10px',
             borderRadius: 10,
             backgroundColor: 'rgba(245,158,11,0.14)',
             border: '1px solid rgba(245,158,11,0.45)',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-            <AlertTriangle size={16} color="#F59E0B" />
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 900, color: '#F59E0B', letterSpacing: '0.03em' }}>
-                REAL COINDCX ORDER · LIVE FUNDS
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+            <AlertTriangle size={15} color="#F59E0B" style={{ flexShrink: 0 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 11.5, fontWeight: 900, color: '#F59E0B', letterSpacing: '0.03em' }}>
+                REAL COINDCX ORDER · {request.side} {request.orderType}
               </div>
-              <div style={{ fontSize: 10.5, color: P.text }}>
+              <div style={{ fontSize: 10, color: P.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {loadingSpec
                   ? 'Fetching live CoinDCX rules & FX rate...'
                   : effectiveSpec.source === 'COINDCX_LIVE_SPEC'
-                    ? `Live Spec Verified · Min ${effectiveSpec.minQuantity} · Step ${effectiveSpec.quantityIncrement}${audit.fxRateApplied > 1 ? ` · ₹${audit.fxRateApplied}/USDT` : ''}`
-                    : 'Verify quantities carefully before executing'}
+                    ? `${effectiveSpec.pair} · @ ${qSym}${audit.quantizedPrice.toFixed(request.pricePrecision)}${audit.fxRateApplied > 1 ? ` · ₹${audit.fxRateApplied}/USDT` : ''}`
+                    : `${effectiveSpec.pair} · @ ${qSym}${audit.quantizedPrice.toFixed(request.pricePrecision)}`}
               </div>
             </div>
           </div>
@@ -366,211 +1133,27 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
               display: 'grid',
               placeItems: 'center',
               cursor: 'pointer',
+              flexShrink: 0,
             }}
           >
             <X size={14} />
           </button>
         </div>
 
-        {/* Contract + Editable Quantity */}
-        <div
-          style={{
-            padding: 11,
-            borderRadius: 12,
-            backgroundColor: P.inputBg,
-            border: `1px solid ${P.border}`,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <div>
-              <div style={{ fontSize: 13.5, fontWeight: 900, color: P.textStrong }}>
-                {effectiveSpec.pair}
-              </div>
-              <div style={{ fontSize: 10, color: '#F59E0B', fontWeight: 700 }}>
-                {isFutures
-                  ? `CoinDCX Futures · ${audit.marginMode.toUpperCase()} · ${audit.effectiveLeverage}x`
-                  : `CoinDCX Spot (${effectiveSpec.quoteCurrency})`}
-              </div>
+        {/* Contract Header + Inline INR/USDT & Isolated/Cross Toggles */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 14, fontWeight: 900, color: P.textStrong }}>
+              {effectiveSpec.pair}
             </div>
-            <div style={{ textAlign: 'right' }}>
-              <div style={{ fontSize: 13.5, fontWeight: 900, color: isBuy ? P.green : P.red }}>
-                {request.side} · {request.orderType}
-              </div>
-              <div style={{ fontSize: 11, color: P.textStrong, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
-                @ {qSym}
-                {audit.quantizedPrice.toFixed(request.pricePrecision)}
-              </div>
+            <div data-testid="mobile-coindcx-pair-max-lev" style={{ fontSize: 10.5, color: '#F59E0B', fontWeight: 700 }}>
+              {isFutures
+                ? `${effectiveSpec.pair} Max: ${audit.pairMaxLeverage}x · ${audit.marginMode.toUpperCase()}`
+                : `CoinDCX Spot (${effectiveSpec.quoteCurrency})`}
             </div>
           </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, borderTop: `1px solid ${P.border}`, paddingTop: 7 }}>
-            <span style={{ fontSize: 11, fontWeight: 700, color: P.muted }}>
-              Quantity ({effectiveSpec.baseCurrency})
-            </span>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <input
-                type="number"
-                step="any"
-                min={effectiveSpec.minQuantity}
-                data-testid="mobile-coindcx-confirm-qty-input"
-                value={qtyDraft}
-                onChange={(e) => setQtyDraft(e.target.value)}
-                style={{
-                  width: 96,
-                  padding: '5px 8px',
-                  borderRadius: 7,
-                  border: `1px solid ${P.borderStrong}`,
-                  backgroundColor: P.surface,
-                  color: P.textStrong,
-                  fontSize: 12,
-                  fontWeight: 800,
-                  textAlign: 'right',
-                  fontVariantNumeric: 'tabular-nums',
-                }}
-              />
-              {effectiveSpec.minNotional > 0 && audit.quantizedPrice > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const minByNotional = effectiveSpec.minNotional / audit.quantizedPrice;
-                    const step = Math.max(effectiveSpec.quantityIncrement, 1e-8);
-                    const stepDec = countStepDecimals(step);
-                    const rawMin = Math.max(effectiveSpec.minQuantity, Math.ceil(minByNotional / step) * step);
-                    setQtyDraft(String(Number(rawMin.toFixed(stepDec))));
-                  }}
-                  style={{
-                    padding: '5px 7px',
-                    borderRadius: 7,
-                    border: `1px solid ${P.borderStrong}`,
-                    backgroundColor: P.surfaceAlt,
-                    color: P.accentText,
-                    fontSize: 10,
-                    fontWeight: 800,
-                    cursor: 'pointer',
-                  }}
-                >
-                  Min
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Exact Audited Financial Breakdown */}
-          <div
-            data-testid="mobile-coindcx-audit-breakdown"
-            style={{
-              borderTop: `1px solid ${P.border}`,
-              paddingTop: 8,
-              display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
-              gap: '6px 10px',
-              fontSize: 11,
-            }}
-          >
-            <div>
-              <div style={{ fontSize: 9.5, color: P.muted }}>Order Value</div>
-              <div style={{ fontWeight: 800, color: P.textStrong, fontVariantNumeric: 'tabular-nums' }}>
-                {qSym}
-                {audit.notionalQuote.toFixed(2)}
-                {audit.fxRateApplied > 1 ? ` (₹${audit.notionalWallet.toFixed(0)})` : ''}
-              </div>
-            </div>
-            <div style={{ textAlign: 'right' }}>
-              <div style={{ fontSize: 9.5, color: P.muted }}>
-                {isFutures ? `Initial Margin (${audit.effectiveLeverage}x)` : isBuy ? 'Spot Cost' : 'Sell Qty'}
-              </div>
-              <div
-                data-testid="mobile-coindcx-audit-margin"
-                style={{ fontWeight: 900, color: '#F59E0B', fontVariantNumeric: 'tabular-nums' }}
-              >
-                {isFutures || isBuy
-                  ? `${wSym}${audit.initialMarginWallet.toFixed(2)}`
-                  : `${audit.quantizedQty} ${effectiveSpec.baseCurrency}`}
-              </div>
-            </div>
-
-            <div>
-              <div style={{ fontSize: 9.5, color: P.muted }}>
-                Est. CoinDCX Fee ({audit.feeRatePct.toFixed(4)}% incl. GST)
-              </div>
-              <div style={{ fontWeight: 700, color: P.text, fontVariantNumeric: 'tabular-nums' }}>
-                {wSym}
-                {audit.estEntryFeeWallet.toFixed(2)}
-                {audit.estSpotSellTdsWallet > 0 ? ` + TDS ${wSym}${audit.estSpotSellTdsWallet.toFixed(2)}` : ''}
-              </div>
-            </div>
-            <div style={{ textAlign: 'right' }}>
-              <div style={{ fontSize: 9.5, color: P.muted }}>
-                Available {isFutures ? `${marginCurrency} Futures` : isBuy ? effectiveSpec.quoteCurrency : effectiveSpec.baseCurrency}
-              </div>
-              <div style={{ fontWeight: 800, color: P.textStrong, fontVariantNumeric: 'tabular-nums' }}>
-                {isFutures || isBuy
-                  ? availableWalletBalance !== null
-                    ? `${wSym}${availableWalletBalance.toFixed(2)}`
-                    : '—'
-                  : availableBaseBalance !== null
-                    ? `${availableBaseBalance} ${effectiveSpec.baseCurrency}`
-                    : '—'}
-              </div>
-            </div>
-
-            {isFutures && audit.estLiquidationPrice !== null && (
-              <>
-                <div>
-                  <div style={{ fontSize: 9.5, color: P.muted }}>
-                    {audit.marginMode === 'crossed' ? 'Est. Liquidation (Cross ≈)' : 'Est. Liquidation (Isolated)'}
-                  </div>
-                  <div
-                    data-testid="mobile-coindcx-audit-liq"
-                    style={{ fontWeight: 800, color: P.red, fontVariantNumeric: 'tabular-nums' }}
-                  >
-                    {audit.marginMode === 'crossed'
-                      ? 'Shared Wallet'
-                      : `${qSym}${audit.estLiquidationPrice.toFixed(request.pricePrecision)}`}
-                  </div>
-                </div>
-                <div style={{ textAlign: 'right' }}>
-                  <div style={{ fontSize: 9.5, color: P.muted }}>Total Wallet Needed</div>
-                  <div style={{ fontWeight: 900, color: P.textStrong, fontVariantNumeric: 'tabular-nums' }}>
-                    {wSym}
-                    {audit.totalRequiredWallet.toFixed(2)}
-                  </div>
-                </div>
-              </>
-            )}
-
-            {(audit.quantizedSl !== null || audit.quantizedTp !== null) && (
-              <div
-                style={{
-                  gridColumn: '1 / -1',
-                  borderTop: `1px solid ${P.border}`,
-                  paddingTop: 6,
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  fontSize: 10.5,
-                  fontWeight: 700,
-                }}
-              >
-                <span style={{ color: P.red }}>
-                  SL: {audit.quantizedSl !== null ? `${qSym}${audit.quantizedSl}` : '—'}
-                  {audit.estSlPnlWallet !== null ? ` (${audit.estSlPnlWallet >= 0 ? '+' : ''}${wSym}${audit.estSlPnlWallet.toFixed(2)})` : ''}
-                </span>
-                <span style={{ color: P.green }}>
-                  TP: {audit.quantizedTp !== null ? `${qSym}${audit.quantizedTp}` : '—'}
-                  {audit.estTpPnlWallet !== null ? ` (${audit.estTpPnlWallet >= 0 ? '+' : ''}${wSym}${audit.estTpPnlWallet.toFixed(2)})` : ''}
-                </span>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Futures Controls: Margin Wallet, Margin Mode (Isolated vs Cross), Dynamic Max Leverage */}
-        {isFutures && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+          {isFutures && (
+            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4, flexShrink: 0 }}>
               <div style={{ display: 'inline-flex', gap: 4 }}>
                 {(['INR', 'USDT'] as const).map((ccy) => {
                   const active = marginCurrency === ccy;
@@ -579,14 +1162,14 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
                       key={ccy}
                       type="button"
                       data-testid={`mobile-coindcx-confirm-ccy-${ccy}`}
-                      onClick={() => setMarginCurrency(ccy)}
+                      onClick={() => handleSetLeverage(leverage, ccy, marginMode)}
                       style={{
-                        padding: '4px 9px',
-                        borderRadius: 7,
+                        padding: '3px 8px',
+                        borderRadius: 6,
                         border: `1px solid ${active ? '#F59E0B' : P.borderStrong}`,
                         backgroundColor: active ? 'rgba(245,158,11,0.18)' : P.inputBg,
                         color: active ? '#F59E0B' : P.text,
-                        fontSize: 10.5,
+                        fontSize: 10,
                         fontWeight: 800,
                         cursor: 'pointer',
                       }}
@@ -596,87 +1179,204 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
                   );
                 })}
               </div>
-
               <div style={{ display: 'inline-flex', gap: 4 }}>
                 {(['isolated', 'crossed'] as const).map((mm) => {
                   const active = marginMode === mm;
+                  const disabledCross = mm === 'crossed' && marginCurrency === 'INR';
                   return (
                     <button
                       key={mm}
                       type="button"
                       data-testid={`mobile-coindcx-confirm-mode-${mm}`}
-                      onClick={() => setMarginMode(mm)}
+                      disabled={disabledCross}
+                      title={disabledCross ? 'Cross margin is supported on USDT Futures only' : undefined}
+                      onClick={() => {
+                        if (!disabledCross) handleSetLeverage(leverage, marginCurrency, mm);
+                      }}
                       style={{
-                        padding: '4px 9px',
-                        borderRadius: 7,
+                        padding: '3px 8px',
+                        borderRadius: 6,
                         border: `1px solid ${active ? '#F59E0B' : P.borderStrong}`,
                         backgroundColor: active ? 'rgba(245,158,11,0.18)' : P.inputBg,
-                        color: active ? '#F59E0B' : P.text,
-                        fontSize: 10.5,
+                        color: disabledCross ? P.muted : active ? '#F59E0B' : P.text,
+                        opacity: disabledCross ? 0.45 : 1,
+                        fontSize: 10,
                         fontWeight: 800,
-                        cursor: 'pointer',
+                        cursor: disabledCross ? 'not-allowed' : 'pointer',
                       }}
                     >
-                      {mm === 'isolated' ? 'Isolated' : 'Cross'}
+                      {mm === 'isolated' ? 'Isolated' : disabledCross ? 'Cross (USDT)' : 'Cross'}
                     </button>
                   );
                 })}
               </div>
             </div>
+          )}
+        </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10.5 }}>
-              <span data-testid="mobile-coindcx-pair-max-lev" style={{ color: P.muted, fontWeight: 700 }}>
-                {loadingSpec
-                  ? `Checking ${effectiveSpec.pair} max leverage...`
-                  : `${effectiveSpec.pair} Max: ${audit.maxLeverageAllowed}x${
-                      effectiveSpec.maxLeverageLong !== effectiveSpec.maxLeverageShort
-                        ? ` (L ${Math.floor(effectiveSpec.maxLeverageLong)}x / S ${Math.floor(effectiveSpec.maxLeverageShort)}x)`
-                        : ''
-                    }`}
-              </span>
-              <span style={{ color: '#F59E0B', fontWeight: 900 }}>{audit.effectiveLeverage}x</span>
+        {/* Margin Amount / Quantity Dual Input Box (CoinDCX Style) */}
+        <div
+          style={{
+            padding: 11,
+            borderRadius: 12,
+            backgroundColor: P.inputBg,
+            border: `1px solid ${P.border}`,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 7,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <div style={{ display: 'inline-flex', gap: 4 }}>
+              <button
+                type="button"
+                data-testid="mobile-coindcx-input-mode-qty"
+                onClick={() => setInputMode('qty')}
+                style={{
+                  padding: '3px 8px',
+                  borderRadius: 6,
+                  border: `1px solid ${inputMode === 'qty' ? '#F59E0B' : P.border}`,
+                  backgroundColor: inputMode === 'qty' ? 'rgba(245,158,11,0.16)' : P.surface,
+                  color: inputMode === 'qty' ? '#F59E0B' : P.muted,
+                  fontSize: 10.5,
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                }}
+              >
+                Qty ({effectiveSpec.baseCurrency})
+              </button>
+              {isFutures && (
+                <button
+                  type="button"
+                  data-testid="mobile-coindcx-input-mode-margin"
+                  onClick={() => {
+                    setInputMode('margin');
+                    setMarginDraft(audit.initialMarginWallet > 0 ? ceilToCentString(audit.initialMarginWallet) : '');
+                  }}
+                  style={{
+                    padding: '3px 8px',
+                    borderRadius: 6,
+                    border: `1px solid ${inputMode === 'margin' ? '#F59E0B' : P.border}`,
+                    backgroundColor: inputMode === 'margin' ? 'rgba(245,158,11,0.16)' : P.surface,
+                    color: inputMode === 'margin' ? '#F59E0B' : P.muted,
+                    fontSize: 10.5,
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Margin ({audit.walletCurrency})
+                </button>
+              )}
             </div>
+            {audit.minOrderPayWallet > 0 && (
+              <button
+                type="button"
+                data-testid="mobile-coindcx-min-pay-btn"
+                onClick={applyMinimumValidOrder}
+                style={{
+                  padding: '2px 7px',
+                  borderRadius: 6,
+                  border: `1px solid ${P.borderStrong}`,
+                  backgroundColor: P.surfaceAlt,
+                  color: P.accentText,
+                  fontSize: 10,
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                }}
+              >
+                {inputMode === 'margin' ? 'Min Pay ' : 'Min '}
+                {wSym}
+                {audit.minOrderPayWallet.toFixed(2)}
+              </button>
+            )}
+          </div>
 
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {inputMode === 'margin' && (
+              <span style={{ fontSize: 15, fontWeight: 900, color: '#F59E0B' }}>{wSym}</span>
+            )}
             <input
-              type="range"
-              aria-label="Order Leverage"
-              data-testid="mobile-coindcx-confirm-lev-slider"
-              disabled={loadingSpec || audit.maxLeverageAllowed <= 1}
-              min={1}
-              max={Math.max(1, audit.maxLeverageAllowed)}
-              step={1}
-              value={Math.min(Math.max(1, leverage), Math.max(1, audit.maxLeverageAllowed))}
-              onChange={(e) => {
-                const next = Math.round(Number(e.target.value) || 1);
-                setLeverage(Math.min(Math.max(1, audit.maxLeverageAllowed), Math.max(1, next)));
+              type="number"
+              inputMode="decimal"
+              step="any"
+              min={inputMode === 'qty' ? effectiveSpec.minQuantity : 0.01}
+              data-testid={inputMode === 'qty' ? 'mobile-coindcx-confirm-qty-input' : 'mobile-coindcx-confirm-margin-input'}
+              value={inputMode === 'qty' ? qtyDraft : marginDraft}
+              onChange={(e) =>
+                inputMode === 'qty' ? setQtyDraft(e.target.value) : applyMarginAmountInput(e.target.value)
+              }
+              style={{
+                flex: 1,
+                padding: '7px 10px',
+                borderRadius: 8,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surface,
+                color: P.textStrong,
+                fontSize: 15,
+                fontWeight: 900,
+                fontVariantNumeric: 'tabular-nums',
+                outline: 'none',
               }}
-              style={{ width: '100%', accentColor: '#F59E0B', cursor: loadingSpec ? 'wait' : 'pointer' }}
             />
+          </div>
 
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10.5, color: P.muted }}>
+            <span>
+              ≈ <strong style={{ color: P.textStrong }}>{audit.quantizedQty} {effectiveSpec.baseCurrency}</strong>
+              {' · '}
+              Margin{' '}
+              <strong data-testid="mobile-coindcx-audit-margin" style={{ color: '#F59E0B' }}>
+                {isFutures || isBuy
+                  ? `${wSym}${audit.initialMarginWallet.toFixed(2)}`
+                  : `${audit.quantizedQty} ${effectiveSpec.baseCurrency}`}
+              </strong>
+            </span>
+            <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+              Avail:{' '}
+              <strong style={{ color: P.textStrong }}>
+                {isFutures || isBuy
+                  ? availableWalletBalance !== null
+                    ? `${wSym}${availableWalletBalance.toFixed(2)}`
+                    : '—'
+                  : availableBaseBalance !== null
+                    ? `${availableBaseBalance} ${effectiveSpec.baseCurrency}`
+                    : '—'}
+              </strong>
+            </span>
+          </div>
+        </div>
+
+        {/* Exact CoinDCX Inline Leverage Strip: [1x][2x][3x][4x][5x][50x Leverage ✎] */}
+        {isFutures && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div
               data-testid="mobile-coindcx-confirm-lev-presets"
               style={{
-                display: 'grid',
-                gridTemplateColumns: `repeat(${Math.max(1, dynamicLeveragePresets.length)}, 1fr)`,
+                display: 'flex',
+                alignItems: 'center',
                 gap: 4,
+                padding: 3,
+                borderRadius: 10,
+                backgroundColor: P.inputBg,
+                border: `1px solid ${P.border}`,
               }}
             >
-              {dynamicLeveragePresets.map((lv) => {
+              {quickBaseLeverages.map((lv) => {
                 const active = audit.effectiveLeverage === lv;
                 return (
                   <button
                     key={lv}
                     type="button"
                     disabled={loadingSpec}
-                    onClick={() => setLeverage(lv)}
+                    onClick={() => handleSetLeverage(lv)}
                     style={{
-                      padding: '5px 2px',
+                      flex: 1,
+                      padding: '7px 2px',
                       borderRadius: 7,
-                      border: `1px solid ${active ? '#F59E0B' : P.border}`,
-                      backgroundColor: active ? 'rgba(245,158,11,0.18)' : P.inputBg,
+                      border: active ? '1px solid #F59E0B' : '1px solid transparent',
+                      backgroundColor: active ? 'rgba(245,158,11,0.18)' : 'transparent',
                       color: active ? '#F59E0B' : P.text,
-                      opacity: loadingSpec ? 0.5 : 1,
-                      fontSize: 10.5,
+                      fontSize: 11,
                       fontWeight: 800,
                       cursor: loadingSpec ? 'wait' : 'pointer',
                     }}
@@ -685,9 +1385,127 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
                   </button>
                 );
               })}
+              {isCustomLeverageActive && (
+                <button
+                  type="button"
+                  data-testid="mobile-coindcx-custom-lev-btn"
+                  disabled={loadingSpec}
+                  onClick={() => setLeveragePickerOpen(true)}
+                  style={{
+                    flex: 2.3,
+                    padding: '7px 8px',
+                    borderRadius: 7,
+                    border: `1px solid ${audit.effectiveLeverage > 5 ? '#F59E0B' : P.borderStrong}`,
+                    backgroundColor:
+                      audit.effectiveLeverage > 5 ? 'rgba(245,158,11,0.22)' : P.surfaceAlt,
+                    color: audit.effectiveLeverage > 5 ? '#F59E0B' : P.accentText,
+                    fontSize: 11,
+                    fontWeight: 900,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 4,
+                    whiteSpace: 'nowrap',
+                    cursor: loadingSpec ? 'wait' : 'pointer',
+                  }}
+                >
+                  <span>
+                    {audit.effectiveLeverage > 5
+                      ? `${audit.effectiveLeverage}x Leverage`
+                      : `Up to ${audit.pairMaxLeverage}x`}
+                  </span>
+                  <Pencil size={11} />
+                </button>
+              )}
             </div>
           </div>
         )}
+
+        {/* CoinDCX 3-Column Summary Row: You pay | Size | Est. liq. price */}
+        <div
+          data-testid="mobile-coindcx-audit-breakdown"
+          style={{
+            padding: '9px 10px',
+            borderRadius: 11,
+            backgroundColor: P.inputBg,
+            border: `1px solid ${P.border}`,
+            display: 'grid',
+            gridTemplateColumns: isFutures ? '1fr 1fr 1fr' : '1fr 1fr',
+            gap: 8,
+            fontSize: 11,
+          }}
+        >
+          <div>
+            <div style={{ fontSize: 9.5, color: P.muted }}>
+              {!isFutures && !isBuy ? 'You receive (est.)' : 'You pay'}
+            </div>
+            <div style={{ fontWeight: 900, color: P.textStrong, fontVariantNumeric: 'tabular-nums', fontSize: 12.5 }}>
+              {wSym}
+              {!isFutures && !isBuy
+                ? Math.max(0, audit.notionalWallet - audit.estEntryFeeWallet - audit.estSpotSellTdsWallet).toFixed(2)
+                : audit.totalRequiredWallet.toFixed(2)}
+            </div>
+            <div style={{ fontSize: 9, color: P.muted, fontVariantNumeric: 'tabular-nums' }}>
+              Fee {wSym}
+              {audit.estEntryFeeWallet.toFixed(2)} ({audit.feeRatePct.toFixed(3)}%)
+              {audit.estSpotSellTdsWallet > 0 ? ` + TDS ${wSym}${audit.estSpotSellTdsWallet.toFixed(2)}` : ''}
+            </div>
+          </div>
+
+          <div style={{ textAlign: isFutures ? 'center' : 'right' }}>
+            <div style={{ fontSize: 9.5, color: P.muted }}>{isFutures ? 'Size' : 'Order Value'}</div>
+            <div style={{ fontWeight: 900, color: P.textStrong, fontVariantNumeric: 'tabular-nums', fontSize: 12.5 }}>
+              {isFutures ? `${audit.effectiveLeverage}.0x bigger` : `${qSym}${audit.notionalQuote.toFixed(2)}`}
+            </div>
+            <div style={{ fontSize: 9, color: P.muted, fontVariantNumeric: 'tabular-nums' }}>
+              {wSym}
+              {audit.notionalWallet.toFixed(0)}
+              {audit.fxRateApplied > 1 ? ` ($${audit.notionalQuote.toFixed(1)})` : ''}
+            </div>
+          </div>
+
+          {isFutures && (
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: 9.5, color: P.muted }}>Est. liq. price</div>
+              <div
+                data-testid="mobile-coindcx-audit-liq"
+                style={{ fontWeight: 900, color: P.red, fontVariantNumeric: 'tabular-nums', fontSize: 12.5 }}
+              >
+                {audit.marginMode === 'crossed'
+                  ? 'Shared Wallet'
+                  : audit.estLiquidationPrice !== null
+                    ? `${qSym}${audit.estLiquidationPrice.toFixed(request.pricePrecision)}`
+                    : '—'}
+              </div>
+              <div style={{ fontSize: 9, color: P.muted }}>
+                MMR {audit.effectiveSafetyMarginPct}%
+              </div>
+            </div>
+          )}
+
+          {(audit.quantizedSl !== null || audit.quantizedTp !== null) && (
+            <div
+              style={{
+                gridColumn: '1 / -1',
+                borderTop: `1px solid ${P.border}`,
+                paddingTop: 6,
+                display: 'flex',
+                justifyContent: 'space-between',
+                fontSize: 10.5,
+                fontWeight: 700,
+              }}
+            >
+              <span style={{ color: P.red }}>
+                SL: {audit.quantizedSl !== null ? `${qSym}${audit.quantizedSl}` : '—'}
+                {audit.estSlPnlWallet !== null ? ` (${audit.estSlPnlWallet >= 0 ? '+' : ''}${wSym}${audit.estSlPnlWallet.toFixed(2)})` : ''}
+              </span>
+              <span style={{ color: P.green }}>
+                TP: {audit.quantizedTp !== null ? `${qSym}${audit.quantizedTp}` : '—'}
+                {audit.estTpPnlWallet !== null ? ` (${audit.estTpPnlWallet >= 0 ? '+' : ''}${wSym}${audit.estTpPnlWallet.toFixed(2)})` : ''}
+              </span>
+            </div>
+          )}
+        </div>
 
         {/* Hard Blocking Errors */}
         {audit.blockingErrors.length > 0 && (
@@ -781,10 +1599,30 @@ export const MobileCoinDcxOrderConfirmModal: React.FC<{
               ? 'Sending to CoinDCX...'
               : loadingSpec
                 ? 'Loading CoinDCX Rules...'
-                : `Confirm REAL ${request.side} (${audit.quantizedQty})`}
+                : `Confirm REAL ${request.side} (${audit.quantizedQty} ${effectiveSpec.baseCurrency})`}
           </button>
         </div>
       </div>
+
+      {/* Nested Per-Script Custom Leverage Picker (opened from "50x Leverage ✎" pill) */}
+      <MobileCoinDcxLeveragePickerModal
+        open={leveragePickerOpen}
+        palette={P}
+        symbol={request.symbol}
+        pair={effectiveSpec.pair}
+        spec={effectiveSpec}
+        loadingSpec={loadingSpec}
+        side={request.side}
+        leverage={audit.effectiveLeverage}
+        marginCurrency={marginCurrency}
+        marginMode={marginMode}
+        showMarginSelectors={false}
+        savedScriptLeverages={savedScriptLeverages}
+        onApply={({ leverage: nextLev, marginCurrency: nextCcy, marginMode: nextMode }) =>
+          handleSetLeverage(nextLev, nextCcy, nextMode)
+        }
+        onClose={() => setLeveragePickerOpen(false)}
+      />
     </div>
   );
 });
@@ -795,9 +1633,18 @@ export const MobileCoinDcxLivePanel: React.FC<{
   status: CoinDcxLiveStatus | null;
   account: CoinDcxLiveAccount | null;
   loading: boolean;
+  exitingPositionIds?: ReadonlySet<string>;
+  cancellingOrderIds?: ReadonlySet<string>;
+  updatingTpSlPositionIds?: ReadonlySet<string>;
   onRefresh: () => void;
   onOpenConnectModal: () => void;
   onExitPosition: (positionId: string) => void;
+  onUpdatePositionTpSl?: (params: {
+    positionId: string;
+    pair: string;
+    slPrice: number | null;
+    tpPrice: number | null;
+  }) => Promise<boolean> | void;
   onCancelOrder: (orderId: string, marketType: CoinDcxMarketType) => void;
 }> = memo(({
   palette: P,
@@ -805,12 +1652,33 @@ export const MobileCoinDcxLivePanel: React.FC<{
   status,
   account,
   loading,
+  exitingPositionIds,
+  cancellingOrderIds,
+  updatingTpSlPositionIds,
   onRefresh,
   onOpenConnectModal,
   onExitPosition,
+  onUpdatePositionTpSl,
   onCancelOrder,
 }) => {
   const [confirmExitId, setConfirmExitId] = useState<string | null>(null);
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
+  const [editingTpSlPosId, setEditingTpSlPosId] = useState<string | null>(null);
+  const [tpDraft, setTpDraft] = useState<string>('');
+  const [slDraft, setSlDraft] = useState<string>('');
+
+  // Auto-reset 2-tap confirmation buttons after 3 seconds
+  useEffect(() => {
+    if (!confirmExitId) return;
+    const t = setTimeout(() => setConfirmExitId(null), 3_000);
+    return () => clearTimeout(t);
+  }, [confirmExitId]);
+
+  useEffect(() => {
+    if (!confirmCancelId) return;
+    const t = setTimeout(() => setConfirmCancelId(null), 3_000);
+    return () => clearTimeout(t);
+  }, [confirmCancelId]);
 
   if (!isSignedIn) {
     return (
@@ -1145,37 +2013,205 @@ export const MobileCoinDcxLivePanel: React.FC<{
                   <div>Mark: <strong style={{ color: P.textStrong }}>${formatCoinDcxPrice(pos.markPrice)}</strong></div>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                  <span style={{ fontSize: 10, color: P.muted }}>
-                    {pos.liquidationPrice
-                      ? `Liq: $${formatCoinDcxPrice(pos.liquidationPrice)} · Margin ${mSym}${pos.lockedMargin.toFixed(1)}`
-                      : `Margin: ${mSym}${pos.lockedMargin.toFixed(2)}`}
-                  </span>
-                  <button
-                    type="button"
-                    data-testid={`mobile-coindcx-exit-${pos.id}`}
-                    onClick={() => {
-                      if (!confirming) {
-                        setConfirmExitId(pos.id);
-                        return;
-                      }
-                      setConfirmExitId(null);
-                      onExitPosition(pos.id);
-                    }}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 10, color: P.muted }}>
+                      {pos.liquidationPrice
+                        ? `Liq: $${formatCoinDcxPrice(pos.liquidationPrice)} · Margin ${mSym}${pos.lockedMargin.toFixed(1)}`
+                        : `Margin: ${mSym}${pos.lockedMargin.toFixed(2)}`}
+                    </span>
+                    {(pos.stopLossTrigger !== null || pos.takeProfitTrigger !== null) && (
+                      <span style={{ fontSize: 9.5, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                        {pos.stopLossTrigger !== null && (
+                          <span style={{ color: P.red, marginRight: 8 }}>
+                            SL: ${formatCoinDcxPrice(pos.stopLossTrigger)}
+                          </span>
+                        )}
+                        {pos.takeProfitTrigger !== null && (
+                          <span style={{ color: P.green }}>
+                            TP: ${formatCoinDcxPrice(pos.takeProfitTrigger)}
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    {onUpdatePositionTpSl && (
+                      <button
+                        type="button"
+                        data-testid={`mobile-coindcx-tpsl-toggle-${pos.id}`}
+                        disabled={Boolean(updatingTpSlPositionIds?.has(pos.id))}
+                        onClick={() => {
+                          if (editingTpSlPosId === pos.id) {
+                            setEditingTpSlPosId(null);
+                          } else {
+                            setEditingTpSlPosId(pos.id);
+                            setSlDraft(pos.stopLossTrigger ? String(pos.stopLossTrigger) : '');
+                            setTpDraft(pos.takeProfitTrigger ? String(pos.takeProfitTrigger) : '');
+                          }
+                        }}
+                        style={{
+                          padding: '5px 8px',
+                          borderRadius: 7,
+                          border: `1px solid ${editingTpSlPosId === pos.id ? '#F59E0B' : P.borderStrong}`,
+                          backgroundColor: editingTpSlPosId === pos.id ? 'rgba(245,158,11,0.16)' : P.surfaceAlt,
+                          color: editingTpSlPosId === pos.id ? '#F59E0B' : P.textStrong,
+                          fontSize: 10,
+                          fontWeight: 800,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {updatingTpSlPositionIds?.has(pos.id) ? 'Saving...' : 'TP/SL'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid={`mobile-coindcx-exit-${pos.id}`}
+                      disabled={Boolean(exitingPositionIds?.has(pos.id))}
+                      onClick={() => {
+                        if (exitingPositionIds?.has(pos.id)) return;
+                        if (!confirming) {
+                          setConfirmExitId(pos.id);
+                          return;
+                        }
+                        setConfirmExitId(null);
+                        onExitPosition(pos.id);
+                      }}
+                      style={{
+                        padding: '5px 10px',
+                        borderRadius: 7,
+                        border: `1px solid ${confirming ? P.red : 'rgba(239,68,68,0.45)'}`,
+                        backgroundColor: confirming ? P.red : 'rgba(239,68,68,0.14)',
+                        color: confirming ? '#FFFFFF' : P.red,
+                        fontSize: 10.5,
+                        fontWeight: 800,
+                        opacity: exitingPositionIds?.has(pos.id) ? 0.55 : 1,
+                        cursor: exitingPositionIds?.has(pos.id) ? 'wait' : 'pointer',
+                      }}
+                    >
+                      {exitingPositionIds?.has(pos.id)
+                        ? 'Exiting...'
+                        : confirming
+                          ? 'Tap Again to Exit'
+                          : 'Exit Position'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Inline Position TP/SL Editor wired to official `/positions/create_tpsl` */}
+                {onUpdatePositionTpSl && editingTpSlPosId === pos.id && (
+                  <div
+                    data-testid={`mobile-coindcx-tpsl-form-${pos.id}`}
                     style={{
-                      padding: '5px 10px',
-                      borderRadius: 7,
-                      border: `1px solid ${confirming ? P.red : 'rgba(239,68,68,0.45)'}`,
-                      backgroundColor: confirming ? P.red : 'rgba(239,68,68,0.14)',
-                      color: confirming ? '#FFFFFF' : P.red,
-                      fontSize: 10.5,
-                      fontWeight: 800,
-                      cursor: 'pointer',
+                      marginTop: 2,
+                      padding: '8px 9px',
+                      borderRadius: 8,
+                      backgroundColor: P.inputBg,
+                      border: `1px solid ${P.borderStrong}`,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
                     }}
                   >
-                    {confirming ? 'Tap Again to Exit' : 'Exit Position'}
-                  </button>
-                </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span style={{ fontSize: 9.5, fontWeight: 700, color: P.red }}>Stop Loss ($)</span>
+                        <input
+                          type="number"
+                          inputMode="decimal"
+                          step="any"
+                          placeholder={pos.side === 'LONG' ? `< ${formatCoinDcxPrice(pos.markPrice)}` : `> ${formatCoinDcxPrice(pos.markPrice)}`}
+                          data-testid={`mobile-coindcx-tpsl-sl-${pos.id}`}
+                          value={slDraft}
+                          onChange={(e) => setSlDraft(e.target.value)}
+                          style={{
+                            width: '100%',
+                            padding: '5px 7px',
+                            borderRadius: 6,
+                            border: `1px solid ${P.borderStrong}`,
+                            backgroundColor: P.surface,
+                            color: P.textStrong,
+                            fontSize: 11.5,
+                            fontWeight: 800,
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span style={{ fontSize: 9.5, fontWeight: 700, color: P.green }}>Take Profit ($)</span>
+                        <input
+                          type="number"
+                          inputMode="decimal"
+                          step="any"
+                          placeholder={pos.side === 'LONG' ? `> ${formatCoinDcxPrice(pos.markPrice)}` : `< ${formatCoinDcxPrice(pos.markPrice)}`}
+                          data-testid={`mobile-coindcx-tpsl-tp-${pos.id}`}
+                          value={tpDraft}
+                          onChange={(e) => setTpDraft(e.target.value)}
+                          style={{
+                            width: '100%',
+                            padding: '5px 7px',
+                            borderRadius: 6,
+                            border: `1px solid ${P.borderStrong}`,
+                            backgroundColor: P.surface,
+                            color: P.textStrong,
+                            fontSize: 11.5,
+                            fontWeight: 800,
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                      <button
+                        type="button"
+                        onClick={() => setEditingTpSlPosId(null)}
+                        style={{
+                          padding: '4px 9px',
+                          borderRadius: 6,
+                          border: `1px solid ${P.borderStrong}`,
+                          backgroundColor: P.surfaceAlt,
+                          color: P.text,
+                          fontSize: 10,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`mobile-coindcx-tpsl-save-${pos.id}`}
+                        disabled={Boolean(updatingTpSlPositionIds?.has(pos.id))}
+                        onClick={() => {
+                          const slNum = slDraft.trim() ? Number(slDraft.trim()) : null;
+                          const tpNum = tpDraft.trim() ? Number(tpDraft.trim()) : null;
+                          void Promise.resolve(
+                            onUpdatePositionTpSl({
+                              positionId: pos.id,
+                              pair: pos.pair,
+                              slPrice: slNum !== null && Number.isFinite(slNum) && slNum > 0 ? slNum : null,
+                              tpPrice: tpNum !== null && Number.isFinite(tpNum) && tpNum > 0 ? tpNum : null,
+                            }),
+                          ).then((ok) => {
+                            if (ok !== false) setEditingTpSlPosId(null);
+                          });
+                        }}
+                        style={{
+                          padding: '4px 10px',
+                          borderRadius: 6,
+                          border: 'none',
+                          backgroundColor: '#F59E0B',
+                          color: '#0B0F19',
+                          fontSize: 10.5,
+                          fontWeight: 900,
+                          cursor: updatingTpSlPositionIds?.has(pos.id) ? 'wait' : 'pointer',
+                        }}
+                      >
+                        {updatingTpSlPositionIds?.has(pos.id) ? 'Saving...' : 'Save TP/SL'}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })
@@ -1202,50 +2238,71 @@ export const MobileCoinDcxLivePanel: React.FC<{
             No active open orders.
           </div>
         ) : (
-          orders.map((ord) => (
-            <div
-              key={ord.id}
-              style={{
-                padding: 10,
-                borderRadius: 11,
-                backgroundColor: P.surface,
-                border: `1px solid ${P.border}`,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 12, fontWeight: 800, color: P.textStrong }}>
-                  <span style={{ color: ord.side === 'BUY' ? P.green : P.red }}>{ord.side}</span> {ord.pair} ·{' '}
-                  {ord.quantity}
-                  <span style={{ fontSize: 9.5, color: P.muted, marginLeft: 5 }}>{ord.marketType}</span>
-                </div>
-                <div style={{ fontSize: 10, color: P.muted }}>
-                  {ord.orderType} @ {ord.price > 0 ? `${currencySymbol(ord.marketType === 'SPOT' && ord.pair.endsWith('INR') ? 'INR' : 'USD')}${formatCoinDcxPrice(ord.price)}` : 'MKT'} · {ord.status}
-                </div>
-              </div>
-              <button
-                type="button"
-                data-testid={`mobile-coindcx-cancel-${ord.id}`}
-                onClick={() => onCancelOrder(ord.id, ord.marketType)}
+          orders.map((ord) => {
+            const ordSym = currencySymbol(ord.marketType === 'SPOT' && ord.pair.endsWith('INR') ? 'INR' : 'USD');
+            const cancelling = Boolean(cancellingOrderIds?.has(ord.id));
+            const confirmingCancel = confirmCancelId === ord.id;
+            const priceLabel =
+              ord.price > 0
+                ? `@ ${ordSym}${formatCoinDcxPrice(ord.price)}`
+                : ord.stopPrice && ord.stopPrice > 0
+                  ? `Trigger ${ordSym}${formatCoinDcxPrice(ord.stopPrice)}`
+                  : '@ MKT';
+            return (
+              <div
+                key={ord.id}
                 style={{
-                  padding: '5px 9px',
-                  borderRadius: 7,
-                  border: `1px solid ${P.borderStrong}`,
-                  backgroundColor: P.surfaceAlt,
-                  color: P.red,
-                  fontSize: 10.5,
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  flexShrink: 0,
+                  padding: 10,
+                  borderRadius: 11,
+                  backgroundColor: P.surface,
+                  border: `1px solid ${P.border}`,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
                 }}
               >
-                Cancel
-              </button>
-            </div>
-          ))
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12, fontWeight: 800, color: P.textStrong }}>
+                    <span style={{ color: ord.side === 'BUY' ? P.green : P.red }}>{ord.side}</span> {ord.pair} ·{' '}
+                    {ord.quantity}
+                    <span style={{ fontSize: 9.5, color: P.muted, marginLeft: 5 }}>{ord.marketType}</span>
+                  </div>
+                  <div style={{ fontSize: 10, color: P.muted }}>
+                    {ord.orderType} {priceLabel} · {ord.status}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid={`mobile-coindcx-cancel-${ord.id}`}
+                  disabled={cancelling}
+                  onClick={() => {
+                    if (cancelling) return;
+                    if (!confirmingCancel) {
+                      setConfirmCancelId(ord.id);
+                      return;
+                    }
+                    setConfirmCancelId(null);
+                    onCancelOrder(ord.id, ord.marketType);
+                  }}
+                  style={{
+                    padding: '5px 9px',
+                    borderRadius: 7,
+                    border: `1px solid ${confirmingCancel ? P.red : P.borderStrong}`,
+                    backgroundColor: confirmingCancel ? P.red : P.surfaceAlt,
+                    color: confirmingCancel ? '#FFFFFF' : P.red,
+                    fontSize: 10.5,
+                    fontWeight: 800,
+                    opacity: cancelling ? 0.55 : 1,
+                    cursor: cancelling ? 'wait' : 'pointer',
+                    flexShrink: 0,
+                  }}
+                >
+                  {cancelling ? 'Cancelling...' : confirmingCancel ? 'Tap to Cancel' : 'Cancel'}
+                </button>
+              </div>
+            );
+          })
         )}
       </div>
     </div>

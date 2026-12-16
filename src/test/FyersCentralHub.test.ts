@@ -95,7 +95,12 @@ describe('Centralized FYERS API v3 Auto-Token Cloud Hub', () => {
     );
 
     let loginStep1Calls = 0;
-    const baseSec = Math.floor(Date.now() / 300_000) * 300;
+    // Anchor mock NSE intraday candles inside regular NSE market hours (10:50–11:00 IST yesterday)
+    // so `align=mobile` (09:15–15:30 IST session clamp) stays deterministic at any wall-clock hour.
+    const istNow = new Date(Date.now() + 330 * 60_000);
+    const baseSec = Math.floor(
+      (Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate() - 1, 5, 30, 0)) / 1000,
+    );
     const mockFetch = async (url: string, init?: RequestInit): Promise<Response> => {
       if (url.includes('/vagator/v2/send_login_otp_v2')) {
         loginStep1Calls += 1;

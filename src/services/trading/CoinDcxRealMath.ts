@@ -41,6 +41,10 @@ export interface CoinDcxInstrumentSpec {
   /** Maintenance margin / safety percentage (e.g. 1.5 means 1.5%) */
   safetyPercentage: number;
   liquidationFeePct: number;
+  /** CoinDCX tiered leverage map: leverage -> max position notional in quoteCurrency (USDT) */
+  dynamicPositionLeverageDetails?: Record<string, number> | null;
+  /** CoinDCX tiered maintenance margin map: max position notional (USDT) -> safety margin % */
+  dynamicSafetyMarginDetails?: Record<string, number> | null;
   source: 'COINDCX_LIVE_SPEC' | 'FALLBACK';
 }
 
@@ -51,6 +55,8 @@ export interface CoinDcxOrderAuditInput {
   quantity: number;
   /** Limit price (for LIMIT) or live reference price (for MARKET) in spec.quoteCurrency */
   price: number;
+  /** When true (client UI preview), prefer live `price` over potentially cached `spec.liveMarkPrice` */
+  preferInputPrice?: boolean;
   leverage?: number;
   marginCurrency?: CoinDcxMarginCurrency;
   marginMode?: CoinDcxMarginMode;
@@ -71,7 +77,20 @@ export interface CoinDcxOrderAuditResult {
   quantizedSl: number | null;
   quantizedTp: number | null;
   effectiveLeverage: number;
+  /** Highest leverage allowed for the current order's notional bracket (or pair max when qty=0) */
   maxLeverageAllowed: number;
+  /** Highest leverage supported on this script's lowest position-size tier (e.g. BTC 150x, AAVE 100x, TRUMP 30x) */
+  pairMaxLeverage: number;
+  /** Sorted CoinDCX leverage tiers for this script (e.g. [2,3,4,5,10,15,20,30,40,50,100,150]) */
+  leverageTiers: number[];
+  /** Max position notional (in quoteCurrency USDT) allowed at the chosen leverage, or null if untiered */
+  activeTierMaxNotionalQuote: number | null;
+  /** Max position notional (in walletCurrency) allowed at the chosen leverage, or null if untiered */
+  activeTierMaxNotionalWallet: number | null;
+  /** Effective tiered maintenance margin percentage applied to liquidation calculation */
+  effectiveSafetyMarginPct: number;
+  /** Minimum wallet amount (margin + entry fee) required to open a minimum valid order at effectiveLeverage */
+  minOrderPayWallet: number;
   marginMode: CoinDcxMarginMode;
   walletCurrency: string;
   fxRateApplied: number;
@@ -103,11 +122,11 @@ export function countStepDecimals(step: number): number {
   if (expMatch) {
     const exp = Number(expMatch[1]);
     const mantissa = s.split('e')[0].replace('.', '').replace(/0+$/, '');
-    return Math.min(8, Math.max(exp, mantissa.length - 1 + exp));
+    return Math.min(12, Math.max(exp, mantissa.length - 1 + exp));
   }
   const fixed = step.toString();
   const idx = fixed.indexOf('.');
-  return idx >= 0 ? Math.min(8, fixed.length - idx - 1) : 0;
+  return idx >= 0 ? Math.min(12, fixed.length - idx - 1) : 0;
 }
 
 /**
@@ -120,8 +139,10 @@ export function quantizeDownToStep(value: number, step: number): number {
   const decimals = countStepDecimals(step);
   const scale = Math.pow(10, decimals);
   const scaledStep = Math.max(1, Math.round(step * scale));
-  // Add tiny epsilon to avoid float floor glitches like 0.003 / 0.001 === 2.9999999999999996
-  const units = Math.floor((value * scale + 1e-7) / scaledStep);
+  // Relative IEEE-754 tolerance (e.g. 0.003 / 0.001 = 2.9999999999999996) without ever rounding 0.99999995 up to 1
+  const scaledVal = value * scale;
+  const relEps = 1e-12 * Math.max(1, Math.abs(scaledVal));
+  const units = Math.floor((scaledVal + relEps) / scaledStep);
   return Number(((units * scaledStep) / scale).toFixed(decimals));
 }
 
@@ -138,6 +159,112 @@ export function quantizeNearestTick(value: number, tick: number): number {
   return Number((Math.max(1, units) * scaledTick / scale).toFixed(decimals));
 }
 
+export interface CoinDcxLeverageTierEntry {
+  leverage: number;
+  maxNotionalQuote: number;
+}
+
+export function parseCoinDcxDynamicLeverageTiers(
+  details?: Record<string, number> | null,
+): CoinDcxLeverageTierEntry[] {
+  if (!details || typeof details !== 'object') return [];
+  const entries: CoinDcxLeverageTierEntry[] = [];
+  for (const [k, v] of Object.entries(details)) {
+    const lev = Math.floor(Number(k));
+    const maxNotional = Number(v);
+    if (Number.isFinite(lev) && lev >= 1 && Number.isFinite(maxNotional) && maxNotional > 0) {
+      entries.push({ leverage: lev, maxNotionalQuote: maxNotional });
+    }
+  }
+  entries.sort((a, b) => a.leverage - b.leverage);
+  return entries;
+}
+
+/**
+ * Computes CoinDCX's progressive (marginal) tiered Maintenance Margin percentage from
+ * `dynamic_safety_margin_details` (e.g. 50K * 1.5% + 10K * 2% = 950 / 60K = 1.5833%).
+ */
+export function resolveCoinDcxEffectiveSafetyMarginPct(
+  spec: CoinDcxInstrumentSpec,
+  notionalQuote: number,
+): number {
+  const details = spec.dynamicSafetyMarginDetails;
+  if (details && typeof details === 'object') {
+    const tiers: Array<{ maxNotional: number; pct: number }> = [];
+    for (const [k, v] of Object.entries(details)) {
+      if (!k.trim()) continue;
+      const cap = Number(k);
+      const pct = Number(v);
+      if (Number.isFinite(cap) && cap > 0 && Number.isFinite(pct) && pct > 0) {
+        tiers.push({ maxNotional: cap, pct });
+      }
+    }
+    if (tiers.length > 0) {
+      tiers.sort((a, b) => a.maxNotional - b.maxNotional);
+      const refNotional = Number.isFinite(notionalQuote) && notionalQuote > 0 ? notionalQuote : 1;
+      let remaining = refNotional;
+      let prevCap = 0;
+      let weightedMaint = 0;
+      for (const t of tiers) {
+        if (remaining <= 0) break;
+        const sliceCap = Math.max(0, t.maxNotional - prevCap);
+        const slice = Math.min(remaining, sliceCap);
+        weightedMaint += slice * t.pct;
+        remaining -= slice;
+        prevCap = t.maxNotional;
+      }
+      if (remaining > 0) {
+        weightedMaint += remaining * tiers[tiers.length - 1].pct;
+      }
+      return Number((weightedMaint / refNotional).toFixed(4));
+    }
+  }
+  return Number.isFinite(spec.safetyPercentage) && spec.safetyPercentage > 0 ? spec.safetyPercentage : 1.5;
+}
+
+export function resolveCoinDcxDynamicLeverageInfo(
+  spec: CoinDcxInstrumentSpec,
+  side: 'BUY' | 'SELL',
+  notionalQuote = 0,
+): {
+  pairMaxLeverage: number;
+  bracketMaxLeverage: number;
+  tiers: CoinDcxLeverageTierEntry[];
+} {
+  if (spec.marketType !== 'FUTURES') {
+    return { pairMaxLeverage: 1, bracketMaxLeverage: 1, tiers: [] };
+  }
+  const rawStatic = Number(side === 'BUY' ? spec.maxLeverageLong : spec.maxLeverageShort);
+  const staticMax = Number.isFinite(rawStatic) && rawStatic >= 1 ? Math.floor(rawStatic) : 1;
+  const tiers = parseCoinDcxDynamicLeverageTiers(spec.dynamicPositionLeverageDetails);
+  if (tiers.length === 0) {
+    return { pairMaxLeverage: staticMax, bracketMaxLeverage: staticMax, tiers: [] };
+  }
+  const pairMaxLeverage = tiers[tiers.length - 1].leverage;
+  if (!Number.isFinite(notionalQuote) || notionalQuote <= 0) {
+    return { pairMaxLeverage, bracketMaxLeverage: pairMaxLeverage, tiers };
+  }
+  // Find highest leverage tier whose maxNotionalQuote covers this order's notionalQuote
+  let bracketMax = 0;
+  for (let i = tiers.length - 1; i >= 0; i -= 1) {
+    if (notionalQuote <= tiers[i].maxNotionalQuote + 1e-6) {
+      bracketMax = tiers[i].leverage;
+      break;
+    }
+  }
+  return { pairMaxLeverage, bracketMaxLeverage: bracketMax, tiers };
+}
+
+export function resolveCoinDcxMaxNotionalForLeverage(
+  tiers: CoinDcxLeverageTierEntry[],
+  leverage: number,
+): number | null {
+  if (!tiers.length || leverage < 1) return null;
+  if (leverage === 1) return tiers[0].maxNotionalQuote;
+  const match = tiers.find((t) => t.leverage >= leverage);
+  return match ? match.maxNotionalQuote : tiers[tiers.length - 1].maxNotionalQuote;
+}
+
 export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcxOrderAuditResult {
   const { spec, side, orderType } = input;
   const isFutures = spec.marketType === 'FUTURES';
@@ -151,17 +278,6 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
     blockingErrors.push(`${spec.pair} is in exit-only mode on CoinDCX (new positions disabled).`);
   }
 
-  const maxLeverageAllowed = isFutures
-    ? Math.max(1, Math.floor(side === 'BUY' ? spec.maxLeverageLong : spec.maxLeverageShort))
-    : 1;
-  const requestedLev = Math.round(Number(input.leverage || 1));
-  const effectiveLeverage = isFutures ? Math.min(maxLeverageAllowed, Math.max(1, requestedLev || 1)) : 1;
-  if (isFutures && requestedLev > maxLeverageAllowed) {
-    blockingErrors.push(
-      `Max leverage for ${spec.pair} (${side}) on CoinDCX is ${maxLeverageAllowed}x (requested ${requestedLev}x).`,
-    );
-  }
-
   const marginCurrency: CoinDcxMarginCurrency = isFutures
     ? input.marginCurrency || spec.marginCurrency || 'INR'
     : spec.quoteCurrency.toUpperCase() === 'INR'
@@ -169,6 +285,13 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
       : 'USDT';
   const marginMode: CoinDcxMarginMode = input.marginMode === 'crossed' ? 'crossed' : 'isolated';
   const walletCurrency = isFutures ? marginCurrency : spec.quoteCurrency.toUpperCase();
+
+  // CoinDCX official Futures rule: Cross margin is supported ONLY on USDT-margined Futures
+  if (isFutures && marginCurrency === 'INR' && marginMode === 'crossed') {
+    blockingErrors.push(
+      'Cross margin is only supported on USDT-margined CoinDCX Futures. Switch to Isolated margin or USDT wallet.',
+    );
+  }
 
   // FX rate: Futures pairs (B-BTC_USDT) are quoted in USDT; INR wallet multiplies by CoinDCX official USDTINR rate
   let fxRateApplied = 1;
@@ -215,7 +338,9 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
   const refRawPrice =
     orderType === 'LIMIT'
       ? Number(input.price)
-      : Number(spec.liveMarkPrice || spec.livePrice || input.price);
+      : input.preferInputPrice && Number.isFinite(Number(input.price)) && Number(input.price) > 0
+        ? Number(input.price)
+        : Number(spec.liveMarkPrice || spec.livePrice || input.price);
   const quantizedPrice = quantizeNearestTick(refRawPrice, spec.priceIncrement);
   if (!Number.isFinite(quantizedPrice) || quantizedPrice <= 0) {
     blockingErrors.push('Valid live/limit price is required.');
@@ -230,23 +355,72 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
 
   const notionalQuote = quantizedQty * quantizedPrice;
   if (spec.minNotional > 0 && quantizedQty > 0 && quantizedPrice > 0 && notionalQuote < spec.minNotional - 1e-6) {
-    const minQtyForNotional =
-      Math.ceil((spec.minNotional / quantizedPrice) / Math.max(spec.quantityIncrement, 1e-8)) *
-      Math.max(spec.quantityIncrement, 1e-8);
+    const step = Math.max(spec.quantityIncrement, 1e-12);
+    const minQtyForNotional = Math.ceil(spec.minNotional / quantizedPrice / step - 1e-10) * step;
     blockingErrors.push(
       `Order value (${notionalQuote.toFixed(2)} ${spec.quoteCurrency}) is below CoinDCX minimum (${spec.minNotional} ${spec.quoteCurrency}). Try >= ${Number(minQtyForNotional.toFixed(countStepDecimals(spec.quantityIncrement)))} ${spec.baseCurrency}.`,
     );
   }
 
-  // Validate SL / TP strictly
-  const rawSl = typeof input.slPrice === 'number' && Number.isFinite(input.slPrice) && input.slPrice > 0 ? input.slPrice : null;
-  const rawTp = typeof input.tpPrice === 'number' && Number.isFinite(input.tpPrice) && input.tpPrice > 0 ? input.tpPrice : null;
+  // Dynamic per-script & per-position-size CoinDCX leverage validation
+  const levInfo = resolveCoinDcxDynamicLeverageInfo(spec, side, notionalQuote);
+  const pairMaxLeverage = levInfo.pairMaxLeverage;
+  const maxLeverageAllowed = levInfo.bracketMaxLeverage;
+  const leverageTiers = levInfo.tiers.map((t) => t.leverage);
+  const requestedLev = Math.round(Number(input.leverage || 1));
+  const effectiveLeverage = isFutures ? Math.min(pairMaxLeverage, Math.max(1, requestedLev || 1)) : 1;
+  const activeTierMaxNotionalQuote = isFutures
+    ? resolveCoinDcxMaxNotionalForLeverage(levInfo.tiers, effectiveLeverage)
+    : null;
+  const activeTierMaxNotionalWallet =
+    activeTierMaxNotionalQuote !== null ? Number((activeTierMaxNotionalQuote * fxRateApplied).toFixed(2)) : null;
+
+  if (isFutures && requestedLev > pairMaxLeverage) {
+    blockingErrors.push(
+      `Max leverage for ${spec.pair} (${side}) on CoinDCX is ${pairMaxLeverage}x (requested ${requestedLev}x).`,
+    );
+  } else if (isFutures && notionalQuote > 0 && maxLeverageAllowed === 0) {
+    const maxCap = levInfo.tiers[0]?.maxNotionalQuote ?? 0;
+    const sym = walletCurrency === 'INR' ? '₹' : '$';
+    blockingErrors.push(
+      `Order exceeds CoinDCX maximum position size for ${spec.pair} (${sym}${(maxCap * fxRateApplied).toFixed(0)} / $${maxCap.toLocaleString('en-US')}) — reduce quantity.`,
+    );
+  } else if (
+    isFutures &&
+    notionalQuote > 0 &&
+    ((activeTierMaxNotionalQuote !== null && notionalQuote > activeTierMaxNotionalQuote + 1e-6) ||
+      effectiveLeverage > maxLeverageAllowed)
+  ) {
+    const sym = walletCurrency === 'INR' ? '₹' : '$';
+    const maxW = activeTierMaxNotionalQuote !== null ? (activeTierMaxNotionalQuote * fxRateApplied).toFixed(0) : '0';
+    blockingErrors.push(
+      `At ${effectiveLeverage}x, CoinDCX max position for ${spec.pair} is ${sym}${maxW} ($${(activeTierMaxNotionalQuote ?? 0).toLocaleString('en-US')}) — lower leverage to <= ${maxLeverageAllowed}x or reduce qty.`,
+    );
+  }
+
+  // Validate SL / TP strictly — never silently drop invalid non-null values
+  const hasSlInput = input.slPrice !== undefined && input.slPrice !== null;
+  const hasTpInput = input.tpPrice !== undefined && input.tpPrice !== null;
+  const numSl = hasSlInput ? Number(input.slPrice) : null;
+  const numTp = hasTpInput ? Number(input.tpPrice) : null;
+  if (hasSlInput && (!Number.isFinite(numSl) || (numSl as number) <= 0)) {
+    blockingErrors.push('Invalid Stop Loss price — enter a positive number or clear SL.');
+  }
+  if (hasTpInput && (!Number.isFinite(numTp) || (numTp as number) <= 0)) {
+    blockingErrors.push('Invalid Take Profit price — enter a positive number or clear TP.');
+  }
+  const rawSl = numSl !== null && Number.isFinite(numSl) && numSl > 0 ? numSl : null;
+  const rawTp = numTp !== null && Number.isFinite(numTp) && numTp > 0 ? numTp : null;
   const quantizedSl = rawSl !== null ? quantizeNearestTick(rawSl, spec.priceIncrement) : null;
   const quantizedTp = rawTp !== null ? quantizeNearestTick(rawTp, spec.priceIncrement) : null;
 
   if (!isFutures && (quantizedSl !== null || quantizedTp !== null)) {
     warnings.push(
       'CoinDCX Spot API does not attach automatic SL/TP on entry orders. Manage SL/TP manually or use CoinDCX Futures.',
+    );
+  } else if (isFutures && orderType === 'LIMIT' && (quantizedSl !== null || quantizedTp !== null)) {
+    warnings.push(
+      'CoinDCX Futures LIMIT orders cannot attach TP/SL before fill — set TP/SL from Trade → Live Positions once filled.',
     );
   }
   if (isFutures && quantizedPrice > 0) {
@@ -279,9 +453,17 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
     : side === 'BUY'
       ? notionalWallet
       : 0;
-  const feeRatePct = orderType === 'LIMIT' ? spec.makerFeePct : spec.takerFeePct;
+  // Marketable LIMIT orders crossing live price execute as Taker on CoinDCX (no post-only)
+  const liveRefForFee = Number(spec.liveMarkPrice || spec.livePrice || 0);
+  const isMarketableLimit =
+    orderType === 'LIMIT' &&
+    liveRefForFee > 0 &&
+    ((side === 'BUY' && quantizedPrice >= liveRefForFee) || (side === 'SELL' && quantizedPrice <= liveRefForFee));
+  const feeRatePct = orderType === 'LIMIT' && !isMarketableLimit ? spec.makerFeePct : spec.takerFeePct;
   const estEntryFeeWallet = notionalWallet * (feeRatePct / 100);
-  const estSpotSellTdsWallet = !isFutures && side === 'SELL' ? notionalWallet * 0.01 : 0;
+  // Indian Section 194S 1% VDA TDS applies on INR Spot SELL and BOTH sides of Crypto-to-Crypto (USDT) Spot trades
+  const isSpotTdsApplicable = !isFutures && (side === 'SELL' || spec.quoteCurrency.toUpperCase() !== 'INR');
+  const estSpotSellTdsWallet = isSpotTdsApplicable ? Math.max(0, notionalWallet - estEntryFeeWallet) * 0.01 : 0;
   const totalRequiredWallet =
     isFutures || side === 'BUY' ? initialMarginWallet + estEntryFeeWallet : 0;
 
@@ -309,20 +491,41 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
     }
   }
 
-  // Isolated Liquidation Price estimate (includes CoinDCX maintenance margin `safety_percentage`)
-  let estLiquidationPrice: number | null = null;
-  if (isFutures && quantizedPrice > 0 && effectiveLeverage >= 1) {
-    const mmr = Math.max(0.004, Math.min(0.2, (spec.safetyPercentage || 1.5) / 100));
-    const rawLiq =
-      side === 'BUY'
-        ? quantizedPrice * (1 - 1 / effectiveLeverage + mmr)
-        : quantizedPrice * (1 + 1 / effectiveLeverage - mmr);
-    estLiquidationPrice = rawLiq > 0 ? quantizeNearestTick(rawLiq, spec.priceIncrement) : null;
+  // Minimum valid wallet outlay (ceiled to cent so displayed Min ₹ always passes CoinDCX validation)
+  let minOrderPayWallet = 0;
+  if (quantizedPrice > 0 && (isFutures || side === 'BUY')) {
+    const step = Math.max(spec.quantityIncrement, 1e-12);
+    const minByNotional =
+      spec.minNotional > 0 ? Math.ceil(spec.minNotional / quantizedPrice / step - 1e-10) * step : 0;
+    const minValidQty = Math.max(spec.minQuantity, minByNotional);
+    const minNotionalWallet = minValidQty * quantizedPrice * fxRateApplied;
+    const minMargin = isFutures ? minNotionalWallet / effectiveLeverage : minNotionalWallet;
+    const minFee = minNotionalWallet * (feeRatePct / 100);
+    minOrderPayWallet = Math.ceil((minMargin + minFee) * 100 - 1e-9) / 100;
   }
 
-  // Net SL / TP P&L in wallet currency (including entry + taker exit fee)
-  const exitTakerFeeWallet = notionalWallet * (spec.takerFeePct / 100);
-  const roundTripFeeWallet = estEntryFeeWallet + exitTakerFeeWallet;
+  // Isolated Liquidation Price estimate using CoinDCX progressive tiered `dynamic_safety_margin_details`
+  const effectiveSafetyMarginPct = isFutures
+    ? resolveCoinDcxEffectiveSafetyMarginPct(spec, notionalQuote)
+    : 0;
+  let estLiquidationPrice: number | null = null;
+  if (isFutures && marginMode === 'isolated' && quantizedPrice > 0 && effectiveLeverage >= 1) {
+    const mmr = Math.max(0.0025, Math.min(0.2, effectiveSafetyMarginPct / 100));
+    const netBuffer = 1 / effectiveLeverage - mmr;
+    if (netBuffer <= 0) {
+      warnings.push(
+        `At ${effectiveLeverage}x, initial margin (${(100 / effectiveLeverage).toFixed(2)}%) is at/below maintenance margin (${effectiveSafetyMarginPct.toFixed(2)}%) — immediate liquidation risk.`,
+      );
+    } else {
+      const rawLiq =
+        side === 'BUY'
+          ? quantizedPrice * (1 - netBuffer)
+          : quantizedPrice * (1 + netBuffer);
+      estLiquidationPrice = rawLiq > 0 ? quantizeNearestTick(rawLiq, spec.priceIncrement) : null;
+    }
+  }
+
+  // Net SL / TP P&L in wallet currency (entry fee on entry notional + exit taker fee on actual exit notional)
   let estSlPnlWallet: number | null = null;
   let estTpPnlWallet: number | null = null;
   if (isFutures && quantizedPrice > 0 && quantizedQty > 0) {
@@ -331,14 +534,16 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
         side === 'BUY'
           ? (quantizedSl - quantizedPrice) * quantizedQty
           : (quantizedPrice - quantizedSl) * quantizedQty;
-      estSlPnlWallet = Number((grossQuote * fxRateApplied - roundTripFeeWallet).toFixed(2));
+      const slExitFeeWallet = quantizedSl * quantizedQty * fxRateApplied * (spec.takerFeePct / 100);
+      estSlPnlWallet = Number((grossQuote * fxRateApplied - estEntryFeeWallet - slExitFeeWallet).toFixed(2));
     }
     if (quantizedTp !== null) {
       const grossQuote =
         side === 'BUY'
           ? (quantizedTp - quantizedPrice) * quantizedQty
           : (quantizedPrice - quantizedTp) * quantizedQty;
-      estTpPnlWallet = Number((grossQuote * fxRateApplied - roundTripFeeWallet).toFixed(2));
+      const tpExitFeeWallet = quantizedTp * quantizedQty * fxRateApplied * (spec.takerFeePct / 100);
+      estTpPnlWallet = Number((grossQuote * fxRateApplied - estEntryFeeWallet - tpExitFeeWallet).toFixed(2));
     }
   }
 
@@ -348,8 +553,12 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
   if (isFutures && effectiveLeverage >= 10) {
     warnings.push(`High leverage (${effectiveLeverage}x) carries tight liquidation risk.`);
   }
-  if (!isFutures && side === 'SELL') {
-    warnings.push('Indian Spot crypto sells are subject to 1% VDA TDS on CoinDCX.');
+  if (isSpotTdsApplicable) {
+    warnings.push(
+      spec.quoteCurrency.toUpperCase() === 'INR'
+        ? 'Indian Spot crypto sells are subject to 1% VDA TDS on CoinDCX.'
+        : 'Indian crypto-to-crypto (USDT) Spot trades are subject to 1% VDA TDS on CoinDCX.',
+    );
   }
 
   return {
@@ -362,6 +571,12 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
     quantizedTp,
     effectiveLeverage,
     maxLeverageAllowed,
+    pairMaxLeverage,
+    leverageTiers,
+    activeTierMaxNotionalQuote,
+    activeTierMaxNotionalWallet,
+    effectiveSafetyMarginPct,
+    minOrderPayWallet,
     marginMode,
     walletCurrency,
     fxRateApplied,
