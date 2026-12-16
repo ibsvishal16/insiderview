@@ -60,6 +60,16 @@ public class InsiderviewNativePlugin extends Plugin {
     @Override
     public void load() {
         super.load();
+        // Register the alert notification channel eagerly so Android 8+ background FCM pushes
+        // targeting insiderview_price_alerts work even before the user visits in-app settings.
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                ensureAlertNotificationChannel(ctx);
+            }
+        } catch (Exception ignored) {
+            // Never block native plugin startup if notification channel setup fails on older ROMs
+        }
         // Clean up old cached update APKs silently on startup (keeps phone storage clean)
         updateExecutor.execute(this::pruneStaleUpdateCache);
     }
@@ -170,13 +180,17 @@ public class InsiderviewNativePlugin extends Plugin {
         try {
             Uri uri = Uri.parse(rawUrl);
             String host = uri.getHost();
+            String path = uri.getPath();
             if (host == null) return false;
             String lower = host.toLowerCase(Locale.US);
+            if (lower.equals("github.com") || lower.equals("www.github.com")) {
+                return path != null && path.toLowerCase(Locale.US).startsWith("/ibsvishal16/insiderview/");
+            }
             return (
-                lower.equals("github.com") ||
-                lower.endsWith(".github.com") ||
+                lower.equals("objects.githubusercontent.com") ||
+                lower.equals("release-assets.githubusercontent.com") ||
                 lower.endsWith(".githubusercontent.com") ||
-                lower.endsWith(".workers.dev")
+                lower.equals("insiderview-cloud-sync.insiderview-app.workers.dev")
             );
         } catch (Exception e) {
             return false;
@@ -248,7 +262,7 @@ public class InsiderviewNativePlugin extends Plugin {
         return true;
     }
 
-    private void launchPackageInstaller(Context ctx, File apkFile) {
+    private void launchPackageInstallerAndResolve(Context ctx, File apkFile, PluginCall call, long finalSize) {
         Uri apkUri = FileProvider.getUriForFile(
             ctx,
             ctx.getPackageName() + ".updateprovider",
@@ -256,36 +270,47 @@ public class InsiderviewNativePlugin extends Plugin {
         );
         Intent intent = new Intent(Intent.ACTION_VIEW);
         intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         Activity activity = getActivity();
-        if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            activity.runOnUiThread(() -> {
-                try {
-                    activity.startActivity(intent);
-                } catch (Exception ex) {
-                    try {
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        ctx.startActivity(intent);
-                    } catch (Exception fallbackEx) {
-                        emitUpdateProgress(
-                            "error",
-                            0,
-                            0,
-                            0,
-                            "Unable to open Android Package Installer: " + fallbackEx.getMessage()
-                        );
-                    }
-                }
-            });
-        } else {
-            try {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(intent);
-            } catch (Exception ex) {
-                emitUpdateProgress("error", 0, 0, 0, "Unable to open Android Package Installer: " + ex.getMessage());
-            }
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            String msg = "App is in background — reopen Insiderview to launch the update installer.";
+            emitUpdateProgress("error", 0, 0, 0, msg);
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("stage", "error");
+            ret.put("error", msg);
+            call.resolve(ret);
+            return;
         }
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing() || activity.isDestroyed()) {
+                String msg = "App is closing — reopen Insiderview to install update.";
+                emitUpdateProgress("error", 0, 0, 0, msg);
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                ret.put("stage", "error");
+                ret.put("error", msg);
+                call.resolve(ret);
+                return;
+            }
+            try {
+                activity.startActivity(intent);
+                emitUpdateProgress("installing", 100, finalSize, finalSize, null);
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("stage", "installing");
+                ret.put("downloadedBytes", finalSize);
+                call.resolve(ret);
+            } catch (Exception ex) {
+                String msg = "Unable to open Android Package Installer: " + ex.getMessage();
+                emitUpdateProgress("error", 0, 0, 0, msg);
+                JSObject ret = new JSObject();
+                ret.put("ok", false);
+                ret.put("stage", "error");
+                ret.put("error", msg);
+                call.resolve(ret);
+            }
+        });
     }
 
     @PluginMethod
@@ -330,42 +355,56 @@ public class InsiderviewNativePlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        Context ctx = getContext();
-        String version = call.getString("version", "latest");
-        File apkFile = getUpdateApkFile(ctx, version);
-        if (!isValidApkArchive(ctx, apkFile)) {
-            if (apkFile.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                apkFile.delete();
-            }
-            JSObject ret = new JSObject();
-            ret.put("ok", false);
-            ret.put("stage", "not_cached");
-            ret.put("error", "Cached update APK not found. Tap Update Now to download.");
-            call.resolve(ret);
-            return;
-        }
-        if (!canRequestPackageInstallsSafe(ctx)) {
-            emitUpdateProgress("permission_required", 100, apkFile.length(), apkFile.length(), null);
-            JSObject ret = new JSObject();
-            ret.put("ok", false);
-            ret.put("stage", "permission_required");
-            call.resolve(ret);
-            return;
-        }
-        try {
-            launchPackageInstaller(ctx, apkFile);
-            emitUpdateProgress("installing", 100, apkFile.length(), apkFile.length(), null);
-            JSObject ret = new JSObject();
-            ret.put("ok", true);
-            ret.put("stage", "installing");
-            call.resolve(ret);
-        } catch (Exception e) {
-            emitUpdateProgress("error", 0, 0, 0, e.getMessage());
+        final Context rawCtx = getContext();
+        if (rawCtx == null) {
             JSObject ret = new JSObject();
             ret.put("ok", false);
             ret.put("stage", "error");
-            ret.put("error", "Failed to launch installer: " + e.getMessage());
+            ret.put("error", "Android context unavailable.");
+            call.resolve(ret);
+            return;
+        }
+        final Context ctx = rawCtx.getApplicationContext();
+        final String version = call.getString("version", "latest");
+        try {
+            updateExecutor.execute(() -> {
+                try {
+                    File apkFile = getUpdateApkFile(ctx, version);
+                    if (!isValidApkArchive(ctx, apkFile)) {
+                        if (apkFile.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            apkFile.delete();
+                        }
+                        JSObject ret = new JSObject();
+                        ret.put("ok", false);
+                        ret.put("stage", "not_cached");
+                        ret.put("error", "Cached update APK not found. Tap Update Now to download.");
+                        call.resolve(ret);
+                        return;
+                    }
+                    if (!canRequestPackageInstallsSafe(ctx)) {
+                        emitUpdateProgress("permission_required", 100, apkFile.length(), apkFile.length(), null);
+                        JSObject ret = new JSObject();
+                        ret.put("ok", false);
+                        ret.put("stage", "permission_required");
+                        call.resolve(ret);
+                        return;
+                    }
+                    launchPackageInstallerAndResolve(ctx, apkFile, call, apkFile.length());
+                } catch (Exception e) {
+                    emitUpdateProgress("error", 0, 0, 0, e.getMessage());
+                    JSObject ret = new JSObject();
+                    ret.put("ok", false);
+                    ret.put("stage", "error");
+                    ret.put("error", "Failed to launch installer: " + e.getMessage());
+                    call.resolve(ret);
+                }
+            });
+        } catch (Exception ex) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("stage", "error");
+            ret.put("error", "Updater worker unavailable: " + ex.getMessage());
             call.resolve(ret);
         }
     }
@@ -394,6 +433,15 @@ public class InsiderviewNativePlugin extends Plugin {
             call.resolve(ret);
             return;
         }
+        final Context rawCtx = getContext();
+        if (rawCtx == null) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("stage", "error");
+            ret.put("error", "Android context unavailable.");
+            call.resolve(ret);
+            return;
+        }
         if (!isDownloadingUpdate.compareAndSet(false, true)) {
             JSObject ret = new JSObject();
             ret.put("ok", false);
@@ -403,8 +451,9 @@ public class InsiderviewNativePlugin extends Plugin {
             return;
         }
 
-        final Context ctx = getContext().getApplicationContext();
-        updateExecutor.execute(() -> {
+        final Context ctx = rawCtx.getApplicationContext();
+        try {
+            updateExecutor.execute(() -> {
             File targetFile = getUpdateApkFile(ctx, version);
             File partFile = new File(targetFile.getAbsolutePath() + ".part");
             try {
@@ -433,6 +482,7 @@ public class InsiderviewNativePlugin extends Plugin {
                     // Follow up to 6 HTTPS redirects cleanly (GitHub Releases -> CDN signed asset URL)
                     String currentUrl = urlStr;
                     HttpURLConnection conn = null;
+                    int statusCode = -1;
                     for (int hop = 0; hop < 6; hop++) {
                         URL u = new URL(currentUrl);
                         conn = (HttpURLConnection) u.openConnection();
@@ -450,6 +500,7 @@ public class InsiderviewNativePlugin extends Plugin {
                         ) {
                             String location = conn.getHeaderField("Location");
                             conn.disconnect();
+                            conn = null;
                             if (location == null || location.isEmpty()) {
                                 throw new Exception("Empty redirect while downloading APK.");
                             }
@@ -460,13 +511,13 @@ public class InsiderviewNativePlugin extends Plugin {
                             }
                             continue;
                         }
+                        statusCode = code;
                         break;
                     }
 
-                    if (conn == null) {
-                        throw new Exception("Unable to connect to update server.");
+                    if (conn == null || statusCode < 0) {
+                        throw new Exception("Too many redirects while connecting to update server.");
                     }
-                    int statusCode = conn.getResponseCode();
                     if (statusCode < 200 || statusCode >= 300) {
                         conn.disconnect();
                         throw new Exception("Update server returned HTTP " + statusCode);
@@ -485,6 +536,9 @@ public class InsiderviewNativePlugin extends Plugin {
                         byte[] buf = new byte[16384];
                         int read;
                         while ((read = in.read(buf)) != -1) {
+                            if (Thread.currentThread().isInterrupted()) {
+                                throw new InterruptedException("APK update download cancelled.");
+                            }
                             out.write(buf, 0, read);
                             downloadedBytes += read;
                             long now = System.currentTimeMillis();
@@ -534,13 +588,7 @@ public class InsiderviewNativePlugin extends Plugin {
                     return;
                 }
 
-                launchPackageInstaller(ctx, targetFile);
-                emitUpdateProgress("installing", 100, finalSize, finalSize, null);
-                JSObject ret = new JSObject();
-                ret.put("ok", true);
-                ret.put("stage", "installing");
-                ret.put("downloadedBytes", finalSize);
-                call.resolve(ret);
+                launchPackageInstallerAndResolve(ctx, targetFile, call, finalSize);
             } catch (Exception e) {
                 if (partFile.exists()) {
                     //noinspection ResultOfMethodCallIgnored
@@ -557,6 +605,14 @@ public class InsiderviewNativePlugin extends Plugin {
                 isDownloadingUpdate.set(false);
             }
         });
+        } catch (Exception submitEx) {
+            isDownloadingUpdate.set(false);
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("stage", "error");
+            ret.put("error", "Updater worker unavailable: " + submitEx.getMessage());
+            call.resolve(ret);
+        }
     }
 
     @PluginMethod
@@ -599,10 +655,14 @@ public class InsiderviewNativePlugin extends Plugin {
                 call.reject("Activity unavailable");
                 return;
             }
-            act.setRequestedOrientation(targetOrientation);
-            JSObject ret = new JSObject();
-            ret.put("ok", true);
-            call.resolve(ret);
+            try {
+                act.setRequestedOrientation(targetOrientation);
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                call.resolve(ret);
+            } catch (Exception ex) {
+                call.reject("Unable to change orientation: " + ex.getMessage());
+            }
         });
     }
 
@@ -619,9 +679,10 @@ public class InsiderviewNativePlugin extends Plugin {
             return;
         }
         if (getPermissionState("notifications") == PermissionState.GRANTED) {
+            boolean enabled = NotificationManagerCompat.from(ctx).areNotificationsEnabled();
             JSObject ret = new JSObject();
-            ret.put("granted", true);
-            ret.put("status", "granted");
+            ret.put("granted", enabled);
+            ret.put("status", enabled ? "granted" : "disabled");
             call.resolve(ret);
             return;
         }
@@ -630,10 +691,12 @@ public class InsiderviewNativePlugin extends Plugin {
 
     @PermissionCallback
     private void notificationsPermissionCallback(PluginCall call) {
-        boolean granted = getPermissionState("notifications") == PermissionState.GRANTED;
+        Context ctx = getContext();
+        boolean permGranted = getPermissionState("notifications") == PermissionState.GRANTED;
+        boolean enabled = permGranted && (ctx == null || NotificationManagerCompat.from(ctx).areNotificationsEnabled());
         JSObject ret = new JSObject();
-        ret.put("granted", granted);
-        ret.put("status", granted ? "granted" : "denied");
+        ret.put("granted", enabled);
+        ret.put("status", enabled ? "granted" : (permGranted ? "disabled" : "denied"));
         call.resolve(ret);
     }
 

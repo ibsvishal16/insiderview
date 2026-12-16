@@ -116,6 +116,10 @@ export const MobileDrawingSettingsModal: React.FC<{
   }>({ active: false, startX: 0, startY: 0, originX: 0, originY: 0, pointerId: null });
 
   useEffect(() => {
+    if (colorRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(colorRafRef.current);
+      colorRafRef.current = null;
+    }
     if (open) {
       setDragOffset({ x: 0, y: 0 });
       dragStateRef.current.active = false;
@@ -281,6 +285,7 @@ export const MobileDrawingSettingsModal: React.FC<{
             dragStateRef.current.active = false;
           }}
           onTouchStart={(e) => {
+            if (typeof window !== 'undefined' && 'PointerEvent' in window && dragStateRef.current.active) return;
             const t = e.touches[0];
             if (!t) return;
             e.stopPropagation();
@@ -294,12 +299,14 @@ export const MobileDrawingSettingsModal: React.FC<{
             };
           }}
           onTouchMove={(e) => {
+            if (dragStateRef.current.pointerId !== null) return;
             const t = e.touches[0];
             if (!t || !dragStateRef.current.active) return;
             e.stopPropagation();
             applySheetDragMove(t.clientX, t.clientY);
           }}
           onTouchEnd={() => {
+            if (dragStateRef.current.pointerId !== null) return;
             dragStateRef.current.active = false;
           }}
           style={{

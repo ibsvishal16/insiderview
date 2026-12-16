@@ -118,26 +118,49 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
     let activeAbort: AbortController | null = null;
 
     const pullDepth = async () => {
-      if (cancelled || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       activeAbort?.abort();
       const controller = new AbortController();
       activeAbort = controller;
-      const res = await fetchFyersCentralDepthFromWorker(workerBaseUrl, rawSym, controller.signal, effectiveLiveMarket);
-      if (!cancelled && res) {
-        setLiveFyersDepth(res);
+      try {
+        const res = await fetchFyersCentralDepthFromWorker(workerBaseUrl, rawSym, controller.signal, effectiveLiveMarket);
+        if (!cancelled && res) {
+          setLiveFyersDepth(res);
+        }
+      } catch {
+        // Non-fatal network error — retry on next poll
       }
       if (!cancelled && effectiveLiveMarket && typeof window !== 'undefined') {
+        if (timerId !== null) window.clearTimeout(timerId);
         timerId = window.setTimeout(() => {
           void pullDepth();
-        }, 3_000);
+        }, 2_000);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (cancelled || typeof document === 'undefined') return;
+      if (document.visibilityState === 'visible') {
+        if (timerId !== null && typeof window !== 'undefined') {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+        void pullDepth();
       }
     };
 
     void pullDepth();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
     return () => {
       cancelled = true;
       activeAbort?.abort();
       if (timerId !== null && typeof window !== 'undefined') window.clearTimeout(timerId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   }, [isNse, workerBaseUrl, isOnline, depthOpen, effectiveLiveMarket, leg.symbol]);
 
@@ -268,11 +291,16 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
   );
 
   const currency: 'INR' | 'USD' = 'INR';
+  const quotePrefix = isNse ? '₹' : '$';
   const qtyLocale = isNse ? 'en-IN' : 'en-US';
   const fmtPx = (v: number) => {
     if (!Number.isFinite(v) || v <= 0) return '—';
     if (!isNse && v < 1) return v.toFixed(4);
     return v.toFixed(2);
+  };
+  const fmtQuotedPx = (v: number) => {
+    const raw = fmtPx(v);
+    return raw === '—' ? raw : `${quotePrefix}${raw}`;
   };
   const safeChange = Number.isFinite(depth.change) ? depth.change : 0;
   const safeChangePct = Number.isFinite(depth.changePct) ? depth.changePct : 0;
@@ -377,7 +405,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                 data-testid="strike-sheet-ltp"
                 style={{ fontSize: 24, fontWeight: 900, color: P.textStrong, lineHeight: 1.1 }}
               >
-                {fmtPx(effectiveLtp)}
+                {fmtQuotedPx(effectiveLtp)}
               </span>
               <span
                 style={{
@@ -404,7 +432,7 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
               />
               <span>{!isOnline ? `OFFLINE · ${provider}` : effectiveLiveMarket ? `LIVE from ${provider}` : `CLOSED from ${provider}`}</span>
               <span>·</span>
-              <span>Spot {Number.isFinite(spotPrice) && spotPrice > 0 ? fmtPx(spotPrice) : '—'}</span>
+              <span>Spot {Number.isFinite(spotPrice) && spotPrice > 0 ? fmtQuotedPx(spotPrice) : '—'}</span>
             </div>
           </div>
 
@@ -433,17 +461,30 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
           {(
             [
-              { side: 'CALL', label: `CALL (CE) · ${fmtPx(activeSide === 'CALL' ? effectiveLtp : row.call.ltp)}`, color: P.red },
-              { side: 'PUT', label: `PUT (PE) · ${fmtPx(activeSide === 'PUT' ? effectiveLtp : row.put.ltp)}`, color: P.green },
+              {
+                side: 'CALL',
+                ltp: activeSide === 'CALL' ? effectiveLtp : row.call.ltp,
+                label: `${isNse ? 'CALL (CE)' : 'CALL'} · ${fmtQuotedPx(activeSide === 'CALL' ? effectiveLtp : row.call.ltp)}`,
+                color: P.red,
+              },
+              {
+                side: 'PUT',
+                ltp: activeSide === 'PUT' ? effectiveLtp : row.put.ltp,
+                label: `${isNse ? 'PUT (PE)' : 'PUT'} · ${fmtQuotedPx(activeSide === 'PUT' ? effectiveLtp : row.put.ltp)}`,
+                color: P.green,
+              },
             ] as const
           ).map((tab) => {
             const active = activeSide === tab.side;
+            const tabDisabled = !active && (!Number.isFinite(tab.ltp) || tab.ltp <= 0);
             return (
               <button
                 key={tab.side}
                 type="button"
+                disabled={tabDisabled}
                 data-testid={`strike-sheet-side-${tab.side.toLowerCase()}`}
                 onClick={() => {
+                  if (tabDisabled) return;
                   triggerMobileHaptic('light', hapticsEnabled);
                   setActiveSide(tab.side);
                 }}
@@ -457,9 +498,10 @@ export const MobileOptionStrikeSheet: React.FC<MobileOptionStrikeSheetProps> = m
                       : 'rgba(16, 185, 129, 0.14)'
                     : P.inputBg,
                   color: active ? tab.color : P.muted,
+                  opacity: tabDisabled ? 0.45 : 1,
                   fontSize: 11.5,
                   fontWeight: 800,
-                  cursor: 'pointer',
+                  cursor: tabDisabled ? 'not-allowed' : 'pointer',
                 }}
               >
                 {tab.label}

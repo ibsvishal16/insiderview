@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -154,6 +154,24 @@ import {
   resolveOptionUnderlyingSpot,
 } from '../services/trading/MobilePaperBrokerEngine';
 import { MobileOptionStrikeSheet } from './MobileOptionStrikeSheet';
+import { MobileCoinDcxConnectModal } from './MobileCoinDcxConnectModal';
+import {
+  MobileCoinDcxOrderConfirmModal,
+  type MobileCoinDcxOrderConfirmRequest,
+} from './MobileCoinDcxLivePanel';
+import {
+  cancelCoinDcxLiveOrderRequest,
+  exitCoinDcxLivePosition,
+  fetchCoinDcxLiveAccountSnapshot,
+  fetchCoinDcxLiveStatus,
+  resolveCoinDcxLiveMarketType,
+  submitCoinDcxLiveOrder,
+  type CoinDcxLiveAccount,
+  type CoinDcxLiveStatus,
+  type CoinDcxMarginCurrency,
+  type CoinDcxMarginMode,
+  type CoinDcxMarketType,
+} from '../services/coindcxLiveClient';
 import type {
   MobileOptionLeg,
   MobileOptionStrikeRow,
@@ -234,6 +252,8 @@ import {
   getMobileTelemetrySnapshot,
   markMobileChartFirstRender,
   registerPushDeviceTokenWithCloud,
+  sendCloudTestPush,
+  unregisterPushDeviceTokenWithCloud,
 } from './mobileTelemetry';
 import {
   loadCachedWebCandles,
@@ -868,10 +888,14 @@ export const MobileApp: React.FC = () => {
   const [alerts, setAlerts] = useState<PriceAlertItem[]>(initial.alerts);
 
   // Responsive viewport mode (Desktop Pro Terminal >= 960px, Mobile Touch UI < 960px)
+  const [mobileFullscreen, setMobileFullscreen] = useState(false);
+  const mobileFullscreenRef = useRef(mobileFullscreen);
+  mobileFullscreenRef.current = mobileFullscreen;
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1280,
   );
-  const isDesktopWeb = viewportWidth >= DESKTOP_BREAKPOINT_PX;
+  // Never flip a native Capacitor phone/tablet or active landscape fullscreen chart into desktop chrome!
+  const isDesktopWeb = !mobileFullscreen && !isNativeCapacitorApp() && viewportWidth >= DESKTOP_BREAKPOINT_PX;
   const mobileKeyboardOpen = useMobileKeyboardVisible(!isDesktopWeb);
   const isDesktopWebRef = useRef(isDesktopWeb);
   isDesktopWebRef.current = isDesktopWeb;
@@ -914,9 +938,6 @@ export const MobileApp: React.FC = () => {
   const [mobilePrimaryTab, setMobilePrimaryTab] = useState<MobilePrimaryTab>('chart');
   const mobilePrimaryTabRef = useRef<MobilePrimaryTab>(mobilePrimaryTab);
   mobilePrimaryTabRef.current = mobilePrimaryTab;
-  const [mobileFullscreen, setMobileFullscreen] = useState(false);
-  const mobileFullscreenRef = useRef(mobileFullscreen);
-  mobileFullscreenRef.current = mobileFullscreen;
   const [favorites, setFavorites] = useState<string[]>(initial.favorites);
   const [vpConfig, setVpConfig] = useState<MobileVolumeProfileConfig>(initial.vpConfig);
   const showMobileVolumeProfile = vpConfig.vrvp;
@@ -1031,10 +1052,29 @@ export const MobileApp: React.FC = () => {
   const [googlePending, setGooglePending] = useState(false);
   const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
+  // Default to false on native Capacitor builds until native diagnostics confirms flavor !== 'play' (prevents Play Store flash)
+  const [allowCoinDcxRealTrading, setAllowCoinDcxRealTrading] = useState(() => !isNativeCapacitorApp());
+  const [allowSelfUpdate, setAllowSelfUpdate] = useState(() => !isNativeCapacitorApp());
+  const allowSelfUpdateRef = useRef(allowSelfUpdate);
+  allowSelfUpdateRef.current = allowSelfUpdate;
+  const [coinDcxLiveStatus, setCoinDcxLiveStatus] = useState<CoinDcxLiveStatus | null>(null);
+  const [coinDcxLiveAccount, setCoinDcxLiveAccount] = useState<CoinDcxLiveAccount | null>(null);
+  const [coinDcxLiveLoading, setCoinDcxLiveLoading] = useState(false);
+  const coinDcxRefreshSeqRef = useRef(0);
+  const inFlightCoinDcxExitIdsRef = useRef<Set<string>>(new Set());
+  const inFlightCoinDcxCancelIdsRef = useRef<Set<string>>(new Set());
+  const [coinDcxConnectModalOpen, setCoinDcxConnectModalOpen] = useState(false);
+  const [coinDcxExecutionMode, setCoinDcxExecutionMode] = useState<'PAPER' | 'LIVE'>('PAPER');
+  const [pendingCoinDcxConfirm, setPendingCoinDcxConfirm] = useState<MobileCoinDcxOrderConfirmRequest | null>(null);
+  const [coinDcxSubmittingOrder, setCoinDcxSubmittingOrder] = useState(false);
+  const coinDcxSubmittingRef = useRef(false);
   const [mobileAppUpdate, setMobileAppUpdate] = useState<MobileUpdateCheckResult | null>(null);
+  const mobileAppUpdateRef = useRef<MobileUpdateCheckResult | null>(null);
+  mobileAppUpdateRef.current = mobileAppUpdate;
   const [isCheckingMobileUpdate, setIsCheckingMobileUpdate] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const dismissedUpdateVersionRef = useRef<string | null>(null);
+  const updateDownloadInFlightRef = useRef(false);
   const [updateDownloadState, setUpdateDownloadState] = useState<MobileApkUpdateProgress | null>(null);
   const nativeVersionRef = useRef<string | undefined>(undefined);
   const latestUpdateVersionRef = useRef<string | null>(null);
@@ -1061,10 +1101,9 @@ export const MobileApp: React.FC = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setIsOnline(false);
       } else if (typeof navigator !== 'undefined' && navigator.onLine === true) {
-        setIsOnline((prev) => {
-          if (!prev) setOnlineReconnectTick((t) => t + 1);
-          return true;
-        });
+        const wasOffline = !isOnlineRef.current;
+        setIsOnline(true);
+        if (wasOffline) setOnlineReconnectTick((t) => t + 1);
       }
     };
     window.addEventListener('offline', handleOffline);
@@ -1077,22 +1116,16 @@ export const MobileApp: React.FC = () => {
     };
   }, []);
 
-  // Hydrate notification status & run automatic background release check on launch + app resume
+  // Hydrate notification status & run automatic background release check on launch + app resume (direct builds only)
   useEffect(() => {
     let active = true;
     let updateTimer: ReturnType<typeof setTimeout> | null = null;
 
     const handleDiscoveredUpdate = (res: MobileUpdateCheckResult) => {
-      if (!active) return;
-      let accepted = true;
-      setMobileAppUpdate((prev) => {
-        if (!shouldReplaceDiscoveredUpdate(prev, res)) {
-          accepted = false;
-          return prev;
-        }
-        return res;
-      });
-      if (!accepted) return;
+      if (!active || !allowSelfUpdateRef.current) return;
+      if (!shouldReplaceDiscoveredUpdate(mobileAppUpdateRef.current, res)) return;
+      mobileAppUpdateRef.current = res;
+      setMobileAppUpdate(res);
       // On native Android, only trigger automatic update popups/notifications once the APK binary is actually attached
       const canAutoPrompt = !isNativeCapacitorApp() || Boolean(res.apkDownloadUrl);
       if (res.status === 'update-available' && res.latestVersion && canAutoPrompt) {
@@ -1119,6 +1152,7 @@ export const MobileApp: React.FC = () => {
     };
 
     const runBackgroundUpdateCheck = (versionOverride?: string, force = false) => {
+      if (!allowSelfUpdateRef.current) return;
       const now = Date.now();
       if (!force && now - lastAutoUpdateCheckRef.current < 60 * 1000) {
         return;
@@ -1137,8 +1171,15 @@ export const MobileApp: React.FC = () => {
       .then((diag) => {
         if (!active) return;
         setNotificationsEnabled(diag.notificationsEnabled);
+        const allowRealCdx = diag.distributionChannel !== 'play';
+        const canSelfUpdate = diag.allowSelfUpdate !== false && diag.distributionChannel !== 'play';
+        setAllowCoinDcxRealTrading(allowRealCdx);
+        setAllowSelfUpdate(canSelfUpdate);
+        allowSelfUpdateRef.current = canSelfUpdate;
+        if (!allowRealCdx) setCoinDcxExecutionMode('PAPER');
+        if (!canSelfUpdate) setUpdateModalOpen(false);
         nativeVersionRef.current = diag.versionName;
-        if (diag.isNative) {
+        if (diag.isNative && canSelfUpdate) {
           updateTimer = setTimeout(() => {
             runBackgroundUpdateCheck(diag.versionName, true);
           }, 700);
@@ -1152,7 +1193,7 @@ export const MobileApp: React.FC = () => {
     });
 
     const unsubAppState = registerMobileAppStateChange((isActive) => {
-      if (!active || !isActive) return;
+      if (!active || !isActive || !allowSelfUpdateRef.current) return;
       // If user just returned from Android "Allow from this source" permission screen, finish install automatically!
       if (updateStageRef.current === 'permission_required' && isNativeCapacitorApp()) {
         void installCachedNativeApk(latestUpdateVersionRef.current || undefined).then((res) => {
@@ -1221,7 +1262,7 @@ export const MobileApp: React.FC = () => {
         },
       },
     );
-  }, [cloudState.token, cloudState.user, cloudState.serverUrl, cloudState.deviceId]);
+  }, [cloudState.token, cloudState.user, cloudState.serverUrl, cloudState.deviceId, notificationsEnabled]);
 
   const chartHostRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<CandlestickChartController | null>(null);
@@ -1302,9 +1343,21 @@ export const MobileApp: React.FC = () => {
 
   useEffect(() => {
     if (cloudState.token && isMobileJwtExpired(cloudState.token)) {
+      if (mobileFullscreenRef.current) {
+        setMobileFullscreen(false);
+        void setMobileLandscapeFullscreen(false);
+      }
       sharedCloudSyncClient.logout();
     }
   }, [cloudState.token]);
+
+  useEffect(() => {
+    return () => {
+      if (mobileFullscreenRef.current) {
+        void setMobileLandscapeFullscreen(false);
+      }
+    };
+  }, []);
 
   const effectiveWorkerUrl = useMemo(
     () => (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim().replace(/\/+$/, ''),
@@ -1323,7 +1376,11 @@ export const MobileApp: React.FC = () => {
         if (!r.ok) return;
         const json = (await r.json()) as { ok?: boolean; instruments?: Array<Record<string, unknown>> };
         if (!json?.ok || !Array.isArray(json.instruments) || json.instruments.length === 0) return;
-        const seen = new Set<string>(MOBILE_DEFAULT_SYMBOLS.map((s) => s.id));
+        const seen = new Set<string>();
+        for (const s of MOBILE_DEFAULT_SYMBOLS) {
+          seen.add(s.id);
+          seen.add(`${s.provider}:${s.symbol}`);
+        }
         const merged: MobileSymbolEntry[] = [...MOBILE_DEFAULT_SYMBOLS];
         const deferredCdxSpot: MobileSymbolEntry[] = [];
         for (const it of json.instruments) {
@@ -1377,7 +1434,10 @@ export const MobileApp: React.FC = () => {
         if (deferredCdxSpot.length > 0) {
           merged.push(...deferredCdxSpot);
         }
-        setMobileCatalog(merged);
+        setMobileCatalog((prev) => {
+          const customOpts = prev.filter((s) => s.productType === 'OPTIONS' && !seen.has(s.id));
+          return customOpts.length > 0 ? [...merged, ...customOpts] : merged;
+        });
         try {
           if (typeof localStorage !== 'undefined') {
             localStorage.setItem(
@@ -1563,16 +1623,20 @@ export const MobileApp: React.FC = () => {
   showToastRef.current = showToast;
 
   const handleDirectInAppUpdate = useCallback(() => {
+    if (!allowSelfUpdateRef.current) return;
+    if (updateDownloadInFlightRef.current) return;
     triggerMobileHaptic('success', hapticsEnabled);
     if (!isNativeCapacitorApp()) {
       void triggerWebAppReloadForUpdate();
       return;
     }
 
+    updateDownloadInFlightRef.current = true;
     const startNativeDownload = async () => {
+      try {
       // Always verify we have the single absolute latest release right before downloading
       // so a popup that sat open across multiple releases jumps straight to the newest APK.
-      let activeUpdate = mobileAppUpdate;
+      let activeUpdate = mobileAppUpdateRef.current;
       const checkedAgeMs = activeUpdate?.checkedAtIso
         ? Date.now() - Date.parse(activeUpdate.checkedAtIso)
         : Number.POSITIVE_INFINITY;
@@ -1584,6 +1648,7 @@ export const MobileApp: React.FC = () => {
             forceRefresh: true,
           });
           if (fresh.status === 'up-to-date') {
+            mobileAppUpdateRef.current = fresh;
             setMobileAppUpdate(fresh);
             setUpdateModalOpen(false);
             showToast(`You are already on the latest version (v${fresh.currentVersion}).`, 3_000);
@@ -1592,6 +1657,7 @@ export const MobileApp: React.FC = () => {
           if (fresh.status === 'update-available' && fresh.apkDownloadUrl) {
             if (shouldReplaceDiscoveredUpdate(activeUpdate, fresh)) {
               activeUpdate = fresh;
+              mobileAppUpdateRef.current = fresh;
               setMobileAppUpdate(fresh);
             }
           }
@@ -1649,10 +1715,13 @@ export const MobileApp: React.FC = () => {
         void openNativeExternalBrowser(targetUrl);
         showToast('Opening signed APK installer…', 3_500);
       }
+      } finally {
+        updateDownloadInFlightRef.current = false;
+      }
     };
 
     void startNativeDownload();
-  }, [cloudState.serverUrl, hapticsEnabled, mobileAppUpdate, showToast]);
+  }, [cloudState.serverUrl, hapticsEnabled, showToast]);
 
   // Debounced workspace persistence (400ms) with flush on pagehide/beforeunload/background
   const workspaceSnapshotForPersist = useMemo(
@@ -1735,6 +1804,21 @@ export const MobileApp: React.FC = () => {
 
   // Handle Android hardware Back button cleanly via ref-backed single listener
   backHandlerRef.current = () => {
+    if (pendingCoinDcxConfirm) {
+      if (!coinDcxSubmittingRef.current) setPendingCoinDcxConfirm(null);
+      return true;
+    }
+    if (coinDcxConnectModalOpen) {
+      setCoinDcxConnectModalOpen(false);
+      return true;
+    }
+    if (updateModalOpen) {
+      if (mobileAppUpdateRef.current?.latestVersion) {
+        dismissedUpdateVersionRef.current = mobileAppUpdateRef.current.latestVersion;
+      }
+      setUpdateModalOpen(false);
+      return true;
+    }
     if (draftOrderPlan) {
       setDraftOrderPlan(null);
       return true;
@@ -1969,7 +2053,7 @@ export const MobileApp: React.FC = () => {
         );
         if (Object.keys(q).length > 0) {
           setWatchlistQuotes((prev) =>
-            pruneRecordWithPriorityKeys({ ...prev, ...q }, 1_800, buildWatchlistProtectedQuoteKeys()),
+            pruneRecordWithPriorityKeys({ ...prev, ...q }, 4_500, buildWatchlistProtectedQuoteKeys()),
           );
         }
       } catch {
@@ -2004,7 +2088,7 @@ export const MobileApp: React.FC = () => {
         );
         if (!cancelled && Object.keys(q).length > 0) {
           setWatchlistQuotes((prev) =>
-            pruneRecordWithPriorityKeys({ ...prev, ...q }, 1_800, buildWatchlistProtectedQuoteKeys()),
+            pruneRecordWithPriorityKeys({ ...prev, ...q }, 4_500, buildWatchlistProtectedQuoteKeys()),
           );
         }
       } catch {
@@ -2324,7 +2408,9 @@ export const MobileApp: React.FC = () => {
       if (al.playSound !== false && !triggeredSound) {
         triggeredSound = normalizeAlertSoundType(al.soundType, alertSoundType);
       }
-      toasts.push(`${al.symbol} alert triggered @ ${livePx.toFixed(2)}`);
+      const symMeta = mobileCatalogRef.current.find((s) => isSameInstrumentId(s.id, al.instrumentId));
+      const prec = symMeta?.pricePrecision ?? (livePx < 1 ? 4 : livePx < 10 ? 4 : 2);
+      toasts.push(`${al.symbol} alert triggered @ ${livePx.toFixed(prec)}`);
       return {
         ...al,
         status: al.triggerMode === 'every_time' ? ('ACTIVE' as const) : ('TRIGGERED' as const),
@@ -2359,6 +2445,7 @@ export const MobileApp: React.FC = () => {
     let hydrateUnlockTimer: number | null = null;
     const seriesKey = `${activeSymbol.id}::${timeframe}`;
     activeSeriesKeyRef.current = seriesKey;
+    streamFailStreakRef.current = 0;
     isChartHydratedRef.current = false;
     hasMoreHistoryRef.current = true;
     backfillAbortRef.current?.abort();
@@ -2635,10 +2722,9 @@ export const MobileApp: React.FC = () => {
             setFeedSource(transport === 'WEBSOCKET' ? 'Live Push WS' : 'Cloudflare Live');
           } else {
             streamFailStreakRef.current += 1;
-            if (
-              (typeof navigator !== 'undefined' && navigator.onLine === false) ||
-              streamFailStreakRef.current >= 5
-            ) {
+            // Only flip global offline state when OS actually reports offline; transient WS endpoint
+            // failovers must never lock out Option Chain, L2 Depth, or MTM pollers while online!
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
               setIsOnline(false);
             }
           }
@@ -2778,7 +2864,7 @@ export const MobileApp: React.FC = () => {
             }
           }
         }
-        candlesRef.current = merged;
+        candlesRef.current = [...merged];
         if (merged.length > 0) {
           const tail = merged[merged.length - 1];
           paintedOpenTimeMs = tail.openTimeMs;
@@ -2969,8 +3055,10 @@ export const MobileApp: React.FC = () => {
     hasLocalDirtyRef.current = false;
     const seq = ++remoteApplySeqRef.current;
     isApplyingRemoteCloudRef.current = true;
+    let appliedRemoteState = false;
     try {
       if (JSON.stringify(drawingsRef.current) !== JSON.stringify(res.merged.drawings)) {
+        appliedRemoteState = true;
         setDrawings(res.merged.drawings);
       }
       const nextIndicators = res.merged.indicators.filter(
@@ -2980,6 +3068,7 @@ export const MobileApp: React.FC = () => {
         (res.pulledCount > 0 || nextIndicators.length > 0) &&
         JSON.stringify(indicatorsRef.current) !== JSON.stringify(nextIndicators)
       ) {
+        appliedRemoteState = true;
         setIndicators(nextIndicators);
       }
       const normalizedMergedAlerts = res.merged.alerts.map((al) => ({
@@ -2987,6 +3076,7 @@ export const MobileApp: React.FC = () => {
         sourceKind: normalizeAlertSourceKind(al.sourceKind),
       }));
       if (JSON.stringify(alertsRef.current) !== JSON.stringify(normalizedMergedAlerts)) {
+        appliedRemoteState = true;
         setAlerts(normalizedMergedAlerts);
       }
       if (res.merged.watchlists.length > 0) {
@@ -3057,12 +3147,23 @@ export const MobileApp: React.FC = () => {
           }
         }
         if (Array.isArray(remotePaper.closedTrades)) {
+          appliedRemoteState = true;
           setClosedTrades(remotePaper.closedTrades);
         }
       }
     } finally {
       if (remoteApplySeqRef.current === seq) {
-        isApplyingRemoteCloudRef.current = false;
+        if (!appliedRemoteState) {
+          isApplyingRemoteCloudRef.current = false;
+        } else {
+          // Allow React 18 batched commit effect below to see `isApplyingRemoteCloudRef.current === true`
+          // and short-circuit without scheduling an echo push back to Cloudflare Worker.
+          window.setTimeout(() => {
+            if (remoteApplySeqRef.current === seq) {
+              isApplyingRemoteCloudRef.current = false;
+            }
+          }, 0);
+        }
       }
     }
     if (pendingResyncRef.current) {
@@ -3109,7 +3210,11 @@ export const MobileApp: React.FC = () => {
       hasMountedSyncWatchRef.current = true;
       return;
     }
-    if (!isAuthenticated || !cloudState.token || isApplyingRemoteCloudRef.current) return;
+    if (!isAuthenticated || !cloudState.token) return;
+    if (isApplyingRemoteCloudRef.current) {
+      isApplyingRemoteCloudRef.current = false;
+      return;
+    }
     hasLocalDirtyRef.current = true;
     const timer = window.setTimeout(() => {
       void runCloudSync().catch(() => {});
@@ -3129,6 +3234,18 @@ export const MobileApp: React.FC = () => {
   ]);
 
   const handleSignOut = useCallback(() => {
+    const cs = sharedCloudSyncClient.getState();
+    if (cs.token && cs.deviceId && cs.serverUrl) {
+      void unregisterPushDeviceTokenWithCloud({
+        serverUrl: cs.serverUrl,
+        authToken: cs.token,
+        deviceId: cs.deviceId,
+      });
+    }
+    if (mobileFullscreenRef.current) {
+      setMobileFullscreen(false);
+      void setMobileLandscapeFullscreen(false);
+    }
     sharedCloudSyncClient.logout({ preserveTombstones: false });
     hasLocalDirtyRef.current = false;
     pendingResyncRef.current = false;
@@ -3693,13 +3810,15 @@ export const MobileApp: React.FC = () => {
         entryFee,
         multiplier: displayMultiplier,
         openedAtMs: nowMs,
-        pricePrecision: 2,
+        pricePrecision: entry.pricePrecision,
         optionMeta: meta,
       };
+      paperPositionsRef.current = [pos, ...paperPositionsRef.current];
       setActivePaperAccountId(accountId);
       setPaperPositions((prev) => [pos, ...prev]);
+      const fillQuoteCurrency: 'INR' | 'USD' = payload.provider === 'NSE' ? 'INR' : 'USD';
       showToast(
-        `${payload.side === 'LONG' ? 'Bought' : 'Sold'} ${safeLots}L (${totalQty} qty) ${entry.symbol} @ ${formatPaperCurrency(px, currency)} · Fee ${formatPaperCurrency(entryFee, currency)}`,
+        `${payload.side === 'LONG' ? 'Bought' : 'Sold'} ${safeLots}L (${totalQty} qty) ${entry.symbol} @ ${formatPaperCurrency(px, fillQuoteCurrency)} · Fee ${formatPaperCurrency(entryFee, currency)}`,
         3_800,
       );
       return true;
@@ -3739,7 +3858,7 @@ export const MobileApp: React.FC = () => {
         });
       }
     },
-    [resolveOptionUnderlyingInstrument, notificationsEnabled, showToast],
+    [resolveOptionUnderlyingInstrument, notificationsEnabled, alertSoundType, showToast],
   );
 
   // Simulated Paper Trade handlers + Favorites & Fullscreen helpers
@@ -3834,7 +3953,7 @@ export const MobileApp: React.FC = () => {
       optionMeta: optionMetaWithTiming,
       quotes: watchlistQuotesRef.current,
       activeSymbolId: activeSymbolRef.current.id,
-      activeLivePrice: px,
+      activeLivePrice: liveQuotePriceRef.current ?? latestBarCloseRef.current,
     });
 
     const wallet = paperWalletsRef.current[accountId];
@@ -3896,6 +4015,7 @@ export const MobileApp: React.FC = () => {
       pricePrecision: targetSym.pricePrecision,
       optionMeta: optionMetaWithTiming,
     };
+    paperPositionsRef.current = [pos, ...paperPositionsRef.current];
     setActivePaperAccountId(accountId);
     setPaperPositions((prev) => [pos, ...prev]);
     const qtyLabel = lots
@@ -3916,6 +4036,194 @@ export const MobileApp: React.FC = () => {
     );
     return true;
   };
+
+  const refreshCoinDcxLiveAccount = useCallback(async () => {
+    const token = cloudState.token;
+    const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+    if (!allowCoinDcxRealTrading || !token) return;
+    const seq = ++coinDcxRefreshSeqRef.current;
+    setCoinDcxLiveLoading(true);
+    try {
+      const spotMarket =
+        resolveCoinDcxLiveMarketType(activeSymbolRef.current) === 'SPOT'
+          ? activeSymbolRef.current.symbol
+          : undefined;
+      const acct = await fetchCoinDcxLiveAccountSnapshot(workerUrl, token, { spotMarket });
+      if (coinDcxRefreshSeqRef.current === seq && acct) {
+        setCoinDcxLiveAccount(acct);
+      }
+    } catch {
+      // Non-fatal refresh error
+    } finally {
+      if (coinDcxRefreshSeqRef.current === seq) {
+        setCoinDcxLiveLoading(false);
+      }
+    }
+  }, [allowCoinDcxRealTrading, cloudState.token, cloudState.serverUrl]);
+
+  useEffect(() => {
+    if (!allowCoinDcxRealTrading || !cloudState.token) {
+      setCoinDcxLiveStatus(null);
+      setCoinDcxLiveAccount(null);
+      setCoinDcxExecutionMode('PAPER');
+      return;
+    }
+    let active = true;
+    const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+    void fetchCoinDcxLiveStatus(workerUrl, cloudState.token).then((st) => {
+      if (!active) return;
+      setCoinDcxLiveStatus(st);
+      if (!st?.connected) {
+        setCoinDcxExecutionMode('PAPER');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [allowCoinDcxRealTrading, cloudState.token, cloudState.serverUrl]);
+
+  useEffect(() => {
+    if (!allowCoinDcxRealTrading || !cloudState.token || !coinDcxLiveStatus?.connected) return;
+    if (mobilePrimaryTab !== 'trade') return;
+    void refreshCoinDcxLiveAccount();
+  }, [allowCoinDcxRealTrading, cloudState.token, coinDcxLiveStatus?.connected, mobilePrimaryTab, refreshCoinDcxLiveAccount]);
+
+  const activeCoinDcxLiveMarket = useMemo(() => {
+    if (!allowCoinDcxRealTrading || !coinDcxLiveStatus?.connected) return null;
+    return resolveCoinDcxLiveMarketType(activeSymbol);
+  }, [allowCoinDcxRealTrading, coinDcxLiveStatus?.connected, activeSymbol]);
+
+  const isCoinDcxLiveActiveOnChart = activeCoinDcxLiveMarket !== null && coinDcxExecutionMode === 'LIVE';
+
+  const requestCoinDcxLiveOrderConfirmation = useCallback(
+    (req: MobileCoinDcxOrderConfirmRequest) => {
+      if (!allowCoinDcxRealTrading || !cloudState.token || !coinDcxLiveStatus?.connected) {
+        showToast('Connect your CoinDCX API key in Menu first to place real orders.', 3_200);
+        return;
+      }
+      if (!Number.isFinite(req.quantity) || req.quantity <= 0 || !Number.isFinite(req.price) || req.price <= 0) {
+        showToast('Enter a valid quantity and price before placing a real order.', 3_000);
+        return;
+      }
+      triggerMobileHaptic('medium', hapticsEnabled);
+      setPendingCoinDcxConfirm(req);
+      void refreshCoinDcxLiveAccount();
+    },
+    [allowCoinDcxRealTrading, cloudState.token, coinDcxLiveStatus?.connected, hapticsEnabled, showToast, refreshCoinDcxLiveAccount],
+  );
+
+  const handleExecuteConfirmedCoinDcxOrder = useCallback(
+    async (opts: {
+      marginCurrency: CoinDcxMarginCurrency;
+      marginMode: CoinDcxMarginMode;
+      leverage: number;
+      quantity: number;
+      clientOrderId: string;
+    }) => {
+      const req = pendingCoinDcxConfirm;
+      const token = cloudState.token;
+      if (!req || !token || coinDcxSubmittingRef.current) return;
+      coinDcxSubmittingRef.current = true;
+      setCoinDcxSubmittingOrder(true);
+      const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+      try {
+        const res = await submitCoinDcxLiveOrder(workerUrl, token, {
+          marketType: req.marketType,
+          symbol: req.symbol,
+          pair: req.pair,
+          side: req.side,
+          orderType: req.orderType,
+          quantity: opts.quantity,
+          // Always pass reference price for server-side min_notional/SL-TP validation; Worker omits price on MARKET payload
+          price: req.price,
+          leverage: req.marketType === 'FUTURES' ? opts.leverage : undefined,
+          marginCurrency: req.marketType === 'FUTURES' ? opts.marginCurrency : undefined,
+          marginMode: req.marketType === 'FUTURES' ? opts.marginMode : undefined,
+          slPrice: req.slPrice ?? null,
+          tpPrice: req.tpPrice ?? null,
+          clientOrderId: opts.clientOrderId,
+        });
+        if (res.ok) {
+          triggerMobileHaptic('success', hapticsEnabled);
+          setPendingCoinDcxConfirm(null);
+          setDraftOrderPlan(null);
+          showToast(
+            `CoinDCX LIVE ${req.side} ${res.quantity ?? opts.quantity} ${res.pair || req.symbol} submitted (ID: ${(res.orderId || '').slice(0, 8)})`,
+            4_200,
+          );
+          void refreshCoinDcxLiveAccount();
+        } else {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          showToast(`CoinDCX Order Failed: ${res.error || 'Rejected by exchange'}`, 4_500);
+        }
+      } catch (err) {
+        triggerMobileHaptic('medium', hapticsEnabled);
+        showToast(
+          `CoinDCX Order Error: ${err instanceof Error ? err.message : 'Network error submitting order'}`,
+          4_500,
+        );
+      } finally {
+        coinDcxSubmittingRef.current = false;
+        setCoinDcxSubmittingOrder(false);
+      }
+    },
+    [
+      pendingCoinDcxConfirm,
+      cloudState.token,
+      cloudState.serverUrl,
+      hapticsEnabled,
+      showToast,
+      refreshCoinDcxLiveAccount,
+    ],
+  );
+
+  const handleExitCoinDcxPosition = useCallback(
+    async (positionId: string) => {
+      const token = cloudState.token;
+      if (!token || inFlightCoinDcxExitIdsRef.current.has(positionId)) return;
+      inFlightCoinDcxExitIdsRef.current.add(positionId);
+      const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+      try {
+        const res = await exitCoinDcxLivePosition(workerUrl, token, positionId);
+        if (res.ok) {
+          triggerMobileHaptic('success', hapticsEnabled);
+          showToast(res.message || 'CoinDCX position exit submitted.', 3_200);
+          void refreshCoinDcxLiveAccount();
+        } else {
+          showToast(`Exit failed: ${res.error || 'Unknown error'}`, 3_800);
+        }
+      } catch (err) {
+        showToast(`Exit failed: ${err instanceof Error ? err.message : 'Network error'}`, 3_800);
+      } finally {
+        inFlightCoinDcxExitIdsRef.current.delete(positionId);
+      }
+    },
+    [cloudState.token, cloudState.serverUrl, hapticsEnabled, showToast, refreshCoinDcxLiveAccount],
+  );
+
+  const handleCancelCoinDcxOrder = useCallback(
+    async (orderId: string, marketType: CoinDcxMarketType) => {
+      const token = cloudState.token;
+      if (!token || inFlightCoinDcxCancelIdsRef.current.has(orderId)) return;
+      inFlightCoinDcxCancelIdsRef.current.add(orderId);
+      const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+      try {
+        const res = await cancelCoinDcxLiveOrderRequest(workerUrl, token, { orderId, marketType });
+        if (res.ok) {
+          triggerMobileHaptic('light', hapticsEnabled);
+          showToast(res.message || 'CoinDCX order cancelled.', 2_800);
+          void refreshCoinDcxLiveAccount();
+        } else {
+          showToast(`Cancel failed: ${res.error || 'Unknown error'}`, 3_500);
+        }
+      } catch (err) {
+        showToast(`Cancel failed: ${err instanceof Error ? err.message : 'Network error'}`, 3_500);
+      } finally {
+        inFlightCoinDcxCancelIdsRef.current.delete(orderId);
+      }
+    },
+    [cloudState.token, cloudState.serverUrl, hapticsEnabled, showToast, refreshCoinDcxLiveAccount],
+  );
 
   const handleConfirmDraftOrderPlan = (plan: MobileDraftOrderPlan) => {
     const livePx = liveQuotePrice ?? latestBar?.close ?? plan.entryPrice;
@@ -3950,6 +4258,33 @@ export const MobileApp: React.FC = () => {
 
     const tick = activeSymbol.pipSize > 0 ? activeSymbol.pipSize : Math.pow(10, -activeSymbol.pricePrecision);
     const isEffectivelyMarket = plan.orderMode === 'MARKET' || Math.abs(plan.entryPrice - livePx) <= tick * 1.5;
+
+    if (isCoinDcxLiveActiveOnChart && activeCoinDcxLiveMarket) {
+      if (!isEffectivelyMarket) {
+        const pendingKind = resolvePendingOrderType(plan.side, plan.entryPrice, livePx);
+        if (pendingKind === 'BUY_STOP' || pendingKind === 'SELL_STOP') {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          showToast(
+            `${pendingKind === 'BUY_STOP' ? 'BUY STOP' : 'SELL STOP'} breakout entries are not supported in CoinDCX LIVE mode — drag entry ${plan.side === 'LONG' ? 'below' : 'above'} live price for a true LIMIT order or use MARKET.`,
+            4_500,
+          );
+          return;
+        }
+      }
+      requestCoinDcxLiveOrderConfirmation({
+        marketType: activeCoinDcxLiveMarket,
+        symbol: activeSymbol.symbol,
+        pair: activeSymbol.providerPair,
+        side: plan.side === 'LONG' ? 'BUY' : 'SELL',
+        orderType: isEffectivelyMarket ? 'MARKET' : 'LIMIT',
+        quantity: mobileOrderQty,
+        price: isEffectivelyMarket ? livePx : plan.entryPrice,
+        pricePrecision: activeSymbol.pricePrecision,
+        slPrice: plan.slPrice,
+        tpPrice: plan.tpPrice,
+      });
+      return;
+    }
 
     if (isEffectivelyMarket) {
       const ok = handlePlacePaperTrade(plan.side, mobileOrderQty, {
@@ -4017,16 +4352,59 @@ export const MobileApp: React.FC = () => {
     [hapticsEnabled, showToast],
   );
 
+  const findQuotePriceByInstrumentId = (
+    quotesMap: Record<string, WatchlistQuoteItem>,
+    instrumentId: string,
+  ): number | null => {
+    const exact = quotesMap[instrumentId]?.price;
+    if (typeof exact === 'number' && Number.isFinite(exact) && exact > 0) return exact;
+    for (const [k, q] of Object.entries(quotesMap)) {
+      if (q && Number.isFinite(q.price) && q.price > 0 && isSameInstrumentId(k, instrumentId)) {
+        return q.price;
+      }
+    }
+    return null;
+  };
+
   const handleUpdatePendingOrder = useCallback(
     (orderId: string, patch: Partial<Pick<MobilePendingOrder, 'limitPrice' | 'slPrice' | 'tpPrice'>>) => {
+      const target = pendingOrdersRef.current.find((o) => o.id === orderId);
+      if (!target) return;
+      const nextLimit = patch.limitPrice ?? target.limitPrice;
+      const nextSl = patch.slPrice !== undefined ? patch.slPrice : target.slPrice ?? null;
+      const nextTp = patch.tpPrice !== undefined ? patch.tpPrice : target.tpPrice ?? null;
+      if (typeof nextSl === 'number' && Number.isFinite(nextSl) && nextSl > 0) {
+        const slBad = target.side === 'LONG' ? nextSl >= nextLimit : nextSl <= nextLimit;
+        if (slBad) {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          showToast(
+            target.side === 'LONG'
+              ? 'Pending SL must stay below Entry price for BUY.'
+              : 'Pending SL must stay above Entry price for SELL.',
+            2_800,
+          );
+          return;
+        }
+      }
+      if (typeof nextTp === 'number' && Number.isFinite(nextTp) && nextTp > 0) {
+        const tpBad = target.side === 'LONG' ? nextTp <= nextLimit : nextTp >= nextLimit;
+        if (tpBad) {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          showToast(
+            target.side === 'LONG'
+              ? 'Pending TP must stay above Entry price for BUY.'
+              : 'Pending TP must stay below Entry price for SELL.',
+            2_800,
+          );
+          return;
+        }
+      }
       setPendingOrders((prev) =>
         prev.map((o) => {
           if (o.id !== orderId) return o;
-          const nextLimit = patch.limitPrice ?? o.limitPrice;
-          const livePx =
-            isSameInstrumentId(o.instrumentId, activeSymbolRef.current.id)
-              ? liveQuotePriceRef.current ?? latestBarCloseRef.current ?? nextLimit
-              : watchlistQuotesRef.current[o.instrumentId]?.price ?? nextLimit;
+          const livePx = isSameInstrumentId(o.instrumentId, activeSymbolRef.current.id)
+            ? liveQuotePriceRef.current ?? latestBarCloseRef.current ?? nextLimit
+            : findQuotePriceByInstrumentId(watchlistQuotesRef.current, o.instrumentId) ?? nextLimit;
           return {
             ...o,
             ...patch,
@@ -4038,7 +4416,7 @@ export const MobileApp: React.FC = () => {
         }),
       );
     },
-    [],
+    [hapticsEnabled, showToast],
   );
 
   const handleUpdatePositionSlTp = useCallback(
@@ -4047,7 +4425,7 @@ export const MobileApp: React.FC = () => {
       if (!target) return;
       const livePx = isSameInstrumentId(target.instrumentId, activeSymbolRef.current.id)
         ? liveQuotePriceRef.current ?? latestBarCloseRef.current ?? target.entryPrice
-        : watchlistQuotesRef.current[target.instrumentId]?.price ?? target.entryPrice;
+        : findQuotePriceByInstrumentId(watchlistQuotesRef.current, target.instrumentId) ?? target.entryPrice;
       if (typeof patch.slPrice === 'number' && Number.isFinite(patch.slPrice) && Number.isFinite(livePx) && livePx > 0) {
         const slCrossed = target.side === 'LONG' ? patch.slPrice >= livePx : patch.slPrice <= livePx;
         if (slCrossed) {
@@ -4098,10 +4476,8 @@ export const MobileApp: React.FC = () => {
     const nowMs = Date.now();
     const evalRes = evaluateMobilePositionLive(pos, {
       activeSymbolId: activeSymbolRef.current.id,
-      activeLivePrice:
-        exitPriceOverride !== undefined
-          ? exitPriceOverride
-          : liveQuotePriceRef.current ?? latestBarCloseRef.current,
+      // Always pass the ACTIVE chart's live price (never pos's exitPriceOverride!) so FX & underlying spot snapshots stay accurate
+      activeLivePrice: liveQuotePriceRef.current ?? latestBarCloseRef.current,
       quotes: watchlistQuotesRef.current,
       nowMs,
       exitPriceOverride,
@@ -4259,13 +4635,17 @@ export const MobileApp: React.FC = () => {
     if (targetTriples.length === 0) return;
 
     let cancelled = false;
+    let mtmInFlight = false;
     const abortCtrl = new AbortController();
 
     const pollOptionMtms = async () => {
+      if (mtmInFlight || cancelled) return;
       const openOptionPositions = paperPositionsRef.current.filter(
         (p) => p.instrumentId.startsWith('NSE_OPT:') || p.instrumentId.startsWith('COINDCX_OPT:'),
       );
       if (openOptionPositions.length === 0) return;
+      mtmInFlight = true;
+      try {
 
       for (const tripleKey of targetTriples) {
         if (cancelled || abortCtrl.signal.aborted) return;
@@ -4274,7 +4654,7 @@ export const MobileApp: React.FC = () => {
         if (prov === 'NSE' && !isNseMarketOpenIst()) continue;
         try {
           const expParam = exp ? `&expiry=${encodeURIComponent(exp)}` : '';
-          const url = `${effectiveWorkerUrl}/api/options/chain?provider=${encodeURIComponent(prov)}&underlying=${encodeURIComponent(und)}${expParam}`;
+          const url = `${effectiveWorkerUrl}/api/options/chain?provider=${encodeURIComponent(prov)}&underlying=${encodeURIComponent(und)}${expParam}&live=1`;
           const r = await fetch(url, { cache: 'no-store', signal: abortCtrl.signal });
           if (!r.ok || cancelled) continue;
           const json = (await r.json()) as {
@@ -4317,13 +4697,16 @@ export const MobileApp: React.FC = () => {
           // Silent retry next cycle
         }
       }
+      } finally {
+        mtmInFlight = false;
+      }
     };
 
     void pollOptionMtms();
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void pollOptionMtms();
-    }, 12_000);
+    }, 3_000);
     return () => {
       cancelled = true;
       abortCtrl.abort();
@@ -4460,6 +4843,7 @@ export const MobileApp: React.FC = () => {
       if (symbolExchangeFilter === 'FOREX' && s.provider !== 'EXNESS_API') continue;
       if (symbolExchangeFilter === 'FYERS' && s.provider !== 'FYERS' && s.provider !== 'NSE') continue;
       all += 1;
+      if (s.productType === 'OPTIONS') continue;
       const isFut = s.productType === 'FUTURES' || s.provider === 'COINDCX_FUTURES' || s.provider === 'BINANCE_FUTURES';
       const isSpot = s.productType === 'SPOT' || s.provider === 'COINDCX_SPOT' || s.provider === 'BINANCE_SPOT';
       if (isFut) futures += 1;
@@ -4468,22 +4852,27 @@ export const MobileApp: React.FC = () => {
     return { all, futures, spot };
   }, [mobileCatalog, symbolExchangeFilter]);
 
+  const deferredSymbolQuery = useDeferredValue(symbolQuery);
   const filteredSymbolsAll = useMemo(() => {
-    const q = symbolQuery.trim().toUpperCase();
+    if (!symbolPickerOpen) return [];
+    const q = deferredSymbolQuery.trim().toUpperCase();
     const list = mobileCatalog.filter((s) => {
       if (symbolExchangeFilter === 'BINANCE' && !s.provider.startsWith('BINANCE')) return false;
       if (symbolExchangeFilter === 'COINDCX' && !s.provider.startsWith('COINDCX')) return false;
       if (symbolExchangeFilter === 'FOREX' && s.provider !== 'EXNESS_API') return false;
       if (symbolExchangeFilter === 'FYERS' && s.provider !== 'FYERS' && s.provider !== 'NSE') return false;
       if (showSearchSegmentBar && symbolSegmentFilter !== 'ALL') {
+        const isOption = s.productType === 'OPTIONS';
         const isFut =
-          s.productType === 'FUTURES' ||
-          s.provider === 'COINDCX_FUTURES' ||
-          s.provider === 'BINANCE_FUTURES';
+          !isOption &&
+          (s.productType === 'FUTURES' ||
+            s.provider === 'COINDCX_FUTURES' ||
+            s.provider === 'BINANCE_FUTURES');
         const isSpot =
-          s.productType === 'SPOT' ||
-          s.provider === 'COINDCX_SPOT' ||
-          s.provider === 'BINANCE_SPOT';
+          !isOption &&
+          (s.productType === 'SPOT' ||
+            s.provider === 'COINDCX_SPOT' ||
+            s.provider === 'BINANCE_SPOT');
         if (symbolSegmentFilter === 'FUTURES' && !isFut) return false;
         if (symbolSegmentFilter === 'SPOT' && !isSpot) return false;
       }
@@ -4507,7 +4896,7 @@ export const MobileApp: React.FC = () => {
       if (aExact !== bExact) return bExact - aExact;
       return 0;
     });
-  }, [mobileCatalog, symbolQuery, symbolExchangeFilter, symbolSegmentFilter, showSearchSegmentBar]);
+  }, [symbolPickerOpen, mobileCatalog, deferredSymbolQuery, symbolExchangeFilter, symbolSegmentFilter, showSearchSegmentBar]);
 
   const filteredSymbols = useMemo(
     () => filteredSymbolsAll.slice(0, symbolPickerLimit),
@@ -4515,6 +4904,7 @@ export const MobileApp: React.FC = () => {
   );
 
   const dockWatchlistSymbols = useMemo(() => {
+    if (!isDesktopWeb) return [];
     const q = watchlistQuery.trim().toUpperCase();
     return mobileCatalog
       .filter((s) => {
@@ -4523,7 +4913,7 @@ export const MobileApp: React.FC = () => {
         return s.symbol.includes(q) || s.displayName.toUpperCase().includes(q);
       })
       .slice(0, 100);
-  }, [mobileCatalog, watchlistCategory, watchlistQuery]);
+  }, [isDesktopWeb, mobileCatalog, watchlistCategory, watchlistQuery]);
 
   const filteredIndicatorTemplates = useMemo(() => {
     const q = indicatorSearch.trim().toLowerCase();
@@ -4602,13 +4992,17 @@ export const MobileApp: React.FC = () => {
         setPaperEvalNowMs(now);
       }
 
-      // Always run Auto-Expiry settlement every second (even when viewing Chart tab)
+      // Always run Auto-Expiry settlement every second (guarded against double-close races!)
       const currentPositions = paperPositionsRef.current;
       const expiredPositions = currentPositions.filter(
-        (p) => p.optionMeta && now >= resolveOptionExpiryMs(p.optionMeta, p.openedAtMs),
+        (p) =>
+          p.optionMeta &&
+          !closingPositionIdsRef.current.has(p.id) &&
+          now >= resolveOptionExpiryMs(p.optionMeta, p.openedAtMs),
       );
       if (expiredPositions.length > 0) {
         const expiredIds = new Set(expiredPositions.map((p) => p.id));
+        for (const eid of expiredIds) closingPositionIdsRef.current.add(eid);
         const walletDeltas: Partial<Record<PaperAccountId, number>> = {};
         const settledTrades: MobileClosedTrade[] = [];
         for (const pos of expiredPositions) {
@@ -4691,7 +5085,7 @@ export const MobileApp: React.FC = () => {
         if (fillingPendingOrderIdsRef.current.has(ord.id)) continue;
         const px = isSameInstrumentId(ord.instrumentId, activeId)
           ? activePx
-          : watchlistQuotes[ord.instrumentId]?.price ?? null;
+          : findQuotePriceByInstrumentId(watchlistQuotes, ord.instrumentId);
         if (px === null || !Number.isFinite(px) || px <= 0) continue;
         const hit =
           (ord.orderType === 'BUY_LIMIT' && px <= ord.limitPrice) ||
@@ -4770,7 +5164,7 @@ export const MobileApp: React.FC = () => {
         if (!hasSl && !hasTp) continue;
         const px = isSameInstrumentId(pos.instrumentId, activeId)
           ? activePx
-          : watchlistQuotes[pos.instrumentId]?.price ?? null;
+          : findQuotePriceByInstrumentId(watchlistQuotes, pos.instrumentId);
         if (px === null || !Number.isFinite(px) || px <= 0) continue;
 
         if (pos.side === 'LONG') {
@@ -4812,16 +5206,34 @@ export const MobileApp: React.FC = () => {
       displayPrice !== null && Number.isFinite(displayPrice) && displayPrice > 0
         ? displayPrice
         : meta.ltp;
-    const tick = liveLtp >= 200 ? 0.5 : liveLtp >= 20 ? 0.1 : 0.05;
-    const bid = meta.bid && meta.bid > 0 ? meta.bid : Math.max(0.05, Math.round((liveLtp - tick) * 20) / 20);
-    const ask = meta.ask && meta.ask >= bid ? meta.ask : Math.round((liveLtp + tick) * 20) / 20;
+    const isSubUnit = liveLtp > 0 && liveLtp < 1;
+    const tick = isSubUnit ? 0.0005 : liveLtp >= 200 ? 0.5 : liveLtp >= 20 ? 0.1 : 0.05;
+    const bid =
+      meta.bid && meta.bid > 0
+        ? meta.bid
+        : isSubUnit
+          ? Number(Math.max(0.0001, liveLtp - tick).toFixed(4))
+          : Math.max(0.05, Math.round((liveLtp - tick) * 20) / 20);
+    const ask =
+      meta.ask && meta.ask >= bid
+        ? meta.ask
+        : isSubUnit
+          ? Number((liveLtp + tick).toFixed(4))
+          : Math.round((liveLtp + tick) * 20) / 20;
+    const expiryMs = resolveOptionExpiryMs(meta, Date.now());
+    const computedDte = Math.max(0, Math.round((expiryMs - Date.now()) / 86_400_000));
+    const spotEst =
+      typeof meta.entrySpotPrice === 'number' && Number.isFinite(meta.entrySpotPrice) && meta.entrySpotPrice > 0
+        ? meta.entrySpotPrice
+        : meta.strike;
+    const activeIsItm = meta.side === 'CALL' ? meta.strike < spotEst : meta.strike > spotEst;
     const activeLeg: MobileOptionLeg = {
       symbol: meta.fyersContractSymbol || activeSymbol.symbol,
       strike: meta.strike,
       side: meta.side,
       expiry: meta.expiry,
       expiryDateFormatted: meta.expiryFormatted || meta.expiry,
-      dte: 7,
+      dte: computedDte,
       ltp: liveLtp,
       bid,
       ask,
@@ -4830,23 +5242,30 @@ export const MobileApp: React.FC = () => {
       theta: meta.theta ?? -12,
       gamma: meta.gamma ?? 0.0005,
       vega: meta.vega ?? 10,
-      oi: meta.oi ?? 500_000,
+      oi: meta.oi ?? 0,
       oiChange: 0,
       oiChangePct: 0,
-      volume: meta.volume ?? 150_000,
-      isItm: false,
+      volume: meta.volume ?? 0,
+      isItm: activeIsItm,
     };
     const otherSide: 'CALL' | 'PUT' = meta.side === 'CALL' ? 'PUT' : 'CALL';
+    // Never copy the active leg's LTP/bid/ask onto the opposite leg — leave ltp: 0 so opposite tab stays disabled until opened from Option Chain
     const otherLeg: MobileOptionLeg = {
       ...activeLeg,
       side: otherSide,
       symbol: `${meta.underlying} ${meta.strike} ${otherSide === 'CALL' ? 'CE' : 'PE'}`,
+      ltp: 0,
+      bid: 0,
+      ask: 0,
+      oi: 0,
+      volume: 0,
       delta: otherSide === 'CALL' ? 0.5 : -0.5,
+      isItm: otherSide === 'CALL' ? meta.strike < spotEst : meta.strike > spotEst,
     };
     return {
       strike: meta.strike,
-      isAtm: true,
-      distanceFromSpotPct: 0,
+      isAtm: Math.abs(meta.strike - spotEst) / Math.max(1, spotEst) <= 0.01,
+      distanceFromSpotPct: spotEst > 0 ? Number((((meta.strike - spotEst) / spotEst) * 100).toFixed(2)) : 0,
       call: meta.side === 'CALL' ? activeLeg : otherLeg,
       put: meta.side === 'PUT' ? activeLeg : otherLeg,
     };
@@ -6596,6 +7015,15 @@ export const MobileApp: React.FC = () => {
             }}
             alertsCount={alerts.length}
             renderAlertsBody={renderAlertsBody}
+            allowCoinDcxRealTrading={allowCoinDcxRealTrading}
+            isSignedIn={Boolean(cloudState.token)}
+            coinDcxLiveStatus={coinDcxLiveStatus}
+            coinDcxLiveAccount={coinDcxLiveAccount}
+            coinDcxLiveLoading={coinDcxLiveLoading}
+            onRefreshCoinDcxLive={() => void refreshCoinDcxLiveAccount()}
+            onOpenCoinDcxConnect={() => setCoinDcxConnectModalOpen(true)}
+            onExitCoinDcxPosition={(posId) => void handleExitCoinDcxPosition(posId)}
+            onCancelCoinDcxOrder={(orderId, mType) => void handleCancelCoinDcxOrder(orderId, mType)}
           />
         )}
 
@@ -6626,52 +7054,71 @@ export const MobileApp: React.FC = () => {
             onTestAlertNotification={() => {
               alertAudioManager.playChime(alertSoundType);
               triggerMobileHaptic('success', hapticsEnabled);
-              void showMobileAlertNotification({
-                title: `Insiderview Test Alert · ${activeSymbol.symbol}`,
-                body: `Alert channel active on ${activeSymbol.symbol} (${timeframe}) · Sound: ${getAlertSoundLabel(alertSoundType)}.`,
-                symbol: activeSymbol.symbol,
-              }).then((ok) => {
-                showToast(
-                  ok
-                    ? 'Test system notification dispatched.'
-                    : 'Allow notification permission first to receive tray alerts.',
-                  3_000,
-                );
+              void Promise.all([
+                showMobileAlertNotification({
+                  title: `Insiderview Test Alert · ${activeSymbol.symbol}`,
+                  body: `Alert channel active on ${activeSymbol.symbol} (${timeframe}) · Sound: ${getAlertSoundLabel(alertSoundType)}.`,
+                  symbol: activeSymbol.symbol,
+                }),
+                cloudState.token
+                  ? sendCloudTestPush({
+                      serverUrl: cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL,
+                      authToken: cloudState.token,
+                    })
+                  : Promise.resolve(null),
+              ]).then(([localOk, cloudRes]) => {
+                if (cloudRes && cloudRes.ok && cloudRes.sent > 0) {
+                  showToast(`Test tray alert + ${cloudRes.sent} FCM background push sent!`, 3_500);
+                } else if (localOk) {
+                  const cloudHint =
+                    cloudRes && cloudRes.reason ? ` (Background FCM: ${cloudRes.reason})` : '';
+                  showToast(`Test system notification dispatched${cloudHint}.`, 3_200);
+                } else {
+                  showToast('Allow notification permission first to receive tray alerts.', 3_000);
+                }
               });
             }}
             telemetrySnapshot={getMobileTelemetrySnapshot()}
-            appUpdate={mobileAppUpdate}
-            isCheckingUpdate={isCheckingMobileUpdate}
-            onCheckForUpdates={() => {
-              triggerMobileHaptic('light', hapticsEnabled);
-              setIsCheckingMobileUpdate(true);
-              void checkForMobileAppUpdate({
-                currentVersion: nativeVersionRef.current,
-                serverUrl: cloudState.serverUrl,
-                forceRefresh: true,
-              })
-                .then((res) => {
-                  setMobileAppUpdate((prev) =>
-                    shouldReplaceDiscoveredUpdate(prev, res) ? res : prev,
-                  );
-                  if (res.status === 'update-available' && res.latestVersion) {
-                    dismissedUpdateVersionRef.current = null;
-                    setUpdateModalOpen(true);
-                    showToast(`Update v${res.latestVersion} is ready to install!`, 4_000);
-                  } else if (res.status === 'up-to-date') {
-                    showToast(`You are on the latest version (v${res.currentVersion}).`, 2_800);
-                  } else if (res.error) {
-                    showToast(`Update check failed: ${res.error}`, 3_500);
+            appUpdate={allowSelfUpdate ? mobileAppUpdate : null}
+            isCheckingUpdate={allowSelfUpdate ? isCheckingMobileUpdate : false}
+            onCheckForUpdates={
+              allowSelfUpdate
+                ? () => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    setIsCheckingMobileUpdate(true);
+                    void checkForMobileAppUpdate({
+                      currentVersion: nativeVersionRef.current,
+                      serverUrl: cloudState.serverUrl,
+                      forceRefresh: true,
+                    })
+                      .then((res) => {
+                        if (shouldReplaceDiscoveredUpdate(mobileAppUpdateRef.current, res)) {
+                          mobileAppUpdateRef.current = res;
+                          setMobileAppUpdate(res);
+                        }
+                        if (res.status === 'update-available' && res.latestVersion) {
+                          dismissedUpdateVersionRef.current = null;
+                          setUpdateModalOpen(true);
+                          showToast(`Update v${res.latestVersion} is ready to install!`, 4_000);
+                        } else if (res.status === 'up-to-date') {
+                          showToast(`You are on the latest version (v${res.currentVersion}).`, 2_800);
+                        } else if (res.error) {
+                          showToast(`Update check failed: ${res.error}`, 3_500);
+                        }
+                      })
+                      .finally(() => setIsCheckingMobileUpdate(false));
                   }
-                })
-                .finally(() => setIsCheckingMobileUpdate(false));
-            }}
-            onInstallAppUpdate={handleDirectInAppUpdate}
+                : undefined
+            }
+            onInstallAppUpdate={allowSelfUpdate ? handleDirectInAppUpdate : undefined}
             drawingsCount={drawings.length}
             indicatorsCount={indicators.length}
             alertsCount={alerts.length}
             favoritesCount={favorites.length}
             onSignOut={handleSignOut}
+            allowCoinDcxRealTrading={allowCoinDcxRealTrading}
+            coinDcxLiveStatus={coinDcxLiveStatus}
+            onOpenCoinDcxConnect={() => setCoinDcxConnectModalOpen(true)}
             onAccountDeleted={() => {
               try {
                 localStorage.removeItem(LOCAL_MOBILE_STATE_KEY);
@@ -6877,7 +7324,7 @@ export const MobileApp: React.FC = () => {
                       padding: 4,
                       borderRadius: 10,
                       backgroundColor: P.surface,
-                      border: `1px solid ${P.borderStrong}`,
+                      border: `1px solid ${isCoinDcxLiveActiveOnChart ? '#F59E0B' : P.borderStrong}`,
                       pointerEvents: 'auto',
                       boxShadow: isLight ? '0 4px 14px rgba(15,23,42,0.14)' : '0 4px 14px rgba(0,0,0,0.34)',
                       maxWidth: 'calc(100vw - 16px)',
@@ -6885,6 +7332,48 @@ export const MobileApp: React.FC = () => {
                       scrollbarWidth: 'none',
                     }}
                   >
+                    {activeCoinDcxLiveMarket && (
+                      <button
+                        type="button"
+                        data-testid="mobile-coindcx-exec-mode-btn"
+                        aria-label="Toggle Paper or Live CoinDCX Trading"
+                        onClick={() => {
+                          triggerMobileHaptic('medium', hapticsEnabled);
+                          setCoinDcxExecutionMode((prev) => {
+                            const next = prev === 'LIVE' ? 'PAPER' : 'LIVE';
+                            showToast(
+                              next === 'LIVE'
+                                ? 'CoinDCX LIVE REAL MONEY mode active (confirmation required per order).'
+                                : 'Switched back to Paper Trading mode.',
+                              2_800,
+                            );
+                            return next;
+                          });
+                        }}
+                        style={{
+                          display: 'inline-flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          minHeight: 36,
+                          padding: '4px 7px',
+                          borderRadius: 7,
+                          border: `1px solid ${isCoinDcxLiveActiveOnChart ? '#F59E0B' : P.borderStrong}`,
+                          backgroundColor: isCoinDcxLiveActiveOnChart ? 'rgba(245,158,11,0.2)' : P.surfaceAlt,
+                          color: isCoinDcxLiveActiveOnChart ? '#F59E0B' : P.muted,
+                          fontSize: 9,
+                          fontWeight: 900,
+                          lineHeight: 1.15,
+                          cursor: 'pointer',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        <span>{isCoinDcxLiveActiveOnChart ? 'LIVE' : 'PAPER'}</span>
+                        <span style={{ fontSize: 8, opacity: 0.9 }}>
+                          {isCoinDcxLiveActiveOnChart ? 'REAL' : 'SIM'}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       data-testid="mobile-quick-sell-btn"
@@ -6906,6 +7395,22 @@ export const MobileApp: React.FC = () => {
                             side: 'SHORT',
                             slPrice: slDist !== null ? roundP(ep + slDist) : null,
                             tpPrice: tpDist !== null ? roundP(ep - tpDist) : null,
+                          });
+                          return;
+                        }
+                        if (isCoinDcxLiveActiveOnChart && activeCoinDcxLiveMarket) {
+                          requestCoinDcxLiveOrderConfirmation({
+                            marketType: activeCoinDcxLiveMarket,
+                            symbol: activeSymbol.symbol,
+                            pair: activeSymbol.providerPair,
+                            side: 'SELL',
+                            orderType: 'MARKET',
+                            quantity: mobileOrderQty,
+                            price:
+                              liveActiveQuote?.bid && liveActiveQuote.bid > 0
+                                ? liveActiveQuote.bid
+                                : displayPrice,
+                            pricePrecision: activeSymbol.pricePrecision,
                           });
                           return;
                         }
@@ -7082,6 +7587,22 @@ export const MobileApp: React.FC = () => {
                             side: 'LONG',
                             slPrice: slDist !== null ? roundP(ep - slDist) : null,
                             tpPrice: tpDist !== null ? roundP(ep + tpDist) : null,
+                          });
+                          return;
+                        }
+                        if (isCoinDcxLiveActiveOnChart && activeCoinDcxLiveMarket) {
+                          requestCoinDcxLiveOrderConfirmation({
+                            marketType: activeCoinDcxLiveMarket,
+                            symbol: activeSymbol.symbol,
+                            pair: activeSymbol.providerPair,
+                            side: 'BUY',
+                            orderType: 'MARKET',
+                            quantity: mobileOrderQty,
+                            price:
+                              liveActiveQuote?.ask && liveActiveQuote.ask > 0
+                                ? liveActiveQuote.ask
+                                : displayPrice,
+                            pricePrecision: activeSymbol.pricePrecision,
                           });
                           return;
                         }
@@ -9019,7 +9540,6 @@ export const MobileApp: React.FC = () => {
               <div
                 data-testid="mobile-indicators-menu"
                 className="iv-sheet-enter"
-                {...indicatorsSheetSwipe.containerTouchHandlers}
                 style={{
                   position: 'fixed',
                   bottom: mobileFullscreen
@@ -9132,7 +9652,10 @@ export const MobileApp: React.FC = () => {
                   </div>
                 </div>
 
-                <div style={{ flex: 1, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div
+                  {...indicatorsSheetSwipe.containerTouchHandlers}
+                  style={{ flex: 1, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 5 }}
+                >
                   {(indicatorCatFilter === 'ALL' || indicatorCatFilter === 'VolumeProfile' || indicatorCatFilter === 'Volume') &&
                     filteredVpIndicators.map((vp) => {
                       const isOn = vp.toggleKey ? vpConfig[vp.toggleKey] : activeTool === vp.drawingTool;
@@ -9655,7 +10178,7 @@ export const MobileApp: React.FC = () => {
                   { id: 'options', label: 'Options', icon: Layers, badge: 0 },
                   { id: 'scanner', label: 'Scanner', icon: Flame, badge: 0 },
                   { id: 'trade', label: 'Trade', icon: Briefcase, badge: paperPositions.length },
-                  { id: 'menu', label: 'Menu', icon: Menu, badge: mobileAppUpdate?.status === 'update-available' ? 1 : 0 },
+                  { id: 'menu', label: 'Menu', icon: Menu, badge: allowSelfUpdate && mobileAppUpdate?.status === 'update-available' ? 1 : 0 },
                 ] as const
               ).map((tab) => {
                 const Icon = tab.icon;
@@ -10253,9 +10776,11 @@ export const MobileApp: React.FC = () => {
         onClose={() => setCandleSettingsOpen(false)}
       />
 
-      {/* ==================== AUTOMATIC IN-APP UPDATE BANNER (WHEN MODAL DISMISSED) ==================== */}
-      {mobileAppUpdate?.status === 'update-available' &&
+      {/* ==================== AUTOMATIC IN-APP UPDATE BANNER (DIRECT BUILDS ONLY, WHEN MODAL DISMISSED) ==================== */}
+      {allowSelfUpdate &&
+        mobileAppUpdate?.status === 'update-available' &&
         mobileAppUpdate.latestVersion &&
+        (!isNativeCapacitorApp() || Boolean(mobileAppUpdate.apkDownloadUrl)) &&
         !updateModalOpen &&
         !mobileFullscreen && (
           <button
@@ -10267,7 +10792,9 @@ export const MobileApp: React.FC = () => {
             }}
             style={{
               position: 'fixed',
-              bottom: 'calc(64px + env(safe-area-inset-bottom, 0px))',
+              bottom: mobilePrimaryTab === 'chart'
+                ? 'calc(102px + env(safe-area-inset-bottom, 0px))'
+                : 'calc(64px + env(safe-area-inset-bottom, 0px))',
               left: 12,
               right: 12,
               zIndex: 68,
@@ -10315,8 +10842,8 @@ export const MobileApp: React.FC = () => {
           </button>
         )}
 
-      {/* ==================== AUTOMATIC IN-APP UPDATE POPUP + DIRECT INSTALLER ==================== */}
-      {updateModalOpen && mobileAppUpdate?.status === 'update-available' && mobileAppUpdate.latestVersion && (
+      {/* ==================== AUTOMATIC IN-APP UPDATE POPUP + DIRECT INSTALLER (DIRECT BUILDS ONLY) ==================== */}
+      {allowSelfUpdate && updateModalOpen && mobileAppUpdate?.status === 'update-available' && mobileAppUpdate.latestVersion && (
         <div
           data-testid="mobile-update-popup"
           style={{
@@ -10680,6 +11207,44 @@ export const MobileApp: React.FC = () => {
           />
         );
       })()}
+      {/* ==================== COINDCX REAL TRADING API CONNECT & ORDER CONFIRM MODALS ==================== */}
+      {allowCoinDcxRealTrading && (
+        <>
+          <MobileCoinDcxConnectModal
+            open={coinDcxConnectModalOpen}
+            palette={P}
+            workerUrl={cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL}
+            authToken={cloudState.token}
+            status={coinDcxLiveStatus}
+            hapticsEnabled={hapticsEnabled}
+            onUpdated={(next) => {
+              setCoinDcxLiveStatus(next);
+              if (next?.connected) {
+                void refreshCoinDcxLiveAccount();
+              } else {
+                setCoinDcxLiveAccount(null);
+                setCoinDcxExecutionMode('PAPER');
+              }
+            }}
+            onClose={() => setCoinDcxConnectModalOpen(false)}
+          />
+          <MobileCoinDcxOrderConfirmModal
+            request={pendingCoinDcxConfirm}
+            palette={P}
+            workerUrl={cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL}
+            authToken={cloudState.token}
+            account={coinDcxLiveAccount}
+            defaultMarginCurrency={coinDcxLiveStatus?.defaultMarginCurrency || 'INR'}
+            defaultLeverage={coinDcxLiveStatus?.defaultLeverage || 5}
+            defaultMarginMode={coinDcxLiveStatus?.defaultMarginMode || 'isolated'}
+            submitting={coinDcxSubmittingOrder}
+            onConfirm={(opts) => void handleExecuteConfirmedCoinDcxOrder(opts)}
+            onClose={() => {
+              if (!coinDcxSubmittingOrder) setPendingCoinDcxConfirm(null);
+            }}
+          />
+        </>
+      )}
     </div>
   );
 };

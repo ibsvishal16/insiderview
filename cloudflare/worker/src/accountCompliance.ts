@@ -56,7 +56,7 @@ export async function permanentlyDeleteUserAccount(
   await tryDelete('push_device_tokens', 'DELETE FROM push_device_tokens WHERE user_id = ?', cleanUserId);
   await tryDelete('user_broker_connections', 'DELETE FROM user_broker_connections WHERE user_id = ?', cleanUserId);
   if (resolvedEmail) {
-    await tryDelete('email_otp_codes', 'DELETE FROM email_otp_codes WHERE email = ?', resolvedEmail);
+    await tryDelete('email_otps', 'DELETE FROM email_otps WHERE email = ?', resolvedEmail);
   }
   await tryDelete('users', 'DELETE FROM users WHERE id = ?', cleanUserId);
 

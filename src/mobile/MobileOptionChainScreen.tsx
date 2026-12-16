@@ -228,7 +228,7 @@ export const COINDCX_OPTION_UNDERLYINGS: readonly string[] = [
 const COINDCX_OPTION_SET = new Set<string>(COINDCX_OPTION_UNDERLYINGS);
 
 const MAX_CHAIN_CACHE = 16;
-const CHAIN_FRESH_TTL_MS = 12_000;
+const CHAIN_FRESH_TTL_MS = 1_500;
 const CHAIN_MAX_STALE_ONLINE_MS = 5 * 60_000;
 const CHAIN_MAX_STALE_OFFLINE_MS = 60 * 60_000;
 
@@ -269,8 +269,12 @@ function setChainCache(key: string, snapshot: MobileOptionChainSnapshot, canonic
   }
   while (mobileChainCache.size > MAX_CHAIN_CACHE) {
     const oldest = mobileChainCache.keys().next().value;
-    if (oldest !== undefined) mobileChainCache.delete(oldest);
-    else break;
+    if (oldest !== undefined) {
+      mobileChainCache.delete(oldest);
+      for (const [ptrKey, targetKey] of mobileChainNearPointer.entries()) {
+        if (targetKey === oldest) mobileChainNearPointer.delete(ptrKey);
+      }
+    } else break;
   }
 }
 
@@ -399,12 +403,74 @@ function formatSpotPrice(spot: number, isNse: boolean): string {
   return `${prefix}${spot.toFixed(spot >= 1 ? 3 : 4)}`;
 }
 
+function recalculateChainSnapshotForLiveSpot(
+  base: MobileOptionChainSnapshot,
+  liveSpot: number,
+): MobileOptionChainSnapshot {
+  if (!Number.isFinite(liveSpot) || liveSpot <= 0 || base.strikes.length === 0) return base;
+  const baseSpot = base.spotPrice;
+  if (!Number.isFinite(baseSpot) || baseSpot <= 0) return base;
+  const dSpot = liveSpot - baseSpot;
+  if (Math.abs(dSpot) < 1e-6 || Math.abs(dSpot / baseSpot) > 0.15) {
+    return base;
+  }
+
+  let closestStrike = base.strikes[0].strike;
+  let minDiff = Number.POSITIVE_INFINITY;
+  for (const r of base.strikes) {
+    const diff = Math.abs(r.strike - liveSpot);
+    if (diff < minDiff) {
+      minDiff = diff;
+      closestStrike = r.strike;
+    }
+  }
+
+  const adjLeg = (leg: MobileOptionLeg, isCall: boolean): MobileOptionLeg => {
+    const isItm = isCall ? leg.strike < liveSpot : leg.strike > liveSpot;
+    if (!Number.isFinite(leg.ltp) || leg.ltp <= 0 || !Number.isFinite(leg.delta)) {
+      return { ...leg, isItm };
+    }
+    const gammaTerm = Number.isFinite(leg.gamma) ? 0.5 * leg.gamma * dSpot * dSpot : 0;
+    const minFloor = leg.ltp < 1 ? 0.0001 : 0.05;
+    const intrinsic = isCall ? Math.max(0, liveSpot - leg.strike) : Math.max(0, leg.strike - liveSpot);
+    const nextLtp = Math.max(minFloor, intrinsic, leg.ltp + leg.delta * dSpot + gammaTerm);
+    const nextDeltaRaw = Number.isFinite(leg.gamma) ? leg.delta + leg.gamma * dSpot : leg.delta;
+    const nextDelta = isCall
+      ? Math.max(0.001, Math.min(0.999, nextDeltaRaw))
+      : Math.max(-0.999, Math.min(-0.001, nextDeltaRaw));
+    const decimals = nextLtp < 1 ? 4 : 2;
+    const spread = leg.bid > 0 && leg.ask > leg.bid ? leg.ask - leg.bid : 0;
+    return {
+      ...leg,
+      isItm,
+      delta: Number(nextDelta.toFixed(4)),
+      ltp: Number(nextLtp.toFixed(decimals)),
+      bid: spread > 0 ? Number(Math.max(minFloor, nextLtp - spread * 0.5).toFixed(decimals)) : leg.bid,
+      ask: spread > 0 ? Number((nextLtp + spread * 0.5).toFixed(decimals)) : leg.ask,
+    };
+  };
+
+  return {
+    ...base,
+    spotPrice: Number(liveSpot.toFixed(liveSpot >= 100 ? 2 : 4)),
+    updatedAtMs: Date.now(),
+    strikes: base.strikes.map((r) => ({
+      ...r,
+      isAtm: r.strike === closestStrike,
+      distanceFromSpotPct: Number((((r.strike - liveSpot) / liveSpot) * 100).toFixed(2)),
+      call: adjLeg(r.call, true),
+      put: adjLeg(r.put, false),
+    })),
+  };
+}
+
 async function fetchOptionChainFromWorker(params: {
   workerBaseUrl: string;
   provider: MobileOptionsProvider;
   underlying: string;
   expiry?: string;
   spotHint?: number;
+  forceLive?: boolean;
   signal?: AbortSignal;
 }): Promise<MobileOptionChainSnapshot | null> {
   const base = params.workerBaseUrl.trim().replace(/\/+$/, '');
@@ -415,8 +481,14 @@ async function fetchOptionChainFromWorker(params: {
     provider: params.provider,
   });
   if (params.expiry) qs.set('expiry', params.expiry);
-  if (typeof params.spotHint === 'number' && Number.isFinite(params.spotHint) && params.spotHint > 0) {
-    qs.set('spot_price', String(params.spotHint));
+  if (params.forceLive) qs.set('live', '1');
+  if (
+    params.provider !== 'NSE' &&
+    typeof params.spotHint === 'number' &&
+    Number.isFinite(params.spotHint) &&
+    params.spotHint > 0
+  ) {
+    qs.set('spot_price', params.spotHint >= 100 ? params.spotHint.toFixed(2) : params.spotHint.toFixed(4));
   }
 
   if (params.signal?.aborted) return null;
@@ -429,6 +501,7 @@ async function fetchOptionChainFromWorker(params: {
   try {
     const res = await fetch(`${base}/api/options/chain?${qs.toString()}`, {
       headers: { Accept: 'application/json' },
+      ...(params.forceLive ? { cache: 'no-store' as RequestCache } : {}),
       signal: controller.signal,
     });
     if (!res.ok) return null;
@@ -527,6 +600,8 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   activeSymbolRef.current = activeSymbol;
   const activeSpotPriceRef = useRef(activeSpotPrice);
   activeSpotPriceRef.current = activeSpotPrice;
+  const baseChainSnapshotRef = useRef<MobileOptionChainSnapshot | null>(snapshot);
+  const lastLiveSpotApplyMsRef = useRef<number>(0);
 
   const isNse = provider === 'NSE';
   const isLight = P.bg.toUpperCase() === '#FFFFFF' || P.bg.toUpperCase() === '#F8FAFC';
@@ -551,12 +626,13 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
   }, []);
 
   const loadChain = useCallback(
-    async (opts?: { force?: boolean; silent?: boolean }) => {
+    async (opts?: { force?: boolean; silent?: boolean; forceLive?: boolean }) => {
       const cacheKey = `${provider}:${underlying}:${selectedExpiry || 'NEAR'}`;
       const cached = getChainCache(cacheKey, isOnline);
 
       if (!isOnline) {
         if (cached) {
+          baseChainSnapshotRef.current = cached.snapshot;
           setSnapshot(cached.snapshot);
           setErrorMsg(null);
         } else {
@@ -568,6 +644,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
       }
 
       if (cached && !opts?.force && Date.now() - cached.fetchedAtMs < CHAIN_FRESH_TTL_MS) {
+        baseChainSnapshotRef.current = cached.snapshot;
         setSnapshot(cached.snapshot);
         setErrorMsg(null);
         setLoading(false);
@@ -576,6 +653,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
       }
 
       if (cached && !opts?.silent) {
+        baseChainSnapshotRef.current = cached.snapshot;
         setSnapshot(cached.snapshot);
       }
 
@@ -593,6 +671,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
         const activeCtx = resolveMobileOptionContext(activeSymbolRef.current);
         const liveSpotHint = activeSpotPriceRef.current;
         const spotHint =
+          !activeSymbolRef.current?.optionMeta &&
           activeCtx.provider === provider &&
           activeCtx.underlying === underlying &&
           typeof liveSpotHint === 'number' &&
@@ -607,6 +686,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
           underlying,
           expiry: selectedExpiry || undefined,
           spotHint,
+          forceLive: opts?.forceLive,
           signal: controller.signal,
         });
 
@@ -634,6 +714,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
               underlying,
               expiry: selectedExpiry || undefined,
               spotHint,
+              forceLive: opts?.forceLive,
               signal: controller.signal,
             });
             if (retry) result = retry;
@@ -645,6 +726,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
         if (result && result.strikes.length > 0) {
           const canonicalKey = result.selectedExpiry ? `${provider}:${underlying}:${result.selectedExpiry}` : undefined;
           setChainCache(cacheKey, result, canonicalKey);
+          baseChainSnapshotRef.current = result;
           setSnapshot(result);
           setErrorMsg(null);
         } else if (result) {
@@ -679,7 +761,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     };
   }, [loadChain]);
 
-  // Self-scheduling post-completion polling + 09:15/15:30 IST transition detector + visibility resume refresh
+  // Self-scheduling real-time option chain poller: 3s (NSE live) / 2.5s (Crypto 24/7)
   useEffect(() => {
     if (!isOnline) return;
     let disposed = false;
@@ -688,7 +770,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     const scheduleNext = () => {
       if (disposed || typeof window === 'undefined') return;
       const nseOpen = provider !== 'NSE' || isNseMarketOpenIst();
-      const delayMs = !nseOpen ? 30_000 : provider === 'NSE' ? 15_000 : 12_000;
+      const delayMs = !nseOpen ? 30_000 : provider === 'NSE' ? 3_000 : 2_500;
       pollTimer = window.setTimeout(async () => {
         if (disposed) return;
         setMarketStatusTick((n) => n + 1);
@@ -706,7 +788,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
       if (document.visibilityState === 'visible') {
         setMarketStatusTick((n) => n + 1);
         if (provider !== 'NSE' || isNseMarketOpenIst()) {
-          void loadChain({ force: true, silent: true });
+          void loadChain({ force: true, silent: true, forceLive: true });
         }
       }
     };
@@ -724,9 +806,211 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     };
   }, [isOnline, provider, loadChain]);
 
+  // Sub-second Spot & BS-delta option premium reaction between REST chain polls
+  const applyLiveUnderlyingSpot = useCallback(
+    (nextSpot: number) => {
+      if (!Number.isFinite(nextSpot) || nextSpot <= 0) return;
+      const now = Date.now();
+      if (now - lastLiveSpotApplyMsRef.current < 300) return;
+      const base = baseChainSnapshotRef.current;
+      if (!base || base.provider !== provider || base.underlying !== underlying || base.strikes.length === 0) {
+        return;
+      }
+      lastLiveSpotApplyMsRef.current = now;
+      setSnapshot(recalculateChainSnapshotForLiveSpot(base, nextSpot));
+    },
+    [provider, underlying],
+  );
+
+  useEffect(() => {
+    if (!activeSpotPrice || !Number.isFinite(activeSpotPrice) || activeSpotPrice <= 0) return;
+    if (activeSymbol?.optionMeta) return;
+    const ctx = resolveMobileOptionContext(activeSymbol);
+    if (ctx.provider === provider && ctx.underlying === underlying) {
+      applyLiveUnderlyingSpot(activeSpotPrice);
+    }
+  }, [activeSpotPrice, activeSymbol, provider, underlying, applyLiveUnderlyingSpot]);
+
+  useEffect(() => {
+    if (!isOnline || provider !== 'COINDCX' || typeof WebSocket === 'undefined') return;
+    const isTestEnv = typeof process !== 'undefined' && (process.env?.NODE_ENV === 'test' || Boolean(process.env?.VITEST));
+    if (isTestEnv) return;
+
+    const symUpper = `${underlying}USDT`;
+    let closed = false;
+    let appActive = typeof document === 'undefined' ? true : document.visibilityState !== 'hidden';
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let watchdogTimer: number | null = null;
+    let pingTimer: number | null = null;
+    let candidateIdx = 0;
+    let attempt = 0;
+    const urls = [
+      `wss://data-stream.binance.vision/ws/${symUpper.toLowerCase()}@aggTrade`,
+      `wss://stream.bybit.com/v5/public/linear`,
+    ];
+
+    const cleanupSocket = () => {
+      if (watchdogTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+      if (pingTimer !== null && typeof window !== 'undefined') {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (ws) {
+        try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          ws.close();
+        } catch {
+          // ignore
+        }
+        ws = null;
+      }
+    };
+
+    const scheduleNextConnect = () => {
+      if (closed || !appActive || typeof window === 'undefined') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      attempt += 1;
+      const delayMs = Math.min(15_000, 1_000 * Math.pow(2, Math.min(attempt - 1, 4)));
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connectSpotWs();
+      }, delayMs);
+    };
+
+    const connectSpotWs = () => {
+      if (closed || !appActive) return;
+      cleanupSocket();
+      const url = urls[candidateIdx % urls.length];
+      try {
+        const s = new WebSocket(url);
+        ws = s;
+        if (typeof window !== 'undefined') {
+          watchdogTimer = window.setTimeout(() => {
+            watchdogTimer = null;
+            if (!closed && ws === s && s.readyState !== WebSocket.OPEN) {
+              candidateIdx += 1;
+              cleanupSocket();
+              scheduleNextConnect();
+            }
+          }, 2_500);
+        }
+        s.onopen = () => {
+          if (closed || !appActive || ws !== s) {
+            try { s.close(); } catch {}
+            return;
+          }
+          if (watchdogTimer !== null && typeof window !== 'undefined') {
+            window.clearTimeout(watchdogTimer);
+            watchdogTimer = null;
+          }
+          attempt = 0;
+          if (url.includes('bybit.com')) {
+            try {
+              s.send(JSON.stringify({ op: 'subscribe', args: [`tickers.${symUpper}`] }));
+            } catch {
+              // ignore
+            }
+            if (typeof window !== 'undefined') {
+              pingTimer = window.setInterval(() => {
+                if (closed || ws !== s || s.readyState !== WebSocket.OPEN) return;
+                try {
+                  s.send(JSON.stringify({ op: 'ping' }));
+                } catch {
+                  // ignore
+                }
+              }, 18_000);
+            }
+          }
+        };
+        s.onmessage = (ev) => {
+          if (closed || !appActive || ws !== s) return;
+          if (typeof document !== 'undefined' && document.hidden) return;
+          try {
+            const msg = JSON.parse(String(ev.data)) as {
+              p?: string;
+              topic?: string;
+              data?: { lastPrice?: string };
+            };
+            const px = Number(msg.p ?? msg.data?.lastPrice ?? 0);
+            if (Number.isFinite(px) && px > 0) {
+              applyLiveUnderlyingSpot(px);
+            }
+          } catch {
+            // ignore
+          }
+        };
+        s.onerror = () => {
+          try {
+            s.close();
+          } catch {
+            // ignore
+          }
+        };
+        s.onclose = () => {
+          if (ws !== s) return;
+          cleanupSocket();
+          if (!closed && appActive) {
+            candidateIdx += 1;
+            scheduleNextConnect();
+          }
+        };
+      } catch {
+        candidateIdx += 1;
+        scheduleNextConnect();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (closed || typeof document === 'undefined') return;
+      const visible = document.visibilityState !== 'hidden';
+      appActive = visible;
+      if (!visible) {
+        if (reconnectTimer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        cleanupSocket();
+      } else if (!ws) {
+        attempt = 0;
+        connectSpotWs();
+      }
+    };
+
+    connectSpotWs();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null && typeof window !== 'undefined') window.clearTimeout(reconnectTimer);
+      cleanupSocket();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [isOnline, provider, underlying, applyLiveUnderlyingSpot]);
+
   const visibleStrikes = useMemo(() => {
     if (!snapshot?.strikes?.length) return [];
-    const sliced = sliceStrikesAroundAtm(snapshot.strikes, snapshot.spotPrice, strikeWindow);
+    // Anchor strike window slicing to fetched base snapshot spot so 300ms live spot micro-ticks
+    // never shift the top row by +/-44px and cause vertical scroll jitter.
+    const anchorSpot =
+      baseChainSnapshotRef.current &&
+      baseChainSnapshotRef.current.provider === snapshot.provider &&
+      baseChainSnapshotRef.current.underlying === snapshot.underlying &&
+      Number.isFinite(baseChainSnapshotRef.current.spotPrice) &&
+      baseChainSnapshotRef.current.spotPrice > 0
+        ? baseChainSnapshotRef.current.spotPrice
+        : snapshot.spotPrice;
+    const sliced = sliceStrikesAroundAtm(snapshot.strikes, anchorSpot, strikeWindow);
     if (!activeOnlyStrikes) return sliced;
     const activeRows = sliced.filter(
       (r) => r.isAtm || r.call.ltp > 0 || r.put.ltp > 0 || r.call.oi > 0 || r.put.oi > 0,
@@ -842,6 +1126,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     setErrorMsg(null);
     setIsRefreshing(false);
     const cached = getChainCache(`${next}:${next === 'NSE' ? 'NIFTY' : 'BTC'}:NEAR`, isOnline);
+    baseChainSnapshotRef.current = cached?.snapshot ?? null;
     setSnapshot(cached?.snapshot ?? null);
     setLoading(!cached);
   };
@@ -861,6 +1146,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     setErrorMsg(null);
     setIsRefreshing(false);
     const cached = getChainCache(`${provider}:${norm}:NEAR`, isOnline);
+    baseChainSnapshotRef.current = cached?.snapshot ?? null;
     setSnapshot(cached?.snapshot ?? null);
     setLoading(!cached);
   };
@@ -873,6 +1159,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     setErrorMsg(null);
     setIsRefreshing(false);
     const cached = getChainCache(`${provider}:${underlying}:${code}`, isOnline);
+    baseChainSnapshotRef.current = cached?.snapshot ?? null;
     setSnapshot(cached?.snapshot ?? null);
     setLoading(!cached);
   };
@@ -1021,7 +1308,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
               disabled={isRefreshing || !isOnline}
               onClick={() => {
                 triggerMobileHaptic('light', hapticsEnabled);
-                void loadChain({ force: true, silent: false });
+                void loadChain({ force: true, silent: false, forceLive: true });
               }}
               style={{
                 width: 28,
@@ -1827,7 +2114,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                         >
                           {formatCompactOi(row.call.oi, isNse)}
                         </span>
-                        {row.call.oiChange !== 0 && (
+                        {Number.isFinite(row.call.oiChange) && row.call.oiChange !== 0 && (
                           <span
                             style={{
                               position: 'relative',
@@ -1844,10 +2131,10 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                     ) : (
                       <>
                         <span style={{ fontSize: 11.5, fontWeight: 700, color: P.textStrong }}>
-                          {row.call.delta ? row.call.delta.toFixed(2) : '—'}
+                          {Number.isFinite(row.call.delta) ? row.call.delta.toFixed(2) : '—'}
                         </span>
                         <span style={{ fontSize: 9.5, color: P.muted }}>
-                          {row.call.iv > 0 ? `${row.call.iv.toFixed(1)}%` : '—'}
+                          {Number.isFinite(row.call.iv) && row.call.iv > 0 ? `${row.call.iv.toFixed(1)}%` : '—'}
                         </span>
                       </>
                     )}
@@ -2043,7 +2330,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                         >
                           {formatCompactOi(row.put.oi, isNse)}
                         </span>
-                        {row.put.oiChange !== 0 && (
+                        {Number.isFinite(row.put.oiChange) && row.put.oiChange !== 0 && (
                           <span
                             style={{
                               position: 'relative',
@@ -2060,10 +2347,10 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
                     ) : (
                       <>
                         <span style={{ fontSize: 11.5, fontWeight: 700, color: P.textStrong }}>
-                          {row.put.delta ? row.put.delta.toFixed(2) : '—'}
+                          {Number.isFinite(row.put.delta) ? row.put.delta.toFixed(2) : '—'}
                         </span>
                         <span style={{ fontSize: 9.5, color: P.muted }}>
-                          {row.put.iv > 0 ? `${row.put.iv.toFixed(1)}%` : '—'}
+                          {Number.isFinite(row.put.iv) && row.put.iv > 0 ? `${row.put.iv.toFixed(1)}%` : '—'}
                         </span>
                       </>
                     )}

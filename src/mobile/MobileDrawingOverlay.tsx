@@ -247,9 +247,14 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
     return controller.coordinateToPoint(x, y, clampInside, preciseTime);
   };
 
-  const toLocalPlotPoint = (plotX: number, plotY: number, preciseTime = true): ChartPoint | null => {
+  const toLocalPlotPoint = (
+    plotX: number,
+    plotY: number,
+    preciseTime = true,
+    clampInside = true,
+  ): ChartPoint | null => {
     if (!controller) return null;
-    return controller.coordinateToPoint(plotX, plotY, true, preciseTime);
+    return controller.coordinateToPoint(plotX, plotY, clampInside, preciseTime);
   };
 
   const commitDrawing = (toolType: DrawingToolType, pts: ChartPoint[], extra?: Partial<ChartDrawingObject>) => {
@@ -484,10 +489,17 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
         drag.origCoords.length === drag.origDrawing.points.length &&
         drag.origCoords.every((c) => c !== null);
 
-      if (hasAllPixelCoords) {
+      const bounds = controller?.getPlotAreaBounds();
+      const allPointsInsideViewport =
+        Boolean(bounds) &&
+        hasAllPixelCoords &&
+        drag.origCoords.every(
+          (c) => c !== null && c.x >= 0 && c.x <= bounds!.width && c.y >= 0 && c.y <= bounds!.height,
+        );
+      if (allPointsInsideViewport && drag.origDrawing.points.length <= 1) {
         nextPoints = drag.origDrawing.points.map((p, idx) => {
           const origC = drag.origCoords[idx]!;
-          const mapped = toLocalPlotPoint(origC.x + dx, origC.y + dy, usePreciseForDrag);
+          const mapped = toLocalPlotPoint(origC.x + dx, origC.y + dy, usePreciseForDrag, true);
           if (!mapped) return p;
           if (drag.origDrawing.tool === 'hline') {
             return { timeSec: p.timeSec, price: mapped.price };
@@ -498,6 +510,8 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
           return mapped;
         });
       } else {
+        // Translate multi-point / partially off-screen drawings in (timeSec, price) delta space so
+        // off-screen endpoints NEVER get clamped/teleported to the viewport edge!
         const pt = toChartPoint(clientX, clientY, true, usePreciseForDrag);
         if (!pt) return;
         const dt = pt.timeSec - drag.startPoint.timeSec;
@@ -899,7 +913,11 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
     const hiMs = Math.max(startMs, endMs);
     const rows = 24;
 
-    const cacheKey = `prof:${d.id}:${loMs}:${hiMs}:${isDeltaMode ? 1 : 0}:${lastCandleKey}`;
+    // Historical fixed-range profiles that end before the live bar don't depend on live ticks!
+    const lastBarOpenMs = candles[candles.length - 1]?.openTimeMs ?? 0;
+    const touchesLiveBar = hiMs >= lastBarOpenMs;
+    const liveKeyPart = touchesLiveBar ? lastCandleKey : `${candles.length}`;
+    const cacheKey = `prof:${d.id}:${loMs}:${hiMs}:${isDeltaMode ? 1 : 0}:${liveKeyPart}`;
     type CachedProfile = {
       minP: number;
       maxP: number;

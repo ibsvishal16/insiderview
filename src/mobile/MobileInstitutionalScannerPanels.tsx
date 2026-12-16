@@ -158,6 +158,7 @@ interface DeliveryScannerResponse {
 }
 
 const CACHE_TTL_MS = 60_000;
+const EMPTY_DELIVERY_ITEMS: DeliveryScannerItem[] = [];
 const MAX_SCANNER_CACHE_ENTRIES = 24;
 const panelResponseCache = new Map<string, { ts: number; data: unknown }>();
 
@@ -279,7 +280,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
   const prevManualNonceRef = useRef(manualNonce);
 
   // Hoist Delivery sector filtering hooks above mode early returns (Rules of Hooks safe!)
-  const allDeliveryItems = deliveryData?.items ?? [];
+  const allDeliveryItems = deliveryData?.items ?? EMPTY_DELIVERY_ITEMS;
   const deliverySectorMatchCounts = useMemo(() => {
     const counts: Partial<Record<NseSectorCode, number>> = { ALL: allDeliveryItems.length };
     for (const sec of NSE_DELIVERY_SECTORS) {
@@ -320,7 +321,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
       return `/api/scanner/fii-dii?days=${fiiDays}`;
     }
     const sigParam = delivSignalFilter === 'ALL' ? '' : `&signalFilter=${delivSignalFilter}`;
-    return `/api/scanner/delivery?universe=FO&minDelivPct=${minDelivPct}${sigParam}`;
+    return `/api/scanner/delivery?universe=FO&minDelivPct=${minDelivPct}&minVolRatio=0${sigParam}`;
   }, [mode, sectorTf, fiiDays, minDelivPct, delivSignalFilter]);
 
   const forceRefresh = useCallback(() => {
@@ -1003,8 +1004,8 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                         {formatSignedPct(sec.activePct)}
                       </div>
                       <div style={{ fontSize: 10, color: P.muted, fontWeight: 700 }}>
-                        Flow {sec.flowScore >= 0 ? '+' : ''}
-                        {sec.flowScore.toFixed(0)}
+                        Flow {safeNum(sec.flowScore) >= 0 ? '+' : ''}
+                        {safeNum(sec.flowScore).toFixed(0)}
                       </div>
                     </div>
                   </div>
@@ -1252,25 +1253,27 @@ export const MobileInstitutionalScannerPanels: React.FC<{
               let unitFmt = (v: number) => formatCompactSigned(v);
               let refValue: number | null = 0;
 
+              const finiteOrNull = (val: unknown): number | null =>
+                typeof val === 'number' && Number.isFinite(val) ? val : null;
               if (fiiChartMetric === 'idx-fut') {
                 series = [
                   {
                     key: 'fii',
                     label: 'FII Idx Fut',
                     color: '#3B82F6',
-                    values: chrono.map((d) => (typeof d.fno?.fiiFutIdxNet === 'number' ? d.fno.fiiFutIdxNet : null)),
+                    values: chrono.map((d) => finiteOrNull(d.fno?.fiiFutIdxNet)),
                   },
                   {
                     key: 'dii',
                     label: 'DII Idx Fut',
                     color: '#10B981',
-                    values: chrono.map((d) => (typeof d.fno?.diiFutIdxNet === 'number' ? d.fno.diiFutIdxNet : null)),
+                    values: chrono.map((d) => finiteOrNull(d.fno?.diiFutIdxNet)),
                   },
                   {
                     key: 'client',
                     label: 'Client Idx Fut',
                     color: '#F59E0B',
-                    values: chrono.map((d) => (typeof d.fno?.clientFutIdxNet === 'number' ? d.fno.clientFutIdxNet : null)),
+                    values: chrono.map((d) => finiteOrNull(d.fno?.clientFutIdxNet)),
                   },
                 ];
               } else if (fiiChartMetric === 'long-pct') {
@@ -1281,17 +1284,13 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                     key: 'fiiLong',
                     label: 'FII Long %',
                     color: P.infoIcon ?? '#38BDF8',
-                    values: chrono.map((d) =>
-                      typeof d.fno?.fiiFutIdxLongPct === 'number' ? d.fno.fiiFutIdxLongPct : null,
-                    ),
+                    values: chrono.map((d) => finiteOrNull(d.fno?.fiiFutIdxLongPct)),
                   },
                   {
                     key: 'clientLong',
                     label: 'Client Long %',
                     color: P.warningText ?? '#F59E0B',
-                    values: chrono.map((d) =>
-                      typeof d.fno?.clientFutIdxLongPct === 'number' ? d.fno.clientFutIdxLongPct : null,
-                    ),
+                    values: chrono.map((d) => finiteOrNull(d.fno?.clientFutIdxLongPct)),
                   },
                 ];
               } else if (fiiChartMetric === 'options') {
@@ -1300,17 +1299,13 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                     key: 'fiiCall',
                     label: 'FII Call Net',
                     color: '#10B981',
-                    values: chrono.map((d) =>
-                      typeof d.fno?.fiiOptCallNet === 'number' ? d.fno.fiiOptCallNet : null,
-                    ),
+                    values: chrono.map((d) => finiteOrNull(d.fno?.fiiOptCallNet)),
                   },
                   {
                     key: 'fiiPut',
                     label: 'FII Put Net',
                     color: '#F23645',
-                    values: chrono.map((d) =>
-                      typeof d.fno?.fiiOptPutNet === 'number' ? d.fno.fiiOptPutNet : null,
-                    ),
+                    values: chrono.map((d) => finiteOrNull(d.fno?.fiiOptPutNet)),
                   },
                 ];
               } else {
@@ -1320,19 +1315,19 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                     key: 'fiiCash',
                     label: 'FII Cash',
                     color: '#3B82F6',
-                    values: chrono.map((d) => (typeof d.cash?.fiiNetCr === 'number' ? d.cash.fiiNetCr : null)),
+                    values: chrono.map((d) => finiteOrNull(d.cash?.fiiNetCr)),
                   },
                   {
                     key: 'diiCash',
                     label: 'DII Cash',
                     color: '#10B981',
-                    values: chrono.map((d) => (typeof d.cash?.diiNetCr === 'number' ? d.cash.diiNetCr : null)),
+                    values: chrono.map((d) => finiteOrNull(d.cash?.diiNetCr)),
                   },
                 ];
               }
 
               const activeSeries = series.filter((s) => s.values.some((v) => v !== null));
-              const allNums = activeSeries.flatMap((s) => s.values.filter((v): v is number => v !== null));
+              const allNums = activeSeries.flatMap((s) => s.values.filter((v): v is number => v !== null && Number.isFinite(v)));
               let minV = fiiChartMetric === 'long-pct' ? 0 : -10;
               let maxV = fiiChartMetric === 'long-pct' ? 100 : 10;
               if (allNums.length > 0 && fiiChartMetric !== 'long-pct') {
@@ -1352,10 +1347,17 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                 chrono.length <= 3
                   ? chrono.map((_, i) => i)
                   : [0, Math.floor((chrono.length - 1) / 2), chrono.length - 1];
+              let latestValidIdx = chrono.length - 1;
+              for (let idx = chrono.length - 1; idx >= 0; idx -= 1) {
+                if (activeSeries.some((s) => s.values[idx] !== null)) {
+                  latestValidIdx = idx;
+                  break;
+                }
+              }
               const focusedIdx =
                 selectedFiiDayIdx !== null && selectedFiiDayIdx >= 0 && selectedFiiDayIdx < chrono.length
                   ? selectedFiiDayIdx
-                  : chrono.length - 1;
+                  : latestValidIdx;
               const focusedDay = chrono[focusedIdx];
 
               return (
@@ -1605,7 +1607,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                   >
                     <div>
                       <div style={{ fontWeight: 800, color: P.textStrong }}>{p.participant}</div>
-                      <div style={{ fontSize: 9.5, color: P.muted }}>{p.futIdxLongPct.toFixed(0)}% L</div>
+                      <div style={{ fontSize: 9.5, color: P.muted }}>{safeNum(p.futIdxLongPct).toFixed(0)}% L</div>
                     </div>
                     <div style={{ textAlign: 'right', fontWeight: 700, color: p.futIdxNet >= 0 ? P.green : P.red }}>
                       {formatCompactSigned(p.futIdxNet)}
@@ -1656,7 +1658,7 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                   <span style={{ textAlign: 'right' }}>FII L%</span>
                   <span style={{ textAlign: 'right' }}>DII Idx</span>
                 </div>
-                {history.slice(0, fiiDays).map((day) => (
+                {history.filter((day) => day.fno != null).slice(0, fiiDays).map((day) => (
                   <div
                     key={day.date}
                     style={{
@@ -1679,7 +1681,9 @@ export const MobileInstitutionalScannerPanels: React.FC<{
                       {formatCompactSigned(day.fno?.fiiFutIdxNet)}
                     </span>
                     <span style={{ textAlign: 'right', fontWeight: 700, color: P.textStrong }}>
-                      {typeof day.fno?.fiiFutIdxLongPct === 'number' ? `${day.fno.fiiFutIdxLongPct.toFixed(1)}%` : '--'}
+                      {typeof day.fno?.fiiFutIdxLongPct === 'number' && Number.isFinite(day.fno.fiiFutIdxLongPct)
+                        ? `${day.fno.fiiFutIdxLongPct.toFixed(1)}%`
+                        : '--'}
                     </span>
                     <span
                       style={{
@@ -1753,9 +1757,9 @@ export const MobileInstitutionalScannerPanels: React.FC<{
               outline: 'none',
             }}
           >
-            <option value={40}>Deliv ≥ 40%</option>
-            <option value={50}>Deliv ≥ 50%</option>
-            <option value={60}>Deliv ≥ 60%</option>
+            <option value={40} style={{ backgroundColor: P.surface, color: P.textStrong }}>Deliv ≥ 40%</option>
+            <option value={50} style={{ backgroundColor: P.surface, color: P.textStrong }}>Deliv ≥ 50%</option>
+            <option value={60} style={{ backgroundColor: P.surface, color: P.textStrong }}>Deliv ≥ 60%</option>
           </select>
 
           <select

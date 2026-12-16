@@ -2366,7 +2366,7 @@ export async function fetchEdgeFiiDii(
   const useCache = !fetchFn;
   const resolvedFetch: FetchLike = fetchFn ?? ((i, init) => fetch(i, init));
   const days = Math.max(5, Math.min(30, Math.round(num(params.days, 10))));
-  const maxCandidates = Math.min(44, Math.ceil(days * 1.35) + 4);
+  const maxCandidates = Math.min(36, Math.ceil(days * 1.35) + 4);
   const candidates = getRecentCandidateWeekdays(maxCandidates);
 
   const sessionPromise = acquireNseSession(resolvedFetch);
@@ -2662,7 +2662,7 @@ export async function fetchEdgeDelivery(
       distributionCount: matched.filter((r) => r.signal === 'DISTRIBUTION').length,
       avgDelivPct,
     },
-    items: matched.slice(0, 100),
+    items: matched.slice(0, universe === 'FO' ? 250 : 120),
     dataProvenance: 'EXCHANGE_REAL',
     statusReason: null,
     updatedAtMs: Date.now(),

@@ -48,7 +48,11 @@ import {
   type MobilePendingOrder,
 } from './MobileOrderLinesOverlay';
 import { isNativeCapacitorApp, openNativeExternalBrowser } from './mobileNativeBridge';
-import type { MobileTelemetrySnapshot } from './mobileTelemetry';
+import {
+  fetchCloudPushStatus,
+  type CloudPushStatusResult,
+  type MobileTelemetrySnapshot,
+} from './mobileTelemetry';
 import {
   INDIAN_BROKERS_LIST,
   deleteCloudUserAccount,
@@ -58,6 +62,12 @@ import {
   type UserBrokerConnectionItem,
 } from '../services/userBrokerClient';
 import { MobileBrokerConnectModal } from './MobileBrokerConnectModal';
+import { MobileCoinDcxLivePanel } from './MobileCoinDcxLivePanel';
+import type {
+  CoinDcxLiveAccount,
+  CoinDcxLiveStatus,
+  CoinDcxMarketType,
+} from '../services/coindcxLiveClient';
 
 export type MobilePrimaryTab = 'watchlist' | 'chart' | 'options' | 'scanner' | 'trade' | 'menu';
 export type MobileThemeMode = 'dark' | 'light' | 'midnight';
@@ -150,6 +160,24 @@ export type MobileWatchlistCategory = 'ALL' | 'FAV' | 'BINANCE' | 'COINDCX' | 'F
 export type MobileWatchlistSegment = 'ALL' | 'FUTURES' | 'SPOT';
 export type MobileWatchlistSort = 'default' | 'gainers' | 'losers';
 
+const symbolSearchBlobCache = new WeakMap<MobileSymbolEntry, string>();
+
+function getSymbolSearchBlob(s: MobileSymbolEntry): string {
+  let blob = symbolSearchBlobCache.get(s);
+  if (blob === undefined) {
+    const extra =
+      s.productType === 'FUTURES'
+        ? ' futures perp'
+        : s.productType === 'SPOT'
+          ? ' spot'
+          : '';
+    const alias = s.provider === 'EXNESS_API' ? ' swissquote' : '';
+    blob = `${s.symbol} ${s.displayName} ${s.category} ${s.provider}${extra}${alias}`.toLowerCase();
+    symbolSearchBlobCache.set(s, blob);
+  }
+  return blob;
+}
+
 export function filterAndSortWatchlistSymbols(
   symbols: readonly MobileSymbolEntry[],
   quotes: Record<string, WatchlistQuoteItem>,
@@ -168,27 +196,22 @@ export function filterAndSortWatchlistSymbols(
     if (category === 'INDIAN' && s.provider !== 'FYERS' && s.provider !== 'NSE') return false;
     if (category === 'METALS' && s.category !== 'METALS') return false;
     if (segment !== 'ALL' && (category === 'COINDCX' || category === 'BINANCE' || category === 'ALL')) {
+      const isOption = s.productType === 'OPTIONS';
       const isFut =
-        s.productType === 'FUTURES' ||
-        s.provider === 'COINDCX_FUTURES' ||
-        s.provider === 'BINANCE_FUTURES';
+        !isOption &&
+        (s.productType === 'FUTURES' ||
+          s.provider === 'COINDCX_FUTURES' ||
+          s.provider === 'BINANCE_FUTURES');
       const isSpot =
-        s.productType === 'SPOT' ||
-        s.provider === 'COINDCX_SPOT' ||
-        s.provider === 'BINANCE_SPOT';
+        !isOption &&
+        (s.productType === 'SPOT' ||
+          s.provider === 'COINDCX_SPOT' ||
+          s.provider === 'BINANCE_SPOT');
       if (segment === 'FUTURES' && !isFut) return false;
       if (segment === 'SPOT' && !isSpot) return false;
     }
     if (!q) return true;
-    return (
-      s.symbol.toLowerCase().includes(q) ||
-      s.displayName.toLowerCase().includes(q) ||
-      s.category.toLowerCase().includes(q) ||
-      s.provider.toLowerCase().includes(q) ||
-      (s.productType === 'FUTURES' && ('futures'.includes(q) || 'perp'.includes(q))) ||
-      (s.productType === 'SPOT' && 'spot'.includes(q)) ||
-      (s.provider === 'EXNESS_API' && 'swissquote'.includes(q))
-    );
+    return getSymbolSearchBlob(s).includes(q);
   });
   if (sortBy === 'default') return filtered;
   return [...filtered].sort((a, b) => {
@@ -259,7 +282,7 @@ const WatchlistMiniSparkline: React.FC<{
     const mid1 = isUp ? lo : hi;
     const mid2 = isUp ? hi : lo;
     const raw = [openPx, mid1, mid2, px];
-    ys = raw.map((v) => 14 - ((v - lo) / span) * 11);
+    ys = raw.map((v) => Math.max(2, Math.min(14, 14 - ((v - lo) / span) * 11)));
   } else {
     const mag = Math.min(1, Math.abs(pct ?? 0) / 4.5);
     const delta = 5.5 * (0.3 + 0.7 * mag);
@@ -365,6 +388,7 @@ export const MobileWatchlistScreen: React.FC<{
     for (const s of symbols) {
       if (!s.provider.startsWith(prefix)) continue;
       all += 1;
+      if (s.productType === 'OPTIONS') continue;
       const isFut = s.productType === 'FUTURES' || s.provider.endsWith('_FUTURES');
       if (isFut) futures += 1;
       else spot += 1;
@@ -1341,6 +1365,15 @@ export const MobileTradeAlertsScreen: React.FC<{
   onOpenChartSymbol: (instrumentId: string) => void;
   alertsCount: number;
   renderAlertsBody: () => React.ReactNode;
+  allowCoinDcxRealTrading?: boolean;
+  isSignedIn?: boolean;
+  coinDcxLiveStatus?: CoinDcxLiveStatus | null;
+  coinDcxLiveAccount?: CoinDcxLiveAccount | null;
+  coinDcxLiveLoading?: boolean;
+  onRefreshCoinDcxLive?: () => void;
+  onOpenCoinDcxConnect?: () => void;
+  onExitCoinDcxPosition?: (positionId: string) => void;
+  onCancelCoinDcxOrder?: (orderId: string, marketType: CoinDcxMarketType) => void;
 }> = memo(({
   palette: P,
   activeSymbol,
@@ -1360,8 +1393,17 @@ export const MobileTradeAlertsScreen: React.FC<{
   onOpenChartSymbol,
   alertsCount,
   renderAlertsBody,
+  allowCoinDcxRealTrading = false,
+  isSignedIn = false,
+  coinDcxLiveStatus = null,
+  coinDcxLiveAccount = null,
+  coinDcxLiveLoading = false,
+  onRefreshCoinDcxLive,
+  onOpenCoinDcxConnect,
+  onExitCoinDcxPosition,
+  onCancelCoinDcxOrder,
 }) => {
-  const [subTab, setSubTab] = useState<'trade' | 'alerts'>('trade');
+  const [subTab, setSubTab] = useState<'trade' | 'coindcx_live' | 'alerts'>('trade');
   const [confirmReset, setConfirmReset] = useState(false);
   const confirmResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [editingBalance, setEditingBalance] = useState(false);
@@ -1589,40 +1631,88 @@ export const MobileTradeAlertsScreen: React.FC<{
           )}
         </div>
 
-        {/* Sub-tab switcher: Positions vs Alerts */}
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+        {/* Sub-tab switcher: Paper | CoinDCX Live (direct builds) | Alerts */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: allowCoinDcxRealTrading ? '1fr 1fr 0.85fr' : '1fr 1fr',
+            gap: 6,
+          }}
+        >
           <button
             type="button"
+            data-testid="mobile-trade-subtab-paper"
             onClick={() => setSubTab('trade')}
             style={{
-              padding: '7px 10px',
+              padding: '7px 8px',
               borderRadius: 9,
               border: `1px solid ${subTab === 'trade' ? P.accent : P.border}`,
               backgroundColor: subTab === 'trade' ? P.accentSoft : P.surfaceAlt,
               color: subTab === 'trade' ? P.accentText : P.text,
-              fontSize: 12,
+              fontSize: 11.5,
               fontWeight: 700,
               cursor: 'pointer',
+              whiteSpace: 'nowrap',
             }}
           >
-            Accounts &amp; Positions ({positions.length + pendingOrders.length})
+            Paper ({positions.length + pendingOrders.length})
           </button>
+          {allowCoinDcxRealTrading && (
+            <button
+              type="button"
+              data-testid="mobile-trade-subtab-coindcx-live"
+              onClick={() => {
+                setSubTab('coindcx_live');
+                if (coinDcxLiveStatus?.connected) {
+                  onRefreshCoinDcxLive?.();
+                }
+              }}
+              style={{
+                padding: '7px 8px',
+                borderRadius: 9,
+                border: `1px solid ${subTab === 'coindcx_live' ? '#F59E0B' : P.border}`,
+                backgroundColor: subTab === 'coindcx_live' ? 'rgba(245,158,11,0.16)' : P.surfaceAlt,
+                color: subTab === 'coindcx_live' ? '#F59E0B' : P.text,
+                fontSize: 11.5,
+                fontWeight: 800,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 5,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 99,
+                  backgroundColor: coinDcxLiveStatus?.connected ? P.green : '#F59E0B',
+                  flexShrink: 0,
+                }}
+              />
+              <span>CoinDCX Live</span>
+            </button>
+          )}
           <button
             type="button"
+            data-testid="mobile-trade-subtab-alerts"
             onClick={() => setSubTab('alerts')}
             style={{
-              padding: '7px 10px',
+              padding: '7px 8px',
               borderRadius: 9,
               border: `1px solid ${subTab === 'alerts' ? P.accent : P.border}`,
               backgroundColor: subTab === 'alerts' ? P.accentSoft : P.surfaceAlt,
               color: subTab === 'alerts' ? P.accentText : P.text,
-              fontSize: 12,
+              fontSize: 11.5,
               fontWeight: 700,
               cursor: 'pointer',
               display: 'inline-flex',
               alignItems: 'center',
               justifyContent: 'center',
-              gap: 5,
+              gap: 4,
+              whiteSpace: 'nowrap',
             }}
           >
             <Bell size={13} />
@@ -1693,6 +1783,18 @@ export const MobileTradeAlertsScreen: React.FC<{
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {subTab === 'alerts' ? (
           renderAlertsBody()
+        ) : subTab === 'coindcx_live' && allowCoinDcxRealTrading ? (
+          <MobileCoinDcxLivePanel
+            palette={P}
+            isSignedIn={isSignedIn}
+            status={coinDcxLiveStatus}
+            account={coinDcxLiveAccount}
+            loading={coinDcxLiveLoading}
+            onRefresh={() => onRefreshCoinDcxLive?.()}
+            onOpenConnectModal={() => onOpenCoinDcxConnect?.()}
+            onExitPosition={(posId) => onExitCoinDcxPosition?.(posId)}
+            onCancelOrder={(orderId, mType) => onCancelCoinDcxOrder?.(orderId, mType)}
+          />
         ) : (
           <>
             {/* Selected Broker Account Equity & Margin Card */}
@@ -2288,6 +2390,9 @@ export const MobileMenuScreen: React.FC<{
   onSignOut: () => void;
   onAccountDeleted?: () => void;
   onManualRetrySync?: () => void;
+  allowCoinDcxRealTrading?: boolean;
+  coinDcxLiveStatus?: CoinDcxLiveStatus | null;
+  onOpenCoinDcxConnect?: () => void;
 }> = memo(({
   palette: P,
   cloudState,
@@ -2297,6 +2402,7 @@ export const MobileMenuScreen: React.FC<{
   onToggleHaptics,
   notificationsEnabled = false,
   onRequestNotifications,
+  onTestAlertNotification,
   telemetrySnapshot,
   appUpdate = null,
   isCheckingUpdate = false,
@@ -2309,9 +2415,13 @@ export const MobileMenuScreen: React.FC<{
   onSignOut,
   onAccountDeleted,
   onManualRetrySync,
+  allowCoinDcxRealTrading = false,
+  coinDcxLiveStatus = null,
+  onOpenCoinDcxConnect,
 }) => {
   const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
   const [brokerConnections, setBrokerConnections] = useState<UserBrokerConnectionItem[]>([]);
+  const [cloudPushStatus, setCloudPushStatus] = useState<CloudPushStatusResult | null>(null);
   const [brokersOpen, setBrokersOpen] = useState(false);
   const [selectedBrokerId, setSelectedBrokerId] = useState<IndianBrokerId | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
@@ -2323,16 +2433,26 @@ export const MobileMenuScreen: React.FC<{
   useEffect(() => {
     if (!cloudState.token) {
       setBrokerConnections([]);
+      setCloudPushStatus(null);
       return;
     }
     let active = true;
     void fetchUserBrokerConnections(workerUrl, cloudState.token).then((list) => {
       if (active) setBrokerConnections(list);
     });
+    const fetchPush = () => {
+      void fetchCloudPushStatus({ serverUrl: workerUrl, authToken: cloudState.token! }).then((status) => {
+        if (active) setCloudPushStatus(status);
+      });
+    };
+    fetchPush();
+    // Re-check once after 1.5s when notifications permission was just enabled so newly registered FCM token shows up
+    const timer = notificationsEnabled ? window.setTimeout(fetchPush, 1_500) : null;
     return () => {
       active = false;
+      if (timer !== null) window.clearTimeout(timer);
     };
-  }, [workerUrl, cloudState.token]);
+  }, [workerUrl, cloudState.token, notificationsEnabled]);
 
   const handleConfirmDeleteAccount = async () => {
     if (!cloudState.token || deleteBusy) return;
@@ -2752,6 +2872,84 @@ export const MobileMenuScreen: React.FC<{
           </div>
         )}
         </div>
+
+        {/* CoinDCX Real Trading (API) — Direct APK & Web builds (hidden on Play Store flavor) */}
+        {allowCoinDcxRealTrading && onOpenCoinDcxConnect && (
+          <button
+            type="button"
+            data-testid="mobile-menu-coindcx-live-btn"
+            onClick={onOpenCoinDcxConnect}
+            style={{
+              width: '100%',
+              minHeight: 58,
+              padding: '12px',
+              borderRadius: 14,
+              backgroundColor: P.surface,
+              border: `1px solid ${coinDcxLiveStatus?.connected ? 'rgba(245,158,11,0.55)' : P.border}`,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              textAlign: 'left',
+              cursor: 'pointer',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+              <div
+                style={{
+                  width: 34,
+                  height: 34,
+                  borderRadius: 9,
+                  backgroundColor: 'rgba(245,158,11,0.16)',
+                  border: '1px solid rgba(245,158,11,0.4)',
+                  color: '#F59E0B',
+                  display: 'grid',
+                  placeItems: 'center',
+                  fontSize: 12,
+                  fontWeight: 900,
+                  flexShrink: 0,
+                }}
+              >
+                CX
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 800, color: P.textStrong }}>
+                  CoinDCX Real Trading (API)
+                </div>
+                <div
+                  style={{
+                    fontSize: 11,
+                    color: coinDcxLiveStatus?.connected ? P.green : P.muted,
+                    fontWeight: coinDcxLiveStatus?.connected ? 700 : 500,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {coinDcxLiveStatus?.connected
+                    ? `Connected (${coinDcxLiveStatus.maskedKey || 'API'}) · ${coinDcxLiveStatus.defaultMarginCurrency} ${coinDcxLiveStatus.defaultLeverage}x`
+                    : 'Connect CoinDCX API Key for Real Spot & Futures'}
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <span
+                style={{
+                  fontSize: 10,
+                  fontWeight: 800,
+                  padding: '3px 7px',
+                  borderRadius: 999,
+                  backgroundColor: coinDcxLiveStatus?.connected ? 'rgba(16,185,129,0.14)' : 'rgba(245,158,11,0.14)',
+                  border: `1px solid ${coinDcxLiveStatus?.connected ? 'rgba(16,185,129,0.38)' : 'rgba(245,158,11,0.4)'}`,
+                  color: coinDcxLiveStatus?.connected ? P.green : '#F59E0B',
+                }}
+              >
+                {coinDcxLiveStatus?.connected ? 'LIVE' : 'Connect'}
+              </span>
+              <ChevronRight size={15} color={P.muted} />
+            </div>
+          </button>
+        )}
       </div>
 
       {/* 4. Appearance & Preferences */}
@@ -2864,61 +3062,99 @@ export const MobileMenuScreen: React.FC<{
           </button>
 
           {/* Price Alert Notifications */}
-          <div
-            data-testid="mobile-menu-diagnostics"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              padding: '12px',
-              borderBottom: `1px solid ${P.border}`,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-              <Bell size={16} color={notificationsEnabled ? P.green : sem.warningText} />
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>Price Alert Notifications</div>
-                <div style={{ fontSize: 10.5, color: P.muted }}>
-                  {notificationsEnabled ? 'Enabled · Tray & sound alerts active' : 'Permission required for tray alerts'}
+          {(() => {
+            const hasFirebaseBuild = Boolean(telemetrySnapshot?.diagnostics?.hasFirebaseConfig);
+            const hasCloudFcm = Boolean(cloudPushStatus?.fcmConfigured);
+            const hasRegisteredDevice = (cloudPushStatus?.registeredDevices ?? 0) > 0;
+            const isFcmFullyActive = notificationsEnabled && hasFirebaseBuild && hasCloudFcm && hasRegisteredDevice;
+            const statusText = !notificationsEnabled
+              ? 'Permission required for tray & background alerts'
+              : isFcmFullyActive
+                ? 'Enabled · Tray, sound & killed-app FCM push active'
+                : isNativeCapacitorApp() && !hasFirebaseBuild
+                  ? 'Tray enabled · Firebase app config (google-services.json) needed for killed-app alerts'
+                  : cloudState.token && cloudPushStatus && !cloudPushStatus.fcmConfigured
+                    ? 'Tray enabled · Cloud FCM key pending on Worker'
+                    : 'Enabled · Tray & sound alerts active';
+
+            return (
+              <div
+                data-testid="mobile-menu-diagnostics"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  padding: '12px',
+                  borderBottom: `1px solid ${P.border}`,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  <Bell size={16} color={notificationsEnabled ? P.green : sem.warningText} />
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>Price Alert Notifications</div>
+                    <div style={{ fontSize: 10.5, color: P.muted, lineHeight: 1.35 }}>
+                      {statusText}
+                    </div>
+                  </div>
                 </div>
+                {!notificationsEnabled && onRequestNotifications ? (
+                  <button
+                    type="button"
+                    data-testid="mobile-enable-notifications-btn"
+                    onClick={onRequestNotifications}
+                    style={{
+                      padding: '6px 10px',
+                      borderRadius: 8,
+                      border: `1px solid ${P.accent}`,
+                      backgroundColor: P.accentSoft,
+                      color: P.accentText,
+                      fontSize: 11,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      flexShrink: 0,
+                    }}
+                  >
+                    Enable
+                  </button>
+                ) : (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    {onTestAlertNotification && (
+                      <button
+                        type="button"
+                        data-testid="mobile-test-notifications-btn"
+                        onClick={onTestAlertNotification}
+                        style={{
+                          padding: '4px 8px',
+                          borderRadius: 8,
+                          border: `1px solid ${P.borderStrong}`,
+                          backgroundColor: P.surfaceAlt,
+                          color: P.textStrong,
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Test
+                      </button>
+                    )}
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 800,
+                        color: P.green,
+                        padding: '3px 8px',
+                        borderRadius: 999,
+                        backgroundColor: 'rgba(16,185,129,0.12)',
+                      }}
+                    >
+                      {isFcmFullyActive ? 'FCM ON' : 'ON'}
+                    </span>
+                  </div>
+                )}
               </div>
-            </div>
-            {!notificationsEnabled && onRequestNotifications ? (
-              <button
-                type="button"
-                data-testid="mobile-enable-notifications-btn"
-                onClick={onRequestNotifications}
-                style={{
-                  padding: '6px 10px',
-                  borderRadius: 8,
-                  border: `1px solid ${P.accent}`,
-                  backgroundColor: P.accentSoft,
-                  color: P.accentText,
-                  fontSize: 11,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  flexShrink: 0,
-                }}
-              >
-                Enable
-              </button>
-            ) : (
-              <span
-                style={{
-                  fontSize: 10.5,
-                  fontWeight: 800,
-                  color: P.green,
-                  padding: '3px 8px',
-                  borderRadius: 999,
-                  backgroundColor: 'rgba(16,185,129,0.12)',
-                  flexShrink: 0,
-                }}
-              >
-                ON
-              </span>
-            )}
-          </div>
+            );
+          })()}
 
           {/* Check for App Updates */}
           {onCheckForUpdates && (

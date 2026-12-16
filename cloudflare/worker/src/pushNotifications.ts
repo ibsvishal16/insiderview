@@ -109,12 +109,29 @@ function pemToPkcs8Bytes(pem: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+async function fetchFcmWithTimeout(
+  fetchFn: FetchLike,
+  url: string,
+  init: RequestInit,
+  timeoutMs = 10_000,
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetchFn(url, { ...init, signal: controller?.signal });
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 async function getFcmOAuthAccessToken(
   sa: FcmServiceAccount,
   fetchFn: FetchLike,
+  forceRefresh = false,
 ): Promise<string> {
   const nowMs = Date.now();
   if (
+    !forceRefresh &&
     cachedOAuthToken &&
     cachedOAuthToken.projectId === sa.project_id &&
     cachedOAuthToken.clientEmail === sa.client_email &&
@@ -153,7 +170,7 @@ async function getFcmOAuthAccessToken(
     assertion,
   }).toString();
 
-  const res = await fetchFn(sa.token_uri || 'https://oauth2.googleapis.com/token', {
+  const res = await fetchFcmWithTimeout(fetchFn, sa.token_uri || 'https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,
@@ -251,14 +268,25 @@ export async function sendPushToUserDevices(
     return { ok: false, sent: 0, failed: 0, pruned: 0, reason: 'no_registered_devices' };
   }
 
-  const accessToken = await getFcmOAuthAccessToken(sa, fetchFn);
+  let accessToken: string;
+  try {
+    accessToken = await getFcmOAuthAccessToken(sa, fetchFn);
+  } catch (err) {
+    return {
+      ok: false,
+      sent: 0,
+      failed: devices.length,
+      pruned: 0,
+      reason: err instanceof Error ? err.message : 'fcm_oauth_error',
+    };
+  }
   const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(sa.project_id)}/messages:send`;
 
   let sent = 0;
   let failed = 0;
   let pruned = 0;
 
-  for (const dev of devices) {
+  const dispatchDevice = async (dev: { device_id: string; push_token: string; platform: string }) => {
     const dataMap: Record<string, string> = {
       kind: payload.kind || 'price_alert',
     };
@@ -286,15 +314,27 @@ export async function sendPushToUserDevices(
       },
     });
 
-    try {
-      const resp = await fetchFn(endpoint, {
+    const postOnce = (tok: string) =>
+      fetchFcmWithTimeout(fetchFn, endpoint, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${accessToken}`,
+          Authorization: `Bearer ${tok}`,
           'Content-Type': 'application/json',
         },
         body: bodyJson,
       });
+
+    try {
+      let resp = await postOnce(accessToken);
+      if (resp.status === 401) {
+        cachedOAuthToken = null;
+        try {
+          accessToken = await getFcmOAuthAccessToken(sa, fetchFn, true);
+          resp = await postOnce(accessToken);
+        } catch {
+          // keep original 401
+        }
+      }
       if (resp.ok) {
         sent += 1;
       } else {
@@ -303,7 +343,9 @@ export async function sendPushToUserDevices(
         const isStaleToken =
           resp.status === 404 ||
           errText.includes('UNREGISTERED') ||
-          errText.includes('registration-token-not-registered');
+          errText.includes('SENDER_ID_MISMATCH') ||
+          errText.includes('registration-token-not-registered') ||
+          errText.includes('not a valid FCM registration token');
         if (isStaleToken) {
           try {
             await env.DB.prepare('DELETE FROM push_device_tokens WHERE user_id = ? AND device_id = ?')
@@ -318,7 +360,9 @@ export async function sendPushToUserDevices(
     } catch {
       failed += 1;
     }
-  }
+  };
+
+  await Promise.allSettled(devices.map((dev) => dispatchDevice(dev)));
 
   return { ok: sent > 0, sent, failed, pruned };
 }
@@ -360,20 +404,30 @@ export function parseProviderAndSymbolForAlert(instrumentId: string, fallbackSym
   symbol: string;
 } {
   const parts = String(instrumentId || '').split(':').filter(Boolean);
+  const fallbackSym = fallbackSymbol.trim().toUpperCase();
   if (parts.length >= 2) {
     const rawProv = parts[0].toUpperCase();
+    const rawSeg = parts.length >= 3 ? parts[1].toUpperCase() : '';
     const sym = parts[parts.length - 1].toUpperCase();
-    if (rawProv === 'EXNESS' || rawProv === 'SWISSQUOTE') {
+    if (rawProv === 'EXNESS' || rawProv === 'SWISSQUOTE' || rawProv === 'FOREX' || rawProv === 'EXNESS_API') {
       return { provider: 'EXNESS_API', symbol: sym };
     }
-    if (rawProv === 'NSE' || rawProv === 'FYERS') {
-      return { provider: 'FYERS', symbol: fallbackSymbol.toUpperCase() || sym };
+    if (rawProv === 'NSE' || rawProv === 'FYERS' || rawProv === 'BSE') {
+      return { provider: 'FYERS', symbol: fallbackSym || sym };
+    }
+    if (rawProv === 'BINANCE') {
+      const isFut = rawSeg === 'FUTURES' || rawSeg === 'PERP';
+      return { provider: isFut ? 'BINANCE_FUTURES' : 'BINANCE_SPOT', symbol: sym };
+    }
+    if (rawProv === 'COINDCX') {
+      const isFut = rawSeg === 'FUTURES' || rawSeg === 'PERP';
+      return { provider: isFut ? 'COINDCX_FUTURES' : 'COINDCX_SPOT', symbol: sym };
     }
     return { provider: rawProv, symbol: sym };
   }
   return {
     provider: 'BINANCE_SPOT',
-    symbol: fallbackSymbol.trim().toUpperCase(),
+    symbol: fallbackSym,
   };
 }
 
@@ -434,6 +488,9 @@ export async function evaluateBackgroundAlertsAndPush(
   }
 
   const userIds = userRows.map((r) => r.user_id).filter(Boolean);
+  if (userIds.length === 0) {
+    return { checkedUsers: 0, checkedAlerts: 0, triggered: 0, pushesSent: 0 };
+  }
   const placeholders = userIds.map(() => '?').join(', ');
   let alertRows: Array<{ user_id: string; entity_key: string; payload_json: string }> = [];
   try {
@@ -525,7 +582,30 @@ export async function evaluateBackgroundAlertsAndPush(
     }
 
     const hit = checkBackgroundAlertHit(al.condition, livePx, al.targetPrice, al.lastEvalPrice);
-    if (!hit) continue;
+    if (!hit) {
+      // Persist `lastBgEvalPrice` on first observation OR when price flips to the other side of targetPrice
+      // so `crossing` & repeat `every_time` alerts accurately fire on the next crossing without burning D1 writes.
+      const prevSide = al.lastEvalPrice === null ? 0 : Math.sign(al.lastEvalPrice - al.targetPrice);
+      const currSide = Math.sign(livePx - al.targetPrice);
+      if (al.lastEvalPrice === null || (currSide !== 0 && currSide !== prevSide)) {
+        const baselinePayload: Record<string, unknown> = {
+          ...al.payload,
+          lastBgEvalPrice: livePx,
+        };
+        try {
+          await env.DB.prepare(
+            `UPDATE sync_entities
+                SET payload_json = ?
+              WHERE user_id = ? AND entity_type = 'alert' AND entity_key = ? AND deleted = 0`,
+          )
+            .bind(JSON.stringify(baselinePayload), al.userId, al.entityKey)
+            .run();
+        } catch {
+          // Non-fatal baseline update error
+        }
+      }
+      continue;
+    }
 
     triggered += 1;
     const condLabel = al.condition.replace(/_/g, ' ');
@@ -548,15 +628,15 @@ export async function evaluateBackgroundAlertsAndPush(
 
     const updatedPayload: Record<string, unknown> = {
       ...al.payload,
-      status: al.triggerMode === 'once' ? 'TRIGGERED' : 'ACTIVE',
-      lastTriggeredAtMs: nowMs,
+      status: al.triggerMode === 'once' && pushRes.sent > 0 ? 'TRIGGERED' : 'ACTIVE',
+      lastTriggeredAtMs: pushRes.sent > 0 ? nowMs : al.lastTriggeredAtMs,
       lastBgEvalPrice: livePx,
     };
     try {
       await env.DB.prepare(
         `UPDATE sync_entities
             SET payload_json = ?, updated_at_ms = ?
-          WHERE user_id = ? AND entity_type = 'alert' AND entity_key = ?`,
+          WHERE user_id = ? AND entity_type = 'alert' AND entity_key = ? AND deleted = 0`,
       )
         .bind(JSON.stringify(updatedPayload), nowMs, al.userId, al.entityKey)
         .run();

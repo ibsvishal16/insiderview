@@ -7,6 +7,7 @@ import {
   checkBackgroundAlertHit,
   evaluateBackgroundAlertsAndPush,
   parseFcmServiceAccount,
+  parseProviderAndSymbolForAlert,
   sendPushToUserDevices,
 } from '../../../cloudflare/worker/src/pushNotifications';
 import type { D1DatabaseLike, WorkerEnv } from '../../../cloudflare/worker/src/types';
@@ -43,6 +44,36 @@ describe('B5 Background FCM Push, B6 Memory/QA Hardening & B7 Play Store Flavor 
     expect(checkBackgroundAlertHit('crossing_down', 95_000, 94_500, 94_800)).toBe(false);
     expect(checkBackgroundAlertHit('crossing', 100.05, 100, null)).toBe(true);
     expect(checkBackgroundAlertHit('crossing', 105, 100, null)).toBe(false);
+
+    // 3-segment & 2-segment instrumentId resolution for killed-app Worker cron quote evaluation
+    expect(parseProviderAndSymbolForAlert('BINANCE:SPOT:BTCUSDT', 'BTCUSDT')).toEqual({
+      provider: 'BINANCE_SPOT',
+      symbol: 'BTCUSDT',
+    });
+    expect(parseProviderAndSymbolForAlert('BINANCE:FUTURES:ETHUSDT', 'ETHUSDT')).toEqual({
+      provider: 'BINANCE_FUTURES',
+      symbol: 'ETHUSDT',
+    });
+    expect(parseProviderAndSymbolForAlert('COINDCX:FUTURES:BTCUSDT', 'BTCUSDT')).toEqual({
+      provider: 'COINDCX_FUTURES',
+      symbol: 'BTCUSDT',
+    });
+    expect(parseProviderAndSymbolForAlert('COINDCX:SPOT:BTCINR', 'BTCINR')).toEqual({
+      provider: 'COINDCX_SPOT',
+      symbol: 'BTCINR',
+    });
+    expect(parseProviderAndSymbolForAlert('EXNESS:FOREX:EURUSD', 'EURUSD')).toEqual({
+      provider: 'EXNESS_API',
+      symbol: 'EURUSD',
+    });
+    expect(parseProviderAndSymbolForAlert('NSE:STOCK:RELIANCE', 'RELIANCE')).toEqual({
+      provider: 'FYERS',
+      symbol: 'RELIANCE',
+    });
+    expect(parseProviderAndSymbolForAlert('BINANCE_FUTURES:SOLUSDT', 'SOLUSDT')).toEqual({
+      provider: 'BINANCE_FUTURES',
+      symbol: 'SOLUSDT',
+    });
   });
 
   it('B5: dispatches real RS256 FCM HTTP v1 pushes, marks once-alerts TRIGGERED, and prunes 404 UNREGISTERED tokens', async () => {
@@ -242,11 +273,18 @@ describe('B5 Background FCM Push, B6 Memory/QA Hardening & B7 Play Store Flavor 
     );
     const buildGradle = fs.readFileSync(path.join(root, 'android', 'app', 'build.gradle'), 'utf8');
 
+    const nativePlugin = fs.readFileSync(
+      path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'insiderview', 'mobile', 'InsiderviewNativePlugin.java'),
+      'utf8',
+    );
     expect(mainManifest).not.toContain('REQUEST_INSTALL_PACKAGES');
+    expect(mainManifest).not.toContain('UpdateFileProvider');
     expect(mainManifest).toContain('com.google.firebase.messaging.default_notification_channel_id');
     expect(mainManifest).toContain('insiderview_price_alerts');
+    expect(nativePlugin).toMatch(/public void load\(\)[\s\S]*ensureAlertNotificationChannel\(/);
     expect(playManifest).not.toContain('REQUEST_INSTALL_PACKAGES');
     expect(directManifest).toContain('REQUEST_INSTALL_PACKAGES');
+    expect(directManifest).toContain('UpdateFileProvider');
     expect(buildGradle).toContain('flavorDimensions += "distribution"');
     expect(buildGradle).toContain('ALLOW_SELF_UPDATE');
   });

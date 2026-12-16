@@ -266,6 +266,11 @@ export async function registerPushDeviceToken(
   const nowMs = Date.now();
   try {
     await ensureTelemetryPushSchema(env.DB);
+    // Clear any prior user's binding for this exact FCM token so signing into a new account
+    // on the same device never leaks the previous user's private price alerts.
+    await env.DB.prepare('DELETE FROM push_device_tokens WHERE push_token = ? AND user_id != ?')
+      .bind(pushToken, userId)
+      .run();
     await env.DB.prepare(
       `INSERT INTO push_device_tokens
          (user_id, device_id, platform, push_token, app_version, created_at_ms, updated_at_ms)

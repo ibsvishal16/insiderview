@@ -635,20 +635,38 @@ export async function fetchWatchlistLiveQuotes(
   }
 
   // 2. Direct Binance Spot & Futures 24hr batch fallbacks (ensures Perps & Spot Top Rows never stay blank)
+  const visibleSet = options?.visibleEntryIds ? new Set(options.visibleEntryIds) : null;
   const wantCryptoScope = !allowedScopes || allowedScopes.has('CRYPTO');
+  const orderedEntries =
+    visibleSet && visibleSet.size > 0
+      ? [
+          ...entries.filter((e) => visibleSet.has(e.id)),
+          ...entries.filter((e) => !visibleSet.has(e.id)),
+        ]
+      : entries;
   const missingSpotSymbols = wantCryptoScope
     ? Array.from(
         new Set(
-          entries
-            .filter((e) => !out[e.id] && e.provider === 'BINANCE_SPOT')
+          orderedEntries
+            .filter(
+              (e) =>
+                !out[e.id] &&
+                (e.provider === 'BINANCE_SPOT' ||
+                  (e.provider === 'COINDCX_SPOT' && e.symbol.toUpperCase().endsWith('USDT'))),
+            )
             .map((e) => e.symbol),
         ),
       )
     : [];
   const missingFuturesSet = wantCryptoScope
     ? new Set(
-        entries
-          .filter((e) => !out[e.id] && (e.provider === 'BINANCE_FUTURES' || e.provider === 'COINDCX_FUTURES'))
+        orderedEntries
+          .filter(
+            (e) =>
+              !out[e.id] &&
+              e.productType !== 'OPTIONS' &&
+              (e.provider === 'BINANCE_FUTURES' || e.provider === 'COINDCX_FUTURES'),
+          )
           .slice(0, 60)
           .map((e) => e.symbol),
       )
@@ -765,7 +783,6 @@ export async function fetchWatchlistLiveQuotes(
   ]);
 
   // 3. Individual quote fallback ONLY for explicitly visible priority IDs (max 4, with 60s negative cache)
-  const visibleSet = options?.visibleEntryIds ? new Set(options.visibleEntryIds) : null;
   const nowMs = Date.now();
   const stillMissing = visibleSet
     ? entries
@@ -818,7 +835,7 @@ export async function fetchWatchlistLiveQuotes(
             markQuoteFailedTemporarily(e.id, 60_000);
           }
         } catch {
-          unsupportedQuoteFailUntilMs.set(e.id, Date.now() + 30_000);
+          markQuoteFailedTemporarily(e.id, 30_000);
         }
       }),
     );
@@ -972,7 +989,7 @@ export function subscribeMobileLiveCandle(
     }
   };
 
-  // 0. Dedicated live LTP poller for NSE & CoinDCX Option Strike charts (`NSE_OPT:...` & `COINDCX_OPT:...`)
+  // 0. Dedicated live WebSocket (Crypto Options via Deribit) + 1.5s live LTP poller for NSE & CoinDCX Option Strike charts
   const parsedOptStream = parseMobileOptionInstrumentId(entry.id);
   if (entry.productType === 'OPTIONS' || parsedOptStream) {
     const optProvider: 'NSE' | 'COINDCX' =
@@ -989,10 +1006,171 @@ export function subscribeMobileLiveCandle(
     let optAbort: AbortController | null = null;
     let lastCumOptionVol: number | null = null;
 
+    // Derive exact Deribit public WS instrument (e.g. BTC-17DEC26-43750-C or SOL_USDC-17DEC26-140-C)
+    const resolveDeribitOptInstrument = (): string | null => {
+      if (!isCoinDcxOpt || !expiry || !Number.isFinite(strike) || strike <= 0) return null;
+      const base = underlying.trim().toUpperCase().replace(/(?:USDT|USD)$/i, '');
+      const isInv = base === 'BTC' || base === 'ETH';
+      const prefix = isInv ? base : `${base}_USDC`;
+      let expCode = expiry.trim().toUpperCase();
+      if (!/^\d{1,2}[A-Z]{3}\d{2}$/.test(expCode)) {
+        const parsedMs = entry.optionMeta?.expiryMs || Date.parse(expCode);
+        if (!Number.isFinite(parsedMs) || parsedMs <= 0) return null;
+        const d = new Date(parsedMs);
+        const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+        expCode = `${d.getUTCDate()}${months[d.getUTCMonth()]}${String(d.getUTCFullYear()).slice(-2)}`;
+      }
+      const stTok = Math.abs(strike - Math.round(strike)) < 1e-6 ? String(Math.round(strike)) : String(strike);
+      return `${prefix}-${expCode}-${stTok}-${side === 'PUT' ? 'P' : 'C'}`;
+    };
+
+    const deribitInstName = resolveDeribitOptInstrument();
+    const isInverseCoin = underlying.trim().toUpperCase().replace(/(?:USDT|USD)$/i, '') === 'BTC' ||
+      underlying.trim().toUpperCase().replace(/(?:USDT|USD)$/i, '') === 'ETH';
+    let deribitWs: WebSocket | null = null;
+    let deribitPingTimer: number | null = null;
+    let deribitReconnectTimer: number | null = null;
+    let deribitUnsupported = false;
+    let lastDeribitWsTickMs = 0;
+
+    const closeDeribitWs = () => {
+      if (deribitPingTimer !== null && typeof window !== 'undefined') {
+        window.clearInterval(deribitPingTimer);
+        deribitPingTimer = null;
+      }
+      if (deribitReconnectTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(deribitReconnectTimer);
+        deribitReconnectTimer = null;
+      }
+      if (deribitWs) {
+        try {
+          deribitWs.onopen = null;
+          deribitWs.onmessage = null;
+          deribitWs.onerror = null;
+          deribitWs.onclose = null;
+          deribitWs.close();
+        } catch {
+          // Ignore close errors
+        }
+        deribitWs = null;
+      }
+    };
+
+    const connectDeribitWs = () => {
+      if (closed || !appIsActive || !deribitInstName || deribitUnsupported || typeof WebSocket === 'undefined') return;
+      const isTestEnv = typeof process !== 'undefined' && (process.env?.NODE_ENV === 'test' || Boolean(process.env?.VITEST));
+      if (isTestEnv) return;
+      closeDeribitWs();
+      try {
+        const ws = new WebSocket('wss://www.deribit.com/ws/api/v2');
+        deribitWs = ws;
+        const channel = `ticker.${deribitInstName}.100ms`;
+        ws.onopen = () => {
+          if (closed || deribitWs !== ws) return;
+          try {
+            ws.send(JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'public/subscribe',
+              params: { channels: [channel] },
+            }));
+          } catch {
+            // ignore send failure
+          }
+          if (typeof window !== 'undefined') {
+            deribitPingTimer = window.setInterval(() => {
+              if (closed || deribitWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+              try {
+                ws.send(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'public/test', params: {} }));
+              } catch {
+                // ignore
+              }
+            }, 25_000);
+          }
+        };
+        ws.onmessage = (ev) => {
+          if (closed || deribitWs !== ws) return;
+          try {
+            const msg = JSON.parse(String(ev.data)) as {
+              error?: { code?: number; message?: string };
+              method?: string;
+              params?: {
+                data?: {
+                  mark_price?: number;
+                  last_price?: number | null;
+                  best_bid_price?: number;
+                  best_ask_price?: number;
+                  underlying_price?: number;
+                  timestamp?: number;
+                  stats?: { volume?: number };
+                };
+              };
+            };
+            if (msg.error) {
+              deribitUnsupported = true;
+              closeDeribitWs();
+              return;
+            }
+            const d = msg.method === 'subscription' ? msg.params?.data : undefined;
+            if (!d) return;
+            const rawCoinPx = Number(d.mark_price ?? d.last_price ?? 0);
+            const undPx = Number(d.underlying_price ?? 0);
+            const pxUsd = isInverseCoin ? (undPx > 0 ? rawCoinPx * undPx : 0) : rawCoinPx;
+            if (!Number.isFinite(pxUsd) || pxUsd <= 0) return;
+
+            const rawBid = Number(d.best_bid_price ?? 0);
+            const rawAsk = Number(d.best_ask_price ?? 0);
+            const bidUsd = rawBid > 0 ? (isInverseCoin ? rawBid * undPx : rawBid) : null;
+            const askUsd = rawAsk > 0 ? (isInverseCoin ? rawAsk * undPx : rawAsk) : null;
+
+            const nextCumVol = Number(d.stats?.volume);
+            let deltaVol = 0;
+            if (Number.isFinite(nextCumVol) && nextCumVol >= 0) {
+              if (lastCumOptionVol !== null && nextCumVol > lastCumOptionVol) {
+                deltaVol = nextCumVol - lastCumOptionVol;
+              }
+              lastCumOptionVol = nextCumVol;
+            }
+            lastDeribitWsTickMs = Date.now();
+            applyLivePriceTick(
+              pxUsd,
+              deltaVol,
+              Number(d.timestamp) > 0 ? Number(d.timestamp) : lastDeribitWsTickMs,
+              bidUsd,
+              askUsd,
+              'deribit_option_ws',
+            );
+            callbacks?.onStateChange?.('CONNECTED', 'WEBSOCKET');
+          } catch {
+            // ignore malformed frame
+          }
+        };
+        ws.onerror = () => {
+          if (closed || deribitWs !== ws) return;
+          try {
+            ws.close();
+          } catch {
+            // Let onclose schedule reconnect cleanly
+          }
+        };
+        ws.onclose = () => {
+          if (deribitWs !== ws) return;
+          closeDeribitWs();
+          if (!closed && appIsActive && !deribitUnsupported && typeof window !== 'undefined') {
+            deribitReconnectTimer = window.setTimeout(connectDeribitWs, 2_500);
+          }
+        };
+      } catch {
+        // Fallback REST poller below handles updates seamlessly
+      }
+    };
+
     const pollOptionLtp = async () => {
       if (closed || !cleanWorker || !appIsActive || optInFlight) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (!isCoinDcxOpt && !isNseMarketOpenIst()) return;
+      if (isCoinDcxOpt && Date.now() - lastDeribitWsTickMs < 3_500) return;
       optInFlight = true;
       const ac = new AbortController();
       optAbort = ac;
@@ -1031,10 +1209,11 @@ export function subscribeMobileLiveCandle(
           }
         }
 
-        const qs = new URLSearchParams({ underlying, provider: optProvider });
+        const qs = new URLSearchParams({ underlying, provider: optProvider, live: '1' });
         if (expiry) qs.set('expiry', expiry);
         const res = await fetch(`${cleanWorker}/api/options/chain?${qs.toString()}`, {
           headers: { Accept: 'application/json' },
+          cache: 'no-store',
           signal: ac.signal,
         });
         if (!res.ok || closed) return;
@@ -1075,20 +1254,31 @@ export function subscribeMobileLiveCandle(
       }
     };
 
+    if (isCoinDcxOpt) {
+      connectDeribitWs();
+    }
     void pollOptionLtp();
     if (typeof window !== 'undefined') {
       optPollTimer = window.setInterval(() => {
         void pollOptionLtp();
-      }, 6_000);
+      }, 1_500);
     }
 
     const unsubOptState = registerMobileAppStateChange((isActive) => {
       appIsActive = isActive;
-      if (isActive) void pollOptionLtp();
+      if (isActive) {
+        if (isCoinDcxOpt && (!deribitWs || deribitWs.readyState !== WebSocket.OPEN)) {
+          connectDeribitWs();
+        }
+        void pollOptionLtp();
+      } else {
+        closeDeribitWs();
+      }
     });
 
     return () => {
       closed = true;
+      closeDeribitWs();
       optAbort?.abort();
       if (optPollTimer !== null && typeof window !== 'undefined') {
         window.clearInterval(optPollTimer);
@@ -1361,8 +1551,10 @@ export function subscribeMobileLiveCandle(
       }
     };
 
+    let lastDataTickMs = Date.now();
     const markTickReceived = () => {
       attempt = 0;
+      lastDataTickMs = Date.now();
       if (!receivedTickOnCurrent) {
         receivedTickOnCurrent = true;
         stopAllEdgeFallbacks();
@@ -1371,6 +1563,7 @@ export function subscribeMobileLiveCandle(
 
     const scheduleReconnect = (rotateCandidate: boolean) => {
       if (closed || !appIsActive || typeof window === 'undefined') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       clearTimers();
       if (rotateCandidate && wsCandidates.length > 1) {
         candidateIdx = (candidateIdx + 1) % wsCandidates.length;
@@ -1446,11 +1639,16 @@ export function subscribeMobileLiveCandle(
             return;
           }
           lastMsgMs = Date.now();
+          lastDataTickMs = lastMsgMs;
           callbacks?.onStateChange?.('CONNECTED', 'WEBSOCKET');
           if (typeof window !== 'undefined' && staleCheckTimer === null) {
             staleCheckTimer = window.setInterval(() => {
               if (closed || !appIsActive || ws !== sock) return;
-              if (sock.readyState === WebSocket.OPEN && Date.now() - lastMsgMs > 28_000) {
+              const nowTick = Date.now();
+              if (
+                sock.readyState === WebSocket.OPEN &&
+                (nowTick - lastMsgMs > 28_000 || nowTick - lastDataTickMs > 45_000)
+              ) {
                 closeCurrentSocket();
                 scheduleReconnect(true);
               }

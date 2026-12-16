@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useState } from 'react';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, ExternalLink, KeyRound, Link2, ShieldCheck, Star, Trash2, X } from 'lucide-react';
 import {
   INDIAN_BROKERS_LIST,
@@ -44,12 +44,19 @@ export const MobileBrokerConnectModal: React.FC<{
   const [authCodeOrUrl, setAuthCodeOrUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const sheetSwipe = useSheetSwipeDismiss(onClose, {
-    resetKey: `${open}:${brokerId}`,
-    onWillDismiss: () => triggerMobileHaptic('light', hapticsEnabled),
-  });
+  const activeBrokerReqRef = useRef<string | null>(null);
+  const sheetSwipe = useSheetSwipeDismiss(
+    () => {
+      if (!busy) onClose();
+    },
+    {
+      resetKey: `${open}:${brokerId}`,
+      onWillDismiss: () => triggerMobileHaptic('light', hapticsEnabled),
+    },
+  );
 
   useEffect(() => {
+    activeBrokerReqRef.current = open && broker ? broker.id : null;
     if (!open || !broker) return;
     setConnectMode(broker.supportsCodeExchange || broker.id === 'samco' ? 'oauth' : 'manual');
     setFields({});
@@ -64,82 +71,105 @@ export const MobileBrokerConnectModal: React.FC<{
   };
 
   const handleDirectBrokerLogin = async () => {
+    if (busy) return;
     if (!authToken) {
       setFeedback({ ok: false, text: 'Sign in to Cloud Sync first to connect your broker.' });
       return;
     }
+    const reqBrokerId = broker.id;
     triggerMobileHaptic('light', hapticsEnabled);
     setBusy(true);
     setFeedback(null);
-    const res = await requestBrokerDirectLoginUrl(workerUrl, authToken, {
-      brokerId: broker.id,
-      apiKey: fields.apiKey || fields.appKey,
-      appId: fields.appId,
-    });
-    setBusy(false);
-    if (!res.ok || !res.loginUrl) {
-      setFeedback({ ok: false, text: res.error || `Unable to open ${broker.name} login.` });
-      return;
+    try {
+      const res = await requestBrokerDirectLoginUrl(workerUrl, authToken, {
+        brokerId: broker.id,
+        apiKey: fields.apiKey || fields.appKey,
+        appId: fields.appId,
+      });
+      if (activeBrokerReqRef.current !== reqBrokerId) return;
+      if (!res.ok || !res.loginUrl) {
+        setFeedback({ ok: false, text: res.error || `Unable to open ${broker.name} login.` });
+        return;
+      }
+      await openNativeExternalBrowser(res.loginUrl);
+      if (activeBrokerReqRef.current !== reqBrokerId) return;
+      setFeedback({
+        ok: true,
+        text: res.requiresAppKey
+          ? `Opened ${broker.name} Developer Portal. Copy your API Key / Token and paste below.`
+          : `Opened ${broker.name} official login. After approval, paste the redirected URL or code below.`,
+      });
+    } finally {
+      if (activeBrokerReqRef.current === reqBrokerId) setBusy(false);
     }
-    await openNativeExternalBrowser(res.loginUrl);
-    setFeedback({
-      ok: true,
-      text: res.requiresAppKey
-        ? `Opened ${broker.name} Developer Portal. Copy your API Key / Token and paste below.`
-        : `Opened ${broker.name} official login. After approval, paste the redirected URL or code below.`,
-    });
   };
 
   const handleSubmitConnect = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     if (!authToken) {
       setFeedback({ ok: false, text: 'Sign in first to save encrypted broker credentials.' });
       return;
     }
+    const reqBrokerId = broker.id;
     triggerMobileHaptic('light', hapticsEnabled);
     setBusy(true);
     setFeedback(null);
-    const res = await connectUserBrokerAccount(workerUrl, authToken, {
-      brokerId: broker.id,
-      mode: connectMode,
-      authCodeOrUrl: authCodeOrUrl.trim() || undefined,
-      credentials: fields,
-    });
-    setBusy(false);
-    if (res.ok) {
-      triggerMobileHaptic('success', hapticsEnabled);
-      setFeedback({ ok: true, text: res.message || `${broker.name} connected!` });
-      if (res.connections) onUpdated(res.connections);
-    } else {
-      setFeedback({ ok: false, text: res.error || `Could not connect ${broker.name}.` });
+    try {
+      const res = await connectUserBrokerAccount(workerUrl, authToken, {
+        brokerId: broker.id,
+        mode: connectMode,
+        authCodeOrUrl: authCodeOrUrl.trim() || undefined,
+        credentials: fields,
+      });
+      if (activeBrokerReqRef.current !== reqBrokerId) return;
+      if (res.ok) {
+        triggerMobileHaptic('success', hapticsEnabled);
+        setFeedback({ ok: true, text: res.message || `${broker.name} connected!` });
+        if (res.connections) onUpdated(res.connections);
+      } else {
+        setFeedback({ ok: false, text: res.error || `Could not connect ${broker.name}.` });
+      }
+    } finally {
+      if (activeBrokerReqRef.current === reqBrokerId) setBusy(false);
     }
   };
 
   const handleSetPrimary = async () => {
-    if (!authToken) return;
+    if (busy || !authToken) return;
+    const reqBrokerId = broker.id;
     setBusy(true);
-    const res = await setPrimaryBrokerAccount(workerUrl, authToken, broker.id);
-    setBusy(false);
-    if (res.ok && res.connections) {
-      triggerMobileHaptic('success', hapticsEnabled);
-      onUpdated(res.connections);
-      setFeedback({ ok: true, text: `${broker.name} set as your primary Indian data broker.` });
-    } else {
-      setFeedback({ ok: false, text: res.error || 'Could not update primary broker.' });
+    try {
+      const res = await setPrimaryBrokerAccount(workerUrl, authToken, broker.id);
+      if (activeBrokerReqRef.current !== reqBrokerId) return;
+      if (res.ok && res.connections) {
+        triggerMobileHaptic('success', hapticsEnabled);
+        onUpdated(res.connections);
+        setFeedback({ ok: true, text: `${broker.name} set as your primary Indian data broker.` });
+      } else {
+        setFeedback({ ok: false, text: res.error || 'Could not update primary broker.' });
+      }
+    } finally {
+      if (activeBrokerReqRef.current === reqBrokerId) setBusy(false);
     }
   };
 
   const handleDisconnect = async () => {
-    if (!authToken) return;
+    if (busy || !authToken) return;
+    const reqBrokerId = broker.id;
     setBusy(true);
-    const res = await disconnectUserBrokerAccount(workerUrl, authToken, broker.id);
-    setBusy(false);
-    if (res.ok && res.connections) {
-      triggerMobileHaptic('medium', hapticsEnabled);
-      onUpdated(res.connections);
-      setFeedback({ ok: true, text: `${broker.name} disconnected & credentials permanently erased.` });
-    } else {
-      setFeedback({ ok: false, text: res.error || 'Unable to disconnect broker.' });
+    try {
+      const res = await disconnectUserBrokerAccount(workerUrl, authToken, broker.id);
+      if (activeBrokerReqRef.current !== reqBrokerId) return;
+      if (res.ok && res.connections) {
+        triggerMobileHaptic('medium', hapticsEnabled);
+        onUpdated(res.connections);
+        setFeedback({ ok: true, text: `${broker.name} disconnected & credentials permanently erased.` });
+      } else {
+        setFeedback({ ok: false, text: res.error || 'Unable to disconnect broker.' });
+      }
+    } finally {
+      if (activeBrokerReqRef.current === reqBrokerId) setBusy(false);
     }
   };
 
@@ -147,7 +177,9 @@ export const MobileBrokerConnectModal: React.FC<{
     <div
       data-testid="mobile-broker-connect-modal"
       className="iv-backdrop-enter"
-      onClick={onClose}
+      onClick={() => {
+        if (!busy) onClose();
+      }}
       style={{
         position: 'fixed',
         inset: 0,
@@ -316,7 +348,8 @@ export const MobileBrokerConnectModal: React.FC<{
           </div>
         )}
 
-        {/* Mode Tabs: Direct Broker Login vs Manual Token/API Connect */}
+        {/* Mode Tabs: Direct Broker Login vs Manual Token/API Connect (only when broker supports OAuth/login) */}
+        {(broker.supportsCodeExchange || broker.id === 'samco') && (
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
           <button
             type="button"
@@ -361,6 +394,7 @@ export const MobileBrokerConnectModal: React.FC<{
             <KeyRound size={13} /> Manual Token
           </button>
         </div>
+        )}
 
         <div style={{ fontSize: 11, color: P.muted, lineHeight: 1.45 }}>
           {broker.oauthHint}
@@ -396,6 +430,9 @@ export const MobileBrokerConnectModal: React.FC<{
         <form onSubmit={(e) => void handleSubmitConnect(e)} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {broker.fields.map((f) => {
             if (connectMode === 'oauth' && broker.supportsCodeExchange && f.key === 'accessToken') {
+              return null;
+            }
+            if (connectMode === 'oauth' && broker.id === 'samco' && f.key === 'sessionToken') {
               return null;
             }
             if (connectMode === 'manual' && broker.id === 'samco' && (f.key === 'password' || f.key === 'yob')) {

@@ -217,7 +217,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 let userBrokerSchemaEnsured = false;
 
-async function ensureUserBrokersSchema(db: D1DatabaseLike): Promise<void> {
+export async function ensureUserBrokersSchema(db: D1DatabaseLike): Promise<void> {
   if (userBrokerSchemaEnsured) return;
   await db.batch([
     db.prepare(
@@ -392,7 +392,15 @@ export function renderBrokerOAuthCallbackHtml(
   searchParams: URLSearchParams,
 ): string {
   const desc = getIndianBrokerDescriptor(brokerIdRaw);
-  const brokerName = desc?.name || brokerIdRaw.toUpperCase() || 'Broker';
+  const escapeHtml = (str: string) =>
+    str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  const rawName = desc?.name || brokerIdRaw.replace(/[^A-Za-z0-9 _-]/g, '').slice(0, 32).toUpperCase() || 'Broker';
+  const brokerName = escapeHtml(rawName);
   const code =
     searchParams.get('auth_code') ||
     searchParams.get('request_token') ||
@@ -400,7 +408,7 @@ export function renderBrokerOAuthCallbackHtml(
     searchParams.get('code') ||
     searchParams.get('access_token') ||
     '';
-  const safeCode = code.replace(/[<>&"']/g, '');
+  const safeCode = escapeHtml(code.replace(/[<>&"']/g, ''));
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -931,7 +939,7 @@ async function getPrimaryConnectedBrokerSession(
   const row = await env.DB.prepare(
     `SELECT broker_id, encrypted_payload
      FROM user_broker_connections
-     WHERE user_id = ? AND status = 'connected'
+     WHERE user_id = ? AND status = 'connected' AND broker_id != 'coindcx_live'
      ORDER BY is_primary DESC, updated_at_ms DESC
      LIMIT 1`,
   )

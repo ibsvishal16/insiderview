@@ -514,6 +514,32 @@ export async function sendCloudTestPush(opts: {
   }
 }
 
+export async function unregisterPushDeviceTokenWithCloud(opts: {
+  serverUrl: string;
+  authToken: string;
+  deviceId: string;
+  fetchFn?: typeof fetch;
+}): Promise<boolean> {
+  const fetchImpl = opts.fetchFn ?? globalThis.fetch;
+  if (!opts.serverUrl || !opts.authToken || !opts.deviceId || typeof fetchImpl !== 'function') {
+    return false;
+  }
+  try {
+    const qs = `?deviceId=${encodeURIComponent(opts.deviceId)}`;
+    const res = await fetchImpl(`${opts.serverUrl.replace(/\/+$/, '')}/api/push/register${qs}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${opts.authToken}`,
+        'X-Device-Id': opts.deviceId,
+      },
+      keepalive: true,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export function __resetMobileTelemetryForTests(): void {
   isInitialized = false;
   chartFirstRenderRecorded = false;

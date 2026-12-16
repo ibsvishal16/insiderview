@@ -330,10 +330,14 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
       if (toIdx < fromIdx || toIdx - fromIdx + 1 < 2) return;
 
       const isNse = prov === 'FYERS' || prov === 'NSE';
+      const firstVisible = barList[fromIdx];
       const lastVisible = barList[toIdx];
       const activeKey = `${cfg.vrvp ? 1 : 0}${cfg.svp ? 1 : 0}${cfg.pvp ? 1 : 0}${cfg.vdp ? 1 : 0}${cfg.developingLevels ? 1 : 0}${cfg.tpo ? 1 : 0}`;
-      const structuralSig = `${fromIdx}:${toIdx}:${barList.length}:${isNse ? 1 : 0}:${activeKey}:${lastVisible.openTimeMs}`;
-      const sig = `${structuralSig}:${lastVisible.close.toFixed(4)}:${lastVisible.volume.toFixed(2)}`;
+      const seriesKey = `${barList[0]?.instrumentId ?? ''}:${barList[0]?.timeframe ?? ''}`;
+      const structuralSig = `${seriesKey}:${fromIdx}:${toIdx}:${barList.length}:${isNse ? 1 : 0}:${activeKey}:${firstVisible?.openTimeMs ?? 0}:${lastVisible.openTimeMs}`;
+      const safeLastClose = Number.isFinite(lastVisible.close) ? lastVisible.close.toFixed(4) : '0';
+      const safeLastVol = Number.isFinite(lastVisible.volume) ? lastVisible.volume.toFixed(2) : '0';
+      const sig = `${structuralSig}:${safeLastClose}:${safeLastVol}`;
       const viewportSig = ctrl.getViewportSyncSignature?.() ?? `${fromIdx}:${toIdx}:${bounds.width}:${bounds.height}`;
       const nowMs = Date.now();
 

@@ -595,7 +595,9 @@ export function sanitizeAndAlignMobileCandles(
           existingTyped._lastSubOpenTimeMs = raw.openTimeMs;
           existingTyped._subBarCount = (existingTyped._subBarCount ?? 1) + 1;
         } else {
-          existing.volume = Math.max(existing.volume, raw.volume);
+          const prevVol = Number.isFinite(existing.volume) ? existing.volume : 0;
+          const nextVol = Number.isFinite(raw.volume) ? raw.volume : 0;
+          existing.volume = Math.max(prevVol, nextVol);
         }
         existing.isComplete = existing.isComplete && raw.isComplete;
         existing.ingestedAt = raw.ingestedAt > existing.ingestedAt ? raw.ingestedAt : existing.ingestedAt;
@@ -605,8 +607,9 @@ export function sanitizeAndAlignMobileCandles(
 
   const aligned = Array.from(buckets.values())
     .map((b) => {
-      const copy = { ...b } as CanonicalCandle & { _lastSubOpenTimeMs?: number };
+      const copy = { ...b } as CanonicalCandle & { _lastSubOpenTimeMs?: number; _subBarCount?: number };
       delete copy._lastSubOpenTimeMs;
+      delete copy._subBarCount;
       return copy;
     })
     .sort((a, b) => a.openTimeMs - b.openTimeMs);

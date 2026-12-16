@@ -19,8 +19,8 @@ export interface SheetSwipeDismissResult {
   handleTouchHandlers: {
     onTouchStart: (e: React.TouchEvent<HTMLElement>) => void;
     onTouchMove: (e: React.TouchEvent<HTMLElement>) => void;
-    onTouchEnd: () => void;
-    onTouchCancel: () => void;
+    onTouchEnd: (e?: React.TouchEvent<HTMLElement>) => void;
+    onTouchCancel: (e?: React.TouchEvent<HTMLElement>) => void;
   };
   /** Attach to the outer scrollable sheet container (activates only when scrollTop <= 0). */
   containerTouchHandlers: {
@@ -112,6 +112,7 @@ export function useSheetSwipeDismiss(
   const handleTouchStart = useCallback(
     (e: React.TouchEvent<HTMLElement>) => {
       if (e.touches.length !== 1) return;
+      e.stopPropagation();
       beginTrack(e.touches[0].clientY);
     },
     [beginTrack],
@@ -120,9 +121,18 @@ export function useSheetSwipeDismiss(
   const handleTouchMove = useCallback(
     (e: React.TouchEvent<HTMLElement>) => {
       if (!trackingRef.current || e.touches.length !== 1) return;
+      e.stopPropagation();
       updateTrack(e.touches[0].clientY);
     },
     [updateTrack],
+  );
+
+  const handleTouchEnd = useCallback(
+    (e?: React.TouchEvent<HTMLElement>) => {
+      e?.stopPropagation();
+      finishTrack();
+    },
+    [finishTrack],
   );
 
   const containerTouchStart = useCallback(
@@ -163,8 +173,8 @@ export function useSheetSwipeDismiss(
     handleTouchHandlers: {
       onTouchStart: handleTouchStart,
       onTouchMove: handleTouchMove,
-      onTouchEnd: finishTrack,
-      onTouchCancel: finishTrack,
+      onTouchEnd: handleTouchEnd,
+      onTouchCancel: handleTouchEnd,
     },
     containerTouchHandlers: {
       onTouchStart: containerTouchStart,

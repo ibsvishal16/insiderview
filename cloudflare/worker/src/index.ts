@@ -105,6 +105,21 @@ import {
   renderBrokerOAuthCallbackHtml,
   setPrimaryUserBroker,
 } from './userBrokers';
+import {
+  cancelCoinDcxLiveOrder,
+  connectCoinDcxLiveAccount,
+  disconnectCoinDcxLiveAccount,
+  exitCoinDcxFuturesPosition,
+  fetchCoinDcxInstrumentSpec,
+  fetchCoinDcxLiveAccount,
+  getCoinDcxLiveStatus,
+  placeCoinDcxLiveOrder,
+  setCoinDcxFuturesPositionTpSl,
+  updateCoinDcxLivePreferences,
+  type CoinDcxMarginCurrency,
+  type CoinDcxMarginMode,
+  type CoinDcxMarketType,
+} from './coindcxTrading';
 import type {
   SyncEntityRecord,
   SyncEntityType,
@@ -135,12 +150,16 @@ function buildCorsHeaders(env: WorkerEnv, request: Request): Record<string, stri
         ? reqOrigin
         : configured.split(',')[0].trim();
 
-  return {
+  const headers: Record<string, string> = {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Device-Id',
     'Access-Control-Max-Age': '86400',
   };
+  if (allowOrigin !== '*') {
+    headers['Vary'] = 'Origin';
+  }
+  return headers;
 }
 
 function jsonResponse(
@@ -187,8 +206,9 @@ async function authenticateRequest(request: Request, env: WorkerEnv) {
 export async function handleWorkerRequest(
   request: Request,
   env: WorkerEnv,
-  fetchFn: FetchLike = (input, init) => fetch(input, init),
+  customFetchFn?: FetchLike,
 ): Promise<Response> {
+  const fetchFn: FetchLike = customFetchFn ?? ((input, init) => fetch(input, init));
   const cors = buildCorsHeaders(env, request);
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: cors });
@@ -232,11 +252,19 @@ export async function handleWorkerRequest(
     const userId = generateUserId();
     const passwordHash = await hashPassword(password);
     const nowMs = Date.now();
-    await env.DB.prepare(
-      'INSERT INTO users (id, email, password_hash, display_name, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)',
-    )
-      .bind(userId, email, passwordHash, displayName, nowMs, nowMs)
-      .run();
+    try {
+      await env.DB.prepare(
+        'INSERT INTO users (id, email, password_hash, display_name, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+        .bind(userId, email, passwordHash, displayName, nowMs, nowMs)
+        .run();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/UNIQUE constraint failed/i.test(msg)) {
+        return jsonResponse({ ok: false, error: 'An account with this email already exists. Please sign in.' }, 409, cors);
+      }
+      throw err;
+    }
 
     const token = await signJwt(
       { sub: userId, email, name: displayName, iss: getJwtIssuer(env) },
@@ -977,7 +1005,9 @@ export async function handleWorkerRequest(
     const spotRaw = Number(url.searchParams.get('spot_price') || url.searchParams.get('spotPrice') || '0');
     const spotPrice = Number.isFinite(spotRaw) && spotRaw > 0 ? spotRaw : undefined;
     const snap = await fetchEdgeOptionChain({ underlying, provider, expiry, spotPrice }, fetchFn, undefined, env);
-    const maxAge = snap.status === 'UNAVAILABLE' ? 5 : 4;
+    const isCryptoOpt =
+      provider.trim().toUpperCase() === 'DERIBIT' || provider.trim().toUpperCase().startsWith('COINDCX');
+    const maxAge = snap.status === 'UNAVAILABLE' ? 5 : isCryptoOpt ? 1 : 2;
     return jsonResponse(snap, 200, cors, { 'Cache-Control': `public, max-age=${maxAge}` });
   }
 
@@ -1025,8 +1055,9 @@ export async function handleWorkerRequest(
 
   if (pathname === '/api/scanner/delivery' && request.method === 'GET') {
     const universe = url.searchParams.get('universe') || 'FO';
-    const minDelivPct = Number(url.searchParams.get('minDelivPct') || '50');
-    const minVolRatio = Number(url.searchParams.get('minVolRatio') || '1.0');
+    const minDelivPct = Number(url.searchParams.get('minDelivPct') ?? '50');
+    const rawMinVol = url.searchParams.get('minVolRatio');
+    const minVolRatio = rawMinVol !== null && rawMinVol !== '' && Number.isFinite(Number(rawMinVol)) ? Number(rawMinVol) : 1.0;
     const signalFilter = url.searchParams.get('signalFilter') || 'ALL';
     const data = await fetchEdgeDelivery({ universe, minDelivPct, minVolRatio, signalFilter }, fetchFn);
     return jsonResponse(data, 200, cors, {
@@ -1257,7 +1288,11 @@ export async function handleWorkerRequest(
     const brokerParam = url.searchParams.get('broker') || '';
     return new Response(renderBrokerOAuthCallbackHtml(brokerParam, url.searchParams), {
       status: 200,
-      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+      },
     });
   }
   if (pathname === '/api/brokers/connections' && request.method === 'GET') {
@@ -1336,6 +1371,176 @@ export async function handleWorkerRequest(
     return jsonResponse(res.body, res.status, cors);
   }
 
+  // 9c. CoinDCX Live Trading API (Encrypted Per-User Vault + HMAC-SHA256 Spot & Futures Execution)
+  if (pathname === '/api/coindcx/status' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const status = await getCoinDcxLiveStatus(env, session.sub);
+    return jsonResponse({ ok: true, status }, 200, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/coindcx/connect' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{
+      apiKey?: string;
+      apiSecret?: string;
+      defaultMarginCurrency?: string;
+      defaultLeverage?: number;
+      defaultMarginMode?: string;
+    }>(request);
+    const res = await connectCoinDcxLiveAccount(env, session.sub, body || {}, fetchFn);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/coindcx/preferences' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{
+      defaultMarginCurrency?: string;
+      defaultLeverage?: number;
+      defaultMarginMode?: string;
+    }>(request);
+    const res = await updateCoinDcxLivePreferences(env, session.sub, body || {});
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/coindcx/instrument' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const marketType: CoinDcxMarketType =
+      (url.searchParams.get('marketType') || 'FUTURES').toUpperCase() === 'SPOT' ? 'SPOT' : 'FUTURES';
+    const symbol = url.searchParams.get('symbol') || '';
+    const pair = url.searchParams.get('pair') || undefined;
+    const marginCurrency: CoinDcxMarginCurrency =
+      (url.searchParams.get('marginCurrency') || 'INR').toUpperCase() === 'USDT' ? 'USDT' : 'INR';
+    const spec = await fetchCoinDcxInstrumentSpec({ marketType, symbol, pair, marginCurrency }, fetchFn);
+    return jsonResponse({ ok: true, spec }, 200, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/coindcx/disconnect' && request.method === 'DELETE') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const res = await disconnectCoinDcxLiveAccount(env, session.sub);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/coindcx/account' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const spotMarket = url.searchParams.get('spotMarket') || undefined;
+    const res = await fetchCoinDcxLiveAccount(env, session.sub, customFetchFn, { spotMarket });
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/coindcx/order' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{
+      marketType?: CoinDcxMarketType;
+      symbol?: string;
+      pair?: string;
+      side?: 'BUY' | 'SELL';
+      orderType?: 'MARKET' | 'LIMIT';
+      quantity?: number;
+      price?: number;
+      leverage?: number;
+      marginCurrency?: CoinDcxMarginCurrency;
+      marginMode?: CoinDcxMarginMode;
+      slPrice?: number | null;
+      tpPrice?: number | null;
+      clientOrderId?: string;
+    }>(request);
+    const rawMkt = String(body?.marketType ?? '').trim().toUpperCase();
+    const rawSide = String(body?.side ?? '').trim().toUpperCase();
+    const rawOrderType = String(body?.orderType ?? '').trim().toUpperCase();
+    if (rawMkt !== 'SPOT' && rawMkt !== 'FUTURES') {
+      return jsonResponse({ ok: false, error: 'Invalid marketType: must be SPOT or FUTURES.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    if (rawSide !== 'BUY' && rawSide !== 'SELL') {
+      return jsonResponse({ ok: false, error: 'Invalid side: must be BUY or SELL.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    if (rawOrderType !== 'MARKET' && rawOrderType !== 'LIMIT') {
+      return jsonResponse({ ok: false, error: 'Invalid orderType: must be MARKET or LIMIT.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    const res = await placeCoinDcxLiveOrder(
+      env,
+      session.sub,
+      {
+        marketType: rawMkt,
+        symbol: String(body?.symbol || ''),
+        pair: body?.pair,
+        side: rawSide,
+        orderType: rawOrderType,
+        quantity: Number(body?.quantity ?? 0),
+        price: body?.price !== undefined ? Number(body.price) : undefined,
+        leverage: body?.leverage !== undefined ? Number(body.leverage) : undefined,
+        marginCurrency: body?.marginCurrency,
+        marginMode: body?.marginMode,
+        slPrice: body?.slPrice ?? null,
+        tpPrice: body?.tpPrice ?? null,
+        clientOrderId: body?.clientOrderId,
+      },
+      fetchFn,
+    );
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/coindcx/position/exit' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{ positionId?: string }>(request);
+    const res = await exitCoinDcxFuturesPosition(env, session.sub, String(body?.positionId || ''), fetchFn);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/coindcx/position/tpsl' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{ positionId?: string; slPrice?: number | null; tpPrice?: number | null }>(
+      request,
+    );
+    const res = await setCoinDcxFuturesPositionTpSl(
+      env,
+      session.sub,
+      {
+        positionId: String(body?.positionId || ''),
+        slPrice: body?.slPrice ?? null,
+        tpPrice: body?.tpPrice ?? null,
+      },
+      fetchFn,
+    );
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/coindcx/order/cancel' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{ orderId?: string; marketType?: CoinDcxMarketType }>(request);
+    const cancelMktRaw = String(body?.marketType ?? 'FUTURES').trim().toUpperCase();
+    if (cancelMktRaw !== 'SPOT' && cancelMktRaw !== 'FUTURES') {
+      return jsonResponse({ ok: false, error: 'Invalid marketType: must be SPOT or FUTURES.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    const res = await cancelCoinDcxLiveOrder(
+      env,
+      session.sub,
+      { orderId: String(body?.orderId || ''), marketType: cancelMktRaw },
+      fetchFn,
+    );
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+
   // 10. Unified Multi-Platform Latest Release Metadata (Web + Windows Desktop + Android APK)
   // Rate-limit-proof (GitHub API -> zero-limit releases.atom + HEAD probe -> D1 monotonic snapshot)
   if (pathname === '/api/app/latest-release' && request.method === 'GET') {
@@ -1367,55 +1572,69 @@ export default {
   ): Promise<Response> {
     // Cloudflare Edge Cache (L1) in front of D1 & upstream APIs for public GET market/options/scanner endpoints:
     // Absorbs repeated polls with 0 D1 row reads & 0 upstream calls so Free Tier stays virtually untouched!
-    const url = new URL(request.url);
-    const isLiveBypass =
-      url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
-    const isCacheableMarketGet =
-      request.method === 'GET' &&
-      !isLiveBypass &&
-      (url.pathname === '/api/market/candles' ||
-        url.pathname === '/api/market/quote' ||
-        url.pathname === '/api/market/depth' ||
-        url.pathname === '/api/market/tickers' ||
-        url.pathname === '/api/market/symbols' ||
-        url.pathname === '/api/market/instruments' ||
-        url.pathname === '/api/options/chain' ||
-        url.pathname === '/api/app/latest-release' ||
-        url.pathname.startsWith('/api/scanner/'));
-
-    const edgeCache =
-      isCacheableMarketGet &&
-      typeof caches !== 'undefined' &&
-      (caches as unknown as { default?: Cache }).default
-        ? (caches as unknown as { default: Cache }).default
-        : null;
-
-    if (edgeCache) {
-      const bypassRead =
-        url.searchParams.get('refresh') === 'true' || url.searchParams.get('forceRefresh') === 'true';
-      const cacheUrl = new URL(url.toString());
-      cacheUrl.searchParams.delete('refresh');
-      cacheUrl.searchParams.delete('forceRefresh');
-      const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
-      if (!bypassRead) {
-        const cached = await edgeCache.match(cacheKey);
-        if (cached) {
-          return cached;
-        }
-      }
-      const fresh = await handleWorkerRequest(request, env);
-      if (fresh.status === 200) {
-        const putPromise = edgeCache.put(cacheKey, fresh.clone()).catch(() => undefined);
-        if (ctx?.waitUntil) {
-          ctx.waitUntil(putPromise);
-        } else {
-          await putPromise;
-        }
-      }
-      return fresh;
-    }
-
+    // Never serve shared edge cache for authenticated requests (preserves personal Indian broker quote routing!).
     try {
+      const url = new URL(request.url);
+      const isLiveBypass =
+        url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
+      const hasAuthHeader = Boolean(request.headers.get('Authorization'));
+      const isCacheableMarketGet =
+        request.method === 'GET' &&
+        !isLiveBypass &&
+        !hasAuthHeader &&
+        (url.pathname === '/api/market/candles' ||
+          url.pathname === '/api/market/quote' ||
+          url.pathname === '/api/market/depth' ||
+          url.pathname === '/api/market/tickers' ||
+          url.pathname === '/api/market/symbols' ||
+          url.pathname === '/api/market/instruments' ||
+          url.pathname === '/api/options/chain' ||
+          url.pathname === '/api/app/latest-release' ||
+          url.pathname.startsWith('/api/scanner/'));
+
+      const edgeCache =
+        isCacheableMarketGet &&
+        typeof caches !== 'undefined' &&
+        (caches as unknown as { default?: Cache }).default
+          ? (caches as unknown as { default: Cache }).default
+          : null;
+
+      if (edgeCache) {
+        const bypassRead =
+          url.searchParams.get('refresh') === 'true' || url.searchParams.get('forceRefresh') === 'true';
+        const cacheUrl = new URL(url.toString());
+        cacheUrl.searchParams.delete('refresh');
+        cacheUrl.searchParams.delete('forceRefresh');
+        const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
+        if (!bypassRead) {
+          const cached = await edgeCache.match(cacheKey);
+          if (cached) {
+            const cors = buildCorsHeaders(env, request);
+            const patchedHeaders = new Headers(cached.headers);
+            for (const [hk, hv] of Object.entries(cors)) {
+              patchedHeaders.set(hk, hv);
+            }
+            return new Response(cached.body, {
+              status: cached.status,
+              statusText: cached.statusText,
+              headers: patchedHeaders,
+            });
+          }
+        }
+        const fresh = await handleWorkerRequest(request, env);
+        const cc = (fresh.headers.get('Cache-Control') || '').toLowerCase();
+        const cacheAllowed = fresh.status === 200 && !cc.includes('no-store') && !cc.includes('private');
+        if (cacheAllowed) {
+          const putPromise = edgeCache.put(cacheKey, fresh.clone()).catch(() => undefined);
+          if (ctx?.waitUntil) {
+            ctx.waitUntil(putPromise);
+          } else {
+            await putPromise;
+          }
+        }
+        return fresh;
+      }
+
       return await handleWorkerRequest(request, env);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Internal Worker error';

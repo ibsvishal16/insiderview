@@ -73,6 +73,8 @@ interface CapacitorWindow extends Window {
           notificationsEnabled: boolean;
           hasFirebaseConfig: boolean;
           canInstallUpdates?: boolean;
+          distributionChannel?: string;
+          allowSelfUpdate?: boolean;
           displayRefreshRateHz?: number;
           maxSupportedRefreshRateHz?: number;
         }>;
@@ -767,6 +769,8 @@ export interface MobileRuntimeDiagnostics {
   isDebuggable: boolean;
   notificationsEnabled: boolean;
   hasFirebaseConfig: boolean;
+  distributionChannel?: 'direct' | 'play' | 'web';
+  allowSelfUpdate?: boolean;
   displayRefreshRateHz?: number | null;
   maxSupportedRefreshRateHz?: number | null;
 }
@@ -795,6 +799,13 @@ export async function getNativeRuntimeDiagnostics(
         isDebuggable: Boolean(d.isDebuggable),
         notificationsEnabled: Boolean(d.notificationsEnabled),
         hasFirebaseConfig: Boolean(d.hasFirebaseConfig),
+        distributionChannel:
+          d.distributionChannel === 'play'
+            ? 'play'
+            : d.distributionChannel === 'direct'
+              ? 'direct'
+              : 'web',
+        allowSelfUpdate: typeof d.allowSelfUpdate === 'boolean' ? d.allowSelfUpdate : true,
         displayRefreshRateHz:
           typeof d.displayRefreshRateHz === 'number' && Number.isFinite(d.displayRefreshRateHz)
             ? Math.round(d.displayRefreshRateHz)
@@ -822,6 +833,8 @@ export async function getNativeRuntimeDiagnostics(
     isDebuggable: Boolean(import.meta.env?.DEV),
     notificationsEnabled: webNotifGranted,
     hasFirebaseConfig: false,
+    distributionChannel: 'web',
+    allowSelfUpdate: true,
     displayRefreshRateHz: null,
     maxSupportedRefreshRateHz: null,
   };
@@ -962,12 +975,17 @@ export function registerNativePushTokenListener(
         }),
       );
     }
+    trackHandle(
+      pushPlugin.addListener('registrationError', () => {
+        // Non-fatal: handled cleanly without uncaught plugin warnings
+      }),
+    );
     void (async () => {
       try {
-        // Gate Firebase registration on native google-services.json presence so Android never crashes when absent
+        // Gate Firebase registration strictly on native google-services.json presence so Android never crashes when absent
         const nativeDiag = await cap.Plugins?.InsiderviewNative?.getRuntimeDiagnostics?.().catch(() => null);
         if (disposed) return;
-        if (platform === 'android' && nativeDiag && !nativeDiag.hasFirebaseConfig) {
+        if (platform === 'android' && (!nativeDiag || !nativeDiag.hasFirebaseConfig)) {
           return;
         }
         const perm = await pushPlugin.requestPermissions?.();

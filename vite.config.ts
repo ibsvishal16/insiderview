@@ -9,7 +9,20 @@ const pkgJson = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json
 const appVersion = String(pkgJson.version || '0.2.0-beta.4').trim();
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: 'cloudflare-runtime-builtins-stub',
+      resolveId(id) {
+        if (id === 'cloudflare:sockets') return '\0cloudflare:sockets';
+        return null;
+      },
+      load(id) {
+        if (id === '\0cloudflare:sockets') return 'export const connect = undefined;';
+        return null;
+      },
+    },
+  ],
   define: {
     __APP_VERSION__: JSON.stringify(appVersion),
   },

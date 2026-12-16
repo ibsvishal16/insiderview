@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, GripHorizontal, X } from 'lucide-react';
 import type { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 import { isSameInstrumentId } from '../services/cloudSyncClient';
@@ -669,7 +669,19 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
         }
       };
 
-      const onEnd = () => cleanupListeners(true);
+      const onEnd = (ev?: Event) => {
+        if (
+          ev &&
+          typeof PointerEvent !== 'undefined' &&
+          ev instanceof PointerEvent &&
+          dragTargetRef.current &&
+          dragTargetRef.current.pointerId >= 0 &&
+          ev.pointerId !== dragTargetRef.current.pointerId
+        ) {
+          return;
+        }
+        cleanupListeners(true);
+      };
       dragCleanupRef.current = () => cleanupListeners(false);
 
       window.addEventListener('pointermove', onMove, { passive: false });
@@ -682,6 +694,33 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
         window.addEventListener('touchcancel', onEnd);
       }
     };
+
+    // Abort any active SL/TP drag cleanly if user switches symbol mid-drag
+    useEffect(() => {
+      if (dragCleanupRef.current) {
+        dragCleanupRef.current();
+        dragCleanupRef.current = null;
+      }
+    }, [activeSymbol.id]);
+
+    // Memoize live open-position valuations outside `renderTick` so 120Hz chart pan/zoom
+    // never re-runs Black-Scholes or FX valuation loops on every frame!
+    const memoizedPositionEvals = useMemo(() => {
+      const map = new Map<string, ReturnType<typeof evaluateMobilePositionLive>>();
+      const nowMs = Date.now();
+      for (const rawPos of symbolPositions) {
+        map.set(
+          rawPos.id,
+          evaluateMobilePositionLive(rawPos, {
+            activeSymbolId: activeSymbol.id,
+            activeLivePrice: livePrice,
+            quotes,
+            nowMs,
+          }),
+        );
+      }
+      return map;
+    }, [symbolPositions, activeSymbol.id, livePrice, quotes]);
 
     if (!controller || !hasAnything) return null;
 
@@ -1263,12 +1302,14 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
               tpPrice: activeDragState.target.field === 'tp' ? activeDragState.price : rawPos.tpPrice,
             }
           : rawPos;
-      const evalRes = evaluateMobilePositionLive(pos, {
-        activeSymbolId: activeSymbol.id,
-        activeLivePrice: livePrice,
-        quotes,
-        nowMs: Date.now(),
-      });
+      const evalRes =
+        memoizedPositionEvals.get(rawPos.id) ??
+        evaluateMobilePositionLive(pos, {
+          activeSymbolId: activeSymbol.id,
+          activeLivePrice: livePrice,
+          quotes,
+          nowMs: Date.now(),
+        });
       const isProfit = evalRes.netPnl >= 0;
       const col = pos.side === 'LONG' ? '#10B981' : '#F43F5E';
       const posLotLabel =
@@ -1302,7 +1343,8 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
                 <button
                   type="button"
                   onClick={() => {
-                    const def = computeDefaultOrderPlan(activeSymbol, pos.side, pos.entryPrice, 'MARKET');
+                    const anchorPx = refLivePrice > 0 ? refLivePrice : pos.entryPrice;
+                    const def = computeDefaultOrderPlan(activeSymbol, pos.side, anchorPx, 'MARKET');
                     onUpdatePositionSlTp(pos.id, { slPrice: def.slPrice });
                   }}
                   style={{
@@ -1323,7 +1365,8 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
                 <button
                   type="button"
                   onClick={() => {
-                    const def = computeDefaultOrderPlan(activeSymbol, pos.side, pos.entryPrice, 'MARKET');
+                    const anchorPx = refLivePrice > 0 ? refLivePrice : pos.entryPrice;
+                    const def = computeDefaultOrderPlan(activeSymbol, pos.side, anchorPx, 'MARKET');
                     onUpdatePositionSlTp(pos.id, { tpPrice: def.tpPrice });
                   }}
                   style={{

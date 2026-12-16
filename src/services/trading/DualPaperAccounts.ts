@@ -532,22 +532,40 @@ export function buildOptionMarketDepth(params: {
   iv?: number;
   strike?: number;
 }): OptionMarketDepthSnapshot {
-  const ltp = Math.max(0.05, Number(params.ltp) || 0.05);
-  const tick = ltp >= 200 ? 0.5 : ltp >= 20 ? 0.1 : 0.05;
+  const rawLtp = Number(params.ltp);
+  const isSubUnit = Number.isFinite(rawLtp) && rawLtp > 0 && rawLtp < 1;
+  const minFloor = isSubUnit ? 0.0001 : 0.05;
+  const ltp = Number.isFinite(rawLtp) && rawLtp > 0 ? Math.max(minFloor, rawLtp) : 0.05;
+  const tick = isSubUnit
+    ? ltp < 0.01
+      ? 0.0001
+      : ltp < 0.1
+        ? 0.0005
+        : 0.001
+    : ltp >= 200
+      ? 0.5
+      : ltp >= 20
+        ? 0.1
+        : 0.05;
+  const priceDecimals = isSubUnit ? 4 : 2;
+  const snapTick = (val: number): number => {
+    const rounded = Math.round(val / tick) * tick;
+    return Number(Math.max(minFloor, rounded).toFixed(priceDecimals));
+  };
   const lot = Math.max(1, Math.round(params.lotSize || 1));
 
   const bestBid =
     Number.isFinite(params.bid) && params.bid > 0 && params.bid <= ltp * 1.05
-      ? params.bid
-      : Math.max(0.05, Math.round((ltp - tick) / 0.05) * 0.05);
+      ? Number(params.bid.toFixed(priceDecimals))
+      : snapTick(ltp - tick);
   const bestAsk =
     Number.isFinite(params.ask) && params.ask >= bestBid
-      ? params.ask
-      : Math.round((bestBid + Math.max(tick, ltp * 0.004)) / 0.05) * 0.05;
+      ? Number(params.ask.toFixed(priceDecimals))
+      : snapTick(bestBid + Math.max(tick, ltp * 0.004));
 
   // Deterministic depth sizes seeded from contract strike + OI so ladder doesn't flicker wildly
   const seedBase = Math.max(1, Math.round((params.strike || 100) + (params.oi || 100) * 0.01));
-  const spreadStep = Math.max(tick, Math.round((ltp * 0.003) / 0.05) * 0.05);
+  const spreadStep = Math.max(tick, snapTick(ltp * 0.003));
 
   const bids: OptionDepthLevel[] = [];
   const asks: OptionDepthLevel[] = [];
@@ -555,8 +573,8 @@ export function buildOptionMarketDepth(params: {
   let totalAskQty = 0;
 
   for (let i = 0; i < 5; i += 1) {
-    const bidPx = Math.max(0.05, Math.round((bestBid - i * spreadStep * (1 + i * 0.2)) / 0.05) * 0.05);
-    const askPx = Math.round((bestAsk + i * spreadStep * (1 + i * 0.22)) / 0.05) * 0.05;
+    const bidPx = snapTick(bestBid - i * spreadStep * (1 + i * 0.2));
+    const askPx = snapTick(bestAsk + i * spreadStep * (1 + i * 0.22));
     const bidOrders = 1 + ((seedBase + i * 3) % 4);
     const askOrders = 1 + ((seedBase + i * 5 + 1) % 5);
     const bidLots = bidOrders * (1 + ((seedBase + i * 7) % 5));
@@ -575,11 +593,11 @@ export function buildOptionMarketDepth(params: {
 
   // Derive intraday OHLC reference bounds from LTP & IV when exchange OHLC isn't returned separately
   const dailyVolFrac = Math.max(0.04, Math.min(0.32, ((params.iv || 16) / 100) / 12));
-  const open = Math.max(0.05, Math.round((ltp * (1 - dailyVolFrac * 0.45)) / 0.05) * 0.05);
-  const prevClose = Math.max(0.05, Math.round((ltp * (1 - dailyVolFrac * 0.35)) / 0.05) * 0.05);
-  const high = Math.max(ltp, open, Math.round((ltp * (1 + dailyVolFrac * 0.85)) / 0.05) * 0.05);
-  const low = Math.max(0.05, Math.min(ltp, open, Math.round((ltp * (1 - dailyVolFrac * 0.75)) / 0.05) * 0.05));
-  const change = Math.round((ltp - prevClose) * 100) / 100;
+  const open = snapTick(ltp * (1 - dailyVolFrac * 0.45));
+  const prevClose = snapTick(ltp * (1 - dailyVolFrac * 0.35));
+  const high = Math.max(ltp, open, snapTick(ltp * (1 + dailyVolFrac * 0.85)));
+  const low = Math.max(minFloor, Math.min(ltp, open, snapTick(ltp * (1 - dailyVolFrac * 0.75))));
+  const change = Number((ltp - prevClose).toFixed(priceDecimals));
   const changePct = prevClose > 0 ? Math.round((change / prevClose) * 10000) / 100 : 0;
 
   return {

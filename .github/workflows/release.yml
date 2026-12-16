@@ -291,6 +291,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FCM_SERVICE_ACCOUNT_JSON: ${{ secrets.FCM_SERVICE_ACCOUNT_JSON }}
         working-directory: cloudflare/worker
         run: |
           export CLOUDFLARE_API_TOKEN="$(printf '%s' "$CLOUDFLARE_API_TOKEN" | tr -d '[:space:]')"
@@ -307,6 +308,27 @@ jobs:
             ERR_SUMMARY="$(grep -Ei 'error|code:|auth|token|permission|failed|unable|invalid|missing|✘|▲' /tmp/wrangler-worker.log | head -n 8 | tr '\n' ' ' | cut -c1-450)"
             echo "::error title=Worker Deploy Failed::$ERR_SUMMARY"
             exit $WRANGLER_EC
+          fi
+          if [[ -n "${FCM_SERVICE_ACCOUNT_JSON:-}" ]]; then
+            set +e
+            node -e '
+              const raw = String(process.env.FCM_SERVICE_ACCOUNT_JSON || "").trim();
+              if (!raw) process.exit(1);
+              let decoded = raw;
+              if (!raw.startsWith("{")) {
+                try { decoded = Buffer.from(raw.replace(/\s+/g, ""), "base64").toString("utf8"); } catch {}
+              }
+              const parsed = JSON.parse(decoded);
+              if (!parsed || !parsed.project_id || !parsed.client_email || !parsed.private_key) process.exit(2);
+              process.stdout.write(JSON.stringify(parsed));
+            ' | ./node_modules/.bin/wrangler secret put FCM_SERVICE_ACCOUNT_JSON > /tmp/wrangler-fcm-secret.log 2>&1
+            FCM_EC=$?
+            set -e
+            if [[ $FCM_EC -eq 0 ]]; then
+              echo "FCM_SERVICE_ACCOUNT_JSON synced to Cloudflare Worker."
+            else
+              echo "::warning::FCM_SERVICE_ACCOUNT_JSON secret could not be synced (exit $FCM_EC)."
+            fi
           fi
 
       - name: Build & Deploy Web to Cloudflare Pages (insiderview-web)

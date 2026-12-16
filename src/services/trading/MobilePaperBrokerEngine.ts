@@ -116,21 +116,44 @@ function round2(n: number): number {
   return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
 }
 
+const FX_SNAPSHOT_CURRENCIES = [
+  'INR', 'JPY', 'CHF', 'CAD', 'GBP', 'EUR', 'AUD', 'NZD', 'SGD', 'HKD', 'CNH', 'MXN', 'ZAR', 'TRY', 'SEK', 'NOK',
+] as const;
+const FX_SNAPSHOT_KEYS: readonly string[] = [
+  'NSE:USDINR',
+  ...FX_SNAPSHOT_CURRENCIES.flatMap((ccy) =>
+    ['', 'EXNESS_API:FOREX:', 'EXNESS:FOREX:'].flatMap((prefix) => [`${prefix}USD${ccy}`, `${prefix}${ccy}USD`]),
+  ),
+];
+const fxSnapshotCache = new WeakMap<
+  Record<string, MobileQuoteLike>,
+  Record<string, { lastPrice?: number }>
+>();
+
 export function buildMobileQuoteSnapshots(
   quotes: Record<string, MobileQuoteLike>,
   activeSymbolId?: string,
   activeLivePrice?: number | null,
 ): Record<string, { lastPrice?: number }> {
-  const out: Record<string, { lastPrice?: number }> = {};
-  for (const [k, q] of Object.entries(quotes)) {
-    if (q && Number.isFinite(q.price) && q.price > 0) {
-      out[k] = { lastPrice: q.price };
+  let base = fxSnapshotCache.get(quotes);
+  if (!base) {
+    base = {};
+    for (let i = 0; i < FX_SNAPSHOT_KEYS.length; i += 1) {
+      const k = FX_SNAPSHOT_KEYS[i];
+      const q = quotes[k];
+      if (q && Number.isFinite(q.price) && q.price > 0) {
+        base[k] = { lastPrice: q.price };
+      }
     }
+    fxSnapshotCache.set(quotes, base);
   }
   if (activeSymbolId && typeof activeLivePrice === 'number' && Number.isFinite(activeLivePrice) && activeLivePrice > 0) {
-    out[activeSymbolId] = { lastPrice: activeLivePrice };
+    if (base[activeSymbolId]?.lastPrice === activeLivePrice) {
+      return base;
+    }
+    return { ...base, [activeSymbolId]: { lastPrice: activeLivePrice } };
   }
-  return out;
+  return base;
 }
 
 export function resolveMobileBrokerSpec(params: {
@@ -221,10 +244,11 @@ export function resolveMobileBrokerSpec(params: {
       params.side === 'SHORT' ||
       upperId.includes('FUTURES') ||
       upperSym.includes('PERP');
+    // CoinDCX Crypto Options (BTC/ETH/SOL/XRP/DOGE via Deribit/CoinDCX) are USD/USDC-quoted;
+    // only INR-paired Spot/Futures symbols are INR-quoted (USD-quoted options convert to INR wallet via USDINR FX).
     const isInrQuoted =
-      isOption ||
-      upperSym.endsWith('INR') ||
-      upperId.endsWith('INR');
+      !isOption &&
+      (upperSym.endsWith('INR') || upperId.endsWith('INR'));
     const baseSpec = getBrokerSpecification(
       'COINDCX',
       {
@@ -504,11 +528,16 @@ export function evaluateMobilePositionLive(
   let directFeedPrice: number | undefined;
   if (ctx.exitPriceOverride !== undefined && Number.isFinite(ctx.exitPriceOverride) && ctx.exitPriceOverride >= 0) {
     directFeedPrice = ctx.exitPriceOverride;
-  } else if (ctx.activeSymbolId && isSameInstrumentId(pos.instrumentId, ctx.activeSymbolId)) {
-    if (typeof ctx.activeLivePrice === 'number' && Number.isFinite(ctx.activeLivePrice) && ctx.activeLivePrice > 0) {
-      directFeedPrice = ctx.activeLivePrice;
-    }
-  } else {
+  } else if (
+    ctx.activeSymbolId &&
+    isSameInstrumentId(pos.instrumentId, ctx.activeSymbolId) &&
+    typeof ctx.activeLivePrice === 'number' &&
+    Number.isFinite(ctx.activeLivePrice) &&
+    ctx.activeLivePrice > 0
+  ) {
+    directFeedPrice = ctx.activeLivePrice;
+  }
+  if (directFeedPrice === undefined) {
     const exactQ = ctx.quotes[pos.instrumentId]?.price;
     if (typeof exactQ === 'number' && Number.isFinite(exactQ) && exactQ > 0) {
       directFeedPrice = exactQ;
