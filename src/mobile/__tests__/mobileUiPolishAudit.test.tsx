@@ -9,6 +9,7 @@ import {
 import { MobileOptionStrikeSheet } from '../MobileOptionStrikeSheet';
 import { MobileBrokerConnectModal } from '../MobileBrokerConnectModal';
 import type { MobileSymbolEntry } from '../mobileMarketFeed';
+import { fetchWatchlistLiveQuotes } from '../mobileMarketFeed';
 import { createDefaultPaperWallets } from '../../services/trading/DualPaperAccounts';
 
 const DARK_PALETTE: MobilePalette = {
@@ -311,5 +312,79 @@ describe('Mobile UI Polish Audit — Swipe Physics, Sparklines & Theme Contrast'
     expect(screen.getByTestId('mobile-menu-indian-brokers-list')).toBeInTheDocument();
     expect(screen.getByTestId('mobile-broker-card-dhan')).toBeInTheDocument();
     expect(screen.getByTestId('mobile-broker-card-sahi')).toBeInTheDocument();
+  });
+
+  it('populates missing Binance Spot & Binance Futures Watchlist quotes via 24hr fallbacks with OHLC data', async () => {
+    const entries: MobileSymbolEntry[] = [
+      {
+        id: 'BINANCE_SPOT:BNBUSDT',
+        symbol: 'BNBUSDT',
+        displayName: 'BNB / USDT (Spot)',
+        provider: 'BINANCE_SPOT',
+        productType: 'SPOT',
+        category: 'CRYPTO',
+        pricePrecision: 2,
+        pipSize: 0.01,
+      },
+      {
+        id: 'BINANCE_FUTURES:BTCUSDT',
+        symbol: 'BTCUSDT',
+        displayName: 'BTC / USDT Perpetual',
+        provider: 'BINANCE_FUTURES',
+        productType: 'FUTURES',
+        category: 'CRYPTO',
+        pricePrecision: 1,
+        pipSize: 0.1,
+      },
+    ];
+
+    const mockFetch = vi.fn(async (input: string) => {
+      if (input.includes('/api/market/tickers')) {
+        return new Response(JSON.stringify({ ok: true, tickers: {} }), { status: 200 });
+      }
+      if (input.includes('data-api.binance.vision/api/v3/ticker/24hr')) {
+        return new Response(
+          JSON.stringify([
+            {
+              symbol: 'BNBUSDT',
+              lastPrice: '612.40',
+              openPrice: '598.00',
+              highPrice: '618.00',
+              lowPrice: '595.00',
+              priceChangePercent: '2.41',
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (input.includes('fapi.binance.com/fapi/v1/ticker/24hr')) {
+        return new Response(
+          JSON.stringify([
+            {
+              symbol: 'BTCUSDT',
+              lastPrice: '44120.5',
+              openPrice: '45200.0',
+              highPrice: '45400.0',
+              lowPrice: '43900.0',
+              priceChangePercent: '-2.39',
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const quotes = await fetchWatchlistLiveQuotes(
+      entries,
+      'https://edge.test',
+      mockFetch as unknown as typeof fetch,
+      { scopes: ['CRYPTO'] },
+    );
+
+    expect(quotes['BINANCE_SPOT:BNBUSDT']?.price).toBe(612.4);
+    expect(quotes['BINANCE_SPOT:BNBUSDT']?.high).toBe(618);
+    expect(quotes['BINANCE_FUTURES:BTCUSDT']?.price).toBe(44120.5);
+    expect(quotes['BINANCE_FUTURES:BTCUSDT']?.changePct).toBe(-2.39);
   });
 });

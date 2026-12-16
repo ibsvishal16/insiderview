@@ -18,7 +18,8 @@
  *  - Raw secrets/tokens are NEVER returned to any client response — only masked labels & live status.
  */
 
-import type { D1DatabaseLike, WorkerEnv } from './types';
+import type { CloudQuoteResponse, D1DatabaseLike, WorkerEnv } from './types';
+import { resolveFyersSymbolFromCloud } from './fyersCentral';
 
 export type IndianBrokerId =
   | 'dhan'
@@ -862,4 +863,325 @@ export async function disconnectUserBroker(
     .run();
   const connections = await listUserBrokerConnections(env, userId);
   return { status: 200, body: { ok: true, disconnected: brokerId, connections } };
+}
+
+interface StoredPersonalBrokerSession {
+  brokerId: IndianBrokerId;
+  apiKey?: string;
+  clientId?: string;
+  accessToken: string;
+}
+
+const KITE_SYMBOL_MAP: Readonly<Record<string, string>> = {
+  NIFTY: 'NSE:NIFTY 50',
+  NIFTY50: 'NSE:NIFTY 50',
+  'NIFTY 50': 'NSE:NIFTY 50',
+  BANKNIFTY: 'NSE:NIFTY BANK',
+  NIFTYBANK: 'NSE:NIFTY BANK',
+  'NIFTY BANK': 'NSE:NIFTY BANK',
+  FINNIFTY: 'NSE:NIFTY FIN SERVICE',
+  MIDCPNIFTY: 'NSE:NIFTY MID SELECT',
+  INDIAVIX: 'NSE:INDIA VIX',
+  SENSEX: 'BSE:SENSEX',
+};
+
+const UPSTOX_INDEX_MAP: Readonly<Record<string, string>> = {
+  NIFTY: 'NSE_INDEX|Nifty 50',
+  NIFTY50: 'NSE_INDEX|Nifty 50',
+  'NIFTY 50': 'NSE_INDEX|Nifty 50',
+  BANKNIFTY: 'NSE_INDEX|Nifty Bank',
+  NIFTYBANK: 'NSE_INDEX|Nifty Bank',
+  FINNIFTY: 'NSE_INDEX|Nifty Fin Service',
+  INDIAVIX: 'NSE_INDEX|India VIX',
+  SENSEX: 'BSE_INDEX|SENSEX',
+};
+
+function resolveZerodhaKiteQuoteSymbol(rawSymbol: string): string {
+  const clean = String(rawSymbol || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^(?:FYERS|NSE|BSE):(?:INDEX|STOCK|EQUITY|SPOT|FUTURES|OPTIONS):/i, '')
+    .replace(/^(?:FYERS|NSE):/i, '')
+    .replace(/-EQ$/i, '')
+    .replace(/-INDEX$/i, '')
+    .trim();
+  if (KITE_SYMBOL_MAP[clean]) return KITE_SYMBOL_MAP[clean];
+  return `NSE:${clean || 'NIFTY 50'}`;
+}
+
+function resolveUpstoxInstrumentKey(rawSymbol: string): string {
+  const clean = String(rawSymbol || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^(?:FYERS|NSE|BSE):(?:INDEX|STOCK|EQUITY|SPOT|FUTURES|OPTIONS):/i, '')
+    .replace(/^(?:FYERS|NSE):/i, '')
+    .replace(/-EQ$/i, '')
+    .replace(/-INDEX$/i, '')
+    .trim();
+  if (UPSTOX_INDEX_MAP[clean]) return UPSTOX_INDEX_MAP[clean];
+  return `NSE_EQ|${clean}`;
+}
+
+async function getPrimaryConnectedBrokerSession(
+  env: WorkerEnv,
+  userId: string,
+): Promise<StoredPersonalBrokerSession | null> {
+  if (!userId || !env.DB) return null;
+  await ensureUserBrokersSchema(env.DB);
+  const row = await env.DB.prepare(
+    `SELECT broker_id, encrypted_payload
+     FROM user_broker_connections
+     WHERE user_id = ? AND status = 'connected'
+     ORDER BY is_primary DESC, updated_at_ms DESC
+     LIMIT 1`,
+  )
+    .bind(userId)
+    .first<{ broker_id: string; encrypted_payload: string }>();
+  if (!row || !isValidIndianBrokerId(row.broker_id)) return null;
+  const creds = await decryptBrokerCredentials(env, userId, row.encrypted_payload);
+  const accessToken = typeof creds?.accessToken === 'string' ? creds.accessToken.trim() : '';
+  if (!accessToken) return null;
+  return {
+    brokerId: row.broker_id,
+    apiKey: typeof creds?.apiKey === 'string' ? creds.apiKey.trim() : undefined,
+    clientId: typeof creds?.clientId === 'string' ? creds.clientId.trim() : undefined,
+    accessToken,
+  };
+}
+
+/**
+ * Fetches an NSE live quote directly through the authenticated user's OWN primary
+ * connected personal broker session (isolated strictly per user JWT).
+ * Returns `null` when unavailable so caller can seamlessly fall back to Central Hub.
+ */
+export async function fetchPersonalBrokerNseQuote(
+  env: WorkerEnv,
+  userId: string,
+  rawSymbol: string,
+  fetchFn: BrokerFetchLike = (input, init) => fetch(input, init),
+): Promise<CloudQuoteResponse | null> {
+  const session = await getPrimaryConnectedBrokerSession(env, userId);
+  if (!session) return null;
+
+  const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ac ? setTimeout(() => ac.abort(), 4_500) : null;
+  try {
+    if (session.brokerId === 'fyers' && session.apiKey) {
+      const fyersSym = resolveFyersSymbolFromCloud(rawSymbol);
+      const r = await fetchFn(
+        `https://api-t1.fyers.in/data/quotes?symbols=${encodeURIComponent(fyersSym)}`,
+        {
+          headers: {
+            Accept: 'application/json',
+            Authorization: `${session.apiKey}:${session.accessToken}`,
+          },
+          signal: ac?.signal,
+        },
+      );
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        s?: string;
+        d?: Array<{ v?: { lp?: number; bid?: number; ask?: number; chp?: number; tt?: number } }>;
+      };
+      const v = json?.s === 'ok' && Array.isArray(json.d) ? json.d[0]?.v : null;
+      if (!v || typeof v.lp !== 'number' || !Number.isFinite(v.lp) || v.lp <= 0) return null;
+      return {
+        ok: true,
+        provider: 'FYERS',
+        symbol: rawSymbol.trim().toUpperCase(),
+        price: Number(v.lp.toFixed(2)),
+        bid: typeof v.bid === 'number' && v.bid > 0 ? Number(v.bid.toFixed(2)) : null,
+        ask: typeof v.ask === 'number' && v.ask > 0 ? Number(v.ask.toFixed(2)) : null,
+        changePercent: typeof v.chp === 'number' && Number.isFinite(v.chp) ? Number(v.chp.toFixed(2)) : null,
+        updatedAtMs: typeof v.tt === 'number' && v.tt > 0 ? v.tt * 1000 : Date.now(),
+        source: 'personal_broker:fyers',
+      };
+    }
+
+    if (session.brokerId === 'zerodha' && session.apiKey) {
+      const kiteSym = resolveZerodhaKiteQuoteSymbol(rawSymbol);
+      const r = await fetchFn(
+        `https://api.kite.trade/quote?i=${encodeURIComponent(kiteSym)}`,
+        {
+          headers: {
+            Accept: 'application/json',
+            Authorization: `token ${session.apiKey}:${session.accessToken}`,
+            'X-Kite-Version': '3',
+          },
+          signal: ac?.signal,
+        },
+      );
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        status?: string;
+        data?: Record<string, {
+          last_price?: number;
+          ohlc?: { close?: number };
+          depth?: { buy?: Array<{ price?: number }>; sell?: Array<{ price?: number }> };
+        }>;
+      };
+      const item = json?.data?.[kiteSym] ?? Object.values(json?.data || {})[0];
+      const lp = Number(item?.last_price);
+      if (!Number.isFinite(lp) || lp <= 0) return null;
+      const prevClose = Number(item?.ohlc?.close);
+      const pct = Number.isFinite(prevClose) && prevClose > 0 ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2)) : null;
+      const bid = Number(item?.depth?.buy?.[0]?.price);
+      const ask = Number(item?.depth?.sell?.[0]?.price);
+      return {
+        ok: true,
+        provider: 'FYERS',
+        symbol: rawSymbol.trim().toUpperCase(),
+        price: Number(lp.toFixed(2)),
+        bid: Number.isFinite(bid) && bid > 0 ? Number(bid.toFixed(2)) : null,
+        ask: Number.isFinite(ask) && ask > 0 ? Number(ask.toFixed(2)) : null,
+        changePercent: pct,
+        updatedAtMs: Date.now(),
+        source: 'personal_broker:zerodha',
+      };
+    }
+
+    if (session.brokerId === 'upstox') {
+      const instKey = resolveUpstoxInstrumentKey(rawSymbol);
+      const r = await fetchFn(
+        `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${encodeURIComponent(instKey)}`,
+        {
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${session.accessToken}`,
+          },
+          signal: ac?.signal,
+        },
+      );
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        status?: string;
+        data?: Record<string, {
+          last_price?: number;
+          net_change?: number;
+          ohlc?: { close?: number };
+          depth?: { buy?: Array<{ price?: number }>; sell?: Array<{ price?: number }> };
+        }>;
+      };
+      const item = json?.data?.[instKey] ?? Object.values(json?.data || {})[0];
+      const lp = Number(item?.last_price);
+      if (!Number.isFinite(lp) || lp <= 0) return null;
+      const prevClose = Number(item?.ohlc?.close);
+      const pct = Number.isFinite(prevClose) && prevClose > 0 ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2)) : null;
+      const bid = Number(item?.depth?.buy?.[0]?.price);
+      const ask = Number(item?.depth?.sell?.[0]?.price);
+      return {
+        ok: true,
+        provider: 'FYERS',
+        symbol: rawSymbol.trim().toUpperCase(),
+        price: Number(lp.toFixed(2)),
+        bid: Number.isFinite(bid) && bid > 0 ? Number(bid.toFixed(2)) : null,
+        ask: Number.isFinite(ask) && ask > 0 ? Number(ask.toFixed(2)) : null,
+        changePercent: pct,
+        updatedAtMs: Date.now(),
+        source: 'personal_broker:upstox',
+      };
+    }
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+  return null;
+}
+
+/**
+ * Batch fetches Watchlist NSE quotes directly via the user's primary connected
+ * personal broker session (FYERS / Zerodha Kite) with zero cross-user sharing.
+ */
+export async function fetchPersonalBrokerNseBulkQuotes(
+  env: WorkerEnv,
+  userId: string,
+  items: ReadonlyArray<{ id: string; symbol: string }>,
+  fetchFn: BrokerFetchLike = (input, init) => fetch(input, init),
+): Promise<{ tickers: Record<string, [number, number | null]>; source: string } | null> {
+  const session = await getPrimaryConnectedBrokerSession(env, userId);
+  if (!session || items.length === 0) return null;
+
+  const tickers: Record<string, [number, number | null]> = {};
+  const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ac ? setTimeout(() => ac.abort(), 5_500) : null;
+  try {
+    if (session.brokerId === 'fyers' && session.apiKey) {
+      const mapByCanon = new Map<string, string>();
+      const canonSyms: string[] = [];
+      for (const it of items.slice(0, 50)) {
+        const canon = resolveFyersSymbolFromCloud(it.symbol);
+        if (!mapByCanon.has(canon)) {
+          mapByCanon.set(canon, it.id);
+          canonSyms.push(canon);
+        }
+      }
+      const r = await fetchFn(
+        `https://api-t1.fyers.in/data/quotes?symbols=${encodeURIComponent(canonSyms.join(','))}`,
+        {
+          headers: { Accept: 'application/json', Authorization: `${session.apiKey}:${session.accessToken}` },
+          signal: ac?.signal,
+        },
+      );
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        s?: string;
+        d?: Array<{ n?: string; v?: { lp?: number; chp?: number } }>;
+      };
+      if (json?.s === 'ok' && Array.isArray(json.d)) {
+        for (const row of json.d) {
+          const canon = String(row?.n || '').trim().toUpperCase();
+          const lp = Number(row?.v?.lp);
+          const id = mapByCanon.get(canon);
+          if (!id || !Number.isFinite(lp) || lp <= 0) continue;
+          const chp = typeof row?.v?.chp === 'number' && Number.isFinite(row.v.chp) ? Number(row.v.chp.toFixed(2)) : null;
+          tickers[id] = [Number(lp.toFixed(2)), chp];
+        }
+      }
+      return Object.keys(tickers).length > 0 ? { tickers, source: 'personal_broker:fyers' } : null;
+    }
+
+    if (session.brokerId === 'zerodha' && session.apiKey) {
+      const mapByKite = new Map<string, string>();
+      const qs: string[] = [];
+      for (const it of items.slice(0, 50)) {
+        const k = resolveZerodhaKiteQuoteSymbol(it.symbol);
+        if (!mapByKite.has(k)) {
+          mapByKite.set(k, it.id);
+          qs.push(`i=${encodeURIComponent(k)}`);
+        }
+      }
+      const r = await fetchFn(
+        `https://api.kite.trade/quote?${qs.join('&')}`,
+        {
+          headers: {
+            Accept: 'application/json',
+            Authorization: `token ${session.apiKey}:${session.accessToken}`,
+            'X-Kite-Version': '3',
+          },
+          signal: ac?.signal,
+        },
+      );
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        data?: Record<string, { last_price?: number; ohlc?: { close?: number } }>;
+      };
+      if (json?.data && typeof json.data === 'object') {
+        for (const [k, item] of Object.entries(json.data)) {
+          const id = mapByKite.get(k);
+          const lp = Number(item?.last_price);
+          if (!id || !Number.isFinite(lp) || lp <= 0) continue;
+          const prevClose = Number(item?.ohlc?.close);
+          const pct = Number.isFinite(prevClose) && prevClose > 0 ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2)) : null;
+          tickers[id] = [Number(lp.toFixed(2)), pct];
+        }
+      }
+      return Object.keys(tickers).length > 0 ? { tickers, source: 'personal_broker:zerodha' } : null;
+    }
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+  return null;
 }

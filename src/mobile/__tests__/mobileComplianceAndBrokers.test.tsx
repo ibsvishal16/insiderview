@@ -53,6 +53,16 @@ function createRecordingMockDb() {
               }
             }
           }
+          if (query.includes('SELECT broker_id FROM user_broker_connections') && query.includes('broker_id = ?')) {
+            const hit = brokerStore.get(`${bound[0]}:${bound[1]}`);
+            return hit ? ({ broker_id: hit.broker_id } as T) : null;
+          }
+          if (query.includes('SELECT broker_id, encrypted_payload') && query.includes('FROM user_broker_connections')) {
+            const rows = Array.from(brokerStore.values())
+              .filter((r) => r.user_id === bound[0] && r.status === 'connected')
+              .sort((a, b) => Number(b.is_primary || 0) - Number(a.is_primary || 0) || Number(b.updated_at_ms || 0) - Number(a.updated_at_ms || 0));
+            return (rows[0] as T | undefined) ?? null;
+          }
           return null as T | null;
         },
         async all<T>() {
@@ -80,6 +90,18 @@ function createRecordingMockDb() {
               updated_at_ms: updatedAt,
             });
           }
+          if (query.includes('UPDATE user_broker_connections SET is_primary = 0 WHERE user_id = ?')) {
+            for (const row of brokerStore.values()) {
+              if (row.user_id === bound[0]) row.is_primary = 0;
+            }
+          }
+          if (query.includes('UPDATE user_broker_connections SET is_primary = 1')) {
+            const hit = brokerStore.get(`${bound[1]}:${bound[2]}`);
+            if (hit) {
+              hit.is_primary = 1;
+              hit.updated_at_ms = bound[0];
+            }
+          }
           if (query.includes('DELETE FROM user_broker_connections WHERE user_id = ? AND broker_id = ?')) {
             brokerStore.delete(`${bound[0]}:${bound[1]}`);
           }
@@ -88,7 +110,10 @@ function createRecordingMockDb() {
       };
       return stmt;
     },
-    async batch() {
+    async batch(stmts: Array<{ run: () => Promise<unknown> }>) {
+      for (const s of stmts) {
+        await s.run();
+      }
       return [];
     },
   };
@@ -207,6 +232,21 @@ describe('Play Store Compliance (A2/A3) & Public 8-Broker BYO Connect (A4)', () 
           { status: 200 },
         );
       }
+      if (input.includes('api.kite.trade/quote')) {
+        return new Response(
+          JSON.stringify({
+            status: 'success',
+            data: {
+              'NSE:NIFTY 50': {
+                last_price: 24865.4,
+                ohlc: { close: 24720.0 },
+                depth: { buy: [{ price: 24864.9 }], sell: [{ price: 24865.8 }] },
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
       if (input.includes('api.stocknote.com/login')) {
         return new Response(
           JSON.stringify({ status: 'Success', sessionToken: 'samco_live_session_tok' }),
@@ -258,6 +298,37 @@ describe('Play Store Compliance (A2/A3) & Public 8-Broker BYO Connect (A4)', () 
     const decSamco = await decryptBrokerCredentials(env, 'user_A', String(savedSamco?.encrypted_payload || ''));
     expect(decSamco?.accessToken).toBe('samco_live_session_tok');
     expect(decSamco?.password).toBeUndefined();
+
+    // Set Zerodha as user_A's primary NSE Live Data broker and verify /api/market/quote uses it privately
+    const tokenA = await signJwt(
+      { sub: 'user_A', email: 'usera@edge.test', name: 'Trader A', iss: 'insiderview-cloud' },
+      String(env.JWT_SECRET),
+    );
+    const primaryRes = await handleWorkerRequest(
+      new Request('https://edge.test/api/brokers/set-primary', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+        body: JSON.stringify({ brokerId: 'zerodha' }),
+      }),
+      env,
+      mockFetch as unknown as typeof fetch,
+    );
+    expect(primaryRes.status).toBe(200);
+
+    const nseQuoteRes = await handleWorkerRequest(
+      new Request('https://edge.test/api/market/quote?provider=FYERS&symbol=NIFTY50&live=1', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${tokenA}` },
+      }),
+      env,
+      mockFetch as unknown as typeof fetch,
+    );
+    expect(nseQuoteRes.status).toBe(200);
+    expect(nseQuoteRes.headers.get('Cache-Control')).toContain('private');
+    const nseQuoteJson = (await nseQuoteRes.json()) as { ok: boolean; price: number; source?: string };
+    expect(nseQuoteJson.ok).toBe(true);
+    expect(nseQuoteJson.price).toBe(24865.4);
+    expect(nseQuoteJson.source).toBe('personal_broker:zerodha');
   });
 
   it('renders all 8 Indian broker cards, opens broker connect sheet, and runs 2-step DELETE Account flow in MobileMenuScreen', async () => {
@@ -301,8 +372,9 @@ describe('Play Store Compliance (A2/A3) & Public 8-Broker BYO Connect (A4)', () 
         />,
       );
 
-      // Indian Brokers renders as a clean collapsed dropdown first, then expands to show all 8 brokers
+      // Indian Brokers dropdown displays NSE Live Data wording and expands to show all 8 brokers
       const brokerToggle = screen.getByTestId('mobile-menu-indian-brokers-toggle');
+      expect(screen.getByText('Connect for NSE Live Data')).toBeInTheDocument();
       expect(brokerToggle).toHaveAttribute('aria-expanded', 'false');
       expect(screen.queryByTestId('mobile-broker-card-dhan')).not.toBeInTheDocument();
 

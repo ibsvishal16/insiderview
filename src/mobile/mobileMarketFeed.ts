@@ -547,6 +547,7 @@ export function getFailedQuoteCacheSize(): number {
 export interface FetchWatchlistLiveQuotesOptions {
   visibleEntryIds?: readonly string[];
   scopes?: ReadonlyArray<'CRYPTO' | 'FOREX' | 'NSE'>;
+  authToken?: string | null;
 }
 
 /**
@@ -587,10 +588,15 @@ export async function fetchWatchlistLiveQuotes(
     if (hasForex) scopes.push('FOREX');
     if (hasNse) scopes.push('NSE');
 
+    const cleanAuthToken = typeof options?.authToken === 'string' ? options.authToken.trim() : '';
     const bulkResults = await Promise.allSettled(
       scopes.map(async (scope) => {
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (scope === 'NSE' && cleanAuthToken) {
+          headers.Authorization = `Bearer ${cleanAuthToken}`;
+        }
         const res = await fetchWithTimeout(
-          fetchFn,
+          (i, init) => fetchFn(i, { ...init, headers }),
           `${cleanWorker}/api/market/tickers?scope=${scope}`,
           6_000,
         );
@@ -628,7 +634,7 @@ export async function fetchWatchlistLiveQuotes(
     }
   }
 
-  // 2. Direct Binance Vision 24hr batch fallback strictly for Binance Spot pairs (avoids HTTP 400 on CoinDCX-only tokens)
+  // 2. Direct Binance Spot & Futures 24hr batch fallbacks (ensures Perps & Spot Top Rows never stay blank)
   const wantCryptoScope = !allowedScopes || allowedScopes.has('CRYPTO');
   const missingSpotSymbols = wantCryptoScope
     ? Array.from(
@@ -639,32 +645,43 @@ export async function fetchWatchlistLiveQuotes(
         ),
       )
     : [];
-  if (missingSpotSymbols.length > 0) {
-    try {
-      const symParam = encodeURIComponent(JSON.stringify(missingSpotSymbols.slice(0, 40)));
-      const res = await fetchWithTimeout(
-        fetchFn,
-        `https://data-api.binance.vision/api/v3/ticker/24hr?symbols=${symParam}`,
-        5_000,
-      );
-      if (res.ok) {
-        const rows = (await res.json()) as Array<{
-          symbol?: string;
-          lastPrice?: string;
-          bidPrice?: string;
-          askPrice?: string;
-          openPrice?: string;
-          highPrice?: string;
-          lowPrice?: string;
-          volume?: string;
-          priceChangePercent?: string;
-        }>;
-        if (Array.isArray(rows)) {
-          const bySym = new Map(rows.map((r) => [String(r.symbol || ''), r]));
-          for (const e of entries) {
-            if ((e.provider === 'BINANCE_SPOT' || e.provider === 'COINDCX_SPOT') && !out[e.id]) {
-              const hit = bySym.get(e.symbol);
-              if (hit) {
+  const missingFuturesSet = wantCryptoScope
+    ? new Set(
+        entries
+          .filter((e) => !out[e.id] && (e.provider === 'BINANCE_FUTURES' || e.provider === 'COINDCX_FUTURES'))
+          .slice(0, 60)
+          .map((e) => e.symbol),
+      )
+    : new Set<string>();
+
+  await Promise.allSettled([
+    missingSpotSymbols.length > 0
+      ? (async () => {
+          try {
+            const symParam = encodeURIComponent(JSON.stringify(missingSpotSymbols.slice(0, 40)));
+            const res = await fetchWithTimeout(
+              fetchFn,
+              `https://data-api.binance.vision/api/v3/ticker/24hr?symbols=${symParam}`,
+              5_000,
+            );
+            if (!res.ok) return;
+            const rows = (await res.json()) as Array<{
+              symbol?: string;
+              lastPrice?: string;
+              bidPrice?: string;
+              askPrice?: string;
+              openPrice?: string;
+              highPrice?: string;
+              lowPrice?: string;
+              volume?: string;
+              priceChangePercent?: string;
+            }>;
+            if (!Array.isArray(rows)) return;
+            const bySym = new Map(rows.map((r) => [String(r.symbol || ''), r]));
+            for (const e of entries) {
+              if ((e.provider === 'BINANCE_SPOT' || e.provider === 'COINDCX_SPOT') && !out[e.id]) {
+                const hit = bySym.get(e.symbol);
+                if (!hit) continue;
                 const px = Number(hit.lastPrice);
                 const pct = Number(hit.priceChangePercent);
                 const bid = Number(hit.bidPrice);
@@ -687,13 +704,65 @@ export async function fetchWatchlistLiveQuotes(
                 }
               }
             }
+          } catch {
+            // Non-fatal
           }
-        }
-      }
-    } catch {
-      // Non-fatal
-    }
-  }
+        })()
+      : Promise.resolve(),
+    missingFuturesSet.size > 0
+      ? (async () => {
+          try {
+            const res = await fetchWithTimeout(
+              fetchFn,
+              'https://fapi.binance.com/fapi/v1/ticker/24hr',
+              5_500,
+            );
+            if (!res.ok) return;
+            const rows = (await res.json()) as Array<{
+              symbol?: string;
+              lastPrice?: string;
+              openPrice?: string;
+              highPrice?: string;
+              lowPrice?: string;
+              volume?: string;
+              priceChangePercent?: string;
+            }>;
+            if (!Array.isArray(rows)) return;
+            const bySym = new Map<string, (typeof rows)[number]>();
+            for (const r of rows) {
+              const s = String(r.symbol || '');
+              if (missingFuturesSet.has(s)) bySym.set(s, r);
+            }
+            for (const e of entries) {
+              if ((e.provider === 'BINANCE_FUTURES' || e.provider === 'COINDCX_FUTURES') && !out[e.id]) {
+                const hit = bySym.get(e.symbol);
+                if (!hit) continue;
+                const px = Number(hit.lastPrice);
+                const pct = Number(hit.priceChangePercent);
+                const openPx = Number(hit.openPrice);
+                const highPx = Number(hit.highPrice);
+                const lowPx = Number(hit.lowPrice);
+                const vol = Number(hit.volume);
+                if (Number.isFinite(px) && px > 0) {
+                  out[e.id] = {
+                    price: px,
+                    bid: null,
+                    ask: null,
+                    changePct: Number.isFinite(pct) ? pct : null,
+                    volume: Number.isFinite(vol) && vol >= 0 ? vol : 0,
+                    open: Number.isFinite(openPx) && openPx > 0 ? openPx : undefined,
+                    high: Number.isFinite(highPx) && highPx > 0 ? highPx : undefined,
+                    low: Number.isFinite(lowPx) && lowPx > 0 ? lowPx : undefined,
+                  };
+                }
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+        })()
+      : Promise.resolve(),
+  ]);
 
   // 3. Individual quote fallback ONLY for explicitly visible priority IDs (max 4, with 60s negative cache)
   const visibleSet = options?.visibleEntryIds ? new Set(options.visibleEntryIds) : null;
@@ -715,8 +784,12 @@ export async function fetchWatchlistLiveQuotes(
             e.providerPair && (e.provider === 'COINDCX_SPOT' || e.provider === 'COINDCX_FUTURES')
               ? `&pair=${encodeURIComponent(e.providerPair)}`
               : '';
+          const qHeaders: Record<string, string> = { Accept: 'application/json' };
+          const isNseItem = e.provider === 'FYERS' || e.provider === 'NSE';
+          const cleanTok = typeof options?.authToken === 'string' ? options.authToken.trim() : '';
+          if (isNseItem && cleanTok) qHeaders.Authorization = `Bearer ${cleanTok}`;
           const res = await fetchWithTimeout(
-            fetchFn,
+            (i, init) => fetchFn(i, { ...init, headers: qHeaders }),
             `${cleanWorker}/api/market/quote?provider=${encodeURIComponent(e.provider)}&symbol=${encodeURIComponent(e.symbol)}${pairQ}`,
             4_500,
           );
@@ -754,6 +827,7 @@ export async function fetchWatchlistLiveQuotes(
 }
 
 export interface MobileLiveStreamCallbacks {
+  authToken?: string | null;
   onQuoteTick?: (quote: {
     price: number;
     bid: number | null;
@@ -927,9 +1001,12 @@ export function subscribeMobileLiveCandle(
         // Fast 1-symbol live FYERS quote when canonical FYERS option symbol is known
         const fyersSym = !isCoinDcxOpt ? entry.optionMeta?.fyersContractSymbol : undefined;
         if (fyersSym) {
+          const optHeaders: Record<string, string> = { Accept: 'application/json' };
+          const optTok = typeof callbacks?.authToken === 'string' ? callbacks.authToken.trim() : '';
+          if (optTok) optHeaders.Authorization = `Bearer ${optTok}`;
           const qRes = await fetch(
             `${cleanWorker}/api/market/quote?provider=FYERS&symbol=${encodeURIComponent(fyersSym)}&live=1`,
-            { headers: { Accept: 'application/json' }, signal: ac.signal },
+            { headers: optHeaders, signal: ac.signal },
           );
           if (qRes.ok && !closed) {
             const qJson = (await qRes.json()) as {
@@ -1083,8 +1160,11 @@ export function subscribeMobileLiveCandle(
           entry.providerPair && (entry.provider === 'COINDCX_SPOT' || entry.provider === 'COINDCX_FUTURES')
             ? `&pair=${encodeURIComponent(entry.providerPair)}`
             : '';
+        const qHeaders: Record<string, string> = { Accept: 'application/json' };
+        const cleanLiveTok = typeof callbacks?.authToken === 'string' ? callbacks.authToken.trim() : '';
+        if (isNse && cleanLiveTok) qHeaders.Authorization = `Bearer ${cleanLiveTok}`;
         const res = await fetchWithTimeout(
-          (input, init) => fetch(input, { ...init, cache: 'no-store' }),
+          (input, init) => fetch(input, { ...init, cache: 'no-store', headers: qHeaders }),
           `${cleanWorker}/api/market/quote?provider=${encodeURIComponent(entry.provider)}&symbol=${encodeURIComponent(entry.symbol)}${pairQ}&live=1`,
           4_500,
         );

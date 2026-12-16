@@ -47,6 +47,7 @@ import {
 } from './fyersCentral';
 import {
   CLOUD_MARKET_CATALOG,
+  TOP_NSE_WATCHLIST_SYMBOLS,
   fetchCloudBulkTickers,
   fetchCloudCandles,
   fetchCloudFullInstruments,
@@ -97,6 +98,8 @@ import {
   buildBrokerDirectLoginUrl,
   connectUserBroker,
   disconnectUserBroker,
+  fetchPersonalBrokerNseBulkQuotes,
+  fetchPersonalBrokerNseQuote,
   isValidIndianBrokerId,
   listUserBrokerConnections,
   renderBrokerOAuthCallbackHtml,
@@ -650,6 +653,32 @@ export async function handleWorkerRequest(
   if (pathname === '/api/market/tickers' && request.method === 'GET') {
     const scope = (url.searchParams.get('scope') || 'CRYPTO').trim().toUpperCase();
     try {
+      if (scope === 'NSE') {
+        const claims = await authenticateRequest(request, env);
+        if (claims?.sub) {
+          const personal = await fetchPersonalBrokerNseBulkQuotes(
+            env,
+            claims.sub,
+            TOP_NSE_WATCHLIST_SYMBOLS,
+            fetchFn,
+          );
+          if (personal && Object.keys(personal.tickers).length >= 5) {
+            return jsonResponse(
+              {
+                ok: true,
+                scope: 'NSE',
+                source: personal.source,
+                count: Object.keys(personal.tickers).length,
+                tickers: personal.tickers,
+                updatedAtMs: Date.now(),
+              },
+              200,
+              cors,
+              { 'Cache-Control': 'private, no-store, max-age=0' },
+            );
+          }
+        }
+      }
       const data = await fetchCloudBulkTickers(scope, fetchFn, env);
       const maxAge = scope === 'NSE' ? 20 : scope === 'FOREX' ? 10 : 8;
       return jsonResponse(data, 200, cors, { 'Cache-Control': `public, max-age=${maxAge}` });
@@ -668,6 +697,18 @@ export async function handleWorkerRequest(
     const pair = url.searchParams.get('pair') || undefined;
     const isLiveBypass = url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
     try {
+      const upperProv = provider.trim().toUpperCase();
+      if (upperProv === 'FYERS' || upperProv === 'NSE') {
+        const claims = await authenticateRequest(request, env);
+        if (claims?.sub) {
+          const personalQuote = await fetchPersonalBrokerNseQuote(env, claims.sub, symbol, fetchFn);
+          if (personalQuote) {
+            return jsonResponse(personalQuote, 200, cors, {
+              'Cache-Control': 'private, no-store, max-age=0',
+            });
+          }
+        }
+      }
       const quote = await fetchCloudQuote({ provider, symbol, pair }, fetchFn, env);
       return jsonResponse(quote, 200, cors, {
         'Cache-Control': isLiveBypass ? 'no-store, no-cache, max-age=0' : 'public, max-age=1',

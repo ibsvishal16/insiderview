@@ -219,7 +219,7 @@ export const MobileBrokerConnectModal: React.FC<{
                 Connect {broker.name}
               </div>
               <div style={{ fontSize: 10.5, color: P.muted }}>
-                {broker.apiLabel} · Direct Personal Account Access
+                {broker.apiLabel} · Connect for Personal NSE Live Data
               </div>
             </div>
           </div>
@@ -494,7 +494,7 @@ export const MobileBrokerConnectModal: React.FC<{
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10, color: P.muted, paddingTop: 2 }}>
           <ShieldCheck size={12} color={P.green} style={{ flexShrink: 0 }} />
-          <span>Encrypted with per-user AES-256-GCM. Your broker session is isolated strictly to your account.</span>
+          <span>Encrypted with per-user AES-256-GCM. Used strictly for your personal NSE live quote &amp; chart feed (No real orders).</span>
         </div>
       </div>
     </div>

@@ -2419,7 +2419,7 @@ export interface CloudBulkTickersResponse {
   updatedAtMs: number;
 }
 
-const TOP_NSE_WATCHLIST_SYMBOLS: ReadonlyArray<{ id: string; symbol: string }> = [
+export const TOP_NSE_WATCHLIST_SYMBOLS: ReadonlyArray<{ id: string; symbol: string }> = [
   { id: 'FYERS:INDEX:NIFTY50', symbol: 'NIFTY50' },
   { id: 'FYERS:INDEX:BANKNIFTY', symbol: 'BANKNIFTY' },
   { id: 'FYERS:INDEX:FINNIFTY', symbol: 'FINNIFTY' },

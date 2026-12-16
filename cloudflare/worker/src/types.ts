@@ -84,4 +84,5 @@ export interface CloudQuoteResponse {
   ask: number | null;
   changePercent: number | null;
   updatedAtMs: number;
+  source?: string;
 }

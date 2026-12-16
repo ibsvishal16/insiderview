@@ -284,14 +284,14 @@ const WatchlistMiniSparkline: React.FC<{
       data-testid="watchlist-sparkline"
       aria-hidden="true"
       style={{
-        width: 38,
+        width: 36,
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',
         gap: 2,
       }}
     >
-      <svg width="38" height="16" viewBox="0 0 38 16" fill="none" style={{ display: 'block', overflow: 'visible' }}>
+      <svg width="36" height="16" viewBox="0 0 38 16" fill="none" style={{ display: 'block', overflow: 'visible' }}>
         <path d={areaD} fill={stroke} fillOpacity="0.14" />
         <path d={d} stroke={stroke} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
         <circle cx={xs[3]} cy={ys[3].toFixed(1)} r="1.8" fill={stroke} />
@@ -623,8 +623,8 @@ export const MobileWatchlistScreen: React.FC<{
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'minmax(0, 1fr) 40px auto 68px',
-          gap: 6,
+          gridTemplateColumns: 'minmax(0, 1fr) 36px auto 64px',
+          gap: 5,
           padding: '7px 12px',
           borderBottom: `1px solid ${P.border}`,
           fontSize: 10.5,
@@ -668,9 +668,9 @@ export const MobileWatchlistScreen: React.FC<{
                   }}
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'minmax(0, 1fr) 40px auto 68px',
+                    gridTemplateColumns: 'minmax(0, 1fr) 36px auto 64px',
                     alignItems: 'center',
-                    gap: 6,
+                    gap: 5,
                     padding: '10px 12px',
                     borderBottom: `1px solid ${P.border}`,
                     backgroundColor: isSelected ? P.accentSoft : 'transparent',
@@ -699,23 +699,23 @@ export const MobileWatchlistScreen: React.FC<{
                       <Star size={15} fill={isFav ? '#F59E0B' : 'none'} />
                     </button>
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontSize: 13.5,
+                          fontWeight: 800,
+                          color: P.textStrong,
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {s.symbol}
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, marginTop: 1 }}>
                         <span
                           style={{
-                            fontSize: 13.5,
-                            fontWeight: 700,
-                            color: P.textStrong,
-                            whiteSpace: 'nowrap',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                          }}
-                        >
-                          {s.symbol}
-                        </span>
-                        <span
-                          style={{
-                            fontSize: 9.5,
-                            fontWeight: 700,
+                            fontSize: 9,
+                            fontWeight: 800,
                             padding: '1px 5px',
                             borderRadius: 4,
                             backgroundColor: P.surfaceAlt,
@@ -726,17 +726,17 @@ export const MobileWatchlistScreen: React.FC<{
                         >
                           {formatMobileProviderBadge(s)}
                         </span>
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 11,
-                          color: P.muted,
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                        }}
-                      >
-                        {s.displayName}
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            color: P.muted,
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                        >
+                          {s.displayName}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -2566,7 +2566,7 @@ export const MobileMenuScreen: React.FC<{
         </div>
       )}
 
-      {/* 3. Indian Brokers (Non-shrinking Collapsible Dropdown Section) */}
+      {/* 3. Indian Brokers — Connect Broker for NSE Live Data Feed */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 7, flexShrink: 0 }}>
         <span
           style={{
@@ -2578,7 +2578,7 @@ export const MobileMenuScreen: React.FC<{
             padding: '0 2px',
           }}
         >
-          Indian Brokers · Read-Only Sync
+          NSE Live Data Feed
         </span>
         <div
           data-testid="mobile-menu-indian-brokers"
@@ -2629,22 +2629,23 @@ export const MobileMenuScreen: React.FC<{
               </div>
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 13.5, fontWeight: 800, color: P.textStrong }}>
-                  Connect Indian Brokers
+                  Connect for NSE Live Data
                 </div>
                 <div
                   style={{
                     fontSize: 11,
-                    color: P.muted,
+                    color: linkedBrokerCount > 0 ? P.green : P.muted,
+                    fontWeight: linkedBrokerCount > 0 ? 700 : 500,
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
                   }}
                 >
                   {linkedBrokerCount > 0
-                    ? brokerConnections
+                    ? `${brokerConnections
                         .filter((b) => b.connected)
                         .map((b) => b.shortName)
-                        .join(', ')
+                        .join(', ')} · Live Quote Active`
                     : 'Dhan · Upstox · FYERS · Zerodha · Groww +3'}
                 </div>
               </div>

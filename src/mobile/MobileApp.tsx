@@ -1897,16 +1897,19 @@ export const MobileApp: React.FC = () => {
     const activeAlertIds = alertsRef.current
       .filter((a) => a.status === 'ACTIVE')
       .map((a) => a.instrumentId);
+    const catalog = mobileCatalogRef.current;
     const visibleIds = Array.from(
       new Set<string>([
         activeSymbolRef.current.id,
         ...favoritesRef.current,
         ...paperPositions.map((p) => p.instrumentId),
         ...activeAlertIds,
+        ...catalog.slice(0, 60).map((s) => s.id),
       ]),
     );
+    const authToken = cloudState.token;
     if (isListScreen) {
-      return { visibleEntryIds: visibleIds };
+      return { visibleEntryIds: visibleIds, authToken };
     }
     const scopes = new Set<'CRYPTO' | 'FOREX' | 'NSE'>(['CRYPTO']);
     for (const id of visibleIds) {
@@ -1917,8 +1920,38 @@ export const MobileApp: React.FC = () => {
         scopes.add('FOREX');
       }
     }
-    return { visibleEntryIds: visibleIds, scopes: Array.from(scopes) };
-  }, [rightDockOpen, paperPositions]);
+    return { visibleEntryIds: visibleIds, scopes: Array.from(scopes), authToken };
+  }, [rightDockOpen, paperPositions, cloudState.token]);
+
+  const buildWatchlistProtectedQuoteKeys = useCallback((): string[] => {
+    const catalog = mobileCatalogRef.current;
+    const keys: string[] = [
+      activeSymbolRef.current.id,
+      ...favoritesRef.current,
+      ...paperPositionsRef.current.map((p) => p.instrumentId),
+      ...pendingOrdersRef.current.map((o) => o.instrumentId),
+    ];
+    for (const s of catalog.slice(0, 260)) {
+      keys.push(s.id);
+    }
+    let nseCount = 0;
+    let cdxFutCount = 0;
+    let fxCount = 0;
+    for (const s of catalog) {
+      if (s.category === 'INDIAN' && nseCount < 80) {
+        keys.push(s.id);
+        nseCount += 1;
+      } else if (s.provider === 'COINDCX_FUTURES' && cdxFutCount < 60) {
+        keys.push(s.id);
+        cdxFutCount += 1;
+      } else if (s.provider === 'EXNESS_API' && fxCount < 40) {
+        keys.push(s.id);
+        fxCount += 1;
+      }
+      if (nseCount >= 80 && cdxFutCount >= 60 && fxCount >= 40) break;
+    }
+    return keys;
+  }, []);
 
   const refreshWatchlistQuotesNow = useCallback(
     async (force = false) => {
@@ -1936,12 +1969,7 @@ export const MobileApp: React.FC = () => {
         );
         if (Object.keys(q).length > 0) {
           setWatchlistQuotes((prev) =>
-            pruneRecordWithPriorityKeys({ ...prev, ...q }, 400, [
-              activeSymbolRef.current.id,
-              ...favoritesRef.current,
-              ...paperPositionsRef.current.map((p) => p.instrumentId),
-              ...pendingOrdersRef.current.map((o) => o.instrumentId),
-            ]),
+            pruneRecordWithPriorityKeys({ ...prev, ...q }, 1_800, buildWatchlistProtectedQuoteKeys()),
           );
         }
       } catch {
@@ -1950,7 +1978,7 @@ export const MobileApp: React.FC = () => {
         quotesInFlightRef.current = false;
       }
     },
-    [buildLiveQuoteTargets, buildVisibleQuoteOptions, effectiveWorkerUrl],
+    [buildLiveQuoteTargets, buildVisibleQuoteOptions, buildWatchlistProtectedQuoteKeys, effectiveWorkerUrl],
   );
 
   useEffect(() => {
@@ -1976,12 +2004,7 @@ export const MobileApp: React.FC = () => {
         );
         if (!cancelled && Object.keys(q).length > 0) {
           setWatchlistQuotes((prev) =>
-            pruneRecordWithPriorityKeys({ ...prev, ...q }, 400, [
-              activeSymbolRef.current.id,
-              ...favoritesRef.current,
-              ...paperPositionsRef.current.map((p) => p.instrumentId),
-              ...pendingOrdersRef.current.map((o) => o.instrumentId),
-            ]),
+            pruneRecordWithPriorityKeys({ ...prev, ...q }, 1_800, buildWatchlistProtectedQuoteKeys()),
           );
         }
       } catch {
@@ -2003,7 +2026,7 @@ export const MobileApp: React.FC = () => {
       window.clearInterval(timer);
       stopAppState();
     };
-  }, [isAuthenticated, isDesktopWeb, rightDockOpen, mobilePrimaryTab, buildLiveQuoteTargets, buildVisibleQuoteOptions, effectiveWorkerUrl]);
+  }, [isAuthenticated, isDesktopWeb, rightDockOpen, mobilePrimaryTab, buildLiveQuoteTargets, buildVisibleQuoteOptions, buildWatchlistProtectedQuoteKeys, effectiveWorkerUrl]);
 
   // Infinite Left-Scroll Historical Candle Backfill (zero viewport jump!)
   const loadOlderHistory = useCallback(async () => {
@@ -2584,6 +2607,7 @@ export const MobileApp: React.FC = () => {
         scheduleReactFlush(isRollover);
       },
       {
+        authToken: cloudState.token,
         onQuoteTick: (tick) => {
           if (cancelled || !Number.isFinite(tick.price) || tick.price <= 0) return;
           const tailClose = candlesRef.current.length > 0 ? candlesRef.current[candlesRef.current.length - 1].close : null;
