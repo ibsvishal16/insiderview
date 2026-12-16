@@ -25,7 +25,8 @@ export type NseSectorCode =
   | 'CHEMICALS'
   | 'CONSUMER'
   | 'TELECOM_MEDIA'
-  | 'LOGISTICS';
+  | 'LOGISTICS'
+  | 'OTHER';
 
 export interface NseSectorOption {
   id: NseSectorCode;
@@ -52,6 +53,7 @@ export const NSE_DELIVERY_SECTORS: readonly NseSectorOption[] = [
   { id: 'CONSUMER', label: 'Consumer & Retail', shortLabel: 'Consumer' },
   { id: 'TELECOM_MEDIA', label: 'Telecom & Media', shortLabel: 'Telecom' },
   { id: 'LOGISTICS', label: 'Aviation & Logistics', shortLabel: 'Logistics' },
+  { id: 'OTHER', label: 'Other / Diversified', shortLabel: 'Other' },
 ];
 
 const SECTOR_SHORT_LABEL_MAP: Record<NseSectorCode, string> = NSE_DELIVERY_SECTORS.reduce(
@@ -400,5 +402,6 @@ export function getNseStockPrimarySectorLabel(symbol: string): string | null {
 export function matchesNseSector(symbol: string, sectorFilter: NseSectorCode): boolean {
   if (sectorFilter === 'ALL') return true;
   const sectors = getNseStockSectors(symbol);
+  if (sectorFilter === 'OTHER') return sectors.length === 0;
   return sectors.includes(sectorFilter);
 }

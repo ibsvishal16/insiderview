@@ -312,6 +312,16 @@ export function estimateProjectedOrderPnl(params: {
   quotes: Record<string, WatchlistQuoteItem>;
 }): { netPnl: number; currency: 'INR' | 'USD' } {
   const { symbol, side, entryPrice, targetPrice, qtyInput, sizing, quotes } = params;
+  if (
+    !Number.isFinite(entryPrice) ||
+    entryPrice <= 0 ||
+    !Number.isFinite(targetPrice) ||
+    targetPrice <= 0 ||
+    !Number.isFinite(qtyInput) ||
+    qtyInput <= 0
+  ) {
+    return { netPnl: 0, currency: sizing.currency };
+  }
   const safeLots = sizing.accountId === 'nse_inr' && sizing.isOption ? Math.max(1, Math.round(qtyInput)) : undefined;
   const totalQty =
     sizing.accountId === 'nse_inr' && sizing.isOption
@@ -400,10 +410,23 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
     const lastViewportSigRef = useRef<string>('');
     const dragTargetRef = useRef<{
       target: DragTarget;
+      key: string;
       pointerId: number;
       startClientY: number;
+      rectTop: number;
+      boundsTop: number;
+      boundsHeight: number;
+      lastPrice: number | null;
+      pendingClientY: number | null;
+      moveRafId: number | null;
     } | null>(null);
-    const [activeDragKey, setActiveDragKey] = useState<string | null>(null);
+    const dragCleanupRef = useRef<(() => void) | null>(null);
+    const [activeDragState, setActiveDragState] = useState<{
+      key: string;
+      target: DragTarget;
+      price: number | null;
+    } | null>(null);
+    const activeDragKey = activeDragState?.key ?? null;
 
     const symbolPendingOrders = pendingOrders.filter((o) => isSameInstrumentId(o.instrumentId, activeSymbol.id));
     const symbolPositions = openPositions.filter((p) => isSameInstrumentId(p.instrumentId, activeSymbol.id));
@@ -444,10 +467,20 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
       };
     }, [controller, hasAnything]);
 
-    // Safety cleanup: always re-enable chart scroll on unmount
+    // Safety cleanup: always tear down window listeners, rAF & re-enable chart scroll on unmount
     useEffect(() => {
       return () => {
-        if (dragTargetRef.current) {
+        if (dragCleanupRef.current) {
+          dragCleanupRef.current();
+          dragCleanupRef.current = null;
+        } else if (dragTargetRef.current) {
+          if (
+            dragTargetRef.current.moveRafId !== null &&
+            typeof window !== 'undefined' &&
+            typeof window.cancelAnimationFrame === 'function'
+          ) {
+            window.cancelAnimationFrame(dragTargetRef.current.moveRafId);
+          }
           dragTargetRef.current = null;
           controller?.setScrollEnabled(true);
         }
@@ -471,11 +504,14 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
       onUpdatePositionSlTp,
     };
 
-    const clientYToRoundedPrice = (clientY: number): number | null => {
-      if (!controller || !containerRef.current) return null;
-      const rect = containerRef.current.getBoundingClientRect();
-      const bounds = controller.getPlotAreaBounds();
-      const localY = Math.max(4, Math.min(bounds.height - 4, clientY - rect.top - bounds.top));
+    const clientYToRoundedPriceCached = (
+      clientY: number,
+      rectTop: number,
+      boundsTop: number,
+      boundsHeight: number,
+    ): number | null => {
+      if (!controller || boundsHeight <= 8) return null;
+      const localY = Math.max(4, Math.min(boundsHeight - 4, clientY - rectTop - boundsTop));
       const raw = controller.coordinateToPrice(localY);
       if (raw === null || !Number.isFinite(raw) || raw <= 0) return null;
       const prec = latestHandlersRef.current.activeSymbol.pricePrecision;
@@ -483,75 +519,168 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
       return Math.max(1 / f, Math.round(raw * f) / f);
     };
 
-    const applyDragAtY = (clientY: number) => {
-      const drag = dragTargetRef.current;
-      if (!drag) return;
-      const nextPrice = clientYToRoundedPrice(clientY);
-      if (nextPrice === null) return;
+    const commitDraggedPrice = (target: DragTarget, nextPrice: number) => {
       const h = latestHandlersRef.current;
-
-      if (drag.target.kind === 'draft') {
+      if (target.kind === 'draft') {
         const cur = h.activeDraft;
         if (!cur) return;
-        if (drag.target.field === 'entry') {
+        if (target.field === 'entry') {
           h.onUpdateDraftPlan({ ...cur, orderMode: 'LIMIT', entryPrice: nextPrice });
-        } else if (drag.target.field === 'sl') {
+        } else if (target.field === 'sl') {
           h.onUpdateDraftPlan({ ...cur, slPrice: nextPrice });
         } else {
           h.onUpdateDraftPlan({ ...cur, tpPrice: nextPrice });
         }
-      } else if (drag.target.kind === 'pending') {
-        if (drag.target.field === 'limit') {
-          h.onUpdatePendingOrder(drag.target.orderId, { limitPrice: nextPrice });
-        } else if (drag.target.field === 'sl') {
-          h.onUpdatePendingOrder(drag.target.orderId, { slPrice: nextPrice });
+      } else if (target.kind === 'pending') {
+        if (target.field === 'limit') {
+          h.onUpdatePendingOrder(target.orderId, { limitPrice: nextPrice });
+        } else if (target.field === 'sl') {
+          h.onUpdatePendingOrder(target.orderId, { slPrice: nextPrice });
         } else {
-          h.onUpdatePendingOrder(drag.target.orderId, { tpPrice: nextPrice });
+          h.onUpdatePendingOrder(target.orderId, { tpPrice: nextPrice });
         }
-      } else if (drag.target.kind === 'position') {
-        if (drag.target.field === 'sl') {
-          h.onUpdatePositionSlTp(drag.target.posId, { slPrice: nextPrice });
+      } else if (target.kind === 'position') {
+        if (target.field === 'sl') {
+          h.onUpdatePositionSlTp(target.posId, { slPrice: nextPrice });
         } else {
-          h.onUpdatePositionSlTp(drag.target.posId, { tpPrice: nextPrice });
+          h.onUpdatePositionSlTp(target.posId, { tpPrice: nextPrice });
         }
       }
+    };
+
+    const flushDragPreviewAtY = (clientY: number) => {
+      const drag = dragTargetRef.current;
+      if (!drag) return;
+      const nextPrice = clientYToRoundedPriceCached(
+        clientY,
+        drag.rectTop,
+        drag.boundsTop,
+        drag.boundsHeight,
+      );
+      if (nextPrice === null || nextPrice === drag.lastPrice) return;
+      drag.lastPrice = nextPrice;
+      setActiveDragState({ key: drag.key, target: drag.target, price: nextPrice });
     };
 
     const startLineDrag = (target: DragTarget, key: string, e: React.PointerEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      if (dragCleanupRef.current) {
+        dragCleanupRef.current();
+        dragCleanupRef.current = null;
+      }
+      if (!controller || !containerRef.current) return;
+      const rect = containerRef.current.getBoundingClientRect();
+      const dragBounds = controller.getPlotAreaBounds();
+      if (dragBounds.height <= 8) return;
+
       triggerMobileHaptic('light', hapticsEnabled);
-      controller?.setScrollEnabled(false);
-      dragTargetRef.current = { target, pointerId: e.pointerId, startClientY: e.clientY };
-      setActiveDragKey(key);
+      controller.setScrollEnabled(false);
+      dragTargetRef.current = {
+        target,
+        key,
+        pointerId: e.pointerId,
+        startClientY: e.clientY,
+        rectTop: rect.top,
+        boundsTop: dragBounds.top,
+        boundsHeight: dragBounds.height,
+        lastPrice: null,
+        pendingClientY: null,
+        moveRafId: null,
+      };
+      setActiveDragState({ key, target, price: null });
+
+      const scheduleMove = (clientY: number) => {
+        const drag = dragTargetRef.current;
+        if (!drag) return;
+        drag.pendingClientY = clientY;
+        if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+          flushDragPreviewAtY(clientY);
+          return;
+        }
+        if (drag.moveRafId !== null) return;
+        drag.moveRafId = window.requestAnimationFrame(() => {
+          const cur = dragTargetRef.current;
+          if (!cur) return;
+          cur.moveRafId = null;
+          if (cur.pendingClientY !== null) {
+            flushDragPreviewAtY(cur.pendingClientY);
+          }
+        });
+      };
 
       const onMove = (ev: PointerEvent) => {
-        if (!dragTargetRef.current || ev.pointerId !== dragTargetRef.current.pointerId) return;
+        if (!dragTargetRef.current) return;
+        if (
+          typeof dragTargetRef.current.pointerId === 'number' &&
+          typeof ev.pointerId === 'number' &&
+          ev.pointerId !== dragTargetRef.current.pointerId
+        ) {
+          return;
+        }
         ev.preventDefault();
-        applyDragAtY(ev.clientY);
+        scheduleMove(ev.clientY);
       };
+      const useTouchFallback = typeof window !== 'undefined' && typeof window.PointerEvent === 'undefined';
       const onTouchMove = (ev: TouchEvent) => {
         if (!dragTargetRef.current || ev.touches.length === 0) return;
         ev.preventDefault();
-        applyDragAtY(ev.touches[0].clientY);
+        scheduleMove(ev.touches[0].clientY);
       };
-      const onEnd = () => {
+
+      const cleanupListeners = (commitFinal: boolean) => {
+        const cur = dragTargetRef.current;
         dragTargetRef.current = null;
-        setActiveDragKey(null);
+        dragCleanupRef.current = null;
+        if (cur) {
+          if (
+            cur.moveRafId !== null &&
+            typeof window !== 'undefined' &&
+            typeof window.cancelAnimationFrame === 'function'
+          ) {
+            window.cancelAnimationFrame(cur.moveRafId);
+            cur.moveRafId = null;
+          }
+          if (commitFinal) {
+            const finalPrice =
+              cur.pendingClientY !== null
+                ? clientYToRoundedPriceCached(
+                    cur.pendingClientY,
+                    cur.rectTop,
+                    cur.boundsTop,
+                    cur.boundsHeight,
+                  ) ?? cur.lastPrice
+                : cur.lastPrice;
+            if (finalPrice !== null) {
+              commitDraggedPrice(cur.target, finalPrice);
+            }
+          }
+        }
+        setActiveDragState(null);
         controller?.setScrollEnabled(true);
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onEnd);
         window.removeEventListener('pointercancel', onEnd);
-        window.removeEventListener('touchmove', onTouchMove);
-        window.removeEventListener('touchend', onEnd);
-        window.removeEventListener('touchcancel', onEnd);
+        window.removeEventListener('blur', onEnd);
+        if (useTouchFallback) {
+          window.removeEventListener('touchmove', onTouchMove);
+          window.removeEventListener('touchend', onEnd);
+          window.removeEventListener('touchcancel', onEnd);
+        }
       };
+
+      const onEnd = () => cleanupListeners(true);
+      dragCleanupRef.current = () => cleanupListeners(false);
+
       window.addEventListener('pointermove', onMove, { passive: false });
       window.addEventListener('pointerup', onEnd);
       window.addEventListener('pointercancel', onEnd);
-      window.addEventListener('touchmove', onTouchMove, { passive: false });
-      window.addEventListener('touchend', onEnd);
-      window.addEventListener('touchcancel', onEnd);
+      window.addEventListener('blur', onEnd);
+      if (useTouchFallback) {
+        window.addEventListener('touchmove', onTouchMove, { passive: false });
+        window.addEventListener('touchend', onEnd);
+        window.addEventListener('touchcancel', onEnd);
+      }
     };
 
     if (!controller || !hasAnything) return null;
@@ -591,9 +720,11 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
           style={{
             position: 'absolute',
             left: bounds.left,
+            top: 0,
             width: bounds.width,
-            top: coord.y - 14,
             height: 28,
+            transform: `translate3d(0, ${Math.round(coord.y - 14)}px, 0)`,
+            willChange: 'transform',
             display: 'flex',
             alignItems: 'center',
             pointerEvents: 'none',
@@ -626,9 +757,9 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
               display: 'inline-flex',
               alignItems: 'center',
               gap: 4,
-              padding: '3px 7px',
+              padding: '4px 8px',
               borderRadius: 6,
-              backgroundColor: 'rgba(11, 15, 25, 0.94)',
+              backgroundColor: 'rgba(11, 15, 25, 0.95)',
               border: `1.2px solid ${opts.color}`,
               color: '#F8FAFC',
               fontSize: 10,
@@ -646,7 +777,7 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
 
           <div style={{ flex: 1 }} />
 
-          {/* Right Action / Price Badge */}
+          {/* Right Action / Draggable Price Badge */}
           <div
             onPointerDown={(e) => e.stopPropagation()}
             onTouchStart={(e) => e.stopPropagation()}
@@ -661,14 +792,19 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
           >
             {opts.rightContent}
             <span
+              onPointerDown={
+                opts.dragTarget ? (e) => startLineDrag(opts.dragTarget!, opts.keyId, e) : undefined
+              }
               style={{
-                padding: '2.5px 6px',
+                padding: '3.5px 6px',
                 borderRadius: 5,
                 backgroundColor: opts.color,
                 color: '#FFFFFF',
                 fontSize: 9.5,
                 fontWeight: 800,
                 fontVariantNumeric: 'tabular-nums',
+                touchAction: opts.dragTarget ? 'none' : undefined,
+                cursor: opts.dragTarget ? 'ns-resize' : 'default',
               }}
             >
               {priceText}
@@ -680,39 +816,52 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
 
     const elements: React.ReactNode[] = [];
 
+    // Apply live local 120Hz drag preview without re-rendering parent MobileApp on every pointermove!
+    const previewDraft: MobileDraftOrderPlan | null = activeDraft
+      ? activeDragState?.target.kind === 'draft' && activeDragState.price !== null
+        ? {
+            ...activeDraft,
+            orderMode: activeDragState.target.field === 'entry' ? 'LIMIT' : activeDraft.orderMode,
+            entryPrice: activeDragState.target.field === 'entry' ? activeDragState.price : activeDraft.entryPrice,
+            slPrice: activeDragState.target.field === 'sl' ? activeDragState.price : activeDraft.slPrice,
+            tpPrice: activeDragState.target.field === 'tp' ? activeDragState.price : activeDraft.tpPrice,
+          }
+        : activeDraft
+      : null;
+
     // 1. PRE-ORDER MT5 VISUAL LIMIT / MARKET PLANNER (Shows Entry + SL + TP BEFORE placing!)
-    if (activeDraft) {
+    if (previewDraft) {
       const entryP =
-        activeDraft.orderMode === 'MARKET' && refLivePrice > 0 ? refLivePrice : activeDraft.entryPrice;
-      const isBuy = activeDraft.side === 'LONG';
+        previewDraft.orderMode === 'MARKET' && refLivePrice > 0 ? refLivePrice : previewDraft.entryPrice;
+      const isBuy = previewDraft.side === 'LONG';
       const entryColor = isBuy ? '#2962FF' : '#F23645';
       const orderTypeLabel =
-        activeDraft.orderMode === 'MARKET'
+        previewDraft.orderMode === 'MARKET'
           ? isBuy
             ? 'BUY MKT'
             : 'SELL MKT'
-          : formatPendingOrderTypeLabel(resolvePendingOrderType(activeDraft.side, entryP, refLivePrice));
+          : formatPendingOrderTypeLabel(resolvePendingOrderType(previewDraft.side, entryP, refLivePrice));
       const lotText = formatMobileOrderLotSummary(orderQty, sizing);
 
       const slPreview =
-        activeDraft.slPrice !== null
+        previewDraft.slPrice !== null
           ? estimateProjectedOrderPnl({
               symbol: activeSymbol,
-              side: activeDraft.side,
+              side: previewDraft.side,
               entryPrice: entryP,
-              targetPrice: activeDraft.slPrice,
+              targetPrice: previewDraft.slPrice,
               qtyInput: orderQty,
               sizing,
               quotes,
             })
           : null;
       const tpPreview =
-        activeDraft.tpPrice !== null
+        previewDraft.tpPrice !== null
           ? estimateProjectedOrderPnl({
               symbol: activeSymbol,
-              side: activeDraft.side,
+              side: previewDraft.side,
               entryPrice: entryP,
-              targetPrice: activeDraft.tpPrice,
+              targetPrice: previewDraft.tpPrice,
               qtyInput: orderQty,
               sizing,
               quotes,
@@ -720,26 +869,29 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
           : null;
 
       const rrRatio =
-        activeDraft.slPrice !== null &&
-        activeDraft.tpPrice !== null &&
-        Math.abs(entryP - activeDraft.slPrice) > 1e-9
-          ? Math.abs(activeDraft.tpPrice - entryP) / Math.abs(entryP - activeDraft.slPrice)
+        previewDraft.slPrice !== null &&
+        previewDraft.tpPrice !== null &&
+        Math.abs(entryP - previewDraft.slPrice) > 1e-9
+          ? Math.abs(previewDraft.tpPrice - entryP) / Math.abs(entryP - previewDraft.slPrice)
           : null;
 
-      // Subtle shaded Risk / Reward zones between Entry and SL/TP
+      // Subtle shaded Risk / Reward zones between Entry and SL/TP (GPU-composited translate3d)
       const entryCoord = toClampedY(entryP);
-      const tpCoord = activeDraft.tpPrice !== null ? toClampedY(activeDraft.tpPrice) : null;
-      const slCoord = activeDraft.slPrice !== null ? toClampedY(activeDraft.slPrice) : null;
+      const tpCoord = previewDraft.tpPrice !== null ? toClampedY(previewDraft.tpPrice) : null;
+      const slCoord = previewDraft.slPrice !== null ? toClampedY(previewDraft.slPrice) : null;
       if (entryCoord && tpCoord) {
+        const zoneTop = Math.round(Math.min(entryCoord.y, tpCoord.y));
         elements.push(
           <div
             key="draft-tp-zone"
             style={{
               position: 'absolute',
               left: bounds.left,
+              top: 0,
               width: bounds.width,
-              top: Math.min(entryCoord.y, tpCoord.y),
-              height: Math.max(1, Math.abs(tpCoord.y - entryCoord.y)),
+              height: Math.max(1, Math.round(Math.abs(tpCoord.y - entryCoord.y))),
+              transform: `translate3d(0, ${zoneTop}px, 0)`,
+              willChange: 'transform',
               backgroundColor: 'rgba(16, 185, 129, 0.08)',
               pointerEvents: 'none',
               zIndex: 18,
@@ -748,15 +900,18 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
         );
       }
       if (entryCoord && slCoord) {
+        const zoneTop = Math.round(Math.min(entryCoord.y, slCoord.y));
         elements.push(
           <div
             key="draft-sl-zone"
             style={{
               position: 'absolute',
               left: bounds.left,
+              top: 0,
               width: bounds.width,
-              top: Math.min(entryCoord.y, slCoord.y),
-              height: Math.max(1, Math.abs(slCoord.y - entryCoord.y)),
+              height: Math.max(1, Math.round(Math.abs(slCoord.y - entryCoord.y))),
+              transform: `translate3d(0, ${zoneTop}px, 0)`,
+              willChange: 'transform',
               backgroundColor: 'rgba(242, 54, 69, 0.08)',
               pointerEvents: 'none',
               zIndex: 18,
@@ -766,12 +921,12 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
       }
 
       // TP Line (draggable)
-      if (activeDraft.tpPrice !== null) {
+      if (previewDraft.tpPrice !== null) {
         elements.push(
           renderHorizontalLine({
             keyId: 'draft-tp',
             testId: 'mobile-order-line-draft-tp',
-            price: activeDraft.tpPrice,
+            price: previewDraft.tpPrice,
             color: '#10B981',
             dashed: true,
             dragTarget: { kind: 'draft', field: 'tp' },
@@ -794,7 +949,7 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
                 type="button"
                 data-testid="mobile-order-line-remove-tp"
                 aria-label="Remove Take Profit"
-                onClick={() => onUpdateDraftPlan({ ...activeDraft, tpPrice: null })}
+                onClick={() => onUpdateDraftPlan({ ...previewDraft, tpPrice: null })}
                 style={{
                   width: 20,
                   height: 20,
@@ -815,12 +970,12 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
       }
 
       // SL Line (draggable)
-      if (activeDraft.slPrice !== null) {
+      if (previewDraft.slPrice !== null) {
         elements.push(
           renderHorizontalLine({
             keyId: 'draft-sl',
             testId: 'mobile-order-line-draft-sl',
-            price: activeDraft.slPrice,
+            price: previewDraft.slPrice,
             color: '#EF4444',
             dashed: true,
             dragTarget: { kind: 'draft', field: 'sl' },
@@ -840,7 +995,7 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
                 type="button"
                 data-testid="mobile-order-line-remove-sl"
                 aria-label="Remove Stop Loss"
-                onClick={() => onUpdateDraftPlan({ ...activeDraft, slPrice: null })}
+                onClick={() => onUpdateDraftPlan({ ...previewDraft, slPrice: null })}
                 style={{
                   width: 20,
                   height: 20,
@@ -867,7 +1022,7 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
           testId: 'mobile-order-line-draft-entry',
           price: entryP,
           color: entryColor,
-          dashed: activeDraft.orderMode === 'LIMIT',
+          dashed: previewDraft.orderMode === 'LIMIT',
           dragTarget: { kind: 'draft', field: 'entry' },
           isDragging: activeDragKey === 'draft-entry',
           leftContent: (
@@ -879,8 +1034,17 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
                 onClick={(e) => {
                   e.stopPropagation();
                   const nextSide: 'LONG' | 'SHORT' = isBuy ? 'SHORT' : 'LONG';
-                  const recomputed = computeDefaultOrderPlan(activeSymbol, nextSide, refLivePrice || entryP, activeDraft.orderMode);
-                  onUpdateDraftPlan(recomputed);
+                  const slDist = previewDraft.slPrice !== null ? Math.abs(entryP - previewDraft.slPrice) : null;
+                  const tpDist = previewDraft.tpPrice !== null ? Math.abs(previewDraft.tpPrice - entryP) : null;
+                  const f = Math.pow(10, Math.min(6, Math.max(0, activeSymbol.pricePrecision)));
+                  const roundP = (v: number) => Math.max(1 / f, Math.round(v * f) / f);
+                  const flipped: MobileDraftOrderPlan = {
+                    ...previewDraft,
+                    side: nextSide,
+                    slPrice: slDist !== null ? roundP(nextSide === 'LONG' ? entryP - slDist : entryP + slDist) : null,
+                    tpPrice: tpDist !== null ? roundP(nextSide === 'LONG' ? entryP + tpDist : entryP - tpDist) : null,
+                  };
+                  onUpdateDraftPlan(flipped);
                 }}
                 style={{
                   padding: '1px 5px',
@@ -896,14 +1060,14 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
                 {orderTypeLabel}
               </button>
               <span style={{ color: '#CBD5E1', fontSize: 9.5 }}>{lotText}</span>
-              {activeDraft.slPrice === null && (
+              {previewDraft.slPrice === null && (
                 <button
                   type="button"
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
-                    const def = computeDefaultOrderPlan(activeSymbol, activeDraft.side, entryP, 'MARKET');
-                    onUpdateDraftPlan({ ...activeDraft, slPrice: def.slPrice });
+                    const def = computeDefaultOrderPlan(activeSymbol, previewDraft.side, entryP, 'MARKET');
+                    onUpdateDraftPlan({ ...previewDraft, slPrice: def.slPrice });
                   }}
                   style={{
                     padding: '1px 4px',
@@ -919,14 +1083,14 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
                   +SL
                 </button>
               )}
-              {activeDraft.tpPrice === null && (
+              {previewDraft.tpPrice === null && (
                 <button
                   type="button"
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
-                    const def = computeDefaultOrderPlan(activeSymbol, activeDraft.side, entryP, 'MARKET');
-                    onUpdateDraftPlan({ ...activeDraft, tpPrice: def.tpPrice });
+                    const def = computeDefaultOrderPlan(activeSymbol, previewDraft.side, entryP, 'MARKET');
+                    onUpdateDraftPlan({ ...previewDraft, tpPrice: def.tpPrice });
                   }}
                   style={{
                     padding: '1px 4px',
@@ -949,7 +1113,7 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
               <button
                 type="button"
                 data-testid="mobile-order-line-confirm-btn"
-                onClick={() => onConfirmDraftPlan({ ...activeDraft, entryPrice: entryP })}
+                onClick={() => onConfirmDraftPlan({ ...previewDraft, entryPrice: entryP })}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -994,7 +1158,22 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
     }
 
     // 2. PLACED PENDING LIMIT / STOP ORDERS ON THIS SYMBOL
-    for (const ord of symbolPendingOrders) {
+    for (const rawOrd of symbolPendingOrders) {
+      const ord =
+        activeDragState?.target.kind === 'pending' &&
+        activeDragState.target.orderId === rawOrd.id &&
+        activeDragState.price !== null
+          ? {
+              ...rawOrd,
+              limitPrice: activeDragState.target.field === 'limit' ? activeDragState.price : rawOrd.limitPrice,
+              slPrice: activeDragState.target.field === 'sl' ? activeDragState.price : rawOrd.slPrice,
+              tpPrice: activeDragState.target.field === 'tp' ? activeDragState.price : rawOrd.tpPrice,
+              orderType:
+                activeDragState.target.field === 'limit' && refLivePrice > 0
+                  ? resolvePendingOrderType(rawOrd.side, activeDragState.price, refLivePrice)
+                  : rawOrd.orderType,
+            }
+          : rawOrd;
       const col = ord.side === 'LONG' ? '#38BDF8' : '#FB7185';
       const ordLotLabel =
         ord.lots && ord.lotSize && ord.lotSize > 1
@@ -1073,7 +1252,17 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
     }
 
     // 3. ACTIVE OPEN POSITIONS ON THIS SYMBOL (with live P&L + draggable SL / TP lines)
-    for (const pos of symbolPositions) {
+    for (const rawPos of symbolPositions) {
+      const pos =
+        activeDragState?.target.kind === 'position' &&
+        activeDragState.target.posId === rawPos.id &&
+        activeDragState.price !== null
+          ? {
+              ...rawPos,
+              slPrice: activeDragState.target.field === 'sl' ? activeDragState.price : rawPos.slPrice,
+              tpPrice: activeDragState.target.field === 'tp' ? activeDragState.price : rawPos.tpPrice,
+            }
+          : rawPos;
       const evalRes = evaluateMobilePositionLive(pos, {
         activeSymbolId: activeSymbol.id,
         activeLivePrice: livePrice,

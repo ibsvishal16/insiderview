@@ -839,7 +839,6 @@ const MobileScrollToLatestButton: React.FC<{
           justifyContent: 'center',
           cursor: 'pointer',
           boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
-          backdropFilter: 'blur(6px)',
         }}
       >
         <ChevronsRight size={17} />
@@ -1377,7 +1376,10 @@ export const MobileApp: React.FC = () => {
   );
 
   useEffect(() => {
-    const defSizing = getMobileSymbolOrderSizing(activeSymbolRef.current, null);
+    const defSizing = getMobileSymbolOrderSizing(
+      activeSymbolRef.current,
+      watchlistQuotesRef.current[activeSymbolRef.current.id]?.price ?? null,
+    );
     setMobileOrderQty(defSizing.defaultQty);
     setMobileOrderQtyText(formatMobileOrderQtyDisplay(defSizing.defaultQty, defSizing));
     setDraftOrderPlan(null);
@@ -1625,6 +1627,10 @@ export const MobileApp: React.FC = () => {
 
   // Handle Android hardware Back button cleanly via ref-backed single listener
   backHandlerRef.current = () => {
+    if (draftOrderPlan) {
+      setDraftOrderPlan(null);
+      return true;
+    }
     if (chartDepthSheetOpen) {
       setChartDepthSheetOpen(false);
       return true;
@@ -2743,6 +2749,8 @@ export const MobileApp: React.FC = () => {
                 lots: p.lots,
                 lotSize: p.lotSize,
                 entryPrice: p.entryPrice,
+                slPrice: p.slPrice ?? null,
+                tpPrice: p.tpPrice ?? null,
                 marginUsed: p.marginUsed,
                 entryFee: p.entryFee,
                 multiplier: p.multiplier,
@@ -3884,18 +3892,57 @@ export const MobileApp: React.FC = () => {
 
   const handleUpdatePositionSlTp = useCallback(
     (posId: string, patch: { slPrice?: number | null; tpPrice?: number | null }) => {
+      const target = paperPositionsRef.current.find((p) => p.id === posId);
+      if (!target) return;
+      const livePx = isSameInstrumentId(target.instrumentId, activeSymbolRef.current.id)
+        ? liveQuotePriceRef.current ?? latestBarCloseRef.current ?? target.entryPrice
+        : watchlistQuotesRef.current[target.instrumentId]?.price ?? target.entryPrice;
+      if (typeof patch.slPrice === 'number' && Number.isFinite(patch.slPrice) && Number.isFinite(livePx) && livePx > 0) {
+        const slCrossed = target.side === 'LONG' ? patch.slPrice >= livePx : patch.slPrice <= livePx;
+        if (slCrossed) {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          showToast(
+            target.side === 'LONG'
+              ? 'Stop Loss must stay below live price for a BUY position.'
+              : 'Stop Loss must stay above live price for a SELL position.',
+            2_800,
+          );
+          return;
+        }
+      }
+      if (typeof patch.tpPrice === 'number' && Number.isFinite(patch.tpPrice) && Number.isFinite(livePx) && livePx > 0) {
+        const tpCrossed = target.side === 'LONG' ? patch.tpPrice <= livePx : patch.tpPrice >= livePx;
+        if (tpCrossed) {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          showToast(
+            target.side === 'LONG'
+              ? 'Take Profit must stay above live price for a BUY position.'
+              : 'Take Profit must stay below live price for a SELL position.',
+            2_800,
+          );
+          return;
+        }
+      }
+      paperAccountsUpdatedAtRef.current = Date.now();
       setPaperPositions((prev) =>
         prev.map((p) => (p.id === posId ? { ...p, ...patch } : p)),
       );
     },
-    [],
+    [hapticsEnabled, showToast],
   );
+
+  // Race-condition guards so rapid 120Hz/WS ticks can NEVER double-close a position or double-fill a pending order
+  const closingPositionIdsRef = useRef<Set<string>>(new Set());
+  const fillingPendingOrderIdsRef = useRef<Set<string>>(new Set());
 
   const handleClosePaperPosition = (
     pos: WebPaperPosition,
     reason: 'CLOSE_MARKET' | 'SL' | 'TP' = 'CLOSE_MARKET',
     exitPriceOverride?: number,
   ) => {
+    if (closingPositionIdsRef.current.has(pos.id)) return;
+    if (!paperPositionsRef.current.some((p) => p.id === pos.id)) return;
+    closingPositionIdsRef.current.add(pos.id);
     triggerMobileHaptic('medium', hapticsEnabled);
     const nowMs = Date.now();
     const evalRes = evaluateMobilePositionLive(pos, {
@@ -3976,6 +4023,27 @@ export const MobileApp: React.FC = () => {
               })) !== accountId,
         ),
       );
+      setPendingOrders((prev) =>
+        prev.filter(
+          (o) =>
+            (o.accountId ??
+              resolvePaperAccountIdForInstrument({
+                instrumentId: o.instrumentId,
+                symbol: o.symbol,
+                currency: o.currency,
+              })) !== accountId,
+        ),
+      );
+      setDraftOrderPlan((prev) => {
+        if (!prev) return null;
+        const draftAcc = resolvePaperAccountIdForInstrument({
+          instrumentId: prev.instrumentId,
+          symbol: activeSymbolRef.current.symbol,
+          provider: activeSymbolRef.current.provider,
+          category: activeSymbolRef.current.category,
+        });
+        return draftAcc === accountId ? null : prev;
+      });
       setClosedTrades((prev) =>
         prev.filter(
           (t) =>
@@ -4408,11 +4476,22 @@ export const MobileApp: React.FC = () => {
     const activePx = liveQuotePrice ?? latestBar?.close ?? null;
     const activeId = activeSymbol.id;
 
+    // Prune completed race-guard IDs once state commits
+    const openPosIds = new Set(paperPositionsRef.current.map((p) => p.id));
+    for (const id of Array.from(closingPositionIdsRef.current)) {
+      if (!openPosIds.has(id)) closingPositionIdsRef.current.delete(id);
+    }
+    const openPendingIds = new Set(pendingOrdersRef.current.map((o) => o.id));
+    for (const id of Array.from(fillingPendingOrderIdsRef.current)) {
+      if (!openPendingIds.has(id)) fillingPendingOrderIdsRef.current.delete(id);
+    }
+
     // 1. Check Pending Limit / Stop Orders for fill
     const currentPending = pendingOrdersRef.current;
     if (currentPending.length > 0) {
       const triggeredOrders: Array<{ ord: MobilePendingOrder; fillPx: number }> = [];
       for (const ord of currentPending) {
+        if (fillingPendingOrderIdsRef.current.has(ord.id)) continue;
         const px = isSameInstrumentId(ord.instrumentId, activeId)
           ? activePx
           : watchlistQuotes[ord.instrumentId]?.price ?? null;
@@ -4423,6 +4502,7 @@ export const MobileApp: React.FC = () => {
           (ord.orderType === 'SELL_LIMIT' && px >= ord.limitPrice) ||
           (ord.orderType === 'SELL_STOP' && px <= ord.limitPrice);
         if (hit) {
+          fillingPendingOrderIdsRef.current.add(ord.id);
           triggeredOrders.push({ ord, fillPx: ord.limitPrice });
         }
       }
@@ -4457,13 +4537,19 @@ export const MobileApp: React.FC = () => {
             };
           const qtyForOrder =
             ord.lots && ord.lotSize && ord.lotSize > 1 ? ord.lots : ord.qty;
-          handlePlacePaperTradeRef.current(ord.side, qtyForOrder, {
+          const filledOk = handlePlacePaperTradeRef.current(ord.side, qtyForOrder, {
             slPrice: ord.slPrice ?? null,
             tpPrice: ord.tpPrice ?? null,
             entryPriceOverride: fillPx,
             symbolOverride: symEntry,
             silentPrefix: `${formatPendingOrderTypeLabel(ord.orderType)} Filled`,
           });
+          if (!filledOk) {
+            showToast(
+              `Pending ${formatPendingOrderTypeLabel(ord.orderType)} (${ord.symbol}) cancelled — insufficient margin at fill.`,
+              4_000,
+            );
+          }
         }
       }
     }
@@ -4472,6 +4558,7 @@ export const MobileApp: React.FC = () => {
     const currentPositions = paperPositionsRef.current;
     if (currentPositions.length > 0) {
       for (const pos of currentPositions) {
+        if (closingPositionIdsRef.current.has(pos.id)) continue;
         const hasSl = typeof pos.slPrice === 'number' && Number.isFinite(pos.slPrice) && pos.slPrice > 0;
         const hasTp = typeof pos.tpPrice === 'number' && Number.isFinite(pos.tpPrice) && pos.tpPrice > 0;
         if (!hasSl && !hasTp) continue;
@@ -4495,7 +4582,7 @@ export const MobileApp: React.FC = () => {
         }
       }
     }
-  }, [liveQuotePrice, latestBar?.close, watchlistQuotes, activeSymbol.id, customOptionSymbols]);
+  }, [liveQuotePrice, latestBar?.close, watchlistQuotes, activeSymbol.id, customOptionSymbols, paperPositions.length, pendingOrders.length, showToast]);
 
   const openUnrealizedPnl = useMemo(() => {
     let total = 0;
@@ -6519,11 +6606,10 @@ export const MobileApp: React.FC = () => {
                       gap: 3,
                       padding: 3,
                       borderRadius: 9,
-                      backgroundColor: P.legendBg,
+                      backgroundColor: P.surface,
                       border: `1px solid ${P.borderStrong}`,
-                      backdropFilter: 'blur(6px)',
                       pointerEvents: 'auto',
-                      boxShadow: '0 4px 14px rgba(0,0,0,0.32)',
+                      boxShadow: '0 4px 14px rgba(0,0,0,0.34)',
                       maxWidth: '100%',
                     }}
                   >
@@ -6534,8 +6620,21 @@ export const MobileApp: React.FC = () => {
                         setSelectedDrawingId(null);
                         setDrawingSettingsOpen(false);
                         if (draftOrderPlan && isSameInstrumentId(draftOrderPlan.instrumentId, activeSymbol.id)) {
-                          const plan = computeDefaultOrderPlan(activeSymbol, 'SHORT', displayPrice, 'LIMIT');
-                          setDraftOrderPlan(plan);
+                          if (draftOrderPlan.side === 'SHORT') {
+                            handleConfirmDraftOrderPlan(draftOrderPlan);
+                            return;
+                          }
+                          const ep = draftOrderPlan.entryPrice;
+                          const slDist = draftOrderPlan.slPrice !== null ? Math.abs(ep - draftOrderPlan.slPrice) : null;
+                          const tpDist = draftOrderPlan.tpPrice !== null ? Math.abs(draftOrderPlan.tpPrice - ep) : null;
+                          const f = Math.pow(10, Math.min(6, Math.max(0, activeSymbol.pricePrecision)));
+                          const roundP = (v: number) => Math.max(1 / f, Math.round(v * f) / f);
+                          setDraftOrderPlan({
+                            ...draftOrderPlan,
+                            side: 'SHORT',
+                            slPrice: slDist !== null ? roundP(ep + slDist) : null,
+                            tpPrice: tpDist !== null ? roundP(ep - tpDist) : null,
+                          });
                           return;
                         }
                         handlePlacePaperTrade('SHORT', mobileOrderQty);
@@ -6545,8 +6644,8 @@ export const MobileApp: React.FC = () => {
                         flexDirection: 'column',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        minWidth: 56,
-                        padding: '3px 6px',
+                        minWidth: 48,
+                        padding: '3px 5px',
                         borderRadius: 6,
                         border: 'none',
                         backgroundColor: '#F23645',
@@ -6555,10 +6654,10 @@ export const MobileApp: React.FC = () => {
                         lineHeight: 1.12,
                       }}
                     >
-                      <span style={{ fontSize: 8, fontWeight: 800, opacity: 0.94, letterSpacing: '0.03em' }}>
-                        SELL · {formatMobileOrderLotSummary(mobileOrderQty, activeOrderSizing)}
+                      <span style={{ fontSize: 8, fontWeight: 900, opacity: 0.94, letterSpacing: '0.04em' }}>
+                        SELL
                       </span>
-                      <span style={{ fontSize: 10.5, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
+                      <span style={{ fontSize: 10, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
                         {(liveActiveQuote?.bid && liveActiveQuote.bid > 0
                           ? liveActiveQuote.bid
                           : activeSymbol.optionMeta?.bid && activeSymbol.optionMeta.bid > 0
@@ -6622,6 +6721,9 @@ export const MobileApp: React.FC = () => {
                               setMobileOrderQty(Math.max(activeOrderSizing.min, Math.min(activeOrderSizing.max, parsed)));
                             }
                           }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur();
+                          }}
                           onBlur={() => {
                             const parsed = parseFloat(mobileOrderQtyText);
                             const safe =
@@ -6632,7 +6734,7 @@ export const MobileApp: React.FC = () => {
                             setMobileOrderQtyText(formatMobileOrderQtyDisplay(safe, activeOrderSizing));
                           }}
                           style={{
-                            width: 36,
+                            width: 34,
                             height: 20,
                             border: 'none',
                             background: 'transparent',
@@ -6682,7 +6784,7 @@ export const MobileApp: React.FC = () => {
                           whiteSpace: 'nowrap',
                         }}
                       >
-                        {activeOrderSizing.exchangeShortLabel} · {activeOrderSizing.unitLabel}
+                        {formatMobileOrderLotSummary(mobileOrderQty, activeOrderSizing)} · {activeOrderSizing.exchangeShortLabel}
                       </span>
                     </div>
 
@@ -6693,8 +6795,21 @@ export const MobileApp: React.FC = () => {
                         setSelectedDrawingId(null);
                         setDrawingSettingsOpen(false);
                         if (draftOrderPlan && isSameInstrumentId(draftOrderPlan.instrumentId, activeSymbol.id)) {
-                          const plan = computeDefaultOrderPlan(activeSymbol, 'LONG', displayPrice, 'LIMIT');
-                          setDraftOrderPlan(plan);
+                          if (draftOrderPlan.side === 'LONG') {
+                            handleConfirmDraftOrderPlan(draftOrderPlan);
+                            return;
+                          }
+                          const ep = draftOrderPlan.entryPrice;
+                          const slDist = draftOrderPlan.slPrice !== null ? Math.abs(ep - draftOrderPlan.slPrice) : null;
+                          const tpDist = draftOrderPlan.tpPrice !== null ? Math.abs(draftOrderPlan.tpPrice - ep) : null;
+                          const f = Math.pow(10, Math.min(6, Math.max(0, activeSymbol.pricePrecision)));
+                          const roundP = (v: number) => Math.max(1 / f, Math.round(v * f) / f);
+                          setDraftOrderPlan({
+                            ...draftOrderPlan,
+                            side: 'LONG',
+                            slPrice: slDist !== null ? roundP(ep - slDist) : null,
+                            tpPrice: tpDist !== null ? roundP(ep + tpDist) : null,
+                          });
                           return;
                         }
                         handlePlacePaperTrade('LONG', mobileOrderQty);
@@ -6704,8 +6819,8 @@ export const MobileApp: React.FC = () => {
                         flexDirection: 'column',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        minWidth: 56,
-                        padding: '3px 6px',
+                        minWidth: 48,
+                        padding: '3px 5px',
                         borderRadius: 6,
                         border: 'none',
                         backgroundColor: '#2962FF',
@@ -6714,10 +6829,10 @@ export const MobileApp: React.FC = () => {
                         lineHeight: 1.12,
                       }}
                     >
-                      <span style={{ fontSize: 8, fontWeight: 800, opacity: 0.94, letterSpacing: '0.03em' }}>
-                        BUY · {formatMobileOrderLotSummary(mobileOrderQty, activeOrderSizing)}
+                      <span style={{ fontSize: 8, fontWeight: 900, opacity: 0.94, letterSpacing: '0.04em' }}>
+                        BUY
                       </span>
-                      <span style={{ fontSize: 10.5, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
+                      <span style={{ fontSize: 10, fontWeight: 800, fontVariantNumeric: 'tabular-nums' }}>
                         {(liveActiveQuote?.ask && liveActiveQuote.ask > 0
                           ? liveActiveQuote.ask
                           : activeSymbol.optionMeta?.ask && activeSymbol.optionMeta.ask > 0
@@ -6805,11 +6920,10 @@ export const MobileApp: React.FC = () => {
                       fontSize: 11,
                       color: '#FBBF24',
                       fontWeight: 700,
-                      backgroundColor: P.legendBg,
+                      backgroundColor: P.surface,
                       padding: '4px 9px',
                       borderRadius: 6,
                       border: `1px solid ${P.border}`,
-                      backdropFilter: 'blur(4px)',
                       pointerEvents: 'auto',
                     }}
                   >
@@ -7380,7 +7494,7 @@ export const MobileApp: React.FC = () => {
                 triggerMobileHaptic('light', hapticsEnabled);
                 setCandleSettingsOpen(true);
               }}
-              style={{ width: '100%', height: '100%', touchAction: 'none' }}
+              style={{ width: '100%', height: '100%', touchAction: 'none', contain: 'strict' }}
             />
 
             {/* Isolated Live Candle Closure Countdown Timer Badge (no seconds, pinned strictly inside Right Price Scale border, paused offline) */}
@@ -7441,9 +7555,8 @@ export const MobileApp: React.FC = () => {
                   gap: 6,
                   padding: '4px 6px',
                   borderRadius: 9,
-                  backgroundColor: P.legendBg,
+                  backgroundColor: P.surface,
                   border: `1px solid ${P.borderStrong}`,
-                  backdropFilter: 'blur(6px)',
                 }}
               >
                 {(['1m', '5m', '15m', '1h', '4h', '8h', '12h', '1D', '12M'] as const).map((tf) => (

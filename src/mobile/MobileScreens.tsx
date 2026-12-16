@@ -1214,8 +1214,16 @@ export const MobileTradeAlertsScreen: React.FC<{
       });
       counts[id] += 1;
     }
+    for (const o of pendingOrders) {
+      const id = normalizePaperAccountId(o.accountId, {
+        instrumentId: o.instrumentId,
+        symbol: o.symbol,
+        currency: o.currency,
+      });
+      counts[id] += 1;
+    }
     return counts;
-  }, [positions]);
+  }, [positions, pendingOrders]);
 
   const evaluatedPositions = useMemo(() => {
     const map = new Map<string, MobilePositionLiveValuation>();
@@ -1357,7 +1365,7 @@ export const MobileTradeAlertsScreen: React.FC<{
               cursor: 'pointer',
             }}
           >
-            Accounts &amp; Positions ({positions.length})
+            Accounts &amp; Positions ({positions.length + pendingOrders.length})
           </button>
           <button
             type="button"
@@ -1915,6 +1923,38 @@ export const MobileTradeAlertsScreen: React.FC<{
                               }}
                             >
                               EXPIRY
+                            </span>
+                          )}
+                          {t.reason === 'SL' && (
+                            <span
+                              data-testid={`mobile-closed-reason-sl-${t.id}`}
+                              style={{
+                                marginLeft: 5,
+                                fontSize: 9,
+                                fontWeight: 800,
+                                padding: '1px 5px',
+                                borderRadius: 4,
+                                backgroundColor: 'rgba(239,68,68,0.18)',
+                                color: P.red,
+                              }}
+                            >
+                              SL
+                            </span>
+                          )}
+                          {t.reason === 'TP' && (
+                            <span
+                              data-testid={`mobile-closed-reason-tp-${t.id}`}
+                              style={{
+                                marginLeft: 5,
+                                fontSize: 9,
+                                fontWeight: 800,
+                                padding: '1px 5px',
+                                borderRadius: 4,
+                                backgroundColor: 'rgba(16,185,129,0.18)',
+                                color: P.green,
+                              }}
+                            >
+                              TP
                             </span>
                           )}
                         </span>
@@ -2882,7 +2922,7 @@ export const MobileMenuScreen: React.FC<{
         </div>
 
         {telemetrySnapshot && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 5 }}>
             {[
               {
                 label: 'Cold TTID',
@@ -2890,6 +2930,13 @@ export const MobileMenuScreen: React.FC<{
                   telemetrySnapshot.coldStartTtidMs !== null
                     ? `${telemetrySnapshot.coldStartTtidMs}ms`
                     : '—',
+              },
+              {
+                label: 'Display',
+                value:
+                  telemetrySnapshot.diagnostics?.displayRefreshRateHz
+                    ? `${telemetrySnapshot.diagnostics.displayRefreshRateHz}Hz`
+                    : 'Auto',
               },
               {
                 label: 'Long Tasks',

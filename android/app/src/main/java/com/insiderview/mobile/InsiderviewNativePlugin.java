@@ -14,6 +14,8 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import android.view.Display;
+import android.view.WindowManager;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
@@ -682,6 +684,47 @@ public class InsiderviewNativePlugin extends Plugin {
         ret.put("notificationsEnabled", hasNotificationPermission(ctx));
         ret.put("hasFirebaseConfig", fcmResId != 0);
         ret.put("canInstallUpdates", canRequestPackageInstallsSafe(ctx));
+        int currentRefreshHz = 60;
+        int maxRefreshHz = 60;
+        try {
+            Display display = null;
+            Activity act = getActivity();
+            if (act != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    display = act.getDisplay();
+                }
+                if (display == null && act.getWindowManager() != null) {
+                    @SuppressWarnings("deprecation")
+                    Display fallbackDisplay = act.getWindowManager().getDefaultDisplay();
+                    display = fallbackDisplay;
+                }
+            }
+            if (display != null) {
+                currentRefreshHz = Math.max(30, Math.round(display.getRefreshRate()));
+                maxRefreshHz = currentRefreshHz;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    Display.Mode curMode = display.getMode();
+                    Display.Mode[] modes = display.getSupportedModes();
+                    if (curMode != null && modes != null) {
+                        for (Display.Mode m : modes) {
+                            if (
+                                m.getPhysicalWidth() == curMode.getPhysicalWidth() &&
+                                m.getPhysicalHeight() == curMode.getPhysicalHeight()
+                            ) {
+                                int modeHz = Math.round(m.getRefreshRate());
+                                if (modeHz > maxRefreshHz) {
+                                    maxRefreshHz = modeHz;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Keep safe 60Hz fallback
+        }
+        ret.put("displayRefreshRateHz", currentRefreshHz);
+        ret.put("maxSupportedRefreshRateHz", maxRefreshHz);
         call.resolve(ret);
     }
 }

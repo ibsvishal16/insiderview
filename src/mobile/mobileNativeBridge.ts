@@ -73,6 +73,8 @@ interface CapacitorWindow extends Window {
           notificationsEnabled: boolean;
           hasFirebaseConfig: boolean;
           canInstallUpdates?: boolean;
+          displayRefreshRateHz?: number;
+          maxSupportedRefreshRateHz?: number;
         }>;
       };
       PushNotifications?: {
@@ -754,6 +756,8 @@ export interface MobileRuntimeDiagnostics {
   isDebuggable: boolean;
   notificationsEnabled: boolean;
   hasFirebaseConfig: boolean;
+  displayRefreshRateHz?: number | null;
+  maxSupportedRefreshRateHz?: number | null;
 }
 
 export async function getNativeRuntimeDiagnostics(
@@ -780,6 +784,14 @@ export async function getNativeRuntimeDiagnostics(
         isDebuggable: Boolean(d.isDebuggable),
         notificationsEnabled: Boolean(d.notificationsEnabled),
         hasFirebaseConfig: Boolean(d.hasFirebaseConfig),
+        displayRefreshRateHz:
+          typeof d.displayRefreshRateHz === 'number' && Number.isFinite(d.displayRefreshRateHz)
+            ? Math.round(d.displayRefreshRateHz)
+            : null,
+        maxSupportedRefreshRateHz:
+          typeof d.maxSupportedRefreshRateHz === 'number' && Number.isFinite(d.maxSupportedRefreshRateHz)
+            ? Math.round(d.maxSupportedRefreshRateHz)
+            : null,
       };
     }
   } catch {
@@ -799,6 +811,8 @@ export async function getNativeRuntimeDiagnostics(
     isDebuggable: Boolean(import.meta.env?.DEV),
     notificationsEnabled: webNotifGranted,
     hasFirebaseConfig: false,
+    displayRefreshRateHz: null,
+    maxSupportedRefreshRateHz: null,
   };
 }
 

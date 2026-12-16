@@ -16,6 +16,11 @@ import {
   type MobilePaperPositionLike,
 } from '../../services/trading/MobilePaperBrokerEngine';
 import {
+  computeDefaultOrderPlan,
+  estimateProjectedOrderPnl,
+  getMobileSymbolOrderSizing,
+} from '../MobileOrderLinesOverlay';
+import {
   __resetMobileTelemetryForTests,
   flushMobileTelemetry,
   getMobileTelemetrySnapshot,
@@ -466,5 +471,69 @@ describe('Mobile Performance & Throughput Benchmarks', () => {
     expect(ok413).toBe(false);
     expect(getMobileTelemetrySnapshot().queuedCount).toBeLessThan(beforeRemaining);
     __resetMobileTelemetryForTests();
+  });
+
+  it('Benchmark 10: 120Hz (8.33ms/frame) frame-budget test — 240 frames of live tick + MT5 SL/TP P&L + order-line math', () => {
+    const symbol: MobileSymbolEntry = {
+      id: 'NSE_OPT:NIFTY:2026-12-18:25400:CE',
+      symbol: 'NIFTY 25400 CE',
+      displayName: 'NIFTY 25400 CALL (Lot 75)',
+      provider: 'NSE',
+      productType: 'OPTIONS',
+      category: 'INDIAN',
+      pricePrecision: 2,
+      pipSize: 0.05,
+      optionMeta: {
+        provider: 'NSE',
+        underlying: 'NIFTY',
+        expiry: '2026-12-18',
+        strike: 25_400,
+        side: 'CALL',
+        lotSize: 75,
+        ltp: 185.5,
+        iv: 16.5,
+      },
+    };
+    const sizing = getMobileSymbolOrderSizing(symbol, 185.5);
+    const plan = computeDefaultOrderPlan(symbol, 'LONG', 185.5, 'LIMIT');
+    const quotes: Record<string, WatchlistQuoteItem> = {
+      [symbol.id]: { price: 185.5, changePct: 1.2 },
+    };
+
+    const FRAMES = 240; // 2 full seconds at 120 FPS
+    const t0 = performance.now();
+    let checksum = 0;
+    for (let f = 0; f < FRAMES; f += 1) {
+      const candidateSl = Math.max(1, (plan.slPrice ?? 170) - (f % 15) * 0.25);
+      const candidateTp = (plan.tpPrice ?? 215) + (f % 15) * 0.5;
+      const slEst = estimateProjectedOrderPnl({
+        symbol,
+        side: 'LONG',
+        entryPrice: plan.entryPrice,
+        targetPrice: candidateSl,
+        qtyInput: 2,
+        sizing,
+        quotes,
+      });
+      const tpEst = estimateProjectedOrderPnl({
+        symbol,
+        side: 'LONG',
+        entryPrice: plan.entryPrice,
+        targetPrice: candidateTp,
+        qtyInput: 2,
+        sizing,
+        quotes,
+      });
+      checksum += Math.abs(slEst.netPnl) + Math.abs(tpEst.netPnl);
+    }
+    const elapsedMs = performance.now() - t0;
+    const msPerFrame = elapsedMs / FRAMES;
+    expect(Number.isFinite(checksum)).toBe(true);
+    expect(checksum).toBeGreaterThan(0);
+    console.log(
+      `[BENCH] 120Hz frame-budget (240 frames MT5 SL/TP + order sizing): ${elapsedMs.toFixed(2)} ms total (${msPerFrame.toFixed(3)} ms/frame vs 8.33 ms 120Hz budget)`,
+    );
+    // Must stay far below 8.33ms/frame (leaves >6ms for GPU WebView/Canvas paint on 120Hz phones)
+    expect(msPerFrame).toBeLessThan(2.5);
   });
 });
